@@ -127,8 +127,6 @@ export interface LayerTransformController {
     draftOverride?: LayerTransformDraft,
   ) => CommitPositionDraftResult;
   resetTransform: () => void;
-  adjustScale: (direction: -1 | 1) => void;
-  adjustRotation: (direction: -1 | 1) => void;
   toggleFlip: () => void;
 }
 
@@ -137,9 +135,6 @@ export interface LayerTransformControllerOptions {
   compact?: boolean;
   commitBoundaryRef?: RefObject<HTMLElement | null>;
 }
-
-const SCALE_STEP = 0.1;
-const ROTATION_STEP_DEG = 15;
 
 /** Format the domain scale as an editable, user-facing percentage. */
 export function formatScalePercent(scale: number): string {
@@ -156,19 +151,6 @@ export function parseScalePercentDraft(percentDraft: string): string {
 }
 
 /** Step a percentage draft while respecting the existing domain scale bounds. */
-export function stepScalePercentDraft(
-  percentDraft: string,
-  direction: -1 | 1,
-): string | null {
-  if (!percentDraft.trim()) return null;
-  const percent = Number(percentDraft);
-  if (!Number.isFinite(percent)) return null;
-  const nextScale = Math.min(
-    LAYER_MAX_SCALE,
-    Math.max(LAYER_MIN_SCALE, percent / 100 + direction * SCALE_STEP),
-  );
-  return formatScalePercent(nextScale);
-}
 
 export function canRunTransformAction(
   result: CommitTransformDraftResult,
@@ -758,13 +740,14 @@ export function useLayerTransformController({
   };
 
   const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id,
-    timelineUi.currentTimeMs, timelineUi.layerMotionAutoKey, positionAuthoringActive]);
+    timelineUi.currentTimeMs, timelineUi.layerMotionAutoKey, positionAuthoringSnapshot?.sessionId]);
   const currentNumericTarget = () => Boolean(layer && !layer.locked && snapshot &&
     editorProjectStore.getProjectInstanceId() === projectInstanceId &&
     editorProjectStore.getSnapshot()?.revision === snapshot.revision &&
     shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === layer.id &&
     timelineUiStore.getSnapshot().currentTimeMs === timelineUi.currentTimeMs &&
-    timelineUiStore.getSnapshot().layerMotionAutoKey === timelineUi.layerMotionAutoKey);
+    timelineUiStore.getSnapshot().layerMotionAutoKey === timelineUi.layerMotionAutoKey &&
+    positionAuthoringSessionStore.getActiveSessionHandle()?.sessionId === positionAuthoringSnapshot?.sessionId);
   const numericDraft = (key: keyof LayerTransformDraft, value: number): LayerTransformDraft => ({
     ...draftRef.current, [key]: String(key === 'scale' || key === 'opacity' ? value / 100 : value),
   });
@@ -968,54 +951,6 @@ export function useLayerTransformController({
     }
   };
 
-  const adjustScale = (direction: -1 | 1): void => {
-    const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    const canEdit = motionEditableLayer
-      ? canCommitAnimationBaseTransformAtTime(currentTimeMs)
-      : isLayerTransformEditableAtTime(currentTimeMs);
-    if (!canEdit) {
-      rejectTemporalTransformWrite();
-      return;
-    }
-    const nextPercent = stepScalePercentDraft(scalePercentDraft, direction);
-    if (nextPercent === null) {
-      setStatus('缩放数值必须是有限数字。');
-      return;
-    }
-    const nextDraft = {
-      ...draft,
-      scale: parseScalePercentDraft(nextPercent),
-    };
-    draftVersionRef.current += 1;
-    scalePercentEditedRef.current = true;
-    setScalePercentDraft(nextPercent);
-    setDraft(nextDraft);
-    commitPendingDraft('action', nextDraft, nextPercent);
-  };
-
-  const adjustRotation = (direction: -1 | 1): void => {
-    const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    const canEdit = motionEditableLayer
-      ? canCommitAnimationBaseTransformAtTime(currentTimeMs)
-      : isLayerTransformEditableAtTime(currentTimeMs);
-    if (!canEdit) {
-      rejectTemporalTransformWrite();
-      return;
-    }
-    const currentRotation = Number(draft.rotationDeg);
-    if (!Number.isFinite(currentRotation)) {
-      setStatus('旋转数值必须是有限数字。');
-      return;
-    }
-    const nextDraft = {
-      ...draft,
-      rotationDeg: String(currentRotation + direction * ROTATION_STEP_DEG),
-    };
-    draftVersionRef.current += 1;
-    setDraft(nextDraft);
-    commitPendingDraft('action', nextDraft);
-  };
-
   const toggleFlip = (): void => {
     if (!layer || layer.locked) return;
     if (!canRunTransformAction(commitPendingDraft('action'))) return;
@@ -1138,8 +1073,6 @@ export function useLayerTransformController({
     createPositionHold,
     commitPositionDraft,
     resetTransform,
-    adjustScale,
-    adjustRotation,
     toggleFlip,
   };
 }

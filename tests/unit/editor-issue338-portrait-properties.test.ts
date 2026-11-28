@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   formatScalePercent,
   parseScalePercentDraft,
-  stepScalePercentDraft,
 } from '../../src/renderer/features/properties/LayerTransformPanel';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -19,10 +18,6 @@ describe('Issue #338 portrait Properties refinement', () => {
     expect(formatScalePercent(0.333333333333)).toBe('33.3');
     expect(formatScalePercent(1.79986731171)).toBe('180');
     expect(parseScalePercentDraft('200')).toBe('2');
-    expect(stepScalePercentDraft('5', -1)).toBe('5');
-    expect(stepScalePercentDraft('200', 1)).toBe('210');
-    expect(stepScalePercentDraft('2000', 1)).toBe('2000');
-    expect(stepScalePercentDraft('', 1)).toBeNull();
   });
 
   it('integrates the portrait close action and keeps lock/order ownership singular', () => {

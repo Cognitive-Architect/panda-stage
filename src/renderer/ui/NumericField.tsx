@@ -12,6 +12,10 @@ interface NumericFieldProps {
   scope: string;
   testId?: string;
   id?: string;
+  fallbackValue?: number;
+  placeholder?: string;
+  onEmptyCommit?: () => void;
+  onInvalid?: () => void;
   onTextChange?: (text: string) => void;
   onPreview?: (value: number) => void;
   onCommit: (value: number) => void;
@@ -30,13 +34,13 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
   return event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
 }
 
-export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id,
-  onTextChange, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, placeholder, onEmptyCommit,
+  onInvalid, onTextChange, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
   const inputStart = useRef(value);
-  const pendingText = useRef(false);
+  const lastTextCommit = useRef<string | null>(null);
   const callbacks = useRef({ onCancel, onCommit });
   callbacks.current = { onCancel, onCommit };
 
@@ -52,7 +56,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     else callbacks.current.onCancel?.();
   };
   useLayoutEffect(() => {
-    pendingText.current = false;
+    lastTextCommit.current = null;
     setText(null);
     const blur = () => finishScrub(false);
     const close = (event: Event) => {
@@ -78,8 +82,9 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   }, [scope, disabled]);
 
   const begin = (event: PointerEvent<HTMLButtonElement>) => {
-    if (disabled || !event.isPrimary || event.button !== 0 || scrub.current || !value.trim()) return;
-    const initial = Number(value);
+    if (disabled || !event.isPrimary || event.button !== 0 || scrub.current) return;
+    const initial = value.trim() ? Number(value) : fallbackValue;
+    if (initial === undefined) return;
     if (!Number.isFinite(initial)) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -99,13 +104,20 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     onPreview?.(next);
   };
 
-  const commitText = (raw: string) => {
-    if (!pendingText.current) return;
-    pendingText.current = false;
+  const commitText = (input: HTMLInputElement) => {
+    const raw = input.value;
+    const baseline = onTextChange ? inputStart.current : value;
+    if (raw === baseline || raw === lastTextCommit.current) return;
+    lastTextCommit.current = raw;
     setText(null);
+    if (!onTextChange) input.value = value;
+    if (!raw.trim()) { (onEmptyCommit ?? onInvalid)?.(); return; }
     const next = Number(raw);
-    const baseline = Number(onTextChange ? inputStart.current : value);
-    if (raw.trim() && Number.isFinite(next) && next !== baseline) onCommit(normalize(next));
+    if (!Number.isFinite(next) || next < (min ?? -Infinity) || next > (max ?? Infinity)) {
+      onInvalid?.();
+      return;
+    }
+    if (!baseline.trim() || next !== Number(baseline)) onCommit(next);
   };
 
   return <div className="ui-numeric-field">
@@ -118,32 +130,33 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
     </button>
-    <input id={id} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+    <input id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       value={scrubValue !== null ? String(scrubValue) : text ?? value}
-      onFocus={event => { inputStart.current = value; event.currentTarget.select(); }}
+      onFocus={event => { inputStart.current = value; lastTextCommit.current = null; event.currentTarget.select(); }}
       onChange={event => {
-        pendingText.current = true;
+        lastTextCommit.current = null;
         if (onTextChange) onTextChange(event.target.value);
         else setText(event.target.value);
       }}
-      onBlur={event => { if (!onTextChange) commitText(event.currentTarget.value); }}
+      onBlur={event => { if (!onTextChange) commitText(event.currentTarget); }}
       onKeyDown={event => {
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
-          pendingText.current = false;
+          lastTextCommit.current = null;
           setText(null);
+          event.currentTarget.value = onTextChange ? inputStart.current : value;
           onTextChange?.(inputStart.current);
           onCancel?.();
         } else if (event.key === 'Enter') {
           event.preventDefault();
-          commitText(event.currentTarget.value);
+          commitText(event.currentTarget);
         } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
           const current = Number(event.currentTarget.value);
           if (!event.currentTarget.value.trim() || !Number.isFinite(current)) return;
           event.preventDefault();
           event.stopPropagation();
-          pendingText.current = false;
+          lastTextCommit.current = null;
           setText(null);
           const next = normalize(current + step * multiplier(event) * (event.key === 'ArrowUp' ? 1 : -1));
           if (next !== current) onCommit(next);

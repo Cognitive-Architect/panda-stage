@@ -34,3 +34,7 @@
 }
 
 .ui-numeric-field:focus-within { border-color: var(--ui-color-focus-ring); }
+
+.editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field > :is(button, input) {
+  min-height: 44px;
+}

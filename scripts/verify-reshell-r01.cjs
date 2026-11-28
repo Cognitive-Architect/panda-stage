@@ -20,7 +20,7 @@ app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r04-inspector', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r04-curve', 'r04-inspector', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
@@ -52,7 +52,7 @@ if (phase === 'commands') {
 }
 let curveLayerId;
 let curveFrameSvg;
-if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression'].includes(phase)) {
+if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression', 'r04-curve'].includes(phase)) {
   const animationId = '91000000-0000-4000-8000-000000001429';
   const frameId = '92000000-0000-4000-8000-000000001429';
   const size = { width: 160, height: 120 };
@@ -330,6 +330,71 @@ async function run() {
   assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
+
+  if (phase === 'r04-curve') {
+    const chosen = '[data-testid="layer-list-row-' + curveLayerId + '"] .workbench-layer-name';
+    const graph = '.animation-curve-panel .animation-curve-graph';
+    const handle = graph + ' [data-curve-handle="first"]';
+    const undoCount = n => waitFor(count => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(count), n);
+    const authored = () => js(id => {
+      const layer = JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson).find(item => item.id === id);
+      return layer.animationClip.tracks[0].keys[0].curveToNext?.bezier ?? null;
+    }, curveLayerId);
+    const evaluated = () => js(id => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.evaluatedLayerJson).find(item => item.id === id).x, curveLayerId);
+    await click(chosen);
+    await visibleTab('缓动曲线');
+    await waitFor(sel => document.querySelector(sel)?.getClientRects().length > 0, handle);
+    const before = await editingState();
+    const formal = await authored();
+    const beforeX = await evaluated();
+    const start = await pointInside(handle);
+    const target = await js(sel => {
+      const svg = document.querySelector(sel);
+      const point = new window.DOMPoint(125, 111).matrixTransform(svg.getScreenCTM());
+      return { x: Math.round(point.x), y: Math.round(point.y) };
+    }, graph);
+    await drag(start.x, start.y, target.x, target.y, async () => {
+      assert.deepEqual(await editingState(), before);
+      assert.deepEqual(await authored(), formal);
+      assert.notEqual(await evaluated(), beforeX);
+    });
+    await undoCount(1);
+    assert.equal((await authored()).y1, 0);
+    await click('[aria-label="撤销"]');
+    await undoCount(0);
+    assert.deepEqual(await authored(), formal);
+    await click('[aria-label="重做"]');
+    await undoCount(1);
+    assert.equal((await authored()).y1, 0);
+    const snapStart = await pointInside(handle);
+    const send = (type, point, modifiers = []) => win.webContents.sendInputEvent({
+      type, ...point, button: 'left', modifiers, clickCount: 1,
+    });
+    send('mouseMove', snapStart);
+    send('mouseDown', snapStart);
+    send('mouseMove', target, ['shift', 'leftButtonDown']);
+    send('mouseUp', target);
+    await undoCount(2);
+    const unsnapped = (await authored()).y1;
+    assert(unsnapped > 0 && unsnapped <= 0.05);
+    await clickText('.animation-curve-panel summary', '控制点');
+    const y1 = '.animation-curve-panel input[aria-label="Y1"]';
+    await click(y1);
+    await js(sel => document.querySelector(sel).select(), y1);
+    await win.webContents.insertText('0.35');
+    await pressKey('Enter');
+    await undoCount(3);
+    assert.equal((await authored()).y1, .35);
+    const second = await pointInside(handle);
+    await drag(second.x, second.y, target.x, target.y, async () => {
+      assert.notEqual(await evaluated(), beforeX);
+      await pressKey('Escape');
+    });
+    assert.equal((await editingState()).undo, '3');
+    assert.equal((await authored()).y1, .35);
+    console.log('R04-C real Bezier snap, direct preview, numeric coordinate, undo/redo, and cancellation passed');
+    return;
+  }
 
   if (phase === 'r04-inspector') {
     const selection = '[data-testid="layer-list-row-' + pandaLayerId + '"] .workbench-layer-name';

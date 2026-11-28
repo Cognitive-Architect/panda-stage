@@ -99,7 +99,9 @@ describe('Issue #373 Cloud Touch landscape selected-object inspector', () => {
     expect(issue373).toContain('right-inspector-heading');
     expect(issue373).toContain('display: flex;');
     expect(issue373).toContain('right-inspector-heading-close');
-    expect(issue373).toContain('layer-transform-stepper');
+    const fieldStyles = source('src/renderer/ui/numericField.css');
+    expect(fieldStyles).toContain(".editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field > :is(button, input)");
+    expect(fieldStyles).toContain('min-height: 44px;');
     expect(issue373).toContain('layer-transform-primary-action');
     expect(issue373).toContain('min-height: 44px;');
   });

@@ -261,10 +261,20 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-        <NumericField id={`layer-depth-input-${layer.id}`} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue === '' ? formattedEffectiveDepth : inputDefaultValue)}
+        <NumericField id={`layer-depth-input-${layer.id}`} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue)}
+          placeholder={String(formattedEffectiveDepth)} fallbackValue={displayedDepth}
           step={0.01} min={LAYER_DEPTH_MIN} max={LAYER_DEPTH_MAX} disabled={!editable}
           scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id, snapshot.revision, currentTimeMs])}
           onPreview={value => beginSliderPreview()?.setDepth(value)} onCancel={cancelSliderPreview}
+          onEmptyCommit={() => {
+            try {
+              if (hasKeys || (depthSource.kind === 'dynamic-preserve' && !depthSource.parentLayerId)) {
+                throw new Error('请输入范围内的深度数值。');
+              }
+              commitDepth(undefined);
+            }
+            catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
+          }}
           onCommit={value => {
             try {
               cancelSliderPreview();

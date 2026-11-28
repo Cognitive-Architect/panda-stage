@@ -417,7 +417,7 @@ async function state(window) {
     'ready:JSON.parse(s.dataset.targetReadyLayerIds||"[]"),controls:p?{' +
     'selected:p.dataset.selectedLayerId,temporal:p.dataset.temporalInspection,' +
     'xDisabled:p.querySelector(\'[data-testid="layer-transform-x"]\').disabled,' +
-    'scaleDisabled:p.querySelector(\'[data-testid="layer-transform-scale"] button:last-of-type\').disabled}:null}; })()',
+    'scaleDisabled:p.querySelector(\'[data-testid="layer-transform-scale"] input\').disabled}:null}; })()',
   );
 }
 
@@ -608,7 +608,9 @@ async function run() {
     const moved = await state(window);
     assert(Math.abs(moved.layer.x - (current.layer.x + 80)) < 3 && Math.abs(moved.layer.y - (current.layer.y + 40)) < 3,
       'Canvas drag did not change animation base transform: ' + JSON.stringify(moved.layer));
-    await click(window, '[data-testid="layer-transform-scale"] .layer-transform-stepper button:last-of-type');
+    await click(window, '[data-testid="layer-transform-scale"] input');
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
     const scaled = await state(window);
     assert(Math.abs(scaled.layer.scaleX - current.layer.scaleX * 1.1) < 0.002,
       'Inspector scale action did not change animation base scale.');

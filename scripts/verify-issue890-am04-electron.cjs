@@ -1321,7 +1321,8 @@ async function run() {
     const aStart = await canvasPoint(window, a.x, a.y);
     const aEnd = await canvasPoint(window, a.x + 20, a.y + 20);
     await browserDrag(window, aStart, aEnd, 6);
-    await click(window, '[data-testid="layer-transform-scale"] .layer-transform-stepper button:last-of-type');
+    await click(window, '[data-testid="layer-transform-scale"] input');
+    await pressKey(window, 'Up');
     editor = await readStageState(window);
     a = animationRecord(editor, layerAId).layer;
     assert(Math.abs(a.x - 720) < 3 && Math.abs(a.y - 520) < 3 && Math.abs(a.scaleX - 1.1) < 0.002,
@@ -1445,7 +1446,8 @@ async function run() {
     const bStart = await canvasPoint(window, b.x, b.y);
     const bEnd = await canvasPoint(window, b.x + 40, b.y + 40);
     await browserDrag(window, bStart, bEnd, 6);
-    await click(window, '[data-testid="layer-transform-scale"] .layer-transform-stepper button:last-of-type');
+    await click(window, '[data-testid="layer-transform-scale"] input');
+    await pressKey(window, 'Up');
     editor = await readStageState(window);
     b = animationRecord(editor, layerBId).layer;
     a = animationRecord(editor, layerAId).layer;

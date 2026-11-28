@@ -10,6 +10,9 @@ const designV2Revisions: Record<string, { sha: string; length: number }> = {
   G122: { sha: '850d61a12fd8ba9fbb7b7b9b05c74594692712ab5cf7574f57e5c1e44056720a', length: 1148 },
   // Issues #1466 and #1468 add viewport and object controls to the canvas.
   G044: { sha: '511fb4e28f082e716497d025542a4548e3a02d1a3a77a686e0952bcb045273a7', length: 6614 },
+  G081: { sha: '041e7fb40e3cf6124771021fdda73e413cfc971120fbb4bd15ee054f5fa04cbc', length: 27975 },
+  G100: { sha: '37e7a5a3661e20720625cf264f84507be52d9ef9e6c1029733474638ea9c8d97', length: 38671 },
+  G074: { sha: '59a6e43d579c357f459854c4d5d69474cb969d94f8449e55e28fe8af2f8ec9a0', length: 8936 },
   // Issue #1427 retains these approved design token revisions.
   G001: { sha: '890146dc15d36c3913ac573462afc2f9acbf88b5833923cfe879041bf3597011', length: 461 },
   G002: { sha: '005126f042474c2dfeb1d96ed1ff4825180d353440f28da9fa35830a9c945444', length: 234 },

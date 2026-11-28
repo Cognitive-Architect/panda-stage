@@ -117,3 +117,7 @@ pointer deltas, a shared fine and coarse multiplier, and one formal commit.
 
 - [Animora MIT license](licenses/animora-LICENSE)
 - [OpenCut MIT license](licenses/opencut-LICENSE)
+
+The property and camera Bézier editors use the reviewed Animora EasingEditor
+and OpenCut Classic bezier-graph.tsx snapping guidance. Curve targets, bounds,
+projection, and formal History remain in Panda Stage.
