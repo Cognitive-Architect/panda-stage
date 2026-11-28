@@ -1686,12 +1686,18 @@ export function analyzeProjectResourceReuse(options: {
  * validated against the final reuse set: if character B is reused but its
  * motionMapping references character A that is being copied (not reused),
  * B is locally degraded to an independent definition so its references can be
- * remapped to the correct new A.
+ * remapped to the correct new A. This is repeated until no more degradation
+ * is needed (finite convergence).
+ *
+ * When targetProject is also provided, B's persisted target identity (the
+ * actual `sourceCharacterId` in its target motion mappings) is verified against
+ * the final selected target ID for each dependency. A mismatch degrades B.
  */
 export function resolveDefinitionReusePlan(
   analysis: ProjectResourceReuseAnalysis,
   requestedReuseSelections: readonly ProjectResourceReuseSelection[] = [],
   closure?: ProjectResourceImportClosure,
+  targetProject?: Project,
 ): ResolvedDefinitionReusePlan {
   const reusedAnimations = new Map<string, ProjectResourceReusableDefinition>();
   const reusedCharacters = new Map<string, ProjectResourceReusableDefinition>();
@@ -1715,38 +1721,64 @@ export function resolveDefinitionReusePlan(
     }
   }
 
-  // Dependency closure check: a reused character whose motionMapping references
-  // a source character that is NOT being reused (i.e. will be copied as a new
-  // definition) must be degraded to independent copy so its references can be
-  // remapped to the correct new dependency.
+  // Dependency closure + target identity check: repeat until no more
+  // degradation (finite convergence: each round removes at least one entry).
   if (closure && reusedCharacters.size > 0) {
-    const reusedSourceIds = new Set(reusedCharacters.keys());
     const charById = new Map(closure.characters.map((c) => [c.id, c]));
-    const toDegrade: string[] = [];
-    for (const [sourceId] of reusedCharacters) {
-      const char = charById.get(sourceId);
-      const mappings =
-        char && 'motionMappings' in char ? char.motionMappings : undefined;
-      if (!mappings?.length) continue;
-      for (const mapping of mappings) {
-        if (
-          mapping.sourceCharacterId &&
-          charById.has(mapping.sourceCharacterId) &&
-          !reusedSourceIds.has(mapping.sourceCharacterId)
-        ) {
-          toDegrade.push(sourceId);
-          break;
+    const targetCharById = targetProject
+      ? new Map(targetProject.characters.map((c) => [c.id, c]))
+      : null;
+    for (;;) {
+      const reusedSourceIds = new Set(reusedCharacters.keys());
+      const toDegrade: string[] = [];
+      for (const [sourceId, candidate] of reusedCharacters) {
+        const char = charById.get(sourceId);
+        const mappings =
+          char && 'motionMappings' in char ? char.motionMappings : undefined;
+        if (!mappings?.length) continue;
+        for (const mapping of mappings) {
+          const depSourceId = mapping.sourceCharacterId;
+          if (!depSourceId || !charById.has(depSourceId)) continue;
+          // P2-01: dependency must itself be reused (not copied).
+          if (!reusedSourceIds.has(depSourceId)) {
+            toDegrade.push(sourceId);
+            break;
+          }
+          // P2-02: B's persisted target identity must match the final
+          // selected target for the dependency, not just provenance.
+          if (targetCharById) {
+            const depTarget = reusedCharacters.get(depSourceId)!;
+            const tgtChar = targetCharById.get(candidate.targetId);
+            const tgtMappings =
+              tgtChar && 'motionMappings' in tgtChar
+                ? tgtChar.motionMappings
+                : undefined;
+            if (tgtMappings?.length) {
+              const matchingMapping = tgtMappings.find(
+                (m) =>
+                  m.sourceCharacterId === depTarget.targetId &&
+                  m.sourceActionId ===
+                    (depTarget.actionIdMap?.[mapping.sourceActionId] ??
+                      mapping.sourceActionId),
+              );
+              if (!matchingMapping) {
+                toDegrade.push(sourceId);
+                break;
+              }
+            }
+          }
         }
       }
-    }
-    for (const sourceId of toDegrade) {
-      const candidate = reusedCharacters.get(sourceId)!;
-      reusedCharacters.delete(sourceId);
-      rejectedChoices.push({
-        kind: 'character',
-        sourceId,
-        targetId: candidate.targetId,
-      });
+      if (toDegrade.length === 0) break;
+      for (const sourceId of toDegrade) {
+        const candidate = reusedCharacters.get(sourceId)!;
+        reusedCharacters.delete(sourceId);
+        rejectedChoices.push({
+          kind: 'character',
+          sourceId,
+          targetId: candidate.targetId,
+        });
+      }
     }
   }
 

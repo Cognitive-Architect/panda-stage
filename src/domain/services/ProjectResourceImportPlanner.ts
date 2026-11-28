@@ -75,6 +75,14 @@ export interface ProjectResourceImportPreviewPlan {
     targetId: string;
     targetName: string;
   }>;
+  /** Definitions that survived dependency-closure checks and will actually be reused. */
+  effectiveReusedDefinitions: Array<{
+    kind: 'character' | 'animation';
+    sourceId: string;
+    sourceName: string;
+    targetId: string;
+    targetName: string;
+  }>;
   reuseDiagnostics: ProjectResourceReuseDiagnostic[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
@@ -731,7 +739,7 @@ export function buildProjectResourceImportPreview(
     targetProject,
     closure,
   });
-  const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, reuseDefinitions, closure);
+  const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, reuseDefinitions, closure, targetProject);
   const effectiveScope = collectEffectiveImportScope(
     sourceProject,
     selections,
@@ -790,6 +798,40 @@ export function buildProjectResourceImportPreview(
     ? effectiveScope.assetsToTransfer.length - reusableAssetCount
     : effectiveScope.assetsToTransfer.length;
 
+  // Distinguish user intent (reusableDefinitions) from the actual effective
+  // result (effectiveReusedDefinitions after dependency-closure checks).
+  const effectiveReusedDefinitions = [
+    ...reusePlan.reusedAnimations.values(),
+    ...reusePlan.reusedCharacters.values(),
+  ].map((candidate) => ({
+    kind: candidate.kind,
+    sourceId: candidate.sourceId,
+    sourceName: candidate.sourceName,
+    targetId: candidate.targetId,
+    targetName: candidate.targetName,
+  }));
+
+  // Add degradation diagnostics for rejected choices (dependency-closure or
+  // identity mismatches) so the UI can explain why a candidate is not reused.
+  const extraDiagnostics = [...reuseAnalysis.diagnostics];
+  for (const rejected of reusePlan.rejectedChoices) {
+    const candidate = reuseAnalysis.reusableCharacterBySourceId.get(
+      rejected.sourceId,
+    );
+    if (candidate) {
+      extraDiagnostics.push({
+        kind: 'character',
+        sourceId: rejected.sourceId,
+        sourceName: candidate.sourceName,
+        targetId: rejected.targetId,
+        targetName: candidate.targetName,
+        code: 'SOURCE_OR_DEPENDENCY_CHANGED',
+        reason:
+          '依赖角色被复制或目标引用不匹配，已降级为独立定义以保证引用正确。',
+      });
+    }
+  }
+
   return {
     selectedCount: selections.length,
     characterCount: effectiveScope.charactersToCreate.length,
@@ -806,7 +848,8 @@ export function buildProjectResourceImportPreview(
       targetId: candidate.targetId,
       targetName: candidate.targetName,
     })),
-    reuseDiagnostics: [...reuseAnalysis.diagnostics],
+    effectiveReusedDefinitions,
+    reuseDiagnostics: extraDiagnostics,
     nameConflicts,
     issues: closure.issues,
   };

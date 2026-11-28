@@ -31,6 +31,16 @@ export interface ProjectResourceImportDialogProps {
 
 type PreviewData = Extract<ProjectResourceImportPreviewResponse, { ok: true }>;
 
+function effectiveReuseKeys(
+  preview: PreviewData | null,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const d of preview?.effectiveReusedDefinitions ?? []) {
+    keys.add(`${d.kind}:${d.sourceId}`);
+  }
+  return keys;
+}
+
 function optionKey(option: { kind: string; id: string }): string {
   return `${option.kind}:${option.id}`;
 }
@@ -310,14 +320,23 @@ export function ProjectResourceImportDialog({
                   {preview.reusableDefinitions!.map((candidate) => {
                     const key = `${candidate.kind}:${candidate.sourceId}`;
                     const reusing = Boolean(reuseChoiceByKey[key]);
+                    const effectiveKeys = effectiveReuseKeys(preview);
+                    const isEffective = effectiveKeys.has(key);
                     return (
                       <div
-                        className="project-resource-import-reuse-row"
+                        className={`project-resource-import-reuse-row${
+                          reusing && !isEffective ? ' is-degraded' : ''
+                        }`}
                         key={key}
                       >
                         <span className="project-resource-import-reuse-label">
                           {candidate.kind === 'character' ? '角色' : '动画'}“
                           {candidate.sourceName}” → 已有“{candidate.targetName}”
+                          {reusing && !isEffective ? (
+                            <span className="project-resource-import-reuse-degraded">
+                              （依赖降级，实际复制）
+                            </span>
+                          ) : null}
                         </span>
                         <select
                           aria-label={`${candidate.sourceName} 导入方式`}

@@ -203,6 +203,10 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       reusableDefinitions: z
         .array(ProjectResourceImportReusableDefinitionSchema)
         .optional(),
+      /** Definitions that survived dependency-closure checks and will actually be reused. */
+      effectiveReusedDefinitions: z
+        .array(ProjectResourceImportReusableDefinitionSchema)
+        .optional(),
       reuseDiagnostics: z
         .array(ProjectResourceImportReuseDiagnosticSchema)
         .optional(),

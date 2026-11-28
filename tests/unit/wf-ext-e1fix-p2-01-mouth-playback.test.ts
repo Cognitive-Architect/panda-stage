@@ -234,51 +234,89 @@ describe('P2-01: mouth pose driveMode compatibility', () => {
     expect(plan.reusedCharacters.size).toBe(1);
   });
 
-  it('compares talkingAnimationPlayback fields when present on both sides', () => {
-    // Build a project object directly (bypassing ProjectSchema cross-ref
-    // validation) to test the comparison logic for talkingAnimationPlayback.
+  it('rejects reuse when talkingAnimationPlayback differs (mode change)', () => {
+    // Use a proper import round-trip to get a valid target with importProvenance,
+    // then test that changing the playback on the source breaks compatibility.
     const src = buildCharacterWithMouthPose('mouth-poses');
-    const charId = src.charId;
-
-    const makeCharWithPlayback = (
-      playback: Character['talkingAnimationPlayback'],
-    ): Character => ({
-      ...src.project.characters[0]!,
-      ...(playback ? { talkingAnimationPlayback: playback } : {}),
+    const selections = [{ kind: 'character' as const, id: src.charId }];
+    const closure = collectProjectResourceClosure(src.project, selections);
+    const built = buildImportedProjectCandidate({
+      targetProject: makeBaseProject(),
+      sourceProject: src.project,
+      closure,
+      plannedAssets: planFreshAssets(closure.assets),
+      createId: randomUUID,
+      updatedAtIso: '2026-11-28T01:00:00.000Z',
+      selections,
     });
 
-    const baseProject: Project = {
-      ...src.project,
-      characters: [makeCharWithPlayback({ firstFrame: 0, lastFrame: 0, mode: 'loop' })],
-    };
-    const modifiedProject: Project = {
-      ...src.project,
-      characters: [
-        makeCharWithPlayback({ firstFrame: 0, lastFrame: 0, mode: 'play once' }),
-      ],
-    };
-
-    const selections = [{ kind: 'character' as const, id: charId }];
-    const closure = collectProjectResourceClosure(baseProject, selections);
-
+    // Sanity: identical source/target must be reusable.
     const analysisSame = analyzeProjectResourceReuse({
-      sourceProject: baseProject,
-      targetProject: baseProject,
+      sourceProject: src.project,
+      targetProject: built.project,
       closure,
     });
-    // Same playback → potentially reusable (other checks may still pass)
-    // Different playback → must not be reusable
+    expect(analysisSame.reusableCharacterBySourceId.size).toBe(1);
+
+    // Modify source playback mode → must NOT be reusable.
+    // Use object spread (not ProjectSchema.parse) to avoid cross-ref validation.
+    const modifiedSource: Project = {
+      ...src.project,
+      characters: src.project.characters.map((c) => ({
+        ...c,
+        talkingAnimationPlayback: {
+          firstFrame: 0,
+          lastFrame: 0,
+          mode: 'play once' as const,
+        },
+      })),
+    };
+    const modifiedClosure = collectProjectResourceClosure(modifiedSource, [
+      { kind: 'character', id: src.charId },
+    ]);
     const analysisDiff = analyzeProjectResourceReuse({
-      sourceProject: modifiedProject,
-      targetProject: baseProject,
-      closure,
+      sourceProject: modifiedSource,
+      targetProject: built.project,
+      closure: modifiedClosure,
     });
-    expect(analysisDiff.reusableCharacterBySourceId.size).toBeLessThanOrEqual(
-      analysisSame.reusableCharacterBySourceId.size,
-    );
-    // The key assertion: differing playback must not produce a reusable candidate.
-    if (analysisSame.reusableCharacterBySourceId.size === 1) {
-      expect(analysisDiff.reusableCharacterBySourceId.size).toBe(0);
-    }
+    expect(analysisDiff.reusableCharacterBySourceId.size).toBe(0);
+  });
+
+  it('rejects reuse when talkingAnimationPlayback differs (frame range change)', () => {
+    const src = buildCharacterWithMouthPose('mouth-poses');
+    const selections = [{ kind: 'character' as const, id: src.charId }];
+    const closure = collectProjectResourceClosure(src.project, selections);
+    const built = buildImportedProjectCandidate({
+      targetProject: makeBaseProject(),
+      sourceProject: src.project,
+      closure,
+      plannedAssets: planFreshAssets(closure.assets),
+      createId: randomUUID,
+      updatedAtIso: '2026-11-28T01:00:00.000Z',
+      selections,
+    });
+
+    // Modify source playback frame range → must NOT be reusable.
+    const modifiedSource: Project = {
+      ...src.project,
+      characters: src.project.characters.map((c) => ({
+        ...c,
+        talkingAnimationPlayback: {
+          firstFrame: 5,
+          lastFrame: 10,
+          mode: 'loop' as const,
+          restFrame: 5,
+        },
+      })),
+    };
+    const modifiedClosure = collectProjectResourceClosure(modifiedSource, [
+      { kind: 'character', id: src.charId },
+    ]);
+    const analysisDiff = analyzeProjectResourceReuse({
+      sourceProject: modifiedSource,
+      targetProject: built.project,
+      closure: modifiedClosure,
+    });
+    expect(analysisDiff.reusableCharacterBySourceId.size).toBe(0);
   });
 });

@@ -444,6 +444,7 @@ export class ProjectResourceImportService {
               verifiedAnalysis,
               request.reuseDefinitions,
               closure,
+              current.project,
             );
           }
 
