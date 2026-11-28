@@ -1,3 +1,5 @@
+import { NumericField } from '../../ui/NumericField';
+import './embeddedCameraControls.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { Camera } from 'lucide-react';
 import {
@@ -104,13 +106,14 @@ function defaultAmplitudeForPreset(preset: CameraMotionPresetId): number {
   }
 }
 
-export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft }: {
+export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false }: {
   shot: Shot;
   timeMs: number;
-  throughCamera: boolean;
-  onViewChange: (enabled: boolean) => void;
-  cameraTool: boolean;
-  onToolChange: (enabled: boolean) => void;
+  throughCamera?: boolean;
+  onViewChange?: (enabled: boolean) => void;
+  cameraTool?: boolean;
+  onToolChange?: (enabled: boolean) => void;
+  embedded?: boolean;
   onCurveDraft?: (draft: ShotCameraCurveDraft | null) => void;
 }): React.JSX.Element {
   const [error, setError] = useState('');
@@ -380,6 +383,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   return <details
     className="shot-camera-control"
+    data-embedded={embedded || undefined}
+    open={embedded || undefined}
     data-canvas-interactive-chrome="true"
     onToggle={(event) => setPanelOpen(event.currentTarget.open)}
     onKeyDown={(event) => {
@@ -406,10 +411,10 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
         <ShotAutoFramingControls shot={shot} onEdit={edit} onError={setError} />
       )}
       {hasManualTrack && <>
-        <div className="shot-camera-actions">
-          <Button variant={cameraTool ? 'primary' : 'secondary'} aria-pressed={cameraTool} onClick={() => onToolChange(!cameraTool)}>编辑相机框</Button>
-          <Button variant={throughCamera ? 'primary' : 'secondary'} aria-pressed={throughCamera} onClick={() => onViewChange(!throughCamera)}>相机视角</Button>
-        </div>
+        {!embedded && <div className="shot-camera-actions">
+          <Button variant={cameraTool ? 'primary' : 'secondary'} aria-pressed={cameraTool} onClick={() => onToolChange?.(!cameraTool)}>编辑相机框</Button>
+          <Button variant={throughCamera ? 'primary' : 'secondary'} aria-pressed={throughCamera} onClick={() => onViewChange?.(!throughCamera)}>相机视角</Button>
+        </div>}
         {mode === 'hybrid' && <>
           <div className="shot-camera-actions">
             <Button variant="secondary" disabled={!newOverrideBounds} onClick={() => {
@@ -477,19 +482,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
           {keys.map((entry) => <option key={entry.timeMs} value={entry.timeMs}>{formatTimecode(entry.timeMs)}</option>)}
         </select></label>
         <div className="shot-camera-fields">
-          {poseFields.map(([field, label]) => <label key={field}>{label}
-            <input key={`${time}-${pose[field]}`} type="number" step="any" defaultValue={pose[field]}
-              onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
-              onBlur={(event) => {
-                const value = event.currentTarget.valueAsNumber;
-                if (!Number.isFinite(value) || (field === 'zoom' && value <= 0)) {
-                  event.currentTarget.value = String(pose[field]);
-                  setError(field === 'zoom' ? '倍率必须大于 0。' : '请输入有效数值。');
-                } else if (value !== pose[field]) {
-                  setKey({ [field]: value });
-                }
-              }} />
-          </label>)}
+          {poseFields.map(([field, label]) => <NumericField key={field} label={label} scrubLabel={label}
+            value={String(pose[field])} step={field === 'zoom' ? 0.01 : 1} min={field === 'zoom' ? 0.0001 : undefined}
+            scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentSnapshot()?.revision, shot.id, time])}
+            onPreview={value => {
+              const state = currentSnapshot();
+              if (!state) return;
+              try {
+                onCurveDraft?.({ project: setShotCameraKey(state.project, shot.id, time, { [field]: value }),
+                  projectInstanceId: editorProjectStore.getProjectInstanceId(), revision: state.revision,
+                  shotId: shot.id, keyTimeMs: time, timeMs: time });
+              } catch { onCurveDraft?.(null); }
+            }}
+            onCancel={() => onCurveDraft?.(null)} onCommit={value => setKey({ [field]: value })} />)}
         </div>
         {key && nextKey && inspectedCurve && <div className="shot-camera-curve">
           <label>缓动<select aria-label="相机缓动" value={curveSelectValue} onChange={(event) => {

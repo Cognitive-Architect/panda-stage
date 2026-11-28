@@ -1,5 +1,7 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import { Check, Minus, Plus, RotateCcw } from 'lucide-react';
+import { NumericField } from '../../ui/NumericField';
+import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
+import { useLayoutEffect, useContext, useRef, useState } from 'react';
+import { Check, RotateCcw } from 'lucide-react';
 import {
   CHARACTER_NODE_MOTION_CAPABILITIES,
   CHARACTER_PART_MAX_SCALE,
@@ -20,9 +22,6 @@ import {
 } from '../canvas/characterMotionGesture';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
-// Match the existing compact Layer Transform's 10% / 15° increments.
-const SCALE_STEP_PERCENT = 10;
-const ROTATION_STEP_DEG = 15;
 type Draft = { x: string; y: string; scale: string; rotation: string };
 
 function draftFromValues(values: CharacterMotionValues): Draft {
@@ -51,6 +50,7 @@ export function CharacterPartTransformPanel({
   locked: boolean;
   revision: number;
 }) {
+  const instance = editorProjectStore.getProjectInstanceId();
   const targetId = isCharacterNodeMotionInput(input) ? input.nodeId : input.partId;
   const isCurrent = () =>
     selectionStore.getSelectedLayerId() === input.layerId &&
@@ -82,6 +82,7 @@ export function CharacterPartTransformPanel({
       };
     }
   };
+  const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const [context, setContext] = useState(readContext);
   const draftForContext = (current: typeof context): Draft =>
     draftFromValues(current.values ?? NEUTRAL_CHARACTER_MOTION);
@@ -126,23 +127,32 @@ export function CharacterPartTransformPanel({
       fields.current.clear(); setDraftValue(current); setError('');
     } catch (error) { setError(error instanceof Error ? error.message : '部件编辑失败。'); }
   };
-  const step = (key: 'scale' | 'rotation', direction: -1 | 1) => {
-    const value = draftRef.current[key];
-    if (!value.trim() || !Number.isFinite(Number(value))) { setError('请输入有效的变换数值。'); return; }
-    const next = key === 'scale'
-      ? Math.max(context.minScale * 100, Math.min(context.maxScale * 100, Number(value) + direction * SCALE_STEP_PERCENT))
-      : Number(value) + direction * ROTATION_STEP_DEG;
-    commit({ [key]: String(Number(next.toFixed(8))) });
+  const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey]);
+  const preview = (key: keyof Draft, value: number) => {
+    try {
+      const session = gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);
+      const ratio = value / 100 / session.values['transform.scaleX'];
+      const changes = key === 'scale'
+        ? { 'transform.scaleX': value / 100, 'transform.scaleY': session.values['transform.scaleY'] * ratio }
+        : { [key === 'x' ? 'transform.offsetX' : key === 'y' ? 'transform.offsetY' : 'transform.rotationDeg']: value };
+      setCanvasPreview?.({ project: session.preview(changes), instance, revision, shotId: input.shotId,
+        layerId: input.layerId, timeMs: input.timeMs });
+    } catch (cause) { setError(cause instanceof Error ? cause.message : '部件预览失败。'); }
   };
-  const field = (key: keyof Draft, label: string, fieldDisabled = false) => <input inputMode="decimal" disabled={disabled || fieldDisabled} value={draft[key]} aria-label={label}
-    title={locked ? '请先在角色整体中解锁图层。' : undefined}
-    onFocus={() => { gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent); }}
-    onChange={event => { fields.current.add(key); setDraftValue({ ...draftRef.current, [key]: event.target.value }); }}
-    onBlur={event => { if (!(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[data-character-motion-action]'))) commit(); }}
-    onKeyDown={event => {
-      if (event.key === 'Enter') { event.preventDefault(); commit(); }
-      if (event.key === 'Escape') { event.preventDefault(); fields.current.clear(); gesture.current = null; setDraftValue(draftForContext(context)); setError(context.error); event.currentTarget.blur(); }
-    }} />;
+  const cancel = () => {
+    setCanvasPreview?.(null);
+    gesture.current = null;
+    fields.current.clear();
+    setDraftValue(draftForContext(context));
+  };
+  const field = (key: keyof Draft, label: string, unit: string, fieldDisabled = false) => (
+    <NumericField label={label} scrubLabel={unit} disabled={disabled || fieldDisabled} value={draft[key]} scope={scope}
+      step={1} min={key === 'scale' ? context.minScale * 100 : undefined}
+      max={key === 'scale' ? context.maxScale * 100 : undefined}
+      onTextChange={text => { fields.current.add(key); setDraftValue({ ...draftRef.current, [key]: text }); }}
+      onPreview={value => preview(key, value)} onCancel={cancel}
+      onCommit={value => { setCanvasPreview?.(null); commit({ [key]: String(value) }); }} />
+  );
   const actionPointerDown = (event: React.PointerEvent) => event.preventDefault();
   return <section className="layer-transform-panel character-part-transform" data-compact="true" data-testid="character-part-transform-panel" data-part-id={targetId}>
     <form onSubmit={event => { event.preventDefault(); commit(); }} onBlur={event => {
@@ -150,19 +160,15 @@ export function CharacterPartTransformPanel({
     }}>
       <div className="layer-transform-control-row layer-transform-position-row">
         <span className="layer-transform-control-label">位置</span>
-        <label>X{field('x', '位置 X', !capabilities.position)}</label><label>Y{field('y', '位置 Y', !capabilities.position)}</label>
+        {field('x', '位置 X', 'X', !capabilities.position)}{field('y', '位置 Y', 'Y', !capabilities.position)}
       </div>
       {([
-        ['scale', '缩放', '缩放 %', '%', '缩小缩放', '放大缩放', !capabilities.uniformScale],
-        ['rotation', '旋转', '旋转 °', '°', '减少旋转角度', '增加旋转角度', !capabilities.rotation],
-      ] as const).map(([key, label, fieldLabel, unit, decrease, increase, rowDisabled]) =>
+        ['scale', '缩放', '缩放 %', '%', !capabilities.uniformScale],
+        ['rotation', '旋转', '旋转 °', '°', !capabilities.rotation],
+      ] as const).map(([key, label, fieldLabel, unit, rowDisabled]) =>
         <div key={key} className="layer-transform-control-row layer-transform-stepper-row">
           <span className="layer-transform-control-label">{label}</span>
-          <div className="layer-transform-stepper" role="group" aria-label={label}>
-            <button type="button" data-character-motion-action disabled={disabled || rowDisabled} aria-label={decrease} onPointerDown={actionPointerDown} onClick={() => step(key, -1)}><DecorativeIcon icon={Minus} /></button>
-            <label className="layer-transform-stepper-value">{field(key, fieldLabel, rowDisabled)}<span aria-hidden="true">{unit}</span></label>
-            <button type="button" data-character-motion-action disabled={disabled || rowDisabled} aria-label={increase} onPointerDown={actionPointerDown} onClick={() => step(key, 1)}><DecorativeIcon icon={Plus} /></button>
-          </div>
+          {field(key, fieldLabel, unit, rowDisabled)}
         </div>)}
       <div className="layer-transform-action-row" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', borderTop: 0, paddingTop: 0 }}>
         <Button type="button" data-character-motion-action variant="secondary" disabled={disabled} onPointerDown={actionPointerDown} onClick={() => commit({}, true)}>

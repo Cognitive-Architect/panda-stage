@@ -264,7 +264,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
   try {
     const input = element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
     await act(async () => { input.focus(); props(input).onChange!({ target: { value: '125' } }); });
-    await act(async () => props(input).onKeyDown!({ key: 'Enter', preventDefault() {} }));
+    await act(async () => props(input).onKeyDown!({ key: 'Enter', currentTarget: input, preventDefault() {} }));
     const authored = editorProjectStore.getSnapshot()!.project;
     const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip!;
     expect(clip.tracks.map(t => t.property)).toEqual(['transform.scaleX', 'transform.scaleY']);
@@ -285,7 +285,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip).toEqual(clip);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
-it.each([true, false])('commits steppers, Apply and Reset once through the same facade (autoKey=%s)', async autoKey => {
+it.each([true, false])('commits numeric steps, Apply and Reset once through the same facade (autoKey=%s)', async autoKey => {
   const { data, element, root } = await mount('graphic', autoKey);
   const panel = () => element.querySelector('[data-testid="character-part-transform-panel"]')!;
   const button = (label: string) => [...panel().querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label || b.getAttribute('aria-label') === label)!;
@@ -296,15 +296,15 @@ it.each([true, false])('commits steppers, Apply and Reset once through the same 
     expect(element.querySelectorAll('summary').item(0).textContent).toBe('动作');
     const x = input('位置 X');
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '12' } }); });
-    const scaleUp = button('放大缩放');
-    await act(async () => { props(x).onBlur!({ relatedTarget: scaleUp }); scaleUp.click(); });
+    const step = async (field: HTMLInputElement, key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
+    await step(input('缩放 %'), 'ArrowUp');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     expect(input('位置 X')).toBe(x); // Field commits retain keyboard focus across revisions.
-    expect(input('缩放 %').value).toBe('110');
-    await act(async () => button('增加旋转角度').click());
+    expect(input('缩放 %').value).toBe('101');
+    await step(input('旋转 °'), 'ArrowUp');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
-    expect(input('旋转 °').value).toBe('15');
-    await act(async () => button('缩小缩放').click());
+    expect(input('旋转 °').value).toBe('1');
+    await step(input('缩放 %'), 'ArrowDown');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(3);
     expect(input('缩放 %').value).toBe('100');
     const y = input('位置 Y');
@@ -326,7 +326,7 @@ it.each([true, false])('commits steppers, Apply and Reset once through the same 
     expect(panel().textContent).not.toMatch(/水平翻转|不透明度|离开输入框|位置为相对/);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
-it('submits a field on blur and clamps scale steppers without duplicate or out-of-range commands', async () => {
+it('submits a field on blur and clamps numeric scale steps without duplicate or out-of-range commands', async () => {
   const { element, root } = await mount('image', true);
   const scale = () => element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
   const change = async (value: string) => {
@@ -336,12 +336,12 @@ it('submits a field on blur and clamps scale steppers without duplicate or out-o
   try {
     await change('5');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
-    await act(async () => element.querySelector<HTMLButtonElement>('[aria-label="缩小缩放"]')!.click());
+    await act(async () => scale().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
     expect(scale().value).toBe('5');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     await change('2000');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
-    await act(async () => element.querySelector<HTMLButtonElement>('[aria-label="放大缩放"]')!.click());
+    await act(async () => scale().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })));
     expect(scale().value).toBe('2000');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
   } finally { await act(async () => root.unmount()); element.remove(); }

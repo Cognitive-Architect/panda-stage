@@ -11,6 +11,7 @@ interface NumericFieldProps {
   disabled?: boolean;
   scope: string;
   testId?: string;
+  id?: string;
   onTextChange?: (text: string) => void;
   onPreview?: (value: number) => void;
   onCommit: (value: number) => void;
@@ -29,7 +30,7 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
   return event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
 }
 
-export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId,
+export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id,
   onTextChange, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
@@ -117,13 +118,13 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
     </button>
-    <input aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+    <input id={id} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       value={scrubValue !== null ? String(scrubValue) : text ?? value}
       onFocus={event => { inputStart.current = value; event.currentTarget.select(); }}
       onChange={event => {
         pendingText.current = true;
-        if (onTextChange) onTextChange(event.currentTarget.value);
-        else setText(event.currentTarget.value);
+        if (onTextChange) onTextChange(event.target.value);
+        else setText(event.target.value);
       }}
       onBlur={event => { if (!onTextChange) commitText(event.currentTarget.value); }}
       onKeyDown={event => {

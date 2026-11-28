@@ -18,14 +18,14 @@ fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
-const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService } = require(path.join(root, 'dist-electron/domain/index.js'));
+const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r04-inspector', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -35,6 +35,16 @@ let project = ProjectSchema.parse({
     sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
   })),
 });
+if (phase === 'r04-inspector') {
+  const shotId = project.shots[0].id;
+  project = setShotCameraMode(project, shotId, 'manual');
+  project = setShotCameraKey(project, shotId, 0, { zoom: 1 });
+  project = setShotCameraKey(project, shotId, 1000, { zoom: 1.5 });
+  const standalone = { ...project.shots[0].audioClips[0], id: '95200000-0000-4000-8000-000000000001',
+    role: 'sfx', name: 'Inspector cue', startMs: 0, endMs: 600, offsetMs: 0, volume: 1 };
+  project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
+    ? { ...shot, audioClips: [...shot.audioClips, standalone] } : shot) });
+}
 if (phase === 'commands') {
   const shots = new ShotService();
   project = shots.duplicate(project, project.shots[0].id);
@@ -320,6 +330,48 @@ async function run() {
   assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
+
+  if (phase === 'r04-inspector') {
+    const selection = '[data-testid="layer-list-row-' + pandaLayerId + '"] .workbench-layer-name';
+    const camera = '[data-testid="right-inspector"] .shot-camera-control[data-embedded]';
+    const audio = '[data-testid="standalone-audio-clip"][data-role="sfx"]';
+    const undoCount = n => waitFor(count => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(count), n);
+    const type = async (sel, value) => {
+      await click(sel);
+      await js(selector => document.querySelector(selector).select(), sel);
+      await win.webContents.insertText(value);
+      await pressKey('Enter');
+    };
+    await click(selection);
+    const before = await editingState();
+    await click('[data-testid="right-inspector-parent-section"] summary');
+    await waitFor(() => document.querySelector('[data-testid="right-inspector-parent-section"]').open);
+    assert.deepEqual(await editingState(), before);
+    const cameraMarker = '[data-testid="shot-camera-key"][data-key-time="0"]';
+    await click(cameraMarker);
+    await waitFor(sel => !!document.querySelector(sel), camera);
+    const zoom = camera + ' input[aria-label="倍率"]';
+    await type(zoom, '1.25');
+    await undoCount(1);
+    await waitFor(() => Number(JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.cameraView).zoom) === 1.25);
+    await click(audio);
+    await waitFor(() => Boolean(document.querySelector('[data-testid="standalone-audio-inspector"]')));
+    await type('[aria-label="音频起始帧"]', '6');
+    await undoCount(2);
+    await type('[aria-label="音频音量百分比"]', '75');
+    await undoCount(3);
+    await click('[aria-label="撤销"]');
+    await undoCount(2);
+    assert.equal(await js(() => document.querySelector('[aria-label="音频音量百分比"]').value), '100');
+    await click('[aria-label="重做"]');
+    await undoCount(3);
+    assert.equal(await js(() => document.querySelector('[aria-label="音频音量百分比"]').value), '75');
+    await click(selection);
+    assert.equal(await js(sel => Boolean(document.querySelector(sel)), camera), false);
+    assert.equal(await js(() => Boolean(document.querySelector('[data-testid="standalone-audio-inspector"]'))), false);
+    console.log('R04-B layer grouping and explicit camera and standalone audio selection with formal history passed');
+    return;
+  }
 
   if (phase === 'r04-numeric') {
     const row = '[data-testid="layer-list-row-' + pandaLayerId + '"] .workbench-layer-name';

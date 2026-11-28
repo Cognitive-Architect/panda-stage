@@ -464,7 +464,8 @@ export function CanvasStage({
     null;
   const effectiveCameraShot =
     effectiveCameraProject?.shots.find(({ id }) => id === currentShotId) ?? shot;
-  const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? timelineUi.currentTimeMs;
+  const propertyCameraTime = activePropertyPreview && propertyPreview?.layerId === null ? propertyPreview.previewTimeMs : undefined;
+  const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
   const cameraTool = !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
   const shotCameraPlan = useMemo(

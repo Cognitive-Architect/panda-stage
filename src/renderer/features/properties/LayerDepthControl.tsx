@@ -1,3 +1,4 @@
+import { NumericField } from '../../ui/NumericField';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyScopedLayerDepthEdit,
@@ -230,7 +231,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
               width: '2px',
               height: '12px',
               transform: 'translate(-50%, -50%)',
-              background: 'var(--ui-color-selected-border, #7fc794)',
+              background: 'var(--ui-color-selected-border)',
               pointerEvents: 'none',
               opacity: 0.85,
             }}
@@ -260,45 +261,16 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-        <input
-          id={`layer-depth-input-${layer.id}`}
-          type="number"
-          aria-label="图层深度"
-          key={`${snapshot.revision}:${currentTimeMs}:${activePreview ? `draft:${formattedEffectiveDepth}` : String(inputDefaultValue)}`}
-          min={LAYER_DEPTH_MIN}
-          max={LAYER_DEPTH_MAX}
-          step="any"
-          defaultValue={inputDefaultValue}
-          placeholder={String(formattedEffectiveDepth)}
-          disabled={!editable}
-          style={{ width: '96px' }}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') event.currentTarget.blur();
-            if (event.key === 'Escape') {
-              event.currentTarget.value = String(inputDefaultValue);
-              event.currentTarget.blur();
-            }
-          }}
-          onBlur={(event) => {
-            const input = event.currentTarget;
-            if (input.value === String(inputDefaultValue)) return;
-            if (!isContextCurrent()) return;
+        <NumericField id={`layer-depth-input-${layer.id}`} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue === '' ? formattedEffectiveDepth : inputDefaultValue)}
+          step={0.01} min={LAYER_DEPTH_MIN} max={LAYER_DEPTH_MAX} disabled={!editable}
+          scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id, snapshot.revision, currentTimeMs])}
+          onPreview={value => beginSliderPreview()?.setDepth(value)} onCancel={cancelSliderPreview}
+          onCommit={value => {
             try {
-              const depth = input.value === '' ? undefined : input.valueAsNumber;
-              if (
-                !input.validity.valid ||
-                (hasKeys && depth === undefined) ||
-                (depthSource.kind === 'dynamic-preserve' && !depthSource.parentLayerId && depth === undefined)
-              ) {
-                throw new Error('请输入范围内的深度数值。');
-              }
-              commitDepth(depth);
-            } catch (cause) {
-              input.value = String(inputDefaultValue);
-              setError(cause instanceof Error ? cause.message : '无法设置图层深度。');
-            }
-          }}
-        />
+              cancelSliderPreview();
+              commitDepth(value);
+            } catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
+          }} />
         {isInheriting && editable ? (
           <button
             type="button"

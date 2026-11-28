@@ -1,5 +1,12 @@
+import { ShotCameraControls } from '../features/canvas/ShotCameraControls';
+import type { ShotCameraCurveDraft } from '../features/canvas/ShotCameraCurveDraft';
+import { SetCanvasPropertyPreviewContext } from '../features/properties/CanvasPropertyPreview';
+import { StandaloneAudioInspector } from '../features/properties/StandaloneAudioInspector';
+import { audioClipSelectionStore } from '../stores/audioClipSelectionStore';
 import {
   useEffect,
+  useContext,
+  useCallback,
   useRef,
   useState,
   useSyncExternalStore,
@@ -36,7 +43,7 @@ import {
   type CharacterNodeId,
 } from '../features/characters/characterView';
 import { VisibleBoundsThumbnail } from '../features/characters/VisibleBoundsThumbnail';
-import { useTimelineUi } from '../features/timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
 import { FlaGraphicInspectorPreview } from '../features/properties/FlaGraphicInspectorPreview';
 import { GraphicFrameAtTimeControl } from '../features/properties/GraphicFrameAtTimeControl';
 import { FlaGraphicStructureTree } from '../features/properties/FlaGraphicStructureTree';
@@ -427,6 +434,18 @@ export function RightInspector({
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueId,
   );
+  const selectedAudioClipId = useSyncExternalStore(audioClipSelectionStore.subscribe, audioClipSelectionStore.getSelectedAudioClipId);
+  const selectedCameraOverrideId = useSyncExternalStore(shotStore.subscribe, shotStore.getSelectedCameraOverrideId);
+  const selectedCameraKeyTime = useSyncExternalStore(shotStore.subscribe, shotStore.getSelectedCameraKeyTimeMs);
+  const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
+  const previewCamera = useCallback((draft: ShotCameraCurveDraft | null) => {
+    setCanvasPreview?.(draft ? { project: draft.project, instance: draft.projectInstanceId,
+      revision: draft.revision, shotId: draft.shotId, layerId: null,
+      timeMs: timelineUiStore.getSnapshot().currentTimeMs, previewTimeMs: draft.timeMs } : null);
+  }, [setCanvasPreview]);
+  useEffect(() => {
+    if (selectedLayerId || selectedDialogueId || selectedAudioClipId) shotStore.selectCameraKey(null);
+  }, [selectedLayerId, selectedDialogueId, selectedAudioClipId]);
   const landscapePresentation = shellMode === 'landscape';
   const selectedNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedPartId = adaptivePartIdForNodeId(selectedNodeId);
@@ -673,6 +692,9 @@ export function RightInspector({
     </section>
   );
 
+  const effectsControl = snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
+        <LayerEffectsPreviewControl key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
+          snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} /> : null;
   const parentControl = snapshot && currentShot && selection.layer ? (
     <div id="layer-parent-control-anchor">
       <LayerParentControl
@@ -807,9 +829,7 @@ export function RightInspector({
         <BatchLayerControls key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id}
           snapshot={snapshot} shotId={currentShot.id} layers={currentShot.layers
             .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} /> : null}
-      {snapshot && currentShot && selection.layer && selection.layer.id !== currentShot.backgroundLayerId ?
-        <LayerEffectsPreviewControl key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shotId={currentShot.id} layer={selection.layer} /> : null}
+      {!compactPresentation ? effectsControl : null}
       {landscapeEmptyState ? null : (
         showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
           <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
@@ -827,7 +847,12 @@ export function RightInspector({
           {!portraitEmptyState && compactPresentation ? (
             <PortraitPropertiesSections
               backgroundLayerSelected={selection.state === 'background'}
-              parentControl={parentControl}
+              effectsControl={effectsControl}
+              parentControl={parentControl && <>
+                {parentControl}
+                {snapshot && currentShot && selection.layer && <LayerDepthControl
+                  key={currentShot.id + ':' + selection.layer.id} layer={selection.layer} shot={currentShot} snapshot={snapshot} />}
+              </>}
               layerListDocked={layerListDocked}
               presentation={landscapePresentation ? 'landscape' : 'portrait'}
             />
@@ -876,6 +901,7 @@ export function RightInspector({
   // A selected dialogue takes over the single inspector surface; the
   // layer/background body is shown otherwise. The two selections are mutually
   // exclusive (selecting one clears the other), so at most one is active.
+  const audioClip = currentShot?.audioClips.find(clip => clip.id === selectedAudioClipId && (clip.role === 'bgm' || clip.role === 'sfx'));
   const inspectorContent = dialogueMode ? (
     <>
       {landscapePresentation ? inspectorHeading : null}
@@ -890,9 +916,18 @@ export function RightInspector({
         }
       />
     </>
-  ) : (
-    inspectorBody
-  );
+  ) : audioClip && snapshot && currentShot ? (
+    <>
+      {inspectorHeading}
+      <StandaloneAudioInspector key={currentShot.id + ':' + audioClip.id} clip={audioClip} snapshot={snapshot} shotId={currentShot.id}
+        title={snapshot.project.assets.find(asset => asset.id === audioClip.assetId)?.name ?? audioClip.name} />
+    </>
+  ) : currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId) ? (
+    <>
+      {inspectorHeading}
+      <ShotCameraControls embedded key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+    </>
+  ) : inspectorBody;
 
   if (embedded) {
     return (

@@ -1,3 +1,6 @@
+import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
+import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Plus } from 'lucide-react';
 import {
@@ -152,6 +155,8 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
       return;
     }
     if (!active.moved) {
+      clearOtherSelections();
+      shotStore.selectCameraKey(null);
       shotStore.selectCameraOverride(override.id);
       timelineUiStore.seek(override.startMs, shot.durationMs);
       return;
@@ -173,6 +178,17 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
       commit((project) => updateShotCameraOverride(project, shot.id, override.id, { endMs: target.endMs }), '调整相机接管段');
     }
   }
+
+  const clearOtherSelections = () => {
+    selectionStore.clear();
+    dialogueSelectionStore.clear();
+    audioClipSelectionStore.clear();
+  };
+  const chooseCameraKey = (timeMs: number) => {
+    if (layerId) return;
+    clearOtherSelections();
+    shotStore.selectCameraKey(timeMs);
+  };
 
   return (
     <div className="timeline-lane timeline-position-lane" data-testid={testId + "-lane"} role="group" aria-label={label}>
@@ -283,7 +299,10 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
               aria-label={`${label}关键帧 ${formatTimecode(key.timeMs)}`}
               onClick={(event) => {
                 event.stopPropagation();
-                if (event.detail === 0) timelineUiStore.seek(key.timeMs, shot.durationMs);
+                if (event.detail === 0) {
+                  timelineUiStore.seek(key.timeMs, shot.durationMs);
+                  chooseCameraKey(key.timeMs);
+                }
               }}
               onPointerDown={(event) => {
                 event.stopPropagation();
@@ -306,6 +325,7 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
                 if (active.snapshot !== snapshot || editorProjectStore.getSnapshot() !== snapshot) return;
                 commit((project) => layerId ? moveLayerDepthKey(project, shot.id, layerId, key.timeMs, target) : moveShotCameraKey(project, shot.id, key.timeMs, target), `移动${label}关键帧`);
                 timelineUiStore.seek(target, shot.durationMs);
+                chooseCameraKey(target);
               }}
               onLostPointerCapture={() => { drag.current = null; setDraft(null); }}
               onKeyDown={(event) => {

@@ -6,7 +6,8 @@ export interface CanvasPropertyPreview {
   instance: number | null;
   revision: number;
   shotId: string;
-  layerId: string;
+  layerId: string | null;
+  previewTimeMs?: number;
   timeMs: number;
 }
 

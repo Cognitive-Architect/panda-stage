@@ -50,7 +50,7 @@ describe('Issue #373 Cloud Touch landscape selected-object inspector', () => {
       /right-inspector-appearance-section[\s\S]*?<summary>外观<\/summary>[\s\S]*?<LayerBackgroundControl/u,
     );
     expect(sections).toMatch(
-      /right-inspector-layer-section[\s\S]*?<summary>图层<\/summary>[\s\S]*?<LayerOrderControls/u,
+      /right-inspector-layer-section[\s\S]*?<summary>[\s\S]*?图层操作[\s\S]*?<LayerOrderControls/u,
     );
     expect(transform).toContain("numericField('scale', '缩放百分比'");
     expect(transform).toContain("numericField('rotationDeg', '旋转角度'");
