@@ -1,3 +1,4 @@
+import { CanvasPropertyPreviewProvider } from '../features/properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext, LayerEffectPreviewDispatch, type LayerEffectPreview } from '../stage/LayerEffectPreview';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import {
@@ -2912,6 +2913,7 @@ export function EditorShell({
               task={exportTask}
             />
           </div>
+          <CanvasPropertyPreviewProvider>
           <PendingDialoguePlacementProvider desktopWorkbench>
             <GraphicFrameTargetProvider>
               <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || undefined}>
@@ -3033,6 +3035,7 @@ export function EditorShell({
               </div>
             </GraphicFrameTargetProvider>
           </PendingDialoguePlacementProvider>
+          </CanvasPropertyPreviewProvider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               autoPlay

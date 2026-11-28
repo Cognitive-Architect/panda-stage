@@ -1,3 +1,4 @@
+import { CanvasPropertyPreviewContext } from '../properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
 import {
@@ -410,6 +411,7 @@ export function CanvasStage({
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
   const depthPreview = useDepthPreview();
+  const propertyPreview = useContext(CanvasPropertyPreviewContext);
   const layerNodeRefs = useRef(
     new Map<string, React.RefObject<Konva.Group | null>>(),
   );
@@ -450,9 +452,14 @@ export function CanvasStage({
     depthPreview.timeMs === timelineUi.currentTimeMs
     ? depthPreview
     : null;
+  const activePropertyPreview = !armAssembly && propertyPreview &&
+    propertyPreview.instance === projectInstanceId && propertyPreview.revision === snapshot?.revision &&
+    propertyPreview.shotId === currentShotId && propertyPreview.layerId === selectedLayerId &&
+    propertyPreview.timeMs === timelineUi.currentTimeMs ? propertyPreview.project : null;
   const effectiveCameraProject =
     activeCameraCurveDraft?.project ??
     activeDepthPreview?.previewProject ??
+    activePropertyPreview ??
     snapshot?.project ??
     null;
   const effectiveCameraShot =
@@ -486,6 +493,7 @@ export function CanvasStage({
     activeDepthPreview?.previewProject ??
     activeCameraCurveDraft?.project ??
     activeCurveDraft?.project ??
+    activePropertyPreview ??
     snapshot?.project ??
     null;
   const effectivePreviewShot =
@@ -838,7 +846,7 @@ export function CanvasStage({
     exitOrPopFlaGraphicScope();
   }, [exitOrPopFlaGraphicScope, flaGraphicEditActive]);
   const activeOpacityPreview =
-    !cameraViewActive && opacityPreview &&
+    !armAssembly && opacityPreview &&
     snapshot &&
     shot &&
     opacityPreview.projectInstanceId ===

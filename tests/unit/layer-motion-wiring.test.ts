@@ -389,11 +389,11 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     const rotInput = container.querySelector<HTMLInputElement>(
       '[data-testid="layer-transform-rotation"] input',
     )!;
-    const scalePlus = container.querySelector<HTMLButtonElement>('button[aria-label="放大缩放"]')!;
+    const scaleInput = container.querySelector<HTMLInputElement>('[aria-label="缩放百分比"]')!;
 
     await setInputAndSubmit(form, xInput, '660');
     await setInputAndSubmit(form, rotInput, '45');
-    await act(async () => scalePlus.click());
+    await setInputAndSubmit(form, scaleInput, '110');
 
     const afterKeyedProject = editorProjectStore.getSnapshot()!.project;
     const afterLayer = afterKeyedProject.shots[0]!.layers.find((l) => l.id === graphicLayerId)!;

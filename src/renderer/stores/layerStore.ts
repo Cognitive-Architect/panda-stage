@@ -380,21 +380,32 @@ export class LayerStore {
     return next;
   }
 
+  previewTransform(layerId: string, input: LayerTransformInput): Project {
+    const { project, shotId } = this.context();
+    return this.service.updateTransform(project, shotId, layerId, input);
+  }
+
   updateTransform(
     layerId: string,
     input: LayerTransformInput,
   ): Project {
-    const { project, shotId } = this.context();
-    const next = this.service.updateTransform(
-      project,
-      shotId,
-      layerId,
-      input,
-    );
+    const { project } = this.context();
+    const next = this.previewTransform(layerId, input);
     if (next !== project) {
       this.editorStore.updateProject(next, 'Transform layer');
     }
     return next;
+  }
+
+  previewMotionTransform(
+    layerId: string, timeMs: number, autoKey: boolean, patch: LayerDisplayTransformPatch,
+    appearance?: Partial<Pick<Layer, 'opacity' | 'flipX'>>,
+  ): Project {
+    const { project, shotId } = this.context();
+    const transformed = Object.keys(patch).length === 0 ? project : this.motionService.applyTransform(
+      project, { shotId, layerId, timeMs, autoKey }, patch,
+    );
+    return appearance ? this.service.updateLayerAppearance(transformed, shotId, layerId, appearance) : transformed;
   }
 
   applyMotionTransform(
@@ -404,13 +415,8 @@ export class LayerStore {
     patch: LayerDisplayTransformPatch,
     appearance?: Partial<Pick<Layer, 'opacity' | 'flipX'>>,
   ): Project {
-    const { project, shotId } = this.context();
-    const nextTransform = Object.keys(patch).length === 0 ? project : this.motionService.applyTransform(
-      project,
-      { shotId, layerId, timeMs, autoKey },
-      patch,
-    );
-    const next = appearance ? this.service.updateLayerAppearance(nextTransform, shotId, layerId, appearance) : nextTransform;
+    const { project } = this.context();
+    const next = this.previewMotionTransform(layerId, timeMs, autoKey, patch, appearance);
     if (next !== project) {
       this.editorStore.updateProject(
         next,

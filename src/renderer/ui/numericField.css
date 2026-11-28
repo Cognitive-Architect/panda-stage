@@ -1,0 +1,36 @@
+.ui-numeric-field {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  min-width: 0;
+  align-items: center;
+  border: 1px solid var(--ui-color-separator);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-panel);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-numeric-field > button {
+  align-self: stretch;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-color-text-secondary);
+  cursor: ew-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.ui-numeric-field > button:hover:enabled { color: var(--ui-color-action-primary); }
+.ui-numeric-field > button:disabled { cursor: default; }
+
+.ui-numeric-field > input {
+  min-width: 0;
+  width: 100%;
+  padding: 4px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--ui-color-text-primary);
+  font-variant-numeric: inherit;
+}
+
+.ui-numeric-field:focus-within { border-color: var(--ui-color-focus-ring); }

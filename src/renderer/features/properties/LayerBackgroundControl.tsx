@@ -1,3 +1,4 @@
+import { NumericField } from '../../ui/NumericField';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   resolveBackgroundSourceDimensions,
@@ -64,7 +65,7 @@ export function LayerOpacityControl({
   controller: LayerTransformController;
 }): React.JSX.Element {
   const opacityPercent = formatOpacityPercent(Number(controller.draft.opacity));
-  const displayValue = opacityPercent ? `${opacityPercent}%` : '—';
+  const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection;
   return (
     <div className="layer-opacity-control" data-testid="layer-opacity-control">
       <div className="layer-opacity-label-row">
@@ -74,23 +75,15 @@ export function LayerOpacityControl({
             <span>不透明度</span>
           </span>
         </label>
-        <output
-          aria-live="polite"
-          className="layer-opacity-value"
-          data-testid="layer-opacity-value"
-          htmlFor="layer-opacity-range"
-        >
-          {displayValue}
-        </output>
+        <NumericField label="不透明度百分比" scrubLabel="%" value={opacityPercent} step={1} min={0} max={100}
+          disabled={disabled} scope={controller.numericScope ?? ''} testId="layer-opacity-value"
+          onPreview={value => controller.previewNumeric?.('opacity', value)}
+          onCommit={value => controller.commitNumeric?.('opacity', value)} onCancel={controller.cancelNumeric} />
       </div>
       <input
         aria-label="不透明度"
         data-testid="layer-opacity-range"
-        disabled={
-          !controller.layer ||
-          controller.layer.locked ||
-          controller.temporalInspection
-        }
+        disabled={disabled}
         id="layer-opacity-range"
         max="100"
         min="0"
@@ -98,7 +91,10 @@ export function LayerOpacityControl({
           controller.updateOpacityPercentDraft(event.target.value)
         }
         onKeyDown={(event) => {
-          if (isOpacitySliderKey(event.key)) {
+          if (event.key === 'Escape') {
+            event.stopPropagation();
+            controller.cancelOpacityPreview();
+          } else if (isOpacitySliderKey(event.key)) {
             controller.beginOpacityPreview('keyboard');
           }
         }}

@@ -20,12 +20,12 @@ app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -320,6 +320,59 @@ async function run() {
   assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
+
+  if (phase === 'r04-numeric') {
+    const row = '[data-testid="layer-list-row-' + pandaLayerId + '"] .workbench-layer-name';
+    const bounds = '[data-testid="layer-transform-x"]';
+    const xControl = '[aria-label="X（中心）拖动调值"]';
+    const layer = (data = 'layerJson') => js((id, key) => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset[key]).find(item => item.id === id), pandaLayerId, data);
+    const undoCount = n => waitFor(count => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(count), n);
+    await click(row);
+    await waitFor(selector => Boolean(document.querySelector(selector)), bounds);
+    const original = await layer();
+    const before = await editingState();
+    const start = await pointInside(xControl);
+    await drag(start.x, start.y, start.x + 36, start.y, async () => {
+      assert.equal((await layer()).x, original.x);
+      assert.equal((await layer('evaluatedLayerJson')).x, original.x + 18);
+      assert.deepEqual(await editingState(), before);
+    });
+    await undoCount(1);
+    assert.equal((await layer()).x, original.x + 18);
+    await click('[aria-label="撤销"]');
+    await undoCount(0);
+    assert.equal((await layer()).x, original.x);
+    await click('[aria-label="重做"]');
+    await undoCount(1);
+    assert.equal((await layer()).x, original.x + 18);
+    const retained = await editingState();
+    await drag(start.x, start.y, start.x + 28, start.y, async () => {
+      assert.notEqual((await layer('evaluatedLayerJson')).x, (await layer()).x);
+      await pressKey('Escape');
+      assert.equal((await layer('evaluatedLayerJson')).x, (await layer()).x);
+    });
+    assert.deepEqual(await editingState(), retained);
+    await click('[aria-label="旋转角度"]');
+    await win.webContents.insertText('30');
+    await waitFor(() => document.querySelector('[aria-label="旋转角度"]').value === '30');
+    await pressKey('Enter');
+    await undoCount(2);
+    assert.equal((await layer()).rotationDeg, 30);
+    await click('[data-testid="right-inspector-appearance-section"] summary');
+    await waitFor(() => document.querySelector('[data-testid="right-inspector-appearance-section"]').open);
+    const opacity = await pointInside('[aria-label="不透明度百分比拖动调值"]');
+    await drag(opacity.x, opacity.y, opacity.x - 30, opacity.y, async () => {
+      assert.equal((await layer()).opacity, 1);
+      assert.equal(await js(id => {
+        const stage = window.Konva.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+        return stage.findOne(candidate => candidate.id() === 'canvas-layer-' + id).opacity();
+      }, pandaLayerId), .85);
+    });
+    await undoCount(3);
+    assert.equal((await layer()).opacity, .85);
+    console.log('R04-A numeric scrub, displayed preview, undo/redo, Escape, text input and opacity verified');
+    return;
+  }
 
   if (phase === 'r03-toolbar-regression') {
     const toolbar = '[data-testid="canvas-object-toolbar"]';
