@@ -20,7 +20,7 @@ app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
@@ -42,7 +42,7 @@ if (phase === 'commands') {
 }
 let curveLayerId;
 let curveFrameSvg;
-if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar'].includes(phase)) {
+if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression'].includes(phase)) {
   const animationId = '91000000-0000-4000-8000-000000001429';
   const frameId = '92000000-0000-4000-8000-000000001429';
   const size = { width: 160, height: 120 };
@@ -57,6 +57,10 @@ if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolb
       id: animationId, name: 'R01 curve fixture', kind: 'fla-graphic', durationMs,
       source: { basename: 'r01.fla', sha256, renderTargetId: 'r01', targetKind: 'graphic-symbol', targetName: 'r01', startFrameIndex: 0, endFrameIndex: 0, sourceFps: 24, canvas: size, anchor: origin, documentCanvas: { width: 1920, height: 1080 } },
       frames: [{ ordinal: 0, sourceFrameIndex: 0, assetId: frameId, sha256, sourceViewport: { ...origin, ...size }, offset: origin, startMs: 0, durationMs, createdBySequenceImport: false }],
+      ...(phase === 'r03-toolbar-regression' ? { structure: { version: 1, frames: [{ ordinal: 0, layers: [{
+        name: 'Content', nodes: [{ id: 'bitmap-1', type: 'bitmap', drawOrder: 0, bitmapRef: 'content', assetId: frameId,
+          localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } }],
+      }] }] } } : {}),
     }],
   });
   if (phase !== 'r02-regression') {
@@ -316,6 +320,152 @@ async function run() {
   assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
+
+  if (phase === 'r03-toolbar-regression') {
+    const toolbar = '[data-testid="canvas-object-toolbar"]';
+    const geometry = '[data-testid="canvas-selection-geometry"]';
+    const vp = '[data-testid="project-canvas-viewport"]';
+    const fit = '[data-testid="canvas-mode-fit"]';
+    const actual = '[data-testid="canvas-mode-actual"]';
+    const alternate = '60000000-0000-4000-8000-000000000003';
+    const select = id => click('[data-testid="layer-list-row-' + id + '"] .workbench-layer-name');
+    const target = id => waitFor((selector, layerId) => document.querySelector(selector)?.dataset.layerId === layerId, toolbar, id);
+    const observe = [fit, actual, '[aria-label="镜头相机"]', '.shot-camera-control[open] .shot-camera-panel'];
+    const bounds = () => js((g, v) => {
+      const viewport = document.querySelector(v);
+      const rect = viewport.getBoundingClientRect();
+      const data = document.querySelector(g);
+      return { rect: rect.toJSON(), box: JSON.parse(data.dataset.bounds) };
+    }, geometry, vp);
+    const edge = async (horizontal, vertical) => {
+      const { rect, box } = await bounds();
+      const x = Math.round(rect.left + rect.width * .48);
+      const y = Math.round(rect.top + rect.height * .43);
+      const left = horizontal === 'left' ? 6 : rect.width - box.width / 2;
+      const top = vertical === 'bottom' ? rect.height + 10 : -box.height / 2;
+      const to = { x: Math.round(x + left - box.x), y: Math.round(y + top - box.y) };
+      const web = win.webContents;
+      web.sendInputEvent({ type: 'mouseMove', x, y });
+      web.sendInputEvent({ type: 'mouseDown', x, y, button: 'middle', clickCount: 1 });
+      await waitFor(sel => document.querySelector(sel)?.dataset.panActive === 'true', vp);
+      web.sendInputEvent({ type: 'mouseMove', ...to, button: 'middle', modifiers: ['middleButtonDown'] });
+      web.sendInputEvent({ type: 'mouseUp', ...to, button: 'middle', clickCount: 1 });
+      await waitFor(sel => document.querySelector(sel)?.dataset.panActive === 'false', vp);
+      await waitFor((g, left, top) => {
+        const current = JSON.parse(document.querySelector(g).dataset.bounds);
+        return Math.abs(current.x - left) < 2 && Math.abs(current.y - top) < 2;
+      }, geometry, left, top);
+    };
+    const overlaps = () => js((selector, fixed) => {
+      const bar = document.querySelector(selector).getBoundingClientRect();
+      return fixed.filter(key => {
+        const box = document.querySelector(key)?.getBoundingClientRect();
+        return box && Math.min(box.right, bar.right) > Math.max(box.left, bar.left) &&
+          Math.min(box.bottom, bar.bottom) > Math.max(box.top, bar.top);
+      });
+    }, toolbar, observe);
+    await select(pandaLayerId);
+    await target(pandaLayerId);
+    const before = await editingState();
+    const anchor = await pointInside(vp, .45);
+    const devtools = win.webContents.debugger;
+    devtools.attach('1.3');
+    try {
+      await devtools.sendCommand('Input.dispatchMouseEvent', { type: 'mouseWheel', ...anchor, deltaX: 0, deltaY: -90 });
+    } finally {
+      devtools.detach();
+    }
+    await waitFor(sel => Number(document.querySelector(sel).dataset.viewZoom) > 1, vp);
+    await edge('left', 'bottom');
+    assert.deepEqual(await overlaps(), []);
+    await click(toolbar + ' [aria-label="添加动作"]');
+    await waitFor(() => document.activeElement?.closest('[role="menu"]'));
+    await pressKey('Escape');
+    await click('[aria-label="镜头相机"]');
+    await waitFor(() => document.querySelector('.shot-camera-control')?.open);
+    assert.deepEqual(await overlaps(), []);
+    await click('[aria-label="镜头相机"]');
+    await click(actual);
+    await waitFor(sel => document.querySelector(sel).dataset.viewMode === 'actual', vp);
+    await click(fit);
+    await waitFor(sel => document.querySelector(sel).dataset.viewMode === 'fit', vp);
+    await edge('right', 'top');
+    assert.deepEqual(await overlaps(), []);
+    await click(fit);
+    win.setSize(805, 730);
+    await waitFor(() => window.innerWidth < 900);
+    const stageBox = await box('stage');
+    if (stageBox.width >= 280) {
+      const y = stageBox.y + stageBox.height / 2;
+      await drag(stageBox.x, y, stageBox.x + stageBox.width - 255, y);
+    }
+    await waitFor(sel => {
+      const node = document.querySelector(sel);
+      return node.clientWidth > 0 && node.clientWidth < 280;
+    }, vp);
+    await edge('left', 'bottom');
+    assert.deepEqual(await overlaps(), []);
+    await click(toolbar + ' [aria-label="对象操作"]');
+    await waitFor(() => document.activeElement?.closest('[role="menu"]'));
+    await pressKey('Escape');
+    await click(actual);
+    await waitFor(sel => document.querySelector(sel).dataset.viewMode === 'actual', vp);
+    await click(fit);
+    await waitFor(sel => document.querySelector(sel).dataset.viewMode === 'fit', vp);
+    win.setSize(1440, 900);
+    await waitFor(() => window.innerWidth > 1200);
+    await click('[data-testid="workbench-window-menu"]');
+    await clickText('[role="menuitem"]', '恢复默认布局');
+    await target(pandaLayerId);
+
+    // Hold a real selected Konva node's gesture notification while the shared
+    // selection changes, then release it after the hook has removed its listeners.
+    const notify = type => js((id, event) => {
+      const stage = window.Konva?.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+      const node = stage?.findOne(candidate => candidate.id() === 'canvas-layer-' + id);
+      if (!node) throw new Error('Selected formal canvas node missing');
+      node.fire(event);
+    }, pandaLayerId, type);
+    await notify('transformstart');
+    await waitFor(sel => !document.querySelector(sel), toolbar);
+    const pointer = await pointInside(vp, .3);
+    win.webContents.sendInputEvent({ type: 'mouseMove', ...pointer });
+    await waitFor(() => !document.querySelector('[data-testid="canvas-pointer-coordinate"]').hidden);
+    assert.equal(await js(sel => Boolean(document.querySelector(sel)), toolbar), false);
+    await select(alternate);
+    await target(alternate);
+    await notify('transformend');
+    await select(pandaLayerId);
+    await waitFor(id => document.querySelector('[data-testid="project-canvas-stage"]').dataset.selectedLayerId === id, pandaLayerId);
+    await target(pandaLayerId);
+    await notify('transformstart');
+    await waitFor(sel => !document.querySelector(sel), toolbar);
+    await notify('transformend');
+    await target(pandaLayerId);
+    assert.deepEqual(await editingState(), before);
+    const parent = () => clickText('button[data-canvas-interactive-chrome="true"]', '在舞台选父级');
+    await parent();
+    await waitFor(sel => !document.querySelector(sel), toolbar);
+    await parent();
+    await target(pandaLayerId);
+    assert.deepEqual(await editingState(), before);
+
+    await select(curveLayerId);
+    await target(curveLayerId);
+    const beforeGraphic = await editingState();
+    await edge('right', 'bottom');
+    const graphicButton = '[data-testid="fla-group-edit-toggle"]';
+    observe.push(graphicButton);
+    assert.deepEqual(await overlaps(), []);
+    await click(graphicButton);
+    await waitFor(() => document.querySelector('[aria-label="返回上级"]'));
+    assert.equal(await js(sel => Boolean(document.querySelector(sel)), toolbar), false);
+    await click('[aria-label="返回上级"]');
+    await target(curveLayerId);
+    assert.deepEqual(await editingState(), beforeGraphic);
+    console.log('1474 edge controls remain clickable, narrow menu opens, late gesture end leaves both selections usable, and structured Graphic controls remain reachable');
+    return;
+  }
 
   if (phase === 'r03-object-toolbar') {
     await waitFor(() => document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.backgroundReady === 'true');

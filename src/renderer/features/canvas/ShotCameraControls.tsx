@@ -390,7 +390,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
     }}
   >
     <summary title="镜头相机" aria-label="镜头相机"><Camera aria-hidden="true" size={17} /></summary>
-    <div className="shot-camera-panel">
+    <div className="shot-camera-panel" data-canvas-interactive-chrome="true">
       <label>相机<select aria-label="相机模式" value={mode ?? 'default'} onChange={(event) => {
         cancelCurveDrag();
         const nextMode = ShotCameraModeSchema.parse(event.currentTarget.value);

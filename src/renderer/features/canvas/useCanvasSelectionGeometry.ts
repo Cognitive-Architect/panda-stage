@@ -13,14 +13,18 @@ export function useCanvasSelectionGeometry(
   target: string | null,
   nodeRef: React.RefObject<Konva.Group | null> | null,
   transform: ViewportTransform,
+  context: string,
 ): CanvasSelectionGeometry | null {
   const [geometry, setGeometry] = useState<CanvasSelectionGeometry | null>(null);
   const manipulating = useRef<Konva.Group | null>(null);
+  const owner = useRef<{ node: Konva.Group; target: string; context: string } | null>(null);
+  const latestMeasure = useRef<(() => void) | null>(null);
 
   const measure = () => {
     const node = nodeRef?.current;
     const stage = node?.getStage();
     if (!target || !node || !stage || !node.isVisible() || transform.scale <= 0) {
+      manipulating.current = null;
       setGeometry(null);
       return;
     }
@@ -39,18 +43,36 @@ export function useCanvasSelectionGeometry(
       ? previous : { target, bounds, manipulating: active, rotationHandle });
   };
 
-  // React commits evaluated node positions before measuring. Konva gestures
-  // update the same nodes between React commits.
-  useLayoutEffect(measure);
+  // Geometry can change on any commit. The gesture listeners follow the
+  // actual node and editing context, so coordinate updates leave gestures intact.
   useLayoutEffect(() => {
+    latestMeasure.current = measure;
     const node = nodeRef?.current;
-    if (!node || !target) return;
-    const start = () => { manipulating.current = node; measure(); };
-    const end = () => { manipulating.current = null; measure(); };
-    node.on('dragstart.selectionGeometry transformstart.selectionGeometry canvasgesturestart.selectionGeometry', start);
-    node.on('dragmove.selectionGeometry transform.selectionGeometry canvasgesturemove.selectionGeometry', measure);
-    node.on('dragend.selectionGeometry transformend.selectionGeometry canvasgestureend.selectionGeometry', end);
-    return () => { node.off('.selectionGeometry'); };
+    const current = owner.current;
+    if (!target || !node || !node.getStage() || !node.isVisible() ||
+      current?.node !== node || current.target !== target || current.context !== context) {
+      current?.node.off('.selectionGeometry');
+      owner.current = null;
+      manipulating.current = null;
+      if (target && node?.getStage() && node.isVisible()) {
+        const update = () => latestMeasure.current?.();
+        const start = () => { manipulating.current = node; update(); };
+        const end = () => { manipulating.current = null; update(); };
+        node.on('dragstart.selectionGeometry transformstart.selectionGeometry canvasgesturestart.selectionGeometry', start);
+        node.on('dragmove.selectionGeometry transform.selectionGeometry canvasgesturemove.selectionGeometry', update);
+        node.on('dragend.selectionGeometry transformend.selectionGeometry canvasgestureend.selectionGeometry', end);
+        owner.current = { node, target, context };
+      }
+    }
+    measure();
   });
+
+  useLayoutEffect(() => () => {
+    owner.current?.node.off('.selectionGeometry');
+    owner.current = null;
+    manipulating.current = null;
+    latestMeasure.current = null;
+  }, []);
+
   return geometry?.target === target ? geometry : null;
 }

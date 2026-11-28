@@ -100,6 +100,7 @@ import {
 import { ParentLayerTransformer } from './ParentLayerTransformer';
 import { CanvasObjectToolbar } from './CanvasObjectToolbar';
 import { useCanvasSelectionGeometry } from './useCanvasSelectionGeometry';
+import type { VisualLocalRect } from '../../../domain';
 import { InteractiveSelectableLayer } from './SelectableLayer';
 import { StageLayerSpace } from '../../stage/StageLayerSpace';
 import { SubtitleRenderer } from '../subtitles/SubtitleRenderer';
@@ -333,6 +334,7 @@ export function CanvasStage({
   const positionAuthoringSnapshot = usePositionAuthoringSession();
   const positionAuthoringSession =
     positionAuthoringSessionStore.getActiveSessionHandle();
+  const [fixedControls, setFixedControls] = useState<readonly VisualLocalRect[]>([]);
   const [toolbarTransform, setToolbarTransform] =
     useState<ViewportTransform>(() =>
       calculateViewportTransform({ width: 0, height: 0 }, 'fit'),
@@ -1443,8 +1445,9 @@ export function CanvasStage({
     !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
+  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, snapshot?.revision, timelineUi.currentTimeMs, cameraTool, cameraViewActive, pickingParent, armAssembly !== null]);
   const selectionGeometry = useCanvasSelectionGeometry(selectionGeometryTarget,
-    selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform);
+    selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
   const backgroundSelected =
     Boolean(backgroundLayer && selectedLayerId === backgroundLayer.render.id);
   const backgroundListening =
@@ -1526,7 +1529,7 @@ export function CanvasStage({
               data-bounds={JSON.stringify(selectionGeometry.bounds)} data-rotation-handle={JSON.stringify(selectionGeometry.rotationHandle)} />
             {!objectToolbarSuspended && snapshot && shot && selectedStageLayer && !dropPreview &&
               <CanvasObjectToolbar key={JSON.stringify([projectInstanceId, shot.id, selectionGeometry.target])}
-                geometry={selectionGeometry} viewport={toolbarTransform.container} snapshot={snapshot}
+                geometry={selectionGeometry} viewport={toolbarTransform.container} fixedControls={fixedControls} snapshot={snapshot}
                 instanceId={projectInstanceId} shot={shot} layer={selectedStageLayer.layer} currentTimeMs={timelineUi.currentTimeMs} />}
           </>
         ) : null}
@@ -1586,6 +1589,7 @@ export function CanvasStage({
               point={viewport.lastStagePoint}
               showStatus={showToolbar}
               transform={toolbarTransform}
+              onControlBoundsChange={setFixedControls}
             />
           ) : null
         )}
@@ -1743,7 +1747,7 @@ export function CanvasStage({
                             characterMotion={displayCamera || cameraTool || pickingParent ? undefined : motionCanvasForLayer(layer, characterView)}
                             characterView={characterView}
                             transformerVisible={selectedLayerId === layer.id && layerTransformerVisible && transformerVisible && !cameraTool && !pickingParent}
-                            gestureContext={JSON.stringify([projectInstanceId, currentShotId, snapshot?.revision, timelineUi.currentTimeMs, cameraTool, cameraViewActive, pickingParent, armAssembly !== null])}
+                            gestureContext={gestureContext}
                             viewportScale={transform.scale}
                             selectedCharacterNodeId={selectedLayerId === layer.id ? selectedCharacterNodeId : null}
                             directEditingEnabled={!armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}

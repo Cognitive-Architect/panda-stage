@@ -4,7 +4,7 @@ import * as Menu from '@radix-ui/react-dropdown-menu';
 import { ArrowDown, ArrowUp, Clapperboard, DiamondPlus, EyeOff, Lock, MoreHorizontal, Unlock } from 'lucide-react';
 import {
   ACTION_PRESETS, layerCompositeKeyTimes, LayerMotionService, layerMotionValues, resolveTimelineFrameTime, userMotionPresetRange,
-  type ActionPresetDefinition, type Layer, type Shot,
+  type ActionPresetDefinition, type Layer, type Shot, type VisualLocalRect,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
@@ -16,6 +16,7 @@ import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
 import { isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
+import { placeCanvasObjectToolbar } from './canvasObjectToolbarPosition';
 import type { CanvasSelectionGeometry } from './useCanvasSelectionGeometry';
 
 const motion = new LayerMotionService();
@@ -23,6 +24,7 @@ const motion = new LayerMotionService();
 interface CanvasObjectToolbarProps {
   geometry: CanvasSelectionGeometry;
   viewport: { width: number; height: number };
+  fixedControls: readonly VisualLocalRect[];
   snapshot: EditorProjectSnapshot;
   instanceId: number | null;
   shot: Shot;
@@ -30,12 +32,11 @@ interface CanvasObjectToolbarProps {
   currentTimeMs: number;
 }
 
-export function CanvasObjectToolbar({ geometry, viewport, snapshot, instanceId, shot, layer, currentTimeMs }: CanvasObjectToolbarProps): React.JSX.Element {
+export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapshot, instanceId, shot, layer, currentTimeMs }: CanvasObjectToolbarProps): React.JSX.Element | null {
   const [preset, setPreset] = useState<ActionPresetDefinition | null>(null);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
   const presetOpener = useRef<HTMLElement | null>(null);
-  const narrow = viewport.width < 280;
   const controls = layer.source.kind === 'control';
   const time = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const canKey = isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, time);
@@ -95,15 +96,13 @@ export function CanvasObjectToolbar({ geometry, viewport, snapshot, instanceId, 
       })}>{item.name}</Menu.Item>;
     })}
   </>;
-  const { bounds } = geometry;
-  const width = Math.max(0, Math.min(viewport.width - 12, narrow ? 34 :
-    8 + 28 * (1 + Number(canKey) + Number(hasActions) + (layer.locked ? 0 : 2 + Number(!controls)))));
-  const left = Math.max(6, Math.min(viewport.width - width - 6, bounds.x + (bounds.width - width) / 2));
-  const rotation = geometry.rotationHandle;
-  const upperEdge = Math.min(bounds.y, rotation ? rotation.y - 8 : bounds.y);
-  const bottom = bounds.y + bounds.height;
-  const lowerEdge = Math.max(bottom, rotation ? rotation.y + 8 : bottom);
-  const top = Math.max(6, Math.min(viewport.height - 40, upperEdge >= 46 ? upperEdge - 40 : lowerEdge + 6));
+  const fullWidth = 8 + 28 * (1 + Number(canKey) + Number(hasActions) + (layer.locked ? 0 : 2 + Number(!controls)));
+  const fullPosition = viewport.width >= 280 ? placeCanvasObjectToolbar(viewport, fullWidth, geometry, fixedControls) : null;
+  const narrow = !fullPosition;
+  const width = narrow ? 34 : fullWidth;
+  const position = fullPosition ?? placeCanvasObjectToolbar(viewport, width, geometry, fixedControls);
+  if (!position) return null;
+
   const button = (label: string, icon: typeof Lock, handler: () => void, disabled = false) => (
     <IconButton aria-label={label} title={label} variant="secondary" icon={<DecorativeIcon icon={icon} size={15} />}
       onClick={handler} disabled={disabled} />
@@ -111,7 +110,7 @@ export function CanvasObjectToolbar({ geometry, viewport, snapshot, instanceId, 
 
   return <div role="group" aria-label="选中对象操作" className="canvas-object-toolbar"
     data-testid="canvas-object-toolbar" data-layer-id={layer.id} data-canvas-interactive-chrome="true"
-    style={{ left, top, width }} onKeyDown={event => {
+    style={{ left: position.x, top: position.y, width }} onKeyDown={event => {
       if (event.key === 'Delete' || event.key === 'Backspace') event.stopPropagation();
     }}>
     {narrow ? <Menu.Root>
