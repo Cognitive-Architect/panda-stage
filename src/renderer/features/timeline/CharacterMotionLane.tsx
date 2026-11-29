@@ -2,6 +2,7 @@ import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -12,6 +13,7 @@ import {
   characterActionInstanceKeyShotTimes,
   characterBoneCompositeKeyEasing,
   characterBoneCompositeKeyTimes,
+  characterBoneProtectedPartIds,
   characterBonePoseValues,
   characterCompositeKeyEasing,
   characterCompositeKeyTimes,
@@ -32,6 +34,7 @@ import {
   isValidFrameTime,
   lastValidFrameTime,
   resolveCharacterActionInstanceEditForInput,
+  resolveCharacterEndEffectorBoneCoverage,
   TIMELINE_FPS,
   type AnimationInterpolation,
   type CharacterBone,
@@ -62,6 +65,7 @@ import {
   MotionKeyToolbar,
   MotionKeyTrackStrip,
   type MotionKeyDragPreview,
+  type MotionKeyLockSegment,
 } from './MotionKeyLaneControl';
 import { PositionLaneErrorNotice } from './PositionLane';
 import { timelineUiStore } from './timelineUiStore';
@@ -476,6 +480,38 @@ export function CharacterMotionLane({
       : motionSemanticNodes.some((node) => node.id === nodeId)
         ? nodeId
         : null;
+  // #1491: Bone-track lock coverage comes from the pure formal solve planner, so
+  // only Bones the end-effector solver really rotates inside the authored range
+  // are marked. Rows without coverage (the root pelvis, Part rows) never show a
+  // lock bar and their keys are not mislabelled.
+  const lockCoverage = useMemo(() => {
+    const segments = new Map<string, MotionKeyLockSegment[]>();
+    const locks = layer?.endEffectorLocks;
+    if (!layer || laneMode !== 'v1' || !locks?.length) return segments;
+    const characterId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
+    const character = characterId
+      ? project.characters.find((candidate) => candidate.id === characterId)
+      : undefined;
+    if (character?.mode !== 'adaptive-parts') return segments;
+    const lockById = new Map(locks.map((lock) => [lock.id, lock]));
+    for (const entry of resolveCharacterEndEffectorBoneCoverage({
+      character,
+      locks,
+      durationMs: shot.durationMs,
+      protectedPartIds: characterBoneProtectedPartIds(character),
+    })) {
+      const lock = lockById.get(entry.lockId);
+      const spaceLabel = lock?.space === 'character' ? '角色' : '舞台';
+      const weightLabel = lock?.weight !== undefined && lock.weight !== 1
+        ? ` · 权重 ${lock.weight}`
+        : '';
+      const label = `末端锁定（${spaceLabel}${weightLabel}）· ${entry.startMs}–${entry.endMs}ms`;
+      const list = segments.get(entry.boneId) ?? [];
+      list.push({ startMs: entry.startMs, endMs: entry.endMs, label });
+      segments.set(entry.boneId, list);
+    }
+    return segments;
+  }, [laneMode, layer, project.characters, shot.durationMs]);
 
   const scopeKey = JSON.stringify([
     instanceId,
@@ -753,12 +789,15 @@ export function CharacterMotionLane({
       ? allParts.filter((part) => part.partId === partId || authoredPartIds.has(part.partId))
       : [];
   // #1490: Bone rows reuse this lane's Composite Key UI. They are visible when
-  // direct Bone posing is active or the Character already authored Bone keys.
+  // direct Bone posing is active, the Character already authored Bone keys, or a
+  // formal end-effector lock covers the Bone (#1491).
   const bones = laneMode === 'v1' ? resolveCharacterBoneList(project, layer) : [];
+  const lockedBoneIds = new Set(lockCoverage.keys());
   const boneLaneVisible =
     laneMode === 'v1' &&
     bones.length > 0 &&
     (selectedBoneId !== null ||
+      lockedBoneIds.size > 0 ||
       bones.some((bone) => hasAuthoredCharacterBoneMotion(layer, bone.id)));
   const boneRows = boneLaneVisible ? bones : [];
   const selectedBoneRowId =
@@ -990,6 +1029,7 @@ export function CharacterMotionLane({
     targetLabel: string,
     selected: boolean,
     extraMarkerAttributes?: Record<string, string>,
+    lockSegments?: readonly MotionKeyLockSegment[],
   ) => {
     const times = keyTimesFor(targetKey, targetAdapter).filter((time) => time <= shot.durationMs);
     return (
@@ -998,6 +1038,7 @@ export function CharacterMotionLane({
         dragPreview={dragPreview}
         durationMs={shot.durationMs}
         editable={!layer.locked && !productPreviewOpen}
+        {...(lockSegments ? { lockSegments } : {})}
         isContextCurrent={(requiredTimesMs) =>
           isCurrentCharacterMotionContext({
             adapter: targetAdapter,
@@ -1122,7 +1163,7 @@ export function CharacterMotionLane({
         </span>
         {renderTrackStrip(ADAPTERS.bone, targetKey, label, selected, {
           'data-bone-id': bone.id,
-        })}
+        }, lockCoverage.get(bone.id))}
       </div>
     );
   };

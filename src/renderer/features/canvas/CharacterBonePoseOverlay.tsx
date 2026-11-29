@@ -6,12 +6,18 @@ import {
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { Lock, LockOpen } from 'lucide-react';
 import {
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
+  CharacterEndEffectorLockService,
   clampCharacterBonePoseRotation,
+  characterBoneProtectedPartIds,
+  characterEndEffectorLayerStageMatrix,
   evaluateCharacterBonePose,
   resolveCharacterBoneTree,
+  resolveCharacterEndEffectorLockChain,
+  resolveCharacterEndEffectorLockDiagnostics,
   resolveTimelineFrameTime,
   type AdaptivePartsCharacter,
   type AnimationMotionValues,
@@ -30,18 +36,23 @@ import {
   characterBoneAngleDeltaDeg,
   characterBoneOffsetDelta,
   characterBonePointerAngleDeg,
+  resolveCharacterBoneCameraDisplayMatrix,
   resolveCharacterBoneCanvasJoints,
   resolveCharacterBoneCanvasProjection,
+  resolveCharacterBoneEndEffectorCanvasMarks,
   resolveCharacterBoneParentSpace,
   type CharacterBoneCanvasPoint,
   type CharacterBoneCanvasProjection,
   type CharacterBoneCanvasJoint,
+  type CharacterBoneEndEffectorCanvasMark,
   type CharacterBoneParentSpace,
 } from './characterBoneCanvasOverlay';
 import { CharacterBonePoseGesture } from './characterBonePoseGesture';
 import { canvasStagePointer } from './canvasStagePointer';
 import { characterBoneDisplayName } from '../characters/characterView';
 import './character-bone-pose.css';
+
+const endEffectorLockService = new CharacterEndEffectorLockService();
 
 export interface CharacterBonePoseOverlayProps {
   readonly snapshot: EditorProjectSnapshot;
@@ -165,6 +176,56 @@ export function CharacterBonePoseOverlay({
     () => new Map(joints.map((joint) => [joint.boneId, joint])),
     [joints],
   );
+  // #1491: end-effector feedback is projected from the same evaluated Layer the
+  // formal evaluator returned, so the targets/actual/residual can never describe
+  // a superseded preview. Stage targets use the Camera display matrix only.
+  const endEffectorLocks = layer.endEffectorLocks ?? [];
+  const endEffectorMarks = useMemo<CharacterBoneEndEffectorCanvasMark[]>(() => {
+    if (!projection || !clip || endEffectorLocks.length === 0 || !evaluated.characterBonePose?.length) {
+      return [];
+    }
+    const poseMap = new Map(evaluated.characterBonePose.map((pose) => [pose.boneId, pose]));
+    const diagnostics = resolveCharacterEndEffectorLockDiagnostics({
+      locks: endEffectorLocks,
+      poses: poseMap,
+      localToStage: characterEndEffectorLayerStageMatrix(evaluated, clip.fixedCharacterCenter),
+      ...(evaluated.endEffectorResiduals ? { residuals: evaluated.endEffectorResiduals } : {}),
+      timeMs,
+    });
+    const cameraToStage = resolveCharacterBoneCameraDisplayMatrix({
+      ...(camera ? { camera } : {}),
+      projectWidth: PROJECT_WIDTH,
+      projectHeight: PROJECT_HEIGHT,
+      depth: evaluated.effectiveDepth ?? 0,
+      space: evaluated.effectiveCameraSpace ?? 'world',
+    });
+    return resolveCharacterBoneEndEffectorCanvasMarks({
+      diagnostics,
+      characterToStage: projection.characterToStage,
+      cameraToStage,
+    }).filter((mark) => mark.active);
+  }, [camera, clip, endEffectorLocks, evaluated, projection, timeMs]);
+  const endEffectorMarksRef = useRef<CharacterBoneEndEffectorCanvasMark[]>([]);
+  endEffectorMarksRef.current = endEffectorMarks;
+  const lockByBoneId = useMemo(
+    () => new Map(endEffectorLocks.map((lock) => [lock.boneId, lock])),
+    [endEffectorLocks],
+  );
+  // Direct Canvas foot pinning: only a solvable non-protected leaf Bone can hold
+  // an end-effector lock (the domain short-chain rule is reused, never re-derived).
+  const lockableLeafIds = useMemo(() => {
+    if (!tree.ok || !clip) return new Set<string>();
+    const protectedIds = characterBoneProtectedPartIds(character);
+    const parentIds = new Set((character.bones ?? []).flatMap((bone) =>
+      bone.parentBoneId === null ? [] : [bone.parentBoneId]));
+    return new Set((character.bones ?? []).flatMap((bone) => {
+      if (parentIds.has(bone.id)) return [];
+      if (bone.partId !== undefined && protectedIds.has(bone.partId)) return [];
+      return resolveCharacterEndEffectorLockChain(character, { boneId: bone.id }).ok
+        ? [bone.id]
+        : [];
+    }));
+  }, [character, clip, tree]);
   const contextKey = `${snapshot.revision}:${shot.id}:${layer.id}:${timeMs}`;
   const contextKeyRef = useRef(contextKey);
 
@@ -176,6 +237,48 @@ export function CharacterBonePoseOverlay({
     setActiveDrag(null);
     onPreviewProject(null);
     if (message) onError(message);
+  }
+
+  function residualCopy(mark: CharacterBoneEndEffectorCanvasMark): string {
+    const residual = mark.residual;
+    if (!residual) return '';
+    if (residual.reason === 'shared-ancestor') return '共享祖先已占用';
+    if (residual.reason === 'invalid-chain' || residual.reason === 'invalid-target') {
+      return '锁定已忽略';
+    }
+    return `残差 ${residual.distance.toFixed(1)}`;
+  }
+
+  /** Direct Canvas pin/unpin of one solvable leaf Bone in Stage coordinates. */
+  function toggleEndEffectorLock(boneId: string): void {
+    if (disabled || dragRef.current) return;
+    const state = editorProjectStore.getSnapshot();
+    if (!state) return;
+    const address = { shotId: shot.id, layerId: layer.id };
+    try {
+      const currentLayer = state.project.shots
+        .find(({ id }) => id === shot.id)?.layers
+        .find(({ id }) => id === layer.id);
+      const existing = (currentLayer?.endEffectorLocks ?? [])
+        .find((lock) => lock.boneId === boneId);
+      if (existing) {
+        const next = endEffectorLockService.removeLock(state.project, address, existing.id);
+        if (next !== state.project) {
+          editorProjectStore.updateProject(next, '移除末端锁定');
+        }
+        onStatus('已解除末端锁定。');
+        return;
+      }
+      const result = endEffectorLockService.pinFromCurrentPose(
+        state.project,
+        { ...address, timeMs },
+        { boneId, space: 'stage' },
+      );
+      editorProjectStore.updateProject(result.project, '固定末端');
+      onStatus('已固定舞台位置。');
+    } catch (error) {
+      onError(error instanceof Error ? error.message : '无法修改末端锁定。');
+    }
   }
 
   useEffect(() => {
@@ -324,7 +427,20 @@ export function CharacterBonePoseOverlay({
     const result = drag.gesture.commit();
     onPreviewProject(null);
     if (result === 'committed') {
-      onStatus('骨骼姿态已记录。');
+      // #1491: a committed pose with an unreachable end effector is never
+      // reported as a plain success; the formal residual stays visible.
+      const problems = endEffectorMarksRef.current.filter((mark) => mark.residual);
+      if (problems.length === 0) {
+        onStatus('骨骼姿态已记录。');
+        return;
+      }
+      const degraded = problems.filter((mark) => mark.residual!.reason !== 'unreachable');
+      if (degraded.length > 0) {
+        onStatus(`骨骼姿态已记录；${degraded.length} 个末端锁定已局部降级。`);
+        return;
+      }
+      const maxDistance = Math.max(...problems.map((mark) => mark.residual!.distance));
+      onStatus(`骨骼姿态已记录；末端未完全到达目标（残差 ${maxDistance.toFixed(1)}）。`);
     } else if (result === 'stale') {
       onError(STALE_MESSAGE);
     }
@@ -340,6 +456,7 @@ export function CharacterBonePoseOverlay({
       data-dragging={activeDrag ? activeDrag.mode : 'false'}
       data-layer-id={layer.id}
       data-bone-count={joints.length}
+      data-end-effector-lock-count={endEffectorLocks.length}
     >
       <svg
         aria-hidden="true"
@@ -362,7 +479,85 @@ export function CharacterBonePoseOverlay({
             />
           ));
         })}
+        {endEffectorMarks.map((mark) => (
+          <g
+            key={mark.lockId}
+            data-testid="character-end-effector-target"
+            data-lock-id={mark.lockId}
+            data-bone-id={mark.boneId}
+            data-space={mark.space}
+            data-distance={mark.distance === null ? undefined : Number(mark.distance.toFixed(3))}
+            data-reason={mark.residual?.reason}
+          >
+            <circle
+              className="character-end-effector-target-ring"
+              cx={mark.target.x}
+              cy={mark.target.y}
+              r={8}
+              vectorEffect="non-scaling-stroke"
+            />
+            <line
+              className="character-end-effector-target-cross"
+              x1={mark.target.x - 11}
+              y1={mark.target.y}
+              x2={mark.target.x + 11}
+              y2={mark.target.y}
+              vectorEffect="non-scaling-stroke"
+            />
+            <line
+              className="character-end-effector-target-cross"
+              x1={mark.target.x}
+              y1={mark.target.y - 11}
+              x2={mark.target.x}
+              y2={mark.target.y + 11}
+              vectorEffect="non-scaling-stroke"
+            />
+            {mark.actual && mark.distance !== null && mark.distance > 0.75 ? (
+              <line
+                className="character-end-effector-gap"
+                data-testid="character-end-effector-gap"
+                x1={mark.actual.x}
+                y1={mark.actual.y}
+                x2={mark.target.x}
+                y2={mark.target.y}
+                vectorEffect="non-scaling-stroke"
+              />
+            ) : null}
+            {mark.actual ? (
+              <circle
+                className="character-end-effector-actual"
+                data-testid="character-end-effector-actual"
+                data-lock-id={mark.lockId}
+                cx={mark.actual.x}
+                cy={mark.actual.y}
+                r={4}
+                vectorEffect="non-scaling-stroke"
+              />
+            ) : null}
+          </g>
+        ))}
       </svg>
+      {endEffectorMarks.map((mark) => {
+        const copy = residualCopy(mark);
+        if (!copy) return null;
+        const anchor = mark.actual ?? mark.target;
+        return (
+          <span
+            key={mark.lockId}
+            className="character-bone-end-effector-label-anchor"
+            style={markerStyle(anchor, scale)}
+            aria-hidden="true"
+          >
+            <span
+              className="character-bone-end-effector-residual"
+              data-testid={`character-end-effector-residual-${mark.lockId}`}
+              data-reason={mark.residual?.reason}
+            >
+              {copy}
+            </span>
+          </span>
+        );
+      })}
       {joints.map((joint) => {
         const bone = bones.find((candidate) => candidate.id === joint.boneId);
         if (!bone) return null;
@@ -416,6 +611,37 @@ export function CharacterBonePoseOverlay({
                 onLostPointerCapture={(event) => finishDrag(event, false)}
               />
             ) : null}
+            {selected && lockableLeafIds.has(joint.boneId) ? (() => {
+              const lock = lockByBoneId.get(joint.boneId);
+              const locked = Boolean(lock);
+              return (
+                <button
+                  type="button"
+                  className="character-bone-end-effector-toggle"
+                  data-testid={`character-bone-lock-${joint.boneId}`}
+                  data-bone-id={joint.boneId}
+                  data-locked={locked ? 'true' : 'false'}
+                  data-canvas-interactive-chrome="true"
+                  aria-pressed={locked}
+                  aria-label={locked
+                    ? `${label}：解除末端锁定`
+                    : `${label}：固定舞台位置`}
+                  title={locked ? '解除末端锁定（舞台坐标）' : '固定舞台位置（末端锁定）'}
+                  style={markerStyle(
+                    { x: joint.head.x + translateOffset * 2, y: joint.head.y },
+                    scale,
+                  )}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    toggleEndEffectorLock(joint.boneId);
+                  }}
+                >
+                  {locked
+                    ? <Lock aria-hidden="true" size={12} />
+                    : <LockOpen aria-hidden="true" size={12} />}
+                </button>
+              );
+            })() : null}
           </Fragment>
         );
       })}

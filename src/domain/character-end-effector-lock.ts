@@ -14,7 +14,7 @@ import {
 import { solveRigidArm, type ArmJointLimit, type ArmPoint } from './geometry/rigidArmIk';
 import { composeAffineMatrix } from './models/flaGraphicTimeline';
 import type { AnimationProperty } from './models/animationCore';
-import type { CharacterEndEffectorLock } from './models/layer';
+import type { CharacterEndEffectorLock, CharacterEndEffectorLockSpace } from './models/layer';
 import type { EvaluatedAnimationValue } from './evaluate-animation-core';
 
 /**
@@ -55,6 +55,12 @@ export interface CharacterEndEffectorResidual {
   /** Remaining end-effector error, in the lock's own space units. */
   readonly distance: number;
   readonly reason: CharacterEndEffectorResidualReason;
+}
+
+/** One point in the lock's own space (Stage for `stage`, Character for `character`). */
+export interface CharacterEndEffectorPoint {
+  readonly x: number;
+  readonly y: number;
 }
 
 export interface CharacterEndEffectorLockResult {
@@ -424,6 +430,59 @@ function boneDepth(tree: { readonly byId: ReadonlyMap<string, { readonly parentB
   return depth;
 }
 
+interface ResolvedMovableChain {
+  /** Nearest ancestor first, capped at the v1 segment limit. */
+  readonly movableNearestFirst: readonly string[];
+  /** A shared ancestor already owns this chain, so the lock degrades locally. */
+  readonly blockedByClaim: boolean;
+}
+
+/**
+ * Structural ownership of one lock: the nearest 2–3 ancestor Bones that are
+ * neither claimed nor frozen. Pose values are intentionally ignored here, so
+ * the solver's `shared-ancestor` degradation and the Bone-lane coverage planner
+ * (and the editing-time `solveAtFrame` keys) can never disagree.
+ */
+function movableChainForLock(input: {
+  readonly tree: ResolvedCharacterBoneTree;
+  readonly leaf: { readonly parentBoneId: string | null };
+  readonly claimed: ReadonlySet<string>;
+  readonly frozenAncestors: ReadonlySet<string>;
+}): ResolvedMovableChain {
+  const movableNearestFirst: string[] = [];
+  let blockedByClaim = false;
+  let cursor = input.leaf.parentBoneId;
+  while (cursor !== null && movableNearestFirst.length < CHARACTER_END_EFFECTOR_LOCK_MAX_SEGMENTS) {
+    const bone = input.tree.byId.get(cursor);
+    if (!bone || bone.parentBoneId === null) break;
+    // A shared ancestor that has already been solved (or that sits above the
+    // solved segment of a higher-priority lock) is fixed: stop the chain there
+    // instead of moving another endpoint's owner.
+    if (input.claimed.has(cursor) || input.frozenAncestors.has(cursor)) {
+      blockedByClaim = true;
+      break;
+    }
+    movableNearestFirst.push(cursor);
+    cursor = bone.parentBoneId;
+  }
+  return { movableNearestFirst, blockedByClaim };
+}
+
+/** Freezes every non-root ancestor above the topmost solved Bone. */
+function freezeAncestorsAbove(
+  tree: ResolvedCharacterBoneTree,
+  topmostSolvedBoneId: string,
+  frozenAncestors: Set<string>,
+): void {
+  let ancestorCursor = tree.byId.get(topmostSolvedBoneId)?.parentBoneId ?? null;
+  while (ancestorCursor !== null) {
+    const ancestor = tree.byId.get(ancestorCursor);
+    if (!ancestor || ancestor.parentBoneId === null) break;
+    frozenAncestors.add(ancestorCursor);
+    ancestorCursor = ancestor.parentBoneId;
+  }
+}
+
 /**
  * Applies every active lock to the base bone pose. Deterministic and side-effect
  * free. Multi-endpoint conflicts use one documented rule: deeper leaves are
@@ -489,19 +548,12 @@ export function applyCharacterEndEffectorLocks(
     // A shared ancestor that has already been solved (or that sits above the
     // solved segment of a higher-priority lock) is fixed: stop the chain there
     // instead of moving another endpoint's owner.
-    const movableNearestFirst: string[] = [];
-    let blockedByClaim = false;
-    let cursor = leaf.parentBoneId;
-    while (cursor !== null && movableNearestFirst.length < CHARACTER_END_EFFECTOR_LOCK_MAX_SEGMENTS) {
-      const bone = tree.byId.get(cursor);
-      if (!bone || bone.parentBoneId === null) break;
-      if (claimed.has(cursor) || frozenAncestors.has(cursor)) {
-        blockedByClaim = true;
-        break;
-      }
-      movableNearestFirst.push(cursor);
-      cursor = bone.parentBoneId;
-    }
+    const { movableNearestFirst, blockedByClaim } = movableChainForLock({
+      tree,
+      leaf,
+      claimed,
+      frozenAncestors,
+    });
     if (movableNearestFirst.length < CHARACTER_END_EFFECTOR_LOCK_MIN_SEGMENTS) {
       structuralReasons.set(lock.id, blockedByClaim ? 'shared-ancestor' : 'invalid-chain');
       continue;
@@ -558,13 +610,7 @@ export function applyCharacterEndEffectorLocks(
     // Freeze the full ancestor path above the topmost solved Bone (the root is
     // never solved, so it never needs freezing). This is what makes the lock's
     // ownership match the real dependency, not just the <=3 movable Bones.
-    let ancestorCursor = tree.byId.get(movableBoneIds[0]!)?.parentBoneId ?? null;
-    while (ancestorCursor !== null) {
-      const ancestor = tree.byId.get(ancestorCursor);
-      if (!ancestor || ancestor.parentBoneId === null) break;
-      frozenAncestors.add(ancestorCursor);
-      ancestorCursor = ancestor.parentBoneId;
-    }
+    freezeAncestorsAbove(tree, movableBoneIds[0]!, frozenAncestors);
     // The optional foot direction lock only turns the leaf; the end-effector
     // pivot is still owned by the solved ancestors above.
     if (lock.footRotationDeg !== undefined) {
@@ -599,6 +645,178 @@ export function applyCharacterEndEffectorLocks(
     structuralReasons,
   });
   return { values, residuals, solvedBoneIds, structuralReasons };
+}
+
+/**
+ * Half-open Shot-time interval in which the formal solver rotates one Bone for
+ * one lock. `leaf` is true only for the end-effector Bone itself, which the
+ * solver rotates exclusively through an optional foot-direction lock.
+ */
+export interface CharacterEndEffectorBoneCoverage {
+  readonly lockId: string;
+  readonly boneId: string;
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly leaf: boolean;
+}
+
+export interface ResolveCharacterEndEffectorBoneCoverageInput {
+  readonly character: CharacterBoneTreeSource;
+  readonly locks: readonly CharacterEndEffectorLock[];
+  readonly durationMs: number;
+  readonly protectedPartIds?: ReadonlySet<string>;
+}
+
+interface LockCoveragePlan {
+  readonly lockId: string;
+  readonly leafId: string;
+  /** Bones the formal pass rotates for this lock, root-most first. */
+  readonly movableBoneIds: readonly string[];
+  readonly leafRotated: boolean;
+}
+
+/** Structural solve plan of the active locks, in the formal solve order. */
+function planActiveLockCoverage(
+  tree: ResolvedCharacterBoneTree,
+  locks: readonly CharacterEndEffectorLock[],
+  timeMs: number,
+  protectedPartIds: ReadonlySet<string> | undefined,
+): LockCoveragePlan[] {
+  const claimed = new Set<string>();
+  const frozenAncestors = new Set<string>();
+  const plans: LockCoveragePlan[] = [];
+  for (const lock of orderedActiveLocks(tree, locks, timeMs)) {
+    if (!hasFinitePoint(lock.target)) continue;
+    const resolved = resolveCharacterEndEffectorLockChain(tree, lock);
+    if (!resolved.ok) continue;
+    const leaf = tree.byId.get(resolved.chain.leafId);
+    if (!leaf) continue;
+    if (leaf.partId !== undefined && protectedPartIds?.has(leaf.partId)) continue;
+    const { movableNearestFirst } = movableChainForLock({
+      tree,
+      leaf,
+      claimed,
+      frozenAncestors,
+    });
+    if (movableNearestFirst.length < CHARACTER_END_EFFECTOR_LOCK_MIN_SEGMENTS) continue;
+    const movableBoneIds = [...movableNearestFirst].reverse();
+    for (const boneId of movableBoneIds) claimed.add(boneId);
+    freezeAncestorsAbove(tree, movableBoneIds[0]!, frozenAncestors);
+    plans.push({
+      lockId: lock.id,
+      leafId: leaf.id,
+      movableBoneIds,
+      leafRotated: lock.footRotationDeg !== undefined,
+    });
+  }
+  return plans;
+}
+
+/**
+ * Bone/key coverage of the formal end-effector solver, as the Timeline Bone
+ * lane shows it (`#1491`). The Shot time is split at every active-range edge,
+ * so a lock that stops being active never keeps claiming a Bone that a later
+ * lock then solves. Bones outside the returned intervals are never touched by
+ * the solver and must not be marked as locked.
+ */
+export function resolveCharacterEndEffectorBoneCoverage(
+  input: ResolveCharacterEndEffectorBoneCoverageInput,
+): CharacterEndEffectorBoneCoverage[] {
+  const tree = resolveCharacterBoneTree(input.character);
+  if (!tree.ok) return [];
+  const durationMs = Math.max(0, input.durationMs);
+  if (durationMs <= 0) return [];
+  const boundaries = new Set<number>([0, durationMs]);
+  for (const lock of input.locks) {
+    boundaries.add(clamp(lock.activeRange?.startMs ?? 0, 0, durationMs));
+    boundaries.add(clamp(lock.activeRange?.endMs ?? durationMs, 0, durationMs));
+  }
+  const sortedBoundaries = [...boundaries].sort((left, right) => left - right);
+  const coverage: CharacterEndEffectorBoneCoverage[] = [];
+  for (let index = 0; index < sortedBoundaries.length - 1; index += 1) {
+    const startMs = sortedBoundaries[index]!;
+    const endMs = sortedBoundaries[index + 1]!;
+    if (endMs <= startMs) continue;
+    // The active set is constant inside an interval that is split at every
+    // active-range edge, so one structural plan describes the whole interval.
+    const plans = planActiveLockCoverage(
+      tree,
+      input.locks,
+      (startMs + endMs) / 2,
+      input.protectedPartIds,
+    );
+    for (const plan of plans) {
+      for (const boneId of plan.movableBoneIds) {
+        coverage.push({ lockId: plan.lockId, boneId, startMs, endMs, leaf: false });
+      }
+      if (plan.leafRotated) {
+        coverage.push({ lockId: plan.lockId, boneId: plan.leafId, startMs, endMs, leaf: true });
+      }
+    }
+  }
+  return coverage;
+}
+
+export interface CharacterEndEffectorLockDiagnostic {
+  readonly lockId: string;
+  readonly boneId: string;
+  readonly space: CharacterEndEffectorLockSpace;
+  readonly active: boolean;
+  /** Target in the lock's own space (Stage for `stage`, Character for `character`). */
+  readonly target: CharacterEndEffectorPoint;
+  /** Achieved end-effector point in the same space, or `null` when not evaluable. */
+  readonly actual: CharacterEndEffectorPoint | null;
+  /** Remaining error in the lock's own space units, or `null`. */
+  readonly distance: number | null;
+  /** Present exactly when the formal evaluation reported a residual for this lock. */
+  readonly residual?: CharacterEndEffectorResidual;
+}
+
+export interface ResolveCharacterEndEffectorLockDiagnosticsInput {
+  readonly locks: readonly CharacterEndEffectorLock[];
+  /** Final Character-space FK pose of the evaluated Layer. */
+  readonly poses: ReadonlyMap<string, EvaluatedCharacterBonePose>;
+  /** Character space -> Stage space of the evaluated Layer (Camera excluded). */
+  readonly localToStage: AffineMatrix2D;
+  readonly residuals?: readonly CharacterEndEffectorResidual[];
+  readonly timeMs?: number;
+}
+
+/**
+ * Read-only target/actual/residual view of every authored lock. The target and
+ * the achieved point stay in the authored space, so a Stage target never moves
+ * with the Camera and a Character target never moves with the Stage. Callers
+ * that need display coordinates project them, but never write the projection
+ * back into the lock.
+ */
+export function resolveCharacterEndEffectorLockDiagnostics(
+  input: ResolveCharacterEndEffectorLockDiagnosticsInput,
+): CharacterEndEffectorLockDiagnostic[] {
+  const residualByLockId = new Map((input.residuals ?? []).map((residual) => [residual.lockId, residual]));
+  return input.locks.map((lock): CharacterEndEffectorLockDiagnostic => {
+    const active = input.timeMs === undefined || characterEndEffectorLockActiveAt(lock, input.timeMs);
+    const leafPose = input.poses.get(lock.boneId);
+    let actual: CharacterEndEffectorPoint | null = null;
+    let distance: number | null = null;
+    if (leafPose && hasFinitePoint(lock.target)) {
+      const characterPoint = { x: leafPose.world.tx, y: leafPose.world.ty };
+      actual = lock.space === 'stage'
+        ? transformPoint(input.localToStage, characterPoint)
+        : characterPoint;
+      distance = Math.hypot(lock.target.x - actual.x, lock.target.y - actual.y);
+    }
+    const residual = residualByLockId.get(lock.id);
+    return {
+      lockId: lock.id,
+      boneId: lock.boneId,
+      space: lock.space,
+      active,
+      target: { x: lock.target.x, y: lock.target.y },
+      actual,
+      distance,
+      ...(residual ? { residual } : {}),
+    };
+  });
 }
 
 function restWorldMap(

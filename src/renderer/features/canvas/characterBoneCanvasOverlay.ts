@@ -5,6 +5,9 @@ import {
   type AnimationClipV0,
   type CameraView,
   type CharacterBone,
+  type CharacterEndEffectorLockDiagnostic,
+  type CharacterEndEffectorLockSpace,
+  type CharacterEndEffectorResidual,
   type EvaluatedCharacterBonePose,
   type EvaluatedLayer,
 } from '../../../domain';
@@ -330,4 +333,68 @@ export function resolveCharacterBoneCanvasJoints(input: {
     });
   }
   return joints;
+}
+
+/** Camera-only Stage -> display matrix; identity when no Camera is active. */
+export function resolveCharacterBoneCameraDisplayMatrix(input: {
+  readonly camera?: CameraView;
+  readonly projectWidth: number;
+  readonly projectHeight: number;
+  readonly depth?: number;
+  readonly space?: 'world' | 'screen';
+}): AffineMatrix2D {
+  return characterBoneCameraToStageMatrix(
+    input.camera,
+    input.projectWidth,
+    input.projectHeight,
+    input.depth ?? 0,
+    input.space ?? 'world',
+  ) ?? IDENTITY;
+}
+
+export interface CharacterBoneEndEffectorCanvasMark {
+  readonly lockId: string;
+  readonly boneId: string;
+  readonly space: CharacterEndEffectorLockSpace;
+  readonly active: boolean;
+  /** Target projected into Canvas display coordinates. Display-only; never written back. */
+  readonly target: CharacterBoneCanvasPoint;
+  /** Achieved end-effector point projected into Canvas display coordinates. */
+  readonly actual: CharacterBoneCanvasPoint | null;
+  /** Remaining error in the lock's own space units. */
+  readonly distance: number | null;
+  readonly residual?: CharacterEndEffectorResidual;
+}
+
+/**
+ * Projects the formal target/actual/residual diagnostics into Canvas display
+ * coordinates (#1491). A `stage` target uses the Camera display matrix only, so
+ * pan/zoom moves the marker but can never rewrite the target. A `character`
+ * target uses the full Character -> display matrix and therefore follows the
+ * Layer instance (mirror, rotation, parent attachment and Camera).
+ */
+export function resolveCharacterBoneEndEffectorCanvasMarks(input: {
+  readonly diagnostics: readonly CharacterEndEffectorLockDiagnostic[];
+  /** Character space -> display space, including the Camera. */
+  readonly characterToStage: AffineMatrix2D;
+  /** Camera-only Stage -> display matrix, for fixed Stage targets. */
+  readonly cameraToStage: AffineMatrix2D;
+}): CharacterBoneEndEffectorCanvasMark[] {
+  return input.diagnostics.map((diagnostic): CharacterBoneEndEffectorCanvasMark => {
+    const toDisplay = diagnostic.space === 'stage'
+      ? input.cameraToStage
+      : input.characterToStage;
+    return {
+      lockId: diagnostic.lockId,
+      boneId: diagnostic.boneId,
+      space: diagnostic.space,
+      active: diagnostic.active,
+      target: applyCharacterBoneCanvasMatrix(toDisplay, diagnostic.target),
+      actual: diagnostic.actual
+        ? applyCharacterBoneCanvasMatrix(toDisplay, diagnostic.actual)
+        : null,
+      distance: diagnostic.distance,
+      ...(diagnostic.residual ? { residual: diagnostic.residual } : {}),
+    };
+  });
 }

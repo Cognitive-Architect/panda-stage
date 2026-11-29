@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -6,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, MoreHorizontal, Trash2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Lock, MoreHorizontal, Trash2 } from 'lucide-react';
 import {
   frameTimeMs,
   isValidFrameTime,
@@ -34,6 +35,17 @@ export interface MotionKeyDragPreview {
   readonly rowId: string;
   readonly anchorTimeMs: number;
   readonly previewTimesByOrigin: ReadonlyMap<number, number>;
+}
+
+/**
+ * #1491: light lock coverage bar on a Bone track row. The interval is the exact
+ * Shot-time range in which the formal end-effector solver rotates that Bone;
+ * rows/keys outside it must never be marked as locked.
+ */
+export interface MotionKeyLockSegment {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly label: string;
 }
 
 interface KeyDragSession {
@@ -106,6 +118,8 @@ export interface MotionKeyTrackStripProps {
   editable: boolean;
   protectedCue: boolean;
   dragPreview: MotionKeyDragPreview | null;
+  /** Optional formal-solve lock coverage bars (#1491); display-only. */
+  lockSegments?: readonly MotionKeyLockSegment[];
   staleErrorMessage?: string;
   isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
   markerAriaLabel?: (timeMs: number) => string;
@@ -692,6 +706,7 @@ export function MotionKeyTrackStrip({
   editable,
   protectedCue,
   dragPreview,
+  lockSegments,
   staleErrorMessage = '动作关键帧或工程状态已变化，请重新选择后再操作。',
   isContextCurrent,
   markerAriaLabel,
@@ -908,6 +923,33 @@ export function MotionKeyTrackStrip({
           }}
         />
       ) : null}
+      {lockSegments?.map((segment, index) => {
+        const left = Math.max(0, segment.startMs * pixelsPerMs);
+        const width = Math.max(0, (segment.endMs - segment.startMs) * pixelsPerMs);
+        if (width <= 0) return null;
+        return (
+          <Fragment key={`lock:${segment.startMs}:${segment.endMs}:${index}`}>
+            <span
+              aria-hidden="true"
+              className="character-motion-lock-segment"
+              data-testid="motion-key-lock-segment"
+              data-start-ms={segment.startMs}
+              data-end-ms={segment.endMs}
+              title={segment.label}
+              style={{ left, width }}
+            />
+            {width >= 14 ? (
+              <Lock
+                aria-hidden="true"
+                className="character-motion-lock-icon"
+                data-testid="motion-key-lock-icon"
+                size={10}
+                style={{ left: left + 2 }}
+              />
+            ) : null}
+          </Fragment>
+        );
+      })}
       {timesMs.map((timeMs) => (
         <MotionKeyMarker
           key={timeMs}
