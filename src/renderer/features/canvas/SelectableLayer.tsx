@@ -199,9 +199,12 @@ export function SelectableLayer({
   ];
   // #1471 R3: a warped Layer uses its evaluated deformed draw bounds so the
   // editor effects cache / selection outline cannot clip the deformation; every
-  // other Layer keeps its existing combined bounds.
+  // other Layer keeps its existing combined bounds. #1472 F2: the pin-warp
+  // editor child recomputes the same bounds from its live draft mesh and owns
+  // that Layer's effect cache, so a pin drag stays live instead of frozen.
+  const plainVisualBounds = visual?.combinedLocalBounds ?? legacyBounds;
   const visualBounds = resolvePinWarpDrawBounds(
-    visual?.combinedLocalBounds ?? legacyBounds,
+    plainVisualBounds,
     pinWarp?.committed,
   );
   const firstPart = visualParts[0];
@@ -244,6 +247,11 @@ export function SelectableLayer({
             (assetId) => !visual?.resources.required.some((r) => r.assetId === assetId) || images?.has(assetId),
           )
         : Boolean(partImage),
+  );
+  // The pin-warp editor child renders its own draft-aware effect cache, so the
+  // generic effects wrapper below must not cache the live bitmap a second time.
+  const pinWarpOwnsEffects = Boolean(
+    pinWarp && completeVisualReady && resolvedPartImages.length === 1,
   );
   const compositeVisual =
     visual?.kind === 'composite-character' ||
@@ -330,13 +338,14 @@ export function SelectableLayer({
       // Layer-local, so the child applies no part transform.
       return (
         <PinWarpEditorLayer
-          bounds={visualBounds}
           canSelect={listening}
           editing={pinWarpEditing}
+          effects={effects ?? null}
           image={partImage}
           key={part.partId}
           onSelect={select}
           pinWarp={pinWarp}
+          plainBounds={plainVisualBounds}
         />
       );
     }
@@ -660,7 +669,7 @@ export function SelectableLayer({
           </Group>
         ) : flaGraphicEditProjection ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
-        ) : effects && (structuredVisual || completeVisualReady) ? (
+        ) : effects && !pinWarpOwnsEffects && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
             if (!node) return;
             cacheLayerVisualEffects(node, effectBounds, effects);

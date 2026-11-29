@@ -76,6 +76,17 @@ function meshCacheInput(mesh: EvaluatedPinWarpMesh) {
 }
 
 /**
+ * Compact deterministic fingerprint of one evaluated pin-warp mesh (#1471 R3).
+ * Shared by the formal Stage/Preview/Export signature above and by the editor's
+ * live pin-drag effect cache, so both invalidate on exactly the same pose data.
+ */
+export function createPinWarpMeshCacheFingerprint(
+  mesh: EvaluatedPinWarpMesh,
+): string {
+  return JSON.stringify(meshCacheInput(mesh));
+}
+
+/**
  * Compact deterministic fingerprint of the evaluated pin warp (#1471 R3). An
  * invalid warp draws the plain image, so only the status/reason participates;
  * an absent warp returns `undefined` so `JSON.stringify` omits the key and the

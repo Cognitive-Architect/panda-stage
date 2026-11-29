@@ -552,6 +552,10 @@ describe('pin-warp Canvas 2D renderer contract', () => {
       'src/renderer/features/canvas/PinWarpEditorLayer.tsx',
       'utf8',
     );
+    const editorFrame = readFileSync(
+      'src/renderer/features/canvas/pinWarpEditorFrame.ts',
+      'utf8',
+    );
     const canvas = readFileSync(
       'src/renderer/features/canvas/CanvasStage.tsx',
       'utf8',
@@ -579,7 +583,15 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     expect(canvas).toContain('pinWarpEditing');
     expect(selectable).toContain('PinWarpEditorLayer');
     expect(selectable).toContain('resolvePinWarpDrawBounds');
-    expect(editorLayer).toContain('evaluatePinWarpMesh');
+    // #1472 F2: the editor child resolves the draft/committed frame through the
+    // one pure helper, caches its own effects from the frame bounds and renders
+    // the handles in a separate interaction overlay.
+    expect(editorFrame).toContain('evaluatePinWarpMesh');
+    expect(editorFrame).toContain('resolvePinWarpDrawBounds');
+    expect(editorLayer).toContain('resolvePinWarpEditorFrame');
+    expect(editorLayer).toContain('createPinWarpMeshCacheFingerprint');
+    expect(editorLayer).toContain('cacheLayerVisualEffects');
+    expect(editorLayer).toContain('pin-warp-interaction-overlay');
     expect(editorLayer).toContain('PinWarpImage');
     expect(editorLayer).toContain('PinWarpPins');
     expect(drawModule).toContain('drawImage(image, 0, 0)');
