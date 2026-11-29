@@ -14,7 +14,7 @@ describe('P2-04: no hard 200-item limit on reuse candidates or diagnostics', () 
     }));
     const request = {
       projectRoot: 'D:/fake',
-      project: { schemaVersion: 47, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
+      project: { schemaVersion: 48, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
       baseRevision: 0,
       sourceToken: '00000000-0000-4000-8000-000000000002',
       resources: [{ kind: 'character' as const, id: '00000000-0000-4000-8000-000000000003' }],
@@ -68,7 +68,7 @@ describe('P2-04: no hard 200-item limit on reuse candidates or diagnostics', () 
     }));
     const request = {
       projectRoot: 'D:/fake',
-      project: { schemaVersion: 47, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
+      project: { schemaVersion: 48, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
       baseRevision: 0,
       sourceToken: '00000000-0000-4000-8000-000000000002',
       resources: [{ kind: 'character' as const, id: '00000000-0000-4000-8000-000000000003' }],
@@ -86,7 +86,7 @@ describe('P2-04: no hard 200-item limit on reuse candidates or diagnostics', () 
     }));
     const request = {
       projectRoot: 'D:/fake',
-      project: { schemaVersion: 47, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
+      project: { schemaVersion: 48, id: '00000000-0000-4000-8000-000000000001', name: 'P', width: 1920, height: 1080, fps: 24, assets: [], animations: [], characters: [], voiceProfiles: [], subtitleStyles: [{ id: '00000000-0000-4000-8000-0000000000ff', name: 'D', fontFamily: 'F', fontSize: 44, textColor: '#fffdf6', backgroundColor: '#0a141100', position: 'bottom', align: 'center', maxWidth: 1600 }], shots: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' } as never,
       baseRevision: 0,
       sourceToken: '00000000-0000-4000-8000-000000000002',
       resources,

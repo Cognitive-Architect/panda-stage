@@ -12,6 +12,9 @@ export type AssetReferenceKind =
   | 'character-mouth'
   | 'shot-background'
   | 'shot-layer'
+  | 'shot-template-background'
+  | 'shot-template-layer'
+  | 'shot-template-audio'
   | 'audio-clip'
   | 'dialogue-audio'
   | 'animation-frame'
@@ -25,6 +28,7 @@ export interface AssetReference {
 
 export type CharacterReferenceKind =
   | 'shot-layer-character'
+  | 'shot-template-character'
   | 'dialogue-character';
 
 export interface CharacterReference {
@@ -35,7 +39,9 @@ export interface CharacterReference {
 
 export type ExpressionReferenceKind =
   | 'shot-layer-expression'
-  | 'timeline-expression-event';
+  | 'shot-template-layer-expression'
+  | 'timeline-expression-event'
+  | 'shot-template-expression-event';
 
 export interface ExpressionReference {
   kind: ExpressionReferenceKind;
@@ -44,7 +50,7 @@ export interface ExpressionReference {
 }
 
 export interface CharacterActionReference {
-  kind: 'timeline-character-action-event';
+  kind: 'timeline-character-action-event' | 'shot-template-character-action-event';
   path: string;
   label: string;
 }
@@ -252,6 +258,44 @@ export function scanAssetReferences(
     });
   });
 
+  project.shotTemplates?.forEach((template, templateIndex) => {
+    const snapshot = template.snapshot;
+    snapshot.layers.forEach((layer, layerIndex) => {
+      if (layer.source.kind === 'video') {
+        if (layer.source.assetId === assetId) {
+          references.push({
+            kind: 'shot-template-layer',
+            path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.assetId`,
+            label: `镜头模板“${template.name}”的视频图层“${layer.name}”`,
+          });
+        }
+        if (layer.source.audioAssetId === assetId) {
+          references.push({
+            kind: 'shot-template-layer',
+            path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.audioAssetId`,
+            label: `镜头模板“${template.name}”的视频音轨“${layer.name}”`,
+          });
+        }
+        return;
+      }
+      if (layer.source.kind !== 'asset' || layer.source.assetId !== assetId) return;
+      const background = snapshot.backgroundLayerId === layer.id;
+      references.push({
+        kind: background ? 'shot-template-background' : 'shot-template-layer',
+        path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.assetId`,
+        label: `镜头模板“${template.name}”的${background ? '背景' : '图层'}“${layer.name}”`,
+      });
+    });
+    snapshot.audioClips.forEach((clip, clipIndex) => {
+      if (clip.assetId !== assetId) return;
+      references.push({
+        kind: 'shot-template-audio',
+        path: `shotTemplates[${templateIndex}].snapshot.audioClips[${clipIndex}].assetId`,
+        label: `镜头模板“${template.name}”的音频片段“${clip.name}”`,
+      });
+    });
+  });
+
   return references;
 }
 
@@ -284,6 +328,18 @@ export function scanCharacterReferences(
         label:
           `镜头“${shot.name}”的对白` +
           `“${dialoguePreview(dialogue.text)}”`,
+      });
+    });
+  });
+  project.shotTemplates?.forEach((template, templateIndex) => {
+    template.snapshot.layers.forEach((layer, layerIndex) => {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) {
+        return;
+      }
+      references.push({
+        kind: 'shot-template-character',
+        path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.characterId`,
+        label: `镜头模板“${template.name}”的角色图层“${layer.name}”`,
       });
     });
   });
@@ -345,6 +401,35 @@ export function scanExpressionReferences(
       });
     });
   });
+  project.shotTemplates?.forEach((template, templateIndex) => {
+    const characterLayerIds = new Set<string>();
+    template.snapshot.layers.forEach((layer, layerIndex) => {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) {
+        return;
+      }
+      characterLayerIds.add(layer.id);
+      if (layer.source.expressionId !== expressionId) return;
+      references.push({
+        kind: 'shot-template-layer-expression',
+        path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].source.expressionId`,
+        label: `镜头模板“${template.name}”的角色图层“${layer.name}”`,
+      });
+    });
+    template.snapshot.timelineEvents.forEach((event, eventIndex) => {
+      if (
+        event.type !== 'expression' ||
+        event.expressionId !== expressionId ||
+        !characterLayerIds.has(event.layerId)
+      ) {
+        return;
+      }
+      references.push({
+        kind: 'shot-template-expression-event',
+        path: `shotTemplates[${templateIndex}].snapshot.timelineEvents[${eventIndex}].expressionId`,
+        label: `镜头模板“${template.name}”的表情切换事件`,
+      });
+    });
+  });
   return references;
 }
 
@@ -372,6 +457,27 @@ export function scanCharacterActionReferences(
         kind: 'timeline-character-action-event',
         path: `shots[${shotIndex}].timelineEvents[${eventIndex}].actionId`,
         label: `镜头“${shot.name}”中的角色动作段`,
+      });
+    });
+  });
+  project.shotTemplates?.forEach((template, templateIndex) => {
+    const characterLayerIds = new Set(template.snapshot.layers.flatMap((layer) =>
+      layer.source.kind === 'character' && layer.source.characterId === characterId
+        ? [layer.id]
+        : [],
+    ));
+    template.snapshot.timelineEvents.forEach((event, eventIndex) => {
+      if (
+        event.type !== 'character-action' ||
+        event.actionId !== actionId ||
+        !characterLayerIds.has(event.layerId)
+      ) {
+        return;
+      }
+      references.push({
+        kind: 'shot-template-character-action-event',
+        path: `shotTemplates[${templateIndex}].snapshot.timelineEvents[${eventIndex}].actionId`,
+        label: `镜头模板“${template.name}”中的角色动作段`,
       });
     });
   });

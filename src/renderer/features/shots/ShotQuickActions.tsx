@@ -4,7 +4,9 @@ import {
   Check,
   Clock3,
   Copy,
+  FilePlus2,
   Layers3,
+  LayoutTemplate,
   MoreHorizontal,
   Music2,
   Pencil,
@@ -27,6 +29,8 @@ export interface ShotQuickActionsProps {
   onDuplicateStructure?: (includeNonDialogueAudio?: boolean) => void;
   onRemove: () => void;
   onRename: (name: string) => void;
+  onSaveTemplate?: () => void;
+  onCreateFromTemplate?: () => void;
   onSetDuration: (durationMs: number) => void;
 }
 
@@ -42,6 +46,8 @@ export function ShotQuickActions({
   onDuplicateStructure,
   onRemove,
   onRename,
+  onSaveTemplate,
+  onCreateFromTemplate,
   onSetDuration,
 }: ShotQuickActionsProps): React.JSX.Element {
   const [activeEditor, setActiveEditor] = useState<QuickEditor>(null);
@@ -147,6 +153,30 @@ export function ShotQuickActions({
                     </button>
                   ) : null}
                 </>
+              ) : null}
+              {onSaveTemplate ? (
+                <button
+                  className="shot-quick-action"
+                  data-testid="shot-quick-save-template"
+                  disabled={disabled}
+                  onClick={onSaveTemplate}
+                  type="button"
+                >
+                  <LayoutTemplate aria-hidden="true" className="ui-icon" focusable="false" size={16} />
+                  <span>存为镜头模板…</span>
+                </button>
+              ) : null}
+              {onCreateFromTemplate ? (
+                <button
+                  className="shot-quick-action"
+                  data-testid="shot-quick-create-from-template"
+                  disabled={disabled}
+                  onClick={onCreateFromTemplate}
+                  type="button"
+                >
+                  <FilePlus2 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
+                  <span>从模板新建镜头…</span>
+                </button>
               ) : null}
               <button
                 className="shot-quick-action shot-quick-delete"

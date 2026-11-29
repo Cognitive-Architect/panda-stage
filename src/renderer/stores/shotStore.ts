@@ -110,6 +110,45 @@ export class ShotStore {
     );
   }
 
+  saveShotTemplate(
+    shotId: string,
+    name: string,
+    includeNonDialogueAudio = false,
+  ): Project {
+    return this.apply(
+      (project) =>
+        this.service.saveShotTemplate(project, shotId, {
+          name,
+          includeNonDialogueAudio,
+        }),
+      'Save shot template',
+    );
+  }
+
+  createFromTemplate(templateId: string, name?: string): Project {
+    const project = this.apply(
+      (current) =>
+        this.service.createShotFromTemplate(current, templateId, { name }),
+      'Create shot from template',
+    );
+    this.setCurrentShotId(project.shots.at(-1)!.id);
+    return project;
+  }
+
+  renameShotTemplate(templateId: string, name: string): Project {
+    return this.apply(
+      (project) => this.service.renameShotTemplate(project, templateId, name),
+      'Rename shot template',
+    );
+  }
+
+  deleteShotTemplate(templateId: string): Project {
+    return this.apply(
+      (project) => this.service.deleteShotTemplate(project, templateId),
+      'Delete shot template',
+    );
+  }
+
   setDuration(shotId: string, durationMs: number): Project {
     return this.apply(
       (project) => this.service.setDuration(project, shotId, durationMs),

@@ -11,6 +11,10 @@ import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
 import { nextAvailableShotName, ShotList } from './ShotList';
 import { ShotQuickActions } from './ShotQuickActions';
+import {
+  ShotTemplateDialog,
+  type ShotTemplateDialogMode,
+} from './ShotTemplateDialog';
 
 export type ShotWorkspaceView = 'list' | 'create' | 'auto-scene';
 export type ShotManagerPresentation = 'default' | 'landscape';
@@ -42,6 +46,8 @@ export function ShotManager({
     shotStore.getCurrentShotId,
   );
   const [status, setStatus] = useState('');
+  const [templateDialog, setTemplateDialog] =
+    useState<ShotTemplateDialogMode | null>(null);
   const project = snapshot?.project ?? null;
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
@@ -112,6 +118,49 @@ export function ShotManager({
     mutate(() => shotStore.setDuration(selectedShot.id, durationMs));
   };
 
+  const shotTemplateError = (error: unknown): string =>
+    error instanceof Error && error.message
+      ? error.message
+      : '镜头模板操作失败。';
+
+  const saveSelectedShotTemplate = (
+    name: string,
+    includeNonDialogueAudio: boolean,
+  ): string | null => {
+    if (!selectedShot) return '请先选择镜头。';
+    try {
+      shotStore.saveShotTemplate(
+        selectedShot.id,
+        name,
+        includeNonDialogueAudio,
+      );
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
+  const createShotFromTemplate = (
+    templateId: string,
+    name: string,
+  ): string | null => {
+    try {
+      shotStore.createFromTemplate(templateId, name);
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
+  const deleteShotTemplate = (templateId: string): string | null => {
+    try {
+      shotStore.deleteShotTemplate(templateId);
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
   return (
     <section
       className="shot-manager"
@@ -174,8 +223,10 @@ export function ShotManager({
                   index={selectedIndex}
                   onDuplicate={duplicateSelectedShot}
                   onDuplicateStructure={duplicateSelectedShotStructure}
+                  onCreateFromTemplate={() => setTemplateDialog('create')}
                   onRemove={removeSelectedShot}
                   onRename={renameSelectedShot}
+                  onSaveTemplate={() => setTemplateDialog('save')}
                   onSetDuration={setSelectedShotDuration}
                   shot={selectedShot}
                 />
@@ -195,8 +246,10 @@ export function ShotManager({
               key={selectedShot?.id ?? 'empty'}
               onDuplicate={duplicateSelectedShot}
               onDuplicateStructure={duplicateSelectedShotStructure}
+              onCreateFromTemplate={() => setTemplateDialog('create')}
               onRemove={removeSelectedShot}
               onRename={renameSelectedShot}
+              onSaveTemplate={() => setTemplateDialog('save')}
               onSetDuration={setSelectedShotDuration}
               project={project}
               projectRoot={snapshot?.projectRoot}
@@ -209,6 +262,17 @@ export function ShotManager({
         <output aria-live="polite" className="shot-manager-status">
           {status}
         </output>
+      ) : null}
+      {templateDialog ? (
+        <ShotTemplateDialog
+          mode={templateDialog}
+          onClose={() => setTemplateDialog(null)}
+          onCreate={createShotFromTemplate}
+          onDelete={deleteShotTemplate}
+          onSave={saveSelectedShotTemplate}
+          shot={selectedShot}
+          templates={project?.shotTemplates ?? []}
+        />
       ) : null}
     </section>
   );

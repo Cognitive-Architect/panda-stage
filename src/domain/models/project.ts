@@ -81,6 +81,7 @@ import {
   ShotV7Schema,
 } from './shot';
 import { SubtitleStyleSchema, SubtitleStyleV22Schema } from './subtitle';
+import { ShotTemplateSchema } from './shotTemplate';
 import { DialogueV5Schema } from './dialogue';
 import { TimelineEventV26Schema } from './timeline-event';
 import { UserMotionPresetSchema, UserMotionPresetV32Schema } from './userMotionPreset';
@@ -814,10 +815,23 @@ export const ProjectV41Schema = ProjectV40DataSchema.extend({
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
-const CurrentProjectDataSchema = ProjectV40DataSchema.extend({
-  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+const ProjectV47DataSchema = ProjectV40DataSchema.extend({
+  schemaVersion: z.literal(47),
   shots: z.array(ShotSchema),
 });
+
+const CurrentProjectDataSchema = ProjectV47DataSchema.extend({
+  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+  shotTemplates: z.array(ShotTemplateSchema).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Shot template IDs must be unique.',
+  ).optional(),
+});
+
+/** Frozen v47 envelope before named in-project Shot templates. */
+export const ProjectV47Schema = ProjectV47DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
 
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),

@@ -11,6 +11,7 @@ export * from './layer';
 export * from './project';
 export * from './shot';
 export * from './shotCamera';
+export * from './shotTemplate';
 export * from './subtitle';
 export * from './timeline-event';
 
