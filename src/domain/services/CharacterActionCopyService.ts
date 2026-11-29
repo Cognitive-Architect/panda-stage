@@ -18,10 +18,12 @@ import {
 } from '../constants';
 import {
   characterActionSourceExtentMs,
+  characterActionSourceFrameShotTime,
   characterActionSourceKeyFrameTimes,
+  isCharacterActionSourceFrameEditable,
   resolveCharacterActionSourceMapping,
   resolveCharacterActionSourceSample,
-  resolveShotTimeForCharacterActionSource,
+  type CharacterActionSourceKeyIdentity,
   type CharacterActionSourceMapping,
 } from '../character-action-source-time';
 import {
@@ -410,9 +412,9 @@ export function resolveCharacterActionInstanceEditForInput(
   };
 }
 
-/** Snap a continuous source time onto the shared 24 fps source frame grid. */
-function actionSourceFrameTimeMs(sourceTimeMs: number): number {
-  return frameTimeMs(Math.round((sourceTimeMs * TIMELINE_FPS) / 1_000));
+/** Persisted 24 fps source frame index for a source time. */
+function actionSourceFrameIndex(sourceTimeMs: number): number {
+  return Math.round((sourceTimeMs * TIMELINE_FPS) / 1_000);
 }
 
 /**
@@ -478,14 +480,17 @@ export function writeCharacterActionInstanceValues(
   partId: string,
   changes: Partial<Record<AnimationProperty, number>>,
 ): Project {
-  const { shot, layer, character, event } = resolveEditOwner(project, edit);
   if (edit.sourceMappingError) {
     throw new Error(`当前动作段的源时间范围无效：${edit.sourceMappingError}`);
   }
-  const currentAction = character.actions?.find((candidate) => candidate.id === edit.actionId);
-  if (!isCharacterActionInstanceCopyForLayer(currentAction, layer.id)) {
-    throw new Error('当前动作段已不是独立副本，请重新选择。');
-  }
+  const {
+    shot,
+    layer,
+    character,
+    event,
+    action: currentAction,
+    mapping,
+  } = currentInstanceEditContext(project, edit);
   const protectedPartIds = characterFaceAndMouthPartIds(character);
   if (protectedPartIds.has(partId)) {
     throw new Error('脸部和嘴型部件由表情系统控制，不能写入动作副本。');
@@ -494,15 +499,11 @@ export function writeCharacterActionInstanceValues(
   if (!part) throw new Error('角色默认姿势中已没有此部件。');
   if (!part.visible) throw new Error('无法编辑此动画部件。');
 
-  const sourceTimeMs = actionSourceFrameTimeMs(edit.sourceFrameTimeMs);
-  if (!Number.isFinite(sourceTimeMs) || sourceTimeMs < 0) {
-    throw new Error('请选择镜头内的有效帧。');
+  const sourceFrameIndex = actionSourceFrameIndex(edit.sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
   }
-  const mappingResult = resolveCharacterActionSourceMapping(event, currentAction);
-  if (!mappingResult.supported) {
-    throw new Error(`当前动作段的源时间范围无效：${mappingResult.reason}`);
-  }
-  const { mapping } = mappingResult;
+  const sourceTimeMs = frameTimeMs(sourceFrameIndex);
   const clipTracks = layer.animationClip?.version === 1 ? layer.animationClip.tracks : [];
   // The 0 ms seed key represents the un-overridden pose at the Shot time that
   // maps to source 0. For a trimmed source window that Shot time lies before
@@ -579,6 +580,43 @@ function resolveEditOwner(
   return { shot, layer, character, event };
 }
 
+interface CurrentInstanceEditContext {
+  shot: Shot;
+  layer: Layer;
+  character: AdaptivePartsCharacter;
+  event: CharacterActionEvent;
+  action: LayeredCharacterAction;
+  mapping: CharacterActionSourceMapping;
+}
+
+/**
+ * Re-resolve an instance edit against the current project before a late write.
+ * The event must still reference the same action and the action tracks must be
+ * byte-identical to the snapshot the edit was resolved from; otherwise a drag
+ * that finished after an event/action/undo change would silently write the
+ * wrong copy.
+ */
+function currentInstanceEditContext(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+): CurrentInstanceEditContext {
+  const { shot, layer, character, event } = resolveEditOwner(project, edit);
+  if (event.actionId !== edit.actionId) {
+    throw new Error('动作段引用已变化，请重新选择后再操作。');
+  }
+  const action = (character.actions ?? []).find((candidate) => candidate.id === edit.actionId);
+  if (!action || !('kind' in action) || !isCharacterActionInstanceCopyForLayer(action, layer.id)) {
+    throw new Error('当前动作段已不是独立副本，请重新选择。');
+  }
+  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks)) {
+    throw new Error('动作关键帧已变化，请重新选择后再操作。');
+  }
+  const mappingResult = resolveCharacterActionSourceMapping(event, action);
+  if (!mappingResult.supported) {
+    throw new Error(`当前动作段的源时间范围无效：${mappingResult.reason}`);
+  }
+  return { shot, layer, character, event, action, mapping: mappingResult.mapping };
+}
 
 /** Editing address with an optional stale-write guard on the event's action. */
 export interface CharacterActionSourceEditAddress extends CharacterActionInstanceAddress {
@@ -741,6 +779,57 @@ export function resetCharacterActionEventSourceMapping(
     playbackRate: undefined,
     loop: undefined,
   });
+}
+
+/** One Part the current instance copy is allowed to pivot-calibrate. */
+export interface CharacterActionPivotTarget {
+  readonly partId: string;
+  readonly name: string;
+}
+
+/**
+ * #1492/1506: the Parts a pivot calibration UI may offer for one segment. The
+ * same face/mouth protection and rotation/scale-track requirement as the
+ * formal write path, so the UI never exposes an action that would be rejected.
+ */
+export function characterActionInstancePivotTargets(
+  project: Project,
+  address: CharacterActionSourceEditAddress,
+): CharacterActionPivotTarget[] {
+  const context = sourceEditContext(project, address);
+  if (context.action.instanceScope?.layerId !== context.layer.id) {
+    throw new Error('请先复制独立副本再校准枢轴。');
+  }
+  const protectedIds = characterFaceAndMouthPartIds(context.character);
+  const mappedPartIds = new Set(context.action.tracks
+    .filter((track) =>
+      track.property === 'transform.rotationDeg' ||
+      track.property === 'transform.scaleX' ||
+      track.property === 'transform.scaleY')
+    .map((track) => track.partId));
+  return context.character.parts
+    .filter((part) => mappedPartIds.has(part.partId) && part.visible && !protectedIds.has(part.partId))
+    .map((part) => ({ partId: part.partId, name: part.displayName ?? part.partId }));
+}
+
+/**
+ * True when one action segment references a private copy that other events in
+ * this project also reference; the segment can then be re-cloned independently
+ * without touching the other segments.
+ */
+export function isCharacterActionCopySharedByOtherEvents(
+  project: Project,
+  address: CharacterActionInstanceAddress,
+): boolean {
+  const { shot, layer, character } = selectedCharacterShot(
+    project,
+    address.shotId,
+    address.layerId,
+  );
+  const event = actionEventOnLayer(shot, layer.id, address.eventId);
+  const action = character.actions?.find((candidate) => candidate.id === event.actionId);
+  if (!action || !('kind' in action) || !action.instanceScope) return false;
+  return isActionReferenced(project, action.id, event.id);
 }
 
 /**
@@ -924,11 +1013,9 @@ function storeActionPartTracks(
   partId: string,
   nextTracks: readonly AnimationTrack[],
 ): Project {
-  const { character } = resolveEditOwner(project, edit);
-  const current = (character.actions ?? []).find((candidate) => candidate.id === edit.actionId);
-  if (!isCharacterActionInstanceCopyForLayer(current, edit.layerId)) {
-    throw new Error('当前动作段已不是独立副本，请重新选择。');
-  }
+  // Re-validate the event/action reference and the source snapshot before the
+  // atomic replacement, so a late drag can never write a re-pointed segment.
+  const { character, action: current } = currentInstanceEditContext(project, edit);
   const nextAction = LayeredCharacterActionSchema.parse({
     ...current,
     tracks: replaceActionPartTracks(current, partId, nextTracks),
@@ -941,24 +1028,84 @@ function storeActionPartTracks(
   );
 }
 
+/** One editable source key of a Part with its current Shot projection. */
+export interface CharacterActionInstanceKeyRef extends CharacterActionSourceKeyIdentity {
+  readonly partId: string;
+  readonly layerId: string;
+  /** Shot projection inside the current loop cycle (display only). */
+  readonly shotTimeMs: number;
+}
+
 /**
- * Delete all source keys of one Part at the edit's quantized source frame. The
- * 0 ms seed and "at least two keys" invariant are preserved; the Layer clip is
- * never touched.
+ * #1506 F7: the lane marker identity. The Shot time is a projection only; the
+ * event/action/source-frame (plus the displayed loop cycle) is the real key
+ * address every edit uses.
  */
-export function deleteCharacterActionInstanceKey(
+export function characterActionInstanceKeyRefs(
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: string,
+): CharacterActionInstanceKeyRef[] {
+  const mapping = requireSupportedMapping(edit);
+  const refs: CharacterActionInstanceKeyRef[] = [];
+  const seen = new Set<string>();
+  for (const keyTimeMs of characterActionSourceKeyFrameTimes(edit.action, partId, mapping)) {
+    const sourceFrameIndex = actionSourceFrameIndex(keyTimeMs);
+    const sourceFrameTimeMs = frameTimeMs(sourceFrameIndex);
+    const identity = `${sourceFrameTimeMs}`;
+    if (seen.has(identity)) continue;
+    if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) continue;
+    const shotTimeMs = characterActionSourceFrameShotTime(
+      edit.event,
+      mapping,
+      sourceFrameIndex,
+      edit.loopIndex,
+    );
+    if (shotTimeMs === null) continue;
+    seen.add(identity);
+    refs.push({
+      eventId: edit.event.id,
+      actionId: edit.action.id,
+      partId,
+      layerId: edit.layerId,
+      sourceFrameIndex,
+      sourceFrameTimeMs,
+      loopIndex: edit.loopIndex,
+      shotTimeMs,
+    });
+  }
+  return refs.sort(
+    (left, right) => left.shotTimeMs - right.shotTimeMs || left.sourceFrameTimeMs - right.sourceFrameTimeMs,
+  );
+}
+
+/**
+ * Delete all source keys of one Part at a resolved source frame. The 0 ms seed
+ * and "at least two keys" invariant are preserved; the Layer clip is never
+ * touched.
+ */
+export function deleteCharacterActionInstanceKeyAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
   partId: string,
+  sourceFrameTimeMs: number,
 ): Project {
-  requireSupportedMapping(edit);
-  const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
-  const next = deleteTargetKeyAtTime(tracks, target, edit.sourceFrameTimeMs, {
+  const context = currentInstanceEditContext(project, edit);
+  const sourceFrameIndex = actionSourceFrameIndex(sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(context.mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
+  }
+  const targetTimeMs = frameTimeMs(sourceFrameIndex);
+  if (targetTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
+  const target = actionPartTargetRef(context.layer.id, partId);
+  const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, partId);
+  if (!compositeKeyTimesForTarget(tracks, target).includes(targetTimeMs)) {
+    throw new Error('找不到要删除的源动作关键帧。');
+  }
+  const next = deleteTargetKeyAtTime(tracks, target, targetTimeMs, {
     protectedBaseMessage: '0 秒基础姿势关键帧不可删除。',
     missingMessage: '找不到要删除的源动作关键帧。',
   });
-  const extentMs = characterActionSourceExtentMs(edit.action);
+  const extentMs = characterActionSourceExtentMs(context.action);
   const normalized = next.map((track) => {
     if (track.keys.length >= 2) return track;
     const [only] = track.keys;
@@ -979,6 +1126,108 @@ export function deleteCharacterActionInstanceKey(
   return storeActionPartTracks(project, edit, partId, normalized);
 }
 
+/** Backwards-compatible wrapper addressing the key resolved on the edit. */
+export function deleteCharacterActionInstanceKey(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: string,
+): Project {
+  return deleteCharacterActionInstanceKeyAtSourceFrame(
+    project,
+    edit,
+    partId,
+    edit.sourceFrameTimeMs,
+  );
+}
+
+/** Validate a source-frame batch against the mapping's editable window. */
+function editableSourceFrameTimes(
+  mapping: CharacterActionSourceMapping,
+  fromSourceFrameTimesMs: readonly number[],
+): number[] {
+  if (fromSourceFrameTimesMs.length === 0) {
+    throw new Error('请先选择要移动的动作源关键帧。');
+  }
+  return [...new Set(fromSourceFrameTimesMs.map((timeMs) => {
+    const sourceFrameIndex = actionSourceFrameIndex(timeMs);
+    const sourceFrameTimeMs = frameTimeMs(sourceFrameIndex);
+    if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) {
+      throw new Error('源关键帧不在可编辑的源时间范围内。');
+    }
+    if (sourceFrameTimeMs === 0) {
+      throw new Error('0 秒基础姿势关键帧不可移动。');
+    }
+    return sourceFrameTimeMs;
+  }))].sort((left, right) => left - right);
+}
+
+/**
+ * #1506 F7: atomically retime a batch of SOURCE keys by a source-frame delta.
+ * The planner keeps collision/crossing validation and the same atomic commit
+ * path as the Layer clip; only the time base is the source frame grid.
+ */
+export function retimeCharacterActionInstanceSourceKeys(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: string,
+  fromSourceFrameTimesMs: readonly number[],
+  sourceDeltaFrames: number,
+): Project {
+  const context = currentInstanceEditContext(project, edit);
+  const fromTimesMs = editableSourceFrameTimes(context.mapping, fromSourceFrameTimesMs);
+  if (!Number.isInteger(sourceDeltaFrames)) throw new Error('帧偏移量必须是整数。');
+  if (sourceDeltaFrames === 0) return project;
+  const target = actionPartTargetRef(context.layer.id, partId);
+  const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, partId);
+  const extentMs = characterActionSourceExtentMs(context.action);
+  const plan = planTargetKeysRetime(
+    tracks,
+    target,
+    extentMs,
+    { fromTimesMs, deltaFrames: sourceDeltaFrames },
+    SOURCE_RETIME_POLICY,
+  );
+  if (!plan.changed) return project;
+  for (const move of plan.moves) {
+    const targetFrame = actionSourceFrameIndex(move.toTimeMs);
+    if (!isCharacterActionSourceFrameEditable(context.mapping, targetFrame)) {
+      throw new Error('目标时间不能超出动作源范围。');
+    }
+  }
+  return storeActionPartTracks(project, edit, partId, applyTargetKeyMoves(tracks, target, plan.moves));
+}
+
+/** Plan the source-frame batch without mutating the project. */
+export function planCharacterActionInstanceSourceKeysRetime(
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: string,
+  fromSourceFrameTimesMs: readonly number[],
+  sourceDeltaFrames: number,
+): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
+  const mapping = requireSupportedMapping(edit);
+  const fromTimesMs = editableSourceFrameTimes(mapping, fromSourceFrameTimesMs);
+  if (!Number.isInteger(sourceDeltaFrames)) throw new Error('帧偏移量必须是整数。');
+  if (sourceDeltaFrames === 0) {
+    return { changed: false, moves: fromTimesMs.map((timeMs) => ({ fromTimeMs: timeMs, toTimeMs: timeMs })) };
+  }
+  const target = actionPartTargetRef(edit.layerId, partId);
+  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
+  const extentMs = characterActionSourceExtentMs(edit.action);
+  const plan = planTargetKeysRetime(
+    tracks,
+    target,
+    extentMs,
+    { fromTimesMs, deltaFrames: sourceDeltaFrames },
+    SOURCE_RETIME_POLICY,
+  );
+  for (const move of plan.moves) {
+    if (!isCharacterActionSourceFrameEditable(mapping, actionSourceFrameIndex(move.toTimeMs))) {
+      throw new Error('目标时间不能超出动作源范围。');
+    }
+  }
+  return { changed: plan.changed, moves: plan.moves };
+}
+
 /** Move one source composite key by a Shot-time drag (mapped through the rate). */
 export function retimeCharacterActionInstanceKey(
   project: Project,
@@ -990,20 +1239,13 @@ export function retimeCharacterActionInstanceKey(
   requireSupportedMapping(edit);
   const from = sourceFrameAtShotTimeMs(edit, fromShotTimeMs);
   const to = sourceFrameAtShotTimeMs(edit, toShotTimeMs);
-  const deltaFrames = to.sourceFrameIndex - from.sourceFrameIndex;
-  if (deltaFrames === 0) return project;
-  const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
-  const extentMs = characterActionSourceExtentMs(edit.action);
-  const plan = planTargetKeysRetime(
-    tracks,
-    target,
-    extentMs,
-    { fromTimesMs: [from.sourceFrameTimeMs], deltaFrames },
-    SOURCE_RETIME_POLICY,
+  return retimeCharacterActionInstanceSourceKeys(
+    project,
+    edit,
+    partId,
+    [from.sourceFrameTimeMs],
+    to.sourceFrameIndex - from.sourceFrameIndex,
   );
-  if (!plan.changed) return project;
-  return storeActionPartTracks(project, edit, partId, applyTargetKeyMoves(tracks, target, plan.moves));
 }
 
 /** Atomically shift several source composite keys by a Shot-frame delta. */
@@ -1013,27 +1255,18 @@ export function retimeCharacterActionInstanceKeys(
   partId: string,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
+  sourceDeltaFrames?: number,
 ): Project {
   const mapping = requireSupportedMapping(edit);
-  if (!Number.isInteger(deltaFrames) || deltaFrames === 0) {
-    if (fromShotTimesMs.length === 0) throw new Error('请先选择要移动的动作源关键帧。');
-    return project;
-  }
   const fromTimesMs = fromShotTimesMs.map((timeMs) => sourceFrameAtShotTimeMs(edit, timeMs).sourceFrameTimeMs);
-  const sourceDeltaFrames = Math.round(deltaFrames * mapping.playbackRate);
-  if (sourceDeltaFrames === 0) return project;
-  const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
-  const extentMs = characterActionSourceExtentMs(edit.action);
-  const plan = planTargetKeysRetime(
-    tracks,
-    target,
-    extentMs,
-    { fromTimesMs, deltaFrames: sourceDeltaFrames },
-    SOURCE_RETIME_POLICY,
+  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate);
+  return retimeCharacterActionInstanceSourceKeys(
+    project,
+    edit,
+    partId,
+    fromTimesMs,
+    resolvedSourceDelta,
   );
-  if (!plan.changed) return project;
-  return storeActionPartTracks(project, edit, partId, applyTargetKeyMoves(tracks, target, plan.moves));
 }
 
 /** Plan an atomic source-key shift for the lane without mutating the project. */
@@ -1042,21 +1275,16 @@ export function planCharacterActionInstanceKeysRetime(
   partId: string,
   fromShotTimesMs: readonly number[],
   deltaFrames: number,
+  sourceDeltaFrames?: number,
 ): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
   const mapping = requireSupportedMapping(edit);
-  const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
-  const extentMs = characterActionSourceExtentMs(edit.action);
   const fromTimesMs = fromShotTimesMs.map((timeMs) => sourceFrameAtShotTimeMs(edit, timeMs).sourceFrameTimeMs);
-  const sourceDeltaFrames = Math.round(deltaFrames * mapping.playbackRate);
-  const plan = planTargetKeysRetime(
-    tracks,
-    target,
-    extentMs,
-    { fromTimesMs, deltaFrames: sourceDeltaFrames },
-    SOURCE_RETIME_POLICY,
+  return planCharacterActionInstanceSourceKeysRetime(
+    edit,
+    partId,
+    fromTimesMs,
+    sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate),
   );
-  return { changed: plan.changed, moves: plan.moves };
 }
 
 /** Paste a full pose snapshot at the edit's source frame (same seed semantics). */
@@ -1070,39 +1298,54 @@ export function pasteCharacterActionInstancePose(
 }
 
 /** Set the outgoing easing of one source composite key. */
-export function setCharacterActionInstanceKeyEasing(
+export function setCharacterActionInstanceKeyEasingAtSourceFrame(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
   partId: string,
+  sourceFrameTimeMs: number,
   interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
 ): Project {
-  requireSupportedMapping(edit);
-  const target = actionPartTargetRef(edit.layerId, partId);
-  const tracks = actionPartTracksAsAnimationTracks(edit.action, edit.layerId, partId);
-  const next = setTargetKeyEasing(tracks, target, edit.sourceFrameTimeMs, interpolationToNext, {
+  const context = currentInstanceEditContext(project, edit);
+  const sourceFrameIndex = actionSourceFrameIndex(sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(context.mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
+  }
+  const targetTimeMs = frameTimeMs(sourceFrameIndex);
+  if (!actionSourceCompositeTimes(edit, partId).includes(targetTimeMs)) {
+    throw new Error('找不到要修改补间的源动作关键帧。');
+  }
+  const target = actionPartTargetRef(context.layer.id, partId);
+  const tracks = actionPartTracksAsAnimationTracks(context.action, context.layer.id, partId);
+  const next = setTargetKeyEasing(tracks, target, targetTimeMs, interpolationToNext, {
     missingOutgoingMessage: '当前源关键帧没有可修改的补间区间。',
   });
   if (next === tracks) return project;
   return storeActionPartTracks(project, edit, partId, next);
 }
 
-/** Source keys of one Part mapped to Shot times inside the edit's current loop cycle. */
+/** Set the outgoing easing of the key resolved on the edit. */
+export function setCharacterActionInstanceKeyEasing(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  partId: string,
+  interpolationToNext: LayeredCharacterAction['tracks'][number]['keys'][number]['interpolationToNext'],
+): Project {
+  return setCharacterActionInstanceKeyEasingAtSourceFrame(
+    project,
+    edit,
+    partId,
+    edit.sourceFrameTimeMs,
+    interpolationToNext,
+  );
+}
+
+/** Source key projections of one Part (including the non-loop terminal hold). */
 export function characterActionInstanceKeyShotTimes(
   edit: ResolvedCharacterActionInstanceEdit,
   partId: string,
 ): number[] {
-  const mapping = requireSupportedMapping(edit);
-  const shotTimes: number[] = [];
-  for (const sourceTimeMs of characterActionSourceKeyFrameTimes(edit.action, partId, mapping)) {
-    const resolved = resolveShotTimeForCharacterActionSource(
-      edit.event,
-      mapping,
-      sourceTimeMs,
-      edit.loopIndex,
-    );
-    if (resolved) shotTimes.push(resolved.shotTimeMs);
-  }
-  return shotTimes.sort((left, right) => left - right);
+  return [...new Set(characterActionInstanceKeyRefs(edit, partId).map((ref) => ref.shotTimeMs))]
+    .sort((left, right) => left - right);
 }
 
 /** Lane outgoing-interval probe for a marker displayed at `shotTimeMs`. */
@@ -1111,6 +1354,9 @@ export function characterActionInstanceHasOutgoingIntervalAtShotTime(
   partId: string,
   shotTimeMs: number,
 ): boolean {
+  const ref = characterActionInstanceKeyRefs(edit, partId)
+    .find((candidate) => candidate.shotTimeMs === shotTimeMs);
+  if (ref) return characterActionInstanceHasOutgoingInterval(edit, partId, ref.sourceFrameTimeMs);
   const sample = resolveCharacterActionSourceSample(edit.event, edit.action, shotTimeMs);
   if (!sample) return false;
   return characterActionInstanceHasOutgoingInterval(edit, partId, sample.sourceFrameTimeMs);
@@ -1122,6 +1368,9 @@ export function characterActionInstanceCompositeKeyEasingAtShotTime(
   partId: string,
   shotTimeMs: number,
 ) {
+  const ref = characterActionInstanceKeyRefs(edit, partId)
+    .find((candidate) => candidate.shotTimeMs === shotTimeMs);
+  if (ref) return characterActionInstanceCompositeKeyEasing(edit, partId, ref.sourceFrameTimeMs);
   const sample = resolveCharacterActionSourceSample(edit.event, edit.action, shotTimeMs);
   if (!sample) return null;
   return characterActionInstanceCompositeKeyEasing(edit, partId, sample.sourceFrameTimeMs);
