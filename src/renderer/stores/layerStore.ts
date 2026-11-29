@@ -35,6 +35,7 @@ import {
   type LayerDisplayTransformPatch,
   type LayerOrderAction,
   type LayerTransformInput,
+  type NativeGraphicNodeSource,
   type OrbitFlightInput,
   type PathArrayInput,
   type PinWarpMeshDensity,
@@ -604,7 +605,8 @@ export class LayerStore {
   addNativeGraphicNode(input: {
     readonly animationId: string;
     readonly frameOrdinal: number;
-    readonly source: { readonly animationId: string; readonly frameOrdinal: number; readonly nodePath: readonly string[] };
+    readonly layerIndex?: number;
+    readonly source: NativeGraphicNodeSource;
     readonly afterNodePath?: readonly string[];
   }): readonly string[] {
     const snapshot = this.editorStore.getSnapshot();
@@ -623,7 +625,7 @@ export class LayerStore {
     readonly animationId: string;
     readonly frameOrdinal: number;
     readonly nodePath: readonly string[];
-    readonly source: { readonly animationId: string; readonly frameOrdinal: number; readonly nodePath: readonly string[] };
+    readonly source: NativeGraphicNodeSource;
   }): Project {
     const snapshot = this.editorStore.getSnapshot();
     if (!snapshot) throw new Error('请先打开项目。');

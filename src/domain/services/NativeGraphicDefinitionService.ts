@@ -104,20 +104,60 @@ export interface NativeGraphicNodeTarget {
   readonly nodePath: readonly string[];
 }
 
-export interface NativeGraphicNodeSource {
-  readonly animationId: string;
-  readonly frameOrdinal: number;
-  readonly nodePath: readonly string[];
+/**
+ * A legal content source accepted by the native Definition authoring service.
+ *
+ * - `graphic-node`: a real node address inside an existing structured Graphic
+ *   Definition (editable vector Shape or already-bound media node).
+ * - `media-asset`: an existing project image asset, used as already-bound media.
+ *   It is never turned into a fabricated FLA archive or an empty placeholder.
+ *
+ * The node source stays address-based (`animationId` / `frameOrdinal` /
+ * `nodePath`); the target is re-resolved from the live Project when the write
+ * runs, so a cancelled or stale picker selection never writes elsewhere.
+ */
+export type NativeGraphicNodeSource =
+  | {
+      /** Historical node source shape; omitted `kind` keeps old callers working. */
+      readonly kind?: 'graphic-node';
+      readonly animationId: string;
+      readonly frameOrdinal: number;
+      readonly nodePath: readonly string[];
+    }
+  | {
+      readonly kind: 'media-asset';
+      readonly assetId: string;
+    };
+
+export interface NativeGraphicNodeSourceSummary {
+  /** Number of editable leaves the source resolves to (a Group may resolve many). */
+  readonly leafCount: number;
+  readonly kinds: readonly ('vector' | 'bitmap')[];
 }
 
 export interface AddNativeGraphicNodeInput {
   readonly animationId: string;
+  /** Played/exposure cell or authored frame ordinal; writes hit the authored frame. */
   readonly frameOrdinal: number;
+  /**
+   * Target content layer inside the authoritative authored frame. Omitted keeps
+   * the historical first-layer default; the value is re-validated on write.
+   */
+  readonly layerIndex?: number;
   /** Source editable node/media to copy into the native Definition. */
   readonly source: NativeGraphicNodeSource;
   /** Insert after this sibling node path; omitted appends to the end. */
   readonly afterNodePath?: readonly string[];
   readonly createId?: () => string;
+}
+
+export interface AddNativeGraphicNodeResult {
+  readonly project: Project;
+  readonly nodePath: readonly string[];
+  /** Layer that received the new content (validated authored-frame layer). */
+  readonly layerIndex: number;
+  /** Authored keyframe ordinal that actually owns the new content. */
+  readonly authoredFrameOrdinal: number;
 }
 
 export interface ReplaceNativeGraphicNodeInput extends NativeGraphicNodeTarget {
@@ -936,10 +976,39 @@ function commitNativeStructure(
   return ProjectSchema.parse({ ...project, animations: nextAnimations });
 }
 
+/**
+ * Resolves an existing project image asset into a legal bound-media leaf. The
+ * asset stays the single source of truth: no FLA provenance, frame media, or
+ * placeholder bitmap is fabricated here.
+ */
+function mediaLeafFromAsset(project: Project, assetId: string): ResolvedBitmapLeaf {
+  const asset = project.assets.find(
+    (candidate) => candidate.id === assetId && candidate.kind === 'image',
+  );
+  if (!asset || asset.kind !== 'image') {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_MEDIA_UNRESOLVED',
+      '找不到所选图片素材，请重新从素材库选择。',
+    );
+  }
+  return {
+    kind: 'bitmap',
+    label: asset.name || '图片素材',
+    worldTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    assetId: asset.id,
+    assetName: asset.name,
+    width: asset.width ?? 0,
+    height: asset.height ?? 0,
+  };
+}
+
 function editableLeavesFromSource(
   project: Project,
   source: NativeGraphicNodeSource,
 ): ResolvedContentLeaf[] {
+  if (source.kind === 'media-asset') {
+    return [mediaLeafFromAsset(project, source.assetId)];
+  }
   const { definition } = resolveNativeDefinition(project, source.animationId);
   return resolvedLeavesForNode({
     project,
@@ -947,6 +1016,47 @@ function editableLeavesFromSource(
     frameOrdinal: source.frameOrdinal,
     nodePath: source.nodePath,
   });
+}
+
+/**
+ * UI/validation projection of a picked source. It re-uses the exact resolution
+ * path the write uses, so a picker can explain why a source is unusable before
+ * the creator confirms and without mutating the Project.
+ */
+export function describeNativeGraphicNodeSource(
+  project: Project,
+  source: NativeGraphicNodeSource,
+): NativeGraphicNodeSourceSummary {
+  const leaves = editableLeavesFromSource(project, source);
+  const kinds = new Set<'vector' | 'bitmap'>();
+  for (const leaf of leaves) kinds.add(leaf.kind);
+  return { leafCount: leaves.length, kinds: [...kinds] };
+}
+
+/**
+ * Places freshly added bound media at the authored canvas center. Definition
+ * coordinates are the Definition's own canvas space, so no foreign scene/Layer
+ * transform is imported; replacing a node keeps the node's authored matrix.
+ */
+function centeredMediaTransform(
+  definition: FlaGraphicDefinition,
+  leaf: ResolvedContentLeaf,
+): AffineMatrix2D {
+  if (leaf.kind !== 'bitmap' || leaf.width <= 0 || leaf.height <= 0) {
+    return { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+  }
+  const canvas = definition.source.canvas;
+  if (canvas.width <= 0 || canvas.height <= 0) {
+    return { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+  }
+  return {
+    a: 1,
+    b: 0,
+    c: 0,
+    d: 1,
+    tx: (canvas.width - leaf.width) / 2,
+    ty: (canvas.height - leaf.height) / 2,
+  };
 }
 
 /** Removes one native node and its children; referencing instance overrides are pruned. */
@@ -1024,21 +1134,27 @@ export function moveNativeGraphicNode(
 export function addNativeGraphicNode(
   project: Project,
   input: AddNativeGraphicNodeInput,
-): { readonly project: Project; readonly nodePath: readonly string[] } {
+): AddNativeGraphicNodeResult {
   const { definition } = resolveNativeEditableDefinition(project, input.animationId);
   // Exposure cells may be held; the new content is authored on the real
   // authored keyframe that the cell exposes, never on the cell itself.
   const { frame, authoredOrdinal } = requireNativeAuthoredFrame(definition, input.frameOrdinal);
   const leaves = editableLeavesFromSource(project, input.source);
   const structure = definition.structure!;
-  const layerIndex = 0;
-  const layer = frame.layers[layerIndex];
-  if (!layer) {
+  // Historical callers append to the first layer; a creator-selected content
+  // layer is validated against the authoritative authored frame.
+  const layerIndex = input.layerIndex ?? 0;
+  if (
+    !Number.isSafeInteger(layerIndex) ||
+    layerIndex < 0 ||
+    layerIndex >= frame.layers.length
+  ) {
     throw new LayerServiceError(
-      'NATIVE_GRAPHIC_FRAME_REQUIRED',
-      '当前元件帧缺少内容图层，无法添加节点。',
+      'NATIVE_GRAPHIC_LAYER_NOT_FOUND',
+      '当前作者帧找不到所选内容图层，请重新选择目标层。',
     );
   }
+  const layer = frame.layers[layerIndex]!;
   const createId = input.createId ?? (() => crypto.randomUUID());
   let insertIndex = layer.nodes.length;
   if (input.afterNodePath) {
@@ -1055,6 +1171,12 @@ export function addNativeGraphicNode(
         '仅支持在一级节点之后插入新节点。',
       );
     }
+    if (location.layerIndex !== layerIndex) {
+      throw new LayerServiceError(
+        'NATIVE_GRAPHIC_SELECTION_INVALID',
+        '插入位置不在所选目标图层，请重新选择。',
+      );
+    }
     insertIndex = location.index + 1;
   }
   const newNodes: FlaGraphicStructureNode[] = [];
@@ -1066,7 +1188,13 @@ export function addNativeGraphicNode(
   const newPaths: string[][] = [];
   leaves.forEach((leaf, offset) => {
     const nodeId = newNativeNodeId(createId);
-    const built = buildNativeNodeFromLeaf(leaf, nodeId, insertIndex + offset, leaf.worldTransform);
+    // Bound media is centered in the Definition's own canvas; graphic-node
+    // sources keep their already-resolved Definition-space transform.
+    const placement =
+      input.source.kind === 'media-asset'
+        ? centeredMediaTransform(definition, leaf)
+        : leaf.worldTransform;
+    const built = buildNativeNodeFromLeaf(leaf, nodeId, insertIndex + offset, placement);
     newNodes.push(built.node);
     newPaths.push([nodeId]);
     if (built.shapeOverride) {
@@ -1098,12 +1226,140 @@ export function addNativeGraphicNode(
   return {
     project: commitNativeStructure(project, definition.id, nextStructure, shapeOverrides),
     nodePath: newPaths[0]!,
+    layerIndex,
+    authoredFrameOrdinal: authoredOrdinal,
   };
 }
 
 /**
- * Replaces one native node's content with an editable source shape/media while
- * keeping the node's author identity, draw order, and placement.
+ * Removes shape overrides for one node path in exactly one authored frame. The
+ * same persisted node identity can carry per-frame content, so other frames'
+ * overrides must never be cleared by a frame-local replacement.
+ */
+function removeShapeOverridePathsInFrame(
+  overrides: Record<string, Record<string, FlaGraphicShapeNodeOverride>>,
+  frameOrdinal: number,
+  removedPath: readonly string[],
+): Record<string, Record<string, FlaGraphicShapeNodeOverride>> {
+  const frameKey = String(frameOrdinal);
+  const frameMap = overrides[frameKey];
+  if (!frameMap) return overrides;
+  const nextFrame: Record<string, FlaGraphicShapeNodeOverride> = {};
+  for (const [pathKey, nodeOverride] of Object.entries(frameMap)) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(pathKey);
+    } catch {
+      continue;
+    }
+    if (
+      !Array.isArray(parsed) ||
+      !parsed.every((entry): entry is string => typeof entry === 'string')
+    ) {
+      continue;
+    }
+    const underRemoved =
+      parsed.length >= removedPath.length &&
+      removedPath.every((id, index) => parsed[index] === id);
+    if (!underRemoved) nextFrame[pathKey] = nodeOverride;
+  }
+  const next = { ...overrides };
+  if (Object.keys(nextFrame).length > 0) next[frameKey] = nextFrame;
+  else delete next[frameKey];
+  return next;
+}
+
+/**
+ * Drops stale instance-only content edits for one replaced node path at one
+ * authored frame. The instance transform override is kept (the node identity and
+ * authored matrix are preserved), while shape/text edits authored against the
+ * removed content can never leak onto the new content. Other nodes, frames, and
+ * instances are untouched.
+ */
+function pruneReplacedPathInstanceOverrides(
+  project: Project,
+  animationId: string,
+  authoredOrdinal: number,
+  nodePath: readonly string[],
+): Project {
+  const frameKey = String(authoredOrdinal);
+  const pathKey = [...nodePath];
+  const matchesPath = (key: string): boolean => {
+    let path: unknown;
+    try {
+      path = JSON.parse(key);
+    } catch {
+      return false;
+    }
+    return (
+      Array.isArray(path) &&
+      path.length === pathKey.length &&
+      path.every((entry, index) => entry === pathKey[index])
+    );
+  };
+  let changed = false;
+  const shots = project.shots.map((shot) => {
+    let shotChanged = false;
+    const layers = shot.layers.map((layer) => {
+      if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
+        return layer;
+      }
+      const shapeFrame = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
+      const textFrame = layer.flaGraphicInstanceTextOverrides?.[frameKey];
+      const hasShapeEdit = Boolean(shapeFrame && Object.keys(shapeFrame).some(matchesPath));
+      const hasTextEdit = Boolean(textFrame && Object.keys(textFrame).some(matchesPath));
+      if (!hasShapeEdit && !hasTextEdit) return layer;
+      shotChanged = true;
+      const nextLayer = { ...layer };
+      if (hasShapeEdit && layer.flaGraphicInstanceShapeOverrides) {
+        const nextFrame = { ...shapeFrame };
+        for (const key of Object.keys(shapeFrame!)) {
+          if (matchesPath(key)) delete nextFrame[key];
+        }
+        const nextShape = { ...layer.flaGraphicInstanceShapeOverrides };
+        if (Object.keys(nextFrame).length > 0) nextShape[frameKey] = nextFrame;
+        else delete nextShape[frameKey];
+        if (Object.keys(nextShape).length > 0) {
+          nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
+        } else {
+          delete nextLayer.flaGraphicInstanceShapeOverrides;
+        }
+      }
+      if (hasTextEdit && layer.flaGraphicInstanceTextOverrides) {
+        const nextFrame = { ...textFrame };
+        for (const key of Object.keys(textFrame!)) {
+          if (matchesPath(key)) delete nextFrame[key];
+        }
+        const nextText = { ...layer.flaGraphicInstanceTextOverrides };
+        if (Object.keys(nextFrame).length > 0) nextText[frameKey] = nextFrame;
+        else delete nextText[frameKey];
+        if (Object.keys(nextText).length > 0) {
+          nextLayer.flaGraphicInstanceTextOverrides = nextText;
+        } else {
+          delete nextLayer.flaGraphicInstanceTextOverrides;
+        }
+      }
+      return nextLayer;
+    });
+    if (shotChanged) changed = true;
+    return shotChanged ? { ...shot, layers } : shot;
+  });
+  return changed ? { ...project, shots } : project;
+}
+
+/**
+ * Replaces one native leaf node's content with an editable source shape/media
+ * while keeping the node's author identity, draw order, and local matrix.
+ *
+ * The replaced content registers its own real bounds (`fallbackViewBox` for a
+ * Shape, bound media asset for a bitmap) and resource references, so no stale
+ * geometry or media of the previous content survives. Only the authored frame's
+ * shared Shape override for the replaced path is rewritten; other authored
+ * frames, other nodes, other Definitions, and the placement contract stay
+ * untouched. Stale instance-only Shape/text edits authored against the removed
+ * content are pruned locally; internal-timeline tracks and Shape Tweens are
+ * identity-based and stay as-is (a region mismatch degrades to the authored
+ * content instead of being silently deleted).
  */
 export function replaceNativeGraphicNode(
   project: Project,
@@ -1126,6 +1382,12 @@ export function replaceNativeGraphicNode(
       '只能替换原生元件内的节点内容。',
     );
   }
+  if (targetNode.type === 'group' || targetNode.type === 'symbol') {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_TARGET_NOT_LEAF',
+      '只能替换单个形状或媒体叶节点；分组或元件请先解组，避免误删子节点。',
+    );
+  }
   const leaves = editableLeavesFromSource(project, input.source);
   if (leaves.length !== 1) {
     throw new LayerServiceError(
@@ -1141,11 +1403,12 @@ export function replaceNativeGraphicNode(
     targetNode.localTransform,
   );
   let shapeOverrides: Record<string, Record<string, FlaGraphicShapeNodeOverride>> =
-    removeShapeOverridePaths(
+    removeShapeOverridePathsInFrame(
       (definition.flaGraphicSharedShapeOverrides ?? {}) as Record<
         string,
         Record<string, FlaGraphicShapeNodeOverride>
       >,
+      authoredOrdinal,
       input.nodePath,
     );
   // The evaluator reads overrides by the complete path from the frame root,
@@ -1167,7 +1430,13 @@ export function replaceNativeGraphicNode(
     location,
     siblings,
   );
-  return commitNativeStructure(project, definition.id, nextStructure, shapeOverrides);
+  const prunedProject = pruneReplacedPathInstanceOverrides(
+    project,
+    definition.id,
+    authoredOrdinal,
+    input.nodePath,
+  );
+  return commitNativeStructure(prunedProject, definition.id, nextStructure, shapeOverrides);
 }
 
 /* ------------------------------------------------------------------------- *
