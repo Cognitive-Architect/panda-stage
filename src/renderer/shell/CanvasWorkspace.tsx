@@ -5,6 +5,7 @@ import type { AnimationCurveDraft } from '../features/timeline/AnimationCurveDra
 
 export interface CanvasWorkspaceProps {
   objectToolbarSuspended?: boolean;
+  playbackActive?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   dialogueSilence?: DialogueSilence;
@@ -26,6 +27,7 @@ export function CanvasWorkspace({
   dialogueSilence,
   showHeading = true,
   objectToolbarSuspended,
+  playbackActive,
   showToolbar = true,
   onCharacterPartSelected,
 }: CanvasWorkspaceProps = {}): React.JSX.Element {
@@ -41,6 +43,7 @@ export function CanvasWorkspace({
         dialogueSilence={dialogueSilence}
         showHeading={showHeading}
         objectToolbarSuspended={objectToolbarSuspended}
+        playbackActive={playbackActive}
         showToolbar={showToolbar}
         onCharacterPartSelected={onCharacterPartSelected}
       />

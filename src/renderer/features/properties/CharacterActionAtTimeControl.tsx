@@ -47,10 +47,20 @@ export function CharacterActionAtTimeControl({
   const startInput = useRef<HTMLInputElement>(null);
   const section = useRef<HTMLDetailsElement>(null);
   const selectedEventId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
+  const externalEdit = useRef<string | null>(null);
   const selectedEvent = shot.timelineEvents.find((event): event is CharacterActionEvent =>
     event.type === 'character-action' && event.id === selectedEventId && event.layerId === layer.id);
   useLayoutEffect(() => {
-    if (!selectedEvent) return;
+    if (!selectedEvent) {
+      if (externalEdit.current && editing?.id === externalEdit.current) {
+        setEditing(null);
+        setManualRange(null);
+        setAdjusting(false);
+      }
+      externalEdit.current = null;
+      return;
+    }
+    externalEdit.current = selectedEvent.id;
     if (section.current) section.current.open = true;
     setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
     setManualRange({ startMs: selectedEvent.startMs, endMs: selectedEvent.endMs });

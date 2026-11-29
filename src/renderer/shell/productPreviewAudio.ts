@@ -2137,7 +2137,7 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
   useEffect(() => {
@@ -2145,8 +2145,12 @@ export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput): Pro
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
   }, []);
-  useEffect(() => { transportRef.current?.sync(input); }, [input]);
+  useEffect(() => {
+    if (input) transportRef.current?.sync(input);
+    else transportRef.current?.cancelPlaybackImmediately();
+  }, [input]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
+    if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);
     return preparation?.catch(() => {
       setWarning(AUDIO_READ_WARNING);

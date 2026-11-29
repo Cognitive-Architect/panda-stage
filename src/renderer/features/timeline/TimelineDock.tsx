@@ -20,6 +20,9 @@ import {
   StepBack,
   StepForward,
   MessageSquareText,
+  LoaderCircle,
+  Pause,
+  Play,
   Spline,
   Search,
   SkipBack,
@@ -72,6 +75,11 @@ export interface TimelineDockProps {
   docked?: boolean;
   onOpenCurve?(): void;
   onOpenInspector?(): void;
+  playbackStatus?: 'idle' | 'preparing' | 'playing';
+  playbackWarning?: string | null;
+  onPlaybackToggle?(): void;
+  onPlaybackStep?(direction: -1 | 1): void;
+  playbackAvailable?: boolean;
   panelVisible?: boolean;
   auditionStopRef?: RefObject<(() => void) | null>;
   presentation?: 'desktop' | 'landscape' | 'portrait';
@@ -111,6 +119,11 @@ export function TimelineDock({
   docked = false,
   onOpenCurve,
   onOpenInspector,
+  playbackStatus = 'idle',
+  playbackWarning,
+  onPlaybackToggle,
+  onPlaybackStep,
+  playbackAvailable = true,
   panelVisible = true,
   auditionStopRef,
   presentation = 'landscape',
@@ -153,6 +166,9 @@ export function TimelineDock({
   const [scrubAudio, setScrubAudio] = useState(true);
   const lastAudition = useRef<number | null>(null);
   const desktop = presentation === 'desktop';
+  const playbackActive = playbackStatus !== 'idle';
+  const playbackLabel = playbackStatus === 'preparing' ? '取消播放' : playbackStatus === 'playing' ? '暂停' : '播放';
+  const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
   const projectInstance = editorProjectStore.getProjectInstanceId();
 
   const audioClipName = (assetId: string, clipName: string): string =>
@@ -252,7 +268,7 @@ export function TimelineDock({
       window.removeEventListener('keydown', escape);
       cancelRulerDrag();
     };
-  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, panelVisible, projectInstance]);
+  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, panelVisible, projectInstance, playbackActive]);
 
   const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
@@ -341,7 +357,7 @@ export function TimelineDock({
     const time = pxToTime(clientX - rect.left - laneLabelWidth, pixelsPerMs);
     timelineUiStore.seek(time, durationMs);
     const position = timelineUiStore.getSnapshot().currentTimeMs;
-    if (!scrubAudio || productPreviewOpen || position === lastAudition.current) return;
+    if (!scrubAudio || productPreviewOpen || playbackActive || position === lastAudition.current) return;
     lastAudition.current = position;
     const samples = timelineAudio.samples;
     if (samples && rulerDragRef.current) {
@@ -549,10 +565,13 @@ export function TimelineDock({
           <SkipBack aria-hidden="true" focusable="false" size={18} />
         </button>
         {desktop && <>
+          {onPlaybackToggle && <button type="button" aria-label={playbackLabel} title={playbackLabel} data-testid="timeline-play-pause"
+            aria-pressed={playbackStatus === 'playing'} disabled={!hasShot || !playbackAvailable || productPreviewOpen}
+            onClick={onPlaybackToggle}><PlaybackIcon aria-hidden="true" size={16} /></button>}
           <button type="button" aria-label="前一帧" title="前一帧" disabled={!hasShot || productPreviewOpen}
-            onClick={() => timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
+            onClick={() => onPlaybackStep ? onPlaybackStep(-1) : timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
           <button type="button" aria-label="后一帧" title="后一帧" disabled={!hasShot || productPreviewOpen}
-            onClick={() => timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
+            onClick={() => onPlaybackStep ? onPlaybackStep(1) : timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
           <div className="timeline-exact-time">
             <NumericField label="定位时间（毫秒）" scrubLabel="ms" value={String(ui.currentTimeMs)} min={0} max={durationMs} step={1}
               disabled={!hasShot || productPreviewOpen} scope={String(projectInstance) + ':' + currentShotId}
@@ -575,7 +594,8 @@ export function TimelineDock({
           data-testid="character-motion-toolbar-host"
           ref={setMotionToolbarHost}
         />
-        {focusedAudio && ui.expanded && !productPreviewOpen ? (timelineAudio.unavailable ? (
+        {playbackWarning && <span role="status" className="timeline-audio-notice">{playbackWarning}</span>}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (timelineAudio.unavailable ? (
           <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
         ) : (
           <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
@@ -585,7 +605,7 @@ export function TimelineDock({
               setScrubAudio(!scrubAudio);
             }}>擦听</button>
         )) : null}
-        {selectedAudioClip && ui.expanded && !productPreviewOpen ? (
+        {selectedAudioClip && ui.expanded && !productPreviewOpen && !playbackActive ? (
           <StandaloneAudioControls
             key={`${editorProjectStore.getProjectInstanceId()}:${selectedAudioClip.id}`}
             clip={selectedAudioClip}
@@ -686,7 +706,7 @@ export function TimelineDock({
                 data-timeline-layer="track-stack"
                 role="group"
               >
-                <div className="timeline-lanes" data-testid="timeline-lanes">
+                <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
                   {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />

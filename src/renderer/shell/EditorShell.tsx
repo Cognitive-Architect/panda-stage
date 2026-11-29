@@ -107,6 +107,7 @@ import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
 import type { WorkbenchPanel } from './editorWorkbenchLayout';
 import { EditorWorkbench, type WorkbenchControls } from './EditorWorkbench';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
+import { useEditorPlayback } from './useEditorPlayback';
 import { TimelineDock } from '../features/timeline/TimelineDock';
 import { DockedAnimationCurve } from '../features/timeline/DockedAnimationCurve';
 import { CharacterFloatHost, type FloatingCharacterMode } from '../features/characters/characterFloatHost';
@@ -1965,8 +1966,16 @@ export function EditorShell({
   };
 
   const timelineAuditionStop = useRef<(() => void) | null>(null);
+  const editorPlaybackAvailable = !productPreviewOpen && !busy && !assemblyActive && !characterFloatMode &&
+    !closeConfirmOpen && !newProjectDialogOpen && !exportOptionsOpen &&
+    (panelVisibility.stage !== false || panelVisibility.timeline !== false);
+  const editorPlayback = useEditorPlayback(projectSnapshot,
+    projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
+    openInstanceId, editorPlaybackAvailable, timelineAuditionStop);
+  const editorPlaybackActive = editorPlayback.status !== 'idle';
   const openProductPreview = (): void => {
     if (productPreviewOpenRef.current) return;
+    editorPlayback.stop();
     timelineAuditionStop.current?.();
     cancelProductPreviewFocusRestore();
     const sessionId = productPreviewSessionRef.current + 1;
@@ -2943,6 +2952,8 @@ export function EditorShell({
                       resourceCommands.current?.importAssets(kind);
                     }}
                     onPreview={openProductPreview} onExport={onExportVideo}
+                    playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
+                    onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                     onExportSettings={() => setExportOptionsOpen(true)}
                     onCanvasView={(mode) => {
                       workbench.current?.show('stage');
@@ -3004,10 +3015,11 @@ export function EditorShell({
                         data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
                         inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
-                          objectToolbarSuspended={productPreviewOpen || assemblyActive || Boolean(characterFloatMode)}
+                          objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
+                          playbackActive={editorPlaybackActive}
                           onCharacterPartSelected={() => workbench.current?.show('props')}
-                          curveDraft={animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
-                          curveMotionDraft={panelVisibility.props ? curveMotionStageDraft : null} />
+                          curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
+                          curveMotionDraft={!editorPlaybackActive && panelVisibility.props ? curveMotionStageDraft : null} />
                       </div>
                       <div className="character-float-host" ref={setCharacterFloatTarget} />
                       {activeAssemblySession && characterFloatMode !== 'composite' ? (
@@ -3017,7 +3029,7 @@ export function EditorShell({
                           session={activeAssemblySession} />
                       ) : null}
                     </div>,
-                    props: <div className="workbench-properties" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
+                    props: <div className="workbench-properties" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
                       <RightWorkspace ref={rightWorkspace} docked autoCameraEnabled={autoCameraEnabled}
                         key={projectSnapshot.projectRoot}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
@@ -3031,6 +3043,8 @@ export function EditorShell({
                     timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
                       <TimelineDock docked presentation="desktop" productPreviewOpen={productPreviewOpen}
                         panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
+                        playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
+                        onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,

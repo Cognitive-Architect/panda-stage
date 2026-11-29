@@ -301,7 +301,8 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(topBar).toContain('保存中');
     expect(topBar).toContain('保存失败');
     expect(topBar).not.toContain('data-testid="product-preview-open"');
-    expect(topBar).toContain('aria-pressed={previewOpen}');
+    expect(topBar).toContain('aria-pressed={playing}');
+    expect(topBar).toContain('data-testid="quick-action-preview"');
     expect(topBar).not.toContain('product-preview-placeholder');
     expect(topBar).toContain('data-testid="quick-action-close"');
     expect(topBar).toMatch(

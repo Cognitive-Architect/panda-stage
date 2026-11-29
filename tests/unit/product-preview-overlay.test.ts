@@ -832,14 +832,15 @@ describe('product preview overlay contract', () => {
     expect(shell).not.toContain("display: 'none'");
   });
 
-  it('keeps a real preview entry in the command bar', () => {
+  it('keeps separate editor playback and product preview entries', () => {
     const topBar = readSource(TOP_BAR_PATH);
 
     expect(topBar).not.toContain('product-preview-placeholder');
     expect(topBar).not.toContain('产品预览（后续阶段启用）');
     expect(topBar).toContain('data-testid="quick-action-play"');
-    expect(topBar).toContain('aria-pressed={previewOpen}');
-    expect(topBar).toContain('disabled={previewDisabled}');
-    expect(topBar).toContain('onClick={onPreview}');
+    expect(topBar).toContain('aria-pressed={playing}');
+    expect(topBar).toContain('onClick={onPlaybackToggle ?? onPreview}');
+    expect(topBar).toContain('data-testid="quick-action-preview"');
+    expect(topBar).toContain('disabled={previewDisabled} onSelect={onPreview}');
   });
 });

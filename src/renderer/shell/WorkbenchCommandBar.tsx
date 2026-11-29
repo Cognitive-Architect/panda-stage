@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Download, LoaderCircle, Play, Redo2, Save, Undo2 } from 'lucide-react';
+import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2 } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../features/properties/LayerOrderControls';
 import { formatTimecode } from '../features/timeline/timeGeometry';
@@ -31,6 +31,10 @@ interface WorkbenchCommandBarProps {
   onFolder(): void;
   onImport(kind: 'files' | 'fla'): void;
   onPreview(): void;
+  playbackStatus?: 'idle' | 'preparing' | 'playing';
+  playbackAvailable?: boolean;
+  onPlaybackToggle?(): void;
+  onPlaybackStep?(direction: -1 | 1): void;
   onExport(): void;
   onExportSettings(): void;
   onCanvasView(mode: 'fit' | 'actual'): void;
@@ -61,12 +65,16 @@ export function WorkbenchCommandBar({
   windowMenu, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, status, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
-  onExportSettings, onCanvasView,
+  onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
   const navigationDisabled = blocked || navigationBlocked;
   const saveDisabled = blocked || saveState === 'saving' || !snapshot.dirty;
   const previewDisabled = blocked || !shotId;
+  const playbackDisabled = previewDisabled || !playbackAvailable;
+  const playing = playbackStatus === 'playing';
+  const preparing = playbackStatus === 'preparing';
+  const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
   const { history, undo, redo, status: historyStatus } = useHistoryCommands(blocked);
   const { currentTimeMs } = useTimelineUi();
@@ -80,9 +88,21 @@ export function WorkbenchCommandBar({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat ||
-        (!event.ctrlKey && !event.metaKey) || isEditableKeyboardTarget(event.target) ||
+      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat || isEditableKeyboardTarget(event.target) ||
         isMenuOrModalKeyboardTarget(event.target)) return;
+      if (!event.ctrlKey && !event.metaKey) {
+        if (playbackDisabled || (event.target instanceof Element && event.target.closest(
+          'button, summary, a[href], [role="button"], [role="tab"], [role="slider"], [role="listbox"], [role="treeitem"]',
+        ))) return;
+        if (event.code === 'Space' && onPlaybackToggle) {
+          event.preventDefault();
+          onPlaybackToggle();
+        } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && onPlaybackStep) {
+          event.preventDefault();
+          onPlaybackStep(event.key === 'ArrowLeft' ? -1 : 1);
+        }
+        return;
+      }
       const key = event.key.toLowerCase();
       if (key === 's' && !saveDisabled) {
         event.preventDefault();
@@ -94,7 +114,7 @@ export function WorkbenchCommandBar({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onExportSettings, onSave, saveDisabled, settingsDisabled]);
+  }, [onExportSettings, onSave, saveDisabled, settingsDisabled, playbackDisabled, onPlaybackToggle, onPlaybackStep]);
 
   return <header className="workbench-command-bar" data-testid="workbench-command-bar">
     <div className="workbench-menu-bar">
@@ -119,7 +139,7 @@ export function WorkbenchCommandBar({
       <CommandMenu label="视图">
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('fit')}>画布适合窗口</Menu.Item>
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('actual')}>画布实际大小</Menu.Item>
-        <Menu.Item disabled={previewDisabled} onSelect={onPreview}>预览当前镜头</Menu.Item>
+        <Menu.Item disabled={previewDisabled} onSelect={onPreview} data-testid="quick-action-preview">成片预览…</Menu.Item>
       </CommandMenu>
       {windowMenu}
       <span className="workbench-project-name" title={snapshot.project.name}>{snapshot.project.name}</span>
@@ -137,8 +157,10 @@ export function WorkbenchCommandBar({
         {snapshot.project.shots.map(shot => <option key={shot.id} value={shot.id}>{shot.name}</option>)}
       </select>
       <div className="workbench-command-preview">
-        <IconButton variant="secondary" aria-label="预览当前镜头" title="预览当前镜头"
-          icon={<DecorativeIcon icon={Play} />} disabled={previewDisabled} onClick={onPreview} aria-pressed={previewOpen} data-task4-core="product-preview" data-testid="quick-action-play" />
+        <IconButton variant="secondary" aria-label={playbackLabel} title={playbackLabel}
+          icon={<DecorativeIcon icon={preparing ? LoaderCircle : playing ? Pause : Play} />}
+          disabled={playbackDisabled} onClick={onPlaybackToggle ?? onPreview} aria-pressed={playing} aria-busy={preparing}
+          data-playback-status={playbackStatus} data-task4-core="product-preview" data-testid="quick-action-play" />
         <output aria-label="播放头位置">{formatTimecode(currentTimeMs)}</output>
       </div>
       <div className="workbench-command-output">

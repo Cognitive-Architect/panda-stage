@@ -296,6 +296,7 @@ function isCurrentCanvasAssetReady(
 
 export interface CanvasStageProps {
   objectToolbarSuspended?: boolean;
+  playbackActive?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   dialogueSilence?: DialogueSilence;
@@ -306,6 +307,7 @@ export interface CanvasStageProps {
 
 export function CanvasStage({
   objectToolbarSuspended = false,
+  playbackActive = false,
   curveDraft,
   curveMotionDraft,
   dialogueSilence,
@@ -452,7 +454,7 @@ export function CanvasStage({
     depthPreview.timeMs === timelineUi.currentTimeMs
     ? depthPreview
     : null;
-  const activePropertyPreview = !armAssembly && propertyPreview &&
+  const activePropertyPreview = !playbackActive && !armAssembly && propertyPreview &&
     propertyPreview.instance === projectInstanceId && propertyPreview.revision === snapshot?.revision &&
     propertyPreview.shotId === currentShotId && propertyPreview.layerId === selectedLayerId &&
     propertyPreview.timeMs === timelineUi.currentTimeMs ? propertyPreview.project : null;
@@ -467,7 +469,7 @@ export function CanvasStage({
   const propertyCameraTime = activePropertyPreview && propertyPreview?.layerId === null ? propertyPreview.previewTimeMs : undefined;
   const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
-  const cameraTool = !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
+  const cameraTool = !playbackActive && !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
   const shotCameraPlan = useMemo(
     () => effectiveCameraProject && effectiveCameraShot &&
       (effectiveCameraShot.camera?.mode === 'manual' || effectiveCameraShot.camera?.mode === 'hybrid')
@@ -475,7 +477,7 @@ export function CanvasStage({
       : null,
     [effectiveCameraProject, effectiveCameraShot],
   );
-  const displayCamera = showCameraView && !armAssembly && shotCameraPlan
+  const displayCamera = (showCameraView || playbackActive) && !armAssembly && shotCameraPlan
     ? shotCameraPlan(effectiveCameraTimeMs)
     : undefined;
   const cameraViewActive = Boolean(displayCamera);
@@ -1686,7 +1688,7 @@ export function CanvasStage({
             >
               <Stage
                 height={PROJECT_HEIGHT}
-                listening
+                listening={!playbackActive}
                 width={PROJECT_WIDTH}
               >
                 <KonvaLayer listening ref={configureEditorLayer}>
