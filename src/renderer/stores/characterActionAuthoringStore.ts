@@ -1,5 +1,6 @@
 import {
   applyCharacterActionEventSourceMapping,
+  calibrateCharacterActionInstancePivot,
   deleteCharacterActionEvent,
   duplicateCharacterActionForInstance,
   resetCharacterActionEventSourceMapping,
@@ -111,6 +112,32 @@ export class CharacterActionAuthoringStore {
       return { ok: true, changed: true };
     } catch (error) {
       return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法调整角色动作源时间段。' };
+    }
+  }
+
+  /**
+   * #1492/1506: calibrate the private copy's own Part pivot. One confirmed
+   * application is exactly one History entry; the shared action and the
+   * Character's global Part pivots are never touched.
+   */
+  calibratePivot(
+    eventId: string,
+    partId: string,
+    offset: { x: number; y: number },
+  ): CharacterActionAuthoringResult {
+    const context = this.context();
+    if (!context) return { ok: false, changed: false, error: '请选择镜头中的角色图层。' };
+    try {
+      const next = calibrateCharacterActionInstancePivot(context.project, {
+        shotId: context.shotId,
+        layerId: context.layerId,
+        eventId,
+      }, partId, offset);
+      if (next === context.project) return { ok: true, changed: false };
+      editorProjectStore.updateProject(next, '校准动作副本枢轴');
+      return { ok: true, changed: true };
+    } catch (error) {
+      return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法校准动作副本枢轴。' };
     }
   }
 
