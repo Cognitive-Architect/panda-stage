@@ -18,7 +18,7 @@ describe('Workbench command ownership', () => {
     expect(markup).toContain('aria-label="切换镜头"');
     expect(markup).toContain('aria-label="撤销"');
     expect(markup).toContain('aria-label="重做"');
-    expect(markup).toContain('aria-label="预览当前镜头"');
+    expect(markup).toContain('aria-label="播放"');
     expect(markup).toContain('导出视频');
     expect(markup).toContain(project.name);
     expect(markup).not.toContain(snapshot.projectRoot);
@@ -36,6 +36,7 @@ describe('Workbench command ownership', () => {
     expect(bar).not.toContain('editorProjectStore');
     expect(bar).not.toContain('updateProject');
     expect(bar).toContain('useHistoryCommands(blocked)');
+    expect(bar).toContain('onSelect={onPreview} data-testid="quick-action-preview"');
     expect(preview).toContain('autoPlay = false');
     expect(preview).toContain("initialRange = 'project'");
     expect(source('src/renderer/shell/EditorShell.tsx')).toContain('initialRange="shot"');

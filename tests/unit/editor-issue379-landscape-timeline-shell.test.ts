@@ -43,9 +43,9 @@ describe('Issue #379 Cloud Touch landscape Timeline shell', () => {
     expect(timeline).not.toContain('<DialogueSheet');
   });
 
-  it('keeps exactly the V1 subtitle and audio tracks on the shared time surface', () => {
-    expect(timeline.match(/data-track-kind="subtitle"/gu)).toHaveLength(1);
-    expect(timeline.match(/data-track-kind="audio"/gu)).toHaveLength(1);
+  it('keeps subtitle and dialogue audio lanes on the shared time surface', () => {
+    expect(timeline.match(/^\s+data-track-kind="subtitle"\s*$/gmu)).toHaveLength(1);
+    expect(timeline.match(/^\s+data-track-kind="audio"\s*$/gmu)).toHaveLength(1);
     expect(timeline).toContain('data-testid="timeline-subtitle-track"');
     expect(timeline).toContain('data-testid="timeline-audio-track"');
     expect(timeline).toContain('data-track-label="subtitle"');

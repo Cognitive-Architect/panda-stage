@@ -250,7 +250,10 @@ describe('EditorShell state boundary', () => {
     expect(topBar).toContain('打开项目文件夹');
     expect(topBar).toContain('关闭当前项目');
     expect(topBar).toMatch(
-      /onClick=\{onPreview\}[^\n]*data-testid="quick-action-play"/u,
+      /onClick=\{onPlaybackToggle \?\? onPreview\}[\s\S]*?data-testid="quick-action-play"/u,
+    );
+    expect(topBar).toMatch(
+      /onSelect=\{onPreview\}[^\n]*data-testid="quick-action-preview"/u,
     );
   });
 

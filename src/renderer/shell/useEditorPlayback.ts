@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { frameTimeMs, TIMELINE_FPS, type Shot } from '../../domain';
+import { lastValidFrameTime, type Shot } from '../../domain';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
@@ -49,8 +49,7 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
   audioRef.current = audio;
 
   const publishTime = (timeMs: number, durationMs: number) => {
-    const frameTime = timeMs >= durationMs ? durationMs
-      : frameTimeMs(Math.floor(timeMs * TIMELINE_FPS / 1_000));
+    const frameTime = timeMs >= durationMs ? durationMs : lastValidFrameTime(timeMs);
     publishing.current = true;
     try { timelineUiStore.seek(frameTime, durationMs); }
     finally { publishing.current = false; }
