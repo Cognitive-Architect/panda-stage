@@ -576,6 +576,44 @@ describe('character action source key identity (#1506 F7)', () => {
     expect(preview.previewShotTimesByOrigin.get(2021)).toBe(2063);
   });
 
+  it('writes only the target private copy, leaving the shared action and another layer instance untouched', () => {
+    const rig = identityRig({
+      keys: [{ timeMs: 0, value: 0 }, { timeMs: 42, value: 10 }, { timeMs: 1000, value: 20 }],
+      source: { sourceStartMs: 0, sourceEndMs: 1000 },
+    });
+    // A second Character Layer plays the SHARED action (no private copy).
+    const second = new LayerService().createFromAdaptiveCharacter(
+      rig.project,
+      IDS.shot,
+      rig.characterId,
+      { x: 1400, y: 450 },
+    );
+    const eventB = '71000000-0000-4000-8000-000000000313';
+    const project = upsertCharacterActionEvent(second.project, IDS.shot, second.layer.id, {
+      actionId: ACTION_ID,
+      startMs: 2000,
+      endMs: 3000,
+    }, () => eventB);
+    const sharedBefore = (project.characters.find((candidate) => candidate.id === rig.characterId) as {
+      actions?: LayeredCharacterAction[];
+    }).actions!.find((candidate) => candidate.id === ACTION_ID)!;
+    const beforeB = partVisual(project, second.layer.id, rig.armId, 2100);
+    const edit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: IDS.shot,
+      layerId: rig.layerId,
+      timeMs: 2100,
+    })!;
+    const edited = deleteCharacterActionInstanceKeyAtSourceFrame(project, edit, rig.armId, 42);
+    expect(partVisual(edited, second.layer.id, rig.armId, 2100)).toEqual(beforeB);
+    expect(((edited.characters.find((candidate) => candidate.id === rig.characterId) as {
+      actions?: LayeredCharacterAction[];
+    }).actions!.find((candidate) => candidate.id === ACTION_ID))!).toEqual(sharedBefore);
+    // The edited Layer A private copy is the only action whose keys changed.
+    expect(rotationTrackOf(edited, rig.characterId).map((key) => key.timeMs)).toEqual([0, 1000]);
+    expect(edited.shots[0]!.layers.find((layer) => layer.id === rig.layerId)!
+      .animationClip?.tracks ?? []).toEqual([]);
+  });
+
   it('round-trips the identity edits through Save / Reopen and keeps formal playback on the same clock', () => {
     const rig = identityRig({
       keys: [{ timeMs: 0, value: 0 }, { timeMs: 42, value: 10 }, { timeMs: 83, value: 20 }],
