@@ -5,12 +5,18 @@ import {
   type Project,
 } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
+import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
 import { nextAvailableShotName, ShotList } from './ShotList';
 import { ShotQuickActions } from './ShotQuickActions';
+import {
+  ShotTemplateDialog,
+  type ShotTemplateDialogMode,
+} from './ShotTemplateDialog';
 
 export type ShotWorkspaceView = 'list' | 'create' | 'auto-scene';
 export type ShotManagerPresentation = 'default' | 'landscape';
@@ -42,6 +48,10 @@ export function ShotManager({
     shotStore.getCurrentShotId,
   );
   const [status, setStatus] = useState('');
+  const [templateDialog, setTemplateDialog] =
+    useState<ShotTemplateDialogMode | null>(null);
+  const [templateImportSession, setTemplateImportSession] =
+    useState<ProjectResourceImportSessionState | null>(null);
   const project = snapshot?.project ?? null;
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
@@ -112,6 +122,91 @@ export function ShotManager({
     mutate(() => shotStore.setDuration(selectedShot.id, durationMs));
   };
 
+  const shotTemplateError = (error: unknown): string =>
+    error instanceof Error && error.message
+      ? error.message
+      : '镜头模板操作失败。';
+
+  const saveSelectedShotTemplate = (
+    name: string,
+    includeNonDialogueAudio: boolean,
+  ): string | null => {
+    if (!selectedShot) return '请先选择镜头。';
+    try {
+      shotStore.saveShotTemplate(
+        selectedShot.id,
+        name,
+        includeNonDialogueAudio,
+      );
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
+  const createShotFromTemplate = (
+    templateId: string,
+    name: string,
+  ): string | null => {
+    try {
+      shotStore.createFromTemplate(templateId, name);
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
+  const deleteShotTemplate = (templateId: string): string | null => {
+    try {
+      shotStore.deleteShotTemplate(templateId);
+      return null;
+    } catch (error) {
+      return shotTemplateError(error);
+    }
+  };
+
+  const openCrossProjectTemplateImport = async (): Promise<void> => {
+    const current = editorProjectStore.getSnapshot();
+    const openInstanceId = editorProjectStore.getProjectInstanceId();
+    if (!current || openInstanceId === null) {
+      setStatus('请先打开项目。');
+      return;
+    }
+    setTemplateDialog(null);
+    try {
+      const response = await window.pandaStage.projectResourceImport.chooseSource({
+        projectRoot: current.projectRoot,
+        project: current.project,
+        baseRevision: current.revision,
+        openInstanceId,
+      });
+      if (!response.ok) {
+        setStatus(response.error.message);
+        return;
+      }
+      if (response.status === 'cancelled') return;
+      const templateItems = response.items.filter(
+        (item) => item.kind === 'shot-template',
+      );
+      if (templateItems.length === 0) {
+        setStatus('来源工程中没有可导入的镜头模板。');
+        return;
+      }
+      setStatus('');
+      setTemplateImportSession({
+        sourceToken: response.sourceToken,
+        sourceProjectName: response.sourceProjectName,
+        items: response.items,
+      });
+    } catch (error) {
+      setStatus(
+        error instanceof Error && error.message
+          ? error.message
+          : '无法打开跨工程模板导入。',
+      );
+    }
+  };
+
   return (
     <section
       className="shot-manager"
@@ -174,8 +269,10 @@ export function ShotManager({
                   index={selectedIndex}
                   onDuplicate={duplicateSelectedShot}
                   onDuplicateStructure={duplicateSelectedShotStructure}
+                  onCreateFromTemplate={() => setTemplateDialog('create')}
                   onRemove={removeSelectedShot}
                   onRename={renameSelectedShot}
+                  onSaveTemplate={() => setTemplateDialog('save')}
                   onSetDuration={setSelectedShotDuration}
                   shot={selectedShot}
                 />
@@ -195,8 +292,10 @@ export function ShotManager({
               key={selectedShot?.id ?? 'empty'}
               onDuplicate={duplicateSelectedShot}
               onDuplicateStructure={duplicateSelectedShotStructure}
+              onCreateFromTemplate={() => setTemplateDialog('create')}
               onRemove={removeSelectedShot}
               onRename={renameSelectedShot}
+              onSaveTemplate={() => setTemplateDialog('save')}
               onSetDuration={setSelectedShotDuration}
               project={project}
               projectRoot={snapshot?.projectRoot}
@@ -209,6 +308,35 @@ export function ShotManager({
         <output aria-live="polite" className="shot-manager-status">
           {status}
         </output>
+      ) : null}
+      {templateDialog ? (
+        <ShotTemplateDialog
+          mode={templateDialog}
+          onClose={() => setTemplateDialog(null)}
+          onCreate={createShotFromTemplate}
+          onDelete={deleteShotTemplate}
+          onOpenCrossProjectImport={() => {
+            void openCrossProjectTemplateImport();
+          }}
+          onSave={saveSelectedShotTemplate}
+          shot={selectedShot}
+          templates={project?.shotTemplates ?? []}
+        />
+      ) : null}
+      {snapshot && templateImportSession ? (
+        <ProjectResourceImportDialog
+          onClose={() => setTemplateImportSession(null)}
+          onImported={(result) => {
+            setTemplateImportSession(null);
+            const createdShotId = result.createdShotIds[0];
+            if (createdShotId) shotStore.select(createdShotId);
+            setStatus(
+              `已从“${result.sourceProjectName}”导入 ${result.createdShotCount} 个镜头模板镜头。`,
+            );
+          }}
+          session={templateImportSession}
+          snapshot={snapshot}
+        />
       ) : null}
     </section>
   );

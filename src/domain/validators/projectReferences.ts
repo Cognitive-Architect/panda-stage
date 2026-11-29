@@ -7,6 +7,7 @@ import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } f
 import { isFlaGraphicDefinition } from '../models/animation';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import type { ProjectData } from '../models/project';
+import type { Shot } from '../models/shot';
 import { isNarratorDialogue } from '../models/dialogue';
 
 function addIssue(
@@ -49,6 +50,18 @@ function validateUniqueNames(
     seen.add(normalized);
   });
 }
+
+type ShotLike = Pick<
+  Shot,
+  | 'durationMs'
+  | 'defaultSubtitleStyleId'
+  | 'layers'
+  | 'backgroundLayerId'
+  | 'audioClips'
+  | 'dialogues'
+  | 'timelineEvents'
+  | 'camera'
+>;
 
 export function validateProjectReferences(
   project: Omit<ProjectData, 'schemaVersion'>,
@@ -474,27 +487,35 @@ export function validateProjectReferences(
     }
   });
 
-  project.shots.forEach((shot, shotIndex) => {
-    validateUniqueIds(shot.layers, ['shots', shotIndex, 'layers'], context);
+  if (project.shotTemplates) {
+    validateUniqueIds(project.shotTemplates, ['shotTemplates'], context);
+    validateUniqueNames(project.shotTemplates, ['shotTemplates'], context);
+  }
+
+  const validateShotContent = (
+    shot: ShotLike,
+    pathPrefix: PropertyKey[],
+  ): void => {
+    validateUniqueIds(shot.layers, [...pathPrefix, 'layers'], context);
     validateUniqueIds(
       shot.dialogues,
-      ['shots', shotIndex, 'dialogues'],
+      [...pathPrefix, 'dialogues'],
       context,
     );
     validateUniqueIds(
       shot.audioClips,
-      ['shots', shotIndex, 'audioClips'],
+      [...pathPrefix, 'audioClips'],
       context,
     );
     validateUniqueIds(
       shot.timelineEvents,
-      ['shots', shotIndex, 'timelineEvents'],
+      [...pathPrefix, 'timelineEvents'],
       context,
     );
     if (!subtitleStyles.has(shot.defaultSubtitleStyleId)) {
       addIssue(
         context,
-        ['shots', shotIndex, 'defaultSubtitleStyleId'],
+        [...pathPrefix, 'defaultSubtitleStyleId'],
         `Shot references unknown subtitle style: ${shot.defaultSubtitleStyleId}`,
       );
     }
@@ -505,7 +526,7 @@ export function validateProjectReferences(
       if (!background) {
         addIssue(
           context,
-          ['shots', shotIndex, 'backgroundLayerId'],
+          [...pathPrefix, 'backgroundLayerId'],
           `Shot references unknown background layer: ${shot.backgroundLayerId}`,
         );
       } else {
@@ -526,7 +547,7 @@ export function validateProjectReferences(
         if (!validAssetBackground && !validGraphicBackground) {
           addIssue(
             context,
-            ['shots', shotIndex, 'backgroundLayerId'],
+            [...pathPrefix, 'backgroundLayerId'],
             'Shot background layer must reference an image asset or FLA Graphic definition.',
           );
         }
@@ -541,7 +562,7 @@ export function validateProjectReferences(
         if (!asset || asset.kind !== 'image') {
           addIssue(
             context,
-            ['shots', shotIndex, 'layers', layerIndex, 'source', 'assetId'],
+            [...pathPrefix, 'layers', layerIndex, 'source', 'assetId'],
             `Layer references unknown or non-image asset: ${layer.source.assetId}`,
           );
         }
@@ -552,7 +573,7 @@ export function validateProjectReferences(
         if (!asset || asset.kind !== 'video') {
           addIssue(
             context,
-            ['shots', shotIndex, 'layers', layerIndex, 'source', 'assetId'],
+            [...pathPrefix, 'layers', layerIndex, 'source', 'assetId'],
             `Layer references unknown or non-video asset: ${layer.source.assetId}`,
           );
         }
@@ -561,7 +582,7 @@ export function validateProjectReferences(
           if (!audioAsset || audioAsset.kind !== 'audio') {
             addIssue(
               context,
-              ['shots', shotIndex, 'layers', layerIndex, 'source', 'audioAssetId'],
+              [...pathPrefix, 'layers', layerIndex, 'source', 'audioAssetId'],
               `Video layer references unknown or non-audio asset: ${layer.source.audioAssetId}`,
             );
           }
@@ -573,7 +594,7 @@ export function validateProjectReferences(
         if (!animation) {
           addIssue(
             context,
-            ['shots', shotIndex, 'layers', layerIndex, 'source', 'animationId'],
+            [...pathPrefix, 'layers', layerIndex, 'source', 'animationId'],
             `Layer references unknown animation: ${layer.source.animationId}`,
           );
         } else if (
@@ -582,7 +603,7 @@ export function validateProjectReferences(
         ) {
           addIssue(
             context,
-            ['shots', shotIndex, 'layers', layerIndex, 'animationFirstFrame'],
+            [...pathPrefix, 'layers', layerIndex, 'animationFirstFrame'],
             'Animation first frame is outside the referenced Definition.',
           );
         }
@@ -592,7 +613,7 @@ export function validateProjectReferences(
         ) {
           addIssue(
             context,
-            ['shots', shotIndex, 'layers', layerIndex, 'startTimeMs'],
+            [...pathPrefix, 'layers', layerIndex, 'startTimeMs'],
             'Animation start time must be within the shot duration.',
           );
         }
@@ -604,7 +625,7 @@ export function validateProjectReferences(
       if (!character) {
         addIssue(
           context,
-          ['shots', shotIndex, 'layers', layerIndex, 'source', 'characterId'],
+          [...pathPrefix, 'layers', layerIndex, 'source', 'characterId'],
           `Layer references unknown character: ${characterSource.characterId}`,
         );
       } else if (character.mode === 'adaptive-parts') {
@@ -613,7 +634,7 @@ export function validateProjectReferences(
           if (expressions.length === 0) {
             addIssue(
               context,
-              ['shots', shotIndex, 'layers', layerIndex, 'source', 'expressionId'],
+              [...pathPrefix, 'layers', layerIndex, 'source', 'expressionId'],
               `Adaptive Parts Layer ${layer.id} must not reference an Expression.`,
             );
           } else if (
@@ -623,7 +644,7 @@ export function validateProjectReferences(
           ) {
             addIssue(
               context,
-              ['shots', shotIndex, 'layers', layerIndex, 'source', 'expressionId'],
+              [...pathPrefix, 'layers', layerIndex, 'source', 'expressionId'],
               `Layer references unknown character expression: ${characterSource.expressionId}`,
             );
           }
@@ -636,10 +657,50 @@ export function validateProjectReferences(
       ) {
         addIssue(
           context,
-          ['shots', shotIndex, 'layers', layerIndex, 'source', 'expressionId'],
+          [...pathPrefix, 'layers', layerIndex, 'source', 'expressionId'],
           `Layer references unknown character expression: ${characterSource.expressionId ?? '(missing)'}`,
         );
       }
+    });
+
+    // Frozen Clip v1 visual sources stay valid for the life of the shot/template;
+    // they are real references even after the Character definition changes.
+    shot.layers.forEach((layer, layerIndex) => {
+      if (layer.animationClip?.version !== 1) return;
+      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+        const path = [
+          ...pathPrefix,
+          'layers',
+          layerIndex,
+          'animationClip',
+          'targetBases',
+          basisIndex,
+          'visualSource',
+        ];
+        if (basis.visualSource.kind === 'image') {
+          const asset = assets.get(basis.visualSource.assetId);
+          if (!asset || asset.kind !== 'image') {
+            addIssue(
+              context,
+              [...path, 'assetId'],
+              `Frozen animation visual references unknown or non-image asset: ${basis.visualSource.assetId}`,
+            );
+          }
+          return;
+        }
+        const definition = animations.get(basis.visualSource.animationId);
+        if (
+          !definition ||
+          !isFlaGraphicDefinition(definition) ||
+          !definition.structure
+        ) {
+          addIssue(
+            context,
+            [...path, 'animationId'],
+            `Frozen animation visual references unknown or non-FLA Graphic definition: ${basis.visualSource.animationId}`,
+          );
+        }
+      });
     });
 
     shot.audioClips.forEach((clip, clipIndex) => {
@@ -647,7 +708,7 @@ export function validateProjectReferences(
       if (!asset || asset.kind !== 'audio') {
         addIssue(
           context,
-          ['shots', shotIndex, 'audioClips', clipIndex, 'assetId'],
+          [...pathPrefix, 'audioClips', clipIndex, 'assetId'],
           `Audio clip references unknown or non-audio asset: ${clip.assetId}`,
         );
       } else {
@@ -656,13 +717,13 @@ export function validateProjectReferences(
         if (asset.durationMs === undefined) {
           addIssue(
             context,
-            ['shots', shotIndex, 'audioClips', clipIndex, 'assetId'],
+            [...pathPrefix, 'audioClips', clipIndex, 'assetId'],
             `Audio clip cannot use asset ${asset.id} until its duration metadata is available.`,
           );
         } else if (requiredSourceEndMs > asset.durationMs) {
           addIssue(
             context,
-            ['shots', shotIndex, 'audioClips', clipIndex, 'offsetMs'],
+            [...pathPrefix, 'audioClips', clipIndex, 'offsetMs'],
             `Audio clip request exceeds the source audio range: offsetMs=${clip.offsetMs} plus requested clip duration ${requestedDurationMs}ms requires source audio through ${requiredSourceEndMs}ms, but source durationMs=${asset.durationMs}.`,
           );
         }
@@ -670,7 +731,7 @@ export function validateProjectReferences(
       if (clip.endMs > shot.durationMs) {
         addIssue(
           context,
-          ['shots', shotIndex, 'audioClips', clipIndex, 'endMs'],
+          [...pathPrefix, 'audioClips', clipIndex, 'endMs'],
           'Audio clip must end within the shot duration.',
         );
       }
@@ -685,7 +746,7 @@ export function validateProjectReferences(
         if (dialogue.characterId !== undefined || dialogue.voiceProfileId !== undefined) {
           addIssue(
             context,
-            ['shots', shotIndex, 'dialogues', dialogueIndex, 'speakerType'],
+            [...pathPrefix, 'dialogues', dialogueIndex, 'speakerType'],
             'Narration dialogue must not reference a character or voice profile.',
           );
         }
@@ -694,7 +755,7 @@ export function validateProjectReferences(
         if (!character) {
           addIssue(
             context,
-            ['shots', shotIndex, 'dialogues', dialogueIndex, 'characterId'],
+            [...pathPrefix, 'dialogues', dialogueIndex, 'characterId'],
             `Dialogue references unknown character: ${dialogue.characterId}`,
           );
         }
@@ -705,7 +766,7 @@ export function validateProjectReferences(
         ) {
           addIssue(
             context,
-            ['shots', shotIndex, 'dialogues', dialogueIndex, 'voiceProfileId'],
+            [...pathPrefix, 'dialogues', dialogueIndex, 'voiceProfileId'],
             `Dialogue references an unknown or foreign voice profile: ${dialogue.voiceProfileId}`,
           );
         }
@@ -716,7 +777,7 @@ export function validateProjectReferences(
       ) {
         addIssue(
           context,
-          ['shots', shotIndex, 'dialogues', dialogueIndex, 'audioClipId'],
+          [...pathPrefix, 'dialogues', dialogueIndex, 'audioClipId'],
           `Dialogue references unknown audio clip: ${dialogue.audioClipId}`,
         );
       }
@@ -725,21 +786,21 @@ export function validateProjectReferences(
       if (boundClip && boundClip.role !== 'dialogue') {
         addIssue(
           context,
-          ['shots', shotIndex, 'dialogues', dialogueIndex, 'audioClipId'],
+          [...pathPrefix, 'dialogues', dialogueIndex, 'audioClipId'],
           'Dialogue must reference a dialogue-role audio clip.',
         );
       }
       if (!subtitleStyles.has(dialogue.subtitleStyleId)) {
         addIssue(
           context,
-          ['shots', shotIndex, 'dialogues', dialogueIndex, 'subtitleStyleId'],
+          [...pathPrefix, 'dialogues', dialogueIndex, 'subtitleStyleId'],
           `Dialogue references unknown subtitle style: ${dialogue.subtitleStyleId}`,
         );
       }
       if (dialogue.endMs > shot.durationMs) {
         addIssue(
           context,
-          ['shots', shotIndex, 'dialogues', dialogueIndex, 'endMs'],
+          [...pathPrefix, 'dialogues', dialogueIndex, 'endMs'],
           'Dialogue must end within the shot duration.',
         );
       }
@@ -752,19 +813,19 @@ export function validateProjectReferences(
       if (!layer) {
         addIssue(
           context,
-          ['shots', shotIndex, 'timelineEvents', eventIndex, 'layerId'],
+          [...pathPrefix, 'timelineEvents', eventIndex, 'layerId'],
           `Timeline event references unknown layer: ${event.layerId}`,
         );
       }
       if (event.endMs > shot.durationMs) {
         addIssue(
           context,
-          ['shots', shotIndex, 'timelineEvents', eventIndex, 'endMs'],
+          [...pathPrefix, 'timelineEvents', eventIndex, 'endMs'],
           'Timeline event must end within the shot duration.',
         );
       }
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
-        const path = ['shots', shotIndex, 'timelineEvents', eventIndex];
+        const path = [...pathPrefix, 'timelineEvents', eventIndex];
         const definition = animations.get(event.animationId);
         if (layer?.source.kind !== 'animation' || layer.source.animationId !== event.animationId ||
             !definition || !isFlaGraphicDefinition(definition)) {
@@ -794,13 +855,7 @@ export function validateProjectReferences(
         if (layer.source.kind !== 'character') {
           addIssue(
             context,
-            [
-              'shots',
-              shotIndex,
-              'timelineEvents',
-              eventIndex,
-              'expressionId',
-            ],
+            [...pathPrefix, 'timelineEvents', eventIndex, 'expressionId'],
             'Expression events require a character layer.',
           );
         } else {
@@ -812,7 +867,7 @@ export function validateProjectReferences(
           )) {
             addIssue(
               context,
-              ['shots', shotIndex, 'timelineEvents', eventIndex, 'expressionId'],
+              [...pathPrefix, 'timelineEvents', eventIndex, 'expressionId'],
               `Expression event references unknown expression: ${event.expressionId}`,
             );
           }
@@ -822,7 +877,7 @@ export function validateProjectReferences(
         if (layer.source.kind !== 'character') {
           addIssue(
             context,
-            ['shots', shotIndex, 'timelineEvents', eventIndex, 'layerId'],
+            [...pathPrefix, 'timelineEvents', eventIndex, 'layerId'],
             'Mouth cue events require a character layer.',
           );
         }
@@ -830,7 +885,7 @@ export function validateProjectReferences(
         // Authoring still requires a binding and configured mouth visual.
       }
       if (event.type === 'mouth-pose') {
-        const path = ['shots', shotIndex, 'timelineEvents', eventIndex];
+        const path = [...pathPrefix, 'timelineEvents', eventIndex];
         const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
         const owner = characterId ? characters.get(characterId) : undefined;
         if (!owner?.mouthPoseSet?.poses.some((pose) => pose.id === event.poseId)) {
@@ -846,7 +901,7 @@ export function validateProjectReferences(
         }
       }
       if (event.type === 'character-action') {
-        const path = ['shots', shotIndex, 'timelineEvents', eventIndex];
+        const path = [...pathPrefix, 'timelineEvents', eventIndex];
         if (layer?.source.kind !== 'character') {
           addIssue(context, [...path, 'layerId'], 'Character actions require a character layer.');
         } else {
@@ -871,10 +926,31 @@ export function validateProjectReferences(
       let previousEnd = 0;
       for (const range of ranges.sort((left, right) => left.startMs - right.startMs)) {
         if (range.startMs < previousEnd) {
-          addIssue(context, ['shots', shotIndex, 'timelineEvents', range.index, 'startMs'], 'Graphic playback ranges on one layer cannot overlap.');
+          addIssue(context, [...pathPrefix, 'timelineEvents', range.index, 'startMs'], 'Graphic playback ranges on one layer cannot overlap.');
         }
         previousEnd = Math.max(previousEnd, range.endMs);
       }
     }
+  };
+
+  project.shots.forEach((shot, shotIndex) => {
+    validateShotContent(shot, ['shots', shotIndex]);
+  });
+
+  project.shotTemplates?.forEach((template, templateIndex) => {
+    const snapshot = template.snapshot;
+    validateShotContent(
+      {
+        durationMs: snapshot.durationMs,
+        defaultSubtitleStyleId: snapshot.defaultSubtitleStyleId,
+        layers: snapshot.layers,
+        backgroundLayerId: snapshot.backgroundLayerId,
+        audioClips: snapshot.audioClips,
+        dialogues: [],
+        timelineEvents: snapshot.timelineEvents,
+        ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
+      },
+      ['shotTemplates', templateIndex, 'snapshot'],
+    );
   });
 }
