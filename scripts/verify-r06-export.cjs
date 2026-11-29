@@ -122,10 +122,38 @@ async function run() {
   }));
   assert((receipt.text.length > 0) || Boolean(receipt.output), 'the export reports a receipt');
   assert.deepEqual(await state(), before, 'exporting does not write the project or history');
-  fs.writeFileSync(path.join(acceptance, 'export-task.json'), JSON.stringify({ settings, taskStatus, receipt, size: fs.statSync(exportFile).size, before }, null, 2));
+
+  // Re-export path: the completed receipt offers "再次导出", which reopens the
+  // settings dialog with the previous choices and runs another real task.
+  const exportFile2 = path.join(acceptance, 'R06 export 2.mp4');
+  fs.rmSync(exportFile2, { force: true });
+  dialog.showSaveDialog = async () => ({ canceled: false, filePath: exportFile2 });
+  const reexportStarted = await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="export-task-surface"] button')]
+      .find(node => node.textContent.trim() === '再次导出');
+    button?.click();
+    return Boolean(button);
+  });
+  assert.equal(reexportStarted, true, 'the completed receipt offers a re-export action');
+  let secondStatus = null;
+  for (let index = 0; index < 600; index += 1) {
+    secondStatus = await js(() => document.querySelector('[data-testid="export-task-surface"]')?.dataset.taskStatus ?? null);
+    if (['completed', 'failed', 'cancelled'].includes(secondStatus)) break;
+    await delay(100);
+  }
+  assert.equal(secondStatus, 'completed', 'the re-export task completes: ' +
+    (await js(() => document.querySelector('[data-testid="export-task-surface"]')?.innerText ?? '')).slice(0, 160));
+  assert(fs.statSync(exportFile2).size > 64, 'the re-export writes a second real MP4');
+  assert.deepEqual(await state(), before, 'the re-export does not write the project or history');
+  const persisted = await js(() => ({
+    title: document.querySelector('[data-testid="export-task-title"]')?.textContent ?? null,
+    fileName: document.querySelector('.export-task-file-name')?.textContent ?? null,
+  }));
+
+  fs.writeFileSync(path.join(acceptance, 'export-task.json'), JSON.stringify({ settings, taskStatus, receipt, persisted, secondStatus, size: fs.statSync(exportFile).size, secondSize: fs.statSync(exportFile2).size, before }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'export-task.png'), (await win.webContents.capturePage()).toPNG());
-  console.log('R06 export check:', JSON.stringify({ settings: settings.text, taskStatus, receipt, size: fs.statSync(exportFile).size, before }));
-  console.log('R06-H export settings, real task and MP4 receipt passed');
+  console.log('R06 export check:', JSON.stringify({ settings: settings.text, taskStatus, receipt, persisted, secondStatus, size: fs.statSync(exportFile).size, secondSize: fs.statSync(exportFile2).size, before }));
+  console.log('R06-H export settings, real task, receipt and re-export passed');
 }
 
 run().then(() => {
