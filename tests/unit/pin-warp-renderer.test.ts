@@ -206,18 +206,72 @@ function pointInTriangle(
   return !(hasNegative && hasPositive);
 }
 
-/** Models the alpha a destination pixel receives while replaying recorded clips. */
+/** Sub-pixel sampling used to model the real Canvas 2D antialiased clip coverage. */
+const COVERAGE_GRID = 8;
+/** Irrational-ish offset keeps samples off clip edges without leaving the pixel. */
+const COVERAGE_JITTER = 0.137;
+
+/**
+ * Fraction of the device pixel centred on `point` (scratch coordinates) covered
+ * by one recorded clip triangle. A real Canvas 2D clip is antialiased, so a
+ * triangle write contributes partial coverage at every clip edge.
+ */
+function clipCoverage(
+  point: PinWarpPoint,
+  clip: readonly number[],
+  grid = COVERAGE_GRID,
+): number {
+  let inside = 0;
+  for (let row = 0; row < grid; row += 1) {
+    for (let column = 0; column < grid; column += 1) {
+      const sample = {
+        x: point.x - 0.5 + (column + 0.5 + COVERAGE_JITTER) / grid,
+        y: point.y - 0.5 + (row + 0.5 + COVERAGE_JITTER) / grid,
+      };
+      if (pointInTriangle(sample, clip)) inside += 1;
+    }
+  }
+  return inside / (grid * grid);
+}
+
+/** Total antialiased clip coverage of all recorded triangles at one pixel. */
+function totalCoverage(
+  draws: readonly FakeDrawImageRecord[],
+  point: PinWarpPoint,
+  grid = COVERAGE_GRID,
+): number {
+  let coverage = 0;
+  for (const draw of draws) {
+    if (draw.clip) coverage += clipCoverage(point, draw.clip, grid);
+  }
+  return coverage;
+}
+
+/**
+ * Replays recorded scratch writes the way Canvas 2D composites a real,
+ * antialiased clip: each write contributes `coverage * sourceAlpha`, `'lighter'`
+ * adds the contributions (clamped to one pixel), `'copy'` replaces the
+ * destination with the partially covered source, and `'source-over'` blends.
+ * Exact tiling triangles give complementary coverages that add up to one pixel.
+ */
 function simulateAlpha(
   draws: readonly FakeDrawImageRecord[],
-  point: { x: number; y: number },
+  point: PinWarpPoint,
   sourceAlpha: number,
+  grid = COVERAGE_GRID,
 ): number {
   let alpha = 0;
   for (const draw of draws) {
-    if (!draw.clip || !pointInTriangle(point, draw.clip)) continue;
-    alpha = draw.compositeOperation === 'copy'
-      ? sourceAlpha
-      : alpha + sourceAlpha * (1 - alpha);
+    if (!draw.clip) continue;
+    const coverage = clipCoverage(point, draw.clip, grid);
+    if (coverage === 0) continue;
+    if (draw.compositeOperation === 'lighter') {
+      alpha = Math.min(1, alpha + sourceAlpha * coverage);
+    } else if (draw.compositeOperation === 'copy') {
+      alpha = sourceAlpha * coverage;
+    } else {
+      alpha = alpha + sourceAlpha * coverage * (1 - alpha);
+    }
   }
   return alpha;
 }
@@ -275,9 +329,24 @@ function drawWarped(
 }
 
 describe('pin-warp Canvas 2D renderer contract', () => {
-  it('flattens the mesh into one scratch pass then blits once with exact affine triangles', () => {
+  function deviceRectOf(
+    bounds: { x: number; y: number; width: number; height: number },
+    scaleX = 1,
+    scaleY = 1,
+    offsetX = 0,
+    offsetY = 0,
+  ): { left: number; top: number; width: number; height: number } {
+    const left = Math.floor(bounds.x * scaleX + offsetX);
+    const top = Math.floor(bounds.y * scaleY + offsetY);
+    const right = Math.ceil((bounds.x + bounds.width) * scaleX + offsetX);
+    const bottom = Math.ceil((bounds.y + bounds.height) * scaleY + offsetY);
+    return { left, top, width: right - left, height: bottom - top };
+  }
+
+  it('flattens the mesh into exact-tiling additive scratch writes then blits once', () => {
     const mesh = deformedMesh();
     const { target, factory } = drawWarped(mesh);
+    const bounds = pinWarpMeshDrawBounds(mesh);
 
     expect(mesh.triangles.length).toBe(3 * 2 * 2);
     expect(factory.surfaces).toHaveLength(1);
@@ -293,21 +362,41 @@ describe('pin-warp Canvas 2D renderer contract', () => {
         (draw) => draw.image === fakeImage && draw.args[0] === 0 && draw.args[1] === 0,
       ),
     ).toBe(true);
-    // 'copy' replaces instead of accumulating alpha in overlapping clips.
-    expect(surface.draws.every((draw) => draw.compositeOperation === 'copy')).toBe(true);
+    // #1472 F1: additive coverage instead of partial-coverage 'copy' overwrites.
+    expect(surface.draws.every((draw) => draw.compositeOperation === 'lighter')).toBe(true);
     expect(surface.clippedTriangles.every((path) => path.length === 6)).toBe(true);
+    // The clips are the exact destination triangles: compositing no longer relies
+    // on a local-unit seam expansion (the old 0.5 px dilation is gone).
+    const blit = target.draws[0]!;
+    const originX = blit.args[0]!;
+    const originY = blit.args[1]!;
+    mesh.triangles.forEach((triangle, triangleIndex) => {
+      const clip = surface.clippedTriangles[triangleIndex]!;
+      triangle.forEach((vertexIndex, corner) => {
+        expect(clip[corner * 2]!).toBeCloseTo(mesh.vertices[vertexIndex]!.x - originX, 9);
+        expect(clip[corner * 2 + 1]!).toBeCloseTo(mesh.vertices[vertexIndex]!.y - originY, 9);
+      });
+    });
     expect(
       surface.transforms.every((values) => values.every(Number.isFinite)),
     ).toBe(true);
+    // The scratch raster and its single blit are snapped to whole device pixels.
+    const device = deviceRectOf(bounds);
+    expect(factory.sizes[0]).toEqual([device.width, device.height]);
+    expect(blit.args).toEqual([
+      device.left,
+      device.top,
+      device.width,
+      device.height,
+    ]);
     // The target is written exactly once, by the scratch blit.
     expect(target.draws).toHaveLength(1);
-    expect(target.draws[0]!.image).toBe(factory.surfaces[0]!.canvas);
-    expect(target.draws[0]!.compositeOperation).toBe('source-over');
+    expect(blit.image).toBe(factory.surfaces[0]!.canvas);
+    expect(blit.compositeOperation).toBe('source-over');
     expect(target.clips).toBe(0);
   });
 
-  it('is deterministic: the same mesh paints identical records', () => {
-    const mesh = deformedMesh();
+  it('is deterministic: the same mesh paints identical records', () => {    const mesh = deformedMesh();
     const first = drawWarped(mesh);
     const second = drawWarped(mesh);
     expect(second.factory.surfaces[0]!.context.draws).toEqual(
@@ -317,6 +406,39 @@ describe('pin-warp Canvas 2D renderer contract', () => {
       first.factory.surfaces[0]!.context.transforms,
     );
     expect(second.target.draws).toEqual(first.target.draws);
+  });
+
+  it('paints flipped triangles with a finite affine instead of skipping them', () => {
+    const base = deformedMesh();
+    const triangles = base.triangles.map(
+      (triangle, index): readonly [number, number, number] =>
+        index === 0
+          ? [triangle[1]!, triangle[0]!, triangle[2]!]
+          : triangle,
+    );
+    const flipped: EvaluatedPinWarpMesh = { ...base, triangles };
+    const { target, factory } = drawWarped(flipped);
+    const surface = factory.surfaces[0]!.context;
+
+    expect(flipped.triangles.length).toBe(base.triangles.length);
+    expect(surface.draws).toHaveLength(flipped.triangles.length);
+    expect(surface.transforms.every((values) => values.every(Number.isFinite))).toBe(true);
+    expect(target.draws).toHaveLength(1);
+  });
+
+  it('never paints NaN geometry (an unusable mesh draws nothing)', () => {
+    const base = deformedMesh();
+    const broken: EvaluatedPinWarpMesh = {
+      ...base,
+      vertices: base.vertices.map((vertex, index) =>
+        index === 0 ? { x: Number.NaN, y: vertex.y } : vertex,
+      ),
+    };
+    const { target, factory } = drawWarped(broken);
+
+    expect(factory.surfaces).toHaveLength(0);
+    expect(target.draws).toHaveLength(0);
+    expect(target.transforms).toHaveLength(0);
   });
 
   it('draws a rest identity mesh as the plain bitmap path', () => {
@@ -359,38 +481,51 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     )).toMatchObject({ kind: 'pin-warp' });
   });
 
-  it('keeps seam coverage after moving to single-write compositing', () => {
+  it('covers every interior seam with complementary antialiased clip coverage', () => {
     const mesh = deformedMesh();
-    const { factory } = drawWarped(mesh);
+    const { target, factory } = drawWarped(mesh);
     const surface = factory.surfaces[0]!.context;
-    const bounds = pinWarpMeshDrawBounds(mesh);
+    const originX = target.draws[0]!.args[0]!;
+    const originY = target.draws[0]!.args[1]!;
     const points = seamPoints(mesh).map((point) =>
-      scratchPoint(point, bounds, 1, 1),
+      scratchPoint(point, { x: originX, y: originY }, 1, 1),
     );
 
     expect(points.length).toBeGreaterThan(0);
-    // Every interior seam is covered by at least the two adjacent expanded clips.
     for (const point of points) {
-      const covering = surface.draws.filter(
-        (draw) => draw.clip && pointInTriangle(point, draw.clip),
-      );
-      expect(covering.length).toBeGreaterThanOrEqual(2);
+      // Exact tiling: the antialiased clip coverages partition one full pixel, so
+      // there is neither a transparent crack nor a double-covered pixel.
+      expect(totalCoverage(surface.draws, point)).toBeCloseTo(1, 6);
+      expect(simulateAlpha(surface.draws, point, 1)).toBeCloseTo(1, 6);
     }
   });
 
-  it('writes a 50%-alpha warped image once per destination pixel (no 192 seam)', () => {
+  it('keeps a 50%-alpha seam at the authored alpha under fractional clip coverage', () => {
     const mesh = deformedMesh();
     const { target, factory } = drawWarped(mesh);
     const surface = factory.surfaces[0]!.context;
     const bounds = pinWarpMeshDrawBounds(mesh);
+    const originX = target.draws[0]!.args[0]!;
+    const originY = target.draws[0]!.args[1]!;
     const points = seamPoints(mesh).map((point) =>
-      scratchPoint(point, bounds, 1, 1),
+      scratchPoint(point, { x: originX, y: originY }, 1, 1),
     );
 
-    // The pre-#1471 source-over pass accumulates two 50% writes to ~192/255.
+    // Additive coverage keeps the authored 50% alpha exactly once.
     for (const point of points) {
       expect(simulateAlpha(surface.draws, point, 0.5)).toBeCloseTo(0.5, 6);
     }
+    // #1472 root cause: with the same antialiased coverage, 'copy' keeps only the
+    // last triangle's partial coverage (the reported light seam)...
+    const copyAlpha = points.map((point) =>
+      simulateAlpha(
+        surface.draws.map((draw) => ({ ...draw, compositeOperation: 'copy' as const })),
+        point,
+        0.5,
+      ),
+    );
+    expect(Math.min(...copyAlpha)).toBeLessThan(0.5 - 0.02);
+    // ...and source-over blends the complementary halves twice.
     const doubleBlended = points.map((point) =>
       simulateAlpha(
         surface.draws.map((draw) => ({ ...draw, compositeOperation: 'source-over' as const })),
@@ -398,45 +533,82 @@ describe('pin-warp Canvas 2D renderer contract', () => {
         0.5,
       ),
     );
-    expect(Math.max(...doubleBlended)).toBeCloseTo(0.75, 6);
+    expect(Math.min(...doubleBlended)).toBeLessThan(0.5 - 0.02);
 
-    // Modeled per-pixel result across the whole deformed draw area: one write.
-    let coveredSamples = 0;
+    // Modeled per-pixel result across the whole deformed draw area: fully covered
+    // pixels keep the authored alpha, partially covered silhouette pixels keep
+    // their proportional antialiased alpha (never a crack or a double write).
+    let fullyCovered = 0;
     for (let y = bounds.y + 1; y < bounds.y + bounds.height; y += 6) {
       for (let x = bounds.x + 1; x < bounds.x + bounds.width; x += 6) {
-        const point = { x: x - bounds.x, y: y - bounds.y };
-        const covering = surface.draws.some((draw) => draw.clip && pointInTriangle(point, draw.clip));
-        if (!covering) continue;
-        coveredSamples += 1;
-        expect(simulateAlpha(surface.draws, point, 0.5)).toBeCloseTo(0.5, 6);
+        const point = { x: x - originX, y: y - originY };
+        const coverage = totalCoverage(surface.draws, point);
+        if (coverage > 0.999) {
+          fullyCovered += 1;
+          expect(simulateAlpha(surface.draws, point, 0.5)).toBeCloseTo(0.5, 6);
+        } else if (coverage > 0.001) {
+          expect(simulateAlpha(surface.draws, point, 0.5)).toBeCloseTo(0.5 * coverage, 6);
+        }
       }
     }
-    expect(coveredSamples).toBeGreaterThan(1000);
+    expect(fullyCovered).toBeGreaterThan(1000);
     // The target still receives exactly one (unclipped) blit.
     expect(target.draws).toHaveLength(1);
   });
 
-  it('renders the scratch surface at device resolution when the context is scaled', () => {
+  it('keeps the authored seam alpha on a device-pixel-ratio 2 scratch raster', () => {
     const mesh = deformedMesh();
     const target = new FakeCanvas2D({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
     const factory = new FakeScratchFactory();
     drawPinWarpImage(target, fakeImage, mesh, { createScratchCanvas: factory.create });
 
-    const bounds = pinWarpMeshDrawBounds(mesh);
-    expect(factory.sizes[0]).toEqual([
-      Math.ceil(bounds.width * 2),
-      Math.ceil(bounds.height * 2),
-    ]);
-    expect(target.draws).toHaveLength(1);
-    expect(target.draws[0]!.args).toEqual([
-      bounds.x,
-      bounds.y,
-      bounds.width,
-      bounds.height,
-    ]);
+    const surface = factory.surfaces[0]!.context;
+    const originX = target.draws[0]!.args[0]!;
+    const originY = target.draws[0]!.args[1]!;
+    const points = seamPoints(mesh).map((point) =>
+      scratchPoint(point, { x: originX, y: originY }, 2, 2),
+    );
+    for (const point of points) {
+      expect(totalCoverage(surface.draws, point)).toBeCloseTo(1, 6);
+      expect(simulateAlpha(surface.draws, point, 0.5)).toBeCloseTo(0.5, 6);
+    }
   });
 
-  it('falls back to the direct per-triangle path when no scratch surface exists', () => {
+  it('snaps the scratch raster and its single blit to whole device pixels', () => {
+    const mesh = deformedMesh();
+    const bounds = pinWarpMeshDrawBounds(mesh);
+    const target = new FakeCanvas2D({ a: 2, b: 0, c: 0, d: 2, e: 0, f: 0 });
+    const factory = new FakeScratchFactory();
+    drawPinWarpImage(target, fakeImage, mesh, { createScratchCanvas: factory.create });
+
+    const device = deviceRectOf(bounds, 2, 2);
+    expect(factory.sizes[0]).toEqual([device.width, device.height]);
+    expect(target.draws).toHaveLength(1);
+    const args = target.draws[0]!.args;
+    // The blit rect covers exactly the snapped device pixel range 1:1.
+    expect(args[0]! * 2).toBeCloseTo(device.left, 9);
+    expect(args[1]! * 2).toBeCloseTo(device.top, 9);
+    expect((args[0]! + args[2]!) * 2).toBeCloseTo(device.left + device.width, 9);
+    expect((args[1]! + args[3]!) * 2).toBeCloseTo(device.top + device.height, 9);
+  });
+
+  it('includes the context translation in the device-pixel scratch snap', () => {
+    const mesh = deformedMesh();
+    const bounds = pinWarpMeshDrawBounds(mesh);
+    const target = new FakeCanvas2D({ a: 2, b: 0, c: 0, d: 2, e: 3, f: 5 });
+    const factory = new FakeScratchFactory();
+    drawPinWarpImage(target, fakeImage, mesh, { createScratchCanvas: factory.create });
+
+    const device = deviceRectOf(bounds, 2, 2, 3, 5);
+    expect(factory.sizes[0]).toEqual([device.width, device.height]);
+    const args = target.draws[0]!.args;
+    expect(args[0]! * 2 + 3).toBeCloseTo(device.left, 9);
+    expect(args[1]! * 2 + 5).toBeCloseTo(device.top, 9);
+    expect((args[0]! + args[2]!) * 2 + 3).toBeCloseTo(device.left + device.width, 9);
+    expect((args[1]! + args[3]!) * 2 + 5).toBeCloseTo(device.top + device.height, 9);
+  });
+
+  it('falls back to the direct expanded source-over path when no scratch surface exists', () => {
     const mesh = deformedMesh();
     const target = new FakeCanvas2D();
     drawPinWarpImage(target, fakeImage, mesh, { createScratchCanvas: () => null });
@@ -444,6 +616,19 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     expect(target.draws).toHaveLength(mesh.triangles.length);
     expect(target.clips).toBe(mesh.triangles.length);
     expect(target.draws.every((draw) => draw.compositeOperation === 'source-over')).toBe(true);
+    // The degraded fallback keeps the historical local-unit dilation (its clips
+    // are expanded by seamOverlap) because it cannot accumulate coverage
+    // additively; the primary scratch path above deliberately does not.
+    mesh.triangles.forEach((triangle, triangleIndex) => {
+      const clip = target.clippedTriangles[triangleIndex]!;
+      triangle.forEach((vertexIndex, corner) => {
+        const vertex = mesh.vertices[vertexIndex]!;
+        const deltaX = clip[corner * 2]! - vertex.x;
+        const deltaY = clip[corner * 2 + 1]! - vertex.y;
+        expect(Math.hypot(deltaX, deltaY)).toBeCloseTo(mesh.seamOverlap, 6);
+        expect(pointInTriangle(vertex, clip)).toBe(true);
+      });
+    });
   });
 
   it('reports deformed draw bounds and keeps plain bounds for non-warped layers', () => {
@@ -584,6 +769,10 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     expect(editorLayer).toContain('PinWarpPins');
     expect(drawModule).toContain('drawImage(image, 0, 0)');
     expect(drawModule).toContain('context.clip()');
-    expect(drawModule).toContain("'copy'");
+    // #1472 F1: exact-tiling additive coverage on a device-pixel-aligned scratch.
+    expect(drawModule).toContain("'lighter'");
+    expect(drawModule).toContain('contextDeviceTransform');
+    expect(drawModule).toContain('deviceLeft');
+    expect(drawModule).toContain('scratchLocalWidth');
   });
 });
