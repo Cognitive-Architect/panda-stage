@@ -39,8 +39,14 @@ import {
   evaluateCompositeFacePoseAtTime,
   evaluateManualCamera,
   prepareShotCamera,
+  findFlaShapeTweenTrackForTarget,
+  resolveFlaShapeTweenPoseEdit,
+  resolveFlaGraphicTimelineTarget,
   validLayerParentTargets,
   isValidFrameTime,
+  type FlaEditableShapeRegion,
+  type FlaShapeTweenHintLocation,
+  type FlaShapeTweenTrack,
   type FlaShapeVertexTarget,
   type Layer,
 } from '../../../domain';
@@ -172,6 +178,12 @@ import {
   resolveFlaGraphicEditTarget,
   type FlaGraphicEditGestureSession,
 } from './flaGraphicEditScope';
+import {
+  resolveFlaShapeTweenHintDraftPair,
+  withFlaShapeTweenHintDraftPick,
+  type FlaShapeTweenHintDraft,
+  type FlaShapeTweenHintSide,
+} from './flaShapeTweenHintAuthoring';
 
 // Keep the editor backing store sharp on Windows 125%/150% scaling without
 // allowing an unbounded DPR to multiply canvas memory.
@@ -180,6 +192,27 @@ const editorDevicePixelRatio =
 const editorCanvasPixelRatio = resolveEditorCanvasPixelRatio(
   editorDevicePixelRatio,
 );
+
+/**
+ * Active direct Shape Tween hint authoring target (#1489): one tween region at
+ * one directly editable endpoint pose. Pure session state; the draft never
+ * enters Project or History until a completed gesture commits one track edit.
+ */
+interface FlaShapeTweenHintAuthoring {
+  readonly targetKey: string;
+  readonly layerId: string;
+  readonly tweenId: string;
+  readonly track: FlaShapeTweenTrack;
+  readonly pose: FlaShapeTweenHintSide;
+  readonly region: FlaEditableShapeRegion;
+  readonly nodePath: readonly string[];
+}
+
+interface FlaShapeTweenHintDraftState {
+  readonly targetKey: string;
+  readonly tweenId: string;
+  readonly draft: FlaShapeTweenHintDraft;
+}
 
 function CanvasEmptyState(): React.JSX.Element {
   return (
@@ -367,6 +400,11 @@ export function CanvasStage({
   const selectedFlaShapeVertex = useSyncExternalStore(
     selectionStore.subscribe, selectionStore.getSelectedFlaShapeVertex,
   );
+  const flaShapeTweenHintEditActive = useSyncExternalStore(
+    selectionStore.subscribe, selectionStore.isFlaShapeTweenHintEditActive,
+  );
+  const [flaShapeTweenHintDraftState, setFlaShapeTweenHintDraftState] =
+    useState<FlaShapeTweenHintDraftState | null>(null);
   const setFlaGraphicEditScope = selectionStore.setStructuredEditScope;
   const setSelectedFlaGraphicNodePath = selectionStore.setSelectedStructuredNodePath;
   const [flaGraphicEditDrafts, setFlaGraphicEditDrafts] = useState<
@@ -634,6 +672,109 @@ export function CanvasStage({
         },
       )
     : null;
+  /**
+   * Direct Shape Tween hint authoring is available only inside a shared
+   * definition at an authored endpoint pose of the selected region's tween. A
+   * mid-tween internal time resolves to null so an intermediate frame can never
+   * rewrite an endpoint.
+   */
+  const flaShapeTweenHintAuthoring = useMemo<FlaShapeTweenHintAuthoring | null>(() => {
+    if (
+      !flaGraphicEditActive ||
+      flaGraphicEditMode !== 'definition' ||
+      !flaShapeTweenHintEditActive ||
+      !selectedFlaGraphicTarget ||
+      !selectedFlaGraphicNodePath ||
+      selectedFlaGraphicNodePath.length === 0 ||
+      sharedInternalTimeMs === undefined
+    ) {
+      return null;
+    }
+    const structure = selectedFlaGraphicTarget.animation.structure;
+    const tracks = structure?.shapeTweenTracks;
+    if (!structure || !tracks || tracks.length === 0) return null;
+    const timelineTarget = resolveFlaGraphicTimelineTarget(
+      structure,
+      selectedFlaGraphicTarget.frameOrdinal,
+      selectedFlaGraphicNodePath,
+    );
+    if (!timelineTarget?.trackId) return null;
+    const track = selectedFlaGraphicRegionRef
+      ? findFlaShapeTweenTrackForTarget(tracks, {
+          nodeTrackId: timelineTarget.trackId,
+          ownerKind: timelineTarget.ownerKind,
+          ...(timelineTarget.ownerSymbolDefId
+            ? { ownerSymbolDefId: timelineTarget.ownerSymbolDefId }
+            : {}),
+          regionRef: selectedFlaGraphicRegionRef,
+          sourceFrameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+          sourceNodePath: [...selectedFlaGraphicNodePath],
+        })
+      : (() => {
+          const candidates = tracks.filter(
+            (candidate) =>
+              candidate.target.nodeTrackId === timelineTarget.trackId &&
+              candidate.target.ownerKind === timelineTarget.ownerKind &&
+              (candidate.target.ownerSymbolDefId ?? null) ===
+                (timelineTarget.ownerSymbolDefId ?? null),
+          );
+          return candidates.length === 1 ? candidates[0]! : null;
+        })();
+    if (!track) return null;
+    const pose = resolveFlaShapeTweenPoseEdit(track, sharedInternalTimeMs);
+    if (pose === 'interpolated') return null;
+    return {
+      targetKey: selectedFlaGraphicTarget.key,
+      layerId: selectedFlaGraphicTarget.layerId,
+      tweenId: track.tweenId,
+      track,
+      pose,
+      region: track[pose],
+      nodePath: [...selectedFlaGraphicNodePath],
+    };
+  }, [
+    flaGraphicEditActive,
+    flaGraphicEditMode,
+    flaShapeTweenHintEditActive,
+    selectedFlaGraphicNodePath,
+    selectedFlaGraphicRegionRef,
+    selectedFlaGraphicTarget,
+    sharedInternalTimeMs,
+  ]);
+  useEffect(() => {
+    if (!flaShapeTweenHintEditActive) return;
+    if (!flaGraphicEditActive || flaGraphicEditMode !== 'definition') return;
+    const tracks = selectedFlaGraphicTarget?.animation.structure?.shapeTweenTracks;
+    if (tracks && tracks.length > 0) return;
+    // The last tween disappeared (deleted / definition changed): drop the
+    // transient authoring mode instead of resurrecting it for a later tween.
+    selectionStore.setFlaShapeTweenHintEditActive(false);
+  }, [
+    flaGraphicEditActive,
+    flaGraphicEditMode,
+    flaShapeTweenHintEditActive,
+    selectedFlaGraphicTarget,
+  ]);
+  const flaShapeTweenHintDraft =
+    flaShapeTweenHintDraftState &&
+    flaShapeTweenHintAuthoring &&
+    flaShapeTweenHintDraftState.targetKey === flaShapeTweenHintAuthoring.targetKey &&
+    flaShapeTweenHintDraftState.tweenId === flaShapeTweenHintAuthoring.tweenId
+      ? flaShapeTweenHintDraftState.draft
+      : null;
+  useEffect(() => {
+    if (!flaShapeTweenHintDraftState) return;
+    if (
+      flaShapeTweenHintAuthoring &&
+      flaShapeTweenHintDraftState.targetKey === flaShapeTweenHintAuthoring.targetKey &&
+      flaShapeTweenHintDraftState.tweenId === flaShapeTweenHintAuthoring.tweenId
+    ) {
+      return;
+    }
+    // Frame / object / tween switch: drop the uncommitted draft; nothing was
+    // written, so the project stays exactly at its last legal state.
+    setFlaShapeTweenHintDraftState(null);
+  }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
   const activeFlaGraphicEditDraftMatrices = selectedFlaGraphicTarget
     ? flaGraphicEditDrafts[selectedFlaGraphicTarget.key] ?? {}
     : {};
@@ -1015,8 +1156,24 @@ export function CanvasStage({
     if (event.key !== 'Escape' || !flaGraphicEditActive) return;
     event.preventDefault();
     event.stopPropagation();
+    // Cancel the uncommitted hint draft first, then leave hint mode; exiting the
+    // definition scope only happens once there is nothing transient left.
+    if (flaShapeTweenHintDraftState) {
+      setFlaShapeTweenHintDraftState(null);
+      setInteractionStatus('已取消提示点草稿。');
+      return;
+    }
+    if (flaShapeTweenHintEditActive) {
+      selectionStore.setFlaShapeTweenHintEditActive(false);
+      return;
+    }
     exitOrPopFlaGraphicScope();
-  }, [exitOrPopFlaGraphicScope, flaGraphicEditActive]);
+  }, [
+    exitOrPopFlaGraphicScope,
+    flaGraphicEditActive,
+    flaShapeTweenHintDraftState,
+    flaShapeTweenHintEditActive,
+  ]);
   const activeOpacityPreview =
     !cameraViewActive && opacityPreview &&
     snapshot &&
@@ -1115,6 +1272,76 @@ export function CanvasStage({
       );
     }
   }, [flaGraphicEditScope?.editMode, imageState.svgTexts, selectedFlaGraphicTarget]);
+  /**
+   * One completed canvas gesture = one formal write. A draft that only has one
+   * side stays in renderer session state; the pair commits through the existing
+   * single hint service, which validates crossing / out-of-range pairs before
+   * touching the Project.
+   */
+  const handlePickFlaShapeTweenHint = useCallback((
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ) => {
+    const authoring = flaShapeTweenHintAuthoring;
+    if (!authoring) return;
+    const currentDraft =
+      flaShapeTweenHintDraftState &&
+      flaShapeTweenHintDraftState.targetKey === authoring.targetKey &&
+      flaShapeTweenHintDraftState.tweenId === authoring.tweenId
+        ? flaShapeTweenHintDraftState.draft
+        : null;
+    const nextDraft = withFlaShapeTweenHintDraftPick(currentDraft, pose, location);
+    const pair = resolveFlaShapeTweenHintDraftPair(nextDraft);
+    if (!pair) {
+      setFlaShapeTweenHintDraftState({
+        targetKey: authoring.targetKey,
+        tweenId: authoring.tweenId,
+        draft: nextDraft,
+      });
+      setInteractionStatus('提示点已选一端，请切到补间另一端点再点选对应顶点。');
+      return;
+    }
+    try {
+      layerStore.addFlaGraphicShapeTweenHint({
+        layerId: authoring.layerId,
+        tweenId: authoring.tweenId,
+        from: pair.from,
+        to: pair.to,
+      });
+      setFlaShapeTweenHintDraftState(null);
+      setInteractionStatus('提示点已添加。');
+    } catch (error) {
+      // Keep the draft and the last legal persisted track: an invalid pair must
+      // never replace the previously valid hint set.
+      setInteractionStatus(
+        error instanceof Error ? error.message : '提示点添加失败。',
+      );
+    }
+  }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
+
+  const handleMoveFlaShapeTweenHint = useCallback((
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ): boolean => {
+    const authoring = flaShapeTweenHintAuthoring;
+    if (!authoring) return false;
+    try {
+      layerStore.updateFlaGraphicShapeTweenHint({
+        layerId: authoring.layerId,
+        tweenId: authoring.tweenId,
+        hintId,
+        ...(pose === 'from' ? { from: location } : { to: location }),
+      });
+      setInteractionStatus('提示点已移动。');
+      return true;
+    } catch (error) {
+      setInteractionStatus(
+        error instanceof Error ? error.message : '提示点移动失败。',
+      );
+      return false;
+    }
+  }, [flaShapeTweenHintAuthoring]);
   useLayoutEffect(() => {
     if (!readAssemblyParts || !snapshot || !shot || positionAuthoringSession || flaGraphicEditScope) return;
     readAssemblyParts.current = (sourceSnapshot, address) => {
@@ -1661,7 +1888,8 @@ export function CanvasStage({
   const structuredTransformerVisible = Boolean(
     flaGraphicEditActive &&
       selectedStructuredNodeCanTransform &&
-      !flaShapeVertexEditActive,
+      !flaShapeVertexEditActive &&
+      !flaShapeTweenHintEditActive,
   );
   const layerTransformerVisible = !characterNodeSelected && !flaGraphicEditActive && isTransformerOverlayVisible({
     selected: Boolean(
@@ -2072,6 +2300,10 @@ export function CanvasStage({
                                 onSelectRegion: selectionStore.setSelectedStructuredNodeSelection,
                                 onSelectVertex: selectionStore.setSelectedFlaShapeVertex,
                                 onMoveVertex: handleMoveFlaShapeVertex,
+                                shapeTweenHintEdit: flaShapeTweenHintAuthoring,
+                                shapeTweenHintDraft: flaShapeTweenHintDraft,
+                                onPickShapeTweenHint: handlePickFlaShapeTweenHint,
+                                onMoveShapeTweenHint: handleMoveFlaShapeTweenHint,
                                 onEnter: enterFlaGraphicScope,
                                 onTransformPreview: updateFlaGraphicChildTransform,
                                 onCommitTransform: commitFlaGraphicChildTransform,

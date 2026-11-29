@@ -38,6 +38,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     regionRef,
     vertexEditActive,
     selectedVertex,
+    shapeTweenHintEditActive,
   } = useStructuredGraphicSelection();
   const time = useTimelineUi();
   const [error, setError] = useState('');
@@ -281,6 +282,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
         mode: scope.editMode,
         color,
         svgText,
+        ...(internalTimeMs !== undefined ? { internalTimeMs } : {}),
       });
       setError('');
     } catch (failure) {
@@ -604,7 +606,26 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
                     >
                       {hintFormOpen ? '收起提示点' : '添加提示点'}
                     </button>
+                    <button
+                      type="button"
+                      className="fla-subtree-stage-button"
+                      data-testid="fla-shape-tween-hint-canvas-toggle"
+                      aria-pressed={shapeTweenHintEditActive}
+                      disabled={shapeTweenHints.length >= FLA_SHAPE_TWEEN_MAX_HINTS}
+                      onClick={() =>
+                        selectionStore.setFlaShapeTweenHintEditActive(
+                          !shapeTweenHintEditActive,
+                        )
+                      }
+                    >
+                      {shapeTweenHintEditActive ? '完成画布提示点' : '画布提示点'}
+                    </button>
                   </div>
+                  {shapeTweenHintEditActive ? (
+                    <p className="fla-subtree-note">
+                      在补间起点姿态点选一个轮廓顶点，再切到终点姿态点选对应顶点即可创建提示点；拖动标记可调整对应端点。
+                    </p>
+                  ) : null}
                   {hintFormOpen ? (
                     <div
                       className="fla-shape-vector-row"

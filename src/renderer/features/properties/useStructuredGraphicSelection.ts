@@ -25,6 +25,10 @@ export function useStructuredGraphicSelection() {
   const regionRef = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef);
   const vertexEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isFlaShapeVertexEditActive);
   const selectedVertex = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedFlaShapeVertex);
+  const shapeTweenHintEditActive = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.isFlaShapeTweenHintEditActive,
+  );
   const internalContext = useSyncExternalStore<FlaGraphicInternalTimelineContext | null>(
     timelineUiStore.subscribe,
     () => timelineUiStore.getSnapshot().flaGraphicInternalContext,
@@ -42,5 +46,6 @@ export function useStructuredGraphicSelection() {
     regionRef,
     vertexEditActive,
     selectedVertex,
+    shapeTweenHintEditActive,
   };
 }

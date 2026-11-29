@@ -2,7 +2,9 @@ import { z } from 'zod';
 import {
   FlaEditableShapeRegionSchema,
   computeFlaShapeRegionBounds,
+  type FlaEditableFill,
   type FlaEditableShapeRegion,
+  type FlaEditableStroke,
   type FlaVectorContour,
 } from '../fla-shape-vector';
 import {
@@ -38,12 +40,20 @@ import type { FlaGraphicStructure } from './flaGraphicStructure';
  * unchanged). Area/containment ordering is a heuristic, not Adobe's private
  * Shape Hint matching.
  *
- * Style interpolation boundary (#1458): fills and strokes must be identical
- * between the two authored poses (`sameFlaShapeTweenStyle`); creation and pose
- * updates refuse mismatches. The rendered style always comes from the authored
- * region that owns the tween; gradient references, opacity, stroke width/join
- * and other paint parameters are never interpolated. Setting up a gradient
- * tween is therefore out of scope rather than silently wrong.
+ * Style interpolation boundary (#1489): the two authored poses may use any
+ * *compatible* style pair rather than byte-identical paint. Compatible means:
+ * - both fills are solid with parseable hex colors (RGB and opacity are
+ *   interpolated), or both fills reference the exact same gradient
+ *   (`gradient-ref` with equal `svgPaint`/`color`/`fillRule`, opacity is
+ *   interpolated);
+ * - strokes have the same count, equal discrete parameters (cap/join/
+ *   miter/closed), byte-identical path geometry, and parseable hex colors
+ *   (stroke color, opacity and width are interpolated).
+ * Anything else (preserved/bitmap paint, different gradient references,
+ * different stroke counts or geometry) is *not* interpolated: persisted
+ * tracks keep rendering the owning region's paint and the caller degrades
+ * locally. Gradient or pattern sweeps are therefore still out of scope rather
+ * than silently wrong.
  */
 
 export const FLA_SHAPE_TWEEN_MAX_TRACKS = 512;
@@ -201,31 +211,213 @@ export function findFlaShapeTweenTrackById(
   return tracks?.find((track) => track.tweenId === tweenId) ?? null;
 }
 
+/** A consumable style sampled from one compatible track style pair. */
+export interface FlaShapeTweenInterpolatedStyle {
+  readonly fill: FlaEditableFill;
+  readonly strokes: readonly FlaEditableStroke[];
+}
+
 /**
- * Same authored fill and stroke style. Style interpolation is out of scope: the
- * tween renders the fill/strokes of the authored region that owns it, so the two
- * poses must match exactly (including gradient paint references and stroke
- * width/join); gradient or width interpolation is never attempted.
+ * Why a style pair cannot be interpolated. Every code degrades to "keep the
+ * owning region's authored paint" instead of fabricating a wrong style.
  */
-export function sameFlaShapeTweenStyle(
+export type FlaShapeTweenStyleFailureCode =
+  | 'fill-rule-mismatch'
+  | 'preserved-paint'
+  | 'fill-kind-mismatch'
+  | 'gradient-ref-mismatch'
+  | 'fill-color-unsupported'
+  | 'stroke-count-mismatch'
+  | 'stroke-discrete-mismatch'
+  | 'stroke-geometry-mismatch'
+  | 'stroke-color-unsupported';
+
+export type FlaShapeTweenStylePairCheck =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: FlaShapeTweenStyleFailureCode };
+
+function parseHexColorChannels(
+  color: string | undefined,
+): readonly [number, number, number] | null {
+  if (!color) return null;
+  const value = color.trim();
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/iu.exec(value);
+  if (short) {
+    return [
+      Number.parseInt(`${short[1]}${short[1]}`, 16),
+      Number.parseInt(`${short[2]}${short[2]}`, 16),
+      Number.parseInt(`${short[3]}${short[3]}`, 16),
+    ];
+  }
+  const full = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/iu.exec(value);
+  if (!full) return null;
+  return [
+    Number.parseInt(full[1]!, 16),
+    Number.parseInt(full[2]!, 16),
+    Number.parseInt(full[3]!, 16),
+  ];
+}
+
+function lerpStyleNumber(left: number, right: number, progress: number): number {
+  return left + (right - left) * progress;
+}
+
+function mixHexColor(
+  left: readonly [number, number, number],
+  right: readonly [number, number, number],
+  progress: number,
+): string {
+  const channels = left.map((value, index) =>
+    Math.min(
+      255,
+      Math.max(0, Math.round(lerpStyleNumber(value, right[index]!, progress))),
+    ),
+  );
+  return `#${channels.map((channel) => channel.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function sameDiscreteStrokeAttributes(
+  left: FlaEditableStroke,
+  right: FlaEditableStroke,
+): boolean {
+  return (
+    left.lineCap === right.lineCap &&
+    left.lineJoin === right.lineJoin &&
+    left.miterLimit === right.miterLimit &&
+    left.closed === right.closed
+  );
+}
+
+/**
+ * Checks whether two authored poses may interpolate paint. Called when a pose is
+ * edited so an unsupported pair is rejected before it is persisted; evaluation
+ * still degrades gracefully for legacy or externally edited tracks.
+ */
+export function checkFlaShapeTweenStylePair(
+  left: FlaEditableShapeRegion,
+  right: FlaEditableShapeRegion,
+): FlaShapeTweenStylePairCheck {
+  const leftFill = left.fill;
+  const rightFill = right.fill;
+  if (leftFill.kind === 'preserved' || rightFill.kind === 'preserved') {
+    return { ok: false, code: 'preserved-paint' };
+  }
+  if (leftFill.fillRule !== rightFill.fillRule) {
+    return { ok: false, code: 'fill-rule-mismatch' };
+  }
+  if (leftFill.kind !== rightFill.kind) {
+    return { ok: false, code: 'fill-kind-mismatch' };
+  }
+  if (leftFill.kind === 'solid') {
+    if (!parseHexColorChannels(leftFill.color) || !parseHexColorChannels(rightFill.color)) {
+      return { ok: false, code: 'fill-color-unsupported' };
+    }
+  } else if (
+    leftFill.svgPaint !== rightFill.svgPaint ||
+    leftFill.color !== rightFill.color
+  ) {
+    return { ok: false, code: 'gradient-ref-mismatch' };
+  }
+  if (left.strokes.length !== right.strokes.length) {
+    return { ok: false, code: 'stroke-count-mismatch' };
+  }
+  for (let index = 0; index < left.strokes.length; index += 1) {
+    const leftStroke = left.strokes[index]!;
+    const rightStroke = right.strokes[index]!;
+    if (!sameDiscreteStrokeAttributes(leftStroke, rightStroke)) {
+      return { ok: false, code: 'stroke-discrete-mismatch' };
+    }
+    if (JSON.stringify(leftStroke.commands) !== JSON.stringify(rightStroke.commands)) {
+      return { ok: false, code: 'stroke-geometry-mismatch' };
+    }
+    if (
+      !parseHexColorChannels(leftStroke.color) ||
+      !parseHexColorChannels(rightStroke.color)
+    ) {
+      return { ok: false, code: 'stroke-color-unsupported' };
+    }
+  }
+  return { ok: true };
+}
+
+export function flaShapeTweenStylePairSupported(
   left: FlaEditableShapeRegion,
   right: FlaEditableShapeRegion,
 ): boolean {
-  if (JSON.stringify(left.fill) !== JSON.stringify(right.fill)) return false;
-  if (left.strokes.length !== right.strokes.length) return false;
-  return left.strokes.every((stroke, index) => {
-    const other = right.strokes[index]!;
-    return (
-      stroke.color === other.color &&
-      stroke.opacity === other.opacity &&
-      stroke.lineWidth === other.lineWidth &&
-      stroke.lineCap === other.lineCap &&
-      stroke.lineJoin === other.lineJoin &&
-      stroke.miterLimit === other.miterLimit &&
-      stroke.closed === other.closed &&
-      JSON.stringify(stroke.commands) === JSON.stringify(other.commands)
-    );
+  return checkFlaShapeTweenStylePair(left, right).ok;
+}
+
+function cloneFill(fill: FlaEditableFill): FlaEditableFill {
+  return { ...fill };
+}
+
+function cloneStroke(stroke: FlaEditableStroke): FlaEditableStroke {
+  return { ...stroke, commands: stroke.commands.map((command) => ({ ...command })) };
+}
+
+/**
+ * Interpolates a compatible style pair at `progress` (already eased). The exact
+ * endpoints return cloned authored styles so authored paint round-trips
+ * byte-for-byte; incompatible paint returns null and the caller keeps the
+ * owning region's style.
+ */
+export function interpolateFlaShapeTweenStyle(
+  left: FlaEditableShapeRegion,
+  right: FlaEditableShapeRegion,
+  progress: number,
+): FlaShapeTweenInterpolatedStyle | null {
+  if (!Number.isFinite(progress)) return null;
+  if (!checkFlaShapeTweenStylePair(left, right).ok) return null;
+  if (progress <= 0) {
+    return {
+      fill: cloneFill(left.fill),
+      strokes: left.strokes.map(cloneStroke),
+    };
+  }
+  if (progress >= 1) {
+    return {
+      fill: cloneFill(right.fill),
+      strokes: right.strokes.map(cloneStroke),
+    };
+  }
+  const leftFill = left.fill;
+  const rightFill = right.fill;
+  const fill: FlaEditableFill =
+    leftFill.kind === 'solid'
+      ? {
+          ...leftFill,
+          // Identical authored strings stay byte-identical so legacy
+          // identical-style tracks keep rendering exactly as before.
+          color:
+            leftFill.color === rightFill.color
+              ? leftFill.color
+              : mixHexColor(
+                  parseHexColorChannels(leftFill.color)!,
+                  parseHexColorChannels(rightFill.color)!,
+                  progress,
+                ),
+          opacity: lerpStyleNumber(leftFill.opacity, rightFill.opacity, progress),
+        }
+      : {
+          ...leftFill,
+          opacity: lerpStyleNumber(leftFill.opacity, rightFill.opacity, progress),
+        };
+  const strokes = left.strokes.map((leftStroke, index): FlaEditableStroke => {
+    const rightStroke = right.strokes[index]!;
+    const leftChannels = parseHexColorChannels(leftStroke.color)!;
+    const rightChannels = parseHexColorChannels(rightStroke.color)!;
+    return {
+      ...leftStroke,
+      color:
+        leftStroke.color === rightStroke.color
+          ? leftStroke.color
+          : mixHexColor(leftChannels, rightChannels, progress),
+      opacity: lerpStyleNumber(leftStroke.opacity, rightStroke.opacity, progress),
+      lineWidth: lerpStyleNumber(leftStroke.lineWidth, rightStroke.lineWidth, progress),
+      commands: leftStroke.commands.map((command) => ({ ...command })),
+    };
   });
+  return { fill, strokes };
 }
 
 function easeShapeTweenProgress(
@@ -370,6 +562,11 @@ export type FlaShapeTweenEvaluation =
       readonly ok: true;
       readonly progress: number;
       readonly contours: readonly FlaVectorContour[];
+      /**
+       * Interpolated paint for a compatible style pair, or null when the pair is
+       * not interpolable (the caller keeps the owning region's paint).
+       */
+      readonly style: FlaShapeTweenInterpolatedStyle | null;
     }
   | {
       readonly ok: false;
@@ -380,8 +577,10 @@ export type FlaShapeTweenEvaluation =
 /**
  * Evaluates a tween track at an internal Graphic time. Endpoints return the
  * authored pose contours exactly; intermediate frames interpolate the cached
- * normalized pair. Incompatible geometry degrades with a typed failure so the
- * caller can keep the authored region instead of rendering garbage.
+ * normalized pair. A compatible style pair is sampled with the same eased
+ * progress; an incompatible pair degrades to `style: null`. Incompatible
+ * geometry degrades with a typed failure so the caller can keep the authored
+ * region instead of rendering garbage.
  */
 export function evaluateFlaShapeTweenTrack(
   track: FlaShapeTweenTrack,
@@ -391,10 +590,20 @@ export function evaluateFlaShapeTweenTrack(
     return { ok: false, code: 'invalid-time', message: 'Internal time is not finite.' };
   }
   if (internalTimeMs <= track.startTimeMs) {
-    return { ok: true, progress: 0, contours: track.from.contours };
+    return {
+      ok: true,
+      progress: 0,
+      contours: track.from.contours,
+      style: interpolateFlaShapeTweenStyle(track.from, track.to, 0),
+    };
   }
   if (internalTimeMs >= track.endTimeMs) {
-    return { ok: true, progress: 1, contours: track.to.contours };
+    return {
+      ok: true,
+      progress: 1,
+      contours: track.to.contours,
+      style: interpolateFlaShapeTweenStyle(track.from, track.to, 1),
+    };
   }
   const prepared = prepareFlaShapeTweenTrack(track);
   if (!prepared.ok) return prepared;
@@ -405,7 +614,12 @@ export function evaluateFlaShapeTweenTrack(
   if (!interpolated) {
     return { ok: false, code: 'non-finite', message: 'Shape tween interpolation failed.' };
   }
-  return { ok: true, progress, contours: interpolated.contours };
+  return {
+    ok: true,
+    progress,
+    contours: interpolated.contours,
+    style: interpolateFlaShapeTweenStyle(track.from, track.to, progress),
+  };
 }
 
 /** Rebuilds a tween region's geometry while keeping the rendered style/bounds owned by the caller. */
@@ -421,6 +635,34 @@ export function withFlaShapeTweenContours(
     ...region,
     contours: nextContours,
     bounds: computeFlaShapeRegionBounds({ contours: nextContours, strokes: region.strokes }),
+  };
+}
+
+/**
+ * Applies one evaluated tween to a region: geometry plus, when available, the
+ * interpolated paint, and recomputes bounds from both. Callers that must
+ * preserve an explicit instance paint pass `style: null`.
+ */
+export function withFlaShapeTweenEvaluation(
+  region: FlaEditableShapeRegion,
+  evaluation: Pick<FlaShapeTweenEvaluation & { readonly ok: true }, 'contours' | 'style'>,
+): FlaEditableShapeRegion {
+  const nextContours = evaluation.contours.map((contour) => ({
+    closed: contour.closed,
+    commands: contour.commands.map((command) => ({ ...command })),
+  }));
+  const nextStrokes = evaluation.style
+    ? evaluation.style.strokes.map((stroke) => ({
+        ...stroke,
+        commands: stroke.commands.map((command) => ({ ...command })),
+      }))
+    : region.strokes;
+  return {
+    ...region,
+    contours: nextContours,
+    ...(evaluation.style ? { fill: { ...evaluation.style.fill } } : {}),
+    strokes: nextStrokes,
+    bounds: computeFlaShapeRegionBounds({ contours: nextContours, strokes: nextStrokes }),
   };
 }
 
