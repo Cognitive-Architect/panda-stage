@@ -731,6 +731,9 @@ export function CanvasStage({
   const flaGraphicEditPath = flaGraphicEditActive
     ? flaGraphicEditScope?.path ?? []
     : [];
+  // Stable value form of the path so effects do not depend on array identity
+  // (#1508 H3).
+  const flaGraphicEditPathKey = flaGraphicNodePathKey(flaGraphicEditPath);
   const selectedFlaGraphicNodePathKey = selectedFlaGraphicNodePath
     ? flaGraphicNodePathKey(selectedFlaGraphicNodePath)
     : null;
@@ -1147,12 +1150,23 @@ export function CanvasStage({
             selectedFlaGraphicTarget.key,
             selectedFlaGraphicTarget.frameOrdinal,
             flaGraphicEditMode,
+            // Leaving edit or relocating the nested scope keeps the target
+            // key/frame/mode/internal time/revision above unchanged, yet a
+            // gesture pinned in the old edit window is already invalid and must
+            // run the same full cancel chain (#1508 H3).
+            flaGraphicEditActive,
+            // The serialized key keeps the dependency stable: `flaGraphicEditPath`
+            // is `[]` while edit is inactive, so depending on the array itself
+            // would re-run the cancel effect on every render.
+            flaGraphicEditPathKey,
             sharedInternalTimeMs ?? null,
             snapshot?.revision ?? 0,
           ])
         : null,
     [
+      flaGraphicEditActive,
       flaGraphicEditMode,
+      flaGraphicEditPathKey,
       selectedFlaGraphicTarget,
       sharedInternalTimeMs,
       snapshot?.revision,

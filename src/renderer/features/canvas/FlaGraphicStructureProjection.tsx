@@ -677,17 +677,29 @@ export function FlaGraphicStructureProjection({
   };
   const activeNodeTransformGestureId = (
     path: readonly string[],
+    node: unknown,
   ): number | undefined => {
     const gesture = gestureState?.active;
-    return gesture && equalPath(gesture.path, path)
+    // A delayed event from the node a cancelled gesture used must never be
+    // attributed to the replacement gesture that now owns the same path
+    // (#1508 H3).
+    return gesture &&
+      (gesture.node as unknown) === node &&
+      equalPath(gesture.path, path)
       ? gesture.gestureId ?? undefined
       : undefined;
   };
   const finishNodeTransformGesture = (
     path: readonly string[],
+    node: unknown,
   ): number | undefined => {
     const gesture = gestureState?.active;
-    if (!gestureState || !gesture || !equalPath(gesture.path, path)) {
+    if (
+      !gestureState ||
+      !gesture ||
+      (gesture.node as unknown) !== node ||
+      !equalPath(gesture.path, path)
+    ) {
       return undefined;
     }
     gestureState.active = null;
@@ -856,7 +868,7 @@ export function FlaGraphicStructureProjection({
       // A late end from a gesture cancelled by a context switch/native cancel
       // restores the authored matrix and never commits.
       if (restoreCancelledNodeTransform(gestureState, event)) return;
-      const gestureId = finishNodeTransformGesture(path);
+      const gestureId = finishNodeTransformGesture(path, event.target);
       if (!transformable) return;
       const parentKonvaMatrix = scopeParentNodeRef.current
         ?.getAbsoluteTransform()
@@ -905,7 +917,7 @@ export function FlaGraphicStructureProjection({
         onTransformPreview(
           path,
           unapplyFlaGraphicSubtreeViewBox(node, localized.value),
-          activeNodeTransformGestureId(path),
+          activeNodeTransformGestureId(path, event.target),
         );
       }
     };
