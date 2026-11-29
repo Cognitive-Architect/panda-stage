@@ -446,6 +446,12 @@
 .workbench-timeline .timeline-zoom-slider { width: clamp(44px, 8vw, 94px); accent-color: var(--ui-color-selected-border); }
 .workbench-timeline .timeline-exact-time { width: 84px; }
 .workbench-timeline .timeline-exact-time input { font-variant-numeric: tabular-nums; }
+.workbench-timeline .timeline-waveform-unavailable {
+  display: inline-flex;
+  flex: none;
+  margin-inline-end: 4px;
+  color: var(--ui-color-text-secondary);
+}
 
 .editor-workbench .eyebrow {
   color: var(--ui-color-text-secondary);

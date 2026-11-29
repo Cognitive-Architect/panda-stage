@@ -326,6 +326,7 @@ export class ProductPreviewAudioTransport {
     input: ProjectAudioAssetContext,
     clip: AudioClip,
     signal: AbortSignal,
+    purpose: 'selected' | 'waveform' = 'selected',
   ): Promise<EditorAudioClipSamples | null> {
     const selection = selectionFor(input.project, clip);
     if (!selection || signal.aborted || this.disposed) return null;
@@ -352,7 +353,8 @@ export class ProductPreviewAudioTransport {
     signal.addEventListener('abort', release, { once: true });
     let record: DecodedAudioBufferRecord;
     try {
-      record = await this.requestBuffer(selection, input, consumer, CURRENT_PLAYBACK_PRIORITY);
+      record = await this.requestBuffer(selection, input, consumer,
+        purpose === 'waveform' ? PREFETCH_PRIORITY : CURRENT_PLAYBACK_PRIORITY);
     } catch (error) {
       signal.removeEventListener('abort', release);
       release();

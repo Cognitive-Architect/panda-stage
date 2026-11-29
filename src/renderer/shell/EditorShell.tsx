@@ -1964,8 +1964,10 @@ export function EditorShell({
     }
   };
 
+  const timelineAuditionStop = useRef<(() => void) | null>(null);
   const openProductPreview = (): void => {
     if (productPreviewOpenRef.current) return;
+    timelineAuditionStop.current?.();
     cancelProductPreviewFocusRestore();
     const sessionId = productPreviewSessionRef.current + 1;
     productPreviewSessionRef.current = sessionId;
@@ -3028,6 +3030,7 @@ export function EditorShell({
                     </div>,
                     timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
                       <TimelineDock docked presentation="desktop" productPreviewOpen={productPreviewOpen}
+                        panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,

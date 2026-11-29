@@ -9,9 +9,11 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type RefObject,
 } from 'react';
 import {
   ChevronDown,
+  CircleAlert,
   ChevronUp,
   Clock3,
   Frame,
@@ -25,7 +27,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getBoundAudioEndRange, type DialogueTextMatch } from '../../../domain';
+import { getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -52,6 +54,7 @@ import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { StandaloneAudioLane } from './StandaloneAudioLane';
 import { StandaloneAudioControls } from './StandaloneAudioControls';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
+import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
@@ -69,6 +72,8 @@ export interface TimelineDockProps {
   docked?: boolean;
   onOpenCurve?(): void;
   onOpenInspector?(): void;
+  panelVisible?: boolean;
+  auditionStopRef?: RefObject<(() => void) | null>;
   presentation?: 'desktop' | 'landscape' | 'portrait';
 }
 
@@ -106,6 +111,8 @@ export function TimelineDock({
   docked = false,
   onOpenCurve,
   onOpenInspector,
+  panelVisible = true,
+  auditionStopRef,
   presentation = 'landscape',
 }: TimelineDockProps = {}): React.JSX.Element {
   const currentShotId = useSyncExternalStore(
@@ -142,7 +149,7 @@ export function TimelineDock({
   const selectedAudioClip = shot?.audioClips.find(clip => clip.id === selectedAudioClipId && clip.role !== 'dialogue');
   const selectedDialogueAudioId = shot?.dialogues.find(({ id }) => id === selectedDialogueId)?.audioClipId;
   const focusedAudio = selectedAudioClip ?? audioClips.find(({ id }) => id === selectedDialogueAudioId);
-  const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, ui.expanded && !productPreviewOpen);
+  const [visibleMedia, setVisibleMedia] = useState<ReadonlySet<ProjectAudioClip['role']>>(new Set());
   const [scrubAudio, setScrubAudio] = useState(true);
   const lastAudition = useRef<number | null>(null);
   const desktop = presentation === 'desktop';
@@ -245,7 +252,7 @@ export function TimelineDock({
       window.removeEventListener('keydown', escape);
       cancelRulerDrag();
     };
-  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, projectInstance]);
+  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, panelVisible, projectInstance]);
 
   const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
@@ -278,10 +285,44 @@ export function TimelineDock({
     viewport.addEventListener('wheel', wheel, { passive: false });
     return () => viewport.removeEventListener('wheel', wheel);
   }, [desktop, hasShot, ui.expanded, contentWidth, durationMs, laneLabelWidth, productPreviewOpen]);
-  const selectedWaveform = focusedAudio && timelineAudio.samples ? (
-    <TimelineAudioWaveform clip={focusedAudio} samples={timelineAudio.samples} pixelsPerMs={pixelsPerMs}
-      scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />
-  ) : null;
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!desktop || !viewport || !panelVisible || !hasShot || !ui.expanded) return;
+    const lanes = [...viewport.querySelectorAll<HTMLElement>('[data-track-kind="audio"], [data-track-kind="bgm"], [data-track-kind="sfx"]')];
+    const role = (lane: HTMLElement) => (lane.dataset.trackKind === 'audio' ? 'dialogue' : lane.dataset.trackKind) as ProjectAudioClip['role'];
+    if (typeof IntersectionObserver === 'undefined') { setVisibleMedia(new Set(lanes.map(role))); return; }
+    const visible = new Set<ProjectAudioClip['role']>();
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const kind = role(entry.target as HTMLElement);
+        if (entry.isIntersecting && entry.intersectionRect.height > 0) visible.add(kind);
+        else visible.delete(kind);
+      }
+      setVisibleMedia(new Set(visible));
+    }, { root: viewport });
+    for (const lane of lanes) observer.observe(lane);
+    return () => { observer.disconnect(); };
+  }, [desktop, panelVisible, hasShot, ui.expanded, currentShotId]);
+
+  const waveformCandidates = desktop && panelVisible ? shot?.audioClips.filter(clip => visibleMedia.has(clip.role) &&
+    projectWaveformViewport(clip, pixelsPerMs, ui.scrollPx, viewportWidth, laneLabelWidth)) ?? [] : [];
+  const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, panelVisible && ui.expanded && !productPreviewOpen, waveformCandidates);
+  useLayoutEffect(() => {
+    if (!auditionStopRef) return;
+    const samples = timelineAudio.samples;
+    const stop = () => { samples?.stop(); lastAudition.current = null; };
+    auditionStopRef.current = stop;
+    return () => { if (auditionStopRef.current === stop) auditionStopRef.current = null; stop(); };
+  }, [auditionStopRef, timelineAudio.samples]);
+
+  const waveformFor = (clip: ProjectAudioClip): React.ReactNode => {
+    const result = timelineAudio.waveform(clip);
+    if (result?.samples) return <TimelineAudioWaveform clip={clip} samples={result.samples} pixelsPerMs={pixelsPerMs}
+      scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />;
+    return result?.unavailable ? <span className="timeline-waveform-unavailable" title="波形不可用" aria-label="波形不可用">
+      <CircleAlert size={12} aria-hidden="true" />
+    </span> : null;
+  };
 
   useLayoutEffect(() => {
     const element = subtitleLaneContentRef.current;
@@ -812,7 +853,7 @@ export function TimelineDock({
                             projectRoot={snapshot?.projectRoot ?? ''}
                             selected={dialogue?.id === selectedDialogueId}
                             shotId={shot!.id}
-                            waveform={clip.id === focusedAudio?.id ? selectedWaveform : null}
+                            waveform={waveformFor(clip)}
                           />
                         );
                       })}
@@ -828,7 +869,7 @@ export function TimelineDock({
                   </div>
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
-                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} selectedWaveform={selectedWaveform} />
+                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor} />
                   )) : null}
                   </div>
                 </div>
