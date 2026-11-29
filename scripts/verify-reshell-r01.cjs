@@ -1861,10 +1861,14 @@ async function run() {
       await pressKey('Escape');
     });
     await click('[aria-label="折叠时间轴"]');
+    await delay(300);
     await attempt(end, async () => assert.equal(await dragState(), 'outside'));
     await click('[aria-label="展开时间轴"]');
+    await delay(300);
     await click(menu);
     await click(pref('timeline'));
+    await waitFor(() => !document.querySelector('[role="menu"]'));
+    await delay(250);
     await attempt(end, async () => assert.equal(await dragState(), 'outside'));
     console.log('desktop pending subtitle: feedback, one edit, Undo/Redo, overlap, Escape, and unavailable targets passed');
     return;
