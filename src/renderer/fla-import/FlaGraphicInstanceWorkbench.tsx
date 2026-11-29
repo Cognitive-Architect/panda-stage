@@ -441,8 +441,9 @@ export function FlaGraphicInstanceWorkbench({
     setStatusMessage('');
   };
   const isTargetLoading = targetLookupPending && !targetRenderTargetId;
+  const isEmptyCatalog = emptyGraphicList && !previewLoading && !isTargetLoading && !previewFailure;
   const progress: FlaUnifiedWorkbenchProgress = {
-    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : preview ? 'ready' : 'scanning',
+    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : isEmptyCatalog || preview ? 'ready' : 'scanning',
     completed: preview ? candidates.length : 0,
     total: preview ? candidates.length : 0,
     omittedCandidateCount: 0,
@@ -513,7 +514,7 @@ export function FlaGraphicInstanceWorkbench({
       bulkConfirmationOpen={false}
       newEligibleCount={0}
       progress={progress}
-      progressMessage={previewFailure || previewLoading || isTargetLoading ? '' : undefined}
+      progressMessage={previewFailure || previewLoading || isTargetLoading ? '' : isEmptyCatalog ? '未找到元件' : undefined}
       receipt={null}
       singleModeSummary={summary}
       singleImportLabel="导入此元件"

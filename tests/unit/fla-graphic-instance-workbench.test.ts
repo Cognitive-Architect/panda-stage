@@ -504,6 +504,10 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     });
     expect(container.querySelector('[data-testid="fla-graphic-instance-preview-empty"]')?.textContent)
       .toContain('未找到元件');
+    const catalogProgress = container.querySelector('[data-testid="fla-graphic-instance-catalog-progress"]');
+    expect(catalogProgress?.getAttribute('data-phase')).toBe('ready');
+    expect(catalogProgress?.textContent).toContain('未找到元件');
+    expect(catalogProgress?.textContent).not.toContain('正在加载素材');
     expect(container.querySelector('[data-testid="fla-graphic-instance-empty-state"]')).toBeNull();
     expect(container.querySelector('[data-testid="fla-graphic-instance-preview-failure"]')).toBeNull();
 
