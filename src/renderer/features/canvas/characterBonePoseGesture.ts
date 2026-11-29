@@ -63,6 +63,10 @@ export class CharacterBonePoseGesture {
    * Builds the formal evaluation candidate for the given pose changes without
    * writing it. Returns `null` when the candidate is identical to the start
    * Project, so the Canvas can drop the preview.
+   *
+   * #1491: a drag that returns to its start pose never persists solved leg keys;
+   * the lock seam returns the untouched start Project for that net-zero change,
+   * so `preview` is `null` and `commit` is `noop`.
    */
   preview(changes: Partial<AnimationMotionValues>): Project | null {
     if (this.isStale() || this.stale()) throw new Error(STALE_MESSAGE);

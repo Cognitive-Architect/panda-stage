@@ -201,7 +201,14 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
   function commitBonePose(address: { shotId: string; layerId: string; boneId: string; timeMs: number },
     project: Project, changes: Record<string, number>, reset: boolean): Project {
     if (useEndEffectorLocks()) {
-      const next = endEffectorLockService.applyBonePoseWithLocks(project, address, changes);
+      // The explicit record/reset command still solves locks even when the typed
+      // pose equals the authored pose; a Canvas gesture (no option) stays a no-op.
+      const next = endEffectorLockService.applyBonePoseWithLocks(
+        project,
+        address,
+        changes,
+        { solveUnchangedPose: true },
+      );
       return next;
     }
     return reset ? boneService.resetBonePose(project, address) : boneService.applyBonePose(project, address, changes);
