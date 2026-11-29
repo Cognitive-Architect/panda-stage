@@ -42,6 +42,7 @@ import {
   resolveCharacterEndEffectorBoneCoverage,
   TIMELINE_FPS,
   type AnimationInterpolation,
+  type CharacterActionEvent,
   type CharacterActionInstanceKeyRef,
   type CharacterBone,
   type CharacterMotionValues,
@@ -71,6 +72,7 @@ import {
   MotionKeyToolbar,
   MotionKeyTrackStrip,
   type MotionKeyDragPreview,
+  type MotionKeyDragSourceIdentity,
   type MotionKeyDragStrategy,
   type MotionKeyLockSegment,
   type MotionKeyRetimeDetail,
@@ -93,6 +95,29 @@ interface PoseClipboard {
   scope: string;
   sourceTimeMs: number;
   pose: CharacterMotionValues;
+}
+
+/**
+ * #1507 G1: the full source-key identity behind an instance-copy selection.
+ * A Shot time (or even a part + Shot time pair) is only a projection; the
+ * event/action/layer plus the persisted source frame is what edits address.
+ */
+interface CharacterActionInstanceSelection {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly eventId: string;
+  readonly actionId: string;
+  /** Displayed loop cycle at selection time; edits always target the source key. */
+  readonly loopIndex: number;
+  /** Persisted source frame times (24fps grid), sorted ascending. */
+  readonly sourceFrameTimesMs: readonly number[];
+}
+
+interface MotionKeySelection {
+  targetId: string;
+  timesMs: number[];
+  /** #1506 F7 / #1507 G1: set only for projected instance-copy source keys. */
+  instance?: CharacterActionInstanceSelection;
 }
 
 type MotionLaneKind = 'v1' | 'v3' | 'bone';
@@ -509,12 +534,7 @@ export function CharacterMotionLane({
     () => timelineUiStore.getSnapshot().characterMotionRevealNonce,
   );
   const [groupExpanded, setGroupExpanded] = useState(true);
-  const [selectedKey, setSelectedKey] = useState<{
-    targetId: string;
-    timesMs: number[];
-    /** #1506 F7: source identities behind an instance-copy projection. */
-    sourceFrameTimesMs?: number[];
-  } | null>(null);
+  const [selectedKey, setSelectedKey] = useState<MotionKeySelection | null>(null);
   const [dragPreview, setDragPreview] = useState<MotionKeyDragPreview | null>(null);
   const [protectedCueTargetId, setProtectedCueTargetId] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<PoseClipboard | null>(null);
@@ -538,6 +558,33 @@ export function CharacterMotionLane({
       : motionSemanticNodes.some((node) => node.id === nodeId)
         ? nodeId
         : null;
+  /**
+   * #1492/#1507 G1: the instance copy displayed at the playhead. Selections and
+   * gestures store their own captured identity and are only valid while this
+   * still resolves to the very same event/action/layer.
+   */
+  const instanceEdit = layer && laneMode === 'v1'
+    ? resolveCharacterActionInstanceEditForInput(project, {
+        shotId: shot.id,
+        layerId: layer.id,
+        timeMs: currentTimeMs,
+      })
+    : undefined;
+  /** #1507 G1: track the displayed copy (and its loop cycle) or clear the selection. */
+  useEffect(() => {
+    setSelectedKey((current) => {
+      const identity = current?.instance;
+      if (!identity || !instanceEdit) return current?.instance ? null : current;
+      if (identity.layerId !== instanceEdit.layerId ||
+          identity.eventId !== instanceEdit.event.id ||
+          identity.actionId !== instanceEdit.actionId) {
+        return null;
+      }
+      // Same source identity on another cycle: keep the key, re-label the occurrence.
+      if (identity.loopIndex === instanceEdit.loopIndex) return current;
+      return { ...current, instance: { ...identity, loopIndex: instanceEdit.loopIndex } };
+    });
+  }, [instanceEdit]);
   // #1491: Bone-track lock coverage comes from the pure formal solve planner, so
   // only Bones the end-effector solver really rotates inside the authored range
   // are marked. Rows without coverage (the root pelvis, Part rows) never show a
@@ -779,16 +826,6 @@ export function CharacterMotionLane({
   }
 
   const adapter = ADAPTERS[laneMode];
-  // #1492: inside an instance-scoped action copy the lane shows the copy's
-  // source keys on the current loop cycle; every key operation then goes
-  // through the same source-time resolver as formal playback.
-  const instanceEdit = laneMode === 'v1'
-    ? resolveCharacterActionInstanceEditForInput(project, {
-        shotId: shot.id,
-        layerId: layer.id,
-        timeMs: currentTimeMs,
-      })
-    : undefined;
   /**
    * #1506 F7: the lane marker identity. Shot times are only the display
    * projection of an event/action/source-frame (+ displayed loop cycle).
@@ -940,12 +977,32 @@ export function CharacterMotionLane({
   const activeTimes = activeTarget
     ? keyTimesFor(activeTarget, activeTargetAdapter).filter((time) => time <= shot.durationMs)
     : [];
-  /** #1506 F7: an instance selection is stored as source frames, not Shot times. */
-  const selectedInstanceSourceFrames =
-    instanceEdit && activeTarget && activeTargetAdapter === adapter &&
-    selectedKey?.targetId === activeTarget && selectedKey.sourceFrameTimesMs?.length
-      ? selectedKey.sourceFrameTimesMs
-      : [];
+  /**
+   * #1507 G1: an instance selection is only active while the playhead still
+   * displays the exact event/action/layer it was captured from, and while every
+   * selected source key still exists on that copy's track.
+   */
+  const selectedInstanceSelection =
+    activeTarget && activeTargetAdapter === adapter && selectedKey?.targetId === activeTarget
+      ? selectedKey.instance
+      : undefined;
+  const selectionMatchesDisplayedInstance = Boolean(
+    selectedInstanceSelection &&
+    instanceEdit &&
+    selectedInstanceSelection.layerId === instanceEdit.layerId &&
+    selectedInstanceSelection.eventId === instanceEdit.event.id &&
+    selectedInstanceSelection.actionId === instanceEdit.actionId,
+  );
+  const currentInstanceSourceFrames = new Set(
+    selectionMatchesDisplayedInstance && activeTarget
+      ? (instanceKeyRefsFor(activeTarget) ?? []).map((ref) => ref.sourceFrameTimeMs)
+      : [],
+  );
+  const selectedInstanceSourceFrames = selectionMatchesDisplayedInstance && selectedInstanceSelection
+    ? selectedInstanceSelection.sourceFrameTimesMs
+        .filter((sourceFrameTimeMs) => currentInstanceSourceFrames.has(sourceFrameTimeMs))
+        .sort((left, right) => left - right)
+    : [];
   const instanceSelectionActive = selectedInstanceSourceFrames.length > 0;
   const selectedKeyTimes = instanceSelectionActive
     ? selectedInstanceSourceFrames
@@ -1010,19 +1067,45 @@ export function CharacterMotionLane({
       ? undefined
       : resolveInstanceRefAt(targetKey, timeMs);
     if (instanceRef) {
+      // #1507 G1: capture the complete source identity, not just a part + time.
+      const identity = {
+        layerId: instanceRef.layerId,
+        eventId: instanceRef.eventId,
+        actionId: instanceRef.actionId,
+      };
       const sourceFrameTimeMs = instanceRef.sourceFrameTimeMs;
       if (!shiftKey) {
         setSelectedKey({
           targetId: targetKey,
           timesMs: [timeMs],
-          sourceFrameTimesMs: [sourceFrameTimeMs],
+          instance: {
+            shotId: shot.id,
+            ...identity,
+            loopIndex: instanceRef.loopIndex,
+            sourceFrameTimesMs: [sourceFrameTimeMs],
+          },
         });
       } else {
         setSelectedKey((current) => {
-          if (!current || current.targetId !== targetKey) {
-            return { targetId: targetKey, timesMs: [timeMs], sourceFrameTimesMs: [sourceFrameTimeMs] };
+          const sameInstance = Boolean(
+            current?.instance &&
+            current.instance.layerId === identity.layerId &&
+            current.instance.eventId === identity.eventId &&
+            current.instance.actionId === identity.actionId,
+          );
+          if (!current || current.targetId !== targetKey || !sameInstance) {
+            return {
+              targetId: targetKey,
+              timesMs: [timeMs],
+              instance: {
+                shotId: shot.id,
+                ...identity,
+                loopIndex: instanceRef.loopIndex,
+                sourceFrameTimesMs: [sourceFrameTimeMs],
+              },
+            };
           }
-          const currentFrames = current.sourceFrameTimesMs ?? [];
+          const currentFrames = current.instance?.sourceFrameTimesMs ?? [];
           const nextFrames = currentFrames.includes(sourceFrameTimeMs)
             ? currentFrames.filter((candidate) => candidate !== sourceFrameTimeMs)
             : [...currentFrames, sourceFrameTimeMs].sort((left, right) => left - right);
@@ -1032,7 +1115,12 @@ export function CharacterMotionLane({
                 timesMs: nextFrames
                   .map((frameTimeMsSource) => instanceProjectSourceFrame(frameTimeMsSource))
                   .filter((time): time is number => time !== null),
-                sourceFrameTimesMs: nextFrames,
+                instance: {
+                  shotId: shot.id,
+                  ...identity,
+                  loopIndex: instanceRef.loopIndex,
+                  sourceFrameTimesMs: nextFrames,
+                },
               }
             : null;
         });
@@ -1046,7 +1134,7 @@ export function CharacterMotionLane({
       return;
     }
     setSelectedKey((current) => {
-      if (!current || current.targetId !== targetKey) {
+      if (!current || current.targetId !== targetKey || current.instance) {
         return { targetId: targetKey, timesMs: [timeMs] };
       }
       const nextTimes = current.timesMs.includes(timeMs)
@@ -1105,7 +1193,7 @@ export function CharacterMotionLane({
       if (next !== snapshot.project) {
         editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.paste);
       }
-      // #1506 F7: keep the selection identity-based inside an instance copy.
+      // #1506 F7 / #1507 G1: keep the selection identity-based inside an instance copy.
       const pastedEdit = instanceEdit
         ? resolveCharacterActionInstanceEditForInput(next, {
             shotId: shot.id,
@@ -1117,12 +1205,59 @@ export function CharacterMotionLane({
         ? {
             targetId: activeTarget,
             timesMs: [currentTimeMs],
-            sourceFrameTimesMs: [pastedEdit.sourceFrameTimeMs],
+            instance: {
+              shotId: shot.id,
+              layerId: pastedEdit.layerId,
+              eventId: pastedEdit.event.id,
+              actionId: pastedEdit.actionId,
+              loopIndex: pastedEdit.loopIndex,
+              sourceFrameTimesMs: [pastedEdit.sourceFrameTimeMs],
+            },
           }
         : { targetId: activeTarget, timesMs: [currentTimeMs] });
     } catch (operationError) {
       setError(errorText(operationError));
     }
+  };
+
+  /**
+   * #1507 G1: re-resolve the stored selection identity against the live project
+   * right before a write. A playhead inside another event/action, or an event
+   * re-pointed to another private copy, deliberately resolves to `undefined`
+   * instead of addressing the newly displayed copy.
+   */
+  const resolveSelectionInstanceEdit = (
+    targetProject: Project,
+  ): ResolvedCharacterActionInstanceEdit => {
+    const identity = selectionMatchesDisplayedInstance ? selectedInstanceSelection : undefined;
+    const sourceFrameTimeMs = selectedInstanceSourceFrames[0];
+    if (!identity || sourceFrameTimeMs === undefined) {
+      throw new Error('动作关键帧或工程状态已变化，请重新选择后再操作。');
+    }
+    const resolved = resolveCharacterActionInstanceEditForInput(targetProject, {
+      shotId: shot.id,
+      layerId: layer.id,
+      timeMs: currentTimeMs,
+      actionEdit: {
+        eventId: identity.eventId,
+        actionId: identity.actionId,
+        localTimeMs: sourceFrameTimeMs,
+        sourceTimeMs: sourceFrameTimeMs,
+      },
+    });
+    if (resolved) return resolved;
+    // Keep the precise stale-reference reason (the event was re-pointed or the
+    // copy disappeared) instead of a generic message; nothing is written either way.
+    const selectedShot = targetProject.shots.find((candidate) => candidate.id === shot.id);
+    const selectedEvent = selectedShot?.timelineEvents.find(
+      (event): event is CharacterActionEvent =>
+        event.id === identity.eventId && event.type === 'character-action',
+    );
+    if (!selectedEvent) throw new Error('该角色动作段已不存在，请重新选择。');
+    if (selectedEvent.actionId !== identity.actionId) {
+      throw new Error('动作段引用已变化，请重新选择后再操作。');
+    }
+    throw new Error('当前动作段已不是独立副本，请重新选择。');
   };
 
   const deleteSelectedKey = (): void => {
@@ -1150,10 +1285,11 @@ export function CharacterMotionLane({
       // #1506 F7: instance-copy deletes address the SOURCE frame identity, never
       // the (possibly off-grid or seek-snapped) Shot projection.
       if (instanceSelectionActive && singleSelectedSourceFrameTimeMs !== null) {
-        if (!activeTargetAdapter.instanceDeleteKey || !instanceEdit) return;
+        if (!activeTargetAdapter.instanceDeleteKey) return;
+        const selectionEdit = resolveSelectionInstanceEdit(snapshot.project);
         const next = activeTargetAdapter.instanceDeleteKey(
           snapshot.project,
-          instanceEdit,
+          selectionEdit,
           activeTarget,
           singleSelectedSourceFrameTimeMs,
         );
@@ -1200,10 +1336,11 @@ export function CharacterMotionLane({
     try {
       setError(null);
       if (instanceSelectionActive && singleSelectedSourceFrameTimeMs !== null) {
-        if (!activeTargetAdapter.instanceSetEasing || !instanceEdit) return;
+        if (!activeTargetAdapter.instanceSetEasing) return;
+        const selectionEdit = resolveSelectionInstanceEdit(snapshot.project);
         const next = activeTargetAdapter.instanceSetEasing(
           snapshot.project,
-          instanceEdit,
+          selectionEdit,
           activeTarget,
           singleSelectedSourceFrameTimeMs,
           interpolationToNext,
@@ -1257,6 +1394,24 @@ export function CharacterMotionLane({
       };
     };
     const dragStrategy: MotionKeyDragStrategy | undefined = instanceRow ? {
+      captureIdentity: ({ fromTimesMs }) => {
+        if (!instanceEdit) return null;
+        const frames = new Map<number, number>();
+        for (const timeMs of fromTimesMs) {
+          const ref = resolveInstanceRefAt(targetKey, timeMs);
+          if (!ref) return null;
+          frames.set(timeMs, ref.sourceFrameTimeMs);
+        }
+        return {
+          shotId: shot.id,
+          layerId: instanceEdit.layerId,
+          partId: targetKey,
+          eventId: instanceEdit.event.id,
+          actionId: instanceEdit.actionId,
+          loopIndex: instanceEdit.loopIndex,
+          sourceFrameTimesByOrigin: frames,
+        } satisfies MotionKeyDragSourceIdentity;
+      },
       preview: ({ fromTimesMs, anchorTimeMs, unselectedTimesMs, deltaPx, pixelsPerMs: rowPixelsPerMs }) => {
         const frameByShot = new Map(instanceRefs!.map((ref) => [ref.shotTimeMs, ref.sourceFrameTimeMs]));
         const fromFrames = fromTimesMs.map((timeMs) => frameByShot.get(timeMs));
@@ -1296,8 +1451,8 @@ export function CharacterMotionLane({
         editable={!layer.locked && !productPreviewOpen}
         {...(lockSegments ? { lockSegments } : {})}
         {...(dragStrategy ? { dragStrategy } : {})}
-        isContextCurrent={(requiredTimesMs) =>
-          isCurrentCharacterMotionContext({
+        isContextCurrent={(requiredTimesMs, sourceIdentity) => {
+          if (!isCurrentCharacterMotionContext({
             adapter: targetAdapter,
             snapshot,
             instanceId,
@@ -1307,8 +1462,26 @@ export function CharacterMotionLane({
             requireSelectedTarget: false,
             keyTimesMs: requiredTimesMs,
             instanceKeyTimes: instanceKeyTimesForTarget(targetKey, targetAdapter),
-          })
-        }
+          })) {
+            return false;
+          }
+          // #1507 G1: a captured gesture/selection must still belong to the copy
+          // displayed at the playhead, never to a re-pointed or sibling copy.
+          if (!sourceIdentity) return true;
+          if (!instanceEdit ||
+              sourceIdentity.shotId !== shot.id ||
+              sourceIdentity.partId !== targetKey ||
+              sourceIdentity.layerId !== instanceEdit.layerId ||
+              sourceIdentity.eventId !== instanceEdit.event.id ||
+              sourceIdentity.actionId !== instanceEdit.actionId) {
+            return false;
+          }
+          const currentFrames = new Set(
+            (instanceKeyRefsFor(targetKey) ?? []).map((ref) => ref.sourceFrameTimeMs),
+          );
+          return [...sourceIdentity.sourceFrameTimesByOrigin.values()]
+            .every((sourceFrameTimeMs) => currentFrames.has(sourceFrameTimeMs));
+        }}
         label={targetLabel}
         markerAriaLabel={(timeMs) => {
           if (!instanceRefs) return `${targetLabel} 动作关键帧 ${timeMs}ms`;
@@ -1356,15 +1529,47 @@ export function CharacterMotionLane({
                 return;
               }
               if (!targetAdapter.instanceRetimeKeys) return;
+              // #1507 G1: commit through the gesture's captured identity; a
+              // re-rendered copy must not inherit an older gesture's drag.
+              const capturedIdentity = detail.sourceIdentity;
+              let commitEdit = instanceEdit;
+              if (capturedIdentity) {
+                if (capturedIdentity.layerId !== instanceEdit.layerId ||
+                    capturedIdentity.eventId !== instanceEdit.event.id ||
+                    capturedIdentity.actionId !== instanceEdit.actionId) {
+                  reportStale();
+                  return;
+                }
+                const anchorSourceFrameTimeMs = capturedIdentity.sourceFrameTimesByOrigin.values().next().value;
+                const anchored = resolveCharacterActionInstanceEditForInput(snapshot.project, {
+                  shotId: shot.id,
+                  layerId: layer.id,
+                  timeMs: currentTimeMs,
+                  actionEdit: {
+                    eventId: capturedIdentity.eventId,
+                    actionId: capturedIdentity.actionId,
+                    localTimeMs: anchorSourceFrameTimeMs ?? 0,
+                    sourceTimeMs: anchorSourceFrameTimeMs,
+                  },
+                });
+                if (!anchored) {
+                  reportStale();
+                  return;
+                }
+                commitEdit = anchored;
+              }
               const frameByShot = new Map(instanceRefs.map((ref) => [ref.shotTimeMs, ref.sourceFrameTimeMs]));
-              const fromFrames = fromTimesMs.map((timeMs) => frameByShot.get(timeMs));
+              const fromFrames = fromTimesMs.map(
+                (timeMs) => capturedIdentity?.sourceFrameTimesByOrigin.get(timeMs)
+                  ?? frameByShot.get(timeMs),
+              );
               if (fromFrames.some((timeMs) => timeMs === undefined)) {
                 reportStale();
                 return;
               }
               const next = targetAdapter.instanceRetimeKeys(
                 snapshot.project,
-                instanceEdit,
+                commitEdit,
                 targetKey,
                 fromFrames as number[],
                 detail.sourceDeltaFrames,
@@ -1390,7 +1595,14 @@ export function CharacterMotionLane({
               setSelectedKey({
                 targetId: targetKey,
                 timesMs: movedShots,
-                sourceFrameTimesMs: movedFrames,
+                instance: {
+                  shotId: shot.id,
+                  layerId: commitEdit.layerId,
+                  eventId: commitEdit.event.id,
+                  actionId: commitEdit.actionId,
+                  loopIndex: commitEdit.loopIndex,
+                  sourceFrameTimesMs: movedFrames,
+                },
               });
               const anchorSourceTimeMs = detail.anchorSourceFrameTimeMs;
               const seekTimeMs = anchorSourceTimeMs !== undefined
