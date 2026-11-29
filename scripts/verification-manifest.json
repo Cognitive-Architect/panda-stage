@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 106,
+  "count": 107,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1295,6 +1295,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-F bounded Electron proof that the desktop workbench exposes one tools entry with every existing creation tool, owns ActionPresetPanel exactly once while open, unmounts it on back, and does not mount the retired legacy compatibility host."
+    },
+    {
+      "id": "r06-character-detail",
+      "script": "verify:r06-character",
+      "suite": "character",
+      "subsystem": "character",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-C bounded Electron proof that the desktop character detail host exposes the expression list, set-default action, mouth pose settings and mouth resource picker, and that opening and cancelling an expression preview writes neither the Project nor History."
     }
   ]
 }

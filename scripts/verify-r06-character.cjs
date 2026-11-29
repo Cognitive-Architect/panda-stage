@@ -1,0 +1,136 @@
+// R06-C (#1500) focused Electron check: the desktop character detail host exposes
+// the existing expression and mouth workflows without extra project writes.
+// Run after `pnpm build`:
+//   electron scripts/verify-r06-character.cjs
+/* global document */
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { app, BrowserWindow, dialog } = require('electron');
+
+const root = path.resolve(__dirname, '..');
+const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-character');
+const projectRoot = path.join(acceptance, 'character.pandastage');
+const profile = path.join(acceptance, 'profile');
+process.env.VITE_DEV_SERVER_URL = '';
+fs.mkdirSync(projectRoot, { recursive: true });
+fs.mkdirSync(profile, { recursive: true });
+app.setPath('userData', profile);
+
+const demo = JSON.parse(fs.readFileSync(path.join(root, 'demo-project/project-v1.example.json'), 'utf8'));
+demo.name = 'R06 Character';
+demo.assets = demo.assets.map(asset => ({
+  ...asset,
+  sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
+}));
+fs.writeFileSync(path.join(projectRoot, 'project.json'), JSON.stringify(demo, null, 2));
+fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
+
+const originalShow = dialog.showOpenDialog;
+dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
+require(path.join(root, 'dist-electron/main/index.js'));
+
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+let win;
+const js = fn => win.webContents.executeJavaScript(`(${fn})()`, true);
+
+async function waitFor(fn, label) {
+  for (let index = 0; index < 150; index += 1) {
+    try {
+      const value = await js(fn);
+      if (value) return value;
+    } catch {
+      // A renderer navigation may replace the execution context between polls.
+    }
+    await delay(100);
+  }
+  throw new Error('Wait expired: ' + label);
+}
+
+const state = () => js(() => ({
+  revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+  dirty: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
+  undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+}));
+
+async function run() {
+  await app.whenReady();
+  for (let index = 0; index < 100 && !win; index += 1) {
+    win = BrowserWindow.getAllWindows()[0];
+    if (!win) await delay();
+  }
+  await delay(2500);
+  win.setSize(1440, 900);
+  win.show();
+  win.focus();
+  await delay(400);
+
+  await js(() => { document.querySelector('[data-testid="open-project"]')?.click(); return true; });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="project-canvas-stage"]')), 'editor');
+  await delay(500);
+  await js(() => { document.querySelector('[data-testid="resource-activity-tabs"] button[data-activity="characters"]')?.click(); return true; });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-manager"]')), 'character workspace');
+  await delay(400);
+  const before = await state();
+
+  await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="resource-activity-dock"] button')]
+      .find(node => node.textContent.trim().startsWith('Panda'));
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-float-detail"]')), 'character detail');
+  await delay(500);
+
+  const detail = await js(() => ({
+    tabs: [...document.querySelectorAll('[data-testid="character-float-detail"] button')]
+      .map(node => node.textContent.trim()).filter(Boolean).slice(0, 12),
+    mouthSettings: Boolean(document.querySelector('[data-testid="mouth-pose-settings"]')),
+    mouthPicker: Boolean(document.querySelector('[data-testid="character-detail-mouth-visual-picker"]')),
+    placeCurrentShot: Boolean(document.querySelector('[data-testid="character-detail-place-current-shot"]')),
+  }));
+  assert.equal(detail.mouthSettings, true, 'the detail host exposes mouth pose settings');
+  assert.equal(detail.mouthPicker, true, 'the detail host exposes the mouth resource picker');
+  assert.equal(detail.placeCurrentShot, true, 'the detail host keeps the place-in-shot entry');
+
+  await js(() => {
+    const tab = [...document.querySelectorAll('[data-testid="character-float-detail"] button')]
+      .find(node => node.textContent.trim() === '表情');
+    tab?.click();
+    return Boolean(tab);
+  });
+  await waitFor(() => document.querySelectorAll('[data-testid^="expression-preview-"]').length === 2, 'expression list');
+  const expressions = await js(() => ({
+    previews: [...document.querySelectorAll('[data-testid^="expression-preview-"]')].length,
+    defaultActions: [...document.querySelectorAll('[data-testid^="expression-default-"]')].length,
+    addTrigger: Boolean(document.querySelector('[data-testid="expression-add-trigger"]')),
+    names: [...document.querySelectorAll('[data-testid="character-float-detail"]')].length,
+  }));
+  assert.equal(expressions.previews, 2, 'both real expressions are listed');
+  assert.equal(expressions.defaultActions, 1, 'the non-default expression exposes the set-default action');
+  const firstPreview = await js(() => {
+    const button = document.querySelector('[data-testid^="expression-preview-"]');
+    if (!button) return false;
+    button.click();
+    return true;
+  });
+  assert.equal(firstPreview, true, 'an expression preview can be opened');
+  await delay(600);
+  assert.deepEqual(await state(), before, 'previewing an expression does not write the project or history');
+  fs.writeFileSync(path.join(acceptance, 'character-detail.json'), JSON.stringify({ detail, expressions, before }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'character-detail.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('R06 character check:', JSON.stringify({ detail, expressions, before }));
+  console.log('R06-C expression and mouth entries reachable without project writes');
+}
+
+run().then(() => {
+  dialog.showOpenDialog = originalShow;
+  setTimeout(() => app.exit(0), 200);
+}).catch(error => {
+  console.error(error);
+  dialog.showOpenDialog = originalShow;
+  setTimeout(() => app.exit(1), 200);
+});
