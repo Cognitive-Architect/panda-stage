@@ -13,7 +13,7 @@ import {
   type Shot,
 } from '../../src/domain';
 import { adaptivePartsFixture, adaptivePartsSourceRootTransform } from '../helpers/adaptivePartsFixtures';
-import { buildProject, IDS } from './domain/testProject';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 
 const P = '71000000-0000-4000-8000-000000000001';
 const NOW = '2026-11-29T08:00:00.000Z';
@@ -283,5 +283,96 @@ describe('adaptive part removal: spatial compensation and ownership (#1486 P2-03
       ProjectSchema.parse(JSON.parse(JSON.stringify(instantiated))),
     ).not.toThrow();
     expect(migrateProject({ ...instantiated, schemaVersion: PROJECT_SCHEMA_VERSION })).toBeTruthy();
+  });
+
+  it('preserves static and keyed attachment space during a placed baked action', () => {
+    const service = new CharacterService({
+      createId: sequentialIds('f1445300'),
+      now: () => new Date(NOW),
+    });
+    const project = service.createAdaptiveParts(buildProjectWithAnimation(), {
+      name: '角色动作',
+      sourceRootTransform: adaptivePartsSourceRootTransform(),
+      parts: adaptivePartsFixture(IDS.assetChar),
+    });
+    const character = project.characters.find((candidate) => candidate.name === '角色动作')!;
+    const placement = { offsetX: 40, offsetY: -25, scale: 1.5 };
+    const withAction = service.setAction(project, character.id, {
+      name: '烘焙动作',
+      animationId: IDS.animation,
+      placement,
+    });
+    const actionId = withAction.characters.find((candidate) => candidate.id === character.id)!.actions![0]!.id;
+    const placed = new LayerService().createFromAdaptiveCharacter(
+      withAction,
+      IDS.shot,
+      character.id,
+      { x: 900, y: 500 },
+    );
+    const staticProp = propLayer(PROP_ID, '静态道具', placed.layer.id, 20, false);
+    const keyedProp = propLayer(PROP2_ID, '动态道具', placed.layer.id, 21, true);
+    keyedProp.parentKeys![1]!.parentLayerId = placed.layer.id;
+    keyedProp.parentKeys![1]!.timeMs = 500;
+    const authored = ProjectSchema.parse({
+      ...placed.project,
+      shots: placed.project.shots.map((shot) => shot.id !== IDS.shot ? shot : {
+        ...shot,
+        layers: [
+          ...shot.layers.map((layer) => layer.id === placed.layer.id
+            ? { ...layer, rotationDeg: 30, scaleX: 1.2, scaleY: 0.8 }
+            : layer),
+          staticProp,
+          keyedProp,
+        ],
+        timelineEvents: [...shot.timelineEvents, {
+          id: 'f1445300-0000-4000-8000-000000000100',
+          type: 'character-action',
+          layerId: placed.layer.id,
+          actionId,
+          startMs: 0,
+          endMs: 840,
+        }],
+      }),
+    });
+    const shotService = new ShotService({
+      createId: sequentialIds('f1445400'),
+      now: () => new Date(NOW),
+    });
+    const withTemplate = shotService.remove(
+      shotService.saveShotTemplate(authored, IDS.shot, { name: '动作挂接模板' }),
+      IDS.shot,
+    );
+    const template = withTemplate.shotTemplates![0]!;
+    const beforeShot = syntheticShot(template);
+    const staticId = beforeShot.layers.find((layer) => layer.name === '静态道具')!.id;
+    const keyedId = beforeShot.layers.find((layer) => layer.name === '动态道具')!.id;
+    const samples = [
+      { id: staticId, timeMs: 0 },
+      { id: keyedId, timeMs: 0 },
+      { id: keyedId, timeMs: 500 },
+    ].map(({ id, timeMs }) => {
+      const evaluated = evaluateShotAtTime(beforeShot, timeMs, withTemplate);
+      expect(evaluated.layers.find((layer) => layer.characterAction?.id === actionId)
+        ?.characterAction?.placement).toEqual(placement);
+      const prop = evaluated.layers.find((layer) => layer.id === id)!;
+      // During baked playback the formal attachment resolver uses its saved fallback.
+      expect(prop.parentAttachmentFallback).toBe(true);
+      return { id, timeMs, world: evaluatedLayerWorldMatrix(prop) };
+    });
+
+    const definition = service.getAdaptivePartsDefinition(withTemplate, character.id);
+    const updated = service.applyAdaptivePartsDefinition(withTemplate, character.id, {
+      ...definition,
+      parts: definition.parts
+        .filter((part) => part.partId !== P)
+        .map((part, drawOrder) => ({ ...part, drawOrder })),
+    });
+    const afterShot = syntheticShot(updated.shotTemplates![0]!);
+    expect(afterShot.layers.find((layer) => layer.id === staticId)!.parentAttachment).toBeUndefined();
+    expect(afterShot.layers.find((layer) => layer.id === keyedId)!.parentKeys
+      ?.every((key) => !key.parentAttachment)).toBe(true);
+    for (const { id, timeMs, world } of samples) {
+      expectMatrixClose(propWorld(updated, afterShot, timeMs, id), world);
+    }
   });
 });

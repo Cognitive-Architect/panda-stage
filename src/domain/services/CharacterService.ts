@@ -42,9 +42,11 @@ import {
 } from '../models';
 import { computeAdaptiveFaceAnchorRect } from '../geometry/characterPartLayout';
 import {
+  invertAffineMatrix,
   multiplyAffineMatrices,
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
+import { layerAttachmentWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
 import {
   buildLayerAttachmentTargetLookup,
   resolveLayerAttachmentLocalMatrix,
@@ -705,12 +707,16 @@ export class CharacterService {
         timeMs: number,
       ): AffineMatrix2D => {
         const identity: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-        if (!parentLayerId) return offset ?? identity;
+        const fallbackOffset = multiplyAffineMatrices(
+          attachment.ownerLocalFallback,
+          offset ?? identity,
+        );
+        if (!parentLayerId) return fallbackOffset;
         const owner = templateLayersById.get(parentLayerId);
         const ownerEvaluated = evaluatedLayersAt(timeMs).find(
           (layer) => layer.id === parentLayerId,
         );
-        if (!owner || !ownerEvaluated) return offset ?? identity;
+        if (!owner || !ownerEvaluated) return fallbackOffset;
         const targetLocal = resolveLayerAttachmentLocalMatrix(
           project,
           owner,
@@ -719,10 +725,24 @@ export class CharacterService {
           () =>
             buildLayerAttachmentTargetLookup(project, owner, ownerEvaluated),
         );
-        return multiplyAffineMatrices(
+        // Convert from the old rendered attachment space into the ordinary
+        // parent Layer space. Their shared ancestor space cancels out.
+        // Baked actions can add their own placement even when the attachment
+        // uses its owner-local fallback.
+        const parentInverse = invertAffineMatrix(layerPoseMatrix(ownerEvaluated));
+        if (!parentInverse) return fallbackOffset;
+        const attachedSpace = layerAttachmentWorldMatrix(
+          ownerEvaluated,
           targetLocal ?? attachment.ownerLocalFallback,
-          offset ?? identity,
+          undefined,
         );
+        const compensated = multiplyAffineMatrices(
+          parentInverse,
+          multiplyAffineMatrices(attachedSpace, offset ?? identity),
+        );
+        return Object.values(compensated).every(Number.isFinite)
+          ? compensated
+          : fallbackOffset;
       };
       const belongsToRemovedPart = (
         parentLayerId: string | null | undefined,
