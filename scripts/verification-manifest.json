@@ -1274,5 +1274,3 @@
     "notes": "Real headless-Chromium Canvas 2D pixel probe for the issue #1472 F1 pin-warp painter: strict rest equals the plain image, translated/curved poses keep authored alpha at interior seams (single-write coverage), seeded artwork edges show no fringe/crack/erase, and 50% alpha composited over an opaque layer matches once. Transpiles the production painter module; not a Windows Electron or OWNER acceptance run."
   }]
 }
-
-
