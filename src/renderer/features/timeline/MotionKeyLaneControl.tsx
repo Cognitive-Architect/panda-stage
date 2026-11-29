@@ -35,6 +35,38 @@ export interface MotionKeyDragPreview {
   readonly rowId: string;
   readonly anchorTimeMs: number;
   readonly previewTimesByOrigin: ReadonlyMap<number, number>;
+  /**
+   * #1506 F7: when the row displays projected SOURCE keys, the preview carries
+   * the exact source-frame delta and source identities; the Shot times above are
+   * display projections only.
+   */
+  readonly sourceDeltaFrames?: number;
+  readonly sourceAnchorFrameTimeMs?: number;
+  /** Origin Shot projection -> exact SOURCE frame time for each dragged key. */
+  readonly sourceFrameTimesByOrigin?: ReadonlyMap<number, number>;
+}
+
+/** #1506 F7: replaces the Shot-frame drag math for a projected source-key row. */
+export interface MotionKeyDragStrategy {
+  preview(input: {
+    fromTimesMs: readonly number[];
+    anchorTimeMs: number;
+    unselectedTimesMs: readonly number[];
+    deltaPx: number;
+    pixelsPerMs: number;
+    durationMs: number;
+  }): {
+    deltaFrames: number;
+    anchorPreviewTimeMs: number;
+    previewTimesByOrigin: ReadonlyMap<number, number>;
+    sourceDeltaFrames?: number;
+    sourceAnchorFrameTimeMs?: number;
+  };
+}
+
+export interface MotionKeyRetimeDetail {
+  readonly sourceDeltaFrames?: number;
+  readonly anchorSourceFrameTimeMs?: number;
 }
 
 /**
@@ -59,6 +91,9 @@ interface KeyDragSession {
   anchorPreviewTimeMs: number;
   previewTimesByOrigin: Map<number, number>;
   moved: boolean;
+  /** #1506 F7: exact source-frame delta for projected source-key rows. */
+  sourceDeltaFrames?: number;
+  sourceAnchorFrameTimeMs?: number;
 }
 
 type TouchKeySession =
@@ -122,6 +157,8 @@ export interface MotionKeyTrackStripProps {
   lockSegments?: readonly MotionKeyLockSegment[];
   staleErrorMessage?: string;
   isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
+  /** #1506 F7: source-aware drag math when markers are Shot projections. */
+  dragStrategy?: MotionKeyDragStrategy;
   markerAriaLabel?: (timeMs: number) => string;
   markerDataAttributes?: (timeMs: number) => Record<string, string | undefined>;
   onPointerDownKeyArea?: () => void;
@@ -132,6 +169,7 @@ export interface MotionKeyTrackStripProps {
     fromTimesMs: readonly number[],
     deltaFrames: number,
     anchorTimeMs: number,
+    detail?: MotionKeyRetimeDetail,
   ) => void;
   onError: (message: string) => void;
 }
@@ -229,25 +267,43 @@ function stepKeyDragSession(
   clientX: number,
   pixelsPerMs: number,
   durationMs: number,
+  dragStrategy?: MotionKeyDragStrategy,
 ): MotionKeyDragPreview | null {
   const deltaPx = clientX - drag.startX;
   if (!drag.moved && Math.abs(deltaPx) < 3) return null;
   drag.moved = true;
-  const preview = previewCharacterMotionKeyGroupShift({
-    fromTimesMs: drag.fromTimesMs,
-    anchorTimeMs: drag.anchorTimeMs,
-    unselectedTimesMs: drag.unselectedTimesMs,
-    deltaPx,
-    pixelsPerMs,
-    durationMs,
-  });
+  const preview = dragStrategy
+    ? dragStrategy.preview({
+        fromTimesMs: drag.fromTimesMs,
+        anchorTimeMs: drag.anchorTimeMs,
+        unselectedTimesMs: drag.unselectedTimesMs,
+        deltaPx,
+        pixelsPerMs,
+        durationMs,
+      })
+    : previewCharacterMotionKeyGroupShift({
+        fromTimesMs: drag.fromTimesMs,
+        anchorTimeMs: drag.anchorTimeMs,
+        unselectedTimesMs: drag.unselectedTimesMs,
+        deltaPx,
+        pixelsPerMs,
+        durationMs,
+      });
   drag.deltaFrames = preview.deltaFrames;
   drag.anchorPreviewTimeMs = preview.anchorPreviewTimeMs;
   drag.previewTimesByOrigin = new Map(preview.previewTimesByOrigin);
+  drag.sourceDeltaFrames = preview.sourceDeltaFrames;
+  drag.sourceAnchorFrameTimeMs = preview.sourceAnchorFrameTimeMs;
   return {
     rowId: drag.rowId,
     anchorTimeMs: drag.anchorTimeMs,
     previewTimesByOrigin: preview.previewTimesByOrigin,
+    ...(preview.sourceDeltaFrames !== undefined
+      ? {
+          sourceDeltaFrames: preview.sourceDeltaFrames,
+          sourceAnchorFrameTimeMs: preview.sourceAnchorFrameTimeMs,
+        }
+      : {}),
   };
 }
 
@@ -268,6 +324,7 @@ interface MotionKeyMarkerProps {
   staleErrorMessage: string;
   timeMs: number;
   isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
+  dragStrategy?: MotionKeyDragStrategy;
   onPointerDownKeyArea?: () => void;
   onActivate: (timeMs: number, shiftKey: boolean) => void;
   onBlockedBaseDrag: () => void;
@@ -293,6 +350,7 @@ function MotionKeyMarker({
   staleErrorMessage,
   timeMs,
   isContextCurrent,
+  dragStrategy,
   onPointerDownKeyArea,
   onActivate,
   onBlockedBaseDrag,
@@ -384,6 +442,7 @@ function MotionKeyMarker({
       event.clientX,
       pixelsPerMs,
       durationMs,
+      dragStrategy,
     );
     if (nextPreview) onDragPreview(nextPreview);
   };
@@ -709,6 +768,7 @@ export function MotionKeyTrackStrip({
   lockSegments,
   staleErrorMessage = '动作关键帧或工程状态已变化，请重新选择后再操作。',
   isContextCurrent,
+  dragStrategy,
   markerAriaLabel,
   markerDataAttributes,
   onPointerDownKeyArea,
@@ -732,16 +792,27 @@ export function MotionKeyTrackStrip({
       return;
     }
     if (drag.deltaFrames === 0) return;
-    const anchorNext = Math.max(
-      0,
-      Math.min(
-        durationMs,
-        frameTimeMs(
-          Math.round((drag.anchorTimeMs * TIMELINE_FPS) / 1_000) + drag.deltaFrames,
+    const anchorNext = drag.sourceAnchorFrameTimeMs
+      ?? Math.max(
+        0,
+        Math.min(
+          durationMs,
+          frameTimeMs(
+            Math.round((drag.anchorTimeMs * TIMELINE_FPS) / 1_000) + drag.deltaFrames,
+          ),
         ),
-      ),
+      );
+    onCommitRetime(
+      drag.fromTimesMs,
+      drag.deltaFrames,
+      anchorNext,
+      drag.sourceDeltaFrames !== undefined
+        ? {
+            sourceDeltaFrames: drag.sourceDeltaFrames,
+            anchorSourceFrameTimeMs: drag.sourceAnchorFrameTimeMs,
+          }
+        : undefined,
     );
-    onCommitRetime(drag.fromTimesMs, drag.deltaFrames, anchorNext);
   };
 
   const spanStart = timesMs.length >= 2 ? timesMs[0]! : null;
@@ -843,6 +914,7 @@ export function MotionKeyTrackStrip({
           event.clientX,
           pixelsPerMs,
           durationMs,
+          dragStrategy,
         );
         if (nextPreview) onDragPreview(nextPreview);
       }}
@@ -964,6 +1036,7 @@ export function MotionKeyTrackStrip({
           durationMs={durationMs}
           editable={editable}
           isContextCurrent={isContextCurrent}
+          {...(dragStrategy ? { dragStrategy } : {})}
           pixelsPerMs={pixelsPerMs}
           protectedCue={timeMs === 0 && protectedCue}
           selected={selectedTimesMs.includes(timeMs)}

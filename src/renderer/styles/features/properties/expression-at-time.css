@@ -212,6 +212,13 @@
   color: var(--ui-color-text-muted);
 }
 
+.character-action-pivot-note {
+  grid-column: 1 / -1;
+  margin: 0;
+  font: var(--ui-font-secondary);
+  color: var(--ui-color-text-muted);
+}
+
 .character-action-range-fields > select {
   grid-column: 1 / -1;
 }

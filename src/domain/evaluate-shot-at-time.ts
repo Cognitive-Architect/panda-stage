@@ -974,6 +974,16 @@ export function evaluateShotAtTime(
                   loop: false,
                   passDurationMs: actionEvent.endMs - actionEvent.startMs,
                   lineage: 'legacy',
+                  sourceStartFrameIndex: 0,
+                  sourceEndFrameIndex: Math.max(
+                    0,
+                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+                  ),
+                  lastEditableFrameIndex: Math.max(
+                    0,
+                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+                  ),
+                  usesAuthoredSource: false,
                 } as CharacterActionSourceMapping,
               };
             }
