@@ -56,7 +56,7 @@ function bitmapNode(id: string, tx: number) {
  * `[A, B, C]`, so removing/reordering a sibling really changes which layer an
  * old array index would address.
  */
-function buildThreeLayerNativeProject(): FrameFixture {
+function buildThreeLayerNativeProject(emptyTargets = false): FrameFixture {
   const fixture = buildMultiLayerNativeProject();
   const definition = definitionOf(fixture.project, fixture.animationId);
   const frames = definition.structure!.frames.map((frame) =>
@@ -66,8 +66,12 @@ function buildThreeLayerNativeProject(): FrameFixture {
           ...frame,
           layers: [
             { name: '层 A', nodes: [bitmapNode('frame-1-a', 0)] },
-            { name: '层 B', nodes: [bitmapNode('frame-1-b', 100)] },
-            { name: '层 C', nodes: [bitmapNode('frame-1-c', 200)] },
+            emptyTargets
+              ? { name: '图层 3', nodes: [] }
+              : { name: '层 B', nodes: [bitmapNode('frame-1-b', 100)] },
+            emptyTargets
+              ? { name: '图层 3', nodes: [] }
+              : { name: '层 C', nodes: [bitmapNode('frame-1-c', 200)] },
           ],
         },
   );
@@ -251,6 +255,42 @@ describe('issue #1510 U5 native add draft target identity', () => {
     expect(layerNodeIds(fixture.animationId, 2)[0]).toBe('frame-1-b');
     expect(layerNodeIds(fixture.animationId, 1)).toEqual(['frame-1-c']);
     expect(layerNodeIds(fixture.animationId, 0)).toEqual(['frame-1-a']);
+  });
+
+  it('does not reclaim a deleted empty target through an identically named empty sibling', () => {
+    const fixture = buildThreeLayerNativeProject(true);
+    const { container } = mount(fixture);
+    clickTestId(container, 'native-enter-shared-edit');
+    const openEmptyTarget = () => {
+      clickTestId(container, 'native-target-layer-1');
+      clickTestId(container, 'native-content-add');
+      clickTestId(container, 'native-source-node');
+    };
+
+    openEmptyTarget();
+    expect(liveLayers(fixture.animationId).map(({ name }) => name)).toEqual([
+      '层 A', '图层 3', '图层 3',
+    ]);
+    // Both empty layers have identical names and node-ID sets; deleting the
+    // captured target makes the other layer occupy the same array index.
+    pickExposureLayer(container, 1);
+    clickTestId(container, 'fla-internal-remove-layer');
+    expect(liveLayers(fixture.animationId)).toHaveLength(2);
+    expect(layerNodeIds(fixture.animationId, 1)).toEqual([]);
+
+    const afterDelete = historyState();
+    clickTestId(container, 'native-content-picker-confirm');
+    expect(historyState()).toEqual(afterDelete);
+    expect(layerNodeIds(fixture.animationId, 1)).toEqual([]);
+    expect(container.querySelector('.native-content-picker-error')?.textContent)
+      .toContain('目标内容层已变化');
+
+    // The remaining empty layer is still a valid target for a new draft.
+    clickTestId(container, 'native-content-picker-cancel');
+    openEmptyTarget();
+    clickTestId(container, 'native-content-picker-confirm');
+    expect(layerNodeIds(fixture.animationId, 1)).toHaveLength(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(afterDelete.undoCount + 1);
   });
 
   it('cancels safely when the captured target layer itself was deleted', () => {

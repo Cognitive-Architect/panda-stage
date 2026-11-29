@@ -56,13 +56,15 @@ interface NativeTargetLayerIdentity {
   readonly index: number;
   readonly name: string;
   readonly nodeIds: readonly string[];
+  readonly projectRevision: number;
 }
 
 function captureNativeTargetLayer(
   layer: FlaGraphicStructureFrame['layers'][number],
   index: number,
+  projectRevision: number,
 ): NativeTargetLayerIdentity {
-  return { index, name: layer.name, nodeIds: layer.nodes.map((node) => node.id) };
+  return { index, name: layer.name, nodeIds: layer.nodes.map((node) => node.id), projectRevision };
 }
 
 function nativeTargetLayerMatches(
@@ -80,7 +82,12 @@ function nativeTargetLayerMatches(
 function resolveNativeTargetLayerIndex(
   frame: FlaGraphicStructureFrame,
   identity: NativeTargetLayerIdentity,
+  projectRevision: number,
 ): number | null {
+  // Empty layers have no node identity. After a Project edit, an identically
+  // named empty layer may be a different layer (including delete/recreate).
+  // Invalidate only this add draft; nonempty targets still re-resolve by IDs.
+  if (identity.nodeIds.length === 0 && identity.projectRevision !== projectRevision) return null;
   const captured = frame.layers[identity.index];
   if (captured && nativeTargetLayerMatches(captured, identity)) return identity.index;
   const matches = frame.layers.flatMap((layer, index) =>
@@ -306,8 +313,8 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     frameLayers[effectiveTargetLayerIndex]?.name || `图层 ${effectiveTargetLayerIndex + 1}`;
   // The open draft follows its captured layer while that identity still
   // resolves, so a sibling layer change can never silently relabel the target.
-  const pendingTargetLayerIndex = nativePicker
-    ? resolveNativeTargetLayerIndex(target.frame, nativePicker.targetLayer)
+  const pendingTargetLayerIndex = nativePicker && snapshot
+    ? resolveNativeTargetLayerIndex(target.frame, nativePicker.targetLayer, snapshot.revision)
     : null;
   const pendingTargetLayerName =
     (pendingTargetLayerIndex !== null
@@ -561,6 +568,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   };
 
   const openNativeContentPicker = (mode: 'add' | 'replace'): void => {
+    if (!snapshot) return;
     setExtractError(null);
     setNativeNotice(null);
     setNativePickerError(null);
@@ -592,7 +600,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
       animationId: target.animation.id,
       authoredFrameOrdinal: target.frameOrdinal,
       exposureFrameOrdinal: target.exposureFrameOrdinal,
-      targetLayer: captureNativeTargetLayer(targetLayer, effectiveTargetLayerIndex),
+      targetLayer: captureNativeTargetLayer(targetLayer, effectiveTargetLayerIndex, snapshot.revision),
       ...(mode === 'replace' && path ? { nodePath: [...path] } : {}),
     });
   };
@@ -664,6 +672,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
         const targetLayerIndex = resolveNativeTargetLayerIndex(
           liveTarget.frame,
           pending.targetLayer,
+          liveSnapshot.revision,
         );
         if (targetLayerIndex === null) {
           setNativePickerError('目标内容层已变化，请重新选择目标层。');

@@ -137,7 +137,7 @@ interface BaseAnimation {
   readonly frames: readonly Record<string, unknown>[];
 }
 
-function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
+function clipSourceDefinition(base: BaseAnimation, clippedBlend = false): FlaGraphicDefinition {
   return FlaGraphicDefinitionSchema.parse({
     id: CLIP_GRAPHIC_ID,
     name: '裁剪来源元件',
@@ -204,10 +204,14 @@ function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
                 }],
               }],
             },
+            ...(clippedBlend ? [{
+              ...squareShapeNode('clip-group-backdrop', identity(500, 0)),
+              drawOrder: 2,
+            }] : []),
             {
               type: 'group',
               id: 'clip-group',
-              drawOrder: 2,
+              drawOrder: clippedBlend ? 3 : 2,
               groupId: 'clip-group',
               localTransform: identity(500, 0),
               clipPaths: [{
@@ -217,12 +221,15 @@ function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
                   pathData: ['M0 0 L20 0 L20 10 L0 10 Z'],
                 }],
               }],
-              children: [squareShapeNode('clip-group-shape')],
+              children: [{
+                ...squareShapeNode('clip-group-shape'),
+                ...(clippedBlend ? { blendMode: 'multiply' as const } : {}),
+              }],
             },
             {
               type: 'symbol',
               id: 'faded-symbol',
-              drawOrder: 3,
+              drawOrder: clippedBlend ? 4 : 3,
               symbolRef: 'FadedChild',
               nestedDefinitionId: 'sym-faded',
               opacity: 0.5,
@@ -231,7 +238,7 @@ function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
             {
               type: 'symbol',
               id: 'plain-symbol',
-              drawOrder: 4,
+              drawOrder: clippedBlend ? 5 : 4,
               symbolRef: 'PlainChild',
               nestedDefinitionId: 'sym-plain',
               localTransform: identity(900, 0),
@@ -239,7 +246,7 @@ function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
             {
               type: 'opaque',
               id: 'blend-shape',
-              drawOrder: 5,
+              drawOrder: clippedBlend ? 6 : 5,
               localTransform: identity(700, 300),
               opaqueKind: 'shape',
               blendMode: 'multiply',
@@ -259,6 +266,12 @@ function clipSourceDefinition(base: BaseAnimation): FlaGraphicDefinition {
           excludedRegionRefs: [],
           extractedRegions: [],
         },
+        ...(clippedBlend ? {
+          [JSON.stringify(['clip-group-backdrop'])]: {
+            ...squareOverride(),
+            regions: [{ ...SQUARE_REGION, fill: { ...SQUARE_REGION.fill, color: '#ff0000' } }],
+          },
+        } : {}),
         [JSON.stringify(['clip-group', 'clip-group-shape'])]: squareOverride(),
         [JSON.stringify(['faded-symbol', 'faded-shape'])]: squareOverride(),
         [JSON.stringify(['plain-symbol', 'plain-shape'])]: squareOverride(),
@@ -274,7 +287,7 @@ interface ClipFixture {
   readonly clipLayerId: string;
 }
 
-function buildClipFixture(): ClipFixture {
+function buildClipFixture(clippedBlend = false): ClipFixture {
   const fixture = buildSourceGraphicFixture();
   const baseAnimation = fixture.baseProject.animations[0] as unknown as BaseAnimation;
   const nativeBitmap = buildNativeBitmapOnlyProject();
@@ -282,7 +295,7 @@ function buildClipFixture(): ClipFixture {
     ...fixture.project,
     animations: [
       ...fixture.project.animations,
-      clipSourceDefinition(baseAnimation),
+      clipSourceDefinition(baseAnimation, clippedBlend),
       ...nativeBitmap.project.animations,
     ],
   });
@@ -653,6 +666,52 @@ describe('issue #1510 U2 supported static clips survive native content extractio
     });
     // The source Definition keeps its Group clip.
     expect(structureClipCount(definitionOf(added.project, CLIP_GRAPHIC_ID), ['clip-group'])).toBe(1);
+  });
+
+  it('does not flatten a blended leaf out of its clipped Group composite space', () => {
+    const fixture = buildClipFixture(true);
+    const before = JSON.stringify(fixture.project);
+    const visual = definitionVisual(fixture.project, CLIP_GRAPHIC_ID);
+    const group = evaluatedNodeAtPath(visual, ['clip-group']);
+    const child = evaluatedNodeAtPath(visual, ['clip-group', 'clip-group-shape']);
+    // The external red backdrop overlaps the child but sits outside the
+    // clipped Group's scratch canvas. Multiply must not be moved onto it.
+    expect(evaluatedNodeAtPath(visual, ['clip-group-backdrop']).vectorVisual!.regions[0]!.fill)
+      .toMatchObject({ color: '#ff0000' });
+    expect(evaluateFlaGraphicNodeCompositePlan(group))
+      .toMatchObject({ needsComposite: true, hasClips: true, blendMode: 'normal' });
+    expect(evaluateFlaGraphicNodeCompositePlan(child))
+      .toMatchObject({ blendMode: 'multiply', canvasCompositeOperation: 'multiply' });
+
+    const source = {
+      animationId: CLIP_GRAPHIC_ID,
+      frameOrdinal: 0,
+      nodePath: ['clip-group', 'clip-group-shape'],
+    };
+    const expectUnsupported = (run: () => unknown) => {
+      let caught: unknown;
+      try {
+        run();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(LayerServiceError);
+      expect((caught as LayerServiceError).code).toBe('NATIVE_GRAPHIC_COMPOSITE_UNSUPPORTED');
+      expect((caught as LayerServiceError).message).toContain('混合模式');
+    };
+    expectUnsupported(() => describeNativeGraphicNodeSource(fixture.project, source));
+    expectUnsupported(() => addNativeGraphicNode(fixture.project, {
+      animationId: NATIVE_ID, frameOrdinal: 0, layerIndex: 0, source,
+      createId: deterministicIds(),
+    }));
+    expectUnsupported(() => replaceNativeGraphicNode(fixture.project, {
+      animationId: NATIVE_ID, frameOrdinal: 0, nodePath: ['native-media-node'], source,
+    }));
+    expectUnsupported(() => createNativeGraphicDefinitionFromNodes(fixture.project, {
+      shotId: fixture.shotId, layerId: fixture.clipLayerId, frameOrdinal: 0,
+      nodePaths: [['clip-group']], createId: deterministicIds(),
+    }));
+    expect(JSON.stringify(fixture.project)).toBe(before);
   });
 
   it('refuses to silently flatten a non-neutral ancestor composite and keeps healthy sources editable', () => {

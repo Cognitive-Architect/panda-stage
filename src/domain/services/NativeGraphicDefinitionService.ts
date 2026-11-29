@@ -368,6 +368,7 @@ function inheritedLeafClipPaths(input: {
     ? JSON.stringify(input.node.extractedFromNodePath)
     : null;
   const inherited: ResolvedLeafClipPath[] = [];
+  const leafBlend = evaluateFlaGraphicNodeCompositePlan(input.node).blendMode;
   for (let depth = 1; depth < input.node.path.length; depth += 1) {
     const ancestorPath = input.node.path.slice(0, depth);
     const ancestor = input.nodesByPath.get(JSON.stringify(ancestorPath));
@@ -376,6 +377,15 @@ function inheritedLeafClipPaths(input: {
       assertAncestorCompositeFlattenable(ancestor);
     }
     if (JSON.stringify(ancestorPath) === extractedFromKey) continue;
+    // The renderer composites a clipped ancestor into a separate scratch
+    // canvas. Flattening its blended child would change the blend backdrop,
+    // even if the ancestor itself has normal opacity/color/blend settings.
+    if (ancestor.clipPaths.length > 0 && leafBlend !== 'normal') {
+      throw new LayerServiceError(
+        'NATIVE_GRAPHIC_COMPOSITE_UNSUPPORTED',
+        `所选内容位于带裁剪的分组或元件“${labelOfNode(ancestor)}”内，展平会改变混合模式的合成范围和外观；请改选不受其影响的内容。`,
+      );
+    }
     inherited.push(...ancestor.clipPaths.map(cloneLeafClipPath));
   }
   return [...inherited, ...own];
