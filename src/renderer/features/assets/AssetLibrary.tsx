@@ -14,6 +14,7 @@ import {
 import type { ImageAssetAuthorMetadata } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { shotStore } from '../../stores/shotStore';
 import {
   ASSET_LIBRARY_CATEGORIES,
   ASSET_LIBRARY_FILTERS,
@@ -1056,13 +1057,21 @@ export function AssetLibrary({
               onClose={() => setCrossProjectImportSession(null)}
               onImported={(result) => {
                 setCrossProjectImportSession(null);
+                const firstCreatedShotId = result.createdShotIds[0];
+                if (firstCreatedShotId) {
+                  shotStore.select(firstCreatedShotId);
+                }
+                const shotSummary =
+                  result.createdShotCount > 0
+                    ? `，新建 ${result.createdShotCount} 个镜头`
+                    : '';
                 const reusedSummary =
                   result.reusedCharacterCount > 0 ||
                   result.reusedAnimationCount > 0
                     ? `，复用 ${result.reusedCharacterCount} 个角色、${result.reusedAnimationCount} 个 Graphic/动画`
                     : '';
                 setStatus(
-                  `已从“${result.sourceProjectName}”导入 ${result.importedCharacterCount} 个角色、${result.importedAnimationCount} 个 Graphic/动画、${result.importedAssetCount} 个新素材${reusedSummary}。`,
+                  `已从“${result.sourceProjectName}”导入 ${result.importedCharacterCount} 个角色、${result.importedAnimationCount} 个 Graphic/动画、${result.importedAssetCount} 个新素材${reusedSummary}${shotSummary}。`,
                 );
               }}
               session={crossProjectImportSession}

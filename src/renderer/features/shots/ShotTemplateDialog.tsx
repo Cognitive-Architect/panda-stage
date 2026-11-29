@@ -15,6 +15,8 @@ export interface ShotTemplateDialogProps {
   /** Returns an error message, or null after a successful instantiation. */
   onCreate: (templateId: string, name: string) => string | null;
   onDelete: (templateId: string) => string | null;
+  /** Opens the cross-project import flow for templates saved in another project. */
+  onOpenCrossProjectImport?: () => void;
 }
 
 export function defaultShotTemplateName(shot: Pick<Shot, 'name'>): string {
@@ -50,6 +52,7 @@ export function ShotTemplateDialog({
   onSave,
   onCreate,
   onDelete,
+  onOpenCrossProjectImport,
 }: ShotTemplateDialogProps): React.JSX.Element {
   const saving = mode === 'save';
   const [name, setName] = useState(
@@ -139,6 +142,17 @@ export function ShotTemplateDialog({
             variant="secondary"
           />
         </header>
+
+        {!saving && onOpenCrossProjectImport ? (
+          <button
+            className="shot-template-dialog-cross-project"
+            data-testid="shot-template-import-cross-project"
+            onClick={onOpenCrossProjectImport}
+            type="button"
+          >
+            从其他工程导入模板…
+          </button>
+        ) : null}
 
         {saving ? (
           <>

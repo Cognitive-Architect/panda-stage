@@ -16,6 +16,7 @@ export const ProjectResourceImportItemKindSchema = z.enum([
   'character',
   'animation',
   'image',
+  'shot-template',
 ]);
 export type ProjectResourceImportItemKind = z.infer<
   typeof ProjectResourceImportItemKindSchema
@@ -44,6 +45,12 @@ export const ProjectResourceImportOptionSchema = z
     hasNameConflict: z.boolean(),
     supported: z.boolean(),
     reason: z.string().trim().min(1).max(500).optional(),
+    /** Present for `shot-template` options: the snapshot's Shot duration. */
+    durationMs: NonNegativeIntSchema.optional(),
+    /** Present for `shot-template` options: retained structure layer count. */
+    layerCount: NonNegativeIntSchema.optional(),
+    /** Present for `shot-template` options: retained audio clip count. */
+    audioClipCount: NonNegativeIntSchema.optional(),
   })
   .strict();
 export type ProjectResourceImportOption = z.infer<
@@ -196,6 +203,8 @@ export const ProjectResourceImportPreviewResponseSchema = z.union([
       characterCount: NonNegativeIntSchema,
       animationCount: NonNegativeIntSchema,
       assetCount: NonNegativeIntSchema,
+      templateCount: NonNegativeIntSchema.optional(),
+      subtitleStyleCount: NonNegativeIntSchema.optional(),
       reusableAssetCount: NonNegativeIntSchema,
       newFileCount: NonNegativeIntSchema,
       reusedCharacterCount: NonNegativeIntSchema.optional(),
@@ -262,6 +271,8 @@ export const ProjectResourceImportApplyResponseSchema = z.union([
       importedCharacters: z.array(CharacterSchema),
       reusedCharacterIds: z.array(IdSchema).optional(),
       importedVoiceProfiles: z.array(VoiceProfileSchema),
+      /** Shots instantiated from selected cross-project Shot templates. */
+      createdShotIds: z.array(IdSchema).optional(),
       nameConflicts: z.array(ProjectResourceImportNameConflictSchema).max(500),
     })
     .strict(),

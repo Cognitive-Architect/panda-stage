@@ -54,6 +54,16 @@ function optionTypeLabel(option: ProjectResourceImportOption): string {
   if (option.kind === 'animation') {
     return option.animationKind === 'fla-graphic' ? 'Graphic' : '帧动画';
   }
+  if (option.kind === 'shot-template') {
+    const parts = ['镜头模板'];
+    if (option.durationMs !== undefined) {
+      parts.push(`${(option.durationMs / 1_000).toFixed(1)} 秒`);
+    }
+    if (option.layerCount !== undefined) {
+      parts.push(`${option.layerCount} 图层`);
+    }
+    return parts.join(' · ');
+  }
   return option.usage === 'background' ? '背景' : '道具';
 }
 
@@ -101,10 +111,12 @@ export function ProjectResourceImportDialog({
   );
 
   const grouped = useMemo(() => {
+    const templates = session.items.filter((item) => item.kind === 'shot-template');
     const characters = session.items.filter((item) => item.kind === 'character');
     const animations = session.items.filter((item) => item.kind === 'animation');
     const images = session.items.filter((item) => item.kind === 'image');
     return [
+      { key: 'templates', title: '镜头模板', items: templates },
       { key: 'characters', title: '角色', items: characters },
       { key: 'animations', title: 'Graphic 与动画', items: animations },
       { key: 'images', title: '背景与道具', items: images },
@@ -307,6 +319,9 @@ export function ProjectResourceImportDialog({
                 已选 {preview.selectedCount} 项 · 新增 {preview.characterCount}{' '}
                 个角色、{preview.animationCount} 个 Graphic/动画、
                 预计复制 {preview.newFileCount} 个素材文件
+                {(preview.templateCount ?? 0) > 0
+                  ? ` · 新建 ${preview.templateCount} 个镜头`
+                  : ''}
                 {(preview.reusedCharacterCount ?? 0) > 0 ||
                 (preview.reusedAnimationCount ?? 0) > 0
                   ? ` · 复用 ${preview.reusedCharacterCount ?? 0} 个角色、${preview.reusedAnimationCount ?? 0} 个 Graphic/动画`

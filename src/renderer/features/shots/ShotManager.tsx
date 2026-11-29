@@ -5,7 +5,9 @@ import {
   type Project,
 } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
+import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
@@ -48,6 +50,8 @@ export function ShotManager({
   const [status, setStatus] = useState('');
   const [templateDialog, setTemplateDialog] =
     useState<ShotTemplateDialogMode | null>(null);
+  const [templateImportSession, setTemplateImportSession] =
+    useState<ProjectResourceImportSessionState | null>(null);
   const project = snapshot?.project ?? null;
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
@@ -161,6 +165,48 @@ export function ShotManager({
     }
   };
 
+  const openCrossProjectTemplateImport = async (): Promise<void> => {
+    const current = editorProjectStore.getSnapshot();
+    const openInstanceId = editorProjectStore.getProjectInstanceId();
+    if (!current || openInstanceId === null) {
+      setStatus('请先打开项目。');
+      return;
+    }
+    setTemplateDialog(null);
+    try {
+      const response = await window.pandaStage.projectResourceImport.chooseSource({
+        projectRoot: current.projectRoot,
+        project: current.project,
+        baseRevision: current.revision,
+        openInstanceId,
+      });
+      if (!response.ok) {
+        setStatus(response.error.message);
+        return;
+      }
+      if (response.status === 'cancelled') return;
+      const templateItems = response.items.filter(
+        (item) => item.kind === 'shot-template',
+      );
+      if (templateItems.length === 0) {
+        setStatus('来源工程中没有可导入的镜头模板。');
+        return;
+      }
+      setStatus('');
+      setTemplateImportSession({
+        sourceToken: response.sourceToken,
+        sourceProjectName: response.sourceProjectName,
+        items: response.items,
+      });
+    } catch (error) {
+      setStatus(
+        error instanceof Error && error.message
+          ? error.message
+          : '无法打开跨工程模板导入。',
+      );
+    }
+  };
+
   return (
     <section
       className="shot-manager"
@@ -269,9 +315,27 @@ export function ShotManager({
           onClose={() => setTemplateDialog(null)}
           onCreate={createShotFromTemplate}
           onDelete={deleteShotTemplate}
+          onOpenCrossProjectImport={() => {
+            void openCrossProjectTemplateImport();
+          }}
           onSave={saveSelectedShotTemplate}
           shot={selectedShot}
           templates={project?.shotTemplates ?? []}
+        />
+      ) : null}
+      {snapshot && templateImportSession ? (
+        <ProjectResourceImportDialog
+          onClose={() => setTemplateImportSession(null)}
+          onImported={(result) => {
+            setTemplateImportSession(null);
+            const createdShotId = result.createdShotIds[0];
+            if (createdShotId) shotStore.select(createdShotId);
+            setStatus(
+              `已从“${result.sourceProjectName}”导入 ${result.createdShotCount} 个镜头模板镜头。`,
+            );
+          }}
+          session={templateImportSession}
+          snapshot={snapshot}
         />
       ) : null}
     </section>

@@ -15,6 +15,8 @@ import {
   type MouthPoseSet,
   type Project,
   type ProjectAnimationDefinition,
+  type Shot,
+  type SubtitleStyle,
   type VoiceProfile,
 } from '../models';
 import {
@@ -24,8 +26,13 @@ import {
   type ProjectResourceReuseDiagnostic,
   type ProjectResourceReuseSelection,
 } from './ProjectResourceImportReuse';
+import { buildShotFromTemplateSnapshot } from './ShotService';
 
-export type ProjectResourceImportItemKind = 'character' | 'animation' | 'image';
+export type ProjectResourceImportItemKind =
+  | 'character'
+  | 'animation'
+  | 'image'
+  | 'shot-template';
 
 export interface ProjectResourceImportSelection {
   kind: ProjectResourceImportItemKind;
@@ -44,6 +51,12 @@ export interface ProjectResourceImportCatalogItem {
   hasNameConflict: boolean;
   supported: boolean;
   reason?: string;
+  /** Present for `shot-template` options: the snapshot's shot duration. */
+  durationMs?: number;
+  /** Present for `shot-template` options: retained structure layer count. */
+  layerCount?: number;
+  /** Present for `shot-template` options: retained audio clip count. */
+  audioClipCount?: number;
 }
 
 export interface ProjectResourceImportClosure {
@@ -51,11 +64,15 @@ export interface ProjectResourceImportClosure {
   animations: ProjectAnimationDefinition[];
   assets: Asset[];
   voiceProfiles: VoiceProfile[];
+  subtitleStyles: SubtitleStyle[];
+  /** Source template IDs whose structure will be instantiated as new Shots. */
+  shotTemplateIds: string[];
   /** Asset IDs that exist in the source project and are required by the closure. */
   assetIds: string[];
   animationIds: string[];
   characterIds: string[];
   voiceProfileIds: string[];
+  subtitleStyleIds: string[];
   issues: string[];
 }
 
@@ -64,6 +81,8 @@ export interface ProjectResourceImportPreviewPlan {
   characterCount: number;
   animationCount: number;
   assetCount: number;
+  templateCount: number;
+  subtitleStyleCount: number;
   reusableAssetCount: number;
   newFileCount: number;
   reusedCharacterCount: number;
@@ -110,6 +129,8 @@ export interface BuiltProjectResourceImportCandidate {
   importedCharacters: Character[];
   reusedCharacterIds: string[];
   importedVoiceProfiles: VoiceProfile[];
+  importedSubtitleStyles: SubtitleStyle[];
+  createdShotIds: string[];
   assetIdMap: Map<string, string>;
   animationIdMap: Map<string, string>;
   characterIdMap: Map<string, string>;
@@ -265,17 +286,25 @@ export function collectProjectResourceClosure(
   const voiceProfilesById = new Map(
     sourceProject.voiceProfiles.map((profile) => [profile.id, profile]),
   );
+  const subtitleStylesById = new Map(
+    sourceProject.subtitleStyles.map((style) => [style.id, style]),
+  );
+  const shotTemplatesById = new Map(
+    (sourceProject.shotTemplates ?? []).map((template) => [template.id, template]),
+  );
 
   const visited = new Set<string>();
   const collectedCharacters = new Map<string, Character>();
   const collectedAnimations = new Map<string, ProjectAnimationDefinition>();
   const collectedAssets = new Map<string, Asset>();
   const collectedVoiceProfiles = new Map<string, VoiceProfile>();
+  const collectedSubtitleStyles = new Map<string, SubtitleStyle>();
+  const collectedShotTemplateIds: string[] = [];
   const issues: string[] = [];
 
   const collectAsset = (
     assetId: string,
-    expectedKind: 'image' | 'audio' | 'any',
+    expectedKind: 'image' | 'audio' | 'video' | 'any',
     ownerLabel: string,
   ): void => {
     const key = `asset:${assetId}`;
@@ -469,6 +498,52 @@ export function collectProjectResourceClosure(
     }
   };
 
+  const collectShotTemplate = (templateId: string): void => {
+    const key = `shot-template:${templateId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const template = shotTemplatesById.get(templateId);
+    if (!template) {
+      issues.push('所选镜头模板在来源项目中不存在');
+      return;
+    }
+    const templateLabel = `镜头模板“${template.name}”`;
+    collectedShotTemplateIds.push(template.id);
+    const { snapshot } = template;
+    for (const layer of snapshot.layers) {
+      const source = layer.source;
+      if (source.kind === 'asset') {
+        collectAsset(source.assetId, 'image', templateLabel);
+      } else if (source.kind === 'video') {
+        collectAsset(source.assetId, 'video', templateLabel);
+        if (source.audioAssetId) {
+          collectAsset(source.audioAssetId, 'audio', templateLabel);
+        }
+      } else if (source.kind === 'animation') {
+        collectAnimation(source.animationId, templateLabel);
+      } else if (source.kind === 'character') {
+        collectCharacter(source.characterId);
+      }
+    }
+    for (const clip of snapshot.audioClips) {
+      collectAsset(clip.assetId, 'audio', templateLabel);
+    }
+    collectSubtitleStyle(snapshot.defaultSubtitleStyleId, templateLabel);
+  };
+
+  const collectSubtitleStyle = (styleId: string, ownerLabel: string): void => {
+    const key = `subtitle-style:${styleId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    const style = subtitleStylesById.get(styleId);
+    if (!style) {
+      issues.push(`${ownerLabel}引用的字幕样式不存在`);
+      return;
+    }
+    collectedSubtitleStyles.set(style.id, style);
+  };
+
   for (const selection of selections) {
     if (selection.kind === 'character') {
       collectCharacter(selection.id);
@@ -476,6 +551,8 @@ export function collectProjectResourceClosure(
       collectAnimation(selection.id, '所选素材');
     } else if (selection.kind === 'image') {
       collectAsset(selection.id, 'image', '所选图片');
+    } else if (selection.kind === 'shot-template') {
+      collectShotTemplate(selection.id);
     }
   }
 
@@ -484,10 +561,13 @@ export function collectProjectResourceClosure(
     animations: [...collectedAnimations.values()],
     assets: [...collectedAssets.values()],
     voiceProfiles: [...collectedVoiceProfiles.values()],
+    subtitleStyles: [...collectedSubtitleStyles.values()],
+    shotTemplateIds: collectedShotTemplateIds,
     assetIds: [...collectedAssets.keys()],
     animationIds: [...collectedAnimations.keys()],
     characterIds: [...collectedCharacters.keys()],
     voiceProfileIds: [...collectedVoiceProfiles.keys()],
+    subtitleStyleIds: [...collectedSubtitleStyles.keys()],
     issues,
   };
 }
@@ -510,6 +590,9 @@ export function buildProjectResourceImportCatalog(
     targetProject.animations.map((animation) =>
       normalizeResourceName(animation.name),
     ),
+  );
+  const targetShotNames = new Set(
+    targetProject.shots.map((shot) => normalizeResourceName(shot.name)),
   );
 
   const items: ProjectResourceImportCatalogItem[] = [];
@@ -575,6 +658,28 @@ export function buildProjectResourceImportCatalog(
     });
   }
 
+  for (const template of sourceProject.shotTemplates ?? []) {
+    const closure = collectProjectResourceClosure(sourceProject, [
+      { kind: 'shot-template', id: template.id },
+    ]);
+    const reason = closure.issues[0];
+    items.push({
+      id: template.id,
+      kind: 'shot-template',
+      name: template.name,
+      dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: closure.animations.length,
+      hasNameConflict: targetShotNames.has(
+        normalizeResourceName(`${template.name} 镜头`),
+      ),
+      supported: reason === undefined,
+      ...(reason ? { reason } : {}),
+      durationMs: template.snapshot.durationMs,
+      layerCount: template.snapshot.layers.length,
+      audioClipCount: template.snapshot.audioClips.length,
+    });
+  }
+
   return items;
 }
 
@@ -583,6 +688,7 @@ export interface EffectiveImportScope {
   readonly animationsToCreate: ProjectAnimationDefinition[];
   readonly assetsToTransfer: Asset[];
   readonly voiceProfilesToCreate: VoiceProfile[];
+  readonly subtitleStylesToCreate: SubtitleStyle[];
 }
 
 function collectCharacterDirectAssetIds(
@@ -664,8 +770,17 @@ export function collectEffectiveImportScope(
   reusedAnimations: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
   reusedCharacters: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
 ): EffectiveImportScope {
+  const templateSelected = selections.some(
+    (selection) => selection.kind === 'shot-template',
+  );
+  // A template instantiates its structure against freshly imported characters,
+  // so an in-project character reuse choice cannot provide the expression and
+  // action identities the snapshot references. Animations may still be reused.
+  const effectiveReusedCharacters = templateSelected
+    ? new Map<string, ProjectResourceReusableDefinition>()
+    : reusedCharacters;
   const charactersToCreate = closure.characters.filter(
-    (character) => !reusedCharacters.has(character.id),
+    (character) => !effectiveReusedCharacters.has(character.id),
   );
   const neededAnimIds = new Set<string>();
   for (const selection of selections) {
@@ -679,6 +794,13 @@ export function collectEffectiveImportScope(
     for (const animId of directAnimIds) {
       if (!reusedAnimations.has(animId)) {
         neededAnimIds.add(animId);
+      }
+    }
+  }
+  if (templateSelected) {
+    for (const animation of closure.animations) {
+      if (!reusedAnimations.has(animation.id)) {
+        neededAnimIds.add(animation.id);
       }
     }
   }
@@ -707,9 +829,9 @@ export function collectEffectiveImportScope(
       neededAssetIds.add(assetId);
     }
   }
-  const assetsToTransfer = closure.assets.filter((asset) =>
-    neededAssetIds.has(asset.id),
-  );
+  const assetsToTransfer = templateSelected
+    ? [...closure.assets]
+    : closure.assets.filter((asset) => neededAssetIds.has(asset.id));
   const createdCharIds = new Set(charactersToCreate.map((c) => c.id));
   const voiceProfilesToCreate = closure.voiceProfiles.filter((profile) =>
     createdCharIds.has(profile.characterId),
@@ -720,6 +842,7 @@ export function collectEffectiveImportScope(
     animationsToCreate,
     assetsToTransfer,
     voiceProfilesToCreate,
+    subtitleStylesToCreate: templateSelected ? [...closure.subtitleStyles] : [],
   };
 }
 
@@ -739,7 +862,13 @@ export function buildProjectResourceImportPreview(
     targetProject,
     closure,
   });
-  const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, reuseDefinitions, closure, targetProject);
+  const templateSelected = selections.some(
+    (selection) => selection.kind === 'shot-template',
+  );
+  const effectiveReuseDefinitions = templateSelected
+    ? reuseDefinitions.filter((choice) => choice.kind !== 'character')
+    : reuseDefinitions;
+  const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, effectiveReuseDefinitions, closure, targetProject);
   const effectiveScope = collectEffectiveImportScope(
     sourceProject,
     selections,
@@ -837,19 +966,25 @@ export function buildProjectResourceImportPreview(
     characterCount: effectiveScope.charactersToCreate.length,
     animationCount: effectiveScope.animationsToCreate.length,
     assetCount: effectiveScope.assetsToTransfer.length,
+    templateCount: closure.shotTemplateIds.length,
+    subtitleStyleCount: effectiveScope.subtitleStylesToCreate.length,
     reusableAssetCount,
     newFileCount,
     reusedCharacterCount: reusePlan.reusedCharacters.size,
     reusedAnimationCount: reusePlan.reusedAnimations.size,
-    reusableDefinitions: reuseAnalysis.reusableDefinitions.map((candidate) => ({
-      kind: candidate.kind,
-      sourceId: candidate.sourceId,
-      sourceName: candidate.sourceName,
-      targetId: candidate.targetId,
-      targetName: candidate.targetName,
-    })),
+    reusableDefinitions: reuseAnalysis.reusableDefinitions
+      .filter((candidate) => !templateSelected || candidate.kind === 'animation')
+      .map((candidate) => ({
+        kind: candidate.kind,
+        sourceId: candidate.sourceId,
+        sourceName: candidate.sourceName,
+        targetId: candidate.targetId,
+        targetName: candidate.targetName,
+      })),
     effectiveReusedDefinitions,
-    reuseDiagnostics: extraDiagnostics,
+    reuseDiagnostics: extraDiagnostics.filter(
+      (diagnostic) => !templateSelected || diagnostic.kind === 'animation',
+    ),
     nameConflicts,
     issues: closure.issues,
   };
@@ -1125,25 +1260,35 @@ export function buildImportedProjectCandidate(options: {
     selections,
   } = options;
 
+  const templateSelected = (selections ?? []).some(
+    (selection) => selection.kind === 'shot-template',
+  );
+  // Template instantiation needs the imported characters' expression/action
+  // identities, so character-level reuse choices cannot apply to this import.
+  const effectiveReusedCharacters = templateSelected
+    ? new Map<string, ProjectResourceReusableDefinition>()
+    : reusedCharacters;
+
   const effectiveScope = selections
     ? collectEffectiveImportScope(
         sourceProject,
         selections,
         closure,
         reusedAnimations,
-        reusedCharacters,
+        effectiveReusedCharacters,
       )
     : {
         charactersToCreate: closure.characters.filter(
-          (character) => !reusedCharacters.has(character.id),
+          (character) => !effectiveReusedCharacters.has(character.id),
         ),
         animationsToCreate: closure.animations.filter(
           (animation) => !reusedAnimations.has(animation.id),
         ),
         assetsToTransfer: closure.assets,
         voiceProfilesToCreate: closure.voiceProfiles.filter(
-          (profile) => !reusedCharacters.has(profile.characterId),
+          (profile) => !effectiveReusedCharacters.has(profile.characterId),
         ),
+        subtitleStylesToCreate: [],
       };
   const animationsToCreateIds = new Set(
     effectiveScope.animationsToCreate.map((animation) => animation.id),
@@ -1216,7 +1361,7 @@ export function buildImportedProjectCandidate(options: {
     ),
   );
   for (const character of closure.characters) {
-    const reused = reusedCharacters.get(character.id);
+    const reused = effectiveReusedCharacters.get(character.id);
     if (reused) {
       characterIdMap.set(character.id, reused.targetId);
       reusedCharacterIds.push(reused.targetId);
@@ -1280,6 +1425,23 @@ export function buildImportedProjectCandidate(options: {
       voiceProfileIdMap.set(voiceProfile.id, allocateId());
     }
   }
+
+  const subtitleStyleIdMap = new Map<string, string>();
+  const subtitleStyleNameMap = new Map<string, string>();
+  const occupiedSubtitleStyleNames = new Set(
+    targetProject.subtitleStyles.map((style) =>
+      normalizeResourceName(style.name),
+    ),
+  );
+  for (const style of effectiveScope.subtitleStylesToCreate) {
+    subtitleStyleIdMap.set(style.id, allocateId());
+    const allocated = allocateUniqueResourceName(
+      style.name,
+      occupiedSubtitleStyleNames,
+    );
+    subtitleStyleNameMap.set(style.id, allocated.name);
+  }
+  const characterExpressionIdMaps = new Map<string, Map<string, string>>();
 
   const remapAsset = (sourceId: string): string => {
     const targetId = assetIdMap.get(sourceId);
@@ -1418,6 +1580,7 @@ export function buildImportedProjectCandidate(options: {
       const defaultExpressionId = character.defaultExpressionId
         ? expressionIdMap.get(character.defaultExpressionId)
         : undefined;
+      characterExpressionIdMaps.set(character.id, expressionIdMap);
       const expressionTalkingSources = remapExpressionTalkingSources(
         character.expressionTalkingSources,
         expressionIdMap,
@@ -1601,6 +1764,7 @@ export function buildImportedProjectCandidate(options: {
     if (!defaultExpressionId || !expressions) {
       throw new Error('The source Character has no default expression.');
     }
+    characterExpressionIdMaps.set(character.id, expressionIdMap);
     const expressionTalkingSources = remapExpressionTalkingSources(
       character.expressionTalkingSources,
       expressionIdMap,
@@ -1691,6 +1855,84 @@ export function buildImportedProjectCandidate(options: {
       characterId: characterIdMap.get(profile.characterId)!,
     }));
 
+  const importedSubtitleStyles: SubtitleStyle[] =
+    effectiveScope.subtitleStylesToCreate.map((style) => ({
+      ...style,
+      id: subtitleStyleIdMap.get(style.id)!,
+      name: subtitleStyleNameMap.get(style.id)!,
+    }));
+
+  const createdShots: Shot[] = [];
+  const occupiedShotNames = new Set(
+    targetProject.shots.map((shot) => normalizeResourceName(shot.name)),
+  );
+  const remapCharacter = (sourceId: string): string => {
+    const targetId = characterIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped character ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  const remapExpression = (
+    characterSourceId: string,
+    expressionSourceId: string,
+  ): string => {
+    const targetId = characterExpressionIdMaps
+      .get(characterSourceId)
+      ?.get(expressionSourceId);
+    if (!targetId) {
+      throw new Error(
+        `Missing remapped expression ID for ${expressionSourceId}.`,
+      );
+    }
+    return targetId;
+  };
+  const remapAction = (
+    characterSourceId: string,
+    actionSourceId: string,
+  ): string => {
+    const targetId = characterActionIdMaps
+      .get(characterSourceId)
+      ?.get(actionSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped action ID for ${actionSourceId}.`);
+    }
+    return targetId;
+  };
+  const remapSubtitleStyle = (sourceId: string): string => {
+    const targetId = subtitleStyleIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped subtitle style ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  for (const templateId of closure.shotTemplateIds) {
+    const template = (sourceProject.shotTemplates ?? []).find(
+      (candidate) => candidate.id === templateId,
+    );
+    if (!template) {
+      throw new Error(`Missing source Shot template ${templateId}.`);
+    }
+    const allocatedName = allocateUniqueResourceName(
+      `${template.name} 镜头`.slice(0, 200),
+      occupiedShotNames,
+    );
+    createdShots.push(
+      buildShotFromTemplateSnapshot(template.snapshot, {
+        allocateId,
+        name: allocatedName.name,
+        remap: {
+          assetId: remapAsset,
+          animationId: remapAnimation,
+          characterId: remapCharacter,
+          expressionId: remapExpression,
+          actionId: remapAction,
+          subtitleStyleId: remapSubtitleStyle,
+        },
+      }),
+    );
+  }
+
   // Strip undefined optional fields cleanly before strict Zod parse.
   const cleanedCharacters = importedCharacters.map((character) => {
     if (
@@ -1708,7 +1950,9 @@ export function buildImportedProjectCandidate(options: {
     importedAssets.length > 0 ||
     importedAnimations.length > 0 ||
     cleanedCharacters.length > 0 ||
-    importedVoiceProfiles.length > 0;
+    importedVoiceProfiles.length > 0 ||
+    importedSubtitleStyles.length > 0 ||
+    createdShots.length > 0;
 
   const candidate = hasChanges
     ? ProjectSchema.parse({
@@ -1720,6 +1964,11 @@ export function buildImportedProjectCandidate(options: {
           ...targetProject.voiceProfiles,
           ...importedVoiceProfiles,
         ],
+        subtitleStyles: [
+          ...targetProject.subtitleStyles,
+          ...importedSubtitleStyles,
+        ],
+        shots: [...targetProject.shots, ...createdShots],
         updatedAt: updatedAtIso,
       })
     : targetProject;
@@ -1733,6 +1982,8 @@ export function buildImportedProjectCandidate(options: {
     importedCharacters: cleanedCharacters,
     reusedCharacterIds,
     importedVoiceProfiles,
+    importedSubtitleStyles,
+    createdShotIds: createdShots.map((shot) => shot.id),
     assetIdMap,
     animationIdMap,
     characterIdMap,

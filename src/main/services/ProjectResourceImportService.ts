@@ -91,6 +91,7 @@ export interface ProjectResourceImportOperation {
   importedCharacters: Character[];
   reusedCharacterIds: string[];
   importedVoiceProfiles: VoiceProfile[];
+  createdShotIds: string[];
   nameConflicts: Array<{
     kind: 'character' | 'animation';
     sourceName: string;
@@ -377,8 +378,7 @@ export class ProjectResourceImportService {
           const usedIds = new Set([
             ...collectProjectUuidValues(current.project),
             ...collectProjectUuidValues(session.sourceProject),
-          ]);
-          const occupiedFileNames = new Set(
+          ]);          const occupiedFileNames = new Set(
             current.project.assets.map((asset) =>
               path.basename(asset.relativePath).toLocaleLowerCase('en-US'),
             ),
@@ -387,12 +387,24 @@ export class ProjectResourceImportService {
           // Verify explicit definition reuse choices against both live JSON
           // semantics AND actual on-disk target asset files (never hashing
           // unrelated files in the target project).
+          // Template instantiation needs the imported characters' expression and
+          // action identities, so character-level reuse choices are ignored when
+          // a Shot template is part of the selection (definitions are copied).
+          const templateSelected = selected.some(
+            (selection) => selection.kind === 'shot-template',
+          );
+          const requestedReuseDefinitions = (
+            request.reuseDefinitions ?? []
+          ).filter(
+            (choice) => !templateSelected || choice.kind !== 'character',
+          );
+
           let reusePlan: ResolvedDefinitionReusePlan = {
             reusedAnimations: new Map(),
             reusedCharacters: new Map(),
             rejectedChoices: [],
           };
-          if (request.reuseDefinitions && request.reuseDefinitions.length > 0) {
+          if (requestedReuseDefinitions.length > 0) {
             const initialAnalysis = analyzeProjectResourceReuse({
               sourceProject: session.sourceProject,
               targetProject: current.project,
@@ -407,7 +419,7 @@ export class ProjectResourceImportService {
             const verifiedAssetMatches = new Map<string, Set<string>>();
             const checkedPairKeys = new Set<string>();
 
-            for (const choice of request.reuseDefinitions) {
+            for (const choice of requestedReuseDefinitions) {
               const pairKey = `${choice.kind}:${choice.sourceId}:${choice.targetId}`;
               const requiredPairs =
                 initialAnalysis.requiredTargetAssetPairsByCandidate.get(pairKey) ??
@@ -442,7 +454,7 @@ export class ProjectResourceImportService {
             });
             reusePlan = resolveDefinitionReusePlan(
               verifiedAnalysis,
-              request.reuseDefinitions,
+              requestedReuseDefinitions,
               closure,
               current.project,
             );
@@ -565,6 +577,7 @@ export class ProjectResourceImportService {
               importedCharacters: candidate.importedCharacters,
               reusedCharacterIds: candidate.reusedCharacterIds,
               importedVoiceProfiles: candidate.importedVoiceProfiles,
+              createdShotIds: candidate.createdShotIds,
               nameConflicts: candidate.nameConflicts,
             };
           }
@@ -618,6 +631,7 @@ export class ProjectResourceImportService {
             importedCharacters: candidate.importedCharacters,
             reusedCharacterIds: candidate.reusedCharacterIds,
             importedVoiceProfiles: candidate.importedVoiceProfiles,
+            createdShotIds: candidate.createdShotIds,
             nameConflicts: candidate.nameConflicts,
           };
         },

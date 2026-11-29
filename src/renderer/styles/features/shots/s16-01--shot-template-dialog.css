@@ -139,3 +139,24 @@
   justify-content: flex-end;
   gap: var(--ui-space-2);
 }
+
+.shot-template-dialog-cross-project {
+  justify-self: start;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-color-separator);
+  border-radius: var(--ui-radius-medium);
+  color: var(--ui-color-text-secondary);
+  background: transparent;
+  cursor: pointer;
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog-cross-project:hover {
+  border-color: var(--ui-color-border);
+  color: var(--ui-color-text-primary);
+}
+
+.shot-template-dialog-cross-project:focus-visible {
+  outline: 3px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}

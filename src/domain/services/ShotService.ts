@@ -3,6 +3,7 @@ import {
   type Project,
   type Shot,
   type ShotCameraAutoFraming,
+  type ShotTemplateSnapshot,
 } from '../models';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { remapLayerMotionOwner } from '../layer-animation';
@@ -299,6 +300,131 @@ function cloneShotContent(
   };
 }
 
+/**
+ * Definition-level ID remap used when a template snapshot comes from another
+ * project. Instance identities are still allocated by the instantiator; this
+ * mapping only rewrites references to project definitions/media.
+ */
+export interface ShotTemplateDefinitionRemap {
+  assetId: (sourceId: string) => string;
+  animationId: (sourceId: string) => string;
+  characterId: (sourceId: string) => string;
+  expressionId: (characterSourceId: string, expressionSourceId: string) => string;
+  actionId: (characterSourceId: string, actionSourceId: string) => string;
+  subtitleStyleId: (sourceId: string) => string;
+}
+
+function remapShotLayerSourceDefinition(
+  source: Shot['layers'][number]['source'],
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): Shot['layers'][number]['source'] {
+  switch (source.kind) {
+    case 'asset':
+      return remap.assetId
+        ? { ...source, assetId: remap.assetId(source.assetId) }
+        : source;
+    case 'video':
+      if (!remap.assetId) return source;
+      return {
+        ...source,
+        assetId: remap.assetId(source.assetId),
+        ...(source.audioAssetId !== undefined
+          ? { audioAssetId: remap.assetId(source.audioAssetId) }
+          : {}),
+      };
+    case 'animation':
+      return remap.animationId
+        ? { ...source, animationId: remap.animationId(source.animationId) }
+        : source;
+    case 'character': {
+      if (!remap.characterId && !remap.expressionId) return source;
+      const characterId = remap.characterId
+        ? remap.characterId(source.characterId)
+        : source.characterId;
+      const expressionId =
+        source.expressionId !== undefined && remap.expressionId
+          ? remap.expressionId(source.characterId, source.expressionId)
+          : source.expressionId;
+      return {
+        ...source,
+        characterId,
+        ...(expressionId !== undefined ? { expressionId } : {}),
+      };
+    }
+    case 'control':
+      return source;
+  }
+}
+
+/**
+ * Builds an independent Shot from a template snapshot. Unlike
+ * `createShotFromTemplate`, the snapshot may come from another project, so an
+ * optional definition remap rewrites character/expression/action/animation/
+ * asset/subtitle-style references before fresh instance identities are
+ * allocated.
+ */
+export function buildShotFromTemplateSnapshot(
+  snapshot: ShotTemplateSnapshot,
+  options: {
+    allocateId: () => string;
+    name: string;
+    durationMs?: number;
+    remap?: Partial<ShotTemplateDefinitionRemap>;
+  },
+): Shot {
+  const remap = options.remap ?? {};
+  const layerCharacterSource = new Map<string, string>();
+  for (const layer of snapshot.layers) {
+    if (layer.source.kind === 'character') {
+      layerCharacterSource.set(layer.id, layer.source.characterId);
+    }
+  }
+  const content: ShotContent = {
+    durationMs: options.durationMs ?? snapshot.durationMs,
+    defaultSubtitleStyleId: remap.subtitleStyleId
+      ? remap.subtitleStyleId(snapshot.defaultSubtitleStyleId)
+      : snapshot.defaultSubtitleStyleId,
+    layers: snapshot.layers.map((layer) => ({
+      ...layer,
+      source: remapShotLayerSourceDefinition(layer.source, remap),
+    })),
+    backgroundLayerId: snapshot.backgroundLayerId,
+    audioClips: snapshot.audioClips.map((clip) =>
+      remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip,
+    ),
+    dialogues: [],
+    timelineEvents: snapshot.timelineEvents.map((event) => {
+      const characterSourceId = layerCharacterSource.get(event.layerId);
+      if (event.type === 'expression' && remap.expressionId && characterSourceId) {
+        return {
+          ...event,
+          expressionId: remap.expressionId(characterSourceId, event.expressionId),
+        };
+      }
+      if (event.type === 'character-action' && remap.actionId && characterSourceId) {
+        return {
+          ...event,
+          actionId: remap.actionId(characterSourceId, event.actionId),
+        };
+      }
+      if (
+        (event.type === 'graphic-frame' || event.type === 'graphic-playback') &&
+        remap.animationId
+      ) {
+        return { ...event, animationId: remap.animationId(event.animationId) };
+      }
+      return event;
+    }),
+    ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
+  };
+  const cloned = cloneShotContent(content, options.allocateId);
+  return {
+    id: options.allocateId(),
+    name: options.name,
+    ...cloned,
+  };
+}
+
 export class ShotService {
   private readonly createId: () => string;
   private readonly now: () => Date;
@@ -409,18 +535,15 @@ export class ShotService {
   ): Project {
     const template = this.shotTemplate(project, templateId);
     const usedIds = this.projectIds(project);
-    const content = cloneShotContent(
-      {
-        ...template.snapshot,
-        dialogues: [],
-      },
-      () => this.nextUniqueId(usedIds),
-    );
+    const snapshot = template.snapshot;
     const durationMs =
       input.durationMs === undefined
-        ? content.durationMs
+        ? snapshot.durationMs
         : this.validDuration(input.durationMs);
-    const contentEndMs = maximumContentEndMs(content);
+    const contentEndMs = maximumContentEndMs({
+      ...snapshot,
+      dialogues: [],
+    });
     if (durationMs < contentEndMs) {
       throw new ShotServiceError(
         'SHOT_CONTENT_OUT_OF_RANGE',
@@ -435,12 +558,11 @@ export class ShotService {
             `${template.name} 镜头`.slice(0, 200),
           )
         : this.validName(project, requestedName);
-    const shot: Shot = {
-      id: this.nextUniqueId(usedIds),
+    const shot = buildShotFromTemplateSnapshot(snapshot, {
+      allocateId: () => this.nextUniqueId(usedIds),
       name,
-      ...content,
       durationMs,
-    };
+    });
     return this.replaceShots(project, [...project.shots, shot]);
   }
 

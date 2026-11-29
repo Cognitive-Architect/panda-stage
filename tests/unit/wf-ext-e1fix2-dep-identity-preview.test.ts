@@ -99,10 +99,13 @@ function makeClosure(chars: Character[]): ProjectResourceImportClosure {
     animations: [],
     assets: [],
     voiceProfiles: [],
+    subtitleStyles: [],
+    shotTemplateIds: [],
     assetIds: [],
     animationIds: [],
     characterIds: chars.map((c) => c.id),
     voiceProfileIds: [],
+    subtitleStyleIds: [],
     issues: [],
   };
 }

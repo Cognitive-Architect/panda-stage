@@ -25,6 +25,8 @@ export type CrossProjectResourceImportCommitResult =
       reusedAnimationCount: number;
       importedAssetCount: number;
       reusedAssetCount: number;
+      createdShotCount: number;
+      createdShotIds: string[];
     }
   | {
       ok: false;
@@ -85,7 +87,9 @@ export async function commitCrossProjectResourceImport(options: {
         lease,
         response.project,
         response.savedRevision,
-        '从其他工程导入素材',
+        (response.createdShotIds?.length ?? 0) > 0
+          ? '从其他工程导入镜头模板'
+          : '从其他工程导入素材',
       );
     }
     return {
@@ -97,6 +101,8 @@ export async function commitCrossProjectResourceImport(options: {
       reusedAnimationCount: response.reusedAnimationIds?.length ?? 0,
       importedAssetCount: response.importedAssets.length,
       reusedAssetCount: response.reusedAssetIds.length,
+      createdShotCount: response.createdShotIds?.length ?? 0,
+      createdShotIds: response.createdShotIds ?? [],
     };
   } catch (error) {
     return {

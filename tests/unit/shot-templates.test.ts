@@ -500,6 +500,7 @@ describe('named in-project Shot templates (#1442)', () => {
         onClose: () => undefined,
         onCreate: () => null,
         onDelete: () => null,
+        onOpenCrossProjectImport: () => undefined,
         onSave: () => null,
         shot: project.shots[0]!,
         templates: [template],
@@ -509,5 +510,6 @@ describe('named in-project Shot templates (#1442)', () => {
     expect(createMarkup).toContain(`data-testid="shot-template-option-${template.id}"`);
     expect(createMarkup).toContain(`data-testid="shot-template-delete-${template.id}"`);
     expect(createMarkup).toContain('data-testid="shot-template-new-shot-name"');
+    expect(createMarkup).toContain('data-testid="shot-template-import-cross-project"');
   });
 });
