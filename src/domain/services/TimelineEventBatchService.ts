@@ -1532,20 +1532,21 @@ export class TimelineEventBatchService {
           reason: '末端锁时间范围尚未纳入 Spacer，已保留原位。',
         });
       }
-      const nonRootClipTimes =
-        layer.animationClip && layer.animationClip.version !== 2
-          ? layer.animationClip.tracks.flatMap((track) =>
-              track.keys
-                .map((key) => key.timeMs)
-                .filter((timeMs) => timeMs > 0 && timeMs >= atMs),
-            )
-          : [];
-      if (nonRootClipTimes.length > 0) {
+      const clip = layer.animationClip;
+      const affectedTracks = clip && clip.version !== 2
+        ? clip.tracks.filter((track) => track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs))
+        : [];
+      if (affectedTracks.length > 0) {
+        const hasBonePose = affectedTracks.some((track) => track.target.kind === 'character-bone');
+        const hasOtherKeys = affectedTracks.some((track) => track.target.kind !== 'character-bone');
+        const label = hasBonePose
+          ? (hasOtherKeys ? '骨骼姿态和分件动画键' : '骨骼姿态')
+          : '分件动画键';
         unsupported.push({
           kind: 'character-clip-key',
           layerId: layer.id,
-          label: `${layer.name} · 分件动画键`,
-          reason: `「${layer.name}」的分件动画键不属于根运动，尚未纳入 Spacer，已保留原位。`,
+          label: `${layer.name} · ${label}`,
+          reason: `「${layer.name}」的${label}不属于根运动，尚未纳入 Spacer，已保留原位。`,
         });
       }
     }

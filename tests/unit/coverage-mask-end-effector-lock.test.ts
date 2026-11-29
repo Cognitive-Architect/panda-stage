@@ -287,6 +287,7 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
     });
     expect(gap.unsupported.map(({ kind }) => kind))
       .toEqual(expect.arrayContaining(['end-effector-lock', 'pin-warp-pose', 'character-clip-key']));
+    expect(gap.unsupported.find(({ kind }) => kind === 'character-clip-key')?.label).toContain('骨骼姿态');
 
     const fixture = { ...locked, project: authored };
     const service = new ShotService();
