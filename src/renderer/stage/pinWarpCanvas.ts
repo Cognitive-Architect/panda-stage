@@ -7,14 +7,14 @@ import type {
 } from '../../domain';
 
 /**
- * Canvas 2D per-triangle affine texture mapping for bitmap pin-warp (#1460),
- * with single-write seam compositing (#1471 R1).
+ * Canvas 2D per-triangle affine texture mapping for bitmap pin-warp (#1460), with
+ * exact-coverage seam compositing (#1471 R1, #1472 F1).
  *
  * The evaluated mesh is the single shared deformation source: Stage, Preview,
  * Export, and the editor all draw it through this one module. Each mesh triangle
- * is drawn by clipping to the (slightly expanded) destination triangle, applying
- * the exact affine map that carries source-image pixels to the deformed
- * triangle, and drawing the whole image once under that transform.
+ * is drawn by clipping to the exact destination triangle, applying the exact
+ * affine map that carries source-image pixels to the deformed triangle, and
+ * drawing the whole image once under that transform.
  *
  * Why the whole image instead of a per-triangle source sub-rect: sampling a
  * sub-rect from the source image with bilinear filtering can clamp/bleed edge
@@ -22,34 +22,46 @@ import type {
  * full image under an exact affine and clipping means every destination pixel
  * samples a real source pixel.
  *
- * Compositing model (why a scratch surface):
- * Adjacent triangles must overlap slightly (`seamOverlap`) to hide the
- * antialiased clip hairline between them. Painting those expanded clips
- * directly onto the target with the default `source-over` operation blends each
- * seam pixel twice: a 50% alpha bitmap reaches ~75% alpha (≈192 instead of
- * ≈128) and a seam is visible. Instead, the whole mesh is painted once into a
- * transparent scratch surface, where every triangle uses
- * `globalCompositeOperation = 'copy'`: an overlapping triangle replaces the
- * destination pixel instead of accumulating alpha, so each scratch pixel is
- * written exactly once (the last triangle covering it wins). The finished
- * scratch is then blitted to the target with a single `drawImage`, so each
- * *target* pixel also receives exactly one `source-over` write and
- * semi-transparent artwork keeps its authored alpha. Group opacity applies once
- * per blit instead of once per triangle.
+ * Compositing model (why a scratch surface and additive coverage):
+ * The triangles of an evaluated mesh tile the deformed region: neighbouring
+ * triangles share an edge and do not overlap geometrically. Canvas 2D
+ * antialiases every clip, though, so a seam pixel is only partially covered by
+ * each triangle. Compositing those partial clips with `source-over` blends the
+ * bitmap twice (a 50% alpha bitmap reaches ~75% alpha, ~192 instead of ~128).
+ * `copy` cannot fix that either: `copy` replaces the destination, so the later
+ * of two partially covered seam clips overwrites an already correct pixel with
+ * its partial alpha (opaque drops to ~182 on a real Chromium rasterizer, #1472
+ * F1). Enlarging the expanded clips cannot make `copy` idempotent — the
+ * partial-coverage overwrite just moves to the new clip boundary.
  *
- * Seams and real edges stay correct: inside a clip the whole image is still
- * drawn under its exact affine, so a destination pixel outside the image samples
- * nothing (stays transparent) rather than invented edge color, and an overlap
- * only ever replaces real image pixels. The overlap guarantees each interior
- * seam pixel is fully covered by at least one expanded triangle, so there is no
- * transparent crack.
+ * Instead the whole mesh is flattened into a transparent scratch surface with
+ * `globalCompositeOperation = 'lighter'` and the *exact* triangles (no
+ * expansion). The antialiased clip coverages of tiling triangles are
+ * complementary in a seam pixel, so they add up to one full-coverage pixel: an
+ * opaque pixel stays opaque and a 50% alpha pixel accumulates 50% exactly once,
+ * never twice. The finished scratch is then blitted to the target with a single
+ * `source-over` `drawImage`, on whole device pixels, so each *target* pixel also
+ * receives exactly one write: group opacity/effects apply once per blit instead
+ * of once per triangle, and lower Stage layers are never erased.
+ *
+ * Edges stay correct: inside a clip the whole image is still drawn under its
+ * exact affine, so a destination pixel outside the image samples nothing (stays
+ * transparent) rather than invented edge color. The scratch raster is snapped to
+ * whole device pixels derived from the target transform (scale + offset), so the
+ * final 1:1 blit copies antialiased artwork edges verbatim instead of resampling
+ * them at a half-pixel offset.
+ *
+ * Flipped triangles are still painted with their mirrored affine; only a
+ * genuinely self-overlapping (folded) mesh makes additive coverage clamp, which
+ * can render an otherwise semi-transparent overlap opaque.
  *
  * A rest/identity mesh (destination vertices equal the source UVs translated by
  * the mesh rect) is drawn as one unclipped `drawImage` and is also routed to the
  * ordinary image node by `resolvePinWarpDrawPlan`, so rest pixels equal the plain
  * bitmap exactly. If the host cannot create a scratch surface the painter falls
  * back to the historical direct per-triangle `source-over` path instead of
- * dropping the Layer.
+ * dropping the Layer; that degraded path still uses the small `seamOverlap` clip
+ * expansion but blends semi-transparent seams twice.
  */
 
 /** The minimal Canvas 2D surface used here; Konva's native wrapped context and a native `CanvasRenderingContext2D` both satisfy it. */
@@ -171,9 +183,10 @@ export function isRestPinWarpMesh(mesh: EvaluatedPinWarpMesh): boolean {
 
 /**
  * Local draw bounds of one evaluated mesh: the destination vertex bounds,
- * expanded by `seamOverlap` because the renderer's expanded clips extend that far
- * past the triangle edges. A rest mesh is drawn as the plain image rect exactly.
- * Returns an empty rect for non-finite vertices so callers can skip drawing.
+ * expanded by `seamOverlap` (the historical guard band of the direct fallback and
+ * of the composite/effects cache). A rest mesh is drawn as the plain image rect
+ * exactly. Returns an empty rect for non-finite vertices so callers can skip
+ * drawing.
  */
 export function pinWarpMeshDrawBounds(mesh: EvaluatedPinWarpMesh): VisualLocalRect {
   if (isRestPinWarpMesh(mesh)) return { ...mesh.rect };
@@ -262,11 +275,12 @@ function triangleCentroid(
 }
 
 /**
- * Moves every triangle vertex slightly away from the centroid. Adjacent
- * triangles then overlap by ~`seamOverlap` local units, hiding the antialiasing
- * hairline that two hard clips would otherwise leave between them. The expanded
- * clip lies under the same affine map and the full image is drawn, so the
- * overlap can only repeat real image pixels (never invent edge color).
+ * Moves every triangle vertex slightly away from the centroid. Only the
+ * historical direct `source-over` fallback uses this: the expansion makes
+ * adjacent antialiased clips overlap so no transparent crack remains, at the
+ * cost of blending a semi-transparent seam twice. The additive-coverage scratch
+ * path deliberately uses the exact triangles (expansion 0) so the per-pixel clip
+ * coverages of the tiling stay complementary and add up to the authored alpha.
  */
 function expandTriangle(
   triangle: readonly [PinWarpPoint, PinWarpPoint, PinWarpPoint],
@@ -288,26 +302,45 @@ function expandTriangle(
 }
 
 /**
- * Device-pixel scale of the caller's current transform, so the scratch surface is
- * allocated at the same effective resolution as a direct draw. Missing
- * `getTransform` (fake contexts) is treated as 1:1.
+ * Device transform of the caller's current context: device pixels per local unit
+ * plus the device-space offset of the local origin. The scratch surface is
+ * allocated at exactly this device resolution and blitted back on whole device
+ * pixels, so the final blit is a 1:1 copy that cannot re-filter (or re-blend) the
+ * scratch alpha. Missing `getTransform` (fake contexts) is treated as 1:1 with no
+ * offset.
  */
-function contextDeviceScale(context: PinWarpCanvas2D): { scaleX: number; scaleY: number } {
+interface DeviceTransform {
+  readonly scaleX: number;
+  readonly scaleY: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+}
+
+function contextDeviceTransform(context: PinWarpCanvas2D): DeviceTransform {
   const transform = context.getTransform?.() ?? IDENTITY_TRANSFORM;
   const scaleX = Math.hypot(transform.a, transform.b);
   const scaleY = Math.hypot(transform.c, transform.d);
   return {
     scaleX: Number.isFinite(scaleX) && scaleX > 0 ? scaleX : 1,
     scaleY: Number.isFinite(scaleY) && scaleY > 0 ? scaleY : 1,
+    offsetX: Number.isFinite(transform.e) ? transform.e : 0,
+    offsetY: Number.isFinite(transform.f) ? transform.f : 0,
   };
 }
 
 /**
  * Paints every mesh triangle into `context`, which must already use the target
  * origin/scale convention: a local point `p` maps to
- * `((p.x - originX) * scaleX, (p.y - originY) * scaleY)`. `compositeOperation` is
- * `'copy'` for the scratch pass (single write per pixel) and the destination
- * context's operation for the historical direct fallback.
+ * `((p.x - originX) * scaleX, (p.y - originY) * scaleY)`.
+ *
+ * The scratch pass uses `'lighter'` with exact, unexpanded triangle clips: the
+ * triangles tile the mesh without geometric overlap, so the rasterizer's
+ * antialiased clip coverages in a seam pixel are complementary and add up to one
+ * full pixel. Adding the triangle writes therefore accumulates exactly one
+ * authored alpha instead of letting a partially covered later clip overwrite an
+ * already-correct pixel (which is what `'copy'` does). `clipExpansion` is only
+ * used by the historical direct fallback, which still relies on the expanded
+ * source-over clips because it cannot accumulate coverage additively.
  */
 function drawMeshTriangles(
   context: PinWarpCanvas2D,
@@ -318,6 +351,7 @@ function drawMeshTriangles(
   scaleX: number,
   scaleY: number,
   compositeOperation: GlobalCompositeOperation,
+  clipExpansion: number,
 ): void {
   for (const [a, b, c] of mesh.triangles) {
     const source: [PinWarpPoint, PinWarpPoint, PinWarpPoint] = [
@@ -332,7 +366,7 @@ function drawMeshTriangles(
     ];
     const affine = affineTriangle(source, destination);
     if (!affine) continue;
-    const clip = expandTriangle(destination, mesh.seamOverlap);
+    const clip = expandTriangle(destination, clipExpansion);
     context.save();
     context.beginPath();
     context.moveTo((clip[0].x - originX) * scaleX, (clip[0].y - originY) * scaleY);
@@ -340,8 +374,6 @@ function drawMeshTriangles(
     context.lineTo((clip[2].x - originX) * scaleX, (clip[2].y - originY) * scaleY);
     context.closePath();
     context.clip();
-    // Skip the default source-over accumulation at seams: the scratch pixel is
-    // replaced by whichever triangle covers it last (single write).
     context.globalCompositeOperation = compositeOperation;
     context.transform(
       affine.a * scaleX,
@@ -358,9 +390,10 @@ function drawMeshTriangles(
 
 /**
  * Draws one evaluated pin-warp mesh. A rest mesh is one plain `drawImage`; a
- * deformed mesh is flattened into a scratch surface with per-triangle `'copy'`
- * writes and then blitted to the target once, so no destination pixel blends
- * twice. Degenerate/NaN affine triangles are skipped instead of painted.
+ * deformed mesh is flattened into a device-aligned transparent scratch surface
+ * with additive per-triangle coverage writes and then blitted to the target
+ * exactly once, so no destination pixel blends twice. Degenerate/NaN affine
+ * triangles are skipped instead of painted.
  */
 export function drawPinWarpImage(
   context: PinWarpCanvas2D,
@@ -375,11 +408,24 @@ export function drawPinWarpImage(
   }
   const bounds = pinWarpMeshDrawBounds(mesh);
   if (!(bounds.width > 0) || !(bounds.height > 0)) return;
-  const { scaleX, scaleY } = contextDeviceScale(context);
+  const { scaleX, scaleY, offsetX, offsetY } = contextDeviceTransform(context);
   const createScratchCanvas =
     options?.createScratchCanvas ?? createBrowserScratchSurface;
-  const scratchWidth = Math.max(1, Math.ceil(bounds.width * scaleX));
-  const scratchHeight = Math.max(1, Math.ceil(bounds.height * scaleY));
+  // Snap the scratch raster to whole target device pixels. The final blit then
+  // lands on whole device pixels with an exact 1:1 pixel ratio, so the scratch's
+  // antialiased artwork edges are copied verbatim instead of being resampled by
+  // a half-pixel offset.
+  const deviceLeft = Math.floor(bounds.x * scaleX + offsetX);
+  const deviceTop = Math.floor(bounds.y * scaleY + offsetY);
+  const deviceRight = Math.ceil((bounds.x + bounds.width) * scaleX + offsetX);
+  const deviceBottom = Math.ceil((bounds.y + bounds.height) * scaleY + offsetY);
+  const scratchWidth = Math.max(1, deviceRight - deviceLeft);
+  const scratchHeight = Math.max(1, deviceBottom - deviceTop);
+  // Local-space origin/size of that whole-device-pixel scratch raster.
+  const scratchX = (deviceLeft - offsetX) / scaleX;
+  const scratchY = (deviceTop - offsetY) / scaleY;
+  const scratchLocalWidth = scratchWidth / scaleX;
+  const scratchLocalHeight = scratchHeight / scaleY;
   if (scratchWidth * scratchHeight <= MAX_SCRATCH_PIXELS) {
     const scratch = createScratchCanvas(scratchWidth, scratchHeight);
     if (scratch) {
@@ -387,14 +433,21 @@ export function drawPinWarpImage(
         scratch.context,
         image,
         mesh,
-        bounds.x,
-        bounds.y,
+        scratchX,
+        scratchY,
         scaleX,
         scaleY,
-        'copy',
+        'lighter',
+        0,
       );
-      // One source-over write per destination pixel.
-      context.drawImage(scratch.canvas, bounds.x, bounds.y, bounds.width, bounds.height);
+      // One source-over write per destination pixel, on whole device pixels.
+      context.drawImage(
+        scratch.canvas,
+        scratchX,
+        scratchY,
+        scratchLocalWidth,
+        scratchLocalHeight,
+      );
       return;
     }
   }
@@ -409,6 +462,7 @@ export function drawPinWarpImage(
     1,
     1,
     context.globalCompositeOperation,
+    mesh.seamOverlap,
   );
 }
 
