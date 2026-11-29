@@ -186,6 +186,7 @@ function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknow
       status: row.status,
       eventIds: row.eventIds,
       ...(row.motionKeyTimes ? { motionKeyTimes: row.motionKeyTimes } : {}),
+      ...(row.motionKeys ? { motionKeys: row.motionKeys } : {}),
       ...(row.cameraKeyTimes ? { cameraKeyTimes: row.cameraKeyTimes } : {}),
       issueCode: row.issueCode,
       issueMessage: row.issueMessage,
@@ -228,7 +229,10 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, {
         command: command.name,
         firstShotId: applied.firstShotId,
-        ...summarizeScriptPlan(plan),
+        ...summarizeScriptPlan({
+          ...plan,
+          performances: applied.performances,
+        }),
       });
     }
     if (command.name === 'sequence') {

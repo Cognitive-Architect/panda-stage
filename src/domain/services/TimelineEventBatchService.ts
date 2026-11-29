@@ -257,6 +257,7 @@ export interface BatchLayerMotionSpanEntry {
 export type BatchTimelineSkippedReasonCode =
   | 'UNSUPPORTED_EVENT_TYPE'
   | 'MOUTH_POSE_BOUND_TO_DIALOGUE'
+  | 'MOUTH_POSE_DIALOGUE_NOT_MOVED'
   | 'EVENT_NOT_TIMED'
   | 'POINT_EVENT_DURATION_UNSUPPORTED'
   | 'POINT_EVENT_CONFLICT'
@@ -1380,16 +1381,22 @@ export class TimelineEventBatchService {
       const layerName = layer?.name ?? '该对象';
       const typeLabel = ANY_EVENT_TYPE_LABEL[event.type];
       if (event.type === 'mouth-pose') {
-        if (event.endMs <= atMs) continue;
+        const affected = event.startMs >= atMs || event.endMs > atMs;
+        if (!affected) continue;
         if (event.dialogueId !== undefined) {
+          const moving = dialogueIds.includes(event.dialogueId);
           skipped.push({
             itemId: event.id,
             kind: 'timeline-event',
             layerId: event.layerId,
             layerName,
             label: `${layerName} · ${typeLabel}`,
-            reasonCode: 'MOUTH_POSE_BOUND_TO_DIALOGUE',
-            reason: `「${layerName}」的${typeLabel}跟随对白，由对白移动处理，本次插入未重复计入。`,
+            reasonCode: moving
+              ? 'MOUTH_POSE_BOUND_TO_DIALOGUE'
+              : 'MOUTH_POSE_DIALOGUE_NOT_MOVED',
+            reason: moving
+              ? `「${layerName}」的${typeLabel}跟随对白，由对白移动处理，本次插入未重复计入。`
+              : `「${layerName}」的${typeLabel}归属对白未参与本次插入，口型已保留原位。`,
           });
         } else {
           unsupported.push({
@@ -1402,7 +1409,9 @@ export class TimelineEventBatchService {
         continue;
       }
       if (event.type === 'mouth-cue') {
-        if (event.endMs <= atMs) continue;
+        // Point event: only an event strictly before the insertion point is
+        // unaffected; the event exactly at the playhead must be diagnosed.
+        if (event.startMs < atMs) continue;
         unsupported.push({
           kind: 'mouth-cue',
           layerId: event.layerId,

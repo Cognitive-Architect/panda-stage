@@ -193,11 +193,33 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
         command: { name, session, script },
       }), () => true);
     const preview = planScriptPerformance(before.project, script);
-    expect(command('script.plan')).toMatchObject({
+    const planResult = command('script.plan');
+    expect(planResult).toMatchObject({
       ok: true, data: { performances: [{ status: 'ready', startMs: 0, endMs: 2042 }] },
     });
+    expect(planResult).toMatchObject({
+      data: {
+        performances: [{
+          motionKeyTimes: expect.arrayContaining([0]),
+          motionKeys: expect.arrayContaining([
+            { timeMs: 0, properties: ['transform.offsetX'] },
+          ]),
+        }],
+      },
+    });
     expect(editorProjectStore.getSnapshot()).toBe(before);
-    expect(command('script.apply').ok).toBe(true);
+    const applyResult = command('script.apply');
+    expect(applyResult.ok).toBe(true);
+    expect(applyResult).toMatchObject({
+      data: {
+        performances: [{
+          motionKeyTimes: expect.arrayContaining([0]),
+          motionKeys: expect.arrayContaining([
+            { timeMs: 0, properties: ['transform.offsetX'] },
+          ]),
+        }],
+      },
+    });
     const committed = editorProjectStore.getSnapshot()!.project;
     const shot = committed.shots.at(-1)!;
     const layer = shot.layers[0]!;

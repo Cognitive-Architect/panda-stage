@@ -338,6 +338,32 @@ describe('WF-EXT B3 insert time gap', () => {
               endMs: 1_100,
               state: 'open',
             },
+            {
+              id: 'ff149500-0000-4000-8000-000000000006',
+              type: 'mouth-cue',
+              layerId: IDS.layerChar,
+              startMs: 1_000,
+              endMs: 1_000,
+              state: 'open',
+            },
+            {
+              id: 'ff149500-0000-4000-8000-000000000007',
+              type: 'mouth-cue',
+              layerId: IDS.layerChar,
+              startMs: 900,
+              endMs: 900,
+              state: 'open',
+            },
+            {
+              id: 'ff149500-0000-4000-8000-000000000008',
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 900,
+              endMs: 1_050,
+              origin: 'manual',
+              poseId: openPoseId,
+              dialogueId: DIALOGUE_CROSSING,
+            },
           ],
         },
       ],
@@ -360,6 +386,16 @@ describe('WF-EXT B3 insert time gap', () => {
     expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000003');
     expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000004');
     expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000005');
+    const mouthCueReports = plan.unsupported.filter(
+      (item) => item.kind === 'mouth-cue',
+    );
+    expect(mouthCueReports).toHaveLength(2);
+    expect(plan.skipped).toContainEqual(
+      expect.objectContaining({
+        itemId: 'ff149500-0000-4000-8000-000000000008',
+        reasonCode: 'MOUTH_POSE_DIALOGUE_NOT_MOVED',
+      }),
+    );
 
     const applied = service.applyInsertGap(withPoseAndEvents, {
       shotId: IDS.shot,

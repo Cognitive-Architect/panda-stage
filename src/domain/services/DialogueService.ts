@@ -503,11 +503,30 @@ export class DialogueService {
       }
     }
 
-    const nextProject = this.replaceShot(project, shot.id, {
-      ...shot,
-      dialogues: nextDialogues,
-      audioClips: nextAudioClips,
-    });
+    const nextProject = this.replaceShot(
+      project,
+      shot.id,
+      {
+        ...shot,
+        dialogues: nextDialogues,
+        audioClips: nextAudioClips,
+      },
+      (() => {
+        const moved = new Map<string, number>();
+        for (const dialogueId of updatedExistingIds) {
+          const previous = shot.dialogues.find(
+            (dialogue) => dialogue.id === dialogueId,
+          );
+          const next = nextDialogues.find(
+            (dialogue) => dialogue.id === dialogueId,
+          );
+          if (previous && next && previous.startMs !== next.startMs) {
+            moved.set(dialogueId, next.startMs - previous.startMs);
+          }
+        }
+        return moved;
+      })(),
+    );
     return {
       project: nextProject,
       dialogueIds,

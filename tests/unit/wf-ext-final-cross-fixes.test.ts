@@ -138,6 +138,178 @@ describe('final cross fixes (#1494)', () => {
     expect(ProjectSchema.parse(applied.project)).toEqual(applied.project);
   });
 
+  it('preserves legal bound mouth poses across an in-place dialogue swap', () => {
+    const base = buildProject();
+    const character = base.characters[0]!;
+    const restPoseId = 'ff149700-0000-4000-8000-000000000001';
+    const openPoseId = 'ff149700-0000-4000-8000-000000000002';
+    const manualPoseId = 'ff149700-0000-4000-8000-000000000003';
+    const generatedPoseId = 'ff149700-0000-4000-8000-000000000004';
+    const generationId = 'ff149700-0000-4000-8000-000000000005';
+    const project = ProjectSchema.parse({
+      ...base,
+      assets: [
+        ...base.assets,
+        makeAudioAsset(AUDIO_A, 'a'),
+        makeAudioAsset(AUDIO_B, 'b'),
+      ],
+      characters: [
+        {
+          ...character,
+          mouthPoseSet: {
+            restPoseId,
+            driveMode: 'mouth-poses',
+            poses: [
+              {
+                id: restPoseId,
+                name: '闭嘴',
+                source: { kind: 'image', assetId: IDS.assetChar },
+                target: { kind: 'face' },
+              },
+              {
+                id: openPoseId,
+                name: '张嘴',
+                source: { kind: 'image', assetId: IDS.assetChar },
+                target: { kind: 'face' },
+              },
+            ],
+            analyzerMapping: {
+              rest: restPoseId,
+              closed: restPoseId,
+              open: openPoseId,
+              wide: openPoseId,
+              round: openPoseId,
+            },
+          },
+        },
+      ],
+      shots: [
+        {
+          ...base.shots[0]!,
+          durationMs: 4_000,
+          dialogues: [
+            {
+              id: DIALOGUE_A,
+              characterId: IDS.character,
+              voiceProfileId: IDS.voiceProfile,
+              audioClipId: CLIP_A,
+              subtitleStyleId: IDS.subtitle,
+              startMs: 0,
+              endMs: 1_000,
+              text: '第一句',
+            },
+            {
+              id: DIALOGUE_B,
+              characterId: IDS.character,
+              voiceProfileId: IDS.voiceProfile,
+              audioClipId: CLIP_B,
+              subtitleStyleId: IDS.subtitle,
+              startMs: 1_000,
+              endMs: 2_000,
+              text: '第二句',
+            },
+          ],
+          audioClips: [
+            {
+              id: CLIP_A,
+              name: 'a',
+              assetId: AUDIO_A,
+              role: 'dialogue',
+              startMs: 0,
+              endMs: 1_000,
+              offsetMs: 0,
+              volume: 1,
+            },
+            {
+              id: CLIP_B,
+              name: 'b',
+              assetId: AUDIO_B,
+              role: 'dialogue',
+              startMs: 1_000,
+              endMs: 2_000,
+              offsetMs: 0,
+              volume: 1,
+            },
+          ],
+          timelineEvents: [
+            {
+              id: manualPoseId,
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 100,
+              endMs: 400,
+              origin: 'manual',
+              poseId: restPoseId,
+              dialogueId: DIALOGUE_A,
+            },
+            {
+              id: generatedPoseId,
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 1_100,
+              endMs: 1_400,
+              origin: 'generated',
+              generationId,
+              poseId: openPoseId,
+              dialogueId: DIALOGUE_B,
+            },
+          ],
+        },
+      ],
+    });
+    const service = new AutoSubtitleAudioService();
+    const input = {
+      shotId: IDS.shot,
+      startMs: 0,
+      rows: [
+        {
+          draftRowId: 'row-b',
+          sourceLineNumber: 1,
+          text: '第二句',
+          speakerType: 'character' as const,
+          characterId: IDS.character,
+          existingDialogueId: DIALOGUE_B,
+          audioAssetId: AUDIO_B,
+          sourceStartMs: 0,
+          sourceEndMs: 1_000,
+        },
+        {
+          draftRowId: 'row-a',
+          sourceLineNumber: 2,
+          text: '第一句',
+          speakerType: 'character' as const,
+          characterId: IDS.character,
+          existingDialogueId: DIALOGUE_A,
+          audioAssetId: AUDIO_A,
+          sourceStartMs: 0,
+          sourceEndMs: 1_000,
+        },
+      ],
+    };
+    const applied = service.apply(project, input);
+    const shot = applied.project.shots[0]!;
+    expect(
+      shot.dialogues.find((dialogue) => dialogue.id === DIALOGUE_A),
+    ).toMatchObject({ startMs: 1_000, endMs: 2_000, audioClipId: CLIP_A });
+    expect(
+      shot.dialogues.find((dialogue) => dialogue.id === DIALOGUE_B),
+    ).toMatchObject({ startMs: 0, endMs: 1_000, audioClipId: CLIP_B });
+    expect(shot.timelineEvents.find((event) => event.id === manualPoseId)).toMatchObject({
+      startMs: 1_100,
+      endMs: 1_400,
+      poseId: restPoseId,
+      dialogueId: DIALOGUE_A,
+    });
+    expect(
+      shot.timelineEvents.find((event) => event.id === generatedPoseId),
+    ).toMatchObject({
+      startMs: 100,
+      endMs: 400,
+      poseId: openPoseId,
+      dialogueId: DIALOGUE_B,
+    });
+  });
+
   it('reports duplicate existing-dialogue identity at preview and recovers after the row is fixed', () => {
     const project = buildReorderProject();
     const service = new AutoSubtitleAudioService();

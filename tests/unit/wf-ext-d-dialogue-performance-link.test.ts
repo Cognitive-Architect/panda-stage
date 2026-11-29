@@ -127,6 +127,36 @@ describe('WF-EXT D dialogue -> performance session links', () => {
     expect(resolved.missingCount).toBe(0);
   });
 
+  it('merges property identities from multiple recipes on the same dialogue/layer/time', () => {
+    let project = buildLinkedProject();
+    project = new LayerMotionService().applyKeys(
+      project,
+      { shotId: IDS.shot, layerId: LAYER_ID, timeMs: 500 },
+      { 'transform.scaleX': 1.2 },
+    );
+    const store = new DialoguePerformanceLinkStore();
+    store.capture(
+      project.id,
+      [
+        row({
+          motionKeys: [
+            { timeMs: 500, properties: ['transform.offsetX'] },
+          ],
+        }),
+        row({
+          directiveId: 'perf-2',
+          motionKeys: [
+            { timeMs: 500, properties: ['transform.scaleX'] },
+          ],
+        }),
+      ],
+      project,
+    );
+    const resolved = store.resolve(project.id, project.shots[0]!, [DIALOGUE_ID]);
+    expect(resolved.blockedCount).toBe(0);
+    expect(resolved.layerMotionSpans[0]?.keyTimesMs).toEqual([500]);
+  });
+
   it('captures only recipe-owned properties when another property shares the timestamp', () => {
     let project = buildLinkedProject();
     project = new LayerMotionService().applyKeys(

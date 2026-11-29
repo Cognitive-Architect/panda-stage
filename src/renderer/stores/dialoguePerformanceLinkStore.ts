@@ -139,9 +139,9 @@ export class DialoguePerformanceLinkStore {
             }));
         for (const identity of identities) {
           const timeMs = identity.timeMs;
-          if (keys.has(timeMs)) continue;
           if (!layer) {
-            keys.set(timeMs, { properties: new Set(), values: {} });
+            const previous = keys.get(timeMs);
+            keys.set(timeMs, previous ?? { properties: new Set(), values: {} });
             continue;
           }
           const values = layerCompositeAuthoredValuesAtTime(layer, timeMs);
@@ -154,7 +154,16 @@ export class DialoguePerformanceLinkStore {
           if (identity.properties !== undefined && properties.size === 0) {
             continue;
           }
-          keys.set(timeMs, { properties, values });
+          // Multiple recipes may legitimately create different properties for
+          // the same dialogue/layer/time; merge their owned identities instead
+          // of dropping the later group.
+          const previous = keys.get(timeMs);
+          const mergedProperties = new Set(previous?.properties ?? []);
+          for (const property of properties) mergedProperties.add(property);
+          keys.set(timeMs, {
+            properties: mergedProperties,
+            values: { ...(previous?.values ?? {}), ...values },
+          });
         }
         link.motionKeysByLayer.set(row.layerId, keys);
       }

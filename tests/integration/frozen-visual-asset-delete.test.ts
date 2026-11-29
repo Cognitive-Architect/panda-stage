@@ -153,7 +153,19 @@ describe('frozen visual asset deletion protection (#1494 P1-01)', () => {
     const frozenBytes = Buffer.from('frozen visual asset bytes');
     await writeFile(frozenPath, frozenBytes);
     const frozenSha = createHash('sha256').update(frozenBytes).digest('hex');
-    const project = await buildFrozenTemplateProject(frozenSha, created.project.id);
+    const withTemplateAndSourceShot = await buildFrozenTemplateProject(
+      frozenSha,
+      created.project.id,
+    );
+    const templateId = withTemplateAndSourceShot.shotTemplates![0]!.id;
+    // Only the named template keeps the frozen basis after the source shot is
+    // removed through the formal ShotService.
+    const project = new ShotService().remove(
+      withTemplateAndSourceShot,
+      IDS.shot,
+    );
+    expect(project.shots).toEqual([]);
+    expect(project.shotTemplates).toHaveLength(1);
     await projectService.save(projectRoot, project, 1);
 
     const service = new AssetDeleteService({
@@ -180,11 +192,11 @@ describe('frozen visual asset deletion protection (#1494 P1-01)', () => {
     );
     expect(onDisk.assets.some((asset) => asset.id === FROZEN_ASSET_ID)).toBe(true);
 
-    const withoutReferences = ProjectSchema.parse({
-      ...project,
-      shots: [],
-      shotTemplates: [],
-    });
+    const withoutReferences = new ShotService().deleteShotTemplate(
+      project,
+      templateId,
+    );
+    expect(withoutReferences.shotTemplates).toEqual([]);
     await projectService.save(projectRoot, withoutReferences, 2);
     const service2 = new AssetDeleteService({
       projectService,
