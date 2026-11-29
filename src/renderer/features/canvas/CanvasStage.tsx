@@ -54,7 +54,6 @@ import {
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   calculateViewportTransform,
-  collectFlaGraphicTimelineDurationMs,
   getFlaGraphicInstanceTransformOverride,
   evaluateShotAtTime,
   listShotRuntimeImageAssets,
@@ -161,6 +160,7 @@ import {
   retainValidFlaGraphicEditDrafts,
   resolveFlaGraphicEditTarget,
 } from './flaGraphicEditScope';
+import { resolveFlaGraphicInternalTimelineContext } from './flaGraphicInternalTimelineScope';
 
 // Keep the editor backing store sharp on Windows 125%/150% scaling without
 // allowing an unbounded DPR to multiply canvas memory.
@@ -693,30 +693,26 @@ export function CanvasStage({
     );
   }, [selectedFlaGraphicTarget]);
   useEffect(() => {
-    if (flaGraphicEditActive && flaGraphicEditMode === 'definition' && selectedFlaGraphicTarget) {
-      const existingContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
-      const defaultAuthoringActive =
-        existingContext &&
-        existingContext.animationId === selectedFlaGraphicTarget.animation.id
-          ? existingContext.timelineAuthoringActive
-          : collectFlaGraphicTimelineDurationMs(
-              selectedFlaGraphicTarget.animation.structure?.timeline,
-              selectedFlaGraphicTarget.animation.structure,
-            ) > 0;
-      timelineUiStore.setFlaGraphicInternalContext({
-        layerId: selectedFlaGraphicTarget.layerId,
-        animationId: selectedFlaGraphicTarget.animation.id,
-        frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+    // Playback only suspends the interactive internal-timeline view: the
+    // resolved context keeps its internal time / authoring state while the
+    // formal shot evaluation owns the frame, and resumes on pause when the
+    // target is still the same valid Graphic definition scope.
+    timelineUiStore.setFlaGraphicInternalContext(
+      resolveFlaGraphicInternalTimelineContext({
+        target: selectedFlaGraphicTarget,
+        scope: flaGraphicEditScope,
+        cameraViewActive,
+        cameraTool,
+        playbackActive,
         selectedNodePath: selectedFlaGraphicNodePath,
-        fps: Math.max(1, selectedFlaGraphicTarget.animation.source.sourceFps || 24),
-        timelineAuthoringActive: defaultAuthoringActive,
-      });
-      return;
-    }
-    timelineUiStore.setFlaGraphicInternalContext(null);
+        existingContext: timelineUiStore.getSnapshot().flaGraphicInternalContext,
+      }),
+    );
   }, [
-    flaGraphicEditActive,
-    flaGraphicEditMode,
+    cameraTool,
+    cameraViewActive,
+    flaGraphicEditScope,
+    playbackActive,
     selectedFlaGraphicNodePath,
     selectedFlaGraphicTarget,
   ]);

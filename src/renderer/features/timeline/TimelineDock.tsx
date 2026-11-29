@@ -45,7 +45,11 @@ import {
   pxToTime,
   timeToPx,
 } from './timeGeometry';
-import { timelineUiStore, useTimelineUi } from './timelineUiStore';
+import {
+  isFlaGraphicInternalTimelineInteractive,
+  timelineUiStore,
+  useTimelineUi,
+} from './timelineUiStore';
 import { DialogueClip } from './DialogueClip';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -448,7 +452,7 @@ export function TimelineDock({
         disabled={Boolean(productPreviewOpen)}
       />
     ) : null}
-    {ui.flaGraphicInternalContext && snapshot?.project ? (
+    {!playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
       <FlaGraphicInternalTimelineBar
         context={ui.flaGraphicInternalContext}
         project={snapshot.project}
