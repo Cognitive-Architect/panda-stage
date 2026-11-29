@@ -82,6 +82,17 @@ export interface MotionKeyDragSourceIdentity {
   readonly eventId: string;
   readonly actionId: string;
   readonly loopIndex: number;
+  /**
+   * #1508 H1: the effective source mapping frozen at pointer-down. A rate, source
+   * window or loop change re-projects every Shot time, so the same captured
+   * gesture must not be re-claimed by the new mapping.
+   */
+  readonly mapping: {
+    readonly sourceStartMs: number;
+    readonly sourceEndMs: number;
+    readonly playbackRate: number;
+    readonly loop: boolean;
+  };
   /** Origin Shot projection -> exact persisted source frame time. */
   readonly sourceFrameTimesByOrigin: ReadonlyMap<number, number>;
 }

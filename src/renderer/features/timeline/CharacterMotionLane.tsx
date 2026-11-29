@@ -1395,7 +1395,8 @@ export function CharacterMotionLane({
     };
     const dragStrategy: MotionKeyDragStrategy | undefined = instanceRow ? {
       captureIdentity: ({ fromTimesMs }) => {
-        if (!instanceEdit) return null;
+        const mapping = instanceEdit?.mapping;
+        if (!instanceEdit || !mapping) return null;
         const frames = new Map<number, number>();
         for (const timeMs of fromTimesMs) {
           const ref = resolveInstanceRefAt(targetKey, timeMs);
@@ -1409,6 +1410,12 @@ export function CharacterMotionLane({
           eventId: instanceEdit.event.id,
           actionId: instanceEdit.actionId,
           loopIndex: instanceEdit.loopIndex,
+          mapping: {
+            sourceStartMs: mapping.sourceStartMs,
+            sourceEndMs: mapping.sourceEndMs,
+            playbackRate: mapping.playbackRate,
+            loop: mapping.loop,
+          },
           sourceFrameTimesByOrigin: frames,
         } satisfies MotionKeyDragSourceIdentity;
       },
@@ -1468,12 +1475,23 @@ export function CharacterMotionLane({
           // #1507 G1: a captured gesture/selection must still belong to the copy
           // displayed at the playhead, never to a re-pointed or sibling copy.
           if (!sourceIdentity) return true;
+          // #1508 H1: the gesture also depends on the effective source mapping
+          // (rate, source window, loop cycle) frozen at pointer-down. Any change
+          // re-projects Shot times, so the old gesture must be cancelled rather
+          // than re-claimed by the new mapping.
+          const mapping = instanceEdit?.mapping;
           if (!instanceEdit ||
+              !mapping ||
               sourceIdentity.shotId !== shot.id ||
               sourceIdentity.partId !== targetKey ||
               sourceIdentity.layerId !== instanceEdit.layerId ||
               sourceIdentity.eventId !== instanceEdit.event.id ||
-              sourceIdentity.actionId !== instanceEdit.actionId) {
+              sourceIdentity.actionId !== instanceEdit.actionId ||
+              sourceIdentity.loopIndex !== instanceEdit.loopIndex ||
+              sourceIdentity.mapping.sourceStartMs !== mapping.sourceStartMs ||
+              sourceIdentity.mapping.sourceEndMs !== mapping.sourceEndMs ||
+              sourceIdentity.mapping.playbackRate !== mapping.playbackRate ||
+              sourceIdentity.mapping.loop !== mapping.loop) {
             return false;
           }
           const currentFrames = new Set(
