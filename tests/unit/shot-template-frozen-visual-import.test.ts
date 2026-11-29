@@ -10,6 +10,7 @@ import {
   PROJECT_SCHEMA_VERSION,
   PROJECT_WIDTH,
   ProjectSchema,
+  scanAssetReferences,
   ShotService,
   type Project,
 } from '../../src/domain';
@@ -184,6 +185,23 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     )[0];
     expect(frozenImageAssetId).toBe(FROZEN_ASSET_ID);
     expect(frozenGraphicId).toBe(FACE_GRAPHIC_ID);
+
+    const shotReferences = scanAssetReferences(changed, FROZEN_ASSET_ID);
+    expect(
+      shotReferences.some((reference) => reference.kind === 'shot-clip-visual'),
+    ).toBe(true);
+    const templateReferences = scanAssetReferences(withTemplate, FROZEN_ASSET_ID);
+    expect(
+      templateReferences.some(
+        (reference) => reference.kind === 'shot-template-clip-visual',
+      ),
+    ).toBe(true);
+    const withoutReferences = ProjectSchema.parse({
+      ...withTemplate,
+      shots: [],
+      shotTemplates: [],
+    });
+    expect(scanAssetReferences(withoutReferences, FROZEN_ASSET_ID)).toEqual([]);
 
     const selections: ProjectResourceImportSelection[] = [
       { kind: 'shot-template', id: template.id },

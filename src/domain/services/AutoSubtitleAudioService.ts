@@ -239,7 +239,8 @@ export type DialogueAudioScheduleBlockerCode =
   | 'AUDIO_ASSET_NOT_READY'
   | 'SOURCE_RANGE_INVALID'
   | 'TIME_OVERFLOW'
-  | 'DIALOGUE_OVERLAP';
+  | 'DIALOGUE_OVERLAP'
+  | 'DUPLICATE_DIALOGUE_IDENTITY';
 
 export interface DialogueAudioScheduleBlocker {
   readonly code: DialogueAudioScheduleBlockerCode;
@@ -904,6 +905,24 @@ export class AutoSubtitleAudioService {
         .map((row) => row.existingDialogueId)
         .filter((id): id is string => id !== undefined),
     );
+    const identityOwners = new Map<string, DialogueAudioScheduleRowInput>();
+    for (const row of input.rows) {
+      const dialogueId = row.existingDialogueId;
+      if (dialogueId === undefined) continue;
+      if (!identityOwners.has(dialogueId)) {
+        identityOwners.set(dialogueId, row);
+        continue;
+      }
+      blockers.push({
+        code: 'DUPLICATE_DIALOGUE_IDENTITY',
+        message:
+          `第 ${row.sourceLineNumber} 行与第 ${identityOwners.get(dialogueId)!.sourceLineNumber} 行` +
+          '指向同一条已有对白，请为其中一行解除或更换身份。',
+        draftRowId: row.draftRowId,
+        sourceLineNumber: row.sourceLineNumber,
+        conflictDialogueId: dialogueId,
+      });
+    }
     const existingTimedDialogues = shot.dialogues.filter(
       (dialogue) =>
         dialogue.endMs > dialogue.startMs &&

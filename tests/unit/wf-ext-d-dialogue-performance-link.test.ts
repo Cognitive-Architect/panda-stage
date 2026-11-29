@@ -127,6 +127,29 @@ describe('WF-EXT D dialogue -> performance session links', () => {
     expect(resolved.missingCount).toBe(0);
   });
 
+  it('captures only recipe-owned properties when another property shares the timestamp', () => {
+    let project = buildLinkedProject();
+    project = new LayerMotionService().applyKeys(
+      project,
+      { shotId: IDS.shot, layerId: LAYER_ID, timeMs: 500 },
+      { 'transform.scaleX': 1.2 },
+    );
+    const store = new DialoguePerformanceLinkStore();
+    store.capture(
+      project.id,
+      [
+        row({
+          motionKeys: [
+            { timeMs: 500, properties: ['transform.offsetX'] },
+          ],
+        }),
+      ],
+      project,
+    );
+    const resolved = store.resolve(project.id, project.shots[0]!, [DIALOGUE_ID]);
+    expect(resolved.blockedCount).toBe(1);
+  });
+
   it('drops references that were edited/deleted instead of guessing nearby content', () => {
     const project = buildLinkedProject();
     const store = new DialoguePerformanceLinkStore();

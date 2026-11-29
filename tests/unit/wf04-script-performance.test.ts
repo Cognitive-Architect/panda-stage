@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  LayerMotionService,
   ProjectSchema,
   applyScriptPerformancePlan,
   createDraftRowIdGenerator,
@@ -149,6 +150,38 @@ const MOTION_RECIPE_SCRIPT = [
 ].join('\n');
 
 describe('WF-04 shared script & performance planner and applier', () => {
+  it('claims per-property recipe artifacts created at an already-keyed timestamp', () => {
+    let project = buildMotionRecipeProject();
+    project = ProjectSchema.parse({
+      ...project,
+      shots: project.shots.map((shot) => ({
+        ...shot,
+        layers: shot.layers.map((layer) =>
+          layer.id === IDS.layerChar
+            ? { ...layer, cameraSpace: 'screen' as const }
+            : layer,
+        ),
+      })),
+    });
+    project = new LayerMotionService().applyKeys(
+      project,
+      { shotId: IDS.shot, layerId: IDS.layerChar, timeMs: 0 },
+      { 'transform.scaleX': 1.5 },
+    );
+    const plan = planScriptPerformance(project, MOTION_RECIPE_SCRIPT, {
+      extendShotForPerformance: true,
+    });
+    const row = plan.performances.find(
+      (performance) => performance.status === 'ready',
+    )!;
+    expect(row).toBeDefined();
+    expect(row.motionKeyTimes).toContain(0);
+    const identity = row.motionKeys?.find((entry) => entry.timeMs === 0);
+    expect(identity).toBeDefined();
+    expect(identity!.properties).toContain('transform.offsetX');
+    expect(identity!.properties).not.toContain('transform.scaleX');
+  });
+
   it('extends a 1500ms shot only to a 48-frame recipe motion end and persists the same preview keys', () => {
     const project = buildMotionRecipeProject();
     const script = MOTION_RECIPE_SCRIPT;

@@ -1,5 +1,6 @@
 import { resolveCharacterPartVisualSource } from '../models/character';
 import type { Project } from '../models/project';
+import type { ProjectAnimationDefinition } from '../models/animation';
 import { reconstructFlaGraphicStructure } from '../models/flaGraphicStructure';
 import { findTalkingAnimation, listTalkingAnimationImageIds, resolveCharacterFaceSource, resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 
@@ -12,8 +13,10 @@ export type AssetReferenceKind =
   | 'character-mouth'
   | 'shot-background'
   | 'shot-layer'
+  | 'shot-clip-visual'
   | 'shot-template-background'
   | 'shot-template-layer'
+  | 'shot-template-clip-visual'
   | 'shot-template-audio'
   | 'audio-clip'
   | 'dialogue-audio'
@@ -62,6 +65,19 @@ function dialoguePreview(text: string): string {
     : `${normalized.slice(0, 159)}…`;
 }
 
+function structureUsesAsset(
+  structure: NonNullable<Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>['structure']>,
+  assetId: string,
+): boolean {
+  return structure.frames.some((frame) =>
+    reconstructFlaGraphicStructure(structure, frame.ordinal).some(
+      ({ node }) =>
+        (node.type === 'bitmap' && node.assetId === assetId) ||
+        (node.type === 'opaque' && node.fallbackAssetId === assetId),
+    ),
+  );
+}
+
 export function scanAssetReferences(
   project: Project,
   assetId: string,
@@ -70,10 +86,7 @@ export function scanAssetReferences(
 
   project.animations.forEach((animation, animationIndex) => {
     if ('kind' in animation && animation.kind === 'fla-graphic' && animation.structure &&
-        reconstructFlaGraphicStructure(animation.structure).some(({ node }) =>
-          (node.type === 'bitmap' && node.assetId === assetId) ||
-          (node.type === 'opaque' && node.fallbackAssetId === assetId),
-        )) {
+        structureUsesAsset(animation.structure, assetId)) {
       references.push({
         kind: 'animation-structure',
         path: `animations[${animationIndex}].structure`,
@@ -256,6 +269,23 @@ export function scanAssetReferences(
         });
       });
     });
+    shot.layers.forEach((layer, layerIndex) => {
+      if (layer.animationClip?.version !== 1) return;
+      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+        if (
+          basis.visualSource.kind === 'image' &&
+          basis.visualSource.assetId === assetId
+        ) {
+          references.push({
+            kind: 'shot-clip-visual',
+            path:
+              `shots[${shotIndex}].layers[${layerIndex}].animationClip` +
+              `.targetBases[${basisIndex}].visualSource.assetId`,
+            label: `镜头“${shot.name}”的冻结动画视觉“${layer.name}”`,
+          });
+        }
+      });
+    });
   });
 
   project.shotTemplates?.forEach((template, templateIndex) => {
@@ -292,6 +322,23 @@ export function scanAssetReferences(
         kind: 'shot-template-audio',
         path: `shotTemplates[${templateIndex}].snapshot.audioClips[${clipIndex}].assetId`,
         label: `镜头模板“${template.name}”的音频片段“${clip.name}”`,
+      });
+    });
+    snapshot.layers.forEach((layer, layerIndex) => {
+      if (layer.animationClip?.version !== 1) return;
+      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+        if (
+          basis.visualSource.kind === 'image' &&
+          basis.visualSource.assetId === assetId
+        ) {
+          references.push({
+            kind: 'shot-template-clip-visual',
+            path:
+              `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]` +
+              `.animationClip.targetBases[${basisIndex}].visualSource.assetId`,
+            label: `镜头模板“${template.name}”的冻结动画视觉“${layer.name}”`,
+          });
+        }
       });
     });
   });

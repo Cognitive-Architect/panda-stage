@@ -225,4 +225,174 @@ describe('WF-EXT B3 insert time gap', () => {
       layerIds: [LAYER_ID],
     })).toBe(project);
   });
+
+  it('reports unsupported manual mouth poses, mouth cues and character clip keys', () => {
+    const service = new TimelineEventBatchService();
+    const project = buildGapProject(5_000);
+    const shot = project.shots[0]!;
+    const restPoseId = 'ff149500-0000-4000-8000-000000000001';
+    const openPoseId = 'ff149500-0000-4000-8000-000000000002';
+    const character = project.characters[0]!;
+    const withPoseAndEvents = ProjectSchema.parse({
+      ...project,
+      characters: [
+        {
+          ...character,
+          mouthPoseSet: {
+            restPoseId,
+            driveMode: 'mouth-poses',
+            poses: [
+              {
+                id: restPoseId,
+                name: '闭嘴',
+                source: { kind: 'image', assetId: IDS.assetChar },
+                target: { kind: 'face' },
+              },
+              {
+                id: openPoseId,
+                name: '张嘴',
+                source: { kind: 'image', assetId: IDS.assetChar },
+                target: { kind: 'face' },
+              },
+            ],
+            analyzerMapping: {
+              rest: restPoseId,
+              closed: restPoseId,
+              open: openPoseId,
+              wide: openPoseId,
+              round: openPoseId,
+            },
+          },
+        },
+      ],
+      shots: [
+        {
+          ...shot,
+          layers: shot.layers.map((layer) =>
+            layer.id === IDS.layerChar
+              ? {
+                  ...layer,
+                  animationClip: {
+                    version: 3,
+                    targetBases: [
+                      {
+                        target: {
+                          kind: 'character-node',
+                          layerId: IDS.layerChar,
+                          nodeId: 'root',
+                        },
+                        baseTransform: {
+                          x: layer.x,
+                          y: layer.y,
+                          scaleX: layer.scaleX,
+                          scaleY: layer.scaleY,
+                          rotationDeg: layer.rotationDeg,
+                        },
+                        pivot: { space: 'target-local', x: 0, y: 0 },
+                      },
+                    ],
+                    tracks: [
+                      {
+                        target: {
+                          kind: 'character-node',
+                          layerId: IDS.layerChar,
+                          nodeId: 'root',
+                        },
+                        property: 'transform.offsetX',
+                        keys: [
+                          { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+                          { timeMs: 1_500, value: 12, interpolationToNext: 'linear' },
+                        ],
+                      },
+                    ],
+                  },
+                }
+              : layer,
+          ),
+          timelineEvents: [
+            ...shot.timelineEvents,
+            {
+              id: 'ff149500-0000-4000-8000-000000000003',
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 1_150,
+              endMs: 1_250,
+              origin: 'manual',
+              poseId: restPoseId,
+            },
+            {
+              id: 'ff149500-0000-4000-8000-000000000004',
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 1_200,
+              endMs: 1_300,
+              origin: 'manual',
+              poseId: openPoseId,
+              dialogueId: DIALOGUE_AFTER,
+            },
+            {
+              id: 'ff149500-0000-4000-8000-000000000005',
+              type: 'mouth-cue',
+              layerId: IDS.layerChar,
+              startMs: 1_100,
+              endMs: 1_100,
+              state: 'open',
+            },
+          ],
+        },
+      ],
+    });
+    const plan = service.planInsertGap(withPoseAndEvents, {
+      shotId: IDS.shot,
+      atMs: 1_000,
+      durationMs: 500,
+      layerIds: [LAYER_ID, IDS.layerChar],
+    });
+    expect(plan.unsupported.map((item) => item.kind)).toEqual(
+      expect.arrayContaining(['manual-mouth-pose', 'mouth-cue', 'character-clip-key']),
+    );
+    expect(plan.skipped).toContainEqual(
+      expect.objectContaining({
+        itemId: 'ff149500-0000-4000-8000-000000000004',
+        reasonCode: 'MOUTH_POSE_BOUND_TO_DIALOGUE',
+      }),
+    );
+    expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000003');
+    expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000004');
+    expect(plan.eventIds).not.toContain('ff149500-0000-4000-8000-000000000005');
+
+    const applied = service.applyInsertGap(withPoseAndEvents, {
+      shotId: IDS.shot,
+      atMs: 1_000,
+      durationMs: 500,
+      layerIds: [LAYER_ID, IDS.layerChar],
+    });
+    const appliedShot = applied.shots[0]!;
+    expect(
+      appliedShot.timelineEvents.find(
+        (event) => event.id === 'ff149500-0000-4000-8000-000000000003',
+      ),
+    ).toMatchObject({ startMs: 1_150 });
+    expect(
+      appliedShot.timelineEvents.find(
+        (event) => event.id === 'ff149500-0000-4000-8000-000000000005',
+      ),
+    ).toMatchObject({ startMs: 1_100 });
+    expect(
+      appliedShot.timelineEvents.find(
+        (event) => event.id === 'ff149500-0000-4000-8000-000000000004',
+      ),
+    ).toMatchObject({ startMs: 1_700 });
+    const characterLayer = appliedShot.layers.find(
+      (layer) => layer.id === IDS.layerChar,
+    )!;
+    const clip = characterLayer.animationClip as Extract<
+      NonNullable<typeof characterLayer.animationClip>,
+      { version: 3 }
+    >;
+    expect(clip.tracks[0]!.keys[1]!.timeMs).toBe(1_500);
+    expect(
+      appliedShot.dialogues.find((dialogue) => dialogue.id === DIALOGUE_AFTER),
+    ).toMatchObject({ startMs: 1_700 });
+  });
 });

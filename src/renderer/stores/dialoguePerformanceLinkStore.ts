@@ -124,24 +124,37 @@ export class DialoguePerformanceLinkStore {
         invalidatedKeyCount: 0,
       };
       for (const eventId of row.eventIds) link.eventIds.add(eventId);
-      if (row.layerId && row.motionKeyTimes?.length) {
+      if (row.layerId && (row.motionKeys?.length || row.motionKeyTimes?.length)) {
         const keys =
           link.motionKeysByLayer.get(row.layerId) ??
           new Map<number, LinkedKeyIdentity>();
         const layer = project?.shots
           .find((shot) => shot.id === row.shotId)
           ?.layers.find((candidate) => candidate.id === row.layerId);
-        for (const timeMs of row.motionKeyTimes) {
+        const identities = row.motionKeys?.length
+          ? row.motionKeys
+          : (row.motionKeyTimes ?? []).map((timeMs) => ({
+              timeMs,
+              properties: undefined,
+            }));
+        for (const identity of identities) {
+          const timeMs = identity.timeMs;
           if (keys.has(timeMs)) continue;
           if (!layer) {
             keys.set(timeMs, { properties: new Set(), values: {} });
             continue;
           }
           const values = layerCompositeAuthoredValuesAtTime(layer, timeMs);
-          keys.set(timeMs, {
-            properties: new Set(Object.keys(values)),
-            values,
-          });
+          const properties =
+            identity.properties === undefined
+              ? new Set(Object.keys(values))
+              : new Set(
+                  identity.properties.filter((property) => property in values),
+                );
+          if (identity.properties !== undefined && properties.size === 0) {
+            continue;
+          }
+          keys.set(timeMs, { properties, values });
         }
         link.motionKeysByLayer.set(row.layerId, keys);
       }

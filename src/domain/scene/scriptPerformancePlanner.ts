@@ -35,7 +35,7 @@ import {
 } from '../camera-motion-presets';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
 import { DialogueService } from '../services/DialogueService';
-import { layerCompositeKeyTimes } from '../services/LayerMotionService';
+import { layerCompositeKeyPropertiesAtTime, layerCompositeKeyTimes } from '../services/LayerMotionService';
 import { ShotService } from '../services/ShotService';
 import { frameDurationMs, snapToFrame } from '../timeline/frame-grid';
 import { userMotionPresetRange } from '../user-motion-presets';
@@ -175,6 +175,11 @@ export interface PlannedPerformanceRow {
   readonly cameraPreset?: string;
   /** Real root-motion key times written by a recipe motion step. */
   readonly motionKeyTimes?: readonly number[];
+  /** Per-property identities actually created at those times. */
+  readonly motionKeys?: readonly {
+    readonly timeMs: number;
+    readonly properties: readonly string[];
+  }[];
   readonly issueCode: PlannedPerformanceIssueCode | null;
   readonly issueMessage: string | null;
 }
@@ -1352,17 +1357,25 @@ export function planScriptPerformance(
           .map((e) => e.id);
         const beforeLayer = beforeShot.layers.find((entry) => entry.id === layerId);
         const afterLayer = afterShot.layers.find((entry) => entry.id === layerId);
-        const beforeKeyTimes = new Set(
-          beforeLayer ? layerCompositeKeyTimes(beforeLayer) : [],
-        );
-        const motionKeyTimes = afterLayer
-          ? layerCompositeKeyTimes(afterLayer).filter(
-              (timeMs) =>
-                !beforeKeyTimes.has(timeMs) &&
-                timeMs >= rangeStartMs &&
-                timeMs <= endMs,
-            )
+        // Real per-property artifacts: a property key created at a timestamp
+        // that already owned another property must still be claimed.
+        const motionKeys = afterLayer
+          ? layerCompositeKeyTimes(afterLayer)
+              .filter((timeMs) => timeMs >= rangeStartMs && timeMs <= endMs)
+              .flatMap((timeMs) => {
+                const beforeProperties = new Set(
+                  beforeLayer
+                    ? layerCompositeKeyPropertiesAtTime(beforeLayer, timeMs)
+                    : [],
+                );
+                const properties = layerCompositeKeyPropertiesAtTime(
+                  afterLayer,
+                  timeMs,
+                ).filter((property) => !beforeProperties.has(property));
+                return properties.length > 0 ? [{ timeMs, properties }] : [];
+              })
           : [];
+        const motionKeyTimes = motionKeys.map((entry) => entry.timeMs);
         plannedPerformances.push({
           directiveId: directive.directiveId,
           blockIndex: directive.blockIndex,
@@ -1385,6 +1398,7 @@ export function planScriptPerformance(
           status: 'ready',
           eventIds: createdIds,
           ...(motionKeyTimes.length > 0 ? { motionKeyTimes } : {}),
+          ...(motionKeys.length > 0 ? { motionKeys } : {}),
           issueCode: null,
           issueMessage: null,
         });

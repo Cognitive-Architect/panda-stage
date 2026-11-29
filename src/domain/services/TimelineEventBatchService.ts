@@ -344,7 +344,10 @@ export interface InsertGapUnsupportedEntry {
     | 'camera-override'
     | 'depth-key'
     | 'parent-key'
-    | 'graphic-frame';
+    | 'graphic-frame'
+    | 'manual-mouth-pose'
+    | 'mouth-cue'
+    | 'character-clip-key';
   readonly layerId?: string;
   readonly label: string;
   readonly reason: string;
@@ -1376,7 +1379,38 @@ export class TimelineEventBatchService {
       const layer = layersById.get(event.layerId);
       const layerName = layer?.name ?? '该对象';
       const typeLabel = ANY_EVENT_TYPE_LABEL[event.type];
-      if (event.type === 'mouth-pose' || event.type === 'mouth-cue') continue;
+      if (event.type === 'mouth-pose') {
+        if (event.endMs <= atMs) continue;
+        if (event.dialogueId !== undefined) {
+          skipped.push({
+            itemId: event.id,
+            kind: 'timeline-event',
+            layerId: event.layerId,
+            layerName,
+            label: `${layerName} · ${typeLabel}`,
+            reasonCode: 'MOUTH_POSE_BOUND_TO_DIALOGUE',
+            reason: `「${layerName}」的${typeLabel}跟随对白，由对白移动处理，本次插入未重复计入。`,
+          });
+        } else {
+          unsupported.push({
+            kind: 'manual-mouth-pose',
+            layerId: event.layerId,
+            label: `${layerName} · ${typeLabel}`,
+            reason: `「${layerName}」的独立手动口型不受对白移动驱动，尚未纳入 Spacer，已保留原位。`,
+          });
+        }
+        continue;
+      }
+      if (event.type === 'mouth-cue') {
+        if (event.endMs <= atMs) continue;
+        unsupported.push({
+          kind: 'mouth-cue',
+          layerId: event.layerId,
+          label: `${layerName} · ${typeLabel}`,
+          reason: `「${layerName}」的口型提示尚未纳入 Spacer，已保留原位。`,
+        });
+        continue;
+      }
       if (event.type === 'graphic-frame') {
         if (event.startMs >= atMs) {
           unsupported.push({
@@ -1469,6 +1503,22 @@ export class TimelineEventBatchService {
           layerId: layer.id,
           label: `${layer.name} · 父级交接`,
           reason: `「${layer.name}」的父级交接尚未纳入 Spacer，已保留原位。`,
+        });
+      }
+      const nonRootClipTimes =
+        layer.animationClip && layer.animationClip.version !== 2
+          ? layer.animationClip.tracks.flatMap((track) =>
+              track.keys
+                .map((key) => key.timeMs)
+                .filter((timeMs) => timeMs > 0 && timeMs >= atMs),
+            )
+          : [];
+      if (nonRootClipTimes.length > 0) {
+        unsupported.push({
+          kind: 'character-clip-key',
+          layerId: layer.id,
+          label: `${layer.name} · 分件动画键`,
+          reason: `「${layer.name}」的分件动画键不属于根运动，尚未纳入 Spacer，已保留原位。`,
         });
       }
     }

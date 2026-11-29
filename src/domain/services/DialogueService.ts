@@ -358,6 +358,20 @@ export class DialogueService {
     const dialogueIds: string[] = [];
     const audioClipIds: string[] = [];
     const updatedExistingIds = new Set<string>();
+    // Rows in this batch may legitimately swap/reorder their own old ranges;
+    // every batch-owned placeholder is excluded from overlap until it is the
+    // row currently being written.
+    const batchOwnedIds = new Set(
+      input.lines.flatMap((line) =>
+        line.existingDialogueId !== undefined ? [line.existingDialogueId] : [],
+      ),
+    );
+    const overlapCandidates = (): Dialogue[] =>
+      nextDialogues.filter(
+        (candidate) =>
+          !batchOwnedIds.has(candidate.id) ||
+          updatedExistingIds.has(candidate.id),
+      );
 
     for (const line of input.lines) {
       const text = this.validText(line.text);
@@ -406,7 +420,9 @@ export class DialogueService {
         updatedExistingIds.add(line.existingDialogueId);
         const existing = nextDialogues[existingIndex]!;
         this.assertNoOverlap(
-          nextDialogues.filter((candidate) => candidate.id !== existing.id),
+          overlapCandidates().filter(
+            (candidate) => candidate.id !== existing.id,
+          ),
           { startMs, endMs },
         );
 
@@ -457,7 +473,7 @@ export class DialogueService {
         dialogueIds.push(existing.id);
         audioClipIds.push(clipId);
       } else {
-        this.assertNoOverlap(nextDialogues, { startMs, endMs });
+        this.assertNoOverlap(overlapCandidates(), { startMs, endMs });
         const speaker = this.resolveNewSpeaker(project, line);
         const dialogueId = this.nextId(usedIds);
         const clipId = this.nextId(usedIds);

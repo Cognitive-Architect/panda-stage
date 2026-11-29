@@ -663,6 +663,46 @@ export function validateProjectReferences(
       }
     });
 
+    // Frozen Clip v1 visual sources stay valid for the life of the shot/template;
+    // they are real references even after the Character definition changes.
+    shot.layers.forEach((layer, layerIndex) => {
+      if (layer.animationClip?.version !== 1) return;
+      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+        const path = [
+          ...pathPrefix,
+          'layers',
+          layerIndex,
+          'animationClip',
+          'targetBases',
+          basisIndex,
+          'visualSource',
+        ];
+        if (basis.visualSource.kind === 'image') {
+          const asset = assets.get(basis.visualSource.assetId);
+          if (!asset || asset.kind !== 'image') {
+            addIssue(
+              context,
+              [...path, 'assetId'],
+              `Frozen animation visual references unknown or non-image asset: ${basis.visualSource.assetId}`,
+            );
+          }
+          return;
+        }
+        const definition = animations.get(basis.visualSource.animationId);
+        if (
+          !definition ||
+          !isFlaGraphicDefinition(definition) ||
+          !definition.structure
+        ) {
+          addIssue(
+            context,
+            [...path, 'animationId'],
+            `Frozen animation visual references unknown or non-FLA Graphic definition: ${basis.visualSource.animationId}`,
+          );
+        }
+      });
+    });
+
     shot.audioClips.forEach((clip, clipIndex) => {
       const asset = assets.get(clip.assetId);
       if (!asset || asset.kind !== 'audio') {
