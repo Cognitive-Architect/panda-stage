@@ -2,7 +2,7 @@
 // the existing expression and mouth workflows without extra project writes.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-character.cjs
-/* global document */
+/* global document, window */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -127,7 +127,6 @@ async function run() {
     return Boolean(button);
   });
   await waitFor(() => Boolean(document.querySelector('[data-testid^="expression-apply-"]')), 'expression edit form');
-  const renamed = 'R06 Expression Renamed';
   const typed = await js(() => {
     const input = document.querySelector('[data-testid^="expression-name-"]');
     if (!input) return false;
