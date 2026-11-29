@@ -1271,6 +1271,6 @@
     "runIn": "local",
     "owner": "stage",
     "supersedes": null,
-    "notes": "Real headless-Chromium Canvas 2D pixel probe for the issue #1472 F1 pin-warp painter: strict rest equals the plain image, translated/curved poses keep authored alpha at interior seams (single-write coverage), seeded artwork edges show no fringe/crack/erase, and 50% alpha composited over an opaque layer matches once. Transpiles the production painter module; not a Windows Electron or OWNER acceptance run."
+    "notes": "Real headless-Chromium Canvas 2D pixel probe for the issue #1472 F1 pin-warp painter: strict rest equals the plain image, translated/curved poses keep authored alpha at interior seams (single-write coverage), seeded artwork edges show no fringe/crack/erase, and 50% alpha composited over an opaque layer matches once. Extended for issue #1479 G1: folded poses (top-middle pin down 40/60/80/100/120 px) report flipped-triangle counts and require the genuinely overlapping interior to keep the authored alpha instead of additively saturating to 255, flipped triangles to stay painted, the documented fold seam band to stay local, and releasing the fold to recover the ordinary image draw. Transpiles the production painter module; not a Windows Electron or OWNER acceptance run."
   }]
 }

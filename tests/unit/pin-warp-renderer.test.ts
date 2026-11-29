@@ -11,6 +11,7 @@ import {
 } from '../../src/domain';
 import {
   drawPinWarpImage,
+  isFoldedPinWarpMesh,
   isRestPinWarpMesh,
   pinWarpMeshDrawBounds,
   resolvePinWarpDrawBounds,
@@ -62,6 +63,28 @@ function expandedMesh(): EvaluatedPinWarpMesh {
     rect: IMAGE_RECT,
   });
   if (result.status !== 'valid') throw new Error('expected a valid expanded mesh');
+  return result.mesh;
+}
+
+/**
+ * Folded mesh (#1479 G1): the top-middle pin is dragged far down, which inverts
+ * destination triangles, so genuinely overlapping triangles exist.
+ */
+function foldedMesh(): EvaluatedPinWarpMesh {
+  const restPins = seedPinWarpPoints(IMAGE_RECT);
+  const pins = restPins.map((pin, index) =>
+    index === 1 ? { x: pin.x, y: pin.y + 600 } : pin,
+  );
+  const result = evaluatePinWarpMesh({
+    restPins,
+    pins,
+    mesh: { columns: 3, rows: 2 },
+    rect: IMAGE_RECT,
+  });
+  if (result.status !== 'valid') throw new Error('expected a valid folded mesh');
+  if (result.mesh.flippedTriangleCount === 0) {
+    throw new Error('expected the fixture to fold the mesh');
+  }
   return result.mesh;
 }
 
@@ -424,6 +447,76 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     expect(surface.draws).toHaveLength(flipped.triangles.length);
     expect(surface.transforms.every((values) => values.every(Number.isFinite))).toBe(true);
     expect(target.draws).toHaveLength(1);
+  });
+
+  it('detects a folded mesh from the existing flipped-triangle diagnostic', () => {
+    // #1479 G1: the fold trigger is the evaluator's flippedTriangleCount, i.e.
+    // the same evaluated mesh data every backend shares; no session flag.
+    expect(isFoldedPinWarpMesh(restMesh())).toBe(false);
+    expect(isFoldedPinWarpMesh(deformedMesh())).toBe(false);
+    expect(isFoldedPinWarpMesh(expandedMesh())).toBe(false);
+    const folded = foldedMesh();
+    expect(folded.flippedTriangleCount).toBeGreaterThan(0);
+    expect(isFoldedPinWarpMesh(folded)).toBe(true);
+    // A non-finite diagnostic never selects the fold composition.
+    expect(
+      isFoldedPinWarpMesh({ ...folded, flippedTriangleCount: Number.NaN }),
+    ).toBe(false);
+  });
+
+  it('composes a folded mesh with non-additive copy writes so alpha cannot accumulate', () => {
+    const mesh = foldedMesh();
+    const { target, factory } = drawWarped(mesh);
+    const surface = factory.surfaces[0]!.context;
+    const originX = target.draws[0]!.args[0]!;
+    const originY = target.draws[0]!.args[1]!;
+
+    // Every triangle (flipped ones included) is still painted, but each write is
+    // a 'copy' that replaces the scratch pixel instead of adding coverage.
+    expect(surface.draws).toHaveLength(mesh.triangles.length);
+    expect(surface.draws.every((draw) => draw.compositeOperation === 'copy')).toBe(true);
+    expect(surface.transforms.every((values) => values.every(Number.isFinite))).toBe(true);
+    // Fold mode keeps the historical seam guard band (expanded clips) because
+    // 'copy' cannot rely on complementary coverage.
+    mesh.triangles.forEach((triangle, triangleIndex) => {
+      const clip = surface.clippedTriangles[triangleIndex]!;
+      triangle.forEach((vertexIndex, corner) => {
+        const vertex = mesh.vertices[vertexIndex]!;
+        const deltaX = clip[corner * 2]! - (vertex.x - originX);
+        const deltaY = clip[corner * 2 + 1]! - (vertex.y - originY);
+        expect(Math.hypot(deltaX, deltaY)).toBeCloseTo(mesh.seamOverlap, 6);
+      });
+    });
+    // One final source-over blit: layer opacity/blend apply once and lower
+    // layers are never erased.
+    expect(target.draws).toHaveLength(1);
+    expect(target.draws[0]!.compositeOperation).toBe('source-over');
+    expect(target.clips).toBe(0);
+
+    // Find destination pixels fully covered by several overlapping triangles.
+    const bounds = pinWarpMeshDrawBounds(mesh);
+    const overlapPoints: PinWarpPoint[] = [];
+    for (let y = bounds.y + 2; y < bounds.y + bounds.height - 2; y += 4) {
+      for (let x = bounds.x + 2; x < bounds.x + bounds.width - 2; x += 4) {
+        const point = scratchPoint({ x, y }, { x: originX, y: originY }, 1, 1);
+        if (totalCoverage(surface.draws, point) >= 2 - 1e-9) {
+          overlapPoints.push(point);
+        }
+      }
+    }
+    expect(overlapPoints.length).toBeGreaterThan(20);
+    for (const point of overlapPoints) {
+      // 'copy' never accumulates: at most the authored alpha once.
+      expect(simulateAlpha(surface.draws, point, 0.5)).toBeLessThanOrEqual(0.5 + 1e-9);
+      // The normal additive composition would have saturated this pixel to
+      // opaque, which is the #1479 G1 defect.
+      const additiveAlpha = simulateAlpha(
+        surface.draws.map((draw) => ({ ...draw, compositeOperation: 'lighter' as const })),
+        point,
+        0.5,
+      );
+      expect(additiveAlpha).toBeGreaterThan(0.5 + 0.1);
+    }
   });
 
   it('never paints NaN geometry (an unusable mesh draws nothing)', () => {

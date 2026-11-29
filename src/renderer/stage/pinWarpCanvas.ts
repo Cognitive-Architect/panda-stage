@@ -51,17 +51,25 @@ import type {
  * final 1:1 blit copies antialiased artwork edges verbatim instead of resampling
  * them at a half-pixel offset.
  *
- * Flipped triangles are still painted with their mirrored affine; only a
- * genuinely self-overlapping (folded) mesh makes additive coverage clamp, which
- * can render an otherwise semi-transparent overlap opaque.
- *
+ * Flipped triangles are still painted with their mirrored affine. A genuinely
+ * self-overlapping (folded) mesh — detected with the evaluator's existing
+ * `flippedTriangleCount` diagnostic — would let additive coverage accumulate the
+ * authored alpha a second time in the overlap, so a 50% artwork would saturate
+ * to opaque. Folded meshes are therefore flattened into the same scratch with
+ * per-triangle `'copy'` writes and the historical `seamOverlap` clip guard band
+ * instead: `'copy'` is not additive, so the last triangle that covers a pixel
+ * owns it at the authored alpha and flipped triangles are still painted. The
+ * documented fold-mode degradation is that the owning clip's antialiased seam
+ * pixels can lose some coverage, i.e. a slightly lighter seam line inside the
+ * folded draw. Releasing the fold automatically returns to the exact-tiling
+ * `'lighter'` path because the trigger is the evaluated mesh, not a session flag.
  * A rest/identity mesh (destination vertices equal the source UVs translated by
  * the mesh rect) is drawn as one unclipped `drawImage` and is also routed to the
  * ordinary image node by `resolvePinWarpDrawPlan`, so rest pixels equal the plain
  * bitmap exactly. If the host cannot create a scratch surface the painter falls
  * back to the historical direct per-triangle `source-over` path instead of
  * dropping the Layer; that degraded path still uses the small `seamOverlap` clip
- * expansion but blends semi-transparent seams twice.
+ * expansion but blends semi-transparent seams twice (folded or not).
  */
 
 /** The minimal Canvas 2D surface used here; Konva's native wrapped context and a native `CanvasRenderingContext2D` both satisfy it. */
@@ -179,6 +187,22 @@ export function isRestPinWarpMesh(mesh: EvaluatedPinWarpMesh): boolean {
     if (Math.abs(vertex.y - (uv.y + originY)) > REST_MESH_EPSILON) return false;
   }
   return true;
+}
+
+/**
+ * True when the evaluated mesh folds: at least one triangle is orientation
+ * inverted relative to its rest orientation (#1479 G1). An inverted triangle
+ * means the piecewise-affine map is no longer a tiling, so destination triangles
+ * genuinely overlap and the additive-coverage scratch pass would add the
+ * authored alpha a second time (a 50% artwork saturates to opaque). This is the
+ * existing evaluator diagnostic; no extra overlap geometry is computed. Measured
+ * on the ticket baseline (100x100 image, default 4x3 mesh, rest pins, top-middle
+ * pin dragged down): the mesh keeps tiling at 40/60 px and the first flipped
+ * triangles, genuine destination overlap and additive alpha saturation all
+ * appear together at 80 px (2 flips), 100 px and 120 px (4 flips).
+ */
+export function isFoldedPinWarpMesh(mesh: EvaluatedPinWarpMesh): boolean {
+  return Number.isFinite(mesh.flippedTriangleCount) && mesh.flippedTriangleCount > 0;
 }
 
 /**
@@ -338,9 +362,9 @@ function contextDeviceTransform(context: PinWarpCanvas2D): DeviceTransform {
  * antialiased clip coverages in a seam pixel are complementary and add up to one
  * full pixel. Adding the triangle writes therefore accumulates exactly one
  * authored alpha instead of letting a partially covered later clip overwrite an
- * already-correct pixel (which is what `'copy'` does). `clipExpansion` is only
- * used by the historical direct fallback, which still relies on the expanded
- * source-over clips because it cannot accumulate coverage additively.
+ * already-correct pixel (which is what `'copy'` does). `clipExpansion` is used by
+ * the historical direct fallback and by the folded-mesh scratch pass above, which
+ * rely on expanded clips because they cannot accumulate coverage additively.
  */
 function drawMeshTriangles(
   context: PinWarpCanvas2D,
@@ -391,9 +415,11 @@ function drawMeshTriangles(
 /**
  * Draws one evaluated pin-warp mesh. A rest mesh is one plain `drawImage`; a
  * deformed mesh is flattened into a device-aligned transparent scratch surface
- * with additive per-triangle coverage writes and then blitted to the target
- * exactly once, so no destination pixel blends twice. Degenerate/NaN affine
- * triangles are skipped instead of painted.
+ * and then blitted to the target exactly once, so no destination pixel blends
+ * twice. A tiling (non-folded) mesh uses additive per-triangle coverage writes; a
+ * folded mesh uses non-additive `'copy'` writes so its genuinely overlapping
+ * triangles cannot accumulate the authored alpha (#1479 G1). Degenerate/NaN
+ * affine triangles are skipped instead of painted.
  */
 export function drawPinWarpImage(
   context: PinWarpCanvas2D,
@@ -429,6 +455,16 @@ export function drawPinWarpImage(
   if (scratchWidth * scratchHeight <= MAX_SCRATCH_PIXELS) {
     const scratch = createScratchCanvas(scratchWidth, scratchHeight);
     if (scratch) {
+      // #1479 G1: a folded mesh has genuinely overlapping destination
+      // triangles, so additive coverage would accumulate the authored alpha a
+      // second time in the overlap. `'copy'` is not additive: the antialiased
+      // clip mask replaces the scratch pixel, so the last triangle that covers a
+      // pixel owns it at the authored alpha. The cost is the documented
+      // fold-mode degradation: antialiased seam pixels where the owning clip is
+      // only partially covering lose some alpha (a slightly lighter seam line
+      // inside the folded draw). A non-folded mesh keeps the exact-tiling
+      // additive path unchanged.
+      const folded = isFoldedPinWarpMesh(mesh);
       drawMeshTriangles(
         scratch.context,
         image,
@@ -437,8 +473,8 @@ export function drawPinWarpImage(
         scratchY,
         scaleX,
         scaleY,
-        'lighter',
-        0,
+        folded ? 'copy' : 'lighter',
+        folded ? mesh.seamOverlap : 0,
       );
       // One source-over write per destination pixel, on whole device pixels.
       context.drawImage(
@@ -452,7 +488,8 @@ export function drawPinWarpImage(
     }
   }
   // No scratch surface available: keep the historical direct paint (correct
-  // geometry, but semi-transparent seams blend twice).
+  // geometry, but semi-transparent seams blend twice and a folded overlap can
+  // still accumulate alpha; this host-limited path is unchanged by #1479 G1).
   drawMeshTriangles(
     context,
     image,
