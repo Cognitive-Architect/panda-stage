@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 109,
+  "count": 110,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1331,6 +1331,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-G bounded Electron proof that the standalone product preview takes playback ownership (the editor becomes inert), plays, pauses, seeks through the real scrubber, closes cleanly, and never writes the Project or History."
+    },
+    {
+      "id": "r06-export-task",
+      "script": "verify:r06-export",
+      "suite": "export",
+      "subsystem": "export",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-H bounded Electron proof that the command-bar export settings dialog offers the real format/resolution/fps choices, submits the production export task, completes with an MP4 on disk and a visible receipt, and leaves the Project, dirty state and History untouched."
     }
   ]
 }
