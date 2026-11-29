@@ -759,6 +759,14 @@ export function RightInspector({
   const showMotionInspector = Boolean(
     motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot,
   );
+  const characterSelected = selection.layer?.source.kind === 'character';
+  const projectInstance = editorProjectStore.getProjectInstanceId();
+  const batchLayerControls = snapshot && currentShot && currentShot.layers.some(({ id }) => id !== currentShot.backgroundLayerId) ? (
+    <BatchLayerControls key={String(projectInstance) + currentShot.id}
+      snapshot={snapshot} shotId={currentShot.id} layers={currentShot.layers
+        .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} />
+  ) : null;
+
   const inspectorBody = (
     <>
       {inspectorHeading}
@@ -784,7 +792,7 @@ export function RightInspector({
           {inspectorSelection}
         </>
       )}
-      {motionSection}
+      {!characterSelected && motionSection}
       {currentShot && snapshot ? (
         <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
           project={snapshot.project} shot={currentShot} selection={selection.layer} />
@@ -792,43 +800,7 @@ export function RightInspector({
       {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
         <FlaGraphicStructureTree />
       )}
-      {snapshot &&
-      currentShot &&
-      selection.layer?.source.kind === 'character' &&
-      motionNode?.motion !== 'character-clip-v1' ? (
-        <ExpressionAtTimeControl
-          key={`expression:${currentShot.id}:${selection.layer.id}`}
-          project={snapshot.project}
-          projectRoot={snapshot.projectRoot}
-          shot={currentShot}
-          layer={selection.layer}
-        />
-      ) : null}
-      {snapshot &&
-      currentShot &&
-      selection.layer?.source.kind === 'character' ? (
-        <>
-        <CharacterActionAtTimeControl
-          key={`action:${currentShot.id}:${selection.layer.id}`}
-          project={snapshot.project}
-          shot={currentShot}
-          layer={selection.layer}
-        />
-        <CharacterMotionTemplateControl
-          key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterBodyPoseControl key={`body-pose:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterArmChainControl key={`arm-chain:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterMotionMappingControl key={`motion-mapping:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        </>
-      ) : null}
-      {snapshot && currentShot && currentShot.layers.some(({ id }) => id !== currentShot.backgroundLayerId) ?
-        <BatchLayerControls key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id}
-          snapshot={snapshot} shotId={currentShot.id} layers={currentShot.layers
-            .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} /> : null}
+      {!characterSelected && batchLayerControls}
       {!compactPresentation ? effectsControl : null}
       {landscapeEmptyState ? null : (
         showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
@@ -895,6 +867,41 @@ export function RightInspector({
         </>
         )
       )}
+      {characterSelected && motionSection}
+      {snapshot &&
+      currentShot &&
+      selection.layer?.source.kind === 'character' &&
+      motionNode?.motion !== 'character-clip-v1' ? (
+        <ExpressionAtTimeControl
+          key={`expression:${currentShot.id}:${selection.layer.id}`}
+          project={snapshot.project}
+          projectRoot={snapshot.projectRoot}
+          shot={currentShot}
+          layer={selection.layer}
+        />
+      ) : null}
+      {snapshot &&
+      currentShot &&
+      selection.layer?.source.kind === 'character' ? (
+        <>
+        <CharacterActionAtTimeControl
+          key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+          project={snapshot.project}
+          shot={currentShot}
+          layer={selection.layer}
+        />
+        <CharacterMotionTemplateControl
+          key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        <CharacterBodyPoseControl key={`body-pose:${currentShot.id}:${selection.layer.id}`}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        <CharacterArmChainControl key={`arm-chain:${currentShot.id}:${selection.layer.id}`}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        <CharacterMotionMappingControl key={`motion-mapping:${currentShot.id}:${selection.layer.id}`}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        </>
+      ) : null}
+      {characterSelected && batchLayerControls}
     </>
   );
 

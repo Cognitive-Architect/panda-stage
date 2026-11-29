@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   resolveTimelineFrameTime,
   type CharacterActionEvent,
@@ -43,6 +43,10 @@ export function CharacterActionAtTimeControl({
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
   const [error, setError] = useState('');
+  const startInput = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    if (editing) startInput.current?.focus();
+  }, [editing?.id]);
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
   const events = shot.timelineEvents
     .filter((event): event is CharacterActionEvent => event.type === 'character-action' && event.layerId === layer.id)
@@ -75,53 +79,55 @@ export function CharacterActionAtTimeControl({
   };
 
   return (
-    <section className="expression-at-time character-action-at-time" data-testid="character-action-at-time">
-      <div className="expression-at-time-heading">
-        <h3>动作</h3>
-        <time>{formatTimecode(currentTimeMs)}</time>
+    <details className="right-inspector-section" data-testid="character-action-at-time">
+      <summary>动作</summary>
+      <div className="expression-at-time character-action-at-time">
+        <div className="expression-at-time-heading">
+          <time>{formatTimecode(currentTimeMs)}</time>
+        </div>
+        <div className="character-action-range-fields">
+          <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
+            onChange={(event) => {
+              if (editing) setEditing({ ...editing, actionId: event.target.value });
+              else setSelectedActionId(event.target.value);
+              setError('');
+            }}>
+            {actions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
+          </select>
+          {editing || adjusting ? <>
+            <label>开始（毫秒） <input ref={startInput} aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
+              disabled={layer.locked} value={startMs} onChange={(event) => setManualRange({ startMs: Number(event.target.value), endMs })} /></label>
+            <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
+              disabled={layer.locked} value={endMs} onChange={(event) => setManualRange({ startMs, endMs: Number(event.target.value) })} /></label>
+          </> : null}
+          <Button disabled={layer.locked || !validRange} onClick={save}>
+            {editing ? '更新' : '添加动作'}
+          </Button>
+          {editing || adjusting
+            ? <Button variant="secondary" onClick={resetRange}>取消</Button>
+            : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
+        </div>
+        {events.length > 0 ? <div className="expression-at-time-events">
+          <ul aria-label="角色动作段">
+            {events.map((event) => {
+              const name = actions.find((action) => action.id === event.actionId)?.name ?? '未知动作';
+              return <li key={event.id}>
+                <button className="expression-at-time-seek" type="button" onClick={() => timelineUiStore.seek(event.startMs, shot.durationMs)}>
+                  <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
+                </button>
+                <button className="expression-at-time-delete" type="button" disabled={layer.locked}
+                  aria-label={`编辑动作段 ${name}`} onClick={() => {
+                    setEditing({ id: event.id, actionId: event.actionId });
+                    setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
+                  }}>编辑</button>
+                <button className="expression-at-time-delete" type="button" disabled={layer.locked}
+                  aria-label={`删除动作段 ${name}`} onClick={() => remove(event.id)}>删除</button>
+              </li>;
+            })}
+          </ul>
+        </div> : null}
+        {error ? <p className="expression-at-time-error" role="alert">{error}</p> : null}
       </div>
-      <div className="character-action-range-fields">
-        <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
-          onChange={(event) => {
-            if (editing) setEditing({ ...editing, actionId: event.target.value });
-            else setSelectedActionId(event.target.value);
-            setError('');
-          }}>
-          {actions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
-        </select>
-        {editing || adjusting ? <>
-          <label>开始（毫秒） <input aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
-            disabled={layer.locked} value={startMs} onChange={(event) => setManualRange({ startMs: Number(event.target.value), endMs })} /></label>
-          <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
-            disabled={layer.locked} value={endMs} onChange={(event) => setManualRange({ startMs, endMs: Number(event.target.value) })} /></label>
-        </> : null}
-        <Button disabled={layer.locked || !validRange} onClick={save}>
-          {editing ? '更新' : '添加动作'}
-        </Button>
-        {editing || adjusting
-          ? <Button variant="secondary" onClick={resetRange}>取消</Button>
-          : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
-      </div>
-      {events.length > 0 ? <div className="expression-at-time-events">
-        <ul aria-label="角色动作段">
-          {events.map((event) => {
-            const name = actions.find((action) => action.id === event.actionId)?.name ?? '未知动作';
-            return <li key={event.id}>
-              <button className="expression-at-time-seek" type="button" onClick={() => timelineUiStore.seek(event.startMs, shot.durationMs)}>
-                <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
-              </button>
-              <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                aria-label={`编辑动作段 ${name}`} onClick={() => {
-                  setEditing({ id: event.id, actionId: event.actionId });
-                  setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
-                }}>编辑</button>
-              <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                aria-label={`删除动作段 ${name}`} onClick={() => remove(event.id)}>删除</button>
-            </li>;
-          })}
-        </ul>
-      </div> : null}
-      {error ? <p className="expression-at-time-error" role="alert">{error}</p> : null}
-    </section>
+    </details>
   );
 }

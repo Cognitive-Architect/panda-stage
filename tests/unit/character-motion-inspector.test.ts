@@ -2,7 +2,7 @@
 import { act, createElement, Fragment, useSyncExternalStore } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ProjectSchema } from '../../src/domain';
+import { ProjectSchema, upsertCharacterActionEvent } from '../../src/domain';
 import { RightInspector, getRightInspectorLayerSummary, getRightInspectorSelection, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { LayerBackgroundControl, type LayerBackgroundControlProps } from '../../src/renderer/features/properties/LayerBackgroundControl';
 import { LayerTransformPanel, type LayerTransformPanelProps } from '../../src/renderer/features/properties/LayerTransformPanel';
@@ -149,7 +149,7 @@ it.each([
   }
 });
 
-it('keeps action interval controls visible while editing an adaptive Character Clip part', async () => {
+it('puts root and part transforms before optional actions and retains the selected action draft', async () => {
   const data = characterPartAnimationFixture();
   const project = ProjectSchema.parse({
     ...data.project,
@@ -165,10 +165,11 @@ it('keeps action interval controls visible while editing an adaptive Character C
       }
       : character),
   });
-  editorProjectStore.open('D:/character-action-with-clip.pandastage', project);
+  const actionId = '71000000-0000-4000-8000-000000000001';
+  const authored = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId, startMs: 0, endMs: 500 });
+  editorProjectStore.open('D:/character-action-with-clip.pandastage', authored);
   shotStore.select(IDS.shot);
   selectionStore.select(data.layerId);
-  selectionStore.selectCharacterPart(data.imagePartId);
 
   const element = document.createElement('div');
   document.body.append(element);
@@ -178,8 +179,30 @@ it('keeps action interval controls visible while editing an adaptive Character C
       embedded: true,
       shellMode: 'landscape',
     })));
-    expect(selectionStore.getSelectedCharacterNodeId()).toBe(`part:${data.imagePartId}`);
-    expect(element.querySelector('[data-testid="character-action-at-time"]')).not.toBeNull();
+    const actions = () => element.querySelector<HTMLDetailsElement>('[data-testid="character-action-at-time"]')!;
+    const transform = () => element.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-transform-section"]')!;
+    const before = editorProjectStore.getSnapshot();
+    expect(transform().open).toBe(true);
+    expect(transform().compareDocumentPosition(actions()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(actions().open).toBe(false);
+    await act(async () => selectionStore.selectCharacterPart(data.imagePartId));
+    expect(transform().open).toBe(true);
+    expect(transform().compareDocumentPosition(actions()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(actions().open).toBe(false);
+    await act(async () => {
+      actions().open = true;
+      actions().querySelector<HTMLButtonElement>('[aria-label="编辑动作段 挥手"]')!.click();
+    });
+    const start = actions().querySelector<HTMLInputElement>('[aria-label="动作开始时间"]')!;
+    expect(document.activeElement).toBe(start);
+    await act(async () => { props(start).onChange!({ target: { value: '125' } }); actions().open = false; });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    await act(async () => { actions().open = true; });
+    expect(start.value).toBe('125');
+    const update = [...actions().querySelectorAll('button')].find(b => b.textContent === '更新')!;
+    await act(async () => update.click());
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(event => event.type === 'character-action')?.startMs).toBe(125);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await act(async () => root.unmount());
     element.remove();
@@ -269,7 +292,17 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip!;
     expect(clip.tracks.map(t => t.property)).toEqual(['transform.scaleX', 'transform.scaleY']);
     expect(clip.tracks.map(t => t.keys[1]!.value)).toEqual([1.25, 1.25]);
+    const committed = editorProjectStore.getSnapshot();
+    expect(document.activeElement).toBe(input);
+    const press = (key: string) => act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
+    await press('Enter');
+    await act(async () => props(input).onChange!({ target: { value: '3000' } }));
+    await press('Enter');
+    expect(editorProjectStore.getSnapshot()).toBe(committed);
+    await press('Escape');
     await act(async () => input.blur());
+    expect(input.value).toBe('125');
+    expect(editorProjectStore.getSnapshot()).toBe(committed);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     const updated = structuredClone(authored);
     const character = updated.characters.find(c => c.id === data.characterId)!;
@@ -293,7 +326,7 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
   try {
     expect(element.querySelectorAll('.character-motion-controls')).toHaveLength(1);
     expect(element.querySelector('.character-motion-controls')!.closest('[data-testid="character-motion-inspector-section"]')).not.toBeNull();
-    expect(element.querySelectorAll('summary').item(0).textContent).toBe('动作');
+    expect(element.querySelectorAll('summary').item(0).textContent).toBe('变换');
     const x = input('位置 X');
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '12' } }); });
     const step = async (field: HTMLInputElement, key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });

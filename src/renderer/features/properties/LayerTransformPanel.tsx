@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useLayoutEffect,
   useContext,
   useRef,
   useState,
@@ -90,6 +91,7 @@ export interface LayerTransformPanelProps {
 
 export interface LayerTransformController {
   numericScope?: string;
+  numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
   previewNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
   commitNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
   cancelNumeric?: () => void;
@@ -367,10 +369,22 @@ export function useLayerTransformController({
       : staticBasePositionDraft;
   const basePositionX = basePositionDraft?.x;
   const basePositionY = basePositionDraft?.y;
+  const formalPosition = positionAuthoringSnapshot?.mainPosition ?? (temporalInspection && !motionEditableLayer
+    ? positionMain
+    : displayLayerX !== undefined && displayLayerY !== undefined ? { x: displayLayerX, y: displayLayerY } : null);
+  const numericCommittedValue = (key: keyof LayerTransformDraft): string => {
+    if (!layer) return '';
+    switch (key) {
+      case 'x': case 'y': return formalPosition ? formatPositionDisplay(formalPosition[key]) : '';
+      case 'scale': return formatScalePercent(displayLayerScale ?? layer.scaleX);
+      case 'rotationDeg': return String(displayLayerRotation ?? layer.rotationDeg);
+      case 'opacity': return String(layer.opacity);
+    }
+  };
 
   useEffect(() => () => opacitySessionRef.current?.cancel(), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     opacitySessionRef.current?.cancel();
     opacitySessionRef.current = null;
     opacityGestureKindRef.current = null;
@@ -466,6 +480,7 @@ export function useLayerTransformController({
     positionHoldAvailable,
     supportedLayerMotion,
     temporalInspection,
+    snapshot?.revision,
   ]);
 
   const updateDraft = (
@@ -473,22 +488,26 @@ export function useLayerTransformController({
     value: string,
   ): void => {
     draftVersionRef.current += 1;
-    const nextDraft = { ...draft, [key]: value };
+    const nextDraft = { ...draftRef.current, [key]: value };
+    draftRef.current = nextDraft;
     setDraft(nextDraft);
     if (positionAuthoringActive && (key === 'x' || key === 'y')) {
       const point = positionDraftPoint(nextDraft);
-      if (point) positionSessionRef.current?.setDraft(point);
+      if (point) {
+        const restoredCoordinate = formalPosition && value === numericCommittedValue(key) ? formalPosition[key] : point[key];
+        positionSessionRef.current?.setDraft({ ...point, [key]: restoredCoordinate });
+      }
     }
   };
 
   const updateScalePercentDraft = (value: string): void => {
     draftVersionRef.current += 1;
-    scalePercentEditedRef.current = true;
+    scalePercentEditedRef.current = value !== numericCommittedValue('scale');
     setScalePercentDraft(value);
-    setDraft((current) => ({
-      ...current,
-      scale: parseScalePercentDraft(value),
-    }));
+    const scale = scalePercentEditedRef.current ? parseScalePercentDraft(value) : String(displayLayerScale ?? layer?.scaleX ?? '');
+    const nextDraft = { ...draftRef.current, scale };
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
   };
 
   const updateOpacityPercentDraft = (value: string): void => {
@@ -605,13 +624,15 @@ export function useLayerTransformController({
   const draftForCommit = (
     draftValue: LayerTransformDraft,
     scaleValue = scalePercentDraft,
-  ): LayerTransformDraft =>
-    compact && scalePercentEditedRef.current
-      ? {
-          ...draftValue,
-          scale: parseScalePercentDraft(scaleValue),
-        }
-      : draftValue;
+  ): LayerTransformDraft => {
+    if (!compact) return draftValue;
+    const position = resolvePositionDraftForCommit(draftValue, formalPosition);
+    return {
+      ...draftValue,
+      ...(position ? { x: String(position.x), y: String(position.y) } : {}),
+      scale: scalePercentEditedRef.current ? parseScalePercentDraft(scaleValue) : draftValue.scale,
+    };
+  };
 
   const positionDraftPoint = (draftValue: LayerTransformDraft): Point | null => {
     return resolvePositionDraftForCommit(
@@ -814,6 +835,7 @@ export function useLayerTransformController({
     scaleValue = scalePercentDraft,
   ): CommitTransformDraftResult => {
     if (!layer) return 'invalid';
+    if (compact && !layer.locked && !currentNumericTarget()) return 'temporal-preview';
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
     const animationBaseEdit =
       reason !== 'opacity' &&
@@ -1059,6 +1081,7 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    numericCommittedValue,
     commitNumeric,
     previewNumeric,
     cancelNumeric,
@@ -1139,6 +1162,7 @@ function LayerTransformPanelView({
     step: number, disabled: boolean, testId?: string, min?: number, max?: number) => (
     <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
       min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
+      committedValue={controller.numericCommittedValue?.(key)}
       onTextChange={text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
       onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />

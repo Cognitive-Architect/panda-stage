@@ -27,7 +27,7 @@ export function CharacterMotionInspectorSection({ project, shot, layerId }: { pr
   const active = view.nodes.find((node) => node.id === nodeId);
   const activeEditable = isCharacterNodeMotionEditable(active);
   return <details className="right-inspector-section character-motion-inspector-section" data-testid="character-motion-inspector-section" open>
-    <summary>动作</summary>
+    <summary>部件与关键帧</summary>
     <div className="character-motion-controls" role="group" aria-label="人物动作">
     <label htmlFor={selectorId}>部位</label>
     <select id={selectorId} aria-label="人物动作部件" title={active?.name ?? '角色整体'} value={active ? optionValue(active) : hasRootNode ? 'root' : ''}

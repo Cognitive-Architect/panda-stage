@@ -1,4 +1,5 @@
 import { snapBezierHandleY } from '../timeline/curveHandleSnapping';
+import { selectCameraTimelineTarget } from '../timeline/cameraTimelineSelection';
 import { NumericField } from '../../ui/NumericField';
 import './embeddedCameraControls.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
@@ -164,7 +165,9 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
       ? 'custom'
       : (key?.interpolationToNext ?? 'linear');
 
-  const selectedOverride = resolveSelectedCameraOverride(shot, selectedOverrideId, time);
+  const selectedOverride = embedded && !selectedOverrideId ? undefined : resolveSelectedCameraOverride(shot, selectedOverrideId, time);
+  const overrideChoice = selectedOverride?.id ?? '';
+  const keyChoice = embedded && selectedOverrideId ? '' : key?.timeMs ?? '';
   const newOverrideBounds = mode === 'hybrid' ? resolveNewOverrideBounds(shot, time, overrides) : null;
   const targetableLayers = shot.layers.filter((layer) => layer.cameraSpace !== 'screen');
 
@@ -421,7 +424,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               if (!newOverrideBounds) return;
               const id = crypto.randomUUID();
               if (edit((project) => addShotCameraOverride(project, shot.id, { id, ...newOverrideBounds }), '添加相机接管段')) {
-                shotStore.selectCameraOverride(id);
+                if (embedded) selectCameraTimelineTarget(shot, { id, startMs: newOverrideBounds.startMs });
+                else shotStore.selectCameraOverride(id);
               }
             }}>新增接管段</Button>
             <Button variant="secondary" disabled={!selectedOverride} onClick={() => {
@@ -431,14 +435,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
             }}>删除接管段</Button>
           </div>
           {overrides.length > 0 && <>
-            <label>接管段<select aria-label="接管段" value={selectedOverride?.id ?? ''} onChange={(event) => {
+            <label>接管段<select aria-label="接管段" value={overrideChoice} onChange={(event) => {
               const nextId = event.currentTarget.value;
               if (!nextId) return;
-              shotStore.selectCameraOverride(nextId);
               const target = overrides.find((override) => override.id === nextId);
-              if (target) timelineUiStore.seek(target.startMs, shot.durationMs);
+              if (!target) return;
+              cancelCurveDrag();
+              if (embedded) selectCameraTimelineTarget(shot, target);
+              else {
+                shotStore.selectCameraOverride(nextId);
+                timelineUiStore.seek(target.startMs, shot.durationMs);
+              }
             }}>
-              {!selectedOverride && <option value="" disabled>未选中接管段</option>}
+              {!overrideChoice && <option value="" disabled>未选中接管段</option>}
               {overrides.map((override, overrideIndex) => (
                 <option key={override.id} value={override.id}>
                   {`${overrideIndex + 1}. ${formatTimecode(override.startMs)}–${formatTimecode(override.endMs)}`}
@@ -474,9 +483,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
             edit((project) => removeShotCameraKey(project, shot.id, time), '删除相机关键帧');
           }}>删除关键帧</Button>
         </div>
-        <label>关键帧<select value={key?.timeMs ?? ''} onChange={(event) => {
+        <label>关键帧<select aria-label="相机关键帧" value={keyChoice} onChange={(event) => {
           cancelCurveDrag();
-          timelineUiStore.seek(Number(event.currentTarget.value), shot.durationMs);
+          const keyTime = Number(event.currentTarget.value);
+          if (embedded) selectCameraTimelineTarget(shot, keyTime);
+          else timelineUiStore.seek(keyTime, shot.durationMs);
         }}>
           <option value="" disabled>{formatTimecode(time)}</option>
           {keys.map((entry) => <option key={entry.timeMs} value={entry.timeMs}>{formatTimecode(entry.timeMs)}</option>)}
@@ -696,7 +707,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               );
               if (ok) {
                 setConfirmedOverwriteKey(null);
-                if (newOverrideId) shotStore.selectCameraOverride(newOverrideId);
+                if (newOverrideId) {
+                  const created = editorProjectStore.getSnapshot()?.project.shots.find(entry => entry.id === shot.id)?.camera?.overrides?.find(entry => entry.id === newOverrideId);
+                  if (embedded && created) selectCameraTimelineTarget(shot, created);
+                  else shotStore.selectCameraOverride(newOverrideId);
+                }
               }
             }}>应用运镜</Button>
           </div>

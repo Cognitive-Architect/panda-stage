@@ -17,6 +17,7 @@ interface NumericFieldProps {
   onEmptyCommit?: () => void;
   onInvalid?: () => void;
   onTextChange?: (text: string) => void;
+  committedValue?: string;
   onPreview?: (value: number) => void;
   onCommit: (value: number) => void;
   onCancel?: () => void;
@@ -35,11 +36,10 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
 }
 
 export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, placeholder, onEmptyCommit,
-  onInvalid, onTextChange, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
-  const inputStart = useRef(value);
   const lastTextCommit = useRef<string | null>(null);
   const callbacks = useRef({ onCancel, onCommit });
   callbacks.current = { onCancel, onCommit };
@@ -106,9 +106,9 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
 
   const commitText = (input: HTMLInputElement) => {
     const raw = input.value;
-    const baseline = onTextChange ? inputStart.current : value;
-    if (raw === baseline || raw === lastTextCommit.current) return;
-    lastTextCommit.current = raw;
+    const baseline = committedValue;
+    if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
+    if (!onTextChange) lastTextCommit.current = raw;
     setText(null);
     if (!onTextChange) input.value = value;
     if (!raw.trim()) { (onEmptyCommit ?? onInvalid)?.(); return; }
@@ -132,7 +132,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     </button>
     <input id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       value={scrubValue !== null ? String(scrubValue) : text ?? value}
-      onFocus={event => { inputStart.current = value; lastTextCommit.current = null; event.currentTarget.select(); }}
+      onFocus={event => { lastTextCommit.current = null; event.currentTarget.select(); }}
       onChange={event => {
         lastTextCommit.current = null;
         if (onTextChange) onTextChange(event.target.value);
@@ -145,8 +145,8 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           event.stopPropagation();
           lastTextCommit.current = null;
           setText(null);
-          event.currentTarget.value = onTextChange ? inputStart.current : value;
-          onTextChange?.(inputStart.current);
+          event.currentTarget.value = committedValue;
+          onTextChange?.(committedValue);
           onCancel?.();
         } else if (event.key === 'Enter') {
           event.preventDefault();

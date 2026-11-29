@@ -18,14 +18,14 @@ fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
-const { LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey } = require(path.join(root, 'dist-electron/domain/index.js'));
+const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r04-curve', 'r04-inspector', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -35,11 +35,17 @@ let project = ProjectSchema.parse({
     sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
   })),
 });
-if (phase === 'r04-inspector') {
+const cameraOverrideA = '95300000-0000-4000-8000-000000000001';
+const cameraOverrideB = '95300000-0000-4000-8000-000000000002';
+if (phase === 'r04-inspector' || phase === 'r04-camera-selection') {
   const shotId = project.shots[0].id;
   project = setShotCameraMode(project, shotId, 'manual');
   project = setShotCameraKey(project, shotId, 0, { zoom: 1 });
   project = setShotCameraKey(project, shotId, 1000, { zoom: 1.5 });
+  if (phase === 'r04-camera-selection') {
+    project = addShotCameraOverride(project, shotId, { id: cameraOverrideA, startMs: 250, endMs: 750 });
+    project = addShotCameraOverride(project, shotId, { id: cameraOverrideB, startMs: 1250, endMs: 1750 });
+  }
   const standalone = { ...project.shots[0].audioClips[0], id: '95200000-0000-4000-8000-000000000001',
     role: 'sfx', name: 'Inspector cue', startMs: 0, endMs: 600, offsetMs: 0, volume: 1 };
   project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
@@ -419,6 +425,35 @@ async function run() {
     await type(zoom, '1.25');
     await undoCount(1);
     await waitFor(() => Number(JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.cameraView).zoom) === 1.25);
+    const keySelect = camera + ' select[aria-label="相机关键帧"]';
+    await js(sel => {
+      const control = document.querySelector(sel);
+      control.value = '1000';
+      control.dispatchEvent(new window.Event('change', { bubbles: true }));
+    }, keySelect);
+    await waitFor(() => Number(document.querySelector('[data-testid="project-canvas-stage"]').dataset.currentTimeMs) === 1000);
+    assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.5', 'the inspector edits B after explicitly selecting B');
+    await type(zoom, '1.75');
+    await undoCount(2);
+    assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.75');
+    await click('[aria-label="撤销"]');
+    await undoCount(1);
+    assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.5');
+    await click('[aria-label="重做"]');
+    await undoCount(2);
+    assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.75');
+    const ruler = await pointInside('[data-testid="timeline-ruler"]', .14);
+    await drag(ruler.x, ruler.y, ruler.x, ruler.y);
+    await waitFor(() => Number(document.querySelector('[data-testid="project-canvas-stage"]').dataset.currentTimeMs) !== 1000);
+    assert.equal(await js(sel => document.querySelector(sel).value, keySelect), '1000');
+    const canvasCamera = '.shot-camera-control:not([data-embedded])';
+    await click(canvasCamera + ' summary');
+    assert.notEqual(await js(sel => document.querySelector(sel).value, canvasCamera + ' select[aria-label="相机关键帧"]'), '1000');
+    await click(canvasCamera + ' summary');
+    await click(cameraMarker);
+    assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.25', 'B edits leave A intact');
+    await click('[aria-label="撤销"]');
+    await undoCount(1);
     await click(audio);
     await waitFor(() => Boolean(document.querySelector('[data-testid="standalone-audio-inspector"]')));
     await type('[aria-label="音频起始帧"]', '6');
@@ -435,6 +470,66 @@ async function run() {
     assert.equal(await js(sel => Boolean(document.querySelector(sel)), camera), false);
     assert.equal(await js(() => Boolean(document.querySelector('[data-testid="standalone-audio-inspector"]'))), false);
     console.log('R04-B layer grouping and explicit camera and standalone audio selection with formal history passed');
+    return;
+  }
+
+  if (phase === 'r04-camera-selection') {
+    const camera = '[data-testid="right-inspector"] .shot-camera-control[data-embedded]';
+    const overrideSelect = camera + ' select[aria-label="接管段"]';
+    const keySelect = camera + ' select[aria-label="相机关键帧"]';
+    const a = '[data-testid="shot-camera-override"][data-override-id="' + cameraOverrideA + '"]';
+    const b = '[data-testid="shot-camera-override"][data-override-id="' + cameraOverrideB + '"]';
+    const keyA = '[data-testid="shot-camera-key"][data-key-time="0"]';
+    const layer = '[data-testid="layer-list-row-' + pandaLayerId + '"] .workbench-layer-name';
+    const dialogue = '[data-testid="dialogue-clip"]';
+    const audio = '[data-testid="standalone-audio-clip"][data-role="sfx"]';
+    const projectState = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const before = await projectState();
+    const select = (selector, value) => js((sel, next) => {
+      const input = document.querySelector(sel);
+      input.value = next;
+      input.dispatchEvent(new window.Event('change', { bubbles: true }));
+    }, selector, value);
+    const activate = async (selector, keyCode) => {
+      assert.equal(await js(sel => {
+        const target = document.querySelector(sel);
+        target.focus();
+        return document.activeElement === target;
+      }, selector), true, 'timeline marker receives keyboard focus');
+      await pressKey(keyCode);
+    };
+    const check = async (id, time) => {
+      await waitFor((sel, key) => document.querySelector(sel)?.value === key, overrideSelect, id);
+      assert.equal(await js(sel => document.querySelector(sel).value, keySelect), '');
+      assert.equal(await js(() => Number(document.querySelector('[data-testid="project-canvas-stage"]').dataset.currentTimeMs)), time);
+      assert.deepEqual(await projectState(), before);
+    };
+    await click(layer);
+    await waitFor(() => Boolean(document.querySelector('[data-testid="layer-transform-x"]')));
+    await click(a);
+    await check(cameraOverrideA, 250);
+    await click(dialogue);
+    await waitFor(() => Boolean(document.querySelector('[data-testid="dialogue-inspector"]')));
+    await activate(b, 'Enter');
+    await check(cameraOverrideB, 1250);
+    await click(audio);
+    await waitFor(() => Boolean(document.querySelector('[data-testid="standalone-audio-inspector"]')));
+    await activate(a, 'Space');
+    await check(cameraOverrideA, 250);
+    await activate(keyA, 'Enter');
+    await waitFor(sel => document.querySelector(sel)?.value === '0', keySelect);
+    await activate(b, 'Space');
+    await check(cameraOverrideB, 1250);
+    await select(keySelect, '250');
+    await waitFor(sel => document.querySelector(sel)?.value === '250', keySelect);
+    assert.equal(await js(sel => document.querySelector(sel).value, overrideSelect), '', 'a key inside an override still permits explicit range selection');
+    assert.equal(await js(sel => [...document.querySelectorAll(sel + ' button')].find(button => button.textContent === '删除接管段').disabled, camera), true);
+    await select(overrideSelect, cameraOverrideA);
+    await check(cameraOverrideA, 250);
+    console.log('R04 camera overrides share mouse, Enter, Space and inspector selection without writing History');
     return;
   }
 
@@ -475,8 +570,19 @@ async function run() {
     await pressKey('Enter');
     await undoCount(2);
     assert.equal((await layer()).rotationDeg, 30);
-    await click('[data-testid="right-inspector-appearance-section"] summary');
-    await waitFor(() => document.querySelector('[data-testid="right-inspector-appearance-section"]').open);
+    const rotation = '[aria-label="旋转角度"]';
+    const committedRotation = await editingState();
+    assert.equal(await js(sel => document.activeElement === document.querySelector(sel), rotation), true);
+    await pressKey('Enter');
+    assert.deepEqual(await editingState(), committedRotation);
+    await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, rotation);
+    await win.webContents.insertText('45');
+    await waitFor(sel => document.querySelector(sel).value === '45', rotation);
+    await pressKey('Escape');
+    await js(sel => document.querySelector(sel).blur(), rotation);
+    assert.equal((await layer()).rotationDeg, 30, 'Escape and blur retain the last successful Enter value');
+    assert.deepEqual(await editingState(), committedRotation);
+    await js(() => { document.querySelector('[data-testid="right-inspector-appearance-section"]').open = true; });
     const opacity = await pointInside('[aria-label="不透明度百分比拖动调值"]');
     await drag(opacity.x, opacity.y, opacity.x - 30, opacity.y, async () => {
       assert.equal((await layer()).opacity, 1);
@@ -487,7 +593,29 @@ async function run() {
     });
     await undoCount(3);
     assert.equal((await layer()).opacity, .85);
-    console.log('R04-A numeric scrub, displayed preview, undo/redo, Escape, text input and opacity verified');
+    const replaceRotation = async value => {
+      await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, rotation);
+      await win.webContents.insertText(value);
+      await waitFor((sel, next) => document.querySelector(sel).value === next, rotation, value);
+    };
+    await replaceRotation('-');
+    await pressKey('Enter');
+    await undoCount(3);
+    assert.equal((await layer()).rotationDeg, 30);
+    await pressKey('Escape');
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up', modifiers: ['shift'] });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up', modifiers: ['shift'] });
+    await undoCount(4);
+    assert.equal((await layer()).rotationDeg, 40);
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Down', modifiers: ['alt'] });
+    win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Down', modifiers: ['alt'] });
+    await undoCount(5);
+    assert(Math.abs((await layer()).rotationDeg - 39.9) < 1e-8, 'Alt + Down makes one tenth-degree step');
+    await replaceRotation('42');
+    await js(sel => document.querySelector(sel).blur(), rotation);
+    await undoCount(6);
+    assert.equal((await layer()).rotationDeg, 42);
+    console.log('R04-A numeric scrub, preview, undo/redo, Escape after Enter, normal blur and keyboard modifiers passed');
     return;
   }
 

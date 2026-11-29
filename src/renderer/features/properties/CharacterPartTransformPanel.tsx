@@ -86,7 +86,8 @@ export function CharacterPartTransformPanel({
   const [context, setContext] = useState(readContext);
   const draftForContext = (current: typeof context): Draft =>
     draftFromValues(current.values ?? NEUTRAL_CHARACTER_MOTION);
-  const [draft, setDraft] = useState(() => draftForContext(context));
+  const committed = draftForContext(context);
+  const [draft, setDraft] = useState(committed);
   const draftRef = useRef(draft);
   const gesture = useRef<CharacterMotionGesture | null>(null);
   const fields = useRef(new Set<keyof Draft>());
@@ -103,7 +104,8 @@ export function CharacterPartTransformPanel({
   }, [revision]);
 
   const commit = (override: Partial<Draft> = {}, reset = false) => {
-    if (disabled) return;
+    if (disabled || !isCurrent() || editorProjectStore.getProjectInstanceId() !== instance ||
+      editorProjectStore.getSnapshot()?.revision !== revision) return;
     const edited = new Set<keyof Draft>([...fields.current, ...Object.keys(override) as (keyof Draft)[]]);
     if (!edited.size && !reset) return;
     try {
@@ -142,14 +144,17 @@ export function CharacterPartTransformPanel({
   const cancel = () => {
     setCanvasPreview?.(null);
     gesture.current = null;
-    fields.current.clear();
-    setDraftValue(draftForContext(context));
   };
   const field = (key: keyof Draft, label: string, unit: string, fieldDisabled = false) => (
     <NumericField label={label} scrubLabel={unit} disabled={disabled || fieldDisabled} value={draft[key]} scope={scope}
       step={1} min={key === 'scale' ? context.minScale * 100 : undefined}
       max={key === 'scale' ? context.maxScale * 100 : undefined}
-      onTextChange={text => { fields.current.add(key); setDraftValue({ ...draftRef.current, [key]: text }); }}
+      committedValue={committed[key]}
+      onTextChange={text => {
+        if (text === committed[key]) fields.current.delete(key);
+        else fields.current.add(key);
+        setDraftValue({ ...draftRef.current, [key]: text });
+      }}
       onPreview={value => preview(key, value)} onCancel={cancel}
       onCommit={value => { setCanvasPreview?.(null); commit({ [key]: String(value) }); }} />
   );
