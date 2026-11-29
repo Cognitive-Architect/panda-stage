@@ -533,6 +533,18 @@ export function collectProjectResourceClosure(
         collectedTemplateCharacterIds.add(source.characterId);
         collectCharacter(source.characterId);
       }
+      // Frozen Clip v1 visual sources may reference assets/animations that the
+      // current Character definition no longer uses; they are still real
+      // template dependencies and must be imported.
+      if (layer.animationClip?.version === 1) {
+        for (const basis of layer.animationClip.targetBases) {
+          if (basis.visualSource.kind === 'image') {
+            collectAsset(basis.visualSource.assetId, 'image', templateLabel);
+          } else {
+            collectAnimation(basis.visualSource.animationId, templateLabel);
+          }
+        }
+      }
     }
     for (const clip of snapshot.audioClips) {
       collectAsset(clip.assetId, 'audio', templateLabel);
@@ -768,6 +780,58 @@ function collectCharacterDirectAnimationIds(
   }
 }
 
+interface TemplateDirectDependencyIds {
+  readonly assetIds: Set<string>;
+  readonly animationIds: Set<string>;
+  readonly subtitleStyleIds: Set<string>;
+}
+
+/**
+ * Collects only the ids a selected template snapshot directly references,
+ * including frozen Clip v1 visual sources. Transitive Graphic-frame assets are
+ * expanded later through the regular animation closure.
+ */
+function collectTemplateDirectDependencyIds(
+  sourceProject: Project,
+  templateIds: readonly string[],
+): TemplateDirectDependencyIds {
+  const templatesById = new Map(
+    (sourceProject.shotTemplates ?? []).map((template) => [template.id, template]),
+  );
+  const assetIds = new Set<string>();
+  const animationIds = new Set<string>();
+  const subtitleStyleIds = new Set<string>();
+  for (const templateId of templateIds) {
+    const template = templatesById.get(templateId);
+    if (!template) continue;
+    for (const layer of template.snapshot.layers) {
+      const source = layer.source;
+      if (source.kind === 'asset') {
+        assetIds.add(source.assetId);
+      } else if (source.kind === 'video') {
+        assetIds.add(source.assetId);
+        if (source.audioAssetId) assetIds.add(source.audioAssetId);
+      } else if (source.kind === 'animation') {
+        animationIds.add(source.animationId);
+      }
+      if (layer.animationClip?.version === 1) {
+        for (const basis of layer.animationClip.targetBases) {
+          if (basis.visualSource.kind === 'image') {
+            assetIds.add(basis.visualSource.assetId);
+          } else {
+            animationIds.add(basis.visualSource.animationId);
+          }
+        }
+      }
+    }
+    for (const clip of template.snapshot.audioClips) {
+      assetIds.add(clip.assetId);
+    }
+    subtitleStyleIds.add(template.snapshot.defaultSubtitleStyleId);
+  }
+  return { assetIds, animationIds, subtitleStyleIds };
+}
+
 /**
  * Computes the exact subset of closure definitions and assets that still need
  * to be newly created/transferred once explicit definition reuse choices are applied.
@@ -779,8 +843,12 @@ export function collectEffectiveImportScope(
   reusedAnimations: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
   reusedCharacters: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
 ): EffectiveImportScope {
-  const templateSelected = selections.some(
-    (selection) => selection.kind === 'shot-template',
+  const templateIds = selections.flatMap((selection) =>
+    selection.kind === 'shot-template' ? [selection.id] : [],
+  );
+  const templateDependencies = collectTemplateDirectDependencyIds(
+    sourceProject,
+    templateIds,
   );
   // Only characters directly referenced by a template must be copied; an
   // unrelated explicitly reused character in the same batch keeps its reuse.
@@ -799,19 +867,17 @@ export function collectEffectiveImportScope(
       neededAnimIds.add(selection.id);
     }
   }
+  for (const animationId of templateDependencies.animationIds) {
+    if (!reusedAnimations.has(animationId)) {
+      neededAnimIds.add(animationId);
+    }
+  }
   for (const character of charactersToCreate) {
     const directAnimIds = new Set<string>();
     collectCharacterDirectAnimationIds(character, directAnimIds);
     for (const animId of directAnimIds) {
       if (!reusedAnimations.has(animId)) {
         neededAnimIds.add(animId);
-      }
-    }
-  }
-  if (templateSelected) {
-    for (const animation of closure.animations) {
-      if (!reusedAnimations.has(animation.id)) {
-        neededAnimIds.add(animation.id);
       }
     }
   }
@@ -840,9 +906,12 @@ export function collectEffectiveImportScope(
       neededAssetIds.add(assetId);
     }
   }
-  const assetsToTransfer = templateSelected
-    ? [...closure.assets]
-    : closure.assets.filter((asset) => neededAssetIds.has(asset.id));
+  for (const assetId of templateDependencies.assetIds) {
+    neededAssetIds.add(assetId);
+  }
+  const assetsToTransfer = closure.assets.filter((asset) =>
+    neededAssetIds.has(asset.id),
+  );
   const createdCharIds = new Set(charactersToCreate.map((c) => c.id));
   const voiceProfilesToCreate = closure.voiceProfiles.filter((profile) =>
     createdCharIds.has(profile.characterId),
@@ -853,7 +922,9 @@ export function collectEffectiveImportScope(
     animationsToCreate,
     assetsToTransfer,
     voiceProfilesToCreate,
-    subtitleStylesToCreate: templateSelected ? [...closure.subtitleStyles] : [],
+    subtitleStylesToCreate: closure.subtitleStyles.filter((style) =>
+      templateDependencies.subtitleStyleIds.has(style.id),
+    ),
   };
 }
 

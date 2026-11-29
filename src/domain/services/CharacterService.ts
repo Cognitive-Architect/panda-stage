@@ -35,9 +35,21 @@ import {
   type BodyPlacement,
   type FacePlacement,
   type ImageAsset,
+  type Layer,
+  type LayerParentAttachment,
   type Project,
+  type Shot,
 } from '../models';
 import { computeAdaptiveFaceAnchorRect } from '../geometry/characterPartLayout';
+import {
+  multiplyAffineMatrices,
+  type AffineMatrix2D,
+} from '../../shared/affine-matrix';
+import {
+  buildLayerAttachmentTargetLookup,
+  resolveLayerAttachmentLocalMatrix,
+} from '../layer-attachment';
+import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { NameSchema } from '../models/common';
 import { hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
 import { isTalkingAnimationPlaybackInRange } from '../selectors/animationSourceTimeline';
@@ -263,9 +275,24 @@ export function scanAdaptivePartReferences(
   ): boolean =>
     attachment?.target.kind === 'character-part' &&
     attachment.target.partId === partId;
+  const attachmentBelongsToCharacter = (
+    layersById: ReadonlyMap<string, Pick<Layer, 'id' | 'source'>>,
+    parentLayerId: string | null | undefined,
+    attachment: { target: { kind: string; partId?: string } } | undefined,
+  ): boolean => {
+    if (!attachmentUsesPart(attachment)) return false;
+    const parent = parentLayerId ? layersById.get(parentLayerId) : undefined;
+    return (
+      parent?.source.kind === 'character' &&
+      parent.source.characterId === characterId
+    );
+  };
 
   for (const template of project.shotTemplates ?? []) {
     let templateMatched = false;
+    const layersById = new Map(
+      template.snapshot.layers.map((layer) => [layer.id, layer]),
+    );
     for (const layer of template.snapshot.layers) {
       let layerMatched = false;
       let layerKeys = 0;
@@ -282,11 +309,24 @@ export function scanAdaptivePartReferences(
           }
         }
       }
-      for (const attachment of [
-        layer.parentAttachment,
-        ...(layer.parentKeys ?? []).map((key) => key.parentAttachment),
-      ]) {
-        if (attachmentUsesPart(attachment)) {
+      if (
+        attachmentBelongsToCharacter(
+          layersById,
+          layer.parentLayerId,
+          layer.parentAttachment,
+        )
+      ) {
+        layerMatched = true;
+        templateAttachmentCount += 1;
+      }
+      for (const key of layer.parentKeys ?? []) {
+        if (
+          attachmentBelongsToCharacter(
+            layersById,
+            key.parentLayerId,
+            key.parentAttachment,
+          )
+        ) {
           layerMatched = true;
           templateAttachmentCount += 1;
         }
@@ -642,6 +682,69 @@ export class CharacterService {
     let templatesChanged = false;
     const shotTemplates = project.shotTemplates?.map((template) => {
       let templateChanged = false;
+      const templateLayersById = new Map(
+        template.snapshot.layers.map((layer) => [layer.id, layer]),
+      );
+      const templateShot: Shot = {
+        id: template.id,
+        name: template.name,
+        ...template.snapshot,
+        dialogues: [],
+      };
+      const evaluatedLayersAt = (timeMs: number) => {
+        try {
+          return evaluateShotAtTime(templateShot, timeMs, project).layers;
+        } catch {
+          return [];
+        }
+      };
+      const compensateRemovedAttachment = (
+        parentLayerId: string | null | undefined,
+        attachment: LayerParentAttachment,
+        offset: AffineMatrix2D | undefined,
+        timeMs: number,
+      ): AffineMatrix2D => {
+        const identity: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+        if (!parentLayerId) return offset ?? identity;
+        const owner = templateLayersById.get(parentLayerId);
+        const ownerEvaluated = evaluatedLayersAt(timeMs).find(
+          (layer) => layer.id === parentLayerId,
+        );
+        if (!owner || !ownerEvaluated) return offset ?? identity;
+        const targetLocal = resolveLayerAttachmentLocalMatrix(
+          project,
+          owner,
+          ownerEvaluated,
+          attachment.target,
+          () =>
+            buildLayerAttachmentTargetLookup(project, owner, ownerEvaluated),
+        );
+        return multiplyAffineMatrices(
+          targetLocal ?? attachment.ownerLocalFallback,
+          offset ?? identity,
+        );
+      };
+      const belongsToRemovedPart = (
+        parentLayerId: string | null | undefined,
+        attachment:
+          | { target: { kind: string; partId?: string } }
+          | undefined,
+      ): boolean => {
+        if (
+          attachment?.target.kind !== 'character-part' ||
+          attachment.target.partId === undefined ||
+          !removedPartIds.has(attachment.target.partId)
+        ) {
+          return false;
+        }
+        const parent = parentLayerId
+          ? templateLayersById.get(parentLayerId)
+          : undefined;
+        return (
+          parent?.source.kind === 'character' &&
+          parent.source.characterId === character.id
+        );
+      };
       const layers = template.snapshot.layers.map((layer) => {
         let nextLayer = layer;
         if (
@@ -676,30 +779,43 @@ export class CharacterService {
             templateChanged = true;
           }
         }
-        const attachmentTargetsRemoved = (
-          attachment:
-            | { target: { kind: string; partId?: string } }
-            | undefined,
-        ): boolean =>
-          attachment?.target.kind === 'character-part' &&
-          attachment.target.partId !== undefined &&
-          removedPartIds.has(attachment.target.partId);
-        if (attachmentTargetsRemoved(nextLayer.parentAttachment)) {
-          const withoutAttachment = { ...nextLayer };
+        if (belongsToRemovedPart(nextLayer.parentLayerId, nextLayer.parentAttachment)) {
+          const attachment = nextLayer.parentAttachment!;
+          const compensated = compensateRemovedAttachment(
+            nextLayer.parentLayerId,
+            attachment,
+            nextLayer.parentSpaceOffset,
+            0,
+          );
+          const withoutAttachment = {
+            ...nextLayer,
+            parentSpaceOffset: compensated,
+          };
           delete withoutAttachment.parentAttachment;
           nextLayer = withoutAttachment;
           templateChanged = true;
         }
         if (
           nextLayer.parentKeys?.some((key) =>
-            attachmentTargetsRemoved(key.parentAttachment),
+            belongsToRemovedPart(key.parentLayerId, key.parentAttachment),
           )
         ) {
           nextLayer = {
             ...nextLayer,
             parentKeys: nextLayer.parentKeys!.map((key) => {
-              if (!attachmentTargetsRemoved(key.parentAttachment)) return key;
-              const nextKey = { ...key };
+              if (!belongsToRemovedPart(key.parentLayerId, key.parentAttachment)) {
+                return key;
+              }
+              const attachment = key.parentAttachment!;
+              const nextKey = {
+                ...key,
+                parentSpaceOffset: compensateRemovedAttachment(
+                  key.parentLayerId,
+                  attachment,
+                  key.parentSpaceOffset,
+                  key.timeMs,
+                ),
+              };
               delete nextKey.parentAttachment;
               return nextKey;
             }),

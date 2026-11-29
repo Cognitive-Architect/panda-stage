@@ -5,6 +5,8 @@ import {
   buildProjectResourceImportPreview,
   collectEffectiveImportScope,
   collectProjectResourceClosure,
+  evaluateShotAtTime,
+  projectShotMouth,
   PROJECT_FPS,
   PROJECT_HEIGHT,
   PROJECT_SCHEMA_VERSION,
@@ -14,7 +16,7 @@ import {
   type Project,
 } from '../../src/domain';
 import type { ProjectResourceImportSelection } from '../../src/shared/project-resource-import-api';
-import { buildProject, IDS } from './domain/testProject';
+import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProject';
 
 const SRC = {
   project: 'a1443000-0000-4000-8000-000000000001',
@@ -589,5 +591,136 @@ describe('cross-project named Shot template import (#1443)', () => {
         ? mouthPoseEvent.poseId
         : undefined,
     ).toBe(importedPoseId);
+    const evaluated = projectShotMouth(
+      validated,
+      shot,
+      evaluateShotAtTime(shot, 250, validated),
+      null,
+    );
+    const characterLayer = shot.layers.find(
+      (layer) => layer.name === '角色',
+    )!;
+    const evaluatedCharacter = evaluated.layers.find(
+      (layer) => layer.id === characterLayer.id,
+    )!;
+    expect(evaluatedCharacter.mouthPose?.id).toBe(importedPoseId);
+  });
+
+  it('does not create or copy dependency definitions unique to a reused unrelated character (#1486 P2-02)', () => {
+    const { project, templateId } = sourceProjectWithTemplate();
+    const uniqueAssetId = 'e1444800-0000-4000-8000-000000000001';
+    const uniqueAnimationId = 'e1444800-0000-4000-8000-000000000002';
+    const characterBId = 'e1444800-0000-4000-8000-000000000003';
+    const voiceBId = 'e1444800-0000-4000-8000-000000000004';
+    const templateAnimation = buildProjectWithAnimation().animations[0]!;
+    const uniqueAnimation = {
+      ...structuredClone(templateAnimation),
+      id: uniqueAnimationId,
+      name: '配角专属动画',
+      frames: templateAnimation.frames.map((frame) => ({
+        ...frame,
+        assetId: uniqueAssetId,
+      })),
+    };
+    const characterB = {
+      ...structuredClone(project.characters[0]!),
+      id: characterBId,
+      name: '无关配角',
+      defaultVoiceProfileId: voiceBId,
+      talkingAnimationId: uniqueAnimationId,
+    };
+    const voiceB = {
+      ...structuredClone(project.voiceProfiles[0]!),
+      id: voiceBId,
+      characterId: characterBId,
+      name: '配角配音',
+    };
+    const source = ProjectSchema.parse({
+      ...project,
+      assets: [
+        ...project.assets,
+        {
+          id: uniqueAssetId,
+          kind: 'image',
+          name: '配角专属素材',
+          relativePath: 'assets/images/b-unique.png',
+          mimeType: 'image/png',
+          sha256: 'a'.repeat(64),
+          width: 640,
+          height: 640,
+          usage: 'uncategorized',
+          keywords: [],
+        },
+      ],
+      animations: [...project.animations, uniqueAnimation],
+      characters: [...project.characters, characterB],
+      voiceProfiles: [...project.voiceProfiles, voiceB],
+    });
+    const selections = [
+      selection(templateId),
+      { kind: 'character' as const, id: characterBId },
+    ];
+    const closure = collectProjectResourceClosure(source, selections);
+    expect(closure.animationIds).toContain(uniqueAnimationId);
+    expect(closure.assetIds).toContain(uniqueAssetId);
+
+    const reusedCharacters = new Map([
+      [
+        characterBId,
+        {
+          kind: 'character' as const,
+          sourceId: characterBId,
+          sourceName: characterB.name,
+          targetId: 'e1444800-0000-4000-8000-000000000005',
+          targetName: characterB.name,
+          voiceProfileId: 'e1444800-0000-4000-8000-000000000006',
+          dependencyAnimationIds: [],
+          dependencyAssetIds: [],
+        },
+      ],
+    ]);
+    const scope = collectEffectiveImportScope(
+      source,
+      selections,
+      closure,
+      new Map(),
+      reusedCharacters,
+    );
+    expect(scope.charactersToCreate.map((character) => character.id)).toEqual([
+      source.characters[0]!.id,
+    ]);
+    expect(scope.animationsToCreate.map((animation) => animation.id)).not.toContain(
+      uniqueAnimationId,
+    );
+    expect(scope.assetsToTransfer.map((asset) => asset.id)).not.toContain(
+      uniqueAssetId,
+    );
+    expect(scope.subtitleStylesToCreate).toHaveLength(1);
+
+    const candidate = buildImportedProjectCandidate({
+      targetProject: targetProject(),
+      sourceProject: source,
+      closure,
+      plannedAssets: scope.assetsToTransfer.map((asset, index) => ({
+        sourceAsset: asset,
+        targetId: `e1444900-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+        reused: false,
+        targetRelativePath: `assets/${asset.name}`,
+      })),
+      createId: sequentialIds('e1444a00'),
+      updatedAtIso: NOW,
+      selections,
+      reusedCharacters,
+    });
+    expect(
+      candidate.project.animations.some(
+        (animation) => animation.id === uniqueAnimationId,
+      ),
+    ).toBe(false);
+    expect(
+      candidate.project.assets.some((asset) => asset.id === uniqueAssetId),
+    ).toBe(false);
+    expect(candidate.createdShotIds).toHaveLength(1);
+    expect(() => ProjectSchema.parse(candidate.project)).not.toThrow();
   });
 });

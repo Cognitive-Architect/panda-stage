@@ -3,6 +3,8 @@ import {
   buildImportedProjectCandidate,
   collectProjectResourceClosure,
   createLayerAnimationClip,
+  evaluateShotAtTime,
+  evaluatedLayerWorldMatrix,
   LayerService,
   PROJECT_FPS,
   PROJECT_HEIGHT,
@@ -102,11 +104,79 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
             },
       ),
     });
+
+    // Static + dynamic part attachments must survive the cross-project mapping
+    // and resolve through the formal parent-space evaluator without fallback.
+    const secondCharacterLayer = new LayerService().createFromAdaptiveCharacter(
+      source,
+      IDS.shot,
+      fixture.characterId,
+      { x: 700, y: 620 },
+    );
+    const propId = 'e1444800-0000-4000-8000-0000000000a1';
+    const fallback = { a: 1, b: 0, c: 0, d: 1, tx: 5, ty: 7 };
+    const sourceWithProp = ProjectSchema.parse({
+      ...secondCharacterLayer.project,
+      shots: secondCharacterLayer.project.shots.map((shot) =>
+        shot.id !== IDS.shot
+          ? shot
+          : {
+              ...shot,
+              layers: [
+                ...shot.layers,
+                {
+                  id: propId,
+                  name: '跨工程道具',
+                  source: { kind: 'asset', assetId: IDS.assetBg },
+                  anchor: 'center',
+                  x: 0,
+                  y: 0,
+                  scaleX: 1,
+                  scaleY: 1,
+                  rotationDeg: 0,
+                  opacity: 1,
+                  visible: true,
+                  zIndex: 9,
+                  locked: false,
+                  flipX: false,
+                  parentLayerId: fixture.layerId,
+                  parentAttachment: {
+                    target: { kind: 'character-part', partId: fixture.imagePartId },
+                    ownerLocalFallback: fallback,
+                  },
+                  parentSpaceOffset: { a: 1, b: 0.1, c: -0.1, d: 1, tx: 12, ty: -4 },
+                  parentKeys: [
+                    {
+                      timeMs: 0,
+                      parentLayerId: fixture.layerId,
+                      parentAttachment: {
+                        target: { kind: 'character-part', partId: fixture.imagePartId },
+                        ownerLocalFallback: fallback,
+                      },
+                      parentSpaceOffset: { a: 1, b: 0.2, c: -0.2, d: 1, tx: 9, ty: 3 },
+                      depthMode: 'inherit',
+                    },
+                    {
+                      timeMs: 1_000,
+                      parentLayerId: secondCharacterLayer.layer.id,
+                      parentAttachment: {
+                        target: { kind: 'character-part', partId: fixture.imagePartId },
+                        ownerLocalFallback: fallback,
+                      },
+                      parentSpaceOffset: { a: 1, b: 0, c: 0, d: 1, tx: -6, ty: 5 },
+                      depthMode: 'inherit',
+                    },
+                  ],
+                },
+              ],
+            },
+      ),
+    });
     const service = new ShotService({
       createId: sequentialIds('e1444100'),
       now: () => new Date(NOW),
     });
-    const withTemplate = service.saveShotTemplate(source, IDS.shot, {
+    const withTemplate = service.saveShotTemplate(sourceWithProp, IDS.shot, {
       name: '动画核模板',
     });
     const templateId = withTemplate.shotTemplates![0]!.id;
@@ -184,6 +254,20 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
     for (const track of characterClip.tracks) {
       expect(partIds.has(track.target.partId)).toBe(true);
       expect(track.keys[1]?.value).toBe(30);
+    }
+    const candidatePropId = shot.layers.find(
+      (layer) => layer.name === '跨工程道具',
+    )!.id;
+    for (const timeMs of [0, 1_000]) {
+      const evaluated = evaluateShotAtTime(shot, timeMs, validated);
+      const evaluatedProp = evaluated.layers.find(
+        (layer) => layer.id === candidatePropId,
+      )!;
+      expect(evaluatedProp.parentAttachmentFallback).toBeUndefined();
+      const world = evaluatedLayerWorldMatrix(evaluatedProp);
+      for (const key of ['a', 'b', 'c', 'd', 'tx', 'ty'] as const) {
+        expect(Number.isFinite(world[key])).toBe(true);
+      }
     }
     expect(candidate.createdShotIds).toEqual([shot.id]);
   });

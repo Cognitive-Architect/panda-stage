@@ -360,7 +360,7 @@ describe('cross-project template definition remapping (#1484 P2-01/02/03)', () =
       partId: NEW.partB,
     });
     expect(propLayer.parentKeys?.[1]?.parentLayerId).toBe(nodeLayer.id);
-    
+
 
     const mouthPose = shot.timelineEvents.find(
       (event) => event.type === 'mouth-pose',
