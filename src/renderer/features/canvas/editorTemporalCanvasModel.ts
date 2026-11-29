@@ -87,6 +87,11 @@ function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
         ...(layer.source.kind === 'control' ? { control: true } : {}),
         ...(evaluatedLayer?.effectiveDepth !== undefined ? { effectiveDepth: evaluatedLayer.effectiveDepth } : {}),
         ...(evaluatedLayer?.effectiveCameraSpace ? { effectiveCameraSpace: evaluatedLayer.effectiveCameraSpace } : {}),
+        // #1490: the Base Edit View keeps the formal FK pose so the direct
+        // Bone handles project the same matrices Preview/Export consume.
+        ...(evaluatedLayer?.characterBonePose
+          ? { characterBonePose: evaluatedLayer.characterBonePose }
+          : {}),
         ...(layer.animationClip ? {
           animationValues: evaluatedLayer?.animationValues,
           animationTimeMs: 0,

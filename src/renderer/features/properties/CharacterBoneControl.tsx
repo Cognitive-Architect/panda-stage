@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -17,6 +17,7 @@ import {
   type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui/Button';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
@@ -92,13 +93,40 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
     const bone = tree.byId.get(boneId);
     return bone ? [bone] : [];
   }) : [];
-  const [selectedBoneId, setSelectedBoneId] = useState<string | null>(bones[0]?.id ?? null);
+  const [localBoneId, setLocalBoneId] = useState<string | null>(bones[0]?.id ?? null);
+  const storeBoneId = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedBoneId,
+  );
   const [settings, setSettings] = useState<BoneSettingsDraft>();
   const [pose, setPose] = useState<BonePoseDraft>();
   const [error, setError] = useState('');
   const [lockError, setLockError] = useState('');
   const [rangeDraft, setRangeDraft] = useState<{ lockId: string; start: string; end: string }>();
-  const selected = bones.find((bone) => bone.id === selectedBoneId) ?? bones[0];
+  const selected = bones.find((bone) => bone.id === storeBoneId) ??
+    bones.find((bone) => bone.id === localBoneId) ??
+    bones[0];
+  const canvasBoneMode = Boolean(selected && storeBoneId === selected.id);
+  // Bone pose tracks live in the Character Clip v1. A Layer animated by another
+  // Clip version degrades locally with an explicit reason instead of failing on commit.
+  const canvasBonePosingSupported =
+    !layer.animationClip || layer.animationClip.version === 1;
+  const selectBone = (boneId: string): void => {
+    try {
+      selectionStore.selectBone(boneId);
+      setLocalBoneId(boneId);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法选择骨骼。');
+    }
+  };
+  const toggleCanvasBoneMode = (): void => {
+    if (!selected) return;
+    if (canvasBoneMode) {
+      selectionStore.selectBone(null);
+      return;
+    }
+    selectBone(selected.id);
+  };
   const protectedIds = characterBoneProtectedPartIds(character);
   const bindableParts = character.parts.filter((part) =>
     part.visible && !protectedIds.has(part.partId));
@@ -284,7 +312,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
       const created = nextCharacter?.mode === 'adaptive-parts'
         ? nextCharacter.bones?.at(-1)
         : undefined;
-      if (created) setSelectedBoneId(created.id);
+      if (created) selectBone(created.id);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法新建骨骼。');
@@ -298,7 +326,8 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
       if (!state) return;
       const next = boneService.deleteBone(state.project, character.id, selected.id);
       mutate(next, '删除骨骼');
-      setSelectedBoneId(null);
+      selectionStore.selectBone(null);
+      setLocalBoneId(null);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法删除骨骼。');
@@ -412,9 +441,14 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
     <summary>骨骼</summary>
     {bones.length ? <div className="animation-curve-fields">
       <label>当前骨骼<select value={selected?.id ?? ''} disabled={!editable}
-        onChange={(event) => { setSelectedBoneId(event.target.value); setError(''); }}>
+        onChange={(event) => { selectBone(event.target.value); setError(''); }}>
         {bones.map((bone, index) => <option key={bone.id} value={bone.id}>{boneDisplayName(bone, index)}</option>)}
       </select></label>
+      <Button variant="secondary" disabled={!editable || !selected || !canvasBonePosingSupported}
+        aria-pressed={canvasBoneMode}
+        title={canvasBonePosingSupported ? undefined : '当前图层动作版本不支持骨骼姿态。'}
+        onClick={toggleCanvasBoneMode}>{canvasBoneMode ? '退出画布摆骨骼' : '在画布摆骨骼'}</Button>
+      {canvasBonePosingSupported ? null : <p role="note">当前图层动作版本不支持骨骼姿态。</p>}
       <Button variant="secondary" disabled={!editable || !selected}
         onClick={() => createBone(selected?.id ?? null)}>新建子骨骼</Button>
       <Button variant="secondary" disabled={!editable || !selected}

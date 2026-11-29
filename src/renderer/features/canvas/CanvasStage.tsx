@@ -15,6 +15,7 @@ import type Konva from 'konva';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture } from './characterMotionGesture';
 import { CharacterArmAssemblyOverlay, characterArmAssemblyPrompt } from './CharacterArmAssemblyOverlay';
+import { CharacterBonePoseOverlay } from './CharacterBonePoseOverlay';
 import { characterArmChainLabels, updateArmAssemblyPart, useCharacterArmAssembly, useCharacterArmTool } from './CharacterArmTool';
 import { CharacterArmHandle } from './CharacterArmHandle';
 import type { AnimationCurveDraft } from '../timeline/AnimationCurveDraft';
@@ -43,6 +44,7 @@ import {
   isValidFrameTime,
   type FlaShapeVertexTarget,
   type Layer,
+  type Project,
 } from '../../../domain';
 import {
   Group,
@@ -412,6 +414,7 @@ export function CanvasStage({
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const [motionError, setMotionError] = useState('');
@@ -438,6 +441,18 @@ export function CanvasStage({
   const [showCameraView, setShowCameraView] = useState(true);
   const [cameraToolShotId, setCameraToolShotId] = useState<string | null>(null);
   const [cameraCurveDraft, setCameraCurveDraft] = useState<ShotCameraCurveDraft | null>(null);
+  // #1490: a direct Bone gesture previews a formal evaluation candidate without
+  // creating a revision, dirty state or History entry. Identity guards below
+  // drop the draft on any context change.
+  const [characterBonePreview, setCharacterBonePreview] = useState<{
+    readonly project: Project;
+    readonly projectInstanceId: number;
+    readonly projectId: string;
+    readonly projectRoot: string;
+    readonly revision: number;
+    readonly shotId: string;
+    readonly layerId: string;
+  } | null>(null);
   const activeCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
     projectInstanceId,
     revision: snapshot?.revision,
@@ -475,6 +490,24 @@ export function CanvasStage({
     scenePreview.revision === snapshot?.revision
     ? scenePreview
     : null;
+  const activeCharacterBonePreview =
+    !armAssembly &&
+    characterBonePreview &&
+    projectInstanceId !== null &&
+    snapshot !== null &&
+    characterBonePreview.projectInstanceId === projectInstanceId &&
+    characterBonePreview.projectId === snapshot.project.id &&
+    characterBonePreview.projectRoot === snapshot.projectRoot &&
+    characterBonePreview.revision === snapshot.revision &&
+    characterBonePreview.shotId === currentShotId &&
+    characterBonePreview.layerId === selectedLayerId
+      ? characterBonePreview.project
+      : null;
+  useLayoutEffect(() => {
+    if (characterBonePreview && !activeCharacterBonePreview) {
+      setCharacterBonePreview(null);
+    }
+  }, [activeCharacterBonePreview, characterBonePreview]);
   const effectiveCameraProject =
     activeCameraCurveDraft?.project ??
     activeDepthPreview?.previewProject ??
@@ -513,6 +546,7 @@ export function CanvasStage({
     activeScenePreview?.previewProject ??
     activeLayoutPreview?.previewProject ??
     activeDepthPreview?.previewProject ??
+    activeCharacterBonePreview ??
     activeCameraCurveDraft?.project ??
     activeCurveDraft?.project ??
     snapshot?.project ??
@@ -1340,6 +1374,16 @@ export function CanvasStage({
       ({ layer }) => layer.id === selectedLayerId,
     ) ?? null;
   const selectedArmLayerSource = selectedStageLayer?.layer.source;
+  const selectedBoneCharacter =
+    snapshot && selectedArmLayerSource?.kind === 'character'
+      ? snapshot.project.characters.find(
+          (candidate) => candidate.id === selectedArmLayerSource.characterId,
+        )
+      : undefined;
+  const editableBoneCharacter =
+    selectedBoneCharacter?.mode === 'adaptive-parts'
+      ? selectedBoneCharacter
+      : undefined;
   let selectedArmChain: CharacterArmChainEntry | undefined;
   if (snapshot && selectedArmLayerSource?.kind === 'character') {
     const character = snapshot.project.characters.find(({ id }) => id === selectedArmLayerSource.characterId);
@@ -1539,7 +1583,70 @@ export function CanvasStage({
       ? isStageLayerVisualReady(selectedStageLayer)
       : false,
   });
-  const transformerVisible = !armAssembly && !activeCurveMotion && (structuredTransformerVisible || layerTransformerVisible);
+  const transformerVisible = !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  // #1490: direct Bone posing is an editor-only overlay; it never enters the
+  // Stage render model, Preview/Export, effects caches or the output path.
+  const characterBonePoseVisible = Boolean(
+    snapshot &&
+      shot &&
+      selectedLayerId &&
+      selectedBoneId &&
+      editableBoneCharacter &&
+      selectedStageLayer &&
+      selectedStageLayer.layer.source.kind === 'character' &&
+      !selectedStageLayer.layer.locked &&
+      !armAssembly &&
+      !cameraTool &&
+      !pickingParent &&
+      !activeScenePreview &&
+      !activeLayoutPreview &&
+      !activeDepthPreview &&
+      !activeCameraCurveDraft &&
+      !activeCurveDraft &&
+      !activeEffects &&
+      !activeCurveMotion &&
+      !flaGraphicEditActive &&
+      (editableBoneCharacter.bones?.length ?? 0) > 0 &&
+      (!selectedStageLayer.layer.animationClip ||
+        Boolean(selectedStageLayer.evaluated.characterBonePose?.length)),
+  );
+  const setCharacterBonePreviewProject = (project: Project | null): void => {
+    if (
+      !project ||
+      projectInstanceId === null ||
+      !snapshot ||
+      !shot ||
+      !selectedLayerId
+    ) {
+      setCharacterBonePreview(null);
+      return;
+    }
+    setCharacterBonePreview({
+      project,
+      projectInstanceId,
+      projectId: snapshot.project.id,
+      projectRoot: snapshot.projectRoot,
+      revision: snapshot.revision,
+      shotId: shot.id,
+      layerId: selectedLayerId,
+    });
+  };
+  // A preview must never outlive the overlay that owns it (for example when
+  // the selection or the active tool changes mid-gesture).
+  useLayoutEffect(() => {
+    if (!characterBonePoseVisible && characterBonePreview) {
+      setCharacterBonePreview(null);
+    }
+  }, [characterBonePoseVisible, characterBonePreview]);
+  const selectBoneForPose = (boneId: string): void => {
+    try {
+      selectionStore.selectBone(boneId);
+    } catch (error) {
+      setInteractionStatus(
+        error instanceof Error ? error.message : '无法选择骨骼。',
+      );
+    }
+  };
   const backgroundSelected =
     Boolean(backgroundLayer && selectedLayerId === backgroundLayer.render.id);
   const backgroundListening =
@@ -2303,7 +2410,26 @@ export function CanvasStage({
               </Stage>
               {armAssembly && !waitingForArmVisual && !armVisualUnavailable ? <CharacterArmAssemblyOverlay assembly={armAssembly} scale={transform.scale}
                 update={next => setAssembly?.(current => current === armAssembly ? next : current)} /> : null}
-              {snapshot && shot && selectedLayerId && !armAssembly && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
+              {characterBonePoseVisible && snapshot && shot && selectedStageLayer && editableBoneCharacter && selectedBoneId ? (
+                <CharacterBonePoseOverlay
+                  key={JSON.stringify([projectInstanceId, shot.id, selectedStageLayer.layer.id])}
+                  camera={displayCamera}
+                  character={editableBoneCharacter}
+                  disabled={selectedStageLayer.layer.locked}
+                  evaluated={selectedStageLayer.evaluated}
+                  layer={selectedStageLayer.layer}
+                  scale={transform.scale}
+                  selectedBoneId={selectedBoneId}
+                  shot={shot}
+                  snapshot={snapshot}
+                  timeMs={resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs)}
+                  onError={setInteractionStatus}
+                  onPreviewProject={setCharacterBonePreviewProject}
+                  onSelectBone={selectBoneForPose}
+                  onStatus={setInteractionStatus}
+                />
+              ) : null}
+              {snapshot && shot && selectedLayerId && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
                 key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, armChainId, timelineUi.currentTimeMs, snapshot.revision])}
                 snapshot={snapshot}
                 chainId={armChainId}

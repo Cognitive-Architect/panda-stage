@@ -1,22 +1,34 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
+  applyTargetKeyMoves,
+  compositeKeyTimesForTarget,
   deleteTargetKeyAtTime,
   evaluateTargetMotionValues,
+  hasTargetOutgoingInterval,
   NEUTRAL_ANIMATION_MOTION,
+  pasteTargetKeySnapshotAtTime,
+  planTargetKeysRetime,
+  readTargetAuthoredKeyValues,
+  setTargetKeyEasing,
+  targetCompositeKeyEasing,
   upsertTargetKeyValues,
   type AnimationMotionValues,
+  type TargetRetimePolicy,
 } from '../animation-track-ops';
 import {
   characterBoneProtectedPartIds,
   characterBoneTargetRef,
   characterBoneWorldRestTransforms,
+  clampCharacterBonePoseRotation,
   resolveCharacterBoneTree,
 } from '../character-bone-pose';
 import { pruneCharacterVectorSkins } from '../character-vector-skin';
 import { characterPartSourceBounds } from '../geometry/characterPartLayout';
 import {
+  AnimationInterpolationSchema,
   CharacterPoseAnimationClipV0Schema,
   type AnimationClipV0,
+  type AnimationInterpolation,
   type AnimationProperty,
 } from '../models/animationCore';
 import { createCharacterPartAnimationClip } from '../character-part-animation';
@@ -59,6 +71,113 @@ export interface CharacterBonePoseInput {
   readonly layerId: string;
   readonly boneId: string;
   readonly timeMs: number;
+}
+
+export interface CharacterBoneKeyRetimeInput {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly boneId: string;
+  readonly fromTimeMs: number;
+  readonly toTimeMs: number;
+}
+
+export interface CharacterBoneKeysRetimeInput {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly boneId: string;
+  readonly fromTimesMs: readonly number[];
+  readonly deltaFrames: number;
+}
+
+export interface CharacterBonePasteInput {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly boneId: string;
+  readonly targetTimeMs: number;
+  readonly pose: AnimationMotionValues;
+}
+
+export interface CharacterBoneEasingInput {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly boneId: string;
+  readonly timeMs: number;
+  readonly interpolationToNext: AnimationInterpolation;
+}
+
+/** Retime messages for Bone pose keys; mirrors the existing Part Motion policy. */
+export const CHARACTER_BONE_RETIME_POLICY: TargetRetimePolicy = {
+  disallowCrossingUnselected: true,
+  messages: {
+    emptySelection: '请先选择要移动的骨骼关键帧。',
+    duplicateSource: '存在重复的源骨骼关键帧时间。',
+    sourceZeroProtected: '0 秒基础姿势关键帧不可移动。',
+    targetZeroProtected: '关键帧不能移动到 0 秒基础姿势位置。',
+    invalidSourceGrid: '源关键帧时间必须在项目帧网格上。',
+    invalidTargetGrid: '目标时间必须在项目帧网格上。',
+    missingSource: '找不到要移动的骨骼关键帧。',
+    duplicateTarget: '批量移动后关键帧时间发生重叠。',
+    outOfShot: '目标时间不能超出镜头时长。',
+    collision: '目标时间已存在骨骼关键帧。',
+    crossUnselected: '骨骼关键帧不能越过未选中的相邻关键帧。',
+  },
+};
+
+type CharacterBoneLayer = Project['shots'][number]['layers'][number];
+
+function boneClipTracks(layer: CharacterBoneLayer | undefined) {
+  return layer?.animationClip?.version === 1 ? layer.animationClip.tracks : [];
+}
+
+/** Composite Key timestamps across the five Pose Property Tracks of one Bone. */
+export function characterBoneCompositeKeyTimes(
+  layer: CharacterBoneLayer | undefined,
+  boneId: string,
+): number[] {
+  if (!layer) return [];
+  return compositeKeyTimesForTarget(boneClipTracks(layer), characterBoneTargetRef(layer.id, boneId));
+}
+
+/** True when at least one Bone Pose Property Track has a real outgoing interval at `timeMs`. */
+export function hasCharacterBoneCompositeKeyOutgoingInterval(
+  layer: CharacterBoneLayer | undefined,
+  boneId: string,
+  timeMs: number,
+): boolean {
+  if (!layer) return false;
+  return hasTargetOutgoingInterval(
+    boneClipTracks(layer),
+    characterBoneTargetRef(layer.id, boneId),
+    timeMs,
+  );
+}
+
+/** Shared outgoing interpolation across the Bone's outgoing Property Keys, or `null`. */
+export function characterBoneCompositeKeyEasing(
+  layer: CharacterBoneLayer | undefined,
+  boneId: string,
+  timeMs: number,
+): AnimationInterpolation | null {
+  if (!layer) return null;
+  return targetCompositeKeyEasing(
+    boneClipTracks(layer),
+    characterBoneTargetRef(layer.id, boneId),
+    timeMs,
+  );
+}
+
+/** Reads ONLY the Property Keys actually authored for one Bone at `timeMs`. */
+export function readCharacterBoneAuthoredKeyValues(
+  layer: CharacterBoneLayer | undefined,
+  boneId: string,
+  timeMs: number,
+): Partial<AnimationMotionValues> | null {
+  if (!layer) return null;
+  return readTargetAuthoredKeyValues(
+    boneClipTracks(layer),
+    characterBoneTargetRef(layer.id, boneId),
+    timeMs,
+  );
 }
 
 function adaptiveCharacter(project: Project, characterId: string): AdaptivePartsCharacter {
@@ -397,14 +516,27 @@ export class CharacterBoneService {
     input: CharacterBonePoseInput,
     changes: Partial<AnimationMotionValues>,
   ): Project {
-    const { shot, layer } = requireEditableBonePoseContext(project, input);
+    const { shot, layer, character } = requireEditableBonePoseContext(project, input);
+    // Canvas handles, paste and the Inspector share one FK limit rule.
+    const rotations = changes['transform.rotationDeg'];
+    const boundedChanges: Partial<AnimationMotionValues> =
+      rotations === undefined
+        ? changes
+        : {
+            ...changes,
+            'transform.rotationDeg': clampCharacterBonePoseRotation(
+              requireBone(character, input.boneId),
+              rotations,
+            ),
+          };
     const current = characterBonePoseValues(project, input);
-    const properties = (Object.keys(changes) as AnimationProperty[])
-      .filter((property) => changes[property] !== undefined && changes[property] !== current[property]);
+    const properties = (Object.keys(boundedChanges) as AnimationProperty[])
+      .filter((property) =>
+        boundedChanges[property] !== undefined && boundedChanges[property] !== current[property]);
     if (properties.length === 0) return project;
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
     const target = characterBoneTargetRef(layer.id, input.boneId);
-    const nextTracks = upsertTargetKeyValues(clip.tracks, target, input.timeMs, changes);
+    const nextTracks = upsertTargetKeyValues(clip.tracks, target, input.timeMs, boundedChanges);
     if (nextTracks === clip.tracks) return project;
     return replaceLayerAnimationClip(project, shot.id, layer.id, { ...clip, tracks: nextTracks });
   }
@@ -425,6 +557,110 @@ export class CharacterBoneService {
       { protectedBaseMessage: '0 秒基础姿势关键帧不可删除。', missingMessage: '找不到要删除的骨骼关键帧。' },
     );
     return replaceLayerAnimationClip(project, input.shotId, input.layerId, { ...clip, tracks: nextTracks });
+  }
+
+  /** Atomically moves all Pose Keys of one Bone from `fromTimeMs` to `toTimeMs`. */
+  retimeBoneKey(project: Project, input: CharacterBoneKeyRetimeInput): Project {
+    const { shot, layer } = requireEditableBonePoseContext(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      boneId: input.boneId,
+      timeMs: input.fromTimeMs,
+    });
+    if (!isValidFrameTime(input.fromTimeMs)) throw new Error('源关键帧时间必须在项目帧网格上。');
+    if (!isValidFrameTime(input.toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
+    if (input.fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
+    if (input.toTimeMs === 0) throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
+    const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    if (!clip) throw new Error('找不到要移动的骨骼关键帧。');
+    const target = characterBoneTargetRef(layer.id, input.boneId);
+    const plan = planTargetKeysRetime(
+      clip.tracks,
+      target,
+      shot.durationMs,
+      { fromTimesMs: [input.fromTimeMs], deltaMs: input.toTimeMs - input.fromTimeMs },
+      CHARACTER_BONE_RETIME_POLICY,
+    );
+    if (!plan.changed) return project;
+    return replaceLayerAnimationClip(project, input.shotId, input.layerId, {
+      ...clip,
+      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
+    });
+  }
+
+  /** Atomically batch-shifts selected Pose Keys of one Bone with full-set validation. */
+  retimeBoneKeys(project: Project, input: CharacterBoneKeysRetimeInput): Project {
+    const { shot, layer } = requireEditableBonePoseContext(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      boneId: input.boneId,
+      timeMs: 0,
+    });
+    const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    const target = characterBoneTargetRef(layer.id, input.boneId);
+    const plan = planTargetKeysRetime(
+      boneClipTracks(layer),
+      target,
+      shot.durationMs,
+      { fromTimesMs: input.fromTimesMs, deltaFrames: input.deltaFrames },
+      CHARACTER_BONE_RETIME_POLICY,
+    );
+    if (!plan.changed || !clip) return project;
+    return replaceLayerAnimationClip(project, input.shotId, input.layerId, {
+      ...clip,
+      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
+    });
+  }
+
+  /** Atomically writes the full copied Bone pose onto another frame as one update. */
+  pasteBonePose(project: Project, input: CharacterBonePasteInput): Project {
+    const { shot, layer } = requireEditableBonePoseContext(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      boneId: input.boneId,
+      timeMs: input.targetTimeMs,
+    });
+    for (const value of Object.values(input.pose)) {
+      if (!Number.isFinite(value)) throw new Error('复制的骨骼姿势数值无效。');
+    }
+    const clip = layer.animationClip?.version === 1
+      ? layer.animationClip
+      : createCharacterPartAnimationClip(project, shot.id, layer.id);
+    const target = characterBoneTargetRef(layer.id, input.boneId);
+    const nextTracks = pasteTargetKeySnapshotAtTime(
+      clip.tracks,
+      target,
+      shot.durationMs,
+      input.targetTimeMs,
+      input.pose,
+      { invalidFrameMessage: '请先将播放头移到镜头内的有效帧。' },
+    );
+    if (layer.animationClip && nextTracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, shot.id, layer.id, { ...clip, tracks: nextTracks });
+  }
+
+  /** Sets outgoing interpolation only on Pose Property Keys that have a next key. */
+  setBoneKeyEasing(project: Project, input: CharacterBoneEasingInput): Project {
+    const { layer } = requireEditableBonePoseContext(project, input);
+    if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
+    const easing = AnimationInterpolationSchema.parse(input.interpolationToNext);
+    const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    const compositeTimes = characterBoneCompositeKeyTimes(layer, input.boneId);
+    if (!clip || !compositeTimes.includes(input.timeMs)) {
+      throw new Error('找不到要修改补间的骨骼关键帧。');
+    }
+    const nextTracks = setTargetKeyEasing(
+      clip.tracks,
+      characterBoneTargetRef(layer.id, input.boneId),
+      input.timeMs,
+      easing,
+      { missingOutgoingMessage: '该骨骼关键帧没有可设置插值的后续区间。' },
+    );
+    if (nextTracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, input.shotId, input.layerId, {
+      ...clip,
+      tracks: nextTracks,
+    });
   }
 
   /** Resets one Bone pose to neutral at the playhead (one key, one undo). */

@@ -7,8 +7,12 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  characterBoneCompositeKeyEasing,
+  characterBoneCompositeKeyTimes,
+  characterBonePoseValues,
   characterCompositeKeyEasing,
   characterCompositeKeyTimes,
+  CharacterBoneService,
   CharacterMotionService,
   characterMotionValues,
   characterNodeCompositeKeyEasing,
@@ -17,13 +21,16 @@ import {
   characterNodeMotionValues,
   deleteMouthCueEvent,
   frameTimeMs,
+  hasAuthoredCharacterBoneMotion,
   hasAuthoredCharacterPartMotion,
+  hasCharacterBoneCompositeKeyOutgoingInterval,
   hasCharacterNodeCompositeKeyOutgoingInterval,
   hasCompositeKeyOutgoingInterval,
   isValidFrameTime,
   lastValidFrameTime,
   TIMELINE_FPS,
   type AnimationInterpolation,
+  type CharacterBone,
   type CharacterMotionValues,
   type CharacterNodeId,
   type Layer,
@@ -40,6 +47,8 @@ import { shotStore } from '../../stores/shotStore';
 import { characterMotionParts } from '../canvas/characterMotionContext';
 import {
   adaptivePartIdForNodeId,
+  characterBoneDisplayName,
+  resolveCharacterBoneList,
   resolveCharacterView,
   type CharacterNode,
 } from '../characters/characterView';
@@ -69,7 +78,20 @@ interface PoseClipboard {
   pose: CharacterMotionValues;
 }
 
-type MotionLaneKind = 'v1' | 'v3';
+type MotionLaneKind = 'v1' | 'v3' | 'bone';
+
+const BONE_TARGET_PREFIX = 'bone:';
+
+/** Bone rows reuse the Composite Key UI with a namespaced target identity. */
+function boneTargetKey(boneId: string): string {
+  return `${BONE_TARGET_PREFIX}${boneId}`;
+}
+
+function boneIdFromTargetKey(targetKey: string): string {
+  return targetKey.startsWith(BONE_TARGET_PREFIX)
+    ? targetKey.slice(BONE_TARGET_PREFIX.length)
+    : targetKey;
+}
 
 interface MotionTargetAdapter {
   readonly kind: MotionLaneKind;
@@ -96,6 +118,7 @@ interface MotionTargetAdapter {
 
 const motionService = new CharacterMotionService();
 const nodeMotionService = new CharacterNodeMotionService();
+const boneService = new CharacterBoneService();
 
 const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
   v1: {
@@ -230,6 +253,84 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
     isSelected: (targetId) => selectionStore.getSelectedCharacterNodeId() === targetId,
     select: (targetId) => selectionStore.selectCharacterNode(targetId as CharacterNodeId),
   },
+  bone: {
+    kind: 'bone',
+    undoLabels: {
+      paste: '粘贴骨骼姿势',
+      delete: '删除骨骼关键帧',
+      retimeSingle: '调整骨骼关键帧时间',
+      retimeBatch: '批量调整骨骼关键帧时间',
+      easing: '修改骨骼关键帧补间',
+    },
+    keyTimes: (boneLayer, targetId) =>
+      characterBoneCompositeKeyTimes(boneLayer, boneIdFromTargetKey(targetId)),
+    hasOutgoingInterval: (boneLayer, targetId, timeMs) =>
+      hasCharacterBoneCompositeKeyOutgoingInterval(
+        boneLayer,
+        boneIdFromTargetKey(targetId),
+        timeMs,
+      ),
+    easing: (boneLayer, targetId, timeMs) =>
+      characterBoneCompositeKeyEasing(
+        boneLayer,
+        boneIdFromTargetKey(targetId),
+        timeMs,
+      ),
+    readPose: (project, shotId, layerId, targetId, timeMs) =>
+      characterBonePoseValues(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        timeMs,
+      }),
+    deleteKey: (project, { shotId, layerId, targetId, timeMs }) =>
+      boneService.deleteBoneKey(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        timeMs,
+      }),
+    retimeKey: (project, { shotId, layerId, targetId, fromTimeMs, toTimeMs }) =>
+      boneService.retimeBoneKey(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        fromTimeMs,
+        toTimeMs,
+      }),
+    retimeKeys: (project, { shotId, layerId, targetId, fromTimesMs, deltaFrames }) =>
+      boneService.retimeBoneKeys(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        fromTimesMs,
+        deltaFrames,
+      }),
+    pastePose: (project, { shotId, layerId, targetId, targetTimeMs, pose }) =>
+      boneService.pasteBonePose(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        targetTimeMs,
+        pose,
+      }),
+    setEasing: (project, { shotId, layerId, targetId, timeMs, interpolationToNext }) =>
+      boneService.setBoneKeyEasing(project, {
+        shotId,
+        layerId,
+        boneId: boneIdFromTargetKey(targetId),
+        timeMs,
+        interpolationToNext,
+      }),
+    hasTarget: (boneProject, boneLayer, targetId) =>
+      resolveCharacterBoneList(boneProject, boneLayer).some(
+        (bone) => bone.id === boneIdFromTargetKey(targetId),
+      ),
+    isSelected: (targetId) =>
+      selectionStore.getSelectedBoneId() === boneIdFromTargetKey(targetId),
+    select: (targetId) =>
+      selectionStore.selectBone(boneIdFromTargetKey(targetId)),
+  },
 };
 
 function errorText(error: unknown): string {
@@ -313,6 +414,7 @@ export function CharacterMotionLane({
   );
   const instanceId = editorProjectStore.getProjectInstanceId();
   const nodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const partId = adaptivePartIdForNodeId(nodeId);
   const revealNonce = useSyncExternalStore(
     timelineUiStore.subscribe,
@@ -329,7 +431,7 @@ export function CharacterMotionLane({
   const [error, setError] = useState<string | null>(null);
   const selectedRowRef = useRef<HTMLDivElement>(null);
   const lastFocusedKeyRef = useRef<string | null>(null);
-  const prevNodeIdRef = useRef(nodeId);
+  const prevNodeIdRef = useRef<string | null>(nodeId);
   const prevRevealNonceRef = useRef(revealNonce);
   const overviewTouchSessionRef = useRef<{ pointerId: number; ownerTimeMs: number } | null>(null);
   const suppressOverviewClickRef = useRef(false);
@@ -353,6 +455,7 @@ export function CharacterMotionLane({
     shot.id,
     layer?.id ?? '',
     activeTargetId ?? '',
+    selectedBoneId ?? '',
   ]);
 
   useEffect(() => {
@@ -378,11 +481,12 @@ export function CharacterMotionLane({
   }, [protectedCueTargetId]);
 
   useLayoutEffect(() => {
-    const nodeChanged = nodeId !== prevNodeIdRef.current;
+    const focusedTargetId = selectedBoneId ?? nodeId;
+    const nodeChanged = focusedTargetId !== prevNodeIdRef.current;
     const revealed = revealNonce !== prevRevealNonceRef.current;
-    prevNodeIdRef.current = nodeId;
+    prevNodeIdRef.current = focusedTargetId;
     prevRevealNonceRef.current = revealNonce;
-    if (!nodeId || !layer) {
+    if (!focusedTargetId || !layer) {
       lastFocusedKeyRef.current = null;
       return;
     }
@@ -395,11 +499,11 @@ export function CharacterMotionLane({
       lastFocusedKeyRef.current = null;
       return;
     }
-    const focusKey = `${shot.id}:${layer.id}:${nodeId}`;
+    const focusKey = `${shot.id}:${layer.id}:${focusedTargetId}`;
     if (!revealed && lastFocusedKeyRef.current === focusKey) return;
     lastFocusedKeyRef.current = focusKey;
     focusSelectedPartRow(selectedRowRef.current);
-  }, [groupExpanded, layer, nodeId, revealNonce, shot.id]);
+  }, [groupExpanded, layer, nodeId, revealNonce, selectedBoneId, shot.id]);
 
   if (!layer || !view?.nodes.length) return null;
 
@@ -564,16 +668,34 @@ export function CharacterMotionLane({
     laneMode === 'v1'
       ? allParts.filter((part) => part.partId === partId || authoredPartIds.has(part.partId))
       : [];
-  if (laneMode === 'v1' && visibleParts.length === 0) return null;
+  // #1490: Bone rows reuse this lane's Composite Key UI. They are visible when
+  // direct Bone posing is active or the Character already authored Bone keys.
+  const bones = laneMode === 'v1' ? resolveCharacterBoneList(project, layer) : [];
+  const boneLaneVisible =
+    laneMode === 'v1' &&
+    bones.length > 0 &&
+    (selectedBoneId !== null ||
+      bones.some((bone) => hasAuthoredCharacterBoneMotion(layer, bone.id)));
+  const boneRows = boneLaneVisible ? bones : [];
+  const selectedBoneRowId =
+    selectedBoneId && boneRows.some((bone) => bone.id === selectedBoneId)
+      ? selectedBoneId
+      : null;
+  if (laneMode === 'v1' && visibleParts.length === 0 && boneRows.length === 0) return null;
 
+  const partTargetActive =
+    activeTargetId && visibleParts.some((part) => part.partId === activeTargetId)
+      ? activeTargetId
+      : null;
+  const activeBoneTarget = selectedBoneRowId ? boneTargetKey(selectedBoneRowId) : null;
   const activeTarget =
     laneMode === 'v1'
-      ? activeTargetId && visibleParts.some((part) => part.partId === activeTargetId)
-        ? activeTargetId
-        : null
+      ? activeBoneTarget ?? partTargetActive
       : activeTargetId && motionSemanticNodes.some((node) => node.id === activeTargetId)
         ? activeTargetId
         : null;
+  const activeTargetAdapter =
+    activeTarget?.startsWith(BONE_TARGET_PREFIX) ? ADAPTERS.bone : adapter;
 
   const overviewTimes =
     laneMode === 'v1'
@@ -589,7 +711,9 @@ export function CharacterMotionLane({
       : [];
 
   const activeTimes = activeTarget
-    ? adapter.keyTimes(layer, activeTarget).filter((time) => time <= shot.durationMs)
+    ? activeTargetAdapter
+        .keyTimes(layer, activeTarget)
+        .filter((time) => time <= shot.durationMs)
     : [];
   const selectedKeyTimes =
     activeTarget && selectedKey?.targetId === activeTarget
@@ -612,11 +736,11 @@ export function CharacterMotionLane({
   const hasOutgoingInterval = Boolean(
     activeTarget &&
       singleSelectedKeyTime !== null &&
-      adapter.hasOutgoingInterval(layer, activeTarget, singleSelectedKeyTime),
+      activeTargetAdapter.hasOutgoingInterval(layer, activeTarget, singleSelectedKeyTime),
   );
   const selectedEasing =
     hasOutgoingInterval && activeTarget && singleSelectedKeyTime !== null
-      ? adapter.easing(layer, activeTarget, singleSelectedKeyTime)
+      ? activeTargetAdapter.easing(layer, activeTarget, singleSelectedKeyTime)
       : null;
   const clipboardMatches = clipboard?.scope === scopeKey;
   const validPasteTime =
@@ -624,11 +748,16 @@ export function CharacterMotionLane({
     isValidFrameTime(currentTimeMs) &&
     currentTimeMs <= lastValidFrameTime(shot.durationMs);
 
+  const adapterForTarget = (targetKey: string): MotionTargetAdapter =>
+    targetKey.startsWith(BONE_TARGET_PREFIX) ? ADAPTERS.bone : adapter;
+
   const selectTarget = (targetKey: string): void => {
     if (selectionStore.getSelectedLayerId() !== layer.id) {
       selectionStore.select(layer.id);
     }
-    adapter.select(targetKey);
+    // Selecting a Part row leaves direct Bone posing; a Bone row enters it.
+    if (!targetKey.startsWith(BONE_TARGET_PREFIX)) selectionStore.selectBone(null);
+    adapterForTarget(targetKey).select(targetKey);
   };
 
   const activateKey = (targetKey: string, timeMs: number, shiftKey = false): void => {
@@ -654,7 +783,13 @@ export function CharacterMotionLane({
     if (!activeTarget || singleSelectedKeyTime === null) return;
     try {
       setError(null);
-      const pose = adapter.readPose(project, shot.id, layer.id, activeTarget, singleSelectedKeyTime);
+      const pose = activeTargetAdapter.readPose(
+        project,
+        shot.id,
+        layer.id,
+        activeTarget,
+        singleSelectedKeyTime,
+      );
       setClipboard({ scope: scopeKey, sourceTimeMs: singleSelectedKeyTime, pose });
     } catch (operationError) {
       setError(errorText(operationError));
@@ -670,7 +805,7 @@ export function CharacterMotionLane({
     if (
       !snapshot ||
       !isCurrentCharacterMotionContext({
-        adapter,
+        adapter: activeTargetAdapter,
         snapshot,
         instanceId,
         shotId: shot.id,
@@ -683,7 +818,7 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const next = adapter.pastePose(snapshot.project, {
+      const next = activeTargetAdapter.pastePose(snapshot.project, {
         shotId: shot.id,
         layerId: layer.id,
         targetId: activeTarget,
@@ -691,7 +826,7 @@ export function CharacterMotionLane({
         pose: clipboard.pose,
       });
       if (next !== snapshot.project) {
-        editorProjectStore.updateProject(next, adapter.undoLabels.paste);
+        editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.paste);
       }
       setSelectedKey({ targetId: activeTarget, timesMs: [currentTimeMs] });
     } catch (operationError) {
@@ -704,7 +839,7 @@ export function CharacterMotionLane({
     if (
       !snapshot ||
       !isCurrentCharacterMotionContext({
-        adapter,
+        adapter: activeTargetAdapter,
         snapshot,
         instanceId,
         shotId: shot.id,
@@ -718,13 +853,13 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const next = adapter.deleteKey(snapshot.project, {
+      const next = activeTargetAdapter.deleteKey(snapshot.project, {
         shotId: shot.id,
         layerId: layer.id,
         targetId: activeTarget,
         timeMs: singleSelectedKeyTime,
       });
-      editorProjectStore.updateProject(next, adapter.undoLabels.delete);
+      editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.delete);
       setSelectedKey(null);
     } catch (operationError) {
       setError(errorText(operationError));
@@ -736,7 +871,7 @@ export function CharacterMotionLane({
     if (
       !snapshot ||
       !isCurrentCharacterMotionContext({
-        adapter,
+        adapter: activeTargetAdapter,
         snapshot,
         instanceId,
         shotId: shot.id,
@@ -750,7 +885,7 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const next = adapter.setEasing(snapshot.project, {
+      const next = activeTargetAdapter.setEasing(snapshot.project, {
         shotId: shot.id,
         layerId: layer.id,
         targetId: activeTarget,
@@ -758,7 +893,7 @@ export function CharacterMotionLane({
         interpolationToNext,
       });
       if (next !== snapshot.project) {
-        editorProjectStore.updateProject(next, adapter.undoLabels.easing);
+        editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.easing);
       }
     } catch (operationError) {
       setError(errorText(operationError));
@@ -766,12 +901,13 @@ export function CharacterMotionLane({
   };
 
   const renderTrackStrip = (
+    targetAdapter: MotionTargetAdapter,
     targetKey: string,
     targetLabel: string,
     selected: boolean,
     extraMarkerAttributes?: Record<string, string>,
   ) => {
-    const times = adapter.keyTimes(layer, targetKey).filter((time) => time <= shot.durationMs);
+    const times = targetAdapter.keyTimes(layer, targetKey).filter((time) => time <= shot.durationMs);
     return (
       <MotionKeyTrackStrip
         currentTimeMs={currentTimeMs}
@@ -780,7 +916,7 @@ export function CharacterMotionLane({
         editable={!layer.locked && !productPreviewOpen}
         isContextCurrent={(requiredTimesMs) =>
           isCurrentCharacterMotionContext({
-            adapter,
+            adapter: targetAdapter,
             snapshot,
             instanceId,
             shotId: shot.id,
@@ -813,7 +949,7 @@ export function CharacterMotionLane({
           try {
             setError(null);
             if (fromTimesMs.length === 1) {
-              const next = adapter.retimeKey(snapshot.project, {
+              const next = targetAdapter.retimeKey(snapshot.project, {
                 shotId: shot.id,
                 layerId: layer.id,
                 targetId: targetKey,
@@ -821,13 +957,13 @@ export function CharacterMotionLane({
                 toTimeMs: anchorNext,
               });
               if (next !== snapshot.project) {
-                editorProjectStore.updateProject(next, adapter.undoLabels.retimeSingle);
+                editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeSingle);
               }
               setSelectedKey({ targetId: targetKey, timesMs: [anchorNext] });
               timelineUiStore.seek(anchorNext, shot.durationMs);
               return;
             }
-            const next = adapter.retimeKeys(snapshot.project, {
+            const next = targetAdapter.retimeKeys(snapshot.project, {
               shotId: shot.id,
               layerId: layer.id,
               targetId: targetKey,
@@ -835,7 +971,7 @@ export function CharacterMotionLane({
               deltaFrames,
             });
             if (next !== snapshot.project) {
-              editorProjectStore.updateProject(next, adapter.undoLabels.retimeBatch);
+              editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeBatch);
             }
             const movedTimes = fromTimesMs
               .map((origin) =>
@@ -852,6 +988,57 @@ export function CharacterMotionLane({
         onError={setError}
         onPointerDownKeyArea={() => selectTarget(targetKey)}
       />
+    );
+  };
+
+  const renderBoneRow = (bone: CharacterBone, index: number) => {
+    const targetKey = boneTargetKey(bone.id);
+    const selected = bone.id === selectedBoneRowId;
+    const label = characterBoneDisplayName(bone, index);
+    const selectRow = () => {
+      selectTarget(targetKey);
+      if (selected) setSelectedKey(null);
+    };
+    return (
+      <div
+        key={targetKey}
+        ref={selected ? selectedRowRef : undefined}
+        className="timeline-lane character-motion-lane character-bone-lane"
+        aria-label={`${label} 骨骼关键帧`}
+        data-testid="character-bone-lane"
+        data-bone-id={bone.id}
+        data-selected-bone={selected ? 'true' : 'false'}
+        onPointerDown={(event) => {
+          event.stopPropagation();
+          selectRow();
+        }}
+        onClick={(event) => {
+          event.stopPropagation();
+          selectRow();
+        }}
+      >
+        <span className="timeline-lane-label" title={label}>
+          <button
+            type="button"
+            className="character-motion-part-select"
+            aria-pressed={selected}
+            aria-label={label}
+            onPointerDown={(event) => {
+              event.stopPropagation();
+              selectRow();
+            }}
+            onClick={(event) => {
+              event.stopPropagation();
+              selectRow();
+            }}
+          >
+            <span className="timeline-lane-label-text">{label}</span>
+          </button>
+        </span>
+        {renderTrackStrip(ADAPTERS.bone, targetKey, label, selected, {
+          'data-bone-id': bone.id,
+        })}
+      </div>
     );
   };
 
@@ -902,7 +1089,7 @@ export function CharacterMotionLane({
           </button>
         </span>
         {isMotionNode
-          ? renderTrackStrip(node.id, node.name, selected, { 'data-character-node-id': node.id })
+          ? renderTrackStrip(ADAPTERS.v3, node.id, node.name, selected, { 'data-character-node-id': node.id })
           : <div className="timeline-lane-content" style={{ width: `${trackWidth}px` }} />}
       </div>
     );
@@ -1046,8 +1233,9 @@ export function CharacterMotionLane({
             </div>
           </div>
 
-          {groupExpanded
-            ? visibleParts.map((part) => {
+          {groupExpanded ? (
+            <>
+              {visibleParts.map((part) => {
                 const selected = part.partId === partId;
                 return (
                   <div
@@ -1087,11 +1275,13 @@ export function CharacterMotionLane({
                         <span className="timeline-lane-label-text">{part.name}</span>
                       </button>
                     </span>
-                    {renderTrackStrip(part.partId, part.name, selected)}
+                    {renderTrackStrip(adapter, part.partId, part.name, selected)}
                   </div>
                 );
-              })
-            : null}
+              })}
+              {boneRows.map(renderBoneRow)}
+            </>
+          ) : null}
         </>
       )}
       {error ? (
