@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 103,
+  "count": 106,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1259,6 +1259,42 @@
       "owner": "canvas",
       "supersedes": null,
       "notes": "Local synthetic Windows Electron evidence for same-source dual animation drops, independent UI timing and playback modes, Canvas transforms, duplicate/delete History, continuous Product Preview pause/replay/reverse seek, real ProjectService save/reopen, and file-backed 21-frame PNG rendering. Does not replace OWNER acceptance with private footage."
+    },
+    {
+      "id": "r06-assembly-fit-and-creation",
+      "script": "verify:r06-assembly",
+      "suite": "character",
+      "subsystem": "character",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-B bounded Electron proof that the composite Assembly preview fits the real Dockview stage panel, subtracts only real overlays, keeps the creation draft out of the Project, and commits the created Character as exactly one revision and one History entry. Synthetic demo assets are not OWNER acceptance."
+    },
+    {
+      "id": "r06-subtitle-authoring",
+      "script": "verify:r06-subtitles",
+      "suite": "dialogue",
+      "subsystem": "dialogue",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-E bounded Electron proof that the desktop subtitle workspace binds a real Character speaker, creates a single pending subtitle, recognizes and commits a two-line batch, and records each action as one revision and one History entry."
+    },
+    {
+      "id": "r06-tools-entry",
+      "script": "verify:r06-tools",
+      "suite": "tools",
+      "subsystem": "tools",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-F bounded Electron proof that the desktop workbench exposes one tools entry with every existing creation tool, owns ActionPresetPanel exactly once while open, unmounts it on back, and does not mount the retired legacy compatibility host."
     }
   ]
 }
