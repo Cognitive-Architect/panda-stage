@@ -201,7 +201,7 @@ async function run() {
 
   // Edit the open draft without committing it, then leave: the discard guard must
   // run and the formal project must keep exactly the one committed revision.
-  const fineTune = await js(() => {
+  await js(() => {
     const button = [...document.querySelectorAll('button')]
       .find(node => node.textContent.replace(/\s+/gu, '') === '精调' && node.getBoundingClientRect().height > 0);
     button?.click();
