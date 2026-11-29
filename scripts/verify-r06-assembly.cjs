@@ -199,18 +199,47 @@ async function run() {
   assert.equal(committed.undo, '1', 'creating a character is exactly one History entry');
   assert.equal(committed.characterVisible, true, 'the created character appears in the workspace');
 
-  // Leave the assembly host without saving: the committed revision must stay the
-  // only formal edit and the workspace must return to the character list.
+  // Edit the open draft without committing it, then leave: the discard guard must
+  // run and the formal project must keep exactly the one committed revision.
+  const fineTune = await js(() => {
+    const button = [...document.querySelectorAll('button')]
+      .find(node => node.textContent.replace(/\s+/gu, '') === '精调' && node.getBoundingClientRect().height > 0);
+    button?.click();
+    return Boolean(button);
+  });
+  await delay(600);
+  const draft = await js(() => {
+    const offsetBefore = document.querySelector('[data-testid="character-assembly-offset-x"]')?.textContent ?? null;
+    const step = document.querySelector('[data-testid="character-assembly-right-step"]');
+    step?.click();
+    return {
+      fineTuneOpen: Boolean(document.querySelector('[data-testid="character-assembly-fine-tune-panel"]')),
+      step: Boolean(step),
+      offsetBefore,
+      panelTestids: [...document.querySelectorAll('[data-testid]')].map(node => node.dataset.testid).filter(id => /fine-tune|step|offset/.test(id)).slice(0, 20),
+    };
+  });
+  await delay(400);
+  draft.offsetAfter = await js(() => document.querySelector('[data-testid="character-assembly-offset-x"]')?.textContent ?? null);
+  draft.revisionAfterDraft = await js(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null);
+  assert.equal(draft.fineTuneOpen, true, 'the assembly fine-tune panel opens for the open draft');
+  assert.equal(draft.step, true, 'the draft can be nudged without committing');
+  assert.notEqual(draft.offsetAfter, draft.offsetBefore, 'the draft nudge changes the draft placement only');
+  assert.equal(draft.revisionAfterDraft, '1', 'draft-only edits do not create a formal revision');
+
+  await js(() => {
+    window.__r06ConfirmCalls = 0;
+    const original = window.confirm;
+    window.confirm = () => { window.__r06ConfirmCalls += 1; return true; };
+    window.__r06OriginalConfirm = original;
+  });
   const leave = await js(() => {
-    const labels = [...document.querySelectorAll('button')]
-      .filter(node => node.getBoundingClientRect().height > 0)
-      .map(node => node.textContent.replace(/\s+/gu, '')).filter(Boolean);
     const button = [...document.querySelectorAll('button')].find(node =>
       (node.textContent.replace(/\s+/gu, '') === '返回角色列表'
         || (node.getAttribute('aria-label') ?? '').includes('返回角色列表'))
       && node.getBoundingClientRect().height > 0);
     button?.click();
-    return { clicked: Boolean(button), labels: labels.slice(0, 30) };
+    return { clicked: Boolean(button) };
   });
   await delay(1200);
   const afterLeave = await js(() => ({
@@ -218,12 +247,14 @@ async function run() {
     workbench: Boolean(document.querySelector('[data-testid="character-assembly-workbench"]')),
     revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
     undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    confirmCalls: window.__r06ConfirmCalls ?? 0,
     characterVisible: document.body.innerText.includes('R06 Assembly Check'),
   }));
-  fs.writeFileSync(path.join(acceptance, 'assembly-leave.json'), JSON.stringify({ leave, afterLeave }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'assembly-leave.json'), JSON.stringify({ draft, leave, afterLeave }, null, 2));
   assert.equal(afterLeave.workbench, false, 'leaving the assembly unmounts the workbench');
   assert.equal(afterLeave.revision, '1', 'leaving the assembly does not add a formal revision');
   assert.equal(afterLeave.characterVisible, true, 'the committed character survives leaving the assembly');
+  assert(afterLeave.confirmCalls >= 1, 'leaving an open draft asks the discard confirmation');
 
   console.log('R06-B assembly fit, stage ownership, draft isolation and single-edit creation passed');
 }
