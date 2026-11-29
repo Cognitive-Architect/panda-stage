@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 112,
+  "count": 113,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1367,6 +1367,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-I bounded Electron proof that ignoring a genuine autosave recovery candidate after an application restart keeps the formal project (no recovered hidden layer, revision 0, saved) and dismisses the banner without inventing edits."
+    },
+    {
+      "id": "r06-recovery-error",
+      "script": "verify:r06-recovery-error",
+      "suite": "recovery",
+      "subsystem": "recovery",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-I bounded Electron proof that restoring a recovery candidate whose file disappeared fails loudly (visible recovery error), keeps the candidate banner, and leaves the formal project at revision 0 saved with no recovered edits applied."
     }
   ]
 }
