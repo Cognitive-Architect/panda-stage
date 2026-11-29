@@ -3,6 +3,7 @@ import {
   buildImportedProjectCandidate,
   buildProjectResourceImportCatalog,
   buildProjectResourceImportPreview,
+  collectEffectiveImportScope,
   collectProjectResourceClosure,
   PROJECT_FPS,
   PROJECT_HEIGHT,
@@ -13,6 +14,7 @@ import {
   type Project,
 } from '../../src/domain';
 import type { ProjectResourceImportSelection } from '../../src/shared/project-resource-import-api';
+import { buildProject, IDS } from './domain/testProject';
 
 const SRC = {
   project: 'a1443000-0000-4000-8000-000000000001',
@@ -72,6 +74,7 @@ function sourceProject(): Project {
         name: '背景',
         relativePath: 'assets/images/bg.png',
         mimeType: 'image/png',
+        sha256: '1'.repeat(64),
         width: 1920,
         height: 1080,
         usage: 'background',
@@ -83,6 +86,7 @@ function sourceProject(): Project {
         name: '角色图',
         relativePath: 'assets/images/char.png',
         mimeType: 'image/png',
+        sha256: '2'.repeat(64),
         width: 640,
         height: 640,
         usage: 'uncategorized',
@@ -94,6 +98,7 @@ function sourceProject(): Project {
         name: 'BGM 音频',
         relativePath: 'assets/audio/bgm.mp3',
         mimeType: 'audio/mpeg',
+        sha256: '3'.repeat(64),
         durationMs: 10_000,
       },
     ],
@@ -351,5 +356,238 @@ describe('cross-project named Shot template import (#1443)', () => {
       expect(templateSnapshotLayerIds.has(layer.id)).toBe(false);
     }
     expect(project.shotTemplates![0]!.snapshot.layers).toHaveLength(2);
+  });
+
+  it('keeps unrelated character reuse while template characters are copied (#1484 P2-04)', () => {    const { project, templateId } = sourceProjectWithTemplate();
+    const sourceCharacter = project.characters[0]!;
+    const characterB = {
+      ...structuredClone(sourceCharacter),
+      id: 'a1443200-0000-4000-8000-000000000001',
+      name: '无关配角',
+      defaultVoiceProfileId: 'a1443200-0000-4000-8000-000000000002',
+    } as typeof sourceCharacter;
+    const voiceB = {
+      ...project.voiceProfiles[0]!,
+      id: 'a1443200-0000-4000-8000-000000000002',
+      characterId: characterB.id,
+      name: '配角配音',
+    };
+    const source = ProjectSchema.parse({
+      ...project,
+      characters: [...project.characters, characterB],
+      voiceProfiles: [...project.voiceProfiles, voiceB],
+    });
+
+    const targetCharacter = {
+      ...structuredClone(characterB),
+      id: 'b1443200-0000-4000-8000-000000000001',
+      defaultVoiceProfileId: 'b1443200-0000-4000-8000-000000000002',
+      importProvenance: {
+        sourceProjectId: source.id,
+        sourceDefinitionId: characterB.id,
+        importedName: characterB.name,
+      },
+    } as typeof characterB;
+    const targetVoice = {
+      ...structuredClone(voiceB),
+      id: 'b1443200-0000-4000-8000-000000000002',
+      characterId: targetCharacter.id,
+    };
+    const target = ProjectSchema.parse({
+      ...targetProject(),
+      assets: source.assets,
+      characters: [targetCharacter],
+      voiceProfiles: [targetVoice],
+    });
+
+    const selections = [
+      selection(templateId),
+      { kind: 'character' as const, id: characterB.id },
+    ];
+    const preview = buildProjectResourceImportPreview(
+      source,
+      target,
+      selections,
+      false,
+      [
+        {
+          kind: 'character',
+          sourceId: characterB.id,
+          targetId: targetCharacter.id,
+        },
+      ],
+    );
+    expect(preview.characterCount).toBe(1);
+    expect(preview.reusedCharacterCount).toBe(1);
+    expect(
+      preview.reusableDefinitions?.some(
+        (candidate) => candidate.sourceId === characterB.id,
+      ),
+    ).toBe(true);
+    expect(
+      preview.reusableDefinitions?.some(
+        (candidate) => candidate.sourceId === sourceCharacter.id,
+      ),
+    ).toBe(false);
+
+    const closure = collectProjectResourceClosure(source, selections);
+    expect(closure.templateCharacterIds).toEqual([sourceCharacter.id]);
+    expect(
+      collectEffectiveImportScope(
+        source,
+        selections,
+        closure,
+        new Map(),
+        new Map([
+          [
+            characterB.id,
+            {
+              kind: 'character',
+              sourceId: characterB.id,
+              sourceName: characterB.name,
+              targetId: targetCharacter.id,
+              targetName: targetCharacter.name,
+              voiceProfileId: targetVoice.id,
+              dependencyAnimationIds: [],
+              dependencyAssetIds: [],
+            },
+          ],
+        ]),
+      ).charactersToCreate.map((character) => character.id),
+    ).toEqual([sourceCharacter.id]);
+
+    const plannedAssets = closure.assets.map((asset, index) => ({
+      sourceAsset: asset,
+      targetId: `c1443200-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      reused: false,
+      targetRelativePath: `assets/${asset.name}`,
+    }));
+    const reusedCharacters = new Map([
+      [
+        characterB.id,
+        {
+          kind: 'character' as const,
+          sourceId: characterB.id,
+          sourceName: characterB.name,
+          targetId: targetCharacter.id,
+          targetName: targetCharacter.name,
+          voiceProfileId: targetVoice.id,
+          dependencyAnimationIds: [],
+          dependencyAssetIds: [],
+        },
+      ],
+    ]);
+    const candidate = buildImportedProjectCandidate({
+      targetProject: target,
+      sourceProject: source,
+      closure,
+      plannedAssets,
+      createId: sequentialIds('d1443200'),
+      updatedAtIso: NOW,
+      selections,
+      reusedCharacters,
+    });
+
+    expect(candidate.reusedCharacterIds).toEqual([targetCharacter.id]);
+    expect(candidate.importedCharacters).toHaveLength(1);
+    expect(candidate.importedCharacters[0]!.id).not.toBe(sourceCharacter.id);
+    expect(
+      candidate.project.characters.map((character) => character.id).sort(),
+    ).toEqual(
+      [targetCharacter.id, candidate.importedCharacters[0]!.id].sort(),
+    );
+    expect(candidate.createdShotIds).toHaveLength(1);
+    expect(() => ProjectSchema.parse(candidate.project)).not.toThrow();
+  });
+
+  it('remaps standalone manual mouth-pose events to the imported pose identity (#1484 P2-03)', () => {
+    const sourcePoseId = '90000000-0000-4000-8000-0000000000c1';
+    const eventId = '90000000-0000-4000-8000-0000000000c2';
+    const base = buildProject();
+    const character = base.characters[0]!;
+    const mouthPoseSet = {
+      poses: [
+        {
+          id: sourcePoseId,
+          name: '闭嘴',
+          source: { kind: 'image' as const, assetId: IDS.assetChar },
+          target: { kind: 'face' as const },
+        },
+      ],
+      restPoseId: sourcePoseId,
+      analyzerMapping: {
+        rest: sourcePoseId,
+        open: sourcePoseId,
+        wide: sourcePoseId,
+        round: sourcePoseId,
+        closed: sourcePoseId,
+      },
+      driveMode: 'mouth-poses' as const,
+    };
+    const source = ProjectSchema.parse({
+      ...base,
+      characters: [{ ...character, mouthPoseSet }],
+      shots: [
+        {
+          ...base.shots[0]!,
+          timelineEvents: [
+            {
+              id: eventId,
+              type: 'mouth-pose',
+              layerId: IDS.layerChar,
+              startMs: 0,
+              endMs: 500,
+              origin: 'manual',
+              poseId: sourcePoseId,
+            },
+          ],
+        },
+      ],
+    });
+    const service = new ShotService({
+      createId: sequentialIds('e1444500'),
+      now: () => new Date(NOW),
+    });
+    const withTemplate = service.saveShotTemplate(source, IDS.shot, {
+      name: '独立口型模板',
+    });
+    expect(
+      withTemplate.shotTemplates![0]!.snapshot.timelineEvents,
+    ).toHaveLength(1);
+    const templateId = withTemplate.shotTemplates![0]!.id;
+    const selections: ProjectResourceImportSelection[] = [
+      { kind: 'shot-template', id: templateId },
+    ];
+    const closure = collectProjectResourceClosure(withTemplate, selections);
+    const candidate = buildImportedProjectCandidate({
+      targetProject: targetProject(),
+      sourceProject: withTemplate,
+      closure,
+      plannedAssets: closure.assets.map((asset, index) => ({
+        sourceAsset: asset,
+        targetId: `e1444600-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+        reused: false,
+        targetRelativePath: `assets/${asset.name}`,
+      })),
+      createId: sequentialIds('e1444700'),
+      updatedAtIso: NOW,
+      selections,
+    });
+    const validated = ProjectSchema.parse(candidate.project);
+    const shot = validated.shots[0]!;
+    const mouthPoseEvent = shot.timelineEvents.find(
+      (event) => event.type === 'mouth-pose',
+    );
+    expect(mouthPoseEvent).toMatchObject({ startMs: 0, endMs: 500 });
+    const importedCharacter = validated.characters[0]!;
+    const importedPoseId =
+      importedCharacter.mouthPoseSet?.poses[0]?.id;
+    expect(importedPoseId).toBeDefined();
+    expect(importedPoseId).not.toBe(sourcePoseId);
+    expect(
+      mouthPoseEvent && 'poseId' in mouthPoseEvent
+        ? mouthPoseEvent.poseId
+        : undefined,
+    ).toBe(importedPoseId);
   });
 });

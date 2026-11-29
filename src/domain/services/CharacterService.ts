@@ -211,6 +211,12 @@ export interface AdaptivePartReferenceSummary {
   readonly layerCount: number;
   readonly animatedLayerCount: number;
   readonly keyframeCount: number;
+  /** Shot templates whose snapshot layers or attachments use the part. */
+  readonly templateCount: number;
+  readonly templateLayerCount: number;
+  readonly templateAnimatedLayerCount: number;
+  readonly templateKeyframeCount: number;
+  readonly templateAttachmentCount: number;
 }
 
 export function scanAdaptivePartReferences(
@@ -222,6 +228,11 @@ export function scanAdaptivePartReferences(
   let layerCount = 0;
   let animatedLayerCount = 0;
   let keyframeCount = 0;
+  let templateCount = 0;
+  let templateLayerCount = 0;
+  let templateAnimatedLayerCount = 0;
+  let templateKeyframeCount = 0;
+  let templateAttachmentCount = 0;
 
   for (const shot of project.shots) {
     let shotMatched = false;
@@ -247,7 +258,61 @@ export function scanAdaptivePartReferences(
     if (shotMatched) shotCount += 1;
   }
 
-  return { shotCount, layerCount, animatedLayerCount, keyframeCount };
+  const attachmentUsesPart = (
+    attachment: { target: { kind: string; partId?: string } } | undefined,
+  ): boolean =>
+    attachment?.target.kind === 'character-part' &&
+    attachment.target.partId === partId;
+
+  for (const template of project.shotTemplates ?? []) {
+    let templateMatched = false;
+    for (const layer of template.snapshot.layers) {
+      let layerMatched = false;
+      let layerKeys = 0;
+      if (
+        layer.source.kind === 'character' &&
+        layer.source.characterId === characterId
+      ) {
+        layerMatched = true;
+        if (layer.animationClip?.version === 1) {
+          for (const track of layer.animationClip.tracks) {
+            if (track.target.partId === partId) {
+              layerKeys += track.keys.length;
+            }
+          }
+        }
+      }
+      for (const attachment of [
+        layer.parentAttachment,
+        ...(layer.parentKeys ?? []).map((key) => key.parentAttachment),
+      ]) {
+        if (attachmentUsesPart(attachment)) {
+          layerMatched = true;
+          templateAttachmentCount += 1;
+        }
+      }
+      if (!layerMatched) continue;
+      templateLayerCount += 1;
+      templateMatched = true;
+      if (layerKeys > 0) {
+        templateAnimatedLayerCount += 1;
+        templateKeyframeCount += layerKeys;
+      }
+    }
+    if (templateMatched) templateCount += 1;
+  }
+
+  return {
+    shotCount,
+    layerCount,
+    animatedLayerCount,
+    keyframeCount,
+    templateCount,
+    templateLayerCount,
+    templateAnimatedLayerCount,
+    templateKeyframeCount,
+    templateAttachmentCount,
+  };
 }
 
 export function removeAdaptivePartFromDefinition(
@@ -574,7 +639,84 @@ export class CharacterService {
       return { ...shot, layers };
     });
 
-    if (!shotsChanged) {
+    let templatesChanged = false;
+    const shotTemplates = project.shotTemplates?.map((template) => {
+      let templateChanged = false;
+      const layers = template.snapshot.layers.map((layer) => {
+        let nextLayer = layer;
+        if (
+          layer.source.kind === 'character' &&
+          layer.source.characterId === character.id &&
+          layer.animationClip?.version === 1
+        ) {
+          const clip = layer.animationClip;
+          const hasRemovedTarget =
+            clip.targetBases.some((basis) =>
+              removedPartIds.has(basis.target.partId),
+            ) ||
+            clip.tracks.some((track) =>
+              removedPartIds.has(track.target.partId),
+            );
+          if (hasRemovedTarget) {
+            const remainingBases = clip.targetBases
+              .filter((basis) => !removedPartIds.has(basis.target.partId))
+              .sort((left, right) => left.drawOrder - right.drawOrder)
+              .map((basis, drawOrder) => ({ ...basis, drawOrder }));
+            const remainingTracks = clip.tracks.filter(
+              (track) => !removedPartIds.has(track.target.partId),
+            );
+            nextLayer = {
+              ...nextLayer,
+              animationClip: AnimationClipV0Schema.parse({
+                ...clip,
+                targetBases: remainingBases,
+                tracks: remainingTracks,
+              }),
+            };
+            templateChanged = true;
+          }
+        }
+        const attachmentTargetsRemoved = (
+          attachment:
+            | { target: { kind: string; partId?: string } }
+            | undefined,
+        ): boolean =>
+          attachment?.target.kind === 'character-part' &&
+          attachment.target.partId !== undefined &&
+          removedPartIds.has(attachment.target.partId);
+        if (attachmentTargetsRemoved(nextLayer.parentAttachment)) {
+          const withoutAttachment = { ...nextLayer };
+          delete withoutAttachment.parentAttachment;
+          nextLayer = withoutAttachment;
+          templateChanged = true;
+        }
+        if (
+          nextLayer.parentKeys?.some((key) =>
+            attachmentTargetsRemoved(key.parentAttachment),
+          )
+        ) {
+          nextLayer = {
+            ...nextLayer,
+            parentKeys: nextLayer.parentKeys!.map((key) => {
+              if (!attachmentTargetsRemoved(key.parentAttachment)) return key;
+              const nextKey = { ...key };
+              delete nextKey.parentAttachment;
+              return nextKey;
+            }),
+          };
+          templateChanged = true;
+        }
+        return nextLayer;
+      });
+      if (!templateChanged) return template;
+      templatesChanged = true;
+      return {
+        ...template,
+        snapshot: { ...template.snapshot, layers },
+      };
+    });
+
+    if (!shotsChanged && !templatesChanged) {
       return this.replaceCharacter(project, next);
     }
     return this.finish(project, {
@@ -582,7 +724,8 @@ export class CharacterService {
       characters: project.characters.map((candidate) =>
         candidate.id === next.id ? next : candidate,
       ),
-      shots,
+      ...(shotsChanged ? { shots } : {}),
+      ...(templatesChanged && shotTemplates ? { shotTemplates } : {}),
     });
   }
 

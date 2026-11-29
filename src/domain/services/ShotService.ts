@@ -311,7 +311,115 @@ export interface ShotTemplateDefinitionRemap {
   characterId: (sourceId: string) => string;
   expressionId: (characterSourceId: string, expressionSourceId: string) => string;
   actionId: (characterSourceId: string, actionSourceId: string) => string;
+  partId: (characterSourceId: string, partSourceId: string) => string;
+  poseId: (characterSourceId: string, poseSourceId: string) => string;
   subtitleStyleId: (sourceId: string) => string;
+}
+
+type ShotLayer = Shot['layers'][number];
+type ParentAttachmentTarget = NonNullable<ShotLayer['parentAttachment']>['target'];
+type ParentKey = NonNullable<ShotLayer['parentKeys']>[number];
+
+function remapAttachmentTargetDefinition(
+  target: ParentAttachmentTarget,
+  parentCharacterSourceId: string | undefined,
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): ParentAttachmentTarget {
+  if (
+    target.kind !== 'character-part' ||
+    parentCharacterSourceId === undefined ||
+    !remap.partId
+  ) {
+    return target;
+  }
+  return {
+    kind: 'character-part',
+    partId: remap.partId(parentCharacterSourceId, target.partId),
+  };
+}
+
+/**
+ * Rewrites definition-level references inside an Animation Core clip:
+ * v1 part bases/tracks and frozen visual sources, v2 layer bases' definition
+ * id, and v3 `part:` node identities. Keys, interpolation, matrices, and pivots
+ * are preserved.
+ */
+function remapClipDefinition(
+  clip: NonNullable<ShotLayer['animationClip']>,
+  ownerCharacterSourceId: string | undefined,
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): NonNullable<ShotLayer['animationClip']> {
+  const remapPart = (partId: string): string =>
+    ownerCharacterSourceId !== undefined && remap.partId
+      ? remap.partId(ownerCharacterSourceId, partId)
+      : partId;
+  switch (clip.version) {
+    case 1: {
+      if (ownerCharacterSourceId === undefined) return clip;
+      return {
+        ...clip,
+        targetBases: clip.targetBases.map((basis) => ({
+          ...basis,
+          target: {
+            ...basis.target,
+            partId: remapPart(basis.target.partId),
+          },
+          visualSource:
+            basis.visualSource.kind === 'image'
+              ? remap.assetId
+                ? {
+                    ...basis.visualSource,
+                    assetId: remap.assetId(basis.visualSource.assetId),
+                  }
+                : basis.visualSource
+              : remap.animationId
+                ? {
+                    ...basis.visualSource,
+                    animationId: remap.animationId(
+                      basis.visualSource.animationId,
+                    ),
+                  }
+                : basis.visualSource,
+        })),
+        tracks: clip.tracks.map((track) => ({
+          ...track,
+          target: { ...track.target, partId: remapPart(track.target.partId) },
+        })),
+      };
+    }
+    case 2:
+      return remap.animationId
+        ? {
+            ...clip,
+            targetBases: clip.targetBases.map((basis) => ({
+              ...basis,
+              animationId: remap.animationId!(basis.animationId),
+            })),
+          }
+        : clip;
+    case 3: {
+      if (ownerCharacterSourceId === undefined || !remap.partId) return clip;
+      const remapNodeId = (nodeId: string): string =>
+        nodeId.startsWith('part:')
+          ? `part:${remapPart(nodeId.slice('part:'.length))}`
+          : nodeId;
+      const targetBases = clip.targetBases.map((basis) => ({
+        ...basis,
+        target: {
+          ...basis.target,
+          nodeId: remapNodeId(basis.target.nodeId) as typeof basis.target.nodeId,
+        },
+      })) as unknown as typeof clip.targetBases;
+      const tracks = clip.tracks.map((track) => ({
+        ...track,
+        target: {
+          ...track.target,
+          nodeId: remapNodeId(track.target.nodeId) as typeof track.target.nodeId,
+        },
+      })) as unknown as typeof clip.tracks;
+      return { ...clip, targetBases, tracks };
+    }
+  }
 }
 
 function remapShotLayerSourceDefinition(
@@ -373,21 +481,70 @@ export function buildShotFromTemplateSnapshot(
   },
 ): Shot {
   const remap = options.remap ?? {};
+  const snapshotLayerById = new Map(
+    snapshot.layers.map((layer) => [layer.id, layer]),
+  );
   const layerCharacterSource = new Map<string, string>();
   for (const layer of snapshot.layers) {
     if (layer.source.kind === 'character') {
       layerCharacterSource.set(layer.id, layer.source.characterId);
     }
   }
+  const parentCharacterSourceId = (
+    parentLayerId: string | null | undefined,
+  ): string | undefined => {
+    if (!parentLayerId) return undefined;
+    const parent = snapshotLayerById.get(parentLayerId);
+    return parent?.source.kind === 'character'
+      ? parent.source.characterId
+      : undefined;
+  };
   const content: ShotContent = {
     durationMs: options.durationMs ?? snapshot.durationMs,
     defaultSubtitleStyleId: remap.subtitleStyleId
       ? remap.subtitleStyleId(snapshot.defaultSubtitleStyleId)
       : snapshot.defaultSubtitleStyleId,
-    layers: snapshot.layers.map((layer) => ({
-      ...layer,
-      source: remapShotLayerSourceDefinition(layer.source, remap),
-    })),
+    layers: snapshot.layers.map((layer) => {
+      const characterSourceId =
+        layer.source.kind === 'character'
+          ? layer.source.characterId
+          : undefined;
+      const parentAttachment = layer.parentAttachment
+        ? {
+            ...layer.parentAttachment,
+            target: remapAttachmentTargetDefinition(
+              layer.parentAttachment.target,
+              parentCharacterSourceId(layer.parentLayerId),
+              remap,
+            ),
+          }
+        : undefined;
+      const parentKeys = layer.parentKeys?.map((key: ParentKey) => ({
+        ...key,
+        ...(key.parentAttachment
+          ? {
+              parentAttachment: {
+                ...key.parentAttachment,
+                target: remapAttachmentTargetDefinition(
+                  key.parentAttachment.target,
+                  parentCharacterSourceId(key.parentLayerId),
+                  remap,
+                ),
+              },
+            }
+          : {}),
+      }));
+      const animationClip = layer.animationClip
+        ? remapClipDefinition(layer.animationClip, characterSourceId, remap)
+        : undefined;
+      return {
+        ...layer,
+        source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(parentAttachment ? { parentAttachment } : {}),
+        ...(parentKeys ? { parentKeys } : {}),
+        ...(animationClip ? { animationClip } : {}),
+      };
+    }),
     backgroundLayerId: snapshot.backgroundLayerId,
     audioClips: snapshot.audioClips.map((clip) =>
       remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip,
@@ -412,6 +569,12 @@ export function buildShotFromTemplateSnapshot(
         remap.animationId
       ) {
         return { ...event, animationId: remap.animationId(event.animationId) };
+      }
+      if (event.type === 'mouth-pose' && remap.poseId && characterSourceId) {
+        return {
+          ...event,
+          poseId: remap.poseId(characterSourceId, event.poseId),
+        };
       }
       return event;
     }),

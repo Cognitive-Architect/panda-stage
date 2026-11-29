@@ -387,16 +387,18 @@ export class ProjectResourceImportService {
           // Verify explicit definition reuse choices against both live JSON
           // semantics AND actual on-disk target asset files (never hashing
           // unrelated files in the target project).
-          // Template instantiation needs the imported characters' expression and
-          // action identities, so character-level reuse choices are ignored when
-          // a Shot template is part of the selection (definitions are copied).
-          const templateSelected = selected.some(
-            (selection) => selection.kind === 'shot-template',
-          );
+          // Template clips and attachments reference their characters' internal
+          // part/expression/action identities, so only those characters are
+          // forced to copy; unrelated character reuse in the batch stays valid.
+          const templateCharacterIds = new Set(closure.templateCharacterIds);
           const requestedReuseDefinitions = (
             request.reuseDefinitions ?? []
           ).filter(
-            (choice) => !templateSelected || choice.kind !== 'character',
+            (choice) =>
+              !(
+                choice.kind === 'character' &&
+                templateCharacterIds.has(choice.sourceId)
+              ),
           );
 
           let reusePlan: ResolvedDefinitionReusePlan = {

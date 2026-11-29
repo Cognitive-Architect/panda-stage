@@ -8,9 +8,12 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   ProjectV14Schema,
+  ShotService,
   buildEditorStageRenderModel,
+  createCharacterPartAnimationClip,
   evaluateShotAtTime,
   migrateProject,
+  scanAdaptivePartReferences,
   scanAssetReferences,
   visualPartRenderTransform,
   type Project,
@@ -464,5 +467,188 @@ describe('visible bounds thumbnails', () => {
       48,
       48,
     )).toBeNull();
+  });
+});
+
+describe('Adaptive Parts templates resource protection (#1484 P2-05)', () => {
+  it('scans and cleans template clip targets and part attachments when a part is removed', () => {
+    const { service, project, characterId } = createAdaptivePartsProject();
+    const character = project.characters.find(
+      (candidate) => candidate.id === characterId,
+    );
+    if (!character || character.mode !== 'adaptive-parts') {
+      throw new Error('Expected the Adaptive Parts test Character.');
+    }
+    const partId = character.parts[0]!.partId;
+    const placed = new LayerService().createFromAdaptiveCharacter(
+      project,
+      IDS.shot,
+      characterId,
+      { x: 960, y: 540 },
+    );
+    const clip = createCharacterPartAnimationClip(
+      placed.project,
+      IDS.shot,
+      placed.layer.id,
+    );
+    const authoringOnly = ProjectSchema.parse({
+      ...placed.project,
+      shots: placed.project.shots.map((shot) =>
+        shot.id !== IDS.shot
+          ? shot
+          : {
+              ...shot,
+              layers: shot.layers.map((layer) =>
+                layer.id !== placed.layer.id
+                  ? layer
+                  : {
+                      ...layer,
+                      animationClip: {
+                        ...clip,
+                        tracks: [
+                          {
+                            target: {
+                              kind: 'character-part',
+                              layerId: placed.layer.id,
+                              partId,
+                            },
+                            property: 'transform.offsetX',
+                            keys: [
+                              {
+                                timeMs: 0,
+                                value: 0,
+                                interpolationToNext: 'linear',
+                              },
+                              {
+                                timeMs: 1_000,
+                                value: 20,
+                                interpolationToNext: 'linear',
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    },
+              ),
+            },
+      ),
+    });
+    const propLayerId = '1c000000-0000-4000-8000-000000000001';
+    const withAttachment = ProjectSchema.parse({
+      ...authoringOnly,
+      shots: authoringOnly.shots.map((shot) =>
+        shot.id !== IDS.shot
+          ? shot
+          : {
+              ...shot,
+              layers: [
+                ...shot.layers,
+                {
+                  id: propLayerId,
+                  name: '手持道具',
+                  source: { kind: 'asset', assetId: IDS.assetBg },
+                  anchor: 'center',
+                  x: 900,
+                  y: 600,
+                  scaleX: 1,
+                  scaleY: 1,
+                  rotationDeg: 0,
+                  opacity: 1,
+                  visible: true,
+                  zIndex: 5,
+                  locked: false,
+                  flipX: false,
+                  parentLayerId: placed.layer.id,
+                  parentAttachment: {
+                    target: { kind: 'character-part', partId },
+                    ownerLocalFallback: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+                  },
+                  parentKeys: [
+                    {
+                      timeMs: 0,
+                      parentLayerId: placed.layer.id,
+                      parentAttachment: {
+                        target: { kind: 'character-part', partId },
+                        ownerLocalFallback: {
+                          a: 1,
+                          b: 0,
+                          c: 0,
+                          d: 1,
+                          tx: 0,
+                          ty: 0,
+                        },
+                      },
+                      depthMode: 'inherit',
+                    },
+                  ],
+                },
+              ],
+            },
+      ),
+    });
+    const withTemplate = new ShotService({
+      createId: (() => {
+        let counter = 0;
+        return () =>
+          `1d000000-0000-4000-8000-${String(++counter).padStart(12, '0')}`;
+      })(),
+      now: () => new Date('2026-11-29T05:00:00.000Z'),
+    }).saveShotTemplate(withAttachment, IDS.shot, { name: '部件模板' });
+    const templateId = withTemplate.shotTemplates![0]!.id;
+
+    expect(scanAdaptivePartReferences(withTemplate, characterId, partId)).toMatchObject({
+      templateCount: 1,
+      templateLayerCount: 2,
+      templateAnimatedLayerCount: 1,
+      templateKeyframeCount: 2,
+      templateAttachmentCount: 2,
+    });
+
+    const definition = service.getAdaptivePartsDefinition(withTemplate, characterId);
+    const nextDefinition = {
+      sourceRootTransform: definition.sourceRootTransform,
+      parts: definition.parts
+        .filter((part) => part.partId !== partId)
+        .sort((left, right) => left.drawOrder - right.drawOrder)
+        .map((part, drawOrder) => ({ ...part, drawOrder })),
+    };
+    const updated = service.applyAdaptivePartsDefinition(
+      withTemplate,
+      characterId,
+      nextDefinition,
+    );
+
+    const template = updated.shotTemplates![0]!;
+    const characterLayer = template.snapshot.layers.find(
+      (layer) => layer.name === placed.layer.name,
+    );
+    if (!characterLayer || characterLayer.animationClip?.version !== 1) {
+      throw new Error('Expected the template Character clip.');
+    }
+    expect(
+      characterLayer.animationClip.targetBases.some(
+        (basis) => basis.target.partId === partId,
+      ),
+    ).toBe(false);
+    expect(
+      characterLayer.animationClip.tracks.some(
+        (track) => track.target.partId === partId,
+      ),
+    ).toBe(false);
+    const propLayer = template.snapshot.layers.find(
+      (layer) => layer.name === '手持道具',
+    )!;
+    expect(propLayer.parentAttachment).toBeUndefined();
+    expect(propLayer.parentKeys?.[0]?.parentAttachment).toBeUndefined();
+
+    const instantiated = new ShotService().createShotFromTemplate(
+      updated,
+      templateId,
+      { name: '部件模板实例' },
+    );
+    expect(instantiated.shots.at(-1)!.layers.length).toBeGreaterThan(0);
+    expect(updated.shotTemplates![0]!.snapshot.layers.length).toBe(
+      template.snapshot.layers.length,
+    );
   });
 });

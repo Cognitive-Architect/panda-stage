@@ -67,6 +67,12 @@ export interface ProjectResourceImportClosure {
   subtitleStyles: SubtitleStyle[];
   /** Source template IDs whose structure will be instantiated as new Shots. */
   shotTemplateIds: string[];
+  /**
+   * Source character IDs directly referenced by selected templates. These
+   * characters are copied (never reused) because template clips and attachments
+   * reference their internal expression/action/part identities.
+   */
+  templateCharacterIds: string[];
   /** Asset IDs that exist in the source project and are required by the closure. */
   assetIds: string[];
   animationIds: string[];
@@ -300,6 +306,7 @@ export function collectProjectResourceClosure(
   const collectedVoiceProfiles = new Map<string, VoiceProfile>();
   const collectedSubtitleStyles = new Map<string, SubtitleStyle>();
   const collectedShotTemplateIds: string[] = [];
+  const collectedTemplateCharacterIds = new Set<string>();
   const issues: string[] = [];
 
   const collectAsset = (
@@ -523,6 +530,7 @@ export function collectProjectResourceClosure(
       } else if (source.kind === 'animation') {
         collectAnimation(source.animationId, templateLabel);
       } else if (source.kind === 'character') {
+        collectedTemplateCharacterIds.add(source.characterId);
         collectCharacter(source.characterId);
       }
     }
@@ -563,6 +571,7 @@ export function collectProjectResourceClosure(
     voiceProfiles: [...collectedVoiceProfiles.values()],
     subtitleStyles: [...collectedSubtitleStyles.values()],
     shotTemplateIds: collectedShotTemplateIds,
+    templateCharacterIds: [...collectedTemplateCharacterIds],
     assetIds: [...collectedAssets.keys()],
     animationIds: [...collectedAnimations.keys()],
     characterIds: [...collectedCharacters.keys()],
@@ -773,12 +782,14 @@ export function collectEffectiveImportScope(
   const templateSelected = selections.some(
     (selection) => selection.kind === 'shot-template',
   );
-  // A template instantiates its structure against freshly imported characters,
-  // so an in-project character reuse choice cannot provide the expression and
-  // action identities the snapshot references. Animations may still be reused.
-  const effectiveReusedCharacters = templateSelected
-    ? new Map<string, ProjectResourceReusableDefinition>()
-    : reusedCharacters;
+  // Only characters directly referenced by a template must be copied; an
+  // unrelated explicitly reused character in the same batch keeps its reuse.
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReusedCharacters = new Map(
+    [...reusedCharacters].filter(
+      ([sourceId]) => !templateCharacterIds.has(sourceId),
+    ),
+  );
   const charactersToCreate = closure.characters.filter(
     (character) => !effectiveReusedCharacters.has(character.id),
   );
@@ -862,12 +873,11 @@ export function buildProjectResourceImportPreview(
     targetProject,
     closure,
   });
-  const templateSelected = selections.some(
-    (selection) => selection.kind === 'shot-template',
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReuseDefinitions = reuseDefinitions.filter(
+    (choice) =>
+      !(choice.kind === 'character' && templateCharacterIds.has(choice.sourceId)),
   );
-  const effectiveReuseDefinitions = templateSelected
-    ? reuseDefinitions.filter((choice) => choice.kind !== 'character')
-    : reuseDefinitions;
   const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, effectiveReuseDefinitions, closure, targetProject);
   const effectiveScope = collectEffectiveImportScope(
     sourceProject,
@@ -973,7 +983,11 @@ export function buildProjectResourceImportPreview(
     reusedCharacterCount: reusePlan.reusedCharacters.size,
     reusedAnimationCount: reusePlan.reusedAnimations.size,
     reusableDefinitions: reuseAnalysis.reusableDefinitions
-      .filter((candidate) => !templateSelected || candidate.kind === 'animation')
+      .filter(
+        (candidate) =>
+          candidate.kind === 'animation' ||
+          !templateCharacterIds.has(candidate.sourceId),
+      )
       .map((candidate) => ({
         kind: candidate.kind,
         sourceId: candidate.sourceId,
@@ -983,7 +997,9 @@ export function buildProjectResourceImportPreview(
       })),
     effectiveReusedDefinitions,
     reuseDiagnostics: extraDiagnostics.filter(
-      (diagnostic) => !templateSelected || diagnostic.kind === 'animation',
+      (diagnostic) =>
+        diagnostic.kind === 'animation' ||
+        !templateCharacterIds.has(diagnostic.sourceId),
     ),
     nameConflicts,
     issues: closure.issues,
@@ -1138,8 +1154,8 @@ function remapMouthPoseSet(
   remapAnimation: (sourceId: string) => string,
   remapPartId: (sourceId: string) => string,
   allocateId: () => string,
-): MouthPoseSet | undefined {
-  if (!mouthPoseSet) return undefined;
+): { mouthPoseSet: MouthPoseSet | undefined; poseIdMap: Map<string, string> } {
+  if (!mouthPoseSet) return { mouthPoseSet: undefined, poseIdMap: new Map() };
   const poseIdMap = new Map<string, string>();
   const poses: MouthPose[] = mouthPoseSet.poses.map((pose) => {
     const nextId = allocateId();
@@ -1163,16 +1179,19 @@ function remapMouthPoseSet(
     return mapped;
   };
   return {
-    ...mouthPoseSet,
-    poses,
-    restPoseId: remapPoseId(mouthPoseSet.restPoseId),
-    analyzerMapping: {
-      rest: remapPoseId(mouthPoseSet.analyzerMapping.rest),
-      open: remapPoseId(mouthPoseSet.analyzerMapping.open),
-      wide: remapPoseId(mouthPoseSet.analyzerMapping.wide),
-      round: remapPoseId(mouthPoseSet.analyzerMapping.round),
-      closed: remapPoseId(mouthPoseSet.analyzerMapping.closed),
+    mouthPoseSet: {
+      ...mouthPoseSet,
+      poses,
+      restPoseId: remapPoseId(mouthPoseSet.restPoseId),
+      analyzerMapping: {
+        rest: remapPoseId(mouthPoseSet.analyzerMapping.rest),
+        open: remapPoseId(mouthPoseSet.analyzerMapping.open),
+        wide: remapPoseId(mouthPoseSet.analyzerMapping.wide),
+        round: remapPoseId(mouthPoseSet.analyzerMapping.round),
+        closed: remapPoseId(mouthPoseSet.analyzerMapping.closed),
+      },
     },
+    poseIdMap,
   };
 }
 
@@ -1260,14 +1279,15 @@ export function buildImportedProjectCandidate(options: {
     selections,
   } = options;
 
-  const templateSelected = (selections ?? []).some(
-    (selection) => selection.kind === 'shot-template',
+  // Template clips/attachments reference their character's internal part,
+  // expression, and action identities, so only those characters are copied;
+  // unrelated character reuse choices in the same batch stay valid.
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReusedCharacters = new Map(
+    [...reusedCharacters].filter(
+      ([sourceId]) => !templateCharacterIds.has(sourceId),
+    ),
   );
-  // Template instantiation needs the imported characters' expression/action
-  // identities, so character-level reuse choices cannot apply to this import.
-  const effectiveReusedCharacters = templateSelected
-    ? new Map<string, ProjectResourceReusableDefinition>()
-    : reusedCharacters;
 
   const effectiveScope = selections
     ? collectEffectiveImportScope(
@@ -1442,6 +1462,7 @@ export function buildImportedProjectCandidate(options: {
     subtitleStyleNameMap.set(style.id, allocated.name);
   }
   const characterExpressionIdMaps = new Map<string, Map<string, string>>();
+  const characterMouthPoseIdMaps = new Map<string, Map<string, string>>();
 
   const remapAsset = (sourceId: string): string => {
     const targetId = assetIdMap.get(sourceId);
@@ -1586,13 +1607,14 @@ export function buildImportedProjectCandidate(options: {
         expressionIdMap,
         remapAnimation,
       );
-      const mouthPoseSet = remapMouthPoseSet(
+      const { mouthPoseSet, poseIdMap: mouthPoseIdMap } = remapMouthPoseSet(
         character.mouthPoseSet,
         remapAsset,
         remapAnimation,
         remapPartId,
         allocateId,
       );
+      characterMouthPoseIdMaps.set(character.id, mouthPoseIdMap);
       const { actions, actionIdMap } = remapCharacterActions(
         character.actions,
         remapAnimation,
@@ -1770,13 +1792,14 @@ export function buildImportedProjectCandidate(options: {
       expressionIdMap,
       remapAnimation,
     );
-    const mouthPoseSet = remapMouthPoseSet(
+    const { mouthPoseSet, poseIdMap: mouthPoseIdMap } = remapMouthPoseSet(
       character.mouthPoseSet,
       remapAsset,
       remapAnimation,
       unusedPartRemapper,
       allocateId,
     );
+    characterMouthPoseIdMaps.set(character.id, mouthPoseIdMap);
     const { actions, actionIdMap: nonAdaptiveActionIdMap } =
       remapCharacterActions(
         character.actions,
@@ -1906,6 +1929,30 @@ export function buildImportedProjectCandidate(options: {
     }
     return targetId;
   };
+  const remapPart = (
+    characterSourceId: string,
+    partSourceId: string,
+  ): string => {
+    const targetId = characterPartIdMaps
+      .get(characterSourceId)
+      ?.get(partSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped part ID for ${partSourceId}.`);
+    }
+    return targetId;
+  };
+  const remapMouthPose = (
+    characterSourceId: string,
+    poseSourceId: string,
+  ): string => {
+    const targetId = characterMouthPoseIdMaps
+      .get(characterSourceId)
+      ?.get(poseSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped mouth pose ID for ${poseSourceId}.`);
+    }
+    return targetId;
+  };
   for (const templateId of closure.shotTemplateIds) {
     const template = (sourceProject.shotTemplates ?? []).find(
       (candidate) => candidate.id === templateId,
@@ -1927,6 +1974,8 @@ export function buildImportedProjectCandidate(options: {
           characterId: remapCharacter,
           expressionId: remapExpression,
           actionId: remapAction,
+          partId: remapPart,
+          poseId: remapMouthPose,
           subtitleStyleId: remapSubtitleStyle,
         },
       }),

@@ -101,6 +101,7 @@ function makeClosure(chars: Character[]): ProjectResourceImportClosure {
     voiceProfiles: [],
     subtitleStyles: [],
     shotTemplateIds: [],
+    templateCharacterIds: [],
     assetIds: [],
     animationIds: [],
     characterIds: chars.map((c) => c.id),
