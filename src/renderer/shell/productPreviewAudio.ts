@@ -260,11 +260,20 @@ export interface ProductPreviewAudioWorkingSetSnapshot {
   peakEstimatedWorkingSetBytes: number;
 }
 
-class AudioWorkingSetCapacityError extends Error {
+export class AudioWorkingSetCapacityError extends Error {
   constructor() {
     super('Preview audio working-set capacity is exhausted.');
     this.name = 'AudioWorkingSetCapacityError';
   }
+}
+
+/**
+ * The bounded working set is full: this is a local, recoverable degradation,
+ * not a missing or corrupt source. Callers must not cache it as a permanent
+ * read/decode failure or present it as if the file were damaged.
+ */
+export function isAudioWorkingSetCapacityError(error: unknown): boolean {
+  return error instanceof AudioWorkingSetCapacityError;
 }
 
 /**

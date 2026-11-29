@@ -14,6 +14,7 @@ import {
 import {
   ChevronDown,
   CircleAlert,
+  CircleDashed,
   ChevronUp,
   Clock3,
   Frame,
@@ -333,9 +334,13 @@ export function TimelineDock({
 
   const waveformFor = (clip: ProjectAudioClip): React.ReactNode => {
     const result = timelineAudio.waveform(clip);
-    if (result?.samples) return <TimelineAudioWaveform clip={clip} samples={result.samples} pixelsPerMs={pixelsPerMs}
+    if (result?.status === 'ready') return <TimelineAudioWaveform clip={clip} samples={result.samples} pixelsPerMs={pixelsPerMs}
       scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />;
-    return result?.unavailable ? <span className="timeline-waveform-unavailable" title="波形不可用" aria-label="波形不可用">
+    if (result?.status === 'capacity') return <span className="timeline-waveform-capacity" title="音频容量不足，波形暂不可用"
+      aria-label="音频容量不足，波形暂不可用">
+      <CircleDashed size={12} aria-hidden="true" />
+    </span>;
+    return result?.status === 'unavailable' ? <span className="timeline-waveform-unavailable" title="波形不可用" aria-label="波形不可用">
       <CircleAlert size={12} aria-hidden="true" />
     </span> : null;
   };
@@ -599,16 +604,19 @@ export function TimelineDock({
           inert={playbackActive || undefined}
         />
         {playbackWarning && <span role="status" className="timeline-audio-notice">{playbackWarning}</span>}
-        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (timelineAudio.unavailable ? (
-          <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
-        ) : (
-          <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
-            title="拖动播放头时试听附近声音"
-            onClick={() => {
-              timelineAudio.samples?.stop();
-              setScrubAudio(!scrubAudio);
-            }}>擦听</button>
-        )) : null}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (
+          timelineAudio.status === 'unavailable' ? (
+            <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
+          ) : timelineAudio.status === 'capacity' ? (
+            <span role="status" className="timeline-audio-notice">音频容量不足，波形与试听暂不可用</span>
+          ) : (
+            <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
+              title="拖动播放头时试听附近声音"
+              onClick={() => {
+                timelineAudio.samples?.stop();
+                setScrubAudio(!scrubAudio);
+              }}>擦听</button>
+          )) : null}
         {selectedAudioClip && ui.expanded && !productPreviewOpen && !playbackActive ? (
           <StandaloneAudioControls
             key={`${editorProjectStore.getProjectInstanceId()}:${selectedAudioClip.id}`}
