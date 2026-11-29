@@ -1,7 +1,7 @@
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../../shared/affine-matrix';
 import {
   characterFaceAndMouthPartIds, composeAnimatedCharacterPartTransform, createCharacterPartAnimationClip,
-  resolveLayeredCharacterPartTransforms,
+  resolveCharacterActionPartBasis, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 import { solveRigidArm, type ArmPoint } from '../geometry/rigidArmIk';
@@ -115,11 +115,15 @@ function calibrate(project: Project, address: CharacterArmIkAddress, instance: R
     if (boneBound.has(segment.partId)) {
       throw new Error('骨链部件已绑定骨骼；骨架 IK 暂不支持骨骼绑定部件，请改用骨骼摆姿势或先解除骨骼绑定。');
     }
+    // #1510: the formal display already applies the instance copy's pivot
+    // calibration. The IK current tip, its solve calibration and its offset
+    // write-back must start from that exact same basis.
+    const calibratedBasis = resolveCharacterActionPartBasis(basis, actionEdit?.action, protectedIds);
     const values = characterMotionValues(project, motionInput(address, segment.partId, actionEdit));
-    const restMatrix = composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, []);
-    const current = (Object.keys(values) as AnimationProperty[]).map(property => ({ target: basis.target, property, value: values[property] }));
-    const currentMatrix = composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, current);
-    return { segment, basis, values, restMatrix, currentMatrix };
+    const restMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.fixedCharacterCenter, []);
+    const current = (Object.keys(values) as AnimationProperty[]).map(property => ({ target: calibratedBasis.target, property, value: values[property] }));
+    const currentMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.fixedCharacterCenter, current);
+    return { segment, basis: calibratedBasis, values, restMatrix, currentMatrix };
   });
   const last = segments.at(-1)!;
   const joints = [...segments.map(({ segment, restMatrix }) => transformPoint(restMatrix, segment.joint)), transformPoint(last.restMatrix, chain.tip)];

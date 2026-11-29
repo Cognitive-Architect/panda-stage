@@ -105,6 +105,25 @@ export function resolveCharacterActionForLayer(
   return origin && 'kind' in origin ? origin : undefined;
 }
 
+/**
+ * #1510: the action basis one Part actually renders with. An instance-scoped
+ * copy may calibrate a Part's pivot (`partPivotOffsets`); the formal display,
+ * the arm IK current tip, its solve calibration and its offset write-back must
+ * all use this single basis or one side silently disagrees with the other.
+ * Face/mouth Parts keep their pivot untouched.
+ */
+export function resolveCharacterActionPartBasis(
+  basis: CharacterPartTargetBasis,
+  action: Pick<LayeredCharacterAction, 'partPivotOffsets'> | undefined,
+  protectedPartIds: ReadonlySet<string>,
+): CharacterPartTargetBasis {
+  const partId = basis.target.partId;
+  const offset = action?.partPivotOffsets?.find((entry) => entry.partId === partId)?.offset;
+  return offset && !protectedPartIds.has(partId)
+    ? { ...basis, pivot: { ...basis.pivot, x: basis.pivot.x + offset.x, y: basis.pivot.y + offset.y } }
+    : basis;
+}
+
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
   clip: AnimationClipV0,
@@ -120,12 +139,8 @@ export function resolveLayeredCharacterPartTransforms(
     .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
       property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
-  const offsets = new Map(layered.action.partPivotOffsets?.map(({ partId, offset }) => [partId, offset]));
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    const partId = basis.target.partId;
-    const offset = offsets.get(partId);
-    return offset && !protectedParts.has(partId) ? { ...basis,
-      pivot: { ...basis.pivot, x: basis.pivot.x + offset.x, y: basis.pivot.y + offset.y } } : basis;
+    return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
   }
   const anchor = clip.targetBases.find(({ target }) => target.partId === layered.action.headAnchorPartId);
   let headDelta: CharacterPartTransform | undefined;
