@@ -155,6 +155,7 @@ import {
   getFlaGraphicNodeAtPath,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
+  resolveFlaGraphicEditActive,
   resolveFlaGraphicExitScopeTransition,
   retainValidFlaGraphicEditDrafts,
   resolveFlaGraphicEditTarget,
@@ -540,10 +541,13 @@ export function CanvasStage({
       return target ? [target.key] : [];
     }));
   }, [projectInstanceId, shot, snapshot]);
-  const flaGraphicEditActive = Boolean(
-    !cameraViewActive && !cameraTool && selectedFlaGraphicTarget &&
-      flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget.key,
-  );
+  const flaGraphicEditActive = resolveFlaGraphicEditActive({
+    cameraViewActive,
+    cameraTool,
+    playbackActive,
+    targetKey: selectedFlaGraphicTarget?.key ?? null,
+    scopeTargetKey: flaGraphicEditScope?.targetKey,
+  });
   const flaGraphicEditMode = flaGraphicEditActive
     ? flaGraphicEditScope?.editMode ?? 'instance'
     : 'instance';
@@ -979,7 +983,7 @@ export function CanvasStage({
             readyResourceKeys: imageState.readyResourceKeys,
             missingAssetIds: imageState.missing,
             shot: effectivePreviewShot,
-            positionDraft: !cameraViewActive && positionAuthoringSnapshot
+            positionDraft: !playbackActive && !cameraViewActive && positionAuthoringSnapshot
               ? {
                   layerId: positionAuthoringSnapshot.layerId,
                   position: positionAuthoringSnapshot.draft,
@@ -998,6 +1002,7 @@ export function CanvasStage({
       imageState.missing,
       imageState.readyResourceKeys,
       imageState.sourceKeys,
+      playbackActive,
       previousTemporalVisuals,
       positionAuthoringSnapshot,
       shot,
@@ -1592,7 +1597,7 @@ export function CanvasStage({
                   ),
               )}
               flaGraphicEditActive={flaGraphicEditActive}
-              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget)}
+              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget) && !playbackActive}
               flaGraphicEditMode={flaGraphicEditMode}
               readOnlySelected={Boolean(
                 flaGraphicEditActive &&

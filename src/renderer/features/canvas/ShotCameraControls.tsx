@@ -189,6 +189,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
     }
   }, [onCurveDraft, time]);
 
+  // Playback owns the canvas frame: an already-started curve gesture must not
+  // keep drafting against a moving playhead or commit on release.
+  useEffect(() => {
+    if (!readOnly) return;
+    const active = curveDragRef.current;
+    curveDragRef.current = null;
+    if (active && curveSvgRef.current?.hasPointerCapture(active.pointer)) {
+      curveSvgRef.current.releasePointerCapture(active.pointer);
+    }
+    onCurveDraft?.(null);
+    setDragHandles(undefined);
+  }, [onCurveDraft, readOnly]);
+
   function cancelCurveDrag(): void {
     const active = curveDragRef.current;
     curveDragRef.current = null;
@@ -250,7 +263,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   function moveCurveDrag(event: PointerEvent<SVGSVGElement>): void {
     const active = curveDragRef.current;
-    if (!active || event.pointerId !== active.pointer || !key || !nextKey) return;
+    if (readOnly || !active || event.pointerId !== active.pointer || !key || !nextKey) return;
     const snapshot = currentSnapshot(active.revision, active.projectInstanceId);
     const matrix = event.currentTarget.getScreenCTM();
     if (!snapshot || !matrix) {
@@ -296,6 +309,10 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   function endCurveDrag(event: PointerEvent<SVGSVGElement>): void {
     const active = curveDragRef.current;
     if (!active || active.pointer !== event.pointerId) return;
+    if (readOnly) {
+      cancelCurveDrag();
+      return;
+    }
     const snapshot = currentSnapshot(active.revision, active.projectInstanceId);
     cancelCurveDrag();
     if (snapshot && active.draft && active.draft.project !== snapshot.project) {

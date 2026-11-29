@@ -779,7 +779,7 @@ export function CharacterMotionLane({
         currentTimeMs={currentTimeMs}
         dragPreview={dragPreview}
         durationMs={shot.durationMs}
-        editable={!layer.locked && !productPreviewOpen}
+        editable={!layer.locked && !productPreviewOpen && !playbackActive}
         isContextCurrent={(requiredTimesMs) =>
           isCurrentCharacterMotionContext({
             adapter,

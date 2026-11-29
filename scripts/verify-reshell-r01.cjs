@@ -56,15 +56,18 @@ if (['r04-inspector', 'r04-camera-selection', 'r05-viewport', 'r05-joint'].inclu
 if (phase === 'r05-followup') {
   const shotId = project.shots[0].id;
   const base = project.shots[0].audioClips[0];
-  const extra = ['bgm', 'bgm', 'bgm', 'sfx', 'sfx', 'sfx'].map((role, index) => ({
+  // Three viewport batches of six real clips each; the demo dialogue clip spans
+  // the whole shot so every batch also exercises a long-lived candidate.
+  const windows = [[0, 120], [240, 360], [1000, 1120], [1240, 1360], [2000, 2120], [2240, 2360]];
+  const extra = ['dialogue', 'bgm', 'sfx'].flatMap((role, roleIndex) => windows.map(([startMs, endMs], index) => ({
     ...base,
-    id: '95200000-0000-4000-8000-00000000020' + index,
+    id: '95200000-0000-4000-8000-' + String(roleIndex * 100 + index).padStart(12, '0'),
     role,
     name: `Waveform ${role} ${index}`,
-    startMs: 60 + index * 300,
-    endMs: 60 + index * 300 + 480,
-    offsetMs: index * 60,
-  }));
+    startMs,
+    endMs,
+    offsetMs: (roleIndex * windows.length + index) * 40,
+  })));
   project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
     ? { ...shot, audioClips: [...shot.audioClips, ...extra] } : shot) });
 }
@@ -90,7 +93,7 @@ if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolb
       id: animationId, name: 'R01 curve fixture', kind: 'fla-graphic', durationMs,
       source: { basename: 'r01.fla', sha256, renderTargetId: 'r01', targetKind: 'graphic-symbol', targetName: 'r01', startFrameIndex: 0, endFrameIndex: 0, sourceFps: 24, canvas: size, anchor: origin, documentCanvas: { width: 1920, height: 1080 } },
       frames: [{ ordinal: 0, sourceFrameIndex: 0, assetId: frameId, sha256, sourceViewport: { ...origin, ...size }, offset: origin, startMs: 0, durationMs, createdBySequenceImport: false }],
-      ...(phase === 'r03-toolbar-regression' ? { structure: { version: 1, frames: [{ ordinal: 0, layers: [{
+      ...(['r03-toolbar-regression', 'r05-followup'].includes(phase) ? { structure: { version: 1, frames: [{ ordinal: 0, layers: [{
         name: 'Content', nodes: [{ id: 'bitmap-1', type: 'bitmap', drawOrder: 0, bitmapRef: 'content', assetId: frameId,
           localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } }],
       }] }] } } : {}),
@@ -459,6 +462,7 @@ async function run() {
     const play = '[data-testid="quick-action-play"]';
     const stage = '[data-testid="project-canvas-stage"]';
     const viewport = '[data-testid="timeline-ruler-scroll"]';
+    const dock = '[data-testid="timeline-dock"]';
     const clip = '[data-testid="timeline-character-action"]';
     const bar = clip + ' > button:first-child';
     const undoCount = n => waitFor(value => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(value), n);
@@ -467,6 +471,14 @@ async function run() {
       const element = document.querySelector(sel);
       return [Number(element.dataset.startMs), Number(element.dataset.endMs)];
     }, clip);
+    const leaseCount = () => js(sel => Number(document.querySelector(sel).dataset.waveformLeases), dock);
+    const waveformCount = () => js(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length);
+    const unavailableCount = () => js(() => document.querySelectorAll('.timeline-waveform-unavailable').length);
+    const scrollToTime = ms => js((sel, at) => {
+      const element = document.querySelector(sel);
+      element.scrollLeft = Math.round(at * Number(element.dataset.pixelsPerMs));
+      return element.scrollLeft;
+    }, viewport, ms);
 
     // P2-03: the very first gesture on an unselected action segment must move it,
     // even while the visible inspector syncs selection and would auto-focus a field.
@@ -486,26 +498,98 @@ async function run() {
     await undoCount(0);
     assert.deepEqual(await getRange(), [125, 625], 'one gesture produces exactly one undo step');
 
-    // P3-01: seven simultaneously visible real clips exceed the six-read budget and
-    // must still reach real samples instead of being reported as failures.
-    await js(sel => { const element = document.querySelector(sel); element.scrollTop = element.scrollHeight; }, viewport);
-    await waitFor(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length >= 7);
-    assert.equal(await js(() => document.querySelectorAll('.timeline-waveform-unavailable').length), 0,
-      'queued clips are not reported as decode failures');
-
-    // P2-01 + P2-02: playback keeps a bounded automatic camera plan and locks every
-    // time-sensitive edit surface without changing the project.
-    await click('[data-testid="right-mode-auto-camera"]');
-    await waitFor(() => document.querySelector('[data-testid="right-mode-auto-camera"]')?.getAttribute('aria-pressed') === 'true');
+    // Gesture probe: a key retime already in progress when playback starts must be
+    // cancelled by the existing editable predicate instead of committing.
     await click(`[data-testid="layer-list-row-${curveLayerId}"] > button`);
     await waitFor(() => document.querySelector('[data-testid="layer-motion-lane"]'));
     await click('[data-testid="layer-motion-lane"] [data-time-ms="1000"]');
     await click('[data-testid="layer-motion-key-actions"] > summary');
     await waitFor(() => document.querySelector('[data-testid="layer-motion-copy-pose"]'));
     await click('[data-testid="layer-motion-copy-pose"]');
+    const beforeControl = await formal();
+    const marker = await pointInside('[data-testid="layer-motion-lane"] [data-time-ms="1000"]');
+    await drag(marker.x, marker.y, marker.x + 48, marker.y);
+    await waitFor(v => Number(document.querySelector('[data-testid="history-controls"]').dataset.undoCount) > Number(v), beforeControl.undo);
+    await click('[aria-label="撤销"]');
+    await waitFor(v => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(v), beforeControl.undo);
+    const beforeGesture = await formal();
+    const sendGesture = (type, x, y, modifiers = []) => win.webContents.sendInputEvent({
+      type, x: Math.round(x), y: Math.round(y), button: 'left', clickCount: 1, modifiers,
+    });
+    sendGesture('mouseMove', marker.x, marker.y);
+    sendGesture('mouseDown', marker.x, marker.y);
+    for (let step = 1; step <= 4; step++) {
+      sendGesture('mouseMove', marker.x + step * 6, marker.y, ['leftButtonDown']);
+      await delay(40);
+    }
+    await js(sel => document.querySelector(sel).click(), play);
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus !== 'idle', play);
+    for (let step = 5; step <= 8; step++) {
+      sendGesture('mouseMove', marker.x + step * 6, marker.y, ['leftButtonDown']);
+      await delay(40);
+    }
+    sendGesture('mouseUp', marker.x + 48, marker.y);
+    await delay(250);
+    assert.deepEqual(await formal(), beforeGesture, 'starting playback cancels an in-progress key retime gesture');
+    await click('[data-testid="timeline-play-pause"]');
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'idle', play);
+
+    // P3-01 + P2-01: every visible clip beyond the six-read budget still reaches real
+    // samples, and each viewport batch releases the leases it no longer needs.
+    await js(sel => { const element = document.querySelector(sel); element.scrollTop = element.scrollHeight; }, viewport);
+    await waitFor(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length >= 19);
+    assert.equal(await unavailableCount(), 0, 'queued clips are not reported as decode failures');
+    await click('[data-testid="timeline-zoom-in"]');
+    await click('[data-testid="timeline-zoom-in"]');
+    await waitFor(() => parseFloat(document.querySelector('[data-testid="timeline-zoom-value"]')?.textContent) >= 4);
+    const batches = [];
+    for (const at of [0, 950, 1950]) {
+      await scrollToTime(at);
+      await waitFor(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length >= 7);
+      await delay(250);
+      batches.push({ at, waveforms: await waveformCount(), leases: await leaseCount() });
+    }
+    for (const batch of batches) {
+      assert(batch.leases <= 8,
+        `waveform leases stay bounded after the ${batch.at}ms batch (got ${batch.leases})`);
+      assert(batch.waveforms >= 7, `the ${batch.at}ms batch shows its real waveforms`);
+    }
+    await scrollToTime(0);
+    await waitFor(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length >= 7);
+    await delay(250);
+    assert.equal(await unavailableCount(), 0, 're-entering a viewport batch reacquires samples instead of failing');
+    assert((await leaseCount()) <= 8, 're-entering a viewport batch keeps the bounded lease window');
+    console.log('waveform batches:', JSON.stringify(batches));
+
+    // P2-02: with automatic framing off and no explicit shot camera, a live Graphic
+    // edit context must still yield to playback instead of projecting the edit view.
+    await click('[data-testid="fla-group-edit-toggle"]');
+    await waitFor(() => document.querySelector('[aria-label="返回上级"]'));
     await visibleTab('缓动曲线');
     await delay(250);
     const untouched = await formal();
+    await click('[aria-label="回到起点"]');
+    await click(play);
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'playing', play);
+    await delay(200);
+    const staticPlayback = await js(sel => ({
+      camera: document.querySelector(sel).dataset.cameraView,
+      editExit: Boolean(document.querySelector('[aria-label="返回上级"]')),
+    }), stage);
+    assert.equal(staticPlayback.camera, '', 'static playback consumes the formal shot frame');
+    assert.equal(staticPlayback.editExit, false, 'the Graphic edit projection is suspended during static playback');
+    await click('[data-testid="timeline-play-pause"]');
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'idle', play);
+    assert(await js(() => Boolean(document.querySelector('[aria-label="返回上级"]'))),
+      'the Graphic edit context resumes from its kept scope after the static round');
+
+    // P2-01 + P2-02: playback keeps a bounded automatic camera plan and locks every
+    // time-sensitive edit surface without changing the project.
+    await visibleTab('属性检查器');
+    await click('[data-testid="right-mode-auto-camera"]');
+    await waitFor(() => document.querySelector('[data-testid="right-mode-auto-camera"]')?.getAttribute('aria-pressed') === 'true');
+    await visibleTab('缓动曲线');
+    await delay(250);
     await click('[aria-label="回到起点"]');
     await click(play);
     await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'playing', play);
@@ -524,12 +608,14 @@ async function run() {
       toolbarHostInert: document.querySelector('[data-testid="character-motion-toolbar-host"]')?.inert === true,
       cameraLocked: document.querySelector('.shot-camera-control:not([data-embedded])')?.hasAttribute('inert') === true,
       curveCovered: Boolean(document.querySelector('[data-workbench-panel="curve"] [inert]')),
+      flaEditExit: Boolean(document.querySelector('[aria-label="返回上级"]')),
     }));
     assert.equal(guarded.lanesInert, true);
     assert.equal(guarded.motionToolbar, false, 'the motion key toolbar portal is closed during playback');
     assert(guarded.toolbarHostInert, 'the motion key toolbar host is inert during playback');
     assert.equal(guarded.cameraLocked, true, 'canvas camera controls are locked during playback');
     assert.equal(guarded.curveCovered, true, 'the detached curve panel is inert during playback');
+    assert.equal(guarded.flaEditExit, false, 'the Graphic edit projection is suspended during playback');
     assert(samples[0].camera, 'in-place playback renders the project default automatic camera');
     console.log('camera samples:', JSON.stringify(samples));
     assert(samples.some(sample => sample.camera !== samples[0].camera), 'automatic framing changes across playback frames');
@@ -551,13 +637,17 @@ async function run() {
       toolbarHostInert: document.querySelector('[data-testid="character-motion-toolbar-host"]')?.inert === true,
       cameraLocked: document.querySelector('.shot-camera-control:not([data-embedded])')?.hasAttribute('inert') === true,
       curveCovered: Boolean(document.querySelector('[data-workbench-panel="curve"] [inert]')),
+      flaEditExit: Boolean(document.querySelector('[aria-label="返回上级"]')),
     }));
     assert.equal(released.toolbarHostInert, false, 'motion toolbar host unlocks after playback');
     assert.equal(released.motionToolbar, true, 'motion toolbar returns after playback');
     assert.equal(released.cameraLocked, false, 'canvas camera controls unlock after playback');
     assert.equal(released.curveCovered, false, 'curve panel unlocks after playback');
+    assert.equal(released.flaEditExit, true, 'the Graphic edit context resumes from its kept scope after playback');
+    await click('[aria-label="返回上级"]');
+    await waitFor(() => !document.querySelector('[aria-label="返回上级"]'));
     assert.deepEqual(await formal(), untouched, 'playback and its guards do not touch project, history or dirty state');
-    console.log('R05 follow-up: first direct action drag, queued waveform admission, playback edit guards and in-place automatic camera passed');
+    console.log('R05 follow-up: first direct action drag, key gesture cancellation, bounded waveform batches, playback edit guards and in-place automatic camera passed');
     return;
   }
 

@@ -24,6 +24,28 @@ export type FlaGraphicEditDrafts = Readonly<
 
 export type FlaGraphicEditMode = 'instance' | 'definition';
 
+/**
+ * An FLA Graphic edit scope only owns the canvas while no formal camera frame
+ * and no playback owns it. Playback suspends the projection instead of
+ * discarding the scope, so the same scope resumes when playback stops if its
+ * target is still valid.
+ */
+export function resolveFlaGraphicEditActive(input: {
+  readonly cameraViewActive: boolean;
+  readonly cameraTool: boolean;
+  readonly playbackActive: boolean;
+  readonly targetKey: string | null;
+  readonly scopeTargetKey: string | null | undefined;
+}): boolean {
+  return Boolean(
+    !input.playbackActive &&
+      !input.cameraViewActive &&
+      !input.cameraTool &&
+      input.targetKey &&
+      input.scopeTargetKey === input.targetKey,
+  );
+}
+
 export interface FlaGraphicEditTarget {
   readonly key: string;
   readonly sessionKey: string;

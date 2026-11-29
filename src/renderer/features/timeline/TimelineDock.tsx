@@ -509,6 +509,7 @@ export function TimelineDock({
       data-has-shot={hasShot ? 'true' : 'false'}
       data-lane-label-width={laneLabelWidth}
       data-has-position-lane={positionLane ? 'true' : 'false'}
+      data-waveform-leases={timelineAudio.leaseCount}
       data-presentation={presentation}
       data-testid="timeline-dock"
       style={

@@ -57,9 +57,12 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     const plan = planWaveformLeases({
       candidates: candidates.map(candidate => ({ key: readKey(candidate.entry), selected: candidate.selected })),
       inFlight,
-      settled: [...settled, ...failures.current],
+      settled,
+      failed: [...failures.current],
     });
     for (const key of plan.abort) {
+      // Abort releases the transport consumer even for a lease that already
+      // settled; keeping it would pin the decoded buffer outside the viewport.
       leases.current.get(key)?.controller.abort();
       leases.current.delete(key);
     }
@@ -92,5 +95,6 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     return leases.current.get(key)?.read ?? (failures.current.has(key) ? { samples: null, unavailable: true } : undefined);
   };
   const selected = clip ? waveform(clip) : undefined;
-  return { waveform, samples: selected?.samples ?? null, unavailable: selected?.unavailable ?? false };
+  return { waveform, samples: selected?.samples ?? null, unavailable: selected?.unavailable ?? false,
+    leaseCount: leases.current.size };
 }
