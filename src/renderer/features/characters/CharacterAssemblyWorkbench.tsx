@@ -92,6 +92,7 @@ import {
   isCharacterCreationSnapshot,
   isAdaptivePartsAssemblySnapshot,
   largestUnoccludedAssemblyViewportRect,
+  resolveAssemblyViewportFitArea,
   panAssemblyViewportTransform,
   parseAssemblyRotationInput,
   resizeAssemblyViewportTransformPreservingCenter,
@@ -99,7 +100,6 @@ import {
   zoomAssemblyViewportTransformAtPoint,
   type AssemblyHeadMotionTestToken,
   type AssemblyFaceSelection,
-  type AssemblyViewportRect,
   type CharacterAssemblySnapshotUnion,
   type NormalizedImageBounds,
 } from './characterAssemblyPreview';
@@ -202,82 +202,6 @@ function layoutReuseFailureMessage(code: CharacterLayoutReuseFailureCode): strin
     case 'head-structure-mismatch':
       return '头部结构不同，无法套用。';
   }
-}
-
-function assemblyViewportFitArea(
-  viewport: HTMLDivElement,
-  fineTunePanel: HTMLDivElement | null,
-  floating = false,
-): AssemblyViewportRect {
-  const container = {
-    width: viewport.clientWidth,
-    height: viewport.clientHeight,
-  };
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return { x: 0, y: 0, ...container };
-  }
-
-  const viewportBounds = viewport.getBoundingClientRect();
-  const originX = viewportBounds.left + viewport.clientLeft;
-  const originY = viewportBounds.top + viewport.clientTop;
-  const occlusions: DOMRect[] = [];
-  if (floating) {
-    const root = viewport.closest('.character-float-detail');
-    for (const panel of root?.querySelectorAll('.character-float-panel[data-expanded="true"]') ?? []) {
-      const bounds = panel.getBoundingClientRect();
-      occlusions.push(new DOMRect(bounds.x - 8, viewportBounds.top, bounds.width + 16, viewportBounds.height));
-    }
-  }
-  const dock = document.querySelector<HTMLElement>(
-    '[data-testid="resource-activity-dock"]',
-  );
-  const drawer = document.querySelector<HTMLElement>(
-    '[data-testid="resource-activity-drawer"]',
-  );
-  const drawerStyle = drawer ? window.getComputedStyle(drawer) : null;
-  if (
-    dock?.dataset.resourceDrawerOpen === 'true' &&
-    drawer &&
-    drawerStyle?.display !== 'none' &&
-    drawerStyle?.visibility === 'visible' &&
-    Number(drawerStyle.opacity) > 0.01
-  ) {
-    occlusions.push(drawer.getBoundingClientRect());
-  }
-  if (fineTunePanel && !floating) {
-    const panelStyle = window.getComputedStyle(fineTunePanel);
-    if (
-      panelStyle.display !== 'none' &&
-      panelStyle.visibility === 'visible' &&
-      Number(panelStyle.opacity) > 0.01
-    ) {
-      occlusions.push(fineTunePanel.getBoundingClientRect());
-    }
-  }
-  const timeline = document.querySelector<HTMLElement>(
-    '[data-testid="bottom-workspace"]',
-  );
-  if (timeline) {
-    const timelineStyle = window.getComputedStyle(timeline);
-    if (
-      timelineStyle.display !== 'none' &&
-      timelineStyle.visibility === 'visible' &&
-      Number(timelineStyle.opacity) > 0.01
-    ) {
-      occlusions.push(timeline.getBoundingClientRect());
-    }
-  }
-
-  const localOcclusions = occlusions.flatMap((bounds): AssemblyViewportRect[] => {
-    const left = Math.max(0, bounds.left - originX);
-    const top = Math.max(0, bounds.top - originY);
-    const right = Math.min(container.width, bounds.right - originX);
-    const bottom = Math.min(container.height, bounds.bottom - originY);
-    return right > left && bottom > top
-      ? [{ x: left, y: top, width: right - left, height: bottom - top }]
-      : [];
-  });
-  return largestUnoccludedAssemblyViewportRect(container, localOcclusions);
 }
 
 function layoutReuseImageAssets(
@@ -4098,7 +4022,7 @@ function CompositeCharacterAssemblyWorkbench({
         height: viewport.clientHeight,
       };
       if (floatingLayout !== null && floatingLayout > 0) {
-        const availableArea = assemblyViewportFitArea(viewport, null, true);
+        const availableArea = resolveAssemblyViewportFitArea(viewport, null, true);
         const focusBounds = bounds ?? latestAssemblyBoundsRef.current;
         if (focusBounds) return calculateAssemblyFitViewportTransform(container, logicalFrame, focusBounds, availableArea);
         const fit = calculateViewportTransform(availableArea, 'fit', logicalFrame);
@@ -4109,7 +4033,7 @@ function CompositeCharacterAssemblyWorkbench({
           container,
           logicalFrame,
           bounds,
-          assemblyViewportFitArea(viewport, fineTunePanelRef.current),
+          resolveAssemblyViewportFitArea(viewport, fineTunePanelRef.current),
         );
       }
       return calculateViewportTransform(container, 'fit', logicalFrame);
