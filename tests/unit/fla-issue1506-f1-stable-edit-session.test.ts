@@ -364,4 +364,3 @@ describe('issue #1506 F1 real UI: copy a non-zero frame, keep editing, undo/redo
     ).toHaveLength(4);
   });
 });
-

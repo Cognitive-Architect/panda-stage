@@ -416,4 +416,3 @@ describe('issue #1506 F2 pinned gesture ownership', () => {
     expect(store.history.getSnapshot().undoCount).toBe(undoAt120 + 1);
   });
 });
-

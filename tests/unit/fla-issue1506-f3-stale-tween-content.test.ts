@@ -408,4 +408,3 @@ describe('issue #1506 F3 replaced content is not overwritten by a stale shape tw
     ).toHaveLength(1);
   });
 });
-

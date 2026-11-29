@@ -673,9 +673,3 @@ describe('issue #1506 F4 hint drag commits one formal track edit', () => {
     expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
   });
 });
-
-
-
-
-
-

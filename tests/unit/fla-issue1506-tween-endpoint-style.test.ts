@@ -603,4 +603,3 @@ describe('issue #1506 #1489 entry: Inspector endpoint style controls', () => {
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
   });
 });
-
