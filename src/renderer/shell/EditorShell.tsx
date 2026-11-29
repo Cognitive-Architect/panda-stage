@@ -676,6 +676,7 @@ export function EditorShell({
   const [busy, setBusy] = useState(false);
   const [recentRefreshToken, setRecentRefreshToken] = useState(0);
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     { kind: 'save-template' } | { kind: 'from-template'; templateRoot: string } | null
   >(null);
@@ -753,6 +754,7 @@ export function EditorShell({
     [],
   );
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const closeProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [closeConfirmStatus, setCloseConfirmStatus] = useState('');
   const [exportTask, setExportTask] = useState<ExportTaskState>({
     status: 'idle',
@@ -1813,7 +1815,8 @@ export function EditorShell({
     }
   };
 
-  const requestNewProject = (): void => {
+  const requestNewProject = (opener: HTMLButtonElement | null = null): void => {
+    newProjectOpener.current = opener;
     setProjectTemplateMode(null);
     setNewProjectParentDirectoryTouched(false);
     setNewProjectNameTouched(false);
@@ -2670,13 +2673,14 @@ export function EditorShell({
     });
   };
 
-  const requestCloseProject = (): void => {
+  const requestCloseProject = (opener: HTMLButtonElement | null): void => {
     if (blockSessionChangeDuringExport()) return;
     if (!projectSnapshot) return;
     if (
       closeProjectRequestAction(projectSnapshot.dirty) ===
       'show-dirty-confirmation'
     ) {
+      closeProjectOpener.current = opener;
       setCloseConfirmStatus(CLOSE_PROJECT_DIRTY_PROMPT);
       setCloseConfirmOpen(true);
       return;
@@ -2860,7 +2864,7 @@ export function EditorShell({
           onOpenProject={openProject}
           onOpenRecentProject={switchToRecentProject}
           onOpenCandidatePathChange={setOpenCandidatePath}
-          onRequestNewProject={requestNewProject}
+          onRequestNewProject={() => requestNewProject()}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
           onReturnToEditor={returnToEditor}
@@ -2943,7 +2947,7 @@ export function EditorShell({
                     exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
                     saveState={saveState} status={status}
                     onShotChange={(id) => shotStore.select(id)}
-                    onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(); }}
+                    onNew={(opener) => { if (!blockSessionChangeDuringExport()) requestNewProject(opener); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
                     onProjectCenter={openProjectCenter}
@@ -3089,6 +3093,7 @@ export function EditorShell({
               busy={busy}
               dirty={projectSnapshot.dirty}
               onChoose={(choice) => void closeProject(choice)}
+              opener={closeProjectOpener.current}
               projectName={projectSnapshot.project.name}
               status={closeConfirmStatus}
             />
@@ -3100,6 +3105,7 @@ export function EditorShell({
           busy={busy}
           mode={projectTemplateMode?.kind}
           onCancel={cancelNewProject}
+          opener={newProjectOpener.current}
           onChooseParentDirectory={chooseNewProjectParentDirectory}
           onCreateProject={createProject}
           onParentDirectoryBlur={() =>

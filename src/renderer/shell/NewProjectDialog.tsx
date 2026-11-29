@@ -7,6 +7,7 @@ export interface NewProjectDialogProps {
   projectName: string;
   status: string;
   busy: boolean;
+  opener?: HTMLElement | null;
   mode?: 'project' | 'from-template' | 'save-template';
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
@@ -31,6 +32,7 @@ export function NewProjectDialog({
   projectName,
   status,
   busy,
+  opener,
   mode = 'project',
   parentDirectoryTouched = false,
   projectNameTouched = false,
@@ -46,9 +48,9 @@ export function NewProjectDialog({
   // Capture the invoking control before autofocus moves into the dialog so an
   // Escape or cancel returns keyboard focus to the launcher entry.
   const returnFocusRef = useRef<HTMLElement | null>(
-    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+    opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
       ? document.activeElement
-      : null,
+      : null),
   );
   useEffect(() => {
     const target = returnFocusRef.current;

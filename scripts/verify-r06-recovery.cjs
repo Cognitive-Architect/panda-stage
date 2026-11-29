@@ -4,7 +4,7 @@
 //   electron scripts/verify-r06-recovery.cjs
 // The script seeds the candidate in a child Electron process (a real restart, not a
 // renderer reload) and then verifies the recovery flow in its own process.
-/* global document */
+/* global document, window */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -141,6 +141,28 @@ async function verify() {
   assert.equal(banner.ignore, 1, 'the banner exposes one ignore action');
   assert.equal(banner.details, true, 'the banner exposes recovery details');
   fs.writeFileSync(path.join(acceptance, 'recovery-banner.png'), (await win.webContents.capturePage()).toPNG());
+
+  win.setSize(930, 700);
+  await waitFor(() => window.innerWidth <= 930, 'narrow desktop viewport');
+  const narrow = await js(() => {
+    const banner = document.querySelector('[data-testid="recovery-candidate-banner"]');
+    const toggle = banner.querySelector('[data-testid="recovery-details-toggle"]');
+    toggle.click();
+    const panel = toggle.nextElementSibling;
+    const bounds = banner.getBoundingClientRect();
+    const detailsBounds = panel.getBoundingClientRect();
+    const restore = banner.querySelector('[data-task4-core="recovery-restore"]');
+    return {
+      background: window.getComputedStyle(banner).backgroundColor,
+      actionHeight: restore.getBoundingClientRect().height,
+      visibleDetails: detailsBounds.width > 0 && detailsBounds.left >= 0 && detailsBounds.right <= window.innerWidth,
+      visibleBanner: bounds.left >= 0 && bounds.right <= window.innerWidth,
+    };
+  });
+  assert.equal(narrow.background, 'rgb(26, 29, 34)');
+  assert(narrow.actionHeight >= 28 && narrow.actionHeight < 40, 'the recovery action uses desktop density');
+  assert(narrow.visibleBanner && narrow.visibleDetails, 'the narrow desktop shows the banner and expanded details');
+  fs.writeFileSync(path.join(acceptance, 'recovery-banner-narrow.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => {
     const button = [...document.querySelectorAll('[data-testid="recovery-candidate-banner"] button')]

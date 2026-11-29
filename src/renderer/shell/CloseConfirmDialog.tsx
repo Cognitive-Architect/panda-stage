@@ -12,6 +12,7 @@ export interface CloseConfirmDialogProps {
   dirty: boolean;
   /** Disables every branch while a close or save is already running. */
   busy: boolean;
+  opener?: HTMLElement | null;
   /** Feedback line, e.g. why a save-and-close attempt failed. */
   status: string;
   onChoose(choice: CloseProjectChoice): void;
@@ -29,15 +30,16 @@ export function CloseConfirmDialog({
   projectName,
   dirty,
   busy,
+  opener,
   status,
   onChoose,
 }: CloseConfirmDialogProps): React.JSX.Element {
   const presentation = describeCloseConfirm(dirty);
   // Return keyboard focus to the control that opened the confirmation.
   const returnFocusRef = useRef<HTMLElement | null>(
-    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+    opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
       ? document.activeElement
-      : null,
+      : null),
   );
   useEffect(() => {
     const target = returnFocusRef.current;
@@ -108,6 +110,7 @@ export function CloseConfirmDialog({
           <Button
             variant="secondary"
             className="close-confirm-cancel task4-hit-target"
+            autoFocus
             data-task4-core="close-cancel"
             data-testid="close-confirm-cancel"
             disabled={busy}

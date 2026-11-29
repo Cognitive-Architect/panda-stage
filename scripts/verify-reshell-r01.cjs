@@ -1,5 +1,5 @@
 // Run against pnpm build output. Use the same profile for layout, restore, and corrupt in that order.
-// Focused regressions use dialogue-drop, curve-visibility, tools-visibility, and inspector-focus.
+// Focused regressions use dialogue-drop, curve-visibility, tools-visibility, modal-draft, and inspector-focus.
 /* global document, window */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -20,7 +20,7 @@ app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, prepareShotCamera, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r05-joint', 'r05-followup', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r05-joint', 'r05-followup', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'modal-draft', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
@@ -78,7 +78,7 @@ if (phase === 'commands') {
 }
 let curveLayerId;
 let curveFrameSvg;
-if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression', 'r04-curve', 'r05-joint', 'r05-followup'].includes(phase)) {
+if (['curve-visibility', 'tools-visibility', 'modal-draft', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression', 'r04-curve', 'r05-joint', 'r05-followup'].includes(phase)) {
   const animationId = '91000000-0000-4000-8000-000000001429';
   const frameId = '92000000-0000-4000-8000-000000001429';
   const size = { width: 160, height: 120 };
@@ -209,7 +209,7 @@ async function pressKey(keyCode) {
 async function pointInside(selector, horizontal = 0.5) {
   return waitFor((sel, ratio) => {
     const el = document.querySelector(sel);
-    if (!el?.getClientRects().length) return false;
+    if (!el?.getBoundingClientRect().width || !el.getBoundingClientRect().height) return false;
     const timeline = el.closest('[data-testid="timeline-ruler-scroll"]');
     const scrollLeft = timeline?.scrollLeft;
     el.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -1816,23 +1816,48 @@ async function run() {
     return;
   }
   if (phase === 'dialogue-drop') {
+    // Reopen the timeline if Dockview first mounted it while it had no width.
+    const target = '[data-testid="timeline-subtitle-track"] [data-pending-drop-surface]';
+    if (!(await js(sel => document.querySelector(sel)?.getBoundingClientRect().width > 0, target))) {
+      await click('[aria-label="折叠时间轴"]');
+      await click('[aria-label="展开时间轴"]');
+    }
     await click('[data-testid="right-activity-rail-subtitles"]');
     const source = '[data-testid="dialogue-untimed-select"]';
-    const target = '[data-testid="timeline-subtitle-track"] [data-pending-drop-surface]';
     const before = await editingState();
     const interval = () => js(id => {
       const clip = document.querySelector('[data-testid="dialogue-track"] [data-dialogue-id="' + id + '"]');
       return clip ? [Number(clip.dataset.startMs), Number(clip.dataset.endMs)] : null;
     }, pendingId);
     const dragState = () => js(() => document.querySelector('[data-testid="pending-dialogue-drag-ghost"]')?.dataset.dropState);
-    const end = await pointInside(target, 0.04);
     const start = await pointInside(source);
+    console.log('Subtitle lane geometry:', await js(() => [...document.querySelectorAll('[data-testid="timeline-ruler-scroll"]')].map(ruler => ({
+      width: ruler.clientWidth, scale: ruler.dataset.pixelsPerMs,
+      duration: ruler.querySelector('[data-testid="timeline-ruler-track"]')?.dataset.duration,
+      laneWidth: ruler.querySelector('[data-pending-drop-surface]')?.getBoundingClientRect().width,
+    }))));
+    const end = await pointInside(target, 0.04);
     assert(await js(({ x, y }, selector) => Boolean(document.elementFromPoint(x, y)?.closest(selector)), start, source), 'the drag starts on the pending card');
+    // Deliver a below-threshold press, then a release whose target is outside the tray.
+    await js((selector, from, to) => {
+      const pointer = { bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0 };
+      document.querySelector(selector).dispatchEvent(new window.PointerEvent('pointerdown', {
+        ...pointer, buttons: 1, clientX: from.x, clientY: from.y,
+      }));
+      const outside = document.elementFromPoint(to.x, to.y);
+      if (outside.closest('[data-testid="dialogue-pending-tray-list"]')) throw new Error('Release target is still inside the pending tray');
+      outside.dispatchEvent(new window.PointerEvent('pointerup', {
+        ...pointer, clientX: to.x, clientY: to.y,
+      }));
+    }, source, start, end);
+    assert.equal(await dragState(), undefined, 'leaving before the tray starts dragging keeps the gesture pending');
+    assert.deepEqual(await editingState(), before, 'releasing outside the tray does not arrange the subtitle');
     await drag(start.x, start.y, end.x, end.y, async () => {
       const feedback = await dragState();
       const hit = await js(({ x, y }) => ({
         element: document.elementFromPoint(x, y)?.outerHTML.slice(0, 250),
         message: document.querySelector('[data-testid="pending-dialogue-drop-status"]')?.textContent,
+        pointer: document.querySelector('[data-testid="pending-dialogue-drag-ghost"]')?.getAttribute('style'),
         target: document.querySelector('[data-pending-drop-surface]')?.getBoundingClientRect().toJSON(),
       }), end);
       assert.equal(feedback, 'valid', 'pending card feedback at ' + JSON.stringify({ end, hit }));
@@ -1962,6 +1987,54 @@ async function run() {
     assert.equal(await overlay(), formal);
     assert.deepEqual(await editingState(), before);
     console.log('curve-motion overlay follows visibility and cancel without editing the project');
+    return;
+  }
+  if (phase === 'modal-draft') {
+    await click('[data-testid="layer-list-row-' + pandaLayerId + '"] [aria-label="隐藏图层"]');
+    await click('[data-testid="layer-list-row-' + curveLayerId + '"] > button');
+    await visibleTab('属性检查器');
+    const previewPath = () => js(() => document.querySelector('[data-testid="curve-motion-preview"] path')?.getAttribute('d'));
+    const before = await editingState();
+    assert.equal(before.dirty, 'dirty', 'there is an unsaved edit for the close confirmation');
+    await click('[data-testid="right-activity-rail-tools"]');
+    await click('[data-testid="project-tools-curve-motion"]');
+    await waitFor(() => document.querySelector('[data-testid="curve-motion-submit"]:enabled'));
+    const p1x = '[data-testid="curve-motion-p1-x"]';
+    const initialPreview = await previewPath();
+    const original = await js(selector => document.querySelector(selector).value, p1x);
+    await js(selector => {
+      const field = document.querySelector(selector);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value').set.call(field, String(Number(field.value) + 17));
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    }, p1x);
+    const edited = await js(selector => document.querySelector(selector).value, p1x);
+    assert.notEqual(edited, original);
+    const editedPreview = await previewPath();
+    assert(editedPreview && editedPreview !== initialPreview, 'the valid draft changes the rendered curve');
+    await click('[data-testid="workbench-file-menu"]');
+    await clickText('[role="menuitem"]', '新建项目…');
+    await waitFor(() => document.querySelector('[data-testid="new-project-dialog"]'));
+    await pressKey('Escape');
+    assert.equal(await js(() => Boolean(document.querySelector('[data-testid="new-project-dialog"]'))), false);
+    assert.equal(await js(selector => document.querySelector(selector)?.value, p1x), edited,
+      'Escape dismisses the new project dialog and keeps the curve-motion draft');
+    assert.equal(await previewPath(), editedPreview);
+    assert.deepEqual(await editingState(), before);
+    const fileMenu = '[data-testid="workbench-file-menu"]';
+    assert(await js(selector => document.activeElement?.matches(selector), fileMenu), 'new-project cancel returns focus to File');
+    await click(fileMenu);
+    await click('[data-testid="quick-action-close"]');
+    await waitFor(() => document.querySelector('[data-testid="close-confirm-dialog"]'));
+    await pressKey('Escape');
+    assert.equal(await js(() => Boolean(document.querySelector('[data-testid="close-confirm-dialog"]'))), false);
+    assert.equal(await js(selector => document.querySelector(selector)?.value, p1x), edited);
+    assert.equal(await previewPath(), editedPreview);
+    assert.deepEqual(await editingState(), before);
+    assert(await js(selector => document.activeElement?.matches(selector), fileMenu), 'close-confirm cancel returns focus to File');
+    await pressKey('Escape');
+    assert.equal(await js(() => document.querySelector('[data-testid="right-workspace"]').dataset.activeActivity), 'none');
+    assert.equal(await js(() => document.activeElement?.dataset.testid), 'right-activity-rail-tools');
+    console.log('new-project and dirty-close Escape preserve the edited curve and preview; plain Escape closes the tools');
     return;
   }
   if (phase === 'inspector-focus') {

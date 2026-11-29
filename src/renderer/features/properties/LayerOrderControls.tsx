@@ -35,6 +35,13 @@ export function isMenuOrModalKeyboardTarget(target: EventTarget | null): boolean
     Boolean(target.closest('[role="menu"], [aria-modal="true"], dialog[open], [inert]'));
 }
 
+export function hasVisibleModal(): boolean {
+  return Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]')).some(
+    modal => !modal.closest('[inert], [hidden]') && modal.getClientRects().length > 0 &&
+      window.getComputedStyle(modal).visibility === 'visible',
+  );
+}
+
 export function shouldDeleteSelectedLayer(
   event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'>,
   selectedLayerId: string | null,
@@ -207,11 +214,7 @@ export function LayerOrderControls({
         return;
       }
       // Window listeners still see keys during modal focus handoff, when the target can be body.
-      const modalOpen = Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]')).some(
-        modal => !modal.closest('[inert], [hidden]') && modal.getClientRects().length > 0 &&
-          window.getComputedStyle(modal).visibility === 'visible',
-      );
-      if (modalOpen) return;
+      if (hasVisibleModal()) return;
       event.preventDefault();
       deleteLayer();
     };

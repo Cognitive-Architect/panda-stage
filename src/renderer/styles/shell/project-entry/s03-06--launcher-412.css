@@ -256,57 +256,6 @@
   display: none;
 }
 
-.project-center-screen
-  .project-launcher
-  .recovery-prompt {
-  display: grid;
-  width: fit-content;
-  max-width: min(560px, calc(100vw - 32px));
-  min-width: min(440px, calc(100vw - 32px));
-  min-height: 56px;
-  padding: 10px 14px;
-  border-color: rgb(233 181 80 / 42%);
-  background: var(--ui-color-surface-work);
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 12px;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-content,
-.project-center-screen .project-launcher .recovery-prompt-actions {
-  min-width: 0;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-summary {
-  gap: 4px;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-summary strong {
-  font-size: 15px;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-summary span {
-  color: #d8c69c;
-  font-size: 13px;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.project-center-screen .project-launcher .recovery-prompt-actions button {
-  min-height: var(--ui-touch-icon);
-  padding: 10px 14px;
-}
-
-.project-center-screen .project-launcher .recovery-details {
-  min-width: 84px;
-  color: #f8e7bd;
-  font-size: 13px;
-}
-
 .project-center-screen .recent-projects-panel[data-presentation='launcher'] {
   gap: 16px;
 }

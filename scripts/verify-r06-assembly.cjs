@@ -166,6 +166,20 @@ async function run() {
   assert.equal(observed.saveState, 'saved');
   console.log('R06 assembly check:', JSON.stringify(observed));
 
+  const showFineTune = () => js(() => {
+    if (!document.querySelector('[data-testid="character-assembly-fine-tune-panel"]')) {
+      [...document.querySelectorAll('button')].find(node =>
+        node.textContent.trim() === '精调' && node.getClientRects().length)?.click();
+    }
+  });
+  const faceOffset = () => js(() => Number(document.querySelector('[data-testid="character-assembly-offset-x"]')?.textContent ?? NaN));
+  await showFineTune();
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-assembly-offset-x"]')), 'face placement controls');
+  const originalOffset = await faceOffset();
+  await js(() => document.querySelector('[data-testid="character-assembly-right-step"]').click());
+  const editedOffset = await faceOffset();
+  assert.notEqual(editedOffset, originalOffset, 'draft face placement was edited before folding');
+
   // Layout rebuild: fold and unfold the stage panel while the creation draft is
   // open. The draft session must survive and must not touch the Project.
   const fold = await js(() => {
@@ -204,6 +218,8 @@ async function run() {
   assert.equal(afterLayout.assemblyActive, 'true', 'the assembly session survives the layout rebuild');
   assert.equal(afterLayout.revision, '0', 'the layout rebuild does not write the Project');
   assert.equal(afterLayout.partCount, 2, 'the draft keeps both parts across the layout rebuild');
+  await showFineTune();
+  assert.equal(await faceOffset(), editedOffset, 'the edited face placement survives the layout rebuild');
 
   console.log('R06 assembly layout:', JSON.stringify({ foldState, afterLayout }));
 
@@ -242,12 +258,7 @@ async function run() {
 
   // Edit the open draft without committing it, then leave: the discard guard must
   // run and the formal project must keep exactly the one committed revision.
-  await js(() => {
-    const button = [...document.querySelectorAll('button')]
-      .find(node => node.textContent.replace(/\s+/gu, '') === '精调' && node.getBoundingClientRect().height > 0);
-    button?.click();
-    return Boolean(button);
-  });
+  await showFineTune();
   await delay(600);
   const draft = await js(() => {
     const offsetBefore = document.querySelector('[data-testid="character-assembly-offset-x"]')?.textContent ?? null;

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
 import { DialogueSheet } from '../features/dialogue/DialogueSheet';
+import { hasVisibleModal } from '../features/properties/LayerOrderControls';
 import { usePendingDialoguePlacement } from '../features/timeline/PendingDialoguePlacement';
 import { ProjectToolsDrawer } from './ProjectToolsDrawer';
 import { RightInspector } from './RightInspector';
@@ -93,7 +94,8 @@ export function RightWorkspace({
       if (
         event.key === 'Escape' &&
         !event.defaultPrevented &&
-        activeActivity
+        activeActivity &&
+        !hasVisibleModal()
       ) closeSurface();
     };
     window.addEventListener('keydown', onKeyDown);

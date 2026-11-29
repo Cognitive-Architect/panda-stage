@@ -15,7 +15,8 @@ const root = path.resolve(__dirname, '..');
 const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-d1');
 const projectRoot = path.join(acceptance, 'fla.pandastage');
 const profile = path.join(acceptance, 'profile');
-const flaPath = path.join(root, 'tests/fixtures/fla-dynamic-mask/MASK.fla');
+const characterSource = process.env.PANDA_R06_FLA_CHARACTER_SOURCE;
+const flaPath = characterSource ? path.resolve(characterSource) : path.join(root, 'tests/fixtures/fla-dynamic-mask/MASK.fla');
 process.env.VITE_DEV_SERVER_URL = '';
 fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
@@ -63,6 +64,47 @@ const state = () => js(() => ({
   undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
 }));
 
+async function verifyGraphicCharacter() {
+  const before = await state();
+  const open = async () => {
+    await js(() => document.querySelector('[data-testid="resource-activity-tabs"] button[data-activity="characters"]').click());
+    await js(() => document.querySelector('[data-testid="resource-primary-action"]').click());
+    await waitFor(() => Boolean(document.querySelector('[data-testid="character-create-fla-import"]')), 'character import entry');
+    await js(() => document.querySelector('[data-testid="character-create-fla-import"]').click());
+    await waitFor(() => Boolean(document.querySelector('[data-testid="fla-character-import-dialog"]')), 'character import dialog');
+    await waitFor(() => {
+      if (document.querySelector('[data-testid="fla-character-import-graphic-preview"]')) return true;
+      const target = document.querySelector('[data-testid="fla-character-import-target"][data-candidate-mode="graphic"]:enabled');
+      if (!target) return false;
+      target.click();
+      return true;
+    }, 'real Graphic occurrence candidate').catch(async error => {
+      const observed = await js(() => ({
+        title: document.querySelector('[data-testid="fla-character-import-title"]')?.textContent,
+        status: document.querySelector('[data-testid="fla-character-import-status"]')?.textContent,
+        candidates: [...document.querySelectorAll('[data-testid="fla-character-import-target"]')].map(node => node.dataset.candidateMode),
+      }));
+      throw new Error(`${error.message}. Dialog: ${JSON.stringify(observed)}`, { cause: error });
+    });
+    await waitFor(() => document.querySelector('[data-testid="fla-character-import-graphic-preview"]')?.naturalWidth > 0, 'Graphic occurrence preview');
+    await waitFor(() => Boolean(document.querySelector('[data-testid="fla-character-import-create"]:enabled')), 'Graphic create command');
+  };
+  await open();
+  assert.deepEqual(await state(), before, 'browsing and previewing occurrences is read-only');
+  await js(() => document.querySelector('[data-testid="fla-character-import-cancel"]').click());
+  await waitFor(() => !document.querySelector('[data-testid="fla-character-import-dialog"]'), 'character import cancelled');
+  assert.deepEqual(await state(), before, 'cancelling Graphic character import does not commit');
+  await open();
+  await js(() => document.querySelector('[data-testid="fla-character-import-create"]').click());
+  await waitFor(() => Boolean(document.querySelector('[data-testid="adaptive-parts-assembly-workbench"]')), 'import hands off to adaptive assembly', 400);
+  const parts = await js(() => document.querySelectorAll('[data-testid="adaptive-parts-assembly-row"]').length);
+  assert(parts > 0, 'the created adaptive character has editable parts');
+  const after = await state();
+  assert.equal(Number(after.revision), Number(before.revision) + 1);
+  assert.equal(Number(after.undo), Number(before.undo) + 1);
+  console.log('Graphic occurrence preview, cancel, creation and adaptive assembly passed:', JSON.stringify({ parts, before, after }));
+}
+
 async function run() {
   await app.whenReady();
   for (let index = 0; index < 100 && !win; index += 1) {
@@ -78,6 +120,10 @@ async function run() {
   await js(() => { document.querySelector('[data-testid="open-project"]')?.click(); return true; });
   await waitFor(() => Boolean(document.querySelector('[data-testid="project-canvas-stage"]')), 'editor');
   await delay(500);
+  if (characterSource) {
+    await verifyGraphicCharacter();
+    return;
+  }
   await js(() => { document.querySelector('[data-testid="resource-activity-tabs"] button[data-activity="assets"]')?.click(); return true; });
   await waitFor(() => Boolean(document.querySelector('[data-testid="resource-asset-import-fla"]')), 'asset workspace');
   await delay(300);

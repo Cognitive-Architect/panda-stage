@@ -439,6 +439,21 @@ export function PendingDialoguePlacementProvider({
   }, [clearDrag, suppressClick]);
 
   useEffect(() => {
+    const releaseOutsideTray = (event: PointerEvent): void => {
+      const pointer = pointerRef.current;
+      if (!pointer || pointer.pointerId !== event.pointerId ||
+          (event.target instanceof Node && pointer.sourceTray.contains(event.target))) return;
+      cancelDrag(false);
+    };
+    window.addEventListener('pointerup', releaseOutsideTray, true);
+    window.addEventListener('pointercancel', releaseOutsideTray, true);
+    return () => {
+      window.removeEventListener('pointerup', releaseOutsideTray, true);
+      window.removeEventListener('pointercancel', releaseOutsideTray, true);
+    };
+  }, [cancelDrag]);
+
+  useEffect(() => {
     const active = dragRef.current ?? pointerRef.current;
     if (!active) return;
     if (
