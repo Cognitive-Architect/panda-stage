@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService,
+  LayerService,
+  TimelineEventBatchService,
+  buildProjectResourceImportPreview,
+  duplicateCharacterActionForInstance,
+  upsertCharacterActionEvent,
+  type FlaGraphicDefinition,
   CharacterEndEffectorLockService,
   ProjectSchema,
   ShotService,
@@ -15,6 +21,14 @@ import {
   type CharacterBone,
   type Project,
 } from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import {
+  buildSourceGraphicFixture,
+  CIRCLE_REGION,
+  editableRegion,
+  placeGraphicLayer,
+  SOURCE_CIRCLE_PATH,
+} from '../helpers/nativeGraphicProject';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { buildProject, IDS } from './domain/testProject';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
@@ -188,20 +202,111 @@ function clipEntriesOf(project: Project, evaluated: ReturnType<typeof evaluateSh
 }
 
 describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)', () => {
-  it('keeps mask and bone lock evaluation in local and cross-project template instances', () => {
-    const fixture = lockedFixture(60);
+  it('copies a joint native Graphic, mask, rig, Pin Warp and private action template', () => {
+    const locked = lockedFixture(60);
+    const initialShot = locked.project.shots[0]!;
+    const owner = initialShot.layers.find(({ id }) => id === locked.layerId)!.source;
+    if (owner.kind !== 'character') throw new Error('Expected a Character layer');
+    const character = locked.project.characters.find(({ id }) => id === owner.characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Expected an adaptive Character');
+    const sharedId = randomUUID();
+    const actionId = randomUUID();
+
+    const external = buildSourceGraphicFixture();
+    const source = external.project.animations[0] as FlaGraphicDefinition;
+    const { basename, sha256, renderTargetId, ...geometry } = source.source;
+    void basename;
+    void sha256;
+    void renderTargetId;
+    const nativeId = randomUUID();
+    const native: FlaGraphicDefinition = {
+      ...source,
+      id: nativeId,
+      name: 'Native tween for template',
+      source: { ...geometry, origin: 'native' },
+      frames: source.frames.map((frame) => ({ ...frame, assetId: undefined, sha256: undefined })),
+      structure: {
+        ...source.structure!,
+        shapeTweenTracks: [{
+          tweenId: 'rig-template-tween',
+          target: {
+            ownerKind: 'frame',
+            sourceFrameOrdinal: 0,
+            sourceNodePath: [...SOURCE_CIRCLE_PATH],
+            nodeTrackId: 'addr:graphic:source/frame-0/0',
+            regionRef: CIRCLE_REGION.regionRef,
+          },
+          easing: 'linear',
+          startTimeMs: 0,
+          endTimeMs: 1000,
+          from: CIRCLE_REGION,
+          to: editableRegion(CIRCLE_REGION.regionRef, 0, 0, 80, 120),
+        }],
+      },
+    };
+    const assets = new Map([...locked.project.assets, ...external.project.assets].map((asset) => [asset.id, asset]));
+    let authored = ProjectSchema.parse({
+      ...locked.project,
+      assets: [...assets.values()],
+      animations: [...locked.project.animations, native],
+      characters: locked.project.characters.map((entry) => entry.id === character.id ? {
+        ...entry,
+        actions: [{
+          id: sharedId,
+          name: 'Shared gesture',
+          kind: 'layered',
+          tracks: [{
+            partId: character.parts[0]!.partId,
+            property: 'transform.offsetX',
+            keys: [0, 500].map((timeMs) => ({ timeMs, value: 10, interpolationToNext: 'linear' })),
+          }],
+        }],
+      } : entry),
+    });
+    authored = upsertCharacterActionEvent(authored, locked.shotId, locked.layerId, {
+      startMs: 0, endMs: 500, actionId: sharedId,
+    }, () => actionId);
+    const privateCopy = duplicateCharacterActionForInstance(authored, {
+      shotId: locked.shotId, layerId: locked.layerId, eventId: actionId,
+    });
+    const placed = placeGraphicLayer(privateCopy.project, locked.shotId, nativeId);
+    const layers = new LayerService();
+    authored = layers.setParent(placed.project, locked.shotId, placed.layerId, locked.layerId, 0, {
+      kind: 'character-part', partId: character.parts[0]!.partId,
+    });
+    authored = layers.bindPinWarp(authored, locked.shotId, IDS.layerAsset, 0);
+    authored = layers.setPinWarpPin(authored, locked.shotId, IDS.layerAsset, 1_000, 1, { x: 0, y: 80 });
+    const lock = initialShot.layers.find(({ id }) => id === locked.layerId)!.endEffectorLocks![0]!;
+    authored = new CharacterEndEffectorLockService().updateLock(
+      authored, { shotId: locked.shotId, layerId: locked.layerId, timeMs: 0 }, lock.id,
+      { activeRange: { startMs: 500, endMs: 1500 } },
+    );
+    const gap = new TimelineEventBatchService().planInsertGap(authored, {
+      shotId: locked.shotId, atMs: 0, durationMs: 250,
+      layerIds: [locked.layerId, IDS.layerAsset],
+    });
+    expect(gap.unsupported.map(({ kind }) => kind))
+      .toEqual(expect.arrayContaining(['end-effector-lock', 'pin-warp-pose', 'character-clip-key']));
+
+    const fixture = { ...locked, project: authored };
     const service = new ShotService();
-    const project = service.saveShotTemplate(fixture.project, fixture.shotId, { name: 'Masked rig' });
+    const project = service.saveShotTemplate(authored, fixture.shotId, { name: 'Masked rig' });
     const template = project.shotTemplates![0]!;
+    expect(template.snapshot.timelineEvents).toContainEqual(expect.objectContaining({ actionId: sharedId }));
+    expect(authored.shots[0]!.timelineEvents).toContainEqual(expect.objectContaining({ actionId: privateCopy.actionId }));
     const instantiated = service.createShotFromTemplate(project, template.id);
     const local = instantiated.shots.at(-1)!;
 
     const selections = [{ kind: 'shot-template' as const, id: template.id }];
     const closure = collectProjectResourceClosure(project, selections);
     expect(closure.issues).toEqual([]);
+    const targetProject = { ...buildProject(), id: randomUUID() };
+    const preview = buildProjectResourceImportPreview(project, targetProject, selections, false);
+    expect(preview.issues).toEqual([]);
+    expect(preview.templateCount).toBe(1);
     const { project: imported } = buildImportedProjectCandidate({
       sourceProject: project,
-      targetProject: { ...buildProject(), id: randomUUID() },
+      targetProject,
       closure,
       selections,
       plannedAssets: closure.assets.map((sourceAsset, index) => ({
@@ -211,6 +316,14 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
       createId: randomUUID,
       updatedAtIso: '2026-11-29T00:00:00.000Z',
     });
+    const editor = new EditorProjectStore();
+    editor.open('D:/rig-template-target', targetProject);
+    editor.updateProject(imported, 'Import rig template');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots).toHaveLength(targetProject.shots.length);
+    expect(editor.redo()).toBe(true);
+    editor.clear();
     const reopened = migrateProject(JSON.parse(JSON.stringify(imported)) as unknown);
     const original = evaluatedAt(fixture, 1_000).layers.find(({ id }) => id === fixture.layerId)!;
     for (const [owner, shot] of [[instantiated, local], [reopened, reopened.shots.at(-1)!]] as const) {
@@ -223,6 +336,16 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
       expect(masked.coverageMask).toEqual({ role: 'masked-target', maskLayerId: mask.id });
       expect(rig.characterBonePose).toEqual(original.characterBonePose);
       expect(rig.endEffectorResiduals ?? []).toEqual([]);
+      const prop = shot.layers.find(({ parentLayerId }) => parentLayerId === rig.id)!;
+      expect(prop.parentAttachment?.target.kind).toBe('character-part');
+      expect(prop.source.kind).toBe('animation');
+      if (prop.source.kind !== 'animation') throw new Error('Expected a Graphic prop');
+      const animationId = prop.source.animationId;
+      const graphic = owner.animations.find(({ id }) => id === animationId) as FlaGraphicDefinition;
+      expect(graphic.source.origin).toBe('native');
+      expect(graphic.structure?.shapeTweenTracks).toEqual(native.structure?.shapeTweenTracks);
+      expect(shot.layers.find(({ id }) => id === masked.id)?.pinWarp?.poses.at(-1)?.timeMs).toBe(1_000);
+      expect(shot.timelineEvents).not.toContainEqual(expect.objectContaining({ actionId: privateCopy.actionId }));
     }
   });
 

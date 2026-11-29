@@ -12,6 +12,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { CharacterMotionLane } from '../../src/renderer/features/timeline/CharacterMotionLane';
+import { timelineBatchStore } from '../../src/renderer/stores/timelineBatchStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -312,7 +313,7 @@ it('cancels a projected source-key drag when the effective source mapping change
 
 it.each([
   {
-    change: 'moves the whole segment',
+    change: 'moves the whole segment with Spacer',
     startMs: 2125,
     endMs: 3000,
     sourceAtOrigin: 125,
@@ -336,7 +337,7 @@ it.each([
     shotId: IDS.shot,
     layerId: base.layerId,
     eventId: EVENT_A,
-  }, { playbackRate: 1 });
+  }, { playbackRate: 1, loop: true });
   const project = upsertCharacterActionEvent(atNormalRate, IDS.shot, base.layerId, {
     eventId: EVENT_A,
     actionId: COPY_A,
@@ -362,16 +363,26 @@ it.each([
     // Keep the event ID, source window, rate and loop unchanged. The same Shot
     // marker survives, but a whole-segment move gives it a different source key.
     // An end-only trim must also invalidate the pinned gesture.
-    const retimed = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
-      eventId: EVENT_A,
-      actionId: COPY_A,
-      startMs,
-      endMs,
-    });
     await act(async () => {
-      editorProjectStore.updateProject(retimed, '调整动作段时间');
+      if (startMs !== 2000) {
+        timelineBatchStore.applyInsertGap({
+          atMs: 2000,
+          durationMs: startMs - 2000,
+          layerIds: [rig.layerId],
+        });
+      } else {
+        const retimed = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+          eventId: EVENT_A,
+          actionId: COPY_A,
+          startMs,
+          endMs,
+        });
+        editorProjectStore.updateProject(retimed, '调整动作段时间');
+      }
       lane.draw();
     });
+    const segment = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(({ id }) => id === EVENT_A);
+    expect(segment).toMatchObject({ startMs, endMs, sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 1, loop: true });
     expect(lane.marker(origin)!.dataset.sourceFrameTimeMs).toBe(String(sourceAtOrigin));
     expect(lane.marker(startMs + 250)!.dataset.sourceFrameTimeMs).toBe('250');
     expect(lane.marker(origin)!.dataset.dragging).toBe('false');
@@ -401,6 +412,13 @@ it.each([
     });
     expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_A)).toEqual(keysBefore);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+    await act(async () => {
+      editorProjectStore.undo();
+      lane.draw();
+    });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents)
+      .toEqual(project.shots[0]!.timelineEvents);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
   } finally {
     await lane.cleanup();
   }
