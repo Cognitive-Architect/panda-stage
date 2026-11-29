@@ -432,10 +432,16 @@ export interface FlaGraphicEditGestureSession {
   readonly nodePathKey: string;
   /** Edit mode pinned at gesture start (instance vs shared Definition). */
   readonly editMode?: FlaGraphicEditMode;
-  /** Internal Graphic time pinned at gesture start (definition authoring only). */
+  /**
+   * Internal Graphic time pinned at gesture start (definition authoring only).
+   * `null` is a legal authored base-pose state, not "unknown": a 120ms -> base
+   * pose switch is a different gesture and must cancel, never commit.
+   */
   readonly internalTimeMs?: number | null;
   /** Project snapshot identity pinned at gesture start when available. */
   readonly snapshotKey?: string;
+  /** Monotonic per-gesture owner id; late events from an older gesture never claim the new one. */
+  readonly gestureId?: number;
 }
 
 export interface FlaGraphicEditGestureLiveState {
@@ -444,36 +450,45 @@ export interface FlaGraphicEditGestureLiveState {
   readonly snapshotKey?: string;
 }
 
-function normalizedGestureState(state?: FlaGraphicEditGestureLiveState): {
-  editMode: FlaGraphicEditMode | null;
-  internalTimeMs: number | null;
-  snapshotKey: string | null;
-} {
-  return {
-    editMode: state?.editMode ?? null,
-    internalTimeMs: state?.internalTimeMs ?? null,
-    snapshotKey: state?.snapshotKey ?? null,
-  };
+function sameGestureAxis<T>(pinned: T | undefined, live: T | undefined): boolean {
+  // An axis that was not pinned is not compared; a pinned axis (including an
+  // explicit `null` base pose) must match the live value exactly.
+  if (pinned === undefined) return true;
+  return pinned === live;
 }
 
 export function createFlaGraphicEditGestureSession(
   target: FlaGraphicEditTarget,
   nodePath: readonly string[],
   state?: FlaGraphicEditGestureLiveState,
+  gestureId?: number,
 ): FlaGraphicEditGestureSession {
-  const normalized = normalizedGestureState(state);
   return {
     targetKey: target.key,
     layerId: target.layerId,
     exposureFrameOrdinal: target.exposureFrameOrdinal,
     frameOrdinal: target.frameOrdinal,
     nodePathKey: flaGraphicNodePathKey(nodePath),
-    ...(normalized.editMode ? { editMode: normalized.editMode } : {}),
+    ...(state?.editMode ? { editMode: state.editMode } : {}),
     ...(state && 'internalTimeMs' in state
       ? { internalTimeMs: state.internalTimeMs ?? null }
       : {}),
-    ...(normalized.snapshotKey ? { snapshotKey: normalized.snapshotKey } : {}),
+    ...(state?.snapshotKey ? { snapshotKey: state.snapshotKey } : {}),
+    ...(gestureId !== undefined ? { gestureId } : {}),
   };
+}
+
+/**
+ * True when a gesture event belongs to the pinned session. A session created
+ * with a real gesture id only accepts events carrying that exact id, so a late
+ * move/end from an already-cancelled gesture can never claim a newer session.
+ */
+export function isFlaGraphicGestureEventOwner(
+  session: FlaGraphicEditGestureSession | null | undefined,
+  gestureId: number | undefined,
+): boolean {
+  if (!session || session.gestureId === undefined) return true;
+  return session.gestureId === gestureId;
 }
 
 export function isFlaGraphicEditGestureSessionCurrent(
@@ -491,15 +506,31 @@ export function isFlaGraphicEditGestureSessionCurrent(
   ) {
     return false;
   }
-  const live = normalizedGestureState(state);
-  if (live.editMode !== null && session.editMode !== undefined) {
-    if (session.editMode !== live.editMode) return false;
+  if (!state) return true;
+  // Every live axis that was pinned at gesture start must still match. An
+  // explicit `null` (base pose, no internal timeline) is a real value: a
+  // 120ms -> null switch cancels instead of silently committing into the base
+  // pose.
+  if (
+    session.editMode !== undefined &&
+    state.editMode !== undefined &&
+    session.editMode !== state.editMode
+  ) {
+    return false;
   }
-  if (live.internalTimeMs !== null && session.internalTimeMs !== undefined) {
-    if (session.internalTimeMs !== live.internalTimeMs) return false;
+  if (
+    session.internalTimeMs !== undefined &&
+    'internalTimeMs' in state &&
+    !sameGestureAxis(session.internalTimeMs, state.internalTimeMs)
+  ) {
+    return false;
   }
-  if (live.snapshotKey !== null && session.snapshotKey !== undefined) {
-    if (session.snapshotKey !== live.snapshotKey) return false;
+  if (
+    session.snapshotKey !== undefined &&
+    'snapshotKey' in state &&
+    !sameGestureAxis(session.snapshotKey, state.snapshotKey)
+  ) {
+    return false;
   }
   return true;
 }
@@ -520,9 +551,11 @@ export function resolveFlaGraphicGestureOwnership(input: {
   readonly target: FlaGraphicEditTarget | null;
   readonly nodePath: readonly string[];
   readonly state?: FlaGraphicEditGestureLiveState;
+  readonly gestureId?: number;
 }): FlaGraphicGestureOwnership {
-  const { session, target, nodePath, state } = input;
+  const { session, target, nodePath, state, gestureId } = input;
   if (!session) return 'ignore';
+  if (!isFlaGraphicGestureEventOwner(session, gestureId)) return 'ignore';
   if (!target) return 'cancel';
   return isFlaGraphicEditGestureSessionCurrent(session, target, nodePath, state)
     ? 'record'
@@ -538,7 +571,9 @@ export type FlaGraphicGestureCommitDecision =
  * Decides whether a pointer-up may write its gesture (#1506 F2). A real
  * commit needs the session pinned at gesture start to still own the *current*
  * target, node, edit mode, internal time and snapshot; otherwise nothing is
- * written and the caller only reverts the transient preview.
+ * written and the caller only reverts the transient preview. A late event from
+ * an older gesture is rejected by `isFlaGraphicGestureEventOwner` before this
+ * decision is applied (#1507 G4).
  */
 export function resolveFlaGraphicGestureCommit(input: {
   readonly session: FlaGraphicEditGestureSession | null;

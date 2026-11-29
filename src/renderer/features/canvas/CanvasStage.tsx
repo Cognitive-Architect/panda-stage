@@ -163,6 +163,10 @@ import {
   type EditorTemporalContinuityMode,
 } from './editorTemporalCanvasContinuity';
 import {
+  abortFlaStructureNodeTransformGesture,
+  disposeFlaStructureNodeTransformGesture,
+} from './FlaGraphicStructureProjection';
+import {
   collectFlaGraphicStructureAssetIds,
   clearFlaGraphicEditDraft,
   clearFlaGraphicEditTargetDrafts,
@@ -171,6 +175,7 @@ import {
   flaGraphicNodeHasReadyVisual,
   flaGraphicNodePathKey,
   getFlaGraphicNodeAtPath,
+  isFlaGraphicGestureEventOwner,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
   recoverFlaGraphicEditScope,
@@ -396,7 +401,7 @@ export function CanvasStage({
     );
   const [dropPreview, setDropPreview] =
     useState<CanvasDropPreview | null>(null);
-  const flaGraphicEditScope = useSyncExternalStore(
+  const storedFlaGraphicEditScope = useSyncExternalStore(
     selectionStore.subscribe, selectionStore.getStructuredEditScope,
   );
   const selectedFlaGraphicNodePath = useSyncExternalStore(
@@ -422,10 +427,14 @@ export function CanvasStage({
     Readonly<Record<string, Readonly<Record<string, AffineMatrix2D>>>>
   >({});
   const flaGraphicGestureSessionRef = useRef<FlaGraphicEditGestureSession | null>(null);
+  const flaGraphicGestureIdRef = useRef(0);
   const flaShapeTweenHintGestureRef = useRef<FlaShapeTweenHintDragSession | null>(null);
   const flaShapeTweenHintGestureIdRef = useRef(0);
   const flaGraphicEditParentNodeRef = useRef<Konva.Group | null>(null);
   const flaGraphicEditSelectedNodeRef = useRef<Konva.Group | null>(null);
+  const flaGraphicEditTransformerRef = useRef<Konva.Transformer | null>(null);
+  /** Stable key for the projection's live transform-gesture cancellation state. */
+  const flaGraphicGestureStateKeyRef = useRef<object>({});
   const canvasStageElementRef = useRef<HTMLDivElement>(null);
   const [interactionStatus, setInteractionStatus] = useState(
     '从素材库拖入图片或动画，或点击普通图层进行选择。',
@@ -444,7 +453,7 @@ export function CanvasStage({
     armDraft.target.chainId === armChainId &&
     armDraft.revision === snapshot?.revision && armShot &&
     armDraft.timeMs === resolveTimelineFrameTime(timelineUi.currentTimeMs, armShot.durationMs) &&
-    !positionAuthoringSession && !flaGraphicEditScope ? armDraft : undefined;
+    !positionAuthoringSession && !storedFlaGraphicEditScope ? armDraft : undefined;
   useLayoutEffect(() => {
     if (armDraft && !armAssembly) setAssembly?.(current => current === armDraft ? undefined : current);
   }, [armAssembly, armDraft, setAssembly]);
@@ -677,6 +686,30 @@ export function CanvasStage({
       return target ? [target.key] : [];
     }));
   }, [projectInstanceId, shot, snapshot]);
+  /**
+   * Live edit scope (#1507 G2). A Definition-content operation (copy frame,
+   * blank keyframe, exposure extend/shorten) changes the transient `targetKey`
+   * built from the mutable Structure but keeps the stable `sessionKey`. Rebind
+   * the scope synchronously here so the render that follows the operation still
+   * sees an active internal edit; the reconciliation effect below writes the
+   * rebinding back into the one existing selectionStore scope. This does not add
+   * a second state owner.
+   */
+  const flaGraphicEditScope = useMemo(() => {
+    if (!storedFlaGraphicEditScope) return null;
+    if (validFlaGraphicTargetKeys.has(storedFlaGraphicEditScope.targetKey)) {
+      return storedFlaGraphicEditScope;
+    }
+    return recoverFlaGraphicEditScope({
+      scope: storedFlaGraphicEditScope,
+      target: selectedFlaGraphicTarget,
+      validTargetKeys: validFlaGraphicTargetKeys,
+    }).scope;
+  }, [
+    selectedFlaGraphicTarget,
+    storedFlaGraphicEditScope,
+    validFlaGraphicTargetKeys,
+  ]);
   const flaGraphicEditActive = Boolean(
     !cameraViewActive && !cameraTool && selectedFlaGraphicTarget &&
       flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget.key,
@@ -892,59 +925,54 @@ export function CanvasStage({
     setSelectedFlaGraphicNodePath(null);
     setFlaGraphicEditDrafts({});
   }, [editContextKey]);
+  /**
+   * Single scope/context reconciliation (#1507 G2). The live `flaGraphicEditScope`
+   * above already re-keyed a Definition-content change to the stable session, so
+   * this effect only writes that rebinding into the existing selectionStore
+   * scope (or ends a real project/shot/instance/Definition switch). It runs
+   * before the internal-timeline context effect, so a legal in-flight internal
+   * edit is never observed as "ended" and its internal time is never dropped.
+   */
   useEffect(() => {
-    if (flaGraphicEditScope && !validFlaGraphicTargetKeys.has(flaGraphicEditScope.targetKey)) {
-      // A frame copy / blank keyframe / exposure resize changes the mutable
-      // Definition frame list (and the transient target key built from its
-      // structure). The stable session identity decides whether this is still
-      // the same edit session: keep the scope on the live target, refresh its
-      // authored frame, and fall back only where a persisted node disappeared.
-      const recovery = recoverFlaGraphicEditScope({
-        scope: flaGraphicEditScope,
-        target: selectedFlaGraphicTarget,
-        validTargetKeys: validFlaGraphicTargetKeys,
-      });
-      if (recovery.scope) {
-        const nextScope = recovery.scope;
-        if (
-          nextScope.targetKey !== flaGraphicEditScope.targetKey ||
-          nextScope.frameOrdinal !== flaGraphicEditScope.frameOrdinal ||
-          JSON.stringify(nextScope.path) !== JSON.stringify(flaGraphicEditScope.path)
-        ) {
-          setFlaGraphicEditScope(nextScope);
-        }
-        setFlaGraphicEditDrafts((current) =>
-          retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
-        );
-        return;
-      }
+    if (!storedFlaGraphicEditScope) {
+      setFlaGraphicEditDrafts((current) =>
+        retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
+      );
+      return;
+    }
+    const sessionContinues = Boolean(
+      selectedFlaGraphicTarget &&
+        (storedFlaGraphicEditScope.targetKey === selectedFlaGraphicTarget.key ||
+          storedFlaGraphicEditScope.sessionKey ===
+            selectedFlaGraphicTarget.sessionKey),
+    );
+    if (!sessionContinues) {
+      // A real project / shot / instance / Definition / layer switch ends the
+      // session; only the transient draft of the old target is dropped.
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(
+          current,
+          storedFlaGraphicEditScope.targetKey,
+        ),
+      );
       setFlaGraphicEditScope(null);
       setSelectedFlaGraphicNodePath(null);
+      return;
+    }
+    if (flaGraphicEditScope && flaGraphicEditScope !== storedFlaGraphicEditScope) {
+      setFlaGraphicEditScope(flaGraphicEditScope);
     }
     setFlaGraphicEditDrafts((current) =>
       retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
     );
-  }, [flaGraphicEditScope, selectedFlaGraphicTarget, validFlaGraphicTargetKeys]);
-  useEffect(() => {
-    if (flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget?.key) return;
-    // Same stable session (the transient target key changed because the
-    // Definition frame list/content changed) keeps the active scope; the
-    // recovery effect above re-keys it to the live target.
-    if (
-      flaGraphicEditScope &&
-      selectedFlaGraphicTarget &&
-      flaGraphicEditScope.sessionKey === selectedFlaGraphicTarget.sessionKey
-    ) {
-      return;
-    }
-    if (flaGraphicEditScope) {
-      setFlaGraphicEditDrafts((current) =>
-        clearFlaGraphicEditTargetDrafts(current, flaGraphicEditScope.targetKey),
-      );
-    }
-    if (flaGraphicEditScope) setFlaGraphicEditScope(null);
-    if (selectedFlaGraphicNodePath) setSelectedFlaGraphicNodePath(null);
-  }, [flaGraphicEditScope, selectedFlaGraphicNodePath, selectedFlaGraphicTarget]);
+  }, [
+    flaGraphicEditScope,
+    selectedFlaGraphicTarget,
+    setFlaGraphicEditScope,
+    setSelectedFlaGraphicNodePath,
+    storedFlaGraphicEditScope,
+    validFlaGraphicTargetKeys,
+  ]);
   // Switching the played/exposure cell changes the authoritative authored frame
   // (or its exposure segment). Re-validate the scope and selected node by their
   // persisted identity/path, drop in-flight gesture drafts, and reject a late
@@ -1029,23 +1057,28 @@ export function CanvasStage({
   );
   const beginFlaGraphicChildTransformGesture = useCallback((
     nodePath: readonly string[],
-  ) => {
-    if (!selectedFlaGraphicTarget) return;
+  ): number | null => {
+    if (!selectedFlaGraphicTarget) return null;
     // Pin the authoritative target/frame/node/mode/internal time/snapshot at
     // the real gesture start. Previews never create ownership afterwards, so a
     // late preview from an already-cancelled gesture cannot reclaim it.
+    flaGraphicGestureIdRef.current += 1;
+    const gestureId = flaGraphicGestureIdRef.current;
     flaGraphicGestureSessionRef.current = createFlaGraphicEditGestureSession(
       selectedFlaGraphicTarget,
       nodePath,
       currentFlaGraphicGestureState(),
+      gestureId,
     );
     setFlaGraphicEditDrafts((current) =>
       clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
     );
+    return gestureId;
   }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
   const updateFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
+    gestureId?: number,
   ) => {
     if (!selectedFlaGraphicTarget) return;
     const ownership = resolveFlaGraphicGestureOwnership({
@@ -1053,6 +1086,7 @@ export function CanvasStage({
       target: selectedFlaGraphicTarget,
       nodePath,
       state: currentFlaGraphicGestureState(),
+      ...(gestureId === undefined ? {} : { gestureId }),
     });
     // No pinned session -> a cancelled/never-started gesture: drop the preview
     // instead of silently claiming the current target.
@@ -1073,6 +1107,107 @@ export function CanvasStage({
       ),
     );
   }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
+  /**
+   * Cancellation owned by the Canvas (#1507 G4). The projection calls this at
+   * the real start of its cancel path (native `pointercancel`/`touchcancel`, a
+   * live context switch, or unmount). Ownership is cleared FIRST: the
+   * subsequent `stopTransform()`/`stopDrag()` synchronously fire
+   * `transformend`/`dragend`, and those late ends must never commit. Only then
+   * is the attached Transformer stopped; the projection stops the node drag and
+   * restores the authored matrix immediately after this call returns.
+   */
+  const cancelFlaGraphicChildTransformGesture = useCallback((
+    _path: readonly string[],
+    gestureId?: number,
+  ) => {
+    const session = flaGraphicGestureSessionRef.current;
+    if (!session) return;
+    if (!isFlaGraphicGestureEventOwner(session, gestureId)) return;
+    flaGraphicGestureSessionRef.current = null;
+    if (selectedFlaGraphicTarget) {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+    }
+    try {
+      flaGraphicEditTransformerRef.current?.stopTransform();
+    } catch {
+      // A detached transformer has nothing left to stop.
+    }
+  }, [selectedFlaGraphicTarget]);
+  /**
+   * Live axes a transform gesture pinned at start plus the transient target key.
+   * When any of them changes the real Konva drag/transform is stopped before a
+   * late move/end can be mistaken for the new context.
+   */
+  const flaGraphicTransformGestureIdentity = useMemo(
+    () =>
+      selectedFlaGraphicTarget
+        ? JSON.stringify([
+            selectedFlaGraphicTarget.key,
+            selectedFlaGraphicTarget.frameOrdinal,
+            flaGraphicEditMode,
+            sharedInternalTimeMs ?? null,
+            snapshot?.revision ?? 0,
+          ])
+        : null,
+    [
+      flaGraphicEditMode,
+      selectedFlaGraphicTarget,
+      sharedInternalTimeMs,
+      snapshot?.revision,
+    ],
+  );
+  useEffect(() => {
+    // A live gesture only exists for one pinned context. On any change: clear
+    // Canvas ownership FIRST (#1507 G4), then stop the real Konva gesture and
+    // restore the authored matrix. The synchronous dragend/transformend fired
+    // by the stop can therefore never commit.
+    const session = flaGraphicGestureSessionRef.current;
+    if (session) {
+      flaGraphicGestureSessionRef.current = null;
+      if (selectedFlaGraphicTarget) {
+        setFlaGraphicEditDrafts((current) =>
+          clearFlaGraphicEditTargetDrafts(
+            current,
+            selectedFlaGraphicTarget.key,
+          ),
+        );
+      }
+    }
+    abortFlaStructureNodeTransformGesture(
+      flaGraphicGestureStateKeyRef.current,
+      () => {
+        flaGraphicEditTransformerRef.current?.stopTransform();
+      },
+    );
+    flaGraphicGestureSessionRef.current = null;
+    setFlaGraphicEditDrafts((current) => {
+      const retained = retainValidFlaGraphicEditDrafts(
+        current,
+        validFlaGraphicTargetKeys,
+      );
+      return selectedFlaGraphicTarget
+        ? clearFlaGraphicEditTargetDrafts(
+            retained,
+            selectedFlaGraphicTarget.key,
+          )
+        : retained;
+    });
+  }, [
+    flaGraphicTransformGestureIdentity,
+    selectedFlaGraphicTarget,
+    validFlaGraphicTargetKeys,
+  ]);
+  useEffect(
+    () => () => {
+      // Unmount: remove any live native cancel listeners without committing.
+      disposeFlaStructureNodeTransformGesture(
+        flaGraphicGestureStateKeyRef.current,
+      );
+    },
+    [],
+  );
   useEffect(() => {
     if (flaGraphicEditActive && flaGraphicEditMode === 'definition' && selectedFlaGraphicTarget) {
       const existingContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
@@ -1105,16 +1240,21 @@ export function CanvasStage({
   const commitFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
+    gestureId?: number,
   ) => {
     if (!selectedFlaGraphicTarget) return;
-    const gestureSession = flaGraphicGestureSessionRef.current;
-    flaGraphicGestureSessionRef.current = null;
+    const pinnedSession = flaGraphicGestureSessionRef.current;
+    // A late end from an older/cancelled gesture never touches the current
+    // session or its transient preview; the current gesture still owns it.
+    if (!isFlaGraphicGestureEventOwner(pinnedSession, gestureId)) return;
     const decision = resolveFlaGraphicGestureCommit({
-      session: gestureSession,
+      session: pinnedSession,
       target: selectedFlaGraphicTarget,
       nodePath,
       state: currentFlaGraphicGestureState(),
     });
+    const gestureSession = pinnedSession;
+    flaGraphicGestureSessionRef.current = null;
     // A cancelled gesture or a late pointer-up after a frame/scope/internal-time
     // switch must not write into the new authoritative target. Revert the
     // transient preview and write nothing (no revision/dirty/History change).
@@ -2541,6 +2681,8 @@ export function CanvasStage({
                                 onTransformStart: beginFlaGraphicChildTransformGesture,
                                 onTransformPreview: updateFlaGraphicChildTransform,
                                 onCommitTransform: commitFlaGraphicChildTransform,
+                                onCancelTransform: cancelFlaGraphicChildTransformGesture,
+                                gestureStateKey: flaGraphicGestureStateKeyRef.current,
                                 onError: setInteractionStatus,
                               }
                             : undefined;
@@ -2877,6 +3019,9 @@ export function CanvasStage({
                       nodeRef={structuredTransformerVisible
                         ? flaGraphicEditSelectedNodeRef
                         : getLayerNodeRef(selectedStageLayer.layer.id)}
+                      transformerRef={structuredTransformerVisible
+                        ? flaGraphicEditTransformerRef
+                        : undefined}
                       scale={structuredTransformerVisible
                         ? selectedStructuredNodeScales?.scaleX ?? selectedStageLayer.render.scaleX
                         : selectedStageLayer.render.scaleX}
