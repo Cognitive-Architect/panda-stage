@@ -388,7 +388,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(shell.match(/<LegacyWorkspace/gu) ?? []).toHaveLength(0);
     expect(left.match(/<ProjectRecoveryPanel/gu)).toHaveLength(1);
     expect(left.match(/<ResourceActivityDock/gu)).toHaveLength(1);
-    expect(left.match(/<LegacyCompatibilityActivity/gu)).toHaveLength(1);
+    expect(left.match(/<LegacyCompatibilityActivity/gu) ?? []).toHaveLength(0);
     expect(canvasWorkspace.match(/<CanvasStage/gu)).toHaveLength(1);
     expect(legacy.match(/<ActionPresetPanel/gu)).toHaveLength(1);
     expect(legacy.match(/<CanvasStage/gu) ?? []).toHaveLength(0);

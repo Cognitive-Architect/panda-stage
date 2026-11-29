@@ -21,7 +21,7 @@ describe('Issue #360 landscape Shot drawer', () => {
     expect(right).toContain('<ProjectToolsDrawer');
     expect(right).toContain('data-testid={`right-activity-rail-${activity.id}`}');
     expect(left).toContain('<ProjectRecoveryPanel');
-    expect(left).toContain('<LegacyCompatibilityActivity');
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
     expect(dock).toContain('resource-activity-auxiliary');
     expect(dock).toContain(
       '!landscapePresentation && auxiliaryContent ? (',

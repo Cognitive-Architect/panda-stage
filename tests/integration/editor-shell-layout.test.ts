@@ -93,7 +93,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(left).toContain('data-testid="left-workspace-scroll"');
     expect(left).toContain('<ProjectRecoveryPanel');
     expect(left).toContain('<ResourceActivityDock');
-    expect(left).toContain('<LegacyCompatibilityActivity');
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
     expect(compatibility).toContain(
       'data-testid="legacy-compatibility-activity"',
     );

@@ -16,7 +16,6 @@ import type {
 } from '../features/fla-import/fla-character-create-recovery';
 import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
-import { LegacyCompatibilityActivity } from './LegacyCompatibilityActivity';
 import type { EditorShellLayoutMode } from './adaptiveEditorShell';
 
 export interface LeftWorkspaceProps {
@@ -95,10 +94,6 @@ export function LeftWorkspace({
         projectSnapshot={projectSnapshot}
         recentRefreshToken={recentRefreshToken}
       />}
-      <LegacyCompatibilityActivity
-        key={`compatibility:${projectSnapshot.projectRoot}`}
-        projectRoot={projectSnapshot.projectRoot}
-      />
     </>
   );
 

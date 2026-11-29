@@ -55,9 +55,7 @@ describe('Stage 2-B left workspace composition contract', () => {
     expect(shell).not.toContain('left-workspace-placeholder');
     expect(shell).toContain('<CanvasWorkspace');
     expect(left).toContain('key={`resource:${projectSnapshot.projectRoot}`}');
-    expect(left).toContain(
-      'key={`compatibility:${projectSnapshot.projectRoot}`}',
-    );
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
     expect(legacy.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
     expect(legacy.match(/<ActionPresetPanel/gu)).toHaveLength(1);
     expect(legacy).not.toContain('<ProjectRecoveryPanel');

@@ -29,7 +29,7 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
     expect(right).toContain('<ProjectToolsDrawer');
     expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(left).toContain('<ProjectRecoveryPanel');
-    expect(left).toContain('<LegacyCompatibilityActivity');
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
   });
 
   it('keeps the selected card compact and quiet in landscape', () => {
