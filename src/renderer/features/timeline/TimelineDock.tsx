@@ -13,6 +13,9 @@ import {
   ChevronDown,
   ChevronUp,
   Clock3,
+  Frame,
+  StepBack,
+  StepForward,
   MessageSquareText,
   Spline,
   Search,
@@ -26,7 +29,11 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import {
+  anchoredTimelineScroll,
+  clampZoom,
   computePixelsPerMs,
+  MAX_TIMELINE_ZOOM,
+  MIN_TIMELINE_ZOOM,
   formatTimecode,
   generateRulerTicks,
   pxToTime,
@@ -46,10 +53,15 @@ import { StandaloneAudioControls } from './StandaloneAudioControls';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
+import { NumericField } from '../../ui/NumericField';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
+
+function desktopLabelWidth(width: number): number {
+  return Math.min(206, Math.max(76, Math.floor(width * 0.32)));
+}
 
 export interface TimelineDockProps {
   productPreviewOpen?: boolean;
@@ -130,10 +142,8 @@ export function TimelineDock({
   const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, ui.expanded && !productPreviewOpen);
   const [scrubAudio, setScrubAudio] = useState(true);
   const lastAudition = useRef<number | null>(null);
-  const laneLabelWidth =
-    presentation === 'portrait'
-      ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH
-      : TIMELINE_LANE_LABEL_WIDTH;
+  const desktop = presentation === 'desktop';
+  const projectInstance = editorProjectStore.getProjectInstanceId();
 
   const audioClipName = (assetId: string, clipName: string): string =>
     snapshot?.project.assets.find((asset) => asset.id === assetId)?.name ??
@@ -156,6 +166,11 @@ export function TimelineDock({
   } | null>(null);
   const mediaGestureRef = useRef<{ pointerId: number; x: number; y: number; axis: 'pending' | 'horizontal' | 'vertical' } | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const viewportWidthRef = useRef(0);
+  const verticalScroll = useRef(0);
+  const laneLabelWidth = desktop ? desktopLabelWidth(viewportWidth || 650)
+    : presentation === 'portrait' ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH : TIMELINE_LANE_LABEL_WIDTH;
+  const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const findButton = useRef<HTMLButtonElement>(null);
@@ -174,12 +189,26 @@ export function TimelineDock({
   useLayoutEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    const measure = (): void => setViewportWidth(node.clientWidth);
+    const measure = (): void => {
+      const width = node.clientWidth;
+      if (!width) { endRulerDrag(true); return; }
+      const previous = viewportWidthRef.current;
+      if (width !== previous && desktop && previous) {
+        const live = timelineUiStore.getSnapshot();
+        const before = previous - desktopLabelWidth(previous);
+        const after = width - desktopLabelWidth(width);
+        timelineUiStore.setScrollPx(anchoredTimelineScroll(live.scrollPx, 0,
+          computePixelsPerMs(before, durationMs, live.zoom), computePixelsPerMs(after, durationMs, live.zoom), durationMs, after));
+      }
+      viewportWidthRef.current = width;
+      setViewportWidth(width);
+      if (desktop) node.scrollTop = verticalScroll.current;
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [ui.expanded, hasShot]);
+  }, [ui.expanded, hasShot, desktop, durationMs]);
 
   // The store owns horizontal scroll intent. Subscribe the mounted ruler so a
   // return-to-start request can reconcile DOM even when UI state is 0/0.
@@ -199,18 +228,53 @@ export function TimelineDock({
 
   useLayoutEffect(() => {
     if (!hasShot || !ui.expanded) return;
-    const cancelRulerDrag = (): void => endRulerDrag(true);
+    const cancelRulerDrag = (): void => { endRulerDrag(true); mediaGestureRef.current = null; };
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && rulerDragRef.current) {
+        event.preventDefault();
+        cancelRulerDrag();
+      }
+    };
     window.addEventListener('blur', cancelRulerDrag);
+    window.addEventListener('keydown', escape);
     return () => {
       window.removeEventListener('blur', cancelRulerDrag);
+      window.removeEventListener('keydown', escape);
       cancelRulerDrag();
     };
-  }, [currentShotId, hasShot, ui.expanded]);
+  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, projectInstance]);
 
-  const pixelsPerMs = computePixelsPerMs(viewportWidth, durationMs, ui.zoom);
+  const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
   const playheadPx = timeToPx(ui.currentTimeMs, pixelsPerMs);
-  const ticks = generateRulerTicks(durationMs, pixelsPerMs);
+  const ticks = generateRulerTicks(durationMs, pixelsPerMs, desktop ? Math.ceil(trackWidth / 86) : undefined);
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
+  }, [trackWidth, laneLabelWidth, ui.scrollPx]);
+
+  const zoomTimeline = (requested: number, anchorPx = contentWidth / 2) => {
+    const zoom = clampZoom(requested);
+    const live = timelineUiStore.getSnapshot();
+    if (!desktop) { timelineUiStore.setZoom(zoom); return; }
+    if (zoom === live.zoom) return;
+    const before = computePixelsPerMs(contentWidth, durationMs, live.zoom);
+    const after = computePixelsPerMs(contentWidth, durationMs, zoom);
+    timelineUiStore.setZoom(zoom, anchoredTimelineScroll(live.scrollPx, anchorPx, before, after, durationMs, contentWidth));
+  };
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!desktop || !viewport || !hasShot) return;
+    const wheel = (event: WheelEvent) => {
+      if ((!event.ctrlKey && !event.altKey) || !event.deltaY || productPreviewOpen) return;
+      event.preventDefault();
+      const x = Math.min(contentWidth, Math.max(0, event.clientX - viewport.getBoundingClientRect().left - laneLabelWidth));
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * viewport.clientHeight : event.deltaY;
+      zoomTimeline(timelineUiStore.getSnapshot().zoom * Math.exp(-delta / 460), x);
+    };
+    viewport.addEventListener('wheel', wheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', wheel);
+  }, [desktop, hasShot, ui.expanded, contentWidth, durationMs, laneLabelWidth, productPreviewOpen]);
   const selectedWaveform = focusedAudio && timelineAudio.samples ? (
     <TimelineAudioWaveform clip={focusedAudio} samples={timelineAudio.samples} pixelsPerMs={pixelsPerMs}
       scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />
@@ -243,7 +307,8 @@ export function TimelineDock({
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (!hasShot || !event.isPrimary || event.button !== 0 || rulerDragRef.current) return;
+    if (!hasShot || !event.isPrimary || event.button !== 0 || rulerDragRef.current || productPreviewOpen) return;
+    if (desktop && event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer')) return;
     lastAudition.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     rulerDragRef.current = { pointerId: event.pointerId, element: event.currentTarget };
@@ -262,6 +327,8 @@ export function TimelineDock({
   };
 
   const handleScroll = (event: React.UIEvent<HTMLDivElement>): void => {
+    if (!event.currentTarget.clientWidth) return;
+    verticalScroll.current = event.currentTarget.scrollTop;
     timelineUiStore.setScrollPx(event.currentTarget.scrollLeft);
   };
 
@@ -299,8 +366,8 @@ export function TimelineDock({
     dialogueSelectionStore.select(target.id);
     timelineUiStore.setExpanded(true);
     timelineUiStore.seek(target.startMs, targetShot.durationMs);
-    const scale = computePixelsPerMs(viewportWidth, targetShot.durationMs, timelineUiStore.getSnapshot().zoom);
-    timelineUiStore.setScrollPx(Math.max(0, timeToPx(target.startMs, scale) - viewportWidth / 4));
+    const scale = computePixelsPerMs(contentWidth, targetShot.durationMs, timelineUiStore.getSnapshot().zoom);
+    timelineUiStore.setScrollPx(Math.max(0, timeToPx(target.startMs, scale) - contentWidth / 4));
   };
 
   return (
@@ -368,6 +435,17 @@ export function TimelineDock({
         >
           <SkipBack aria-hidden="true" focusable="false" size={18} />
         </button>
+        {desktop && <>
+          <button type="button" aria-label="前一帧" title="前一帧" disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
+          <button type="button" aria-label="后一帧" title="后一帧" disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
+          <div className="timeline-exact-time">
+            <NumericField label="定位时间（毫秒）" scrubLabel="ms" value={String(ui.currentTimeMs)} min={0} max={durationMs} step={1}
+              disabled={!hasShot || productPreviewOpen} scope={String(projectInstance) + ':' + currentShotId}
+              onCommit={time => timelineUiStore.seek(time, durationMs)} />
+          </div>
+        </>}
         <button type="button" className="timeline-dialogue-find" ref={findButton}
           aria-label="台词查找替换" title="台词查找替换" aria-expanded={findOpen && !productPreviewOpen}
           disabled={!hasShot || productPreviewOpen} onClick={() => setFindOpen(!findOpen)}>
@@ -402,26 +480,31 @@ export function TimelineDock({
           />
         ) : null}
         <div className="timeline-zoom">
+          {desktop && <button type="button" aria-label="适合时间轴视图" title="适合时间轴视图" disabled={!hasShot}
+            onClick={() => timelineUiStore.setZoom(1, 0)}><Frame aria-hidden="true" size={16} /></button>}
           <button
             type="button"
             className="timeline-zoom-out"
             data-testid="timeline-zoom-out"
             aria-label="缩小时间轴"
             title="缩小时间轴"
-            onClick={() => timelineUiStore.setZoom(ui.zoom / 2)}
+            onClick={() => zoomTimeline(ui.zoom / 2)}
           >
             <ZoomOut aria-hidden="true" focusable="false" size={16} />
           </button>
           <span className="timeline-zoom-value" data-testid="timeline-zoom-value">
-            {ui.zoom}×
+            {Number(ui.zoom.toFixed(2))}×
           </span>
+          {desktop && <input type="range" className="timeline-zoom-slider" aria-label="时间轴缩放"
+            min={MIN_TIMELINE_ZOOM} max={MAX_TIMELINE_ZOOM} step={0.05} value={ui.zoom} disabled={!hasShot}
+            onChange={event => zoomTimeline(Number(event.target.value))} />}
           <button
             type="button"
             className="timeline-zoom-in"
             data-testid="timeline-zoom-in"
             aria-label="放大时间轴"
             title="放大时间轴"
-            onClick={() => timelineUiStore.setZoom(ui.zoom * 2)}
+            onClick={() => zoomTimeline(ui.zoom * 2)}
           >
             <ZoomIn aria-hidden="true" focusable="false" size={16} />
           </button>
@@ -442,6 +525,7 @@ export function TimelineDock({
             data-timeline-scroll-owner="timeline-ui-store"
             ref={scrollRef}
             onScroll={handleScroll}
+            data-pixels-per-ms={pixelsPerMs}
             data-testid="timeline-ruler-scroll"
           >
             <div
@@ -468,6 +552,7 @@ export function TimelineDock({
                   aria-hidden="true"
                   className="timeline-ruler-label-spacer"
                 />
+                {desktop && <span className="timeline-playhead-handle" aria-hidden="true" style={{ left: laneLabelWidth + playheadPx }} />}
                 {ticks.map((tick) => (
                   <div
                     key={tick.timeMs}
@@ -742,7 +827,7 @@ export function TimelineDock({
                 }}
                 data-current-time={ui.currentTimeMs}
               >
-                <span className="timeline-playhead-handle" />
+                {!desktop && <span className="timeline-playhead-handle" />}
               </div>
             </div>
           </div>

@@ -1,6 +1,8 @@
 import { PROJECT_FPS } from '../../../domain/constants';
 import {
   frameDurationMs as domainFrameDurationMs,
+  frameTimeMs,
+  lastValidFrameTime,
   integerFrameSpanMs as domainIntegerFrameSpanMs,
   snapToFrame as domainSnapToFrame,
 } from '../../../domain/timeline/frame-grid';
@@ -69,6 +71,24 @@ export function pxToTime(px: number, pixelsPerMs: number): number {
 export function clampZoom(zoom: number): number {
   if (!Number.isFinite(zoom) || zoom <= 0) return 1;
   return Math.min(MAX_TIMELINE_ZOOM, Math.max(MIN_TIMELINE_ZOOM, zoom));
+}
+
+export function stepTimelineTime(currentMs: number, durationMs: number, direction: -1 | 1): number {
+  if (currentMs >= durationMs) {
+    if (direction === 1) return durationMs;
+    const lastFrame = lastValidFrameTime(durationMs);
+    if (lastFrame < durationMs) return lastFrame;
+  }
+  const frame = Math.round(currentMs / frameDurationMs());
+  return clampTime(frameTimeMs(frame + direction), durationMs);
+}
+
+/** Keep the time under a viewport-relative pixel fixed as the view changes scale. */
+export function anchoredTimelineScroll(scrollPx: number, anchorPx: number, beforeScale: number, afterScale: number,
+  durationMs: number, viewportWidth: number): number {
+  const time = pxToTime(scrollPx + anchorPx, beforeScale);
+  const maximum = Math.max(0, timeToPx(durationMs, afterScale) - viewportWidth);
+  return Math.min(maximum, Math.max(0, timeToPx(time, afterScale) - anchorPx));
 }
 
 /** Format a time value as `mm:ss.mmm` for the timeline readout. */

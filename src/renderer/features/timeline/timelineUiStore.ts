@@ -5,7 +5,7 @@ import {
   resolveTimelineFrameTime,
 } from '../../../domain';
 import { shotStore } from '../../stores/shotStore';
-import { clampTime, clampZoom, snapToFrame } from './timeGeometry';
+import { clampTime, clampZoom, snapToFrame, stepTimelineTime } from './timeGeometry';
 
 type Listener = () => void;
 
@@ -220,7 +220,7 @@ export class TimelineUiStore {
     // Snap to the nearest 24 FPS frame, then re-clamp to the shot window so a
     // non-integer-frame duration (e.g. 4321ms) never yields a playhead past
     // the shot end. The final current time always satisfies [0, durationMs].
-    const snapped = Math.min(snapToFrame(clamped), durationMs);
+    const snapped = clamped === durationMs ? clamped : clampTime(snapToFrame(clamped), durationMs);
     if (snapped === this.state.currentTimeMs) return;
     this.patch({ currentTimeMs: snapped });
   }
@@ -328,10 +328,15 @@ export class TimelineUiStore {
     return legalTimeMs;
   }
 
-  setZoom(zoom: number): void {
+  stepFrame(direction: -1 | 1, durationMs: number): void {
+    this.seek(stepTimelineTime(this.state.currentTimeMs, durationMs, direction), durationMs);
+  }
+
+  setZoom(zoom: number, scrollPx = this.state.scrollPx): void {
     const next = clampZoom(zoom);
-    if (next === this.state.zoom) return;
-    this.patch({ zoom: next });
+    const nextScroll = Number.isFinite(scrollPx) ? Math.max(0, Math.round(scrollPx)) : 0;
+    if (next === this.state.zoom && nextScroll === this.state.scrollPx) return;
+    this.patch({ zoom: next, scrollPx: nextScroll });
   }
 
   setScrollPx(scrollPx: number): void {

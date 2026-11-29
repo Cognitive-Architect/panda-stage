@@ -20,12 +20,12 @@ app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
 const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection', 'r05-viewport'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -37,7 +37,7 @@ let project = ProjectSchema.parse({
 });
 const cameraOverrideA = '95300000-0000-4000-8000-000000000001';
 const cameraOverrideB = '95300000-0000-4000-8000-000000000002';
-if (phase === 'r04-inspector' || phase === 'r04-camera-selection') {
+if (['r04-inspector', 'r04-camera-selection', 'r05-viewport'].includes(phase)) {
   const shotId = project.shots[0].id;
   project = setShotCameraMode(project, shotId, 'manual');
   project = setShotCameraKey(project, shotId, 0, { zoom: 1 });
@@ -162,6 +162,17 @@ async function click(selector) {
     win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
   }
   await delay(220);
+}
+async function timelineRulerPoint(fraction) {
+  return waitFor(ratio => {
+    const viewport = document.querySelector('[data-testid="timeline-ruler-scroll"]');
+    const ruler = document.querySelector('[data-testid="timeline-ruler"]');
+    const width = Number(document.querySelector('[data-testid="timeline-dock"]')?.dataset.laneLabelWidth);
+    if (!viewport?.clientWidth || !ruler) return false;
+    const bounds = viewport.getBoundingClientRect();
+    return { x: Math.round(bounds.left + width + (viewport.clientWidth - width) * ratio),
+      y: Math.round(ruler.getBoundingClientRect().top + 12) };
+  }, fraction);
 }
 async function pressKey(keyCode) {
   for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode });
@@ -337,6 +348,55 @@ async function run() {
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
+  if (phase === 'r05-viewport') {
+    const read = () => js(() => {
+      const viewport = document.querySelector('[data-testid="timeline-ruler-scroll"]');
+      const ruler = document.querySelector('[data-testid="timeline-ruler"]');
+      const track = document.querySelector('[data-testid="timeline-ruler-track"]');
+      const label = document.querySelector('[data-track-label="subtitle"]');
+      const head = document.querySelector('[data-testid="timeline-playhead"]');
+      const box = viewport.getBoundingClientRect();
+      return { left: box.left, top: box.top, rulerTop: ruler.getBoundingClientRect().top,
+        labelLeft: label.getBoundingClientRect().left, labelWidth: label.getBoundingClientRect().width,
+        horizontal: viewport.scrollLeft, vertical: viewport.scrollTop, width: viewport.clientWidth,
+        track: track.getBoundingClientRect().left, head: head.getBoundingClientRect().left,
+        scale: Number(viewport.dataset.pixelsPerMs) };
+    });
+    await waitFor(() => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]')?.dataset.pixelsPerMs) > 0);
+    const before = await editingState();
+    const fitted = await read();
+    const point = await timelineRulerPoint(.52);
+    const timeAt = (model, x) => (x - model.track - model.labelWidth) / model.scale;
+    win.webContents.sendInputEvent({ type: 'mouseWheel', ...point, deltaX: 0, deltaY: -430, modifiers: ['control'] });
+    await waitFor(v => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs) > v, fitted.scale);
+    const zoomed = await read();
+    assert(zoomed.horizontal > 0);
+    assert(Math.abs(timeAt(zoomed, point.x) - timeAt(fitted, point.x)) < 5, 'wheel zoom anchors the time under the pointer');
+    assert(Math.abs(zoomed.labelLeft - zoomed.left) < 2);
+    await drag(point.x, point.y, point.x + 24, point.y);
+    assert(Math.abs(Number(await shotClock()) - timeAt(await read(), point.x + 24)) <= 22);
+    const input = '[aria-label="定位时间（毫秒）"]';
+    await js(sel => { const node = document.querySelector(sel); node.focus(); node.select(); }, input);
+    await win.webContents.insertText('1000');
+    await pressKey('Enter');
+    assert.equal(Number(await shotClock()), 1000);
+    await click('[aria-label="后一帧"]');
+    assert.equal(Number(await shotClock()), 1042);
+    await click('[aria-label="前一帧"]');
+    assert.equal(Number(await shotClock()), 1000);
+    await click('[aria-label="折叠时间轴"]');
+    await click('[aria-label="展开时间轴"]');
+    assert(Math.abs((await read()).horizontal - zoomed.horizontal) < 3);
+    assert.equal(Number(await shotClock()), 1000);
+    await click('[aria-label="适合时间轴视图"]');
+    assert.equal((await read()).horizontal, 0);
+    assert.equal(Number(await shotClock()), 1000);
+    await click('[aria-label="回到起点"]');
+    assert.deepEqual(await editingState(), before);
+    console.log('R05 viewport: fixed labels, anchored wheel zoom, real ruler drag, exact seek, step and layout continuity passed');
+    return;
+  }
+
   if (phase === 'r04-curve') {
     const chosen = '[data-testid="layer-list-row-' + curveLayerId + '"] .workbench-layer-name';
     const graph = '.animation-curve-panel .animation-curve-graph';
@@ -442,7 +502,7 @@ async function run() {
     await click('[aria-label="重做"]');
     await undoCount(2);
     assert.equal(await js(sel => document.querySelector(sel).value, zoom), '1.75');
-    const ruler = await pointInside('[data-testid="timeline-ruler"]', .14);
+    const ruler = await timelineRulerPoint(.14);
     await drag(ruler.x, ruler.y, ruler.x, ruler.y);
     await waitFor(() => Number(document.querySelector('[data-testid="project-canvas-stage"]').dataset.currentTimeMs) !== 1000);
     assert.equal(await js(sel => document.querySelector(sel).value, keySelect), '1000');
@@ -1504,7 +1564,7 @@ async function run() {
   }
   if (phase === 'curve-visibility') {
     await click('[data-testid="layer-list-row-' + curveLayerId + '"] > button');
-    const ruler = await pointInside('[data-testid="timeline-ruler"]', 0.09);
+    const ruler = await timelineRulerPoint(0.09);
     await drag(ruler.x, ruler.y, ruler.x, ruler.y);
     await visibleTab('缓动曲线');
     const stageX = () => js(id => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.evaluatedLayerJson).find(layer => layer.id === id).x, curveLayerId);
@@ -1524,7 +1584,7 @@ async function run() {
     assert.equal(await stageX(), draft, 'the same draft resumes when its tab is shown');
     await click('[aria-label="折叠缓动曲线"]');
     assert.equal(await stageX(), formal);
-    const scrub = await pointInside('[data-testid="timeline-ruler"]', 0.12);
+    const scrub = await timelineRulerPoint(0.12);
     await drag(scrub.x, scrub.y, scrub.x, scrub.y);
     assert.notEqual(await shotClock(), unchangedLayoutState.time);
     const laterFormal = await stageX();

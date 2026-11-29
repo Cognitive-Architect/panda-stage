@@ -357,6 +357,10 @@
 }
 
 .workbench-timeline .timeline-dock {
+  --timeline-ruler-height: 24px;
+  --timeline-main-lane-height: 27px;
+  --timeline-detail-lane-height: 23px;
+  --timeline-media-lane-height: 28px;
   overflow: hidden;
   scrollbar-color: #424955 var(--ui-color-surface-panel);
 }
@@ -385,7 +389,7 @@
   z-index: 6;
   top: 0;
   display: block;
-  height: 26px;
+  height: var(--timeline-ruler-height, 24px);
   background: var(--ui-color-surface-panel);
   border-bottom: 1px solid var(--ui-color-border);
 }
@@ -407,13 +411,25 @@
 }
 
 .workbench-timeline .timeline-media-lanes { display: contents; }
-.workbench-timeline .timeline-lane {
+.workbench-timeline .timeline-dock .timeline-lane {
+  min-height: 0;
+  flex: none;
+  height: var(--timeline-main-lane-height);
   grid-template-columns: var(--timeline-lane-label-width) max-content;
   border-top-color: var(--ui-color-border);
 }
+.workbench-timeline .timeline-dock .timeline-lane:is(.timeline-subtitle-lane, .timeline-audio-lane, .standalone-audio-lane) {
+  height: var(--timeline-media-lane-height);
+}
+
+.workbench-timeline .timeline-dock .timeline-lane:is(.character-motion-lane, .layer-motion-lane, .mouth-pose-lane) {
+  height: var(--timeline-detail-lane-height);
+}
+
 .workbench-timeline .timeline-dock .timeline-lane-label {
   position: sticky;
   left: 0;
+  z-index: 8;
   transform: none;
   background: var(--ui-color-surface-panel);
   border-right-color: var(--ui-color-border);
@@ -424,6 +440,12 @@
 }
 
 .workbench-timeline .timeline-playhead { z-index: 7; }
+.workbench-timeline .timeline-ruler-label-spacer { z-index: 4; }
+.workbench-timeline .timeline-ruler > .timeline-playhead-handle { top: 0; transform: translateX(-50%); pointer-events: none; }
+.workbench-timeline .timeline-ruler .timeline-tick-label { font-size: 10px; }
+.workbench-timeline .timeline-zoom-slider { width: clamp(44px, 8vw, 94px); accent-color: var(--ui-color-selected-border); }
+.workbench-timeline .timeline-exact-time { width: 84px; }
+.workbench-timeline .timeline-exact-time input { font-variant-numeric: tabular-nums; }
 
 .editor-workbench .eyebrow {
   color: var(--ui-color-text-secondary);
