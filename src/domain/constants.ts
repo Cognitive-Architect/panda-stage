@@ -1,5 +1,9 @@
 export const PROJECT_SCHEMA_VERSION = 47 as const;
 
+/** Positive playback-rate bounds for a character-action source-time window (#1492). */
+export const CHARACTER_ACTION_SOURCE_MIN_RATE = 0.05 as const;
+export const CHARACTER_ACTION_SOURCE_MAX_RATE = 8 as const;
+
 export const LAYER_DEPTH_MIN = -500;
 export const LAYER_DEPTH_MAX = 10_000;
 export const PROJECT_WIDTH = 1920 as const;

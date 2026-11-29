@@ -7,6 +7,7 @@ import {
 import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import { isNarratorDialogue } from '../models/dialogue';
 
@@ -852,8 +853,33 @@ export function validateProjectReferences(
           addIssue(context, [...path, 'layerId'], 'Character actions require a character layer.');
         } else {
           const owner = characters.get(layer.source.characterId);
-          if (!owner?.actions?.some((action) => action.id === event.actionId)) {
+          const action = owner?.actions?.find((candidate) => candidate.id === event.actionId);
+          if (!action) {
             addIssue(context, [...path, 'actionId'], 'Character action is not defined on the instance character.');
+          } else if (!('kind' in action)) {
+            // #1492: baked full-image actions keep their existing playback and
+            // do not support local source-time windows or rate changes.
+            if (
+              event.sourceStartMs !== undefined ||
+              event.sourceEndMs !== undefined ||
+              event.playbackRate !== undefined ||
+              event.loop !== undefined
+            ) {
+              addIssue(
+                context,
+                [...path, 'sourceStartMs'],
+                'Baked character actions do not support local source-time edits.',
+              );
+            }
+          } else {
+            const resolved = resolveCharacterActionSourceMapping(event, action);
+            if (!resolved.supported) {
+              addIssue(
+                context,
+                [...path, 'sourceStartMs'],
+                `Invalid character action source window: ${resolved.reason}`,
+              );
+            }
           }
         }
         const overlap = shot.timelineEvents.find((candidate, candidateIndex) =>

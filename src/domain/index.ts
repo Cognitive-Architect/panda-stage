@@ -15,6 +15,7 @@ export * from './actions';
 export * from './timeline/frame-grid';
 export * from './user-motion-presets';
 export * from './evaluate-layer-motion';
+export * from './character-action-source-time';
 export * from './evaluate-fla-graphic';
 export * from './fla-graphic-subtree';
 export * from './fla-shape-vector';

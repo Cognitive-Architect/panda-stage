@@ -1,8 +1,11 @@
 import {
+  applyCharacterActionEventSourceMapping,
   deleteCharacterActionEvent,
   duplicateCharacterActionForInstance,
+  resetCharacterActionEventSourceMapping,
   revertCharacterActionForInstance,
   upsertCharacterActionEvent,
+  type CharacterActionEventSourceMappingInput,
 } from '../../domain';
 import { editorProjectStore } from './EditorProjectStore';
 import { selectionStore } from './selectionStore';
@@ -84,6 +87,48 @@ export class CharacterActionAuthoringStore {
       return { ok: true, changed: true };
     } catch (error) {
       return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法恢复共享角色动作。' };
+    }
+  }
+
+  /**
+   * #1492: apply trim window / playback rate / loop to one action event. A
+   * single confirmed draft becomes exactly one History entry.
+   */
+  applySourceMapping(
+    eventId: string,
+    input: CharacterActionEventSourceMappingInput,
+  ): CharacterActionAuthoringResult {
+    const context = this.context();
+    if (!context) return { ok: false, changed: false, error: '请选择镜头中的角色图层。' };
+    try {
+      const next = applyCharacterActionEventSourceMapping(context.project, {
+        shotId: context.shotId,
+        layerId: context.layerId,
+        eventId,
+      }, input);
+      if (next === context.project) return { ok: true, changed: false };
+      editorProjectStore.updateProject(next, '调整角色动作源时间段');
+      return { ok: true, changed: true };
+    } catch (error) {
+      return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法调整角色动作源时间段。' };
+    }
+  }
+
+  /** Restore the historical Shot-local mapping for one action event. */
+  resetSourceMapping(eventId: string): CharacterActionAuthoringResult {
+    const context = this.context();
+    if (!context) return { ok: false, changed: false, error: '请选择镜头中的角色图层。' };
+    try {
+      const next = resetCharacterActionEventSourceMapping(context.project, {
+        shotId: context.shotId,
+        layerId: context.layerId,
+        eventId,
+      });
+      if (next === context.project) return { ok: true, changed: false };
+      editorProjectStore.updateProject(next, '恢复角色动作源时间');
+      return { ok: true, changed: true };
+    } catch (error) {
+      return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法恢复角色动作源时间。' };
     }
   }
 }
