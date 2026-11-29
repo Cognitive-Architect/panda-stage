@@ -1203,6 +1203,12 @@ function applyEndEffectorLocks(
 
   let currentLayers = baseLayers;
   let parented = parentedLayers;
+  // #1510: every pass must start from the unconstrained pose of THIS frame. The
+  // second pass exists only to refresh the parent-space input of an attachment
+  // target; feeding it the first pass's already-solved values would apply the
+  // lock weight again on top of the remaining error, so a half-weight lock
+  // became ~0.75 and the final pose depended on whether a prop was attached.
+  const baseLayersById = new Map(baseLayers.map((layer) => [layer.id, layer] as const));
   const structuralReasonsByLayerId = new Map<
     string,
     ReadonlyMap<string, CharacterEndEffectorResidualReason>
@@ -1210,16 +1216,19 @@ function applyEndEffectorLocks(
   for (let pass = 0; pass < 2; pass += 1) {
     const spacesById = new Map(parented.map((layer) => [layer.id, layer.parentSpace]));
     let solvedThisPass = false;
+    let resetThisPass = false;
     currentLayers = currentLayers.map((layer): EvaluatedLayer => {
       const candidate = candidates.get(layer.id);
-      if (!candidate || !layer.animationValues) return layer;
+      const baseLayer = baseLayersById.get(layer.id);
+      const baseValues = baseLayer?.animationValues;
+      if (!candidate || !baseLayer || !baseValues) return layer;
       const localToStage = characterEndEffectorLayerStageMatrix(
         { ...layer, parentSpace: spacesById.get(layer.id) },
         candidate.fixedCharacterCenter,
       );
       const applied = applyCharacterEndEffectorLocksToValues({
         character: candidate.character,
-        values: layer.animationValues,
+        values: baseValues,
         layerId: layer.id,
         locks: candidate.locks,
         localToStage,
@@ -1227,7 +1236,19 @@ function applyEndEffectorLocks(
         timeMs,
       });
       structuralReasonsByLayerId.set(layer.id, applied.structuralReasons);
-      if (applied.solvedBoneIds.length === 0) return layer;
+      if (applied.solvedBoneIds.length === 0) {
+        // Nothing solved in this parent space: drop any superseded solve from an
+        // earlier pass and keep the exact unconstrained frame pose.
+        if (layer === baseLayer) return layer;
+        resetThisPass = true;
+        return {
+          ...layer,
+          animationValues: baseValues,
+          ...(baseLayer.characterBonePose
+            ? { characterBonePose: baseLayer.characterBonePose }
+            : {}),
+        };
+      }
       solvedThisPass = true;
       const poses = evaluateCharacterBonePose({
         character: candidate.character,
@@ -1240,7 +1261,12 @@ function applyEndEffectorLocks(
         characterBonePose: evaluatedCharacterBonePoseList(poses),
       };
     });
-    if (!solvedThisPass) break;
+    if (!solvedThisPass) {
+      // The reset above changed the returned pose basis, so the cached parent
+      // spaces must follow it instead of describing a superseded solve.
+      if (resetThisPass) parented = applyLayerParenting(project, shot, currentLayers, timeMs);
+      break;
+    }
     const nextParented = applyLayerParenting(project, shot, currentLayers, timeMs);
     const nextSpaces = new Map(nextParented.map((layer) => [layer.id, layer.parentSpace]));
     let spacesStable = true;
