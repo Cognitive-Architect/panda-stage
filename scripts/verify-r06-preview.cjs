@@ -134,14 +134,41 @@ async function run() {
   assert.notEqual(seekTime, pausedTime, 'the seek control moves the preview position');
   assert.deepEqual(await state(), before, 'watching the product preview does not write the project');
 
-  fs.writeFileSync(path.join(acceptance, 'preview.json'), JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime] }, null, 2));
+  // End-of-shot boundary: seek to the end, play and confirm the preview parks on
+  // the final frame and offers replay instead of silently looping or overrunning.
+  await js(() => {
+    const scrubber = document.querySelector('[data-testid="product-preview-scrubber"]');
+    if (!scrubber) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(scrubber, scrubber.max);
+    scrubber.dispatchEvent(new window.Event('input', { bubbles: true }));
+    scrubber.dispatchEvent(new window.Event('change', { bubbles: true }));
+    return true;
+  });
+  await delay(400);
+  await js(() => {
+    const play = document.querySelector('[data-testid="product-preview-play"]')
+      ?? document.querySelector('[data-testid="product-preview-play-pause"]');
+    play?.click();
+    return Boolean(play);
+  });
+  await delay(1500);
+  const endState = await js(() => ({
+    timecode: (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim(),
+    replay: Boolean(document.querySelector('[data-testid="product-preview-replay"]')),
+    stop: Boolean(document.querySelector('[data-testid="product-preview-stop"]')),
+  }));
+  assert.equal(endState.replay, true, 'the preview offers replay at the end of the shot: ' + JSON.stringify(endState));
+  assert.deepEqual(await state(), before, 'reaching the preview end does not write the project');
+
+  fs.writeFileSync(path.join(acceptance, 'preview.json'), JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime], endState }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'preview.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="product-preview-close"]')?.click(); return true; });
   await waitFor(() => !document.querySelector('[data-testid="product-preview-overlay"]'), 'preview closed');
   assert.deepEqual(await state(), before, 'closing the preview leaves the project untouched');
-  console.log('R06 preview check:', JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime] }));
-  console.log('R06-G product preview plays, pauses, seeks and closes without project writes');
+  console.log('R06 preview check:', JSON.stringify({ overlay, before, timeline: [startTime, playingTime, pausedTime, seekTime], endState }));
+  console.log('R06-G product preview plays, pauses, seeks, parks at the end and closes without project writes');
 }
 
 run().then(() => {
