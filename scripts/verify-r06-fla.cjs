@@ -2,7 +2,7 @@
 // review for a real fixture, keeps inspection read-only, and cancels cleanly.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-fla.cjs
-/* global document */
+/* global document, window */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -110,6 +110,40 @@ async function run() {
   assert.equal(review.search, true, 'the review keeps the catalog search');
   assert.equal(review.multiSelect, true, 'the review keeps batch/multi selection');
   assert(review.candidates > 0, 'the real fixture yields review candidates');
+
+  // Catalog search filters the real candidate list and restores it when cleared.
+  const searched = await js(() => {
+    const input = document.querySelector('[data-testid="fla-c03-search"]');
+    if (!input) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'zzz-no-such-symbol');
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    return true;
+  });
+  assert.equal(searched, true, 'the catalog search accepts text');
+  await delay(600);
+  const filtered = await js(() => ({
+    candidates: [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
+      .filter(node => !node.dataset.testid.startsWith('fla-snapshot-candidate-group-')
+        && node.getBoundingClientRect().height > 0).length,
+    empty: Boolean(document.querySelector('[data-testid="fla-c03-empty-state"]')),
+    searchValue: document.querySelector('[data-testid="fla-c03-search"]')?.value ?? null,
+  }));
+  assert.equal(filtered.candidates, 0, 'a nonsense query hides every visible candidate: ' + JSON.stringify(filtered));
+  assert.equal(filtered.empty, true, 'the filtered-out catalog explains itself');
+  assert.equal(filtered.searchValue, 'zzz-no-such-symbol', 'the catalog search keeps the typed query');
+  await js(() => {
+    const input = document.querySelector('[data-testid="fla-c03-search"]');
+    if (!input) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, '');
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    return true;
+  });
+  await delay(600);
+  const restored = await js(() => [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
+    .filter(node => !node.dataset.testid.startsWith('fla-snapshot-candidate-group-')).length);
+  assert.equal(restored, review.candidates, 'clearing the search restores the real candidate list');
 
   const selected = await js(() => {
     const candidate = [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
