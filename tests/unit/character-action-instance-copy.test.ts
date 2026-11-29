@@ -7,6 +7,8 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  ShotService,
+  migrateProject,
   characterArmTipOnStage,
   characterMotionValues,
   duplicateCharacterActionForInstance,
@@ -135,6 +137,26 @@ function copyForA(rig: InstanceRig, project = rig.project) {
 }
 
 describe('instance-scoped editable action copy (#1449)', () => {
+  it('rebinds private segments when saving and instantiating a named template', () => {
+    const rig = instanceRig();
+    const original = copyForA(rig).project;
+    const service = new ShotService();
+    const saved = service.saveShotTemplate(original, IDS.shot, { name: 'Shared action template' });
+    const template = saved.shotTemplates![0]!;
+    expect(template.snapshot.timelineEvents.flatMap((event) =>
+      event.type === 'character-action' ? [event.actionId] : [],
+    )).toEqual([ACTION_ID, ACTION_ID]);
+    const first = service.createShotFromTemplate(saved, template.id);
+    const second = service.createShotFromTemplate(first, template.id);
+    const reopened = migrateProject(JSON.parse(JSON.stringify(second)) as unknown);
+    expect(actionEvent(reopened, rig.layerA).actionId).toBe(COPY_ID);
+    expect(reopened.shots.slice(1).map((shot) =>
+      shot.timelineEvents.flatMap((event) => event.type === 'character-action' ? [event.actionId] : []),
+    )).toEqual([[ACTION_ID, ACTION_ID], [ACTION_ID, ACTION_ID]]);
+    expect(new Set(reopened.shots.flatMap((shot) => shot.layers.map(({ id }) => id))).size)
+      .toBe(reopened.shots.reduce((total, shot) => total + shot.layers.length, 0));
+  });
+
   it('creates a new action, repoints only that event and leaves the source plus other layers intact', () => {
     const rig = instanceRig();
     const before = rig.project;

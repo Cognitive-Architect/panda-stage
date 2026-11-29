@@ -8,7 +8,8 @@ import {
 } from '../models';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { remapLayerMotionOwner } from '../layer-animation';
-import { resolveCharacterActionForLayer } from '../character-part-animation';
+import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
+import { resolveSharedActionForImport } from './ProjectResourceImportReuse';
 import { setShotCameraAutoFraming } from '../shot-camera';
 import {
   applyCameraMotionPreset as applyCameraMotionPresetToProject,
@@ -311,6 +312,47 @@ function cloneShotContent(
     }),
     ...(camera !== undefined ? { camera } : {}),
   };
+}
+
+/** Copyable shot content can only reference shared actions. */
+export function rebindShotContentCharacterActions<T extends Pick<Shot, 'layers' | 'timelineEvents'>>(
+  project: Pick<Project, 'characters'>,
+  content: T,
+): T {
+  const layersById = new Map(content.layers.map((layer) => [layer.id, layer]));
+  const characters = new Map(project.characters.map((character) => [character.id, character]));
+  const removedEvents = new Set<string>();
+  const timelineEvents = content.timelineEvents.flatMap((event): TimelineEvent[] => {
+    if (event.type !== 'character-action') return [event];
+    const source = layersById.get(event.layerId)?.source;
+    const character = source?.kind === 'character' ? characters.get(source.characterId) : undefined;
+    const actions = new Map(character?.actions?.map((action) => [action.id, action]));
+    const original = actions.get(event.actionId);
+    const shared = original && resolveSharedActionForImport(original, actions);
+    if (!shared) {
+      removedEvents.add(event.id);
+      return [];
+    }
+    if (shared.id === event.actionId) return [event];
+    if ('kind' in shared && resolveCharacterActionSourceMapping(event, shared).supported) {
+      return [{ ...event, actionId: shared.id }];
+    }
+    // A private segment can have keys beyond the shared action's extent.
+    // Keep the placement and fall back to the shared action's default playback.
+    const { sourceStartMs, sourceEndMs, playbackRate, loop, ...placement } = event;
+    void sourceStartMs;
+    void sourceEndMs;
+    void playbackRate;
+    void loop;
+    return [{ ...placement, actionId: shared.id }];
+  });
+  const layers = removedEvents.size === 0 ? content.layers : content.layers.map((layer) => {
+    if (!layer.animationTimeLink || !removedEvents.has(layer.animationTimeLink.eventId)) return layer;
+    const next = { ...layer };
+    delete next.animationTimeLink;
+    return next;
+  });
+  return { ...content, timelineEvents, layers };
 }
 
 /**
@@ -654,9 +696,8 @@ export class ShotService {
       name: this.copyName(project, source.name, mode),
       ...content,
     };
-    duplicate.timelineEvents = this.rebindDuplicatedCharacterActionEvents(project, duplicate);
     const shots = [...project.shots];
-    shots.splice(sourceIndex + 1, 0, duplicate);
+    shots.splice(sourceIndex + 1, 0, rebindShotContentCharacterActions(project, duplicate));
     return this.replaceShots(project, shots);
   }
 
@@ -673,10 +714,10 @@ export class ShotService {
     const source = project.shots[this.shotIndex(project, shotId)]!;
     const includeNonDialogueAudio = Boolean(input.includeNonDialogueAudio);
     const usedIds = this.projectIds(project);
-    const content = cloneShotContent(
+    const content = rebindShotContentCharacterActions(project, cloneShotContent(
       retainShotContent(source, 'structure-only', includeNonDialogueAudio),
       () => this.nextUniqueId(usedIds),
-    );
+    ));
     const timestamp = this.now().toISOString();
     const template = {
       id: this.nextUniqueId(usedIds),
@@ -690,7 +731,7 @@ export class ShotService {
         layers: content.layers,
         backgroundLayerId: content.backgroundLayerId,
         audioClips: content.audioClips,
-        timelineEvents: this.rebindDuplicatedCharacterActionEvents(project, content),
+        timelineEvents: content.timelineEvents,
         ...(content.camera !== undefined ? { camera: content.camera } : {}),
       },
     };
@@ -739,8 +780,7 @@ export class ShotService {
       name,
       durationMs,
     });
-    shot.timelineEvents = this.rebindDuplicatedCharacterActionEvents(project, shot);
-    return this.replaceShots(project, [...project.shots, shot]);
+    return this.replaceShots(project, [...project.shots, rebindShotContentCharacterActions(project, shot)]);
   }
 
   renameShotTemplate(
@@ -948,35 +988,6 @@ export class ShotService {
       'DUPLICATE_SHOT_NAME',
       `无法为镜头“${sourceName}”生成唯一副本名称。`,
     );
-  }
-
-  /**
-   * #1449: the duplicated Shot owns new Layer instances, so a cloned
-   * `character-action` segment may not keep a reference to the source Layer's
-   * instance-scoped copy. Rebind each segment to the copy's shared origin
-   * action and drop references that cannot be resolved, instead of silently
-   * sharing a private copy.
-   */
-  private rebindDuplicatedCharacterActionEvents(
-    project: Project,
-    shot: Pick<Shot, 'layers' | 'timelineEvents'>,
-  ): TimelineEvent[] {
-    if (!shot.timelineEvents.some((event) => event.type === 'character-action')) {
-      return [...shot.timelineEvents];
-    }
-    const layersById = new Map(shot.layers.map((layer) => [layer.id, layer]));
-    return shot.timelineEvents.flatMap((event): TimelineEvent[] => {
-      if (event.type !== 'character-action') return [event];
-      const layer = layersById.get(event.layerId);
-      const source = layer?.source;
-      if (!layer || source?.kind !== 'character') return [];
-      const character = project.characters.find(
-        ({ id }) => id === source.characterId,
-      );
-      const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
-      if (!action) return [];
-      return action.id === event.actionId ? [event] : [{ ...event, actionId: action.id }];
-    });
   }
 
   private uniqueShotName(project: Project, base: string): string {

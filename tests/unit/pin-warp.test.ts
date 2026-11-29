@@ -3,6 +3,8 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 import {
   LayerSchema,
   LayerService,
+  ShotService,
+  TimelineEventBatchService,
   PinWarpAuthoringSchema,
   ProjectSchema,
   addPinWarpPoseAtTime,
@@ -659,6 +661,48 @@ describe('pin-warp editor store: independence, seek, persistence, undo', () => {
 });
 
 describe('pin-warp net-zero pin writes (#1471 R5)', () => {
+  it('protects late recorded poses in shots and templates and leaves them in place during Spacer', () => {
+    const input = harness();
+    const layerId = addBitmapLayer(input);
+    const shotId = input.project.shots[0]!.id;
+    input.layers.bindPinWarp(layerId, 0);
+    input.layers.setPinWarpPin(layerId, 1_000, 1, { x: 0, y: 120 });
+    const base = snapshotProject(input);
+    const shot = base.shots[0]!;
+    const eventId = '23900000-0000-4000-8000-000000000001';
+    const project = ProjectSchema.parse({
+      ...base,
+      shots: [{
+        ...shot,
+        dialogues: [],
+        audioClips: [],
+        camera: undefined,
+        timelineEvents: [{
+          id: eventId, type: 'flip', layerId, startMs: 500, endMs: 500,
+          axis: 'horizontal', flipped: true,
+        }],
+      }],
+    });
+    const shots = new ShotService();
+    expect(() => shots.setDuration(project, shotId, 750)).toThrow(/1000ms/);
+    const saved = shots.saveShotTemplate(project, shotId, { name: 'Pin Warp template' });
+    const templateId = saved.shotTemplates![0]!.id;
+    expect(() => shots.createShotFromTemplate(saved, templateId, { durationMs: 750 })).toThrow(/1000ms/);
+    const instantiated = shots.createShotFromTemplate(saved, templateId, { durationMs: 1_250 });
+    expect(instantiated.shots.at(-1)!.layers.find((layer) => layer.pinWarp)?.pinWarp?.poses.at(-1)?.timeMs)
+      .toBe(1_000);
+
+    const spacer = new TimelineEventBatchService();
+    const options = { shotId, atMs: 500, durationMs: 250, layerIds: [layerId] };
+    const plan = spacer.planInsertGap(project, options);
+    expect(plan.eventIds).toContain(eventId);
+    expect(plan.unsupported).toContainEqual(expect.objectContaining({ kind: 'pin-warp-pose', layerId }));
+    const after = spacer.applyInsertGap(project, options);
+    expect(after.shots[0]!.timelineEvents.find(({ id }) => id === eventId)?.startMs).toBe(750);
+    expect(findLayer(after, layerId).pinWarp).toEqual(findLayer(project, layerId).pinWarp);
+  });
+
+
   const restPins = seedPinWarpPoints(IMAGE_RECT);
   const posedPins = restPins.map((pin, index) =>
     index === 1 ? { x: pin.x + 40, y: pin.y + 80 } : pin,

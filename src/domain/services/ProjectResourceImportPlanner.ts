@@ -29,7 +29,7 @@ import {
   type ProjectResourceReuseDiagnostic,
   type ProjectResourceReuseSelection,
 } from './ProjectResourceImportReuse';
-import { buildShotFromTemplateSnapshot } from './ShotService';
+import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions } from './ShotService';
 
 export type ProjectResourceImportItemKind =
   | 'character'
@@ -2208,7 +2208,7 @@ export function buildImportedProjectCandidate(options: {
       occupiedShotNames,
     );
     createdShots.push(
-      buildShotFromTemplateSnapshot(template.snapshot, {
+      buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, template.snapshot), {
         allocateId,
         name: allocatedName.name,
         remap: {

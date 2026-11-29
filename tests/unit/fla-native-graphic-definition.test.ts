@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   addNativeGraphicNode,
   createNativeGraphicDefinitionFromNodes,
+  ShotService,
   deleteNativeGraphicDefinition,
   duplicateNativeGraphicDefinition,
   evaluateFlaGraphicVisual,
@@ -458,6 +459,15 @@ describe('issue #1452 native FLA Graphic Definitions', () => {
       placedA.layerId,
       0,
     );
+    const shots = new ShotService();
+    const saved = shots.saveShotTemplate(placedA.project, fixture.shotId, { name: 'Native Graphic template' });
+    const retainedByTemplate = service.deleteLayer(saved, fixture.shotId, placedA.layerId, 0);
+    expect(() => deleteNativeGraphicDefinition(retainedByTemplate, { animationId: created.animationId }))
+      .toThrow(/镜头模板/);
+    const released = shots.deleteShotTemplate(retainedByTemplate, saved.shotTemplates![0]!.id);
+    expect(deleteNativeGraphicDefinition(released, { animationId: created.animationId })
+      .project.animations.some(({ id }) => id === created.animationId)).toBe(false);
+
     const assetsBefore = withoutInstance.assets.length;
     const deleted = deleteNativeGraphicDefinition(withoutInstance, {
       animationId: created.animationId,

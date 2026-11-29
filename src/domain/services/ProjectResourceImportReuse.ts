@@ -1829,7 +1829,7 @@ export function resolveDefinitionReusePlan(
                 (m) =>
                   m.sourceCharacterId === depTarget.targetId &&
                   m.sourceActionId ===
-                    (sharedAction && depTarget.actionIdMap?.[sharedAction.id]),
+                    (depTarget.actionIdMap?.[sharedAction?.id ?? mapping.sourceActionId] ?? mapping.sourceActionId),
               );
               if (!matchingMapping) {
                 toDegrade.push(sourceId);

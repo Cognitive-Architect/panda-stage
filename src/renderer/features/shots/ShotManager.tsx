@@ -62,6 +62,15 @@ export function ShotManager({
     -1;
   const selectedShot =
     selectedIndex >= 0 ? project?.shots[selectedIndex] ?? null : null;
+  const hasPrivateActions = templateDialog === 'save' && selectedShot?.timelineEvents.some((event) => {
+    if (event.type !== 'character-action') return false;
+    const layer = selectedShot.layers.find(({ id }) => id === event.layerId);
+    if (layer?.source.kind !== 'character') return false;
+    const characterId = layer.source.characterId;
+    const action = project?.characters.find(({ id }) => id === characterId)
+      ?.actions?.find(({ id }) => id === event.actionId);
+    return action && 'instanceScope' in action && action.instanceScope !== undefined;
+  });
 
   const mutate = (action: () => Project): Project | null => {
     try {
@@ -311,6 +320,7 @@ export function ShotManager({
       ) : null}
       {templateDialog ? (
         <ShotTemplateDialog
+          hasPrivateActions={Boolean(hasPrivateActions)}
           mode={templateDialog}
           onClose={() => setTemplateDialog(null)}
           onCreate={createShotFromTemplate}
