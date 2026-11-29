@@ -67,6 +67,13 @@ export interface CharacterActionInstanceDuplicateResult {
 export interface CharacterActionInstanceEdit {
   actionId: string;
   /**
+   * #1507 G1: when a stored selection/gesture identity is threaded back in, the
+   * event it was captured from must still be the event under the playhead. A
+   * shared private copy can be referenced by several segments, so the action id
+   * alone cannot distinguish them.
+   */
+  eventId?: string;
+  /**
    * Historically `shotTimeMs - event.startMs`, matching the evaluated
    * layered-action time. Since #1492 this is the action SOURCE clock; the
    * explicit `sourceTimeMs` field is preferred when provided.
@@ -360,6 +367,9 @@ export function resolveCharacterActionInstanceEditForInput(
   if (!isCharacterActionInstanceCopyForLayer(action, layer.id)) return undefined;
   if (input.actionEdit) {
     if (input.actionEdit.actionId !== action.id) return undefined;
+    if (input.actionEdit.eventId !== undefined && input.actionEdit.eventId !== event.id) {
+      return undefined;
+    }
     const requestedSourceTimeMs = input.actionEdit.sourceTimeMs ?? input.actionEdit.localTimeMs;
     if (!Number.isFinite(requestedSourceTimeMs) || requestedSourceTimeMs < 0) return undefined;
     const mappingResult = resolveCharacterActionSourceMapping(event, action);
