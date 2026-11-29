@@ -102,6 +102,9 @@ export function AudioMotionControls({ shot, layer, onPreview }: {
       <Button variant="secondary" disabled={!ready || !onPreview} onClick={() => run(true)}>预览动作</Button>
       <Button disabled={!ready || previewed !== intention} onClick={() => run(false)}>应用动作</Button>
     </> : null}
-    {audio.unavailable || error ? <p role="alert">{error || '这段对白音频无法解码。'}</p> : null}
+    {error ? <p role="alert">{error}</p>
+      : audio.status === 'capacity' ? <p role="status">音频容量不足，暂时无法读取这段对白。</p>
+      : audio.status === 'unavailable' ? <p role="alert">这段对白音频无法解码。</p>
+      : null}
   </details>;
 }

@@ -1,19 +1,29 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { AudioClip } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { ProductPreviewAudioTransport, type EditorAudioClipSamples } from '../../shell/productPreviewAudio';
+import {
+  isAudioWorkingSetCapacityError,
+  ProductPreviewAudioTransport,
+  type EditorAudioClipSamples,
+} from '../../shell/productPreviewAudio';
 import { planWaveformLeases } from './waveformLeasePolicy';
 
 const MAX_FAILED_WAVEFORM_KEYS = 32;
 
-type WaveformRead = { samples: EditorAudioClipSamples | null; unavailable: boolean };
-type WaveformLease = { controller: AbortController; read?: WaveformRead };
+/** A capacity-blocked read keeps a local degraded lease; only real failures are remembered. */
+export type TimelineWaveformRead =
+  | { status: 'ready'; samples: EditorAudioClipSamples }
+  | { status: 'capacity'; samples: null }
+  | { status: 'unavailable'; samples: null };
+
+type WaveformLease = { controller: AbortController; read?: TimelineWaveformRead };
 
 export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefined, enabled: boolean,
   visible: readonly AudioClip[] = []) {
   const transport = useRef<ProductPreviewAudioTransport | null>(null);
   const leases = useRef(new Map<string, WaveformLease>());
   const failures = useRef(new Set<string>());
+  const plannedKeys = useRef<string | null>(null);
   // Bumped when a read settles so the next queued clip in the bounded window is admitted
   // and the strip re-reads the settled lease.
   const [admitted, admit] = useState(0);
@@ -48,6 +58,16 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
   useLayoutEffect(() => {
     const owner = transport.current;
     if (!owner || !snapshot) return;
+    if (plannedKeys.current !== keys) {
+      plannedKeys.current = keys;
+      // A capacity lease holds no transport consumer. Releasing the lease (viewport
+      // or selection change) may have freed working-set room, so allow one bounded
+      // re-read here. The settle -> admit() re-plan below keeps the same keys and
+      // must NOT restart it, otherwise a permanently over-budget clip would spin.
+      for (const [key, lease] of leases.current) {
+        if (lease.read?.status === 'capacity') leases.current.delete(key);
+      }
+    }
     const inFlight: string[] = [];
     const settled: string[] = [];
     for (const [key, lease] of leases.current) {
@@ -72,10 +92,10 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
       const controller = new AbortController();
       const lease: WaveformLease = { controller };
       leases.current.set(key, lease);
-      const accept = (samples: EditorAudioClipSamples | null) => {
+      const settle = (read: TimelineWaveformRead) => {
         if (controller.signal.aborted || leases.current.get(key) !== lease) return;
-        lease.read = { samples, unavailable: !samples };
-        if (!samples) {
+        lease.read = read;
+        if (read.status === 'unavailable') {
           failures.current.add(key);
           if (failures.current.size > MAX_FAILED_WAVEFORM_KEYS) {
             const oldest = failures.current.values().next().value;
@@ -84,17 +104,30 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
         }
         admit(value => value + 1);
       };
+      const accept = (samples: EditorAudioClipSamples | null) => settle(samples
+        ? { status: 'ready', samples }
+        // Aborted reads are filtered by settle(); a resolved null here means the
+        // clip has no resolvable source, so it is a real unavailable state.
+        : { status: 'unavailable', samples: null });
+      const reject = (error: unknown) => settle(isAudioWorkingSetCapacityError(error)
+        ? { status: 'capacity', samples: null }
+        : { status: 'unavailable', samples: null });
       void owner.readEditorClip(snapshot, entry, controller.signal, entry.id === clip?.id ? 'selected' : 'waveform')
-        .then(accept, () => accept(null));
+        .then(accept, reject);
     }
   }, [keys, admitted, admit, enabled, instance, shotId]);
 
-  const waveform = (entry: AudioClip): WaveformRead | undefined => {
+  const waveform = (entry: AudioClip): TimelineWaveformRead | undefined => {
     if (!enabled || !candidateIds.has(entry.id)) return undefined;
     const key = readKey(entry);
-    return leases.current.get(key)?.read ?? (failures.current.has(key) ? { samples: null, unavailable: true } : undefined);
+    return leases.current.get(key)?.read ??
+      (failures.current.has(key) ? { status: 'unavailable', samples: null } : undefined);
   };
   const selected = clip ? waveform(clip) : undefined;
-  return { waveform, samples: selected?.samples ?? null, unavailable: selected?.unavailable ?? false,
-    leaseCount: leases.current.size };
+  return {
+    waveform,
+    samples: selected?.status === 'ready' ? selected.samples : null,
+    status: selected?.status ?? null,
+    leaseCount: leases.current.size,
+  };
 }

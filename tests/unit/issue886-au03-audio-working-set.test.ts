@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, type AudioAsset, type Project } from '../../src/domain';
 import type { AssetPreviewAudioReadRequest, AssetPreviewAudioReadResponse } from '../../src/shared/asset-preview-audio-api';
 import {
+  AudioWorkingSetCapacityError,
+  isAudioWorkingSetCapacityError,
   ProductPreviewAudioTransport,
   PRODUCT_PREVIEW_AUDIO_CACHE_BYTES,
   PRODUCT_PREVIEW_AUDIO_RECENT_OVERSIZED_TTL_MS,
@@ -572,5 +574,53 @@ describe('Issue #886 AU-03 bounded audio working set', () => {
       });
     }
     expect(readAudio).toHaveBeenCalledTimes(10);
+  });
+});
+
+describe('Issue #1511 P3-01 audio capacity classification', () => {
+  it('classifies a genuine over-budget read as capacity rather than a decode failure', async () => {
+    const project = buildLongAudioProject(48_000);
+    const asset = project.assets.find((candidate): candidate is AudioAsset =>
+      candidate.id === LONG_AUDIO_ID && candidate.kind === 'audio')!;
+    // (400s + 1s padding) * 48 kHz * 2 channels * 4 bytes exceeds the 128 MiB working set.
+    asset.durationMs = 400_000;
+    const clip = project.shots[0]!.audioClips[0]!;
+    const context = new WorkingSetContext(48_000);
+    const readAudio = vi.fn(async (request: AssetPreviewAudioReadRequest) => ready(request));
+    const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
+    try {
+      const error = await transport.readEditorClip(
+        { projectRoot: PROJECT_ROOT, project }, clip, new AbortController().signal, 'waveform',
+      ).then(() => null, (cause: unknown) => cause);
+      expect(error).toBeInstanceOf(AudioWorkingSetCapacityError);
+      expect(isAudioWorkingSetCapacityError(error)).toBe(true);
+      expect(error).toMatchObject({ name: 'AudioWorkingSetCapacityError' });
+      expect(readAudio).not.toHaveBeenCalled();
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  it('does not classify a real read failure or a cancelled read as capacity', async () => {
+    const project = buildLongAudioProject(48_000);
+    const clip = project.shots[0]!.audioClips[0]!;
+    const context = new WorkingSetContext(48_000);
+    const readAudio = vi.fn(async () => { throw new Error('read failed'); });
+    const transport = new ProductPreviewAudioTransport({ createContext: () => context.api(), readAudio });
+    try {
+      const failure = await transport.readEditorClip(
+        { projectRoot: PROJECT_ROOT, project }, clip, new AbortController().signal,
+      ).then(() => null, (cause: unknown) => cause);
+      expect(failure).toBeInstanceOf(Error);
+      expect(isAudioWorkingSetCapacityError(failure)).toBe(false);
+
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await expect(transport.readEditorClip(
+        { projectRoot: PROJECT_ROOT, project }, clip, cancelled.signal,
+      )).resolves.toBeNull();
+    } finally {
+      transport.dispose();
+    }
   });
 });
