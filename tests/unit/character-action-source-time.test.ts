@@ -735,4 +735,3 @@ describe('character action source-time validator (#1492)', () => {
     expect(() => ProjectSchema.parse(raw)).toThrow(/Baked character actions do not support/);
   });
 });
-

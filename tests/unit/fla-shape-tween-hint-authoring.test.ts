@@ -741,6 +741,3 @@ describe('canvas hint gesture commits through the one Project store (#1489)', ()
     );
   });
 });
-
-
-
