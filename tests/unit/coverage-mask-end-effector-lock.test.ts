@@ -278,7 +278,7 @@ describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)'
     authored = layers.setPinWarpPin(authored, locked.shotId, IDS.layerAsset, 1_000, 1, { x: 0, y: 80 });
     const lock = initialShot.layers.find(({ id }) => id === locked.layerId)!.endEffectorLocks![0]!;
     authored = new CharacterEndEffectorLockService().updateLock(
-      authored, { shotId: locked.shotId, layerId: locked.layerId, timeMs: 0 }, lock.id,
+      authored, { shotId: locked.shotId, layerId: locked.layerId }, lock.id,
       { activeRange: { startMs: 500, endMs: 1500 } },
     );
     const gap = new TimelineEventBatchService().planInsertGap(authored, {
