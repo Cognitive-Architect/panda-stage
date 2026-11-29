@@ -199,6 +199,31 @@ async function run() {
   assert.equal(committed.undo, '1', 'creating a character is exactly one History entry');
   assert.equal(committed.characterVisible, true, 'the created character appears in the workspace');
 
+  // Leave the assembly host without saving: the committed revision must stay the
+  // only formal edit and the workspace must return to the character list.
+  const leave = await js(() => {
+    const labels = [...document.querySelectorAll('button')]
+      .filter(node => node.getBoundingClientRect().height > 0)
+      .map(node => node.textContent.replace(/\s+/gu, '')).filter(Boolean);
+    const button = [...document.querySelectorAll('button')].find(node =>
+      (node.textContent.replace(/\s+/gu, '') === '返回角色列表'
+        || (node.getAttribute('aria-label') ?? '').includes('返回角色列表'))
+      && node.getBoundingClientRect().height > 0);
+    button?.click();
+    return { clicked: Boolean(button), labels: labels.slice(0, 30) };
+  });
+  await delay(1200);
+  const afterLeave = await js(() => ({
+    assemblyActive: document.querySelector('.editor-shell')?.dataset.characterAssemblyActive ?? null,
+    workbench: Boolean(document.querySelector('[data-testid="character-assembly-workbench"]')),
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    characterVisible: document.body.innerText.includes('R06 Assembly Check'),
+  }));
+  fs.writeFileSync(path.join(acceptance, 'assembly-leave.json'), JSON.stringify({ leave, afterLeave }, null, 2));
+  assert.equal(afterLeave.workbench, false, 'leaving the assembly unmounts the workbench');
+  assert.equal(afterLeave.revision, '1', 'leaving the assembly does not add a formal revision');
+  assert.equal(afterLeave.characterVisible, true, 'the committed character survives leaving the assembly');
 
   console.log('R06-B assembly fit, stage ownership, draft isolation and single-edit creation passed');
 }
