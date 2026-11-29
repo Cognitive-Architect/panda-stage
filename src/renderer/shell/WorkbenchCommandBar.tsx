@@ -95,6 +95,7 @@ export function WorkbenchCommandBar({
           'button, summary, a[href], [role="button"], [role="tab"], [role="slider"], [role="listbox"], [role="treeitem"]',
         ))) return;
         if (event.code === 'Space' && onPlaybackToggle) {
+          if (playbackStatus === 'idle' && document.querySelector('[data-testid="project-canvas-viewport"][data-view-mode="actual"]:hover')) return;
           event.preventDefault();
           onPlaybackToggle();
         } else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && onPlaybackStep) {
@@ -114,7 +115,7 @@ export function WorkbenchCommandBar({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onExportSettings, onSave, saveDisabled, settingsDisabled, playbackDisabled, onPlaybackToggle, onPlaybackStep]);
+  }, [onExportSettings, onSave, saveDisabled, settingsDisabled, playbackDisabled, playbackStatus, onPlaybackToggle, onPlaybackStep]);
 
   return <header className="workbench-command-bar" data-testid="workbench-command-bar">
     <div className="workbench-menu-bar">
