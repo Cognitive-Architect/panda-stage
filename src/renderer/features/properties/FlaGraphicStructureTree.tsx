@@ -46,6 +46,50 @@ interface StagedSubtreeSelection {
 }
 
 /**
+ * Issue #1510 U5 — the authored frame's layers have no persisted identity, so an
+ * add draft captures the target layer's name and root node ids and re-resolves
+ * that identity against the live frame on confirm. Deleting/reordering sibling
+ * layers may only retarget the captured layer itself; an ambiguous or missing
+ * identity invalidates the draft instead of writing a neighbouring layer.
+ */
+interface NativeTargetLayerIdentity {
+  readonly index: number;
+  readonly name: string;
+  readonly nodeIds: readonly string[];
+}
+
+function captureNativeTargetLayer(
+  layer: FlaGraphicStructureFrame['layers'][number],
+  index: number,
+): NativeTargetLayerIdentity {
+  return { index, name: layer.name, nodeIds: layer.nodes.map((node) => node.id) };
+}
+
+function nativeTargetLayerMatches(
+  layer: FlaGraphicStructureFrame['layers'][number],
+  identity: NativeTargetLayerIdentity,
+): boolean {
+  if (layer.name !== identity.name) return false;
+  const currentIds = layer.nodes.map((node) => node.id);
+  if (currentIds.length !== identity.nodeIds.length) return false;
+  const sortedCurrent = [...currentIds].sort();
+  const sortedCaptured = [...identity.nodeIds].sort();
+  return sortedCaptured.every((id, idIndex) => id === sortedCurrent[idIndex]);
+}
+
+function resolveNativeTargetLayerIndex(
+  frame: FlaGraphicStructureFrame,
+  identity: NativeTargetLayerIdentity,
+): number | null {
+  const captured = frame.layers[identity.index];
+  if (captured && nativeTargetLayerMatches(captured, identity)) return identity.index;
+  const matches = frame.layers.flatMap((layer, index) =>
+    nativeTargetLayerMatches(layer, identity) ? [index] : [],
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/**
  * Issue #1488 — one confirmed content-add/replace gesture. The target identity
  * and authored frame are captured when the picker opens; confirm re-resolves
  * them against the live Project so a stale or switched target never writes.
@@ -58,7 +102,7 @@ interface NativePickerState {
   readonly animationId: string;
   readonly authoredFrameOrdinal: number;
   readonly exposureFrameOrdinal: number;
-  readonly layerIndex: number;
+  readonly targetLayer: NativeTargetLayerIdentity;
   readonly nodePath?: readonly string[];
 }
 
@@ -260,6 +304,16 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
         );
   const effectiveTargetLayerName =
     frameLayers[effectiveTargetLayerIndex]?.name || `图层 ${effectiveTargetLayerIndex + 1}`;
+  // The open draft follows its captured layer while that identity still
+  // resolves, so a sibling layer change can never silently relabel the target.
+  const pendingTargetLayerIndex = nativePicker
+    ? resolveNativeTargetLayerIndex(target.frame, nativePicker.targetLayer)
+    : null;
+  const pendingTargetLayerName =
+    (pendingTargetLayerIndex !== null
+      ? frameLayers[pendingTargetLayerIndex]?.name
+      : nativePicker?.targetLayer.name) ||
+    `图层 ${(pendingTargetLayerIndex ?? nativePicker?.targetLayer.index ?? 0) + 1}`;
   const setScope = (
     scopePath: readonly string[],
     selectedPath: readonly string[] | null,
@@ -525,6 +579,11 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     if (mode === 'replace' && (!path?.length || !selectedNativeLeafEditable)) {
       return;
     }
+    const targetLayer = frameLayers[effectiveTargetLayerIndex];
+    if (!targetLayer) {
+      setExtractError('当前作者帧找不到目标内容层，请重新选择目标层。');
+      return;
+    }
     setNativePicker({
       mode,
       sessionKey: target.sessionKey,
@@ -533,7 +592,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
       animationId: target.animation.id,
       authoredFrameOrdinal: target.frameOrdinal,
       exposureFrameOrdinal: target.exposureFrameOrdinal,
-      layerIndex: effectiveTargetLayerIndex,
+      targetLayer: captureNativeTargetLayer(targetLayer, effectiveTargetLayerIndex),
       ...(mode === 'replace' && path ? { nodePath: [...path] } : {}),
     });
   };
@@ -602,24 +661,25 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     }
     try {
       if (pending.mode === 'add') {
-        if (
-          pending.layerIndex < 0 ||
-          pending.layerIndex >= liveTarget.frame.layers.length
-        ) {
+        const targetLayerIndex = resolveNativeTargetLayerIndex(
+          liveTarget.frame,
+          pending.targetLayer,
+        );
+        if (targetLayerIndex === null) {
           setNativePickerError('目标内容层已变化，请重新选择目标层。');
           return;
         }
         const createdPath = layerStore.addNativeGraphicNode({
           animationId: pending.animationId,
           frameOrdinal: liveTarget.frameOrdinal,
-          layerIndex: pending.layerIndex,
+          layerIndex: targetLayerIndex,
           source,
         });
         if (createdPath.length > 0) {
           selectionStore.setSelectedStructuredNodeSelection(createdPath, null);
         }
         setNativeNotice(
-          `已添加内容到「${liveTarget.frame.layers[pending.layerIndex]?.name || `图层 ${pending.layerIndex + 1}`}」。`,
+          `已添加内容到「${liveTarget.frame.layers[targetLayerIndex]?.name || `图层 ${targetLayerIndex + 1}`}」。`,
         );
       } else {
         if (!pending.nodePath?.length) {
@@ -989,10 +1049,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
         projectRoot={snapshot.projectRoot}
         targetDefinitionId={target.animation.id}
         targetFrameOrdinal={nativePicker.authoredFrameOrdinal}
-        targetLayerName={
-          frameLayers[nativePicker.layerIndex]?.name ||
-          `图层 ${nativePicker.layerIndex + 1}`
-        }
+        targetLayerName={pendingTargetLayerName}
         {...(nativePicker.mode === 'replace' && nativePicker.nodePath
           ? {
               targetNodeLabel:
