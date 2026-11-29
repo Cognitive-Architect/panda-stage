@@ -14,9 +14,13 @@ import {
 } from '../../src/renderer/stage/compositeCacheSignature';
 import { resolvePinWarpDrawBounds } from '../../src/renderer/stage/pinWarpCanvas';
 import {
+  createPinWarpEditSession,
   createPinWarpEditorDraft,
+  isPinWarpEditSessionCurrent,
   pinWarpEditorStateKey,
   resolvePinWarpEditorFrame,
+  type PinWarpEditOwnership,
+  type PinWarpEditSessionDescriptor,
 } from '../../src/renderer/features/canvas/pinWarpEditorFrame';
 import type { SelectableLayerPinWarp } from '../../src/renderer/features/canvas/SelectableLayer';
 
@@ -29,6 +33,16 @@ import type { SelectableLayerPinWarp } from '../../src/renderer/features/canvas/
 const IMAGE_RECT = pinWarpRectForImage(400, 300)!;
 const MESH = { columns: 3, rows: 2 };
 const PLAIN_BOUNDS = { ...IMAGE_RECT };
+
+/** #1479 G2: ownership captured at drag start and bound to the draft. */
+const OWNERSHIP: PinWarpEditOwnership = {
+  shotId: 'shot-1',
+  layerId: 'layer-1',
+  timeMs: 500,
+  eligible: true,
+};
+const SESSION_ID = 7;
+const SESSION = createPinWarpEditSession(SESSION_ID, OWNERSHIP)!;
 
 function evaluatedMesh(pins: readonly PinWarpPoint[]): EvaluatedPinWarpMesh {
   const result = evaluatePinWarpMesh({
@@ -137,6 +151,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp,
       draft: null,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     expect(frame.previewing).toBe(false);
@@ -163,15 +178,23 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
     const pin = pinWarp.restPins[1]!;
 
     const firstPoint = { x: pin.x + 30, y: pin.y + 24 };
-    const firstDraft = createPinWarpEditorDraft(null, pinWarp, 1, firstPoint);
+    const firstDraft = createPinWarpEditorDraft(
+      null,
+      SESSION_ID,
+      pinWarp,
+      1,
+      firstPoint,
+    );
     const firstFrame = resolvePinWarpEditorFrame({
       pinWarp,
       draft: firstDraft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
     const secondPoint = { x: pin.x - 42, y: pin.y + 66 };
     const secondDraft = createPinWarpEditorDraft(
       firstDraft,
+      SESSION_ID,
       pinWarp,
       1,
       secondPoint,
@@ -180,6 +203,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp,
       draft: secondDraft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     // Two draft positions paint two different deformed meshes + rects.
@@ -218,6 +242,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp,
       draft: null,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
     expect(cleared.previewing).toBe(false);
     expect(cleared.mesh).toBe(pinWarp.committed);
@@ -232,7 +257,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
 
   it('ignores a stale draft instead of painting it over new committed pins', () => {
     const pinWarp = pinWarpFixture();
-    const draft = createPinWarpEditorDraft(null, pinWarp, 1, {
+    const draft = createPinWarpEditorDraft(null, SESSION_ID, pinWarp, 1, {
       x: 120,
       y: 90,
     });
@@ -246,6 +271,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp: moved,
       draft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     expect(frame.previewing).toBe(false);
@@ -261,6 +287,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
     // Collapsing every pin onto one point makes the evaluated mesh degenerate;
     // the editor must fall back to the committed pose, not paint a broken mesh.
     const draft = {
+      sessionId: SESSION_ID,
       key: pinWarpEditorStateKey(pinWarp),
       pins: pinWarp.restPins.map(() => ({ x: 0, y: 0 })),
     };
@@ -268,6 +295,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp,
       draft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     expect(frame.previewing).toBe(true);
@@ -282,7 +310,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
     const committedFingerprint = createPinWarpMeshCacheFingerprint(
       pinWarp.committed,
     );
-    const draft = createPinWarpEditorDraft(null, pinWarp, 1, {
+    const draft = createPinWarpEditorDraft(null, SESSION_ID, pinWarp, 1, {
       x: pinWarp.pins[1]!.x,
       y: pinWarp.pins[1]!.y,
     });
@@ -290,6 +318,7 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
       pinWarp,
       draft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     expect(frame.previewing).toBe(true);
@@ -299,5 +328,95 @@ describe('pin-warp editor draft frame (#1472 F2)', () => {
     expect(frame.bounds).toEqual(
       resolvePinWarpDrawBounds(PLAIN_BOUNDS, pinWarp.committed),
     );
+  });
+});
+
+describe('pin-warp edit session ownership (#1479 G2)', () => {
+  it('captures the normalised frame/layer/shot as the gesture identity', () => {
+    expect(createPinWarpEditSession(SESSION_ID, OWNERSHIP)).toEqual({
+      sessionId: SESSION_ID,
+      shotId: 'shot-1',
+      layerId: 'layer-1',
+      timeMs: 500,
+    });
+  });
+
+  it('refuses to open a session when editing is not eligible or ownership is missing', () => {
+    expect(
+      createPinWarpEditSession(SESSION_ID, { ...OWNERSHIP, eligible: false }),
+    ).toBeNull();
+    expect(
+      createPinWarpEditSession(SESSION_ID, {
+        ...OWNERSHIP,
+        shotId: null,
+        layerId: null,
+        timeMs: null,
+      }),
+    ).toBeNull();
+  });
+
+  it('stays current only for the exact shot, Layer and frame it started on', () => {
+    expect(isPinWarpEditSessionCurrent(SESSION, OWNERSHIP)).toBe(true);
+    // Same visual pose, different frame: a seek must invalidate, not commit.
+    expect(
+      isPinWarpEditSessionCurrent(SESSION, { ...OWNERSHIP, timeMs: 1_000 }),
+    ).toBe(false);
+    expect(
+      isPinWarpEditSessionCurrent(SESSION, {
+        ...OWNERSHIP,
+        layerId: 'layer-2',
+      }),
+    ).toBe(false);
+    expect(
+      isPinWarpEditSessionCurrent(SESSION, { ...OWNERSHIP, shotId: 'shot-2' }),
+    ).toBe(false);
+    expect(
+      isPinWarpEditSessionCurrent(SESSION, { ...OWNERSHIP, eligible: false }),
+    ).toBe(false);
+    expect(isPinWarpEditSessionCurrent(SESSION, null)).toBe(false);
+    expect(isPinWarpEditSessionCurrent(null, OWNERSHIP)).toBe(false);
+  });
+
+  it('ignores a draft owned by a different session even at the same committed pose', () => {
+    const pinWarp = pinWarpFixture();
+    const draft = createPinWarpEditorDraft(null, SESSION_ID, pinWarp, 1, {
+      x: pinWarp.pins[1]!.x + 25,
+      y: pinWarp.pins[1]!.y + 25,
+    });
+    const otherSession: PinWarpEditSessionDescriptor = {
+      ...SESSION,
+      sessionId: SESSION_ID + 1,
+      timeMs: 1_000,
+    };
+
+    const frame = resolvePinWarpEditorFrame({
+      pinWarp,
+      draft,
+      plainBounds: PLAIN_BOUNDS,
+      session: otherSession,
+    });
+    expect(frame.previewing).toBe(false);
+    expect(frame.pins).toEqual(pinWarp.pins);
+    expect(frame.mesh).toBe(pinWarp.committed);
+    expect(frame.bounds).toEqual(
+      resolvePinWarpDrawBounds(PLAIN_BOUNDS, pinWarp.committed),
+    );
+  });
+
+  it('shows no draft once the gesture has no session', () => {
+    const pinWarp = pinWarpFixture();
+    const draft = createPinWarpEditorDraft(null, SESSION_ID, pinWarp, 1, {
+      x: pinWarp.pins[1]!.x + 25,
+      y: pinWarp.pins[1]!.y + 25,
+    });
+    const frame = resolvePinWarpEditorFrame({
+      pinWarp,
+      draft,
+      plainBounds: PLAIN_BOUNDS,
+      session: null,
+    });
+
+    expect(frame.previewing).toBe(false);
+    expect(frame.mesh).toBe(pinWarp.committed);
   });
 });

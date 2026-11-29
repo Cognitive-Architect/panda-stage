@@ -745,6 +745,10 @@ describe('pin-warp Canvas 2D renderer contract', () => {
       'src/renderer/features/canvas/CanvasStage.tsx',
       'utf8',
     );
+    const editSession = readFileSync(
+      'src/renderer/features/canvas/pinWarpEditSession.ts',
+      'utf8',
+    );
     const drawModule = readFileSync(
       'src/renderer/stage/pinWarpCanvas.ts',
       'utf8',
@@ -764,7 +768,13 @@ describe('pin-warp Canvas 2D renderer contract', () => {
     // Editor canvas uses the same evaluated mesh for authoring (pins stay
     // visible at rest) and the same bounds helper (R3).
     expect(canvas).toContain('resolvePinWarpMesh');
-    expect(canvas).toContain('setPinWarpPin');
+    // #1479 G2: the pointer-up write validates the drag-session descriptor
+    // against the live shot/layer/frame and writes at the session's own time.
+    expect(canvas).toContain('commitPinWarpEditorSession');
+    expect(canvas).toContain('resolvePinWarpAuthoringTimeMs');
+    expect(editSession).toContain('setPinWarpPin');
+    expect(editSession).toContain('isPinWarpEditSessionCurrent');
+    expect(editSession).toContain('input.session.timeMs');
     expect(canvas).toContain('pinWarpEditing');
     expect(selectable).toContain('PinWarpEditorLayer');
     expect(selectable).toContain('resolvePinWarpDrawBounds');

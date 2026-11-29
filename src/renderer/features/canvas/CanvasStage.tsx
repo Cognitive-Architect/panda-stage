@@ -64,6 +64,7 @@ import {
   resolveRuntimeImageAsset,
   resolveCharacterArmAssemblyParts,
   resolveCharacterArmChains,
+  resolvePinWarpAuthoringTimeMs,
   resolveTimelineFrameTime,
   resolveCharacterActionRootPatch,
   buildCoverageMaskClips,
@@ -107,6 +108,7 @@ import {
 } from './LayerTransformer';
 import { ParentLayerTransformer } from './ParentLayerTransformer';
 import { SelectableLayer, type SelectableLayerPinWarp, type SelectableLayerPinWarpEditing } from './SelectableLayer';
+import { commitPinWarpEditorSession } from './pinWarpEditSession';
 import { resolvePinWarpMesh } from '../../stage/pinWarpCanvas';
 import { StageLayerSpace } from '../../stage/StageLayerSpace';
 import { CoverageMaskClipGroup } from '../../stage/coverageMaskClip';
@@ -1044,6 +1046,11 @@ export function CanvasStage({
     );
   }, [continuityMode, temporalCanvasModel, temporalContextKey]);
   const stageModel = temporalCanvasModel?.stageModel ?? null;
+  // #1479 G2: a pin drag is bound to this frame's authoring time, normalised
+  // with the same rule the Layer service applies on commit.
+  const pinWarpEditingTimeMs = shot
+    ? resolvePinWarpAuthoringTimeMs(timelineUi.currentTimeMs, shot.durationMs)
+    : null;
   // Author-level coverage masks are resolved once per frame; the same geometry
   // clips every target Layer and mirrors Preview/Export (#1454).
   const coverageMaskClips = useMemo<CoverageMaskClipMap>(() => {
@@ -1849,7 +1856,8 @@ export function CanvasStage({
                             : null;
                         const pinWarpEditing: SelectableLayerPinWarpEditing | null =
                           pinWarp && selectedLayerId === layer.id &&
-                          !displayCamera && !cameraTool && !pickingParent
+                          !displayCamera && !cameraTool && !pickingParent &&
+                          shot && pinWarpEditingTimeMs !== null
                             ? {
                                 enabled:
                                   !layer.locked &&
@@ -1868,22 +1876,27 @@ export function CanvasStage({
                                       ),
                                   ),
                                 ),
-                                onCommitPin: (pinIndex, point) => {
-                                  try {
-                                    layerStore.setPinWarpPin(
-                                      layer.id,
-                                      timelineUiStore.getSnapshot().currentTimeMs,
-                                      pinIndex,
-                                      point,
-                                    );
-                                    setInteractionStatus('控制点姿态已记录。');
-                                  } catch (error) {
+                                shotId: shot.id,
+                                timeMs: pinWarpEditingTimeMs,
+                                // One owned gesture = at most one write: the
+                                // session descriptor captured at drag start must
+                                // still match the live shot/layer/frame (#1479 G2).
+                                onCommitPin: (pinIndex, point, session) => {
+                                  const outcome = commitPinWarpEditorSession({
+                                    session,
+                                    pinIndex,
+                                    point,
+                                  });
+                                  if (outcome.status === 'stale') return;
+                                  if (outcome.status === 'failed') {
                                     setInteractionStatus(
-                                      error instanceof Error
-                                        ? error.message
+                                      outcome.error instanceof Error
+                                        ? outcome.error.message
                                         : '无法记录控制点姿态。',
                                     );
+                                    return;
                                   }
+                                  setInteractionStatus('控制点姿态已记录。');
                                 },
                               }
                             : null;

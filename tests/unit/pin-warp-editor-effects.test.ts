@@ -24,6 +24,7 @@ import { PinWarpEditorLayer } from '../../src/renderer/features/canvas/PinWarpEd
 import {
   createPinWarpEditorDraft,
   resolvePinWarpEditorFrame,
+  type PinWarpEditSessionDescriptor,
 } from '../../src/renderer/features/canvas/pinWarpEditorFrame';
 import { SelectableLayer } from '../../src/renderer/features/canvas/SelectableLayer';
 import { resolvePinWarpDrawBounds } from '../../src/renderer/stage/pinWarpCanvas';
@@ -87,6 +88,16 @@ vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
 const IMAGE_RECT = pinWarpRectForImage(400, 300)!;
 const MESH = { columns: 3, rows: 2 };
 const PLAIN_BOUNDS = { ...IMAGE_RECT };
+const LAYER_ID = 'pin-warp-layer';
+const SHOT_ID = 'shot-1';
+const TIME_MS = 500;
+/** The single session the component opens for the first `dragstart`. */
+const SESSION: PinWarpEditSessionDescriptor = {
+  sessionId: 1,
+  shotId: SHOT_ID,
+  layerId: LAYER_ID,
+  timeMs: TIME_MS,
+};
 const EFFECTS: LayerVisualEffects = {
   ...defaultLayerVisualEffects,
   blur: 3,
@@ -129,9 +140,16 @@ function renderLayer(
 ): RenderHandle {
   const props: ComponentProps<typeof PinWarpEditorLayer> = {
     canSelect: true,
-    editing: { enabled: true, pinRadius: 8, onCommitPin: vi.fn() },
+    editing: {
+      enabled: true,
+      pinRadius: 8,
+      shotId: SHOT_ID,
+      timeMs: TIME_MS,
+      onCommitPin: vi.fn(),
+    },
     effects: EFFECTS,
     image: {} as HTMLImageElement,
+    layerId: LAYER_ID,
     onSelect: vi.fn(),
     pinWarp: pinWarpFixture(),
     plainBounds: PLAIN_BOUNDS,
@@ -187,6 +205,11 @@ function dragPinTo(
   pinIndex: number,
   point: PinWarpPoint,
 ): void {
+  // A real gesture always opens a session through `dragstart` first (#1479 G2).
+  const onDragStart = propsOf(pinNodes(container)[pinIndex]!).onDragStart as (
+    event: unknown,
+  ) => void;
+  act(() => onDragStart({ cancelBubble: false, target: pointTarget(point) }));
   const onDragMove = propsOf(pinNodes(container)[pinIndex]!).onDragMove as (
     event: unknown,
   ) => void;
@@ -244,17 +267,31 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
     const pin = pinWarp.pins[1]!;
     const first = { x: pin.x + 30, y: pin.y + 24 };
     const second = { x: pin.x - 44, y: pin.y + 70 };
-    const firstDraft = createPinWarpEditorDraft(null, pinWarp, 1, first);
+    const firstDraft = createPinWarpEditorDraft(
+      null,
+      SESSION.sessionId,
+      pinWarp,
+      1,
+      first,
+    );
     const firstFrame = resolvePinWarpEditorFrame({
       pinWarp,
       draft: firstDraft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
-    const secondDraft = createPinWarpEditorDraft(firstDraft, pinWarp, 1, second);
+    const secondDraft = createPinWarpEditorDraft(
+      firstDraft,
+      SESSION.sessionId,
+      pinWarp,
+      1,
+      second,
+    );
     const secondFrame = resolvePinWarpEditorFrame({
       pinWarp,
       draft: secondDraft,
       plainBounds: PLAIN_BOUNDS,
+      session: SESSION,
     });
 
     dragPinTo(container, 1, first);
@@ -281,7 +318,13 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
     );
     const { container } = renderLayer({
       pinWarp,
-      editing: { enabled: true, pinRadius: 8, onCommitPin },
+      editing: {
+        enabled: true,
+        pinRadius: 8,
+        shotId: SHOT_ID,
+        timeMs: TIME_MS,
+        onCommitPin,
+      },
     });
     const pin = pinWarp.pins[1]!;
     const dragPoint = { x: pin.x + 18, y: pin.y + 28 };
@@ -294,7 +337,12 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
 
     endDragPin(container, 1, dragPoint);
     expect(onCommitPin).toHaveBeenCalledTimes(1);
-    expect(onCommitPin).toHaveBeenCalledWith(1, dragPoint);
+    expect(onCommitPin.mock.calls[0]!.slice(0, 2)).toEqual([1, dragPoint]);
+    expect(onCommitPin.mock.calls[0]![2]).toMatchObject({
+      shotId: SHOT_ID,
+      layerId: LAYER_ID,
+      timeMs: TIME_MS,
+    });
     // The local draft is dropped even when the parent writes later, so the
     // effect returns to the formal (committed) pose immediately.
     expect(cacheCalls[cacheCalls.length - 1]!.bounds).toEqual(committedBounds);
@@ -310,7 +358,13 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
     );
     const { container } = renderLayer({
       pinWarp,
-      editing: { enabled: true, pinRadius: 8, onCommitPin },
+      editing: {
+        enabled: true,
+        pinRadius: 8,
+        shotId: SHOT_ID,
+        timeMs: TIME_MS,
+        onCommitPin,
+      },
     });
     const pin = pinWarp.pins[1]!;
 
@@ -320,7 +374,10 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
     endDragPin(container, 1, { x: pin.x, y: pin.y });
 
     expect(onCommitPin).toHaveBeenCalledTimes(1);
-    expect(onCommitPin).toHaveBeenCalledWith(1, { x: pin.x, y: pin.y });
+    expect(onCommitPin.mock.calls[0]!.slice(0, 2)).toEqual([
+      1,
+      { x: pin.x, y: pin.y },
+    ]);
     expect(cacheCalls[cacheCalls.length - 1]!.bounds).toEqual(committedBounds);
   });
 
@@ -356,6 +413,7 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
       editing: null,
       effects: EFFECTS,
       image: {} as HTMLImageElement,
+      layerId: LAYER_ID,
       onSelect: vi.fn(),
       pinWarp,
       plainBounds: PLAIN_BOUNDS,
@@ -371,6 +429,8 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
           editing: {
             enabled: true,
             pinRadius: 8,
+            shotId: SHOT_ID,
+            timeMs: TIME_MS,
             onCommitPin: vi.fn(),
           },
         }),
@@ -444,7 +504,13 @@ function selectableLayerProps(input: {
     onSelect: vi.fn(),
     pinWarp: input.pinWarp ?? null,
     pinWarpEditing: input.pinWarp
-      ? { enabled: true, pinRadius: 8, onCommitPin: vi.fn() }
+      ? {
+          enabled: true,
+          pinRadius: 8,
+          shotId: SHOT_ID,
+          timeMs: TIME_MS,
+          onCommitPin: vi.fn(),
+        }
       : null,
     render: stageLayer.render as StageLayerRenderInstruction,
     selected: true,

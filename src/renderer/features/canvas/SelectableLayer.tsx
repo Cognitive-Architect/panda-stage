@@ -26,6 +26,7 @@ import {
 } from '../../../domain';
 import type { StageLayerRenderInstruction } from '../../../shared/stage/layer-render-contract';
 import { PinWarpEditorLayer } from './PinWarpEditorLayer';
+import type { PinWarpEditSessionDescriptor } from './pinWarpEditorFrame';
 import type {
   PositionAuthoringCommitResult,
   PositionAuthoringSessionHandle,
@@ -76,7 +77,16 @@ export interface SelectableLayerPinWarp {
 export interface SelectableLayerPinWarpEditing {
   readonly enabled: boolean;
   readonly pinRadius: number;
-  readonly onCommitPin: (pinIndex: number, point: PinWarpPoint) => void;
+  /** Shot/time ownership a pin drag is bound to (#1479 G2). */
+  readonly shotId: string;
+  /** Frame-normalised authoring time the pin drag is bound to (#1479 G2). */
+  readonly timeMs: number;
+  /** The single write of an owned gesture; the session identifies its frame. */
+  readonly onCommitPin: (
+    pinIndex: number,
+    point: PinWarpPoint,
+    session: PinWarpEditSessionDescriptor,
+  ) => void;
 }
 
 export interface SelectableLayerProps {
@@ -343,6 +353,7 @@ export function SelectableLayer({
           effects={effects ?? null}
           image={partImage}
           key={part.partId}
+          layerId={layer.id}
           onSelect={select}
           pinWarp={pinWarp}
           plainBounds={plainVisualBounds}
