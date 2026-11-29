@@ -87,7 +87,7 @@ describe('P3 schema and frozen v45 migration', () => {
     ).toBe(true);
   });
 
-  it('retains v46 camera and layers when migrating to v47 and freezes the v46 effect shape (#1386)', () => {
+  it('retains v46 camera and layers when migrating to the current schema and freezes the v46 effect shape (#1386)', () => {
     const { project, animLayerId } = makeAnimationProject();
     const shot = project.shots[0]!;
     const legacy = ProjectV46Schema.parse({
@@ -98,7 +98,7 @@ describe('P3 schema and frozen v45 migration', () => {
     });
     expect(detectSchemaVersion(legacy)).toBe(46);
     const migrated = migrateProject(legacy);
-    expect(migrated).toEqual({ ...legacy, schemaVersion: 47 });
+    expect(migrated).toEqual({ ...legacy, schemaVersion: PROJECT_SCHEMA_VERSION });
     expect(ProjectDocumentSchema.safeParse({
       projectRoot: 'D:/effects.pandastage', projectFilePath: 'D:/effects.pandastage/project.json',
       project: migrated, migrated: true, sourceVersion: 46,

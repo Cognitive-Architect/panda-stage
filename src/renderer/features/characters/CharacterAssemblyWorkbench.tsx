@@ -1586,17 +1586,25 @@ function AdaptivePartsAssemblyWorkbench({
       return;
     }
     const refs = scanAdaptivePartReferences(project, session.characterId, partId);
-    if (refs.layerCount > 0 || refs.animatedLayerCount > 0) {
-      const scope = refs.keyframeCount > 0
-        ? `此零件当前被 ${refs.shotCount} 个镜头使用，并包含 ${refs.keyframeCount} 个关键帧。`
-        : `此零件当前被 ${refs.shotCount} 个镜头使用。`;
+    if (
+      refs.layerCount > 0 ||
+      refs.animatedLayerCount > 0 ||
+      refs.templateCount > 0
+    ) {
+      const uses: string[] = [];
+      if (refs.layerCount > 0) uses.push(`${refs.shotCount} 个镜头`);
+      if (refs.templateCount > 0) uses.push(`${refs.templateCount} 个镜头模板`);
+      const totalKeyframes = refs.keyframeCount + refs.templateKeyframeCount;
+      const scope = totalKeyframes > 0
+        ? `此零件当前被 ${uses.join('、')}使用，并包含 ${totalKeyframes} 个关键帧。`
+        : `此零件当前被 ${uses.join('、')}使用。`;
       const faceImpact = current.faceBinding?.targetPartId === partId &&
         hasCharacterFaceTimelineEvents(project, session.characterId)
         ? '脸位也会解除，已有表情和嘴型事件将暂停播放，重新绑定后恢复。'
         : '';
       if (
         !window.confirm(
-          `${scope}从角色移除后，应用更改将同步清理相关动画轨道，不会删除源素材。${faceImpact}确认移除？`,
+          `${scope}从角色移除后，应用更改将同步清理相关动画轨道与部件挂接，不会删除源素材。${faceImpact}确认移除？`,
         )
       ) {
         return;

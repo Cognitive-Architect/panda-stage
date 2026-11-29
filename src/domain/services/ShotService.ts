@@ -4,6 +4,7 @@ import {
   type Shot,
   type ShotCameraAutoFraming,
   type TimelineEvent,
+  type ShotTemplateSnapshot,
 } from '../models';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { remapLayerMotionOwner } from '../layer-animation';
@@ -20,7 +21,9 @@ export type ShotServiceErrorCode =
   | 'INVALID_SHOT_DURATION'
   | 'SHOT_CONTENT_OUT_OF_RANGE'
   | 'INVALID_SHOT_ORDER'
-  | 'ID_GENERATION_FAILED';
+  | 'ID_GENERATION_FAILED'
+  | 'SHOT_TEMPLATE_NOT_FOUND'
+  | 'DUPLICATE_SHOT_TEMPLATE_NAME';
 
 export class ShotServiceError extends Error {
   constructor(
@@ -47,39 +50,554 @@ export type ShotDuplicateMode = 'full' | 'structure-only';
 /**
  * Options for `ShotService.duplicate`.
  *
- * WF-06 first vertical slice policy (Issue #1416):
- * - No new persisted schema is introduced; named/persistent shot templates are
- *   deferred to a later slice unless explicitly authorized.
- * - In `'structure-only'` mode, non-dialogue audio (BGM/SFX) is excluded by
- *   default (`includeNonDialogueAudio = false`) and can be explicitly retained.
+ * WF-06 policy (Issue #1416):
+ * - `'structure-only'` keeps staging, camera, parenting, depth, visual effects,
+ *   and independent actions while excluding dialogues, dialogue-bound audio and
+ *   generated mouth poses.
+ * - Non-dialogue audio (BGM/SFX) is excluded by default
+ *   (`includeNonDialogueAudio = false`) and can be explicitly retained.
  */
 export interface DuplicateShotOptions {
   mode?: ShotDuplicateMode;
   includeNonDialogueAudio?: boolean;
 }
 
+export interface SaveShotTemplateInput {
+  name: string;
+  includeNonDialogueAudio?: boolean;
+}
+
+export interface CreateShotFromTemplateInput {
+  name?: string;
+  durationMs?: number;
+}
+
+/**
+ * The Shot content a named template snapshot or a duplicate carries.
+ * Structure-only content has no dialogues; a full duplicate keeps them.
+ */
+interface ShotContent {
+  durationMs: number;
+  defaultSubtitleStyleId: string;
+  layers: Shot['layers'];
+  backgroundLayerId: string | null;
+  audioClips: Shot['audioClips'];
+  dialogues: Shot['dialogues'];
+  timelineEvents: Shot['timelineEvents'];
+  camera?: Shot['camera'];
+}
+
 function normalizedName(name: string): string {
   return name.trim().toLocaleLowerCase();
 }
 
-function maximumContentEndMs(shot: Shot): number {
+function maximumContentEndMs(
+  content: Pick<
+    Shot,
+    'audioClips' | 'dialogues' | 'timelineEvents' | 'layers' | 'camera'
+  >,
+): number {
   return Math.max(
     0,
-    ...shot.audioClips.map((clip) => clip.endMs),
-    ...shot.dialogues.map((dialogue) => dialogue.endMs),
-    ...shot.timelineEvents.map((event) => event.endMs),
-    ...shot.layers.flatMap((layer) => layer.layerMotionTracks?.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
-    ...shot.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
-    ...shot.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
+    ...content.audioClips.map((clip) => clip.endMs),
+    ...content.dialogues.map((dialogue) => dialogue.endMs),
+    ...content.timelineEvents.map((event) => event.endMs),
+    ...content.layers.flatMap((layer) => layer.layerMotionTracks?.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
+    ...content.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
+    ...content.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
     // #1471 R4: an authored pin-warp pose is content too. Shortening past the
     // last pose must use the same content-end rule instead of accepting a
     // duration that every later pin write is then rejected against.
-    ...shot.layers.flatMap(
+    ...content.layers.flatMap(
       (layer) => layer.pinWarp?.poses.map((pose) => pose.timeMs) ?? [],
     ),
-    shot.camera?.keys.at(-1)?.timeMs ?? 0,
-    ...(shot.camera?.overrides?.map((override) => override.endMs) ?? []),
+    content.camera?.keys.at(-1)?.timeMs ?? 0,
+    ...(content.camera?.overrides?.map((override) => override.endMs) ?? []),
   );
+}
+
+/**
+ * Applies the WF-06 retention policy to one Shot without changing identity.
+ * Structure-only content always drops dialogues; its non-dialogue audio and
+ * generated/dialogue-bound mouth poses follow the explicit options.
+ */
+function retainShotContent(
+  source: Shot,
+  mode: ShotDuplicateMode,
+  includeNonDialogueAudio: boolean,
+): ShotContent {
+  const structureOnly = mode === 'structure-only';
+  const retainedDialogues = structureOnly ? [] : source.dialogues;
+  const removedDialogueAudioClipIds = structureOnly
+    ? new Set(
+        source.dialogues
+          .map((dialogue) => dialogue.audioClipId)
+          .filter((id): id is string => id !== undefined),
+      )
+    : new Set<string>();
+  const retainedAudioClips = structureOnly
+    ? includeNonDialogueAudio
+      ? source.audioClips.filter(
+          (clip) =>
+            clip.role !== 'dialogue' &&
+            !removedDialogueAudioClipIds.has(clip.id),
+        )
+      : []
+    : source.audioClips;
+  const retainedTimelineEvents = structureOnly
+    ? source.timelineEvents.filter(
+        (event) =>
+          !(
+            event.type === 'mouth-pose' &&
+            (event.origin === 'generated' || event.dialogueId !== undefined)
+          ),
+      )
+    : source.timelineEvents;
+
+  return {
+    durationMs: source.durationMs,
+    defaultSubtitleStyleId: source.defaultSubtitleStyleId,
+    layers: source.layers,
+    backgroundLayerId: source.backgroundLayerId,
+    audioClips: retainedAudioClips,
+    dialogues: retainedDialogues,
+    timelineEvents: retainedTimelineEvents,
+    ...(source.camera !== undefined ? { camera: source.camera } : {}),
+  };
+}
+
+/**
+ * Deep-clones retained Shot content with fresh instance identities. Layer
+ * parenting, parent keys, camera overrides, motion owners, and character-action
+ * time links are remapped to the new IDs; unknown internal references degrade to
+ * their safe form instead of leaking the old identity.
+ */
+function cloneShotContent(
+  content: ShotContent,
+  allocateId: () => string,
+): ShotContent {
+  const layerIds = new Map(
+    content.layers.map((layer) => [layer.id, allocateId()]),
+  );
+  const audioClipIds = new Map(
+    content.audioClips.map((clip) => [clip.id, allocateId()]),
+  );
+  const dialogueIds = new Map(
+    content.dialogues.map((dialogue) => [dialogue.id, allocateId()]),
+  );
+  const eventIds = new Map(
+    content.timelineEvents.map((event) => [event.id, allocateId()]),
+  );
+  const cameraOverrideIds = new Map(
+    (content.camera?.overrides ?? []).map((override) => [
+      override.id,
+      allocateId(),
+    ]),
+  );
+
+  const retainedCharacterLayerIds = new Set(
+    content.layers
+      .filter((layer) => layer.source.kind === 'character')
+      .map((layer) => layer.id),
+  );
+  const retainedCharacterActionEventOwners = new Map<string, string>();
+  for (const event of content.timelineEvents) {
+    if (event.type === 'character-action') {
+      retainedCharacterActionEventOwners.set(event.id, event.layerId);
+    }
+  }
+
+  const camera = content.camera
+    ? (() => {
+        const clonedCamera = structuredClone(content.camera);
+        if (clonedCamera.overrides) {
+          clonedCamera.overrides = clonedCamera.overrides.map((override) => ({
+            ...override,
+            id: cameraOverrideIds.get(override.id)!,
+          }));
+        }
+        return clonedCamera;
+      })()
+    : undefined;
+
+  return {
+    durationMs: content.durationMs,
+    defaultSubtitleStyleId: content.defaultSubtitleStyleId,
+    layers: content.layers.map((layer) => {
+      const cloned = structuredClone(layer);
+      const layerId = layerIds.get(layer.id)!;
+      if (cloned.parentLayerId !== undefined) {
+        const remappedParentId = layerIds.get(cloned.parentLayerId);
+        if (remappedParentId !== undefined) {
+          cloned.parentLayerId = remappedParentId;
+        } else {
+          delete cloned.parentLayerId;
+          delete cloned.parentAttachment;
+          delete cloned.parentSpaceOffset;
+        }
+      }
+      if (cloned.parentKeys) {
+        cloned.parentKeys = cloned.parentKeys.map((key) => {
+          const remappedParentId = key.parentLayerId
+            ? (layerIds.get(key.parentLayerId) ?? null)
+            : null;
+          const nextKey = {
+            ...key,
+            parentLayerId: remappedParentId,
+          };
+          if (remappedParentId === null) {
+            delete nextKey.parentAttachment;
+          }
+          return nextKey;
+        });
+      }
+      if (cloned.animationTimeLink) {
+        const link = cloned.animationTimeLink;
+        const remappedSourceLayerId = layerIds.get(link.sourceLayerId);
+        const remappedEventId = eventIds.get(link.eventId);
+        const validTarget =
+          remappedSourceLayerId !== undefined &&
+          remappedEventId !== undefined &&
+          retainedCharacterLayerIds.has(link.sourceLayerId) &&
+          retainedCharacterActionEventOwners.get(link.eventId) ===
+            link.sourceLayerId;
+        if (validTarget) {
+          cloned.animationTimeLink = {
+            ...link,
+            sourceLayerId: remappedSourceLayerId,
+            eventId: remappedEventId,
+          };
+        } else {
+          delete cloned.animationTimeLink;
+        }
+      }
+      if (cloned.maskTargets) {
+        cloned.maskTargets = cloned.maskTargets
+          .map((id) => layerIds.get(id))
+          .filter((id): id is string => id !== undefined);
+      }
+      return {
+        ...cloned,
+        id: layerId,
+        ...remapLayerMotionOwner(cloned, layerId),
+      };
+    }),
+    backgroundLayerId:
+      content.backgroundLayerId === null
+        ? null
+        : (layerIds.get(content.backgroundLayerId) ?? null),
+    audioClips: content.audioClips.map((clip) => ({
+      ...structuredClone(clip),
+      id: audioClipIds.get(clip.id)!,
+    })),
+    dialogues: content.dialogues.map((dialogue) => ({
+      ...structuredClone(dialogue),
+      id: dialogueIds.get(dialogue.id)!,
+      audioClipId:
+        dialogue.audioClipId === undefined
+          ? undefined
+          : audioClipIds.get(dialogue.audioClipId),
+    })),
+    timelineEvents: content.timelineEvents.map((event) => {
+      const cloned = structuredClone(event);
+      return {
+        ...cloned,
+        id: eventIds.get(event.id)!,
+        layerId: layerIds.get(event.layerId)!,
+        ...(cloned.type === 'mouth-pose' && cloned.dialogueId
+          ? { dialogueId: dialogueIds.get(cloned.dialogueId)! }
+          : {}),
+      };
+    }),
+    ...(camera !== undefined ? { camera } : {}),
+  };
+}
+
+/**
+ * Definition-level ID remap used when a template snapshot comes from another
+ * project. Instance identities are still allocated by the instantiator; this
+ * mapping only rewrites references to project definitions/media.
+ */
+export interface ShotTemplateDefinitionRemap {
+  assetId: (sourceId: string) => string;
+  animationId: (sourceId: string) => string;
+  characterId: (sourceId: string) => string;
+  expressionId: (characterSourceId: string, expressionSourceId: string) => string;
+  actionId: (characterSourceId: string, actionSourceId: string) => string;
+  partId: (characterSourceId: string, partSourceId: string) => string;
+  poseId: (characterSourceId: string, poseSourceId: string) => string;
+  subtitleStyleId: (sourceId: string) => string;
+}
+
+type ShotLayer = Shot['layers'][number];
+type ParentAttachmentTarget = NonNullable<ShotLayer['parentAttachment']>['target'];
+type ParentKey = NonNullable<ShotLayer['parentKeys']>[number];
+
+function remapAttachmentTargetDefinition(
+  target: ParentAttachmentTarget,
+  parentCharacterSourceId: string | undefined,
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): ParentAttachmentTarget {
+  if (
+    target.kind !== 'character-part' ||
+    parentCharacterSourceId === undefined ||
+    !remap.partId
+  ) {
+    return target;
+  }
+  return {
+    kind: 'character-part',
+    partId: remap.partId(parentCharacterSourceId, target.partId),
+  };
+}
+
+/**
+ * Rewrites definition-level references inside an Animation Core clip:
+ * v1 part bases/tracks and frozen visual sources, v2 layer bases' definition
+ * id, and v3 `part:` node identities. Keys, interpolation, matrices, and pivots
+ * are preserved.
+ */
+function remapClipDefinition(
+  clip: NonNullable<ShotLayer['animationClip']>,
+  ownerCharacterSourceId: string | undefined,
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): NonNullable<ShotLayer['animationClip']> {
+  const remapPart = (partId: string): string =>
+    ownerCharacterSourceId !== undefined && remap.partId
+      ? remap.partId(ownerCharacterSourceId, partId)
+      : partId;
+  switch (clip.version) {
+    case 1: {
+      if (ownerCharacterSourceId === undefined) return clip;
+      return {
+        ...clip,
+        targetBases: clip.targetBases.map((basis) => ({
+          ...basis,
+          target: { ...basis.target, partId: remapPart(basis.target.partId) },
+          visualSource:
+            basis.visualSource.kind === 'image'
+              ? remap.assetId
+                ? {
+                    ...basis.visualSource,
+                    assetId: remap.assetId(basis.visualSource.assetId),
+                  }
+                : basis.visualSource
+              : remap.animationId
+                ? {
+                    ...basis.visualSource,
+                    animationId: remap.animationId(
+                      basis.visualSource.animationId,
+                    ),
+                  }
+                : basis.visualSource,
+        })),
+        tracks: clip.tracks.map((track) => ({
+          ...track,
+          target: track.target.kind === 'character-part'
+            ? { ...track.target, partId: remapPart(track.target.partId) }
+            : track.target,
+        })),
+      };
+    }
+    case 2:
+      return remap.animationId
+        ? {
+            ...clip,
+            targetBases: clip.targetBases.map((basis) => ({
+              ...basis,
+              animationId: remap.animationId!(basis.animationId),
+            })),
+          }
+        : clip;
+    case 3: {
+      if (ownerCharacterSourceId === undefined || !remap.partId) return clip;
+      const remapNodeId = (nodeId: string): string =>
+        nodeId.startsWith('part:')
+          ? `part:${remapPart(nodeId.slice('part:'.length))}`
+          : nodeId;
+      const targetBases = clip.targetBases.map((basis) => ({
+        ...basis,
+        target: {
+          ...basis.target,
+          nodeId: remapNodeId(basis.target.nodeId) as typeof basis.target.nodeId,
+        },
+      })) as unknown as typeof clip.targetBases;
+      const tracks = clip.tracks.map((track) => ({
+        ...track,
+        target: {
+          ...track.target,
+          nodeId: remapNodeId(track.target.nodeId) as typeof track.target.nodeId,
+        },
+      })) as unknown as typeof clip.tracks;
+      return { ...clip, targetBases, tracks };
+    }
+  }
+}
+
+function remapShotLayerSourceDefinition(
+  source: Shot['layers'][number]['source'],
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): Shot['layers'][number]['source'] {
+  switch (source.kind) {
+    case 'asset':
+      return remap.assetId
+        ? { ...source, assetId: remap.assetId(source.assetId) }
+        : source;
+    case 'video':
+      if (!remap.assetId) return source;
+      return {
+        ...source,
+        assetId: remap.assetId(source.assetId),
+        ...(source.audioAssetId !== undefined
+          ? { audioAssetId: remap.assetId(source.audioAssetId) }
+          : {}),
+      };
+    case 'animation':
+      return remap.animationId
+        ? { ...source, animationId: remap.animationId(source.animationId) }
+        : source;
+    case 'character': {
+      if (!remap.characterId && !remap.expressionId) return source;
+      const characterId = remap.characterId
+        ? remap.characterId(source.characterId)
+        : source.characterId;
+      const expressionId =
+        source.expressionId !== undefined && remap.expressionId
+          ? remap.expressionId(source.characterId, source.expressionId)
+          : source.expressionId;
+      return {
+        ...source,
+        characterId,
+        ...(expressionId !== undefined ? { expressionId } : {}),
+      };
+    }
+    case 'control':
+      return source;
+  }
+}
+
+/**
+ * Builds an independent Shot from a template snapshot. Unlike
+ * `createShotFromTemplate`, the snapshot may come from another project, so an
+ * optional definition remap rewrites character/expression/action/animation/
+ * asset/subtitle-style references before fresh instance identities are
+ * allocated.
+ */
+export function buildShotFromTemplateSnapshot(
+  snapshot: ShotTemplateSnapshot,
+  options: {
+    allocateId: () => string;
+    name: string;
+    durationMs?: number;
+    remap?: Partial<ShotTemplateDefinitionRemap>;
+  },
+): Shot {
+  const remap = options.remap ?? {};
+  const snapshotLayerById = new Map(
+    snapshot.layers.map((layer) => [layer.id, layer]),
+  );
+  const layerCharacterSource = new Map<string, string>();
+  for (const layer of snapshot.layers) {
+    if (layer.source.kind === 'character') {
+      layerCharacterSource.set(layer.id, layer.source.characterId);
+    }
+  }
+  const parentCharacterSourceId = (
+    parentLayerId: string | null | undefined,
+  ): string | undefined => {
+    if (!parentLayerId) return undefined;
+    const parent = snapshotLayerById.get(parentLayerId);
+    return parent?.source.kind === 'character'
+      ? parent.source.characterId
+      : undefined;
+  };
+  const content: ShotContent = {
+    durationMs: options.durationMs ?? snapshot.durationMs,
+    defaultSubtitleStyleId: remap.subtitleStyleId
+      ? remap.subtitleStyleId(snapshot.defaultSubtitleStyleId)
+      : snapshot.defaultSubtitleStyleId,
+    layers: snapshot.layers.map((layer) => {
+      const characterSourceId =
+        layer.source.kind === 'character'
+          ? layer.source.characterId
+          : undefined;
+      const parentAttachment = layer.parentAttachment
+        ? {
+            ...layer.parentAttachment,
+            target: remapAttachmentTargetDefinition(
+              layer.parentAttachment.target,
+              parentCharacterSourceId(layer.parentLayerId),
+              remap,
+            ),
+          }
+        : undefined;
+      const parentKeys = layer.parentKeys?.map((key: ParentKey) => ({
+        ...key,
+        ...(key.parentAttachment
+          ? {
+              parentAttachment: {
+                ...key.parentAttachment,
+                target: remapAttachmentTargetDefinition(
+                  key.parentAttachment.target,
+                  parentCharacterSourceId(key.parentLayerId),
+                  remap,
+                ),
+              },
+            }
+          : {}),
+      }));
+      const animationClip = layer.animationClip
+        ? remapClipDefinition(layer.animationClip, characterSourceId, remap)
+        : undefined;
+      return {
+        ...layer,
+        source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(parentAttachment ? { parentAttachment } : {}),
+        ...(parentKeys ? { parentKeys } : {}),
+        ...(animationClip ? { animationClip } : {}),
+      };
+    }),
+    backgroundLayerId: snapshot.backgroundLayerId,
+    audioClips: snapshot.audioClips.map((clip) =>
+      remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip,
+    ),
+    dialogues: [],
+    timelineEvents: snapshot.timelineEvents.map((event) => {
+      const characterSourceId = layerCharacterSource.get(event.layerId);
+      if (event.type === 'expression' && remap.expressionId && characterSourceId) {
+        return {
+          ...event,
+          expressionId: remap.expressionId(characterSourceId, event.expressionId),
+        };
+      }
+      if (event.type === 'character-action' && remap.actionId && characterSourceId) {
+        return {
+          ...event,
+          actionId: remap.actionId(characterSourceId, event.actionId),
+        };
+      }
+      if (
+        (event.type === 'graphic-frame' || event.type === 'graphic-playback') &&
+        remap.animationId
+      ) {
+        return { ...event, animationId: remap.animationId(event.animationId) };
+      }
+      if (event.type === 'mouth-pose' && remap.poseId && characterSourceId) {
+        return {
+          ...event,
+          poseId: remap.poseId(characterSourceId, event.poseId),
+        };
+      }
+      return event;
+    }),
+    ...(snapshot.camera !== undefined ? { camera: snapshot.camera } : {}),
+  };
+  const cloned = cloneShotContent(content, options.allocateId);
+  return {
+    id: options.allocateId(),
+    name: options.name,
+    ...cloned,
+  };
 }
 
 export class ShotService {
@@ -127,187 +645,127 @@ export class ShotService {
     const sourceIndex = this.shotIndex(project, shotId);
     const source = project.shots[sourceIndex]!;
     const usedIds = this.projectIds(project);
-
-    const retainedLayers = source.layers;
-    const retainedDialogues = mode === 'full' ? source.dialogues : [];
-    const removedDialogueAudioClipIds =
-      mode === 'structure-only'
-        ? new Set(
-            source.dialogues
-              .map((dialogue) => dialogue.audioClipId)
-              .filter((id): id is string => id !== undefined),
-          )
-        : new Set<string>();
-    const retainedAudioClips =
-      mode === 'full'
-        ? source.audioClips
-        : includeNonDialogueAudio
-          ? source.audioClips.filter(
-              (clip) =>
-                clip.role !== 'dialogue' &&
-                !removedDialogueAudioClipIds.has(clip.id),
-            )
-          : [];
-    const retainedTimelineEvents =
-      mode === 'full'
-        ? source.timelineEvents
-        : source.timelineEvents.filter(
-            (event) =>
-              !(
-                event.type === 'mouth-pose' &&
-                (event.origin === 'generated' || event.dialogueId !== undefined)
-              ),
-          );
-
-    const layerIds = new Map(
-      retainedLayers.map((layer) => [layer.id, this.nextUniqueId(usedIds)]),
+    const content = cloneShotContent(
+      retainShotContent(source, mode, includeNonDialogueAudio),
+      () => this.nextUniqueId(usedIds),
     );
-    const audioClipIds = new Map(
-      retainedAudioClips.map((clip) => [clip.id, this.nextUniqueId(usedIds)]),
-    );
-    const dialogueIds = new Map(
-      retainedDialogues.map((dialogue) => [
-        dialogue.id,
-        this.nextUniqueId(usedIds),
-      ]),
-    );
-    const eventIds = new Map(
-      retainedTimelineEvents.map((event) => [
-        event.id,
-        this.nextUniqueId(usedIds),
-      ]),
-    );
-    const cameraOverrideIds = new Map(
-      (source.camera?.overrides ?? []).map((override) => [
-        override.id,
-        this.nextUniqueId(usedIds),
-      ]),
-    );
-
-    const retainedCharacterLayerIds = new Set(
-      retainedLayers
-        .filter((layer) => layer.source.kind === 'character')
-        .map((layer) => layer.id),
-    );
-    const retainedCharacterActionEventOwners = new Map<string, string>();
-    for (const event of retainedTimelineEvents) {
-      if (event.type === 'character-action') {
-        retainedCharacterActionEventOwners.set(event.id, event.layerId);
-      }
-    }
-
-    const camera = source.camera
-      ? (() => {
-          const clonedCamera = structuredClone(source.camera);
-          if (clonedCamera.overrides) {
-            clonedCamera.overrides = clonedCamera.overrides.map((override) => ({
-              ...override,
-              id: cameraOverrideIds.get(override.id)!,
-            }));
-          }
-          return clonedCamera;
-        })()
-      : undefined;
-
     const duplicate: Shot = {
       id: this.nextUniqueId(usedIds),
       name: this.copyName(project, source.name, mode),
-      durationMs: source.durationMs,
-      defaultSubtitleStyleId: source.defaultSubtitleStyleId,
-      layers: retainedLayers.map((layer) => {
-        const cloned = structuredClone(layer);
-        const layerId = layerIds.get(layer.id)!;
-        if (cloned.parentLayerId !== undefined) {
-          const remappedParentId = layerIds.get(cloned.parentLayerId);
-          if (remappedParentId !== undefined) {
-            cloned.parentLayerId = remappedParentId;
-          } else {
-            delete cloned.parentLayerId;
-            delete cloned.parentAttachment;
-            delete cloned.parentSpaceOffset;
-          }
-        }
-        if (cloned.parentKeys) {
-          cloned.parentKeys = cloned.parentKeys.map((key) => {
-            const remappedParentId = key.parentLayerId
-              ? (layerIds.get(key.parentLayerId) ?? null)
-              : null;
-            const nextKey = {
-              ...key,
-              parentLayerId: remappedParentId,
-            };
-            if (remappedParentId === null) {
-              delete nextKey.parentAttachment;
-            }
-            return nextKey;
-          });
-        }
-        if (cloned.animationTimeLink) {
-          const link = cloned.animationTimeLink;
-          const remappedSourceLayerId = layerIds.get(link.sourceLayerId);
-          const remappedEventId = eventIds.get(link.eventId);
-          const validTarget =
-            remappedSourceLayerId !== undefined &&
-            remappedEventId !== undefined &&
-            retainedCharacterLayerIds.has(link.sourceLayerId) &&
-            retainedCharacterActionEventOwners.get(link.eventId) ===
-              link.sourceLayerId;
-          if (validTarget) {
-            cloned.animationTimeLink = {
-              ...link,
-              sourceLayerId: remappedSourceLayerId,
-              eventId: remappedEventId,
-            };
-          } else {
-            delete cloned.animationTimeLink;
-          }
-        }
-        if (cloned.maskTargets) {
-          // Duplicating a Shot regenerates its Layer ids; keep the authored
-          // coverage mask relationship inside the duplicated Shot.
-          cloned.maskTargets = cloned.maskTargets
-            .map((targetLayerId) => layerIds.get(targetLayerId))
-            .filter((targetLayerId): targetLayerId is string => targetLayerId !== undefined);
-        }
-        return {
-          ...cloned,
-          id: layerId,
-          ...remapLayerMotionOwner(cloned, layerId),
-        };
-      }),
-      backgroundLayerId:
-        source.backgroundLayerId === null
-          ? null
-          : (layerIds.get(source.backgroundLayerId) ?? null),
-      audioClips: retainedAudioClips.map((clip) => ({
-        ...structuredClone(clip),
-        id: audioClipIds.get(clip.id)!,
-      })),
-      dialogues: retainedDialogues.map((dialogue) => ({
-        ...structuredClone(dialogue),
-        id: dialogueIds.get(dialogue.id)!,
-        audioClipId:
-          dialogue.audioClipId === undefined
-            ? undefined
-            : audioClipIds.get(dialogue.audioClipId),
-      })),
-      timelineEvents: retainedTimelineEvents.map((event) => {
-        const cloned = structuredClone(event);
-        return {
-          ...cloned,
-          id: eventIds.get(event.id)!,
-          layerId: layerIds.get(event.layerId)!,
-          ...(cloned.type === 'mouth-pose' && cloned.dialogueId
-            ? { dialogueId: dialogueIds.get(cloned.dialogueId)! }
-            : {}),
-        };
-      }),
-      ...(camera !== undefined ? { camera } : {}),
+      ...content,
     };
     duplicate.timelineEvents = this.rebindDuplicatedCharacterActionEvents(project, duplicate);
     const shots = [...project.shots];
     shots.splice(sourceIndex + 1, 0, duplicate);
     return this.replaceShots(project, shots);
+  }
+
+  /**
+   * Saves one Shot as a named in-project template. The snapshot follows the
+   * structure-only retention policy and carries fresh instance identities, so
+   * later edits or removal of the source Shot never affect the template.
+   */
+  saveShotTemplate(
+    project: Project,
+    shotId: string,
+    input: SaveShotTemplateInput,
+  ): Project {
+    const source = project.shots[this.shotIndex(project, shotId)]!;
+    const includeNonDialogueAudio = Boolean(input.includeNonDialogueAudio);
+    const usedIds = this.projectIds(project);
+    const content = cloneShotContent(
+      retainShotContent(source, 'structure-only', includeNonDialogueAudio),
+      () => this.nextUniqueId(usedIds),
+    );
+    const timestamp = this.now().toISOString();
+    const template = {
+      id: this.nextUniqueId(usedIds),
+      name: this.validTemplateName(project, input.name),
+      createdAt: timestamp,
+      updatedAt: timestamp,
+      includeNonDialogueAudio,
+      snapshot: {
+        durationMs: content.durationMs,
+        defaultSubtitleStyleId: content.defaultSubtitleStyleId,
+        layers: content.layers,
+        backgroundLayerId: content.backgroundLayerId,
+        audioClips: content.audioClips,
+        timelineEvents: this.rebindDuplicatedCharacterActionEvents(project, content),
+        ...(content.camera !== undefined ? { camera: content.camera } : {}),
+      },
+    };
+    return this.replaceProject(project, {
+      shotTemplates: [...(project.shotTemplates ?? []), template],
+    });
+  }
+
+  /**
+   * Creates an independent Shot from a saved template. Every layer, event,
+   * audio clip, and camera override receives a new identity; project
+   * definitions remain shared by reference.
+   */
+  createShotFromTemplate(
+    project: Project,
+    templateId: string,
+    input: CreateShotFromTemplateInput = {},
+  ): Project {
+    const template = this.shotTemplate(project, templateId);
+    const usedIds = this.projectIds(project);
+    const snapshot = template.snapshot;
+    const durationMs =
+      input.durationMs === undefined
+        ? snapshot.durationMs
+        : this.validDuration(input.durationMs);
+    const contentEndMs = maximumContentEndMs({
+      ...snapshot,
+      dialogues: [],
+    });
+    if (durationMs < contentEndMs) {
+      throw new ShotServiceError(
+        'SHOT_CONTENT_OUT_OF_RANGE',
+        `模板内容延伸到 ${contentEndMs}ms，时长不能缩短到 ${durationMs}ms。`,
+      );
+    }
+    const requestedName = input.name?.trim() ?? '';
+    const name =
+      requestedName === ''
+        ? this.uniqueShotName(
+            project,
+            `${template.name} 镜头`.slice(0, 200),
+          )
+        : this.validName(project, requestedName);
+    const shot = buildShotFromTemplateSnapshot(snapshot, {
+      allocateId: () => this.nextUniqueId(usedIds),
+      name,
+      durationMs,
+    });
+    shot.timelineEvents = this.rebindDuplicatedCharacterActionEvents(project, shot);
+    return this.replaceShots(project, [...project.shots, shot]);
+  }
+
+  renameShotTemplate(
+    project: Project,
+    templateId: string,
+    rawName: string,
+  ): Project {
+    this.shotTemplate(project, templateId);
+    const name = this.validTemplateName(project, rawName, templateId);
+    return this.replaceProject(project, {
+      shotTemplates: (project.shotTemplates ?? []).map((template) =>
+        template.id === templateId
+          ? { ...template, name, updatedAt: this.now().toISOString() }
+          : template,
+      ),
+    });
+  }
+
+  deleteShotTemplate(project: Project, templateId: string): Project {
+    this.shotTemplate(project, templateId);
+    return this.replaceProject(project, {
+      shotTemplates: (project.shotTemplates ?? []).filter(
+        (template) => template.id !== templateId,
+      ),
+    });
   }
 
   rename(project: Project, shotId: string, rawName: string): Project {
@@ -409,6 +867,27 @@ export class ShotService {
     return name;
   }
 
+  private validTemplateName(
+    project: Project,
+    rawName: string,
+    ignoredTemplateId?: string,
+  ): string {
+    const name = rawName.trim();
+    if (
+      (project.shotTemplates ?? []).some(
+        (template) =>
+          template.id !== ignoredTemplateId &&
+          normalizedName(template.name) === normalizedName(name),
+      )
+    ) {
+      throw new ShotServiceError(
+        'DUPLICATE_SHOT_TEMPLATE_NAME',
+        `镜头模板“${name}”已存在，请使用不同名称。`,
+      );
+    }
+    return name;
+  }
+
   private validDuration(rawDurationMs: number): number {
     if (
       !Number.isFinite(rawDurationMs) ||
@@ -432,6 +911,22 @@ export class ShotService {
       );
     }
     return index;
+  }
+
+  private shotTemplate(
+    project: Project,
+    templateId: string,
+  ): NonNullable<Project['shotTemplates']>[number] {
+    const template = (project.shotTemplates ?? []).find(
+      (candidate) => candidate.id === templateId,
+    );
+    if (!template) {
+      throw new ShotServiceError(
+        'SHOT_TEMPLATE_NOT_FOUND',
+        `找不到镜头模板：${templateId}`,
+      );
+    }
+    return template;
   }
 
   private copyName(
@@ -464,7 +959,7 @@ export class ShotService {
    */
   private rebindDuplicatedCharacterActionEvents(
     project: Project,
-    shot: Shot,
+    shot: Pick<Shot, 'layers' | 'timelineEvents'>,
   ): TimelineEvent[] {
     if (!shot.timelineEvents.some((event) => event.type === 'character-action')) {
       return [...shot.timelineEvents];
@@ -482,6 +977,19 @@ export class ShotService {
       if (!action) return [];
       return action.id === event.actionId ? [event] : [{ ...event, actionId: action.id }];
     });
+  }
+
+  private uniqueShotName(project: Project, base: string): string {
+    const names = new Set(project.shots.map((shot) => normalizedName(shot.name)));
+    if (!names.has(normalizedName(base))) return base;
+    for (let suffix = 2; suffix < 10_000; suffix += 1) {
+      const candidate = `${base} ${suffix}`;
+      if (!names.has(normalizedName(candidate))) return candidate;
+    }
+    throw new ShotServiceError(
+      'DUPLICATE_SHOT_NAME',
+      `无法为镜头“${base}”生成唯一名称。`,
+    );
   }
 
   private projectIds(project: Project): Set<string> {
@@ -508,6 +1016,15 @@ export class ShotService {
       shot.timelineEvents.forEach((event) => ids.add(event.id));
       shot.camera?.overrides?.forEach((override) => ids.add(override.id));
     }
+    for (const template of project.shotTemplates ?? []) {
+      ids.add(template.id);
+      template.snapshot.layers.forEach((layer) => ids.add(layer.id));
+      template.snapshot.audioClips.forEach((clip) => ids.add(clip.id));
+      template.snapshot.timelineEvents.forEach((event) => ids.add(event.id));
+      template.snapshot.camera?.overrides?.forEach((override) =>
+        ids.add(override.id),
+      );
+    }
     return ids;
   }
 
@@ -526,9 +1043,16 @@ export class ShotService {
   }
 
   private replaceShots(project: Project, shots: Shot[]): Project {
+    return this.replaceProject(project, { shots });
+  }
+
+  private replaceProject(
+    project: Project,
+    patch: Partial<Pick<Project, 'shots' | 'shotTemplates'>>,
+  ): Project {
     return ProjectSchema.parse({
       ...project,
-      shots,
+      ...patch,
       updatedAt: this.now().toISOString(),
     });
   }

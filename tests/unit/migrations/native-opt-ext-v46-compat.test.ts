@@ -168,15 +168,15 @@ export function createExtendedV46ProjectFixture(): Record<string, unknown> {
   return JSON.parse(JSON.stringify(v46)) as Record<string, unknown>;
 }
 
-describe('P2-04 (#1402/#1403 + AN #1265 v47) v46 -> v47 compatibility fixtures & migration contract', () => {
-  it('migrates legacy v46 projects without autoFraming or offsetMs to v47 with exact defaults', () => {
+describe('P2-04 (#1402/#1403 + AN #1265) v46 -> current compatibility fixtures & migration contract', () => {
+  it('migrates legacy v46 projects without autoFraming or offsetMs to the current schema with exact defaults', () => {
     const rawV46 = createLegacyV46ProjectFixture();
     expect(detectSchemaVersion(rawV46)).toBe(46);
-    expect(PROJECT_SCHEMA_VERSION).toBe(47);
+    expect(PROJECT_SCHEMA_VERSION).toBe(48);
     expect(ProjectV46Schema.safeParse(rawV46).success).toBe(true);
 
     const migrated = migrateProject(rawV46);
-    expect(migrated.schemaVersion).toBe(47);
+    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
     expect(ProjectSchema.parse(migrated)).toEqual(migrated);
 
     const shot = migrated.shots[0]!;
@@ -196,14 +196,14 @@ describe('P2-04 (#1402/#1403 + AN #1265 v47) v46 -> v47 compatibility fixtures &
     });
   });
 
-  it('migrates extended v46 autoFraming + signed offsetMs to v47 alongside AN visualEffects, preserves across duplicate/save, and keeps frozen v45/v46 strict', () => {
+  it('migrates extended v46 autoFraming + signed offsetMs to the current schema alongside AN visualEffects, preserves across duplicate/save, and keeps frozen v45/v46 strict', () => {
     const rawExtendedV46 = createExtendedV46ProjectFixture();
     expect(detectSchemaVersion(rawExtendedV46)).toBe(46);
     expect(ProjectV46Schema.safeParse(rawExtendedV46).success).toBe(true);
 
     // v46 -> v47 migration preserves exact autoFraming (including 1/3) and signed offsetMs (+42, -200)
     const migrated = migrateProject(rawExtendedV46);
-    expect(migrated.schemaVersion).toBe(47);
+    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
     expect(
       ProjectDocumentSchema.safeParse({
         projectRoot: 'D:/p204-v46-to-v47.pandastage',

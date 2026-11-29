@@ -35,12 +35,25 @@ import {
   type BodyPlacement,
   type FacePlacement,
   type ImageAsset,
+  type Layer,
+  type LayerParentAttachment,
   type Project,
+  type Shot,
 } from '../models';
 import { computeAdaptiveFaceAnchorRect } from '../geometry/characterPartLayout';
 import { pruneCharacterVectorSkins } from '../character-vector-skin';
+import {
+  invertAffineMatrix,
+  multiplyAffineMatrices,
+  type AffineMatrix2D,
+} from '../../shared/affine-matrix';
+import { layerAttachmentWorldMatrix, layerPoseMatrix } from '../layer-parent-space';
+import {
+  buildLayerAttachmentTargetLookup,
+  resolveLayerAttachmentLocalMatrix,
+} from '../layer-attachment';
 import { NameSchema } from '../models/common';
-import { hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
+import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
 import { isTalkingAnimationPlaybackInRange } from '../selectors/animationSourceTimeline';
 import { resolveCharacterFaceSource } from '../selectors/characterFaceSource';
 import {
@@ -212,6 +225,12 @@ export interface AdaptivePartReferenceSummary {
   readonly layerCount: number;
   readonly animatedLayerCount: number;
   readonly keyframeCount: number;
+  /** Shot templates whose snapshot layers or attachments use the part. */
+  readonly templateCount: number;
+  readonly templateLayerCount: number;
+  readonly templateAnimatedLayerCount: number;
+  readonly templateKeyframeCount: number;
+  readonly templateAttachmentCount: number;
 }
 
 export function scanAdaptivePartReferences(
@@ -223,6 +242,11 @@ export function scanAdaptivePartReferences(
   let layerCount = 0;
   let animatedLayerCount = 0;
   let keyframeCount = 0;
+  let templateCount = 0;
+  let templateLayerCount = 0;
+  let templateAnimatedLayerCount = 0;
+  let templateKeyframeCount = 0;
+  let templateAttachmentCount = 0;
 
   for (const shot of project.shots) {
     let shotMatched = false;
@@ -248,7 +272,89 @@ export function scanAdaptivePartReferences(
     if (shotMatched) shotCount += 1;
   }
 
-  return { shotCount, layerCount, animatedLayerCount, keyframeCount };
+  const attachmentUsesPart = (
+    attachment: { target: { kind: string; partId?: string } } | undefined,
+  ): boolean =>
+    attachment?.target.kind === 'character-part' &&
+    attachment.target.partId === partId;
+  const attachmentBelongsToCharacter = (
+    layersById: ReadonlyMap<string, Pick<Layer, 'id' | 'source'>>,
+    parentLayerId: string | null | undefined,
+    attachment: { target: { kind: string; partId?: string } } | undefined,
+  ): boolean => {
+    if (!attachmentUsesPart(attachment)) return false;
+    const parent = parentLayerId ? layersById.get(parentLayerId) : undefined;
+    return (
+      parent?.source.kind === 'character' &&
+      parent.source.characterId === characterId
+    );
+  };
+
+  for (const template of project.shotTemplates ?? []) {
+    let templateMatched = false;
+    const layersById = new Map(
+      template.snapshot.layers.map((layer) => [layer.id, layer]),
+    );
+    for (const layer of template.snapshot.layers) {
+      let layerMatched = false;
+      let layerKeys = 0;
+      if (
+        layer.source.kind === 'character' &&
+        layer.source.characterId === characterId
+      ) {
+        layerMatched = true;
+        if (layer.animationClip?.version === 1) {
+          for (const track of layer.animationClip.tracks) {
+            if (track.target.kind === 'character-part' && track.target.partId === partId) {
+              layerKeys += track.keys.length;
+            }
+          }
+        }
+      }
+      if (
+        attachmentBelongsToCharacter(
+          layersById,
+          layer.parentLayerId,
+          layer.parentAttachment,
+        )
+      ) {
+        layerMatched = true;
+        templateAttachmentCount += 1;
+      }
+      for (const key of layer.parentKeys ?? []) {
+        if (
+          attachmentBelongsToCharacter(
+            layersById,
+            key.parentLayerId,
+            key.parentAttachment,
+          )
+        ) {
+          layerMatched = true;
+          templateAttachmentCount += 1;
+        }
+      }
+      if (!layerMatched) continue;
+      templateLayerCount += 1;
+      templateMatched = true;
+      if (layerKeys > 0) {
+        templateAnimatedLayerCount += 1;
+        templateKeyframeCount += layerKeys;
+      }
+    }
+    if (templateMatched) templateCount += 1;
+  }
+
+  return {
+    shotCount,
+    layerCount,
+    animatedLayerCount,
+    keyframeCount,
+    templateCount,
+    templateLayerCount,
+    templateAnimatedLayerCount,
+    templateKeyframeCount,
+    templateAttachmentCount,
+  };
 }
 
 export function removeAdaptivePartFromDefinition(
@@ -601,7 +707,178 @@ export class CharacterService {
       return { ...shot, layers };
     });
 
-    if (!shotsChanged) {
+    let templatesChanged = false;
+    const shotTemplates = project.shotTemplates?.map((template) => {
+      let templateChanged = false;
+      const templateLayersById = new Map(
+        template.snapshot.layers.map((layer) => [layer.id, layer]),
+      );
+      const templateShot: Shot = {
+        id: template.id,
+        name: template.name,
+        ...template.snapshot,
+        dialogues: [],
+      };
+      const evaluatedLayersAt = (timeMs: number) => {
+        try {
+          return evaluateShotAtTime(templateShot, timeMs, project).layers;
+        } catch {
+          return [];
+        }
+      };
+      const compensateRemovedAttachment = (
+        parentLayerId: string | null | undefined,
+        attachment: LayerParentAttachment,
+        offset: AffineMatrix2D | undefined,
+        timeMs: number,
+      ): AffineMatrix2D => {
+        const identity: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+        const fallbackOffset = multiplyAffineMatrices(
+          attachment.ownerLocalFallback,
+          offset ?? identity,
+        );
+        if (!parentLayerId) return fallbackOffset;
+        const owner = templateLayersById.get(parentLayerId);
+        const ownerEvaluated = evaluatedLayersAt(timeMs).find(
+          (layer) => layer.id === parentLayerId,
+        );
+        if (!owner || !ownerEvaluated) return fallbackOffset;
+        const targetLocal = resolveLayerAttachmentLocalMatrix(
+          project,
+          owner,
+          ownerEvaluated,
+          attachment.target,
+          () =>
+            buildLayerAttachmentTargetLookup(project, owner, ownerEvaluated),
+        );
+        // Convert from the old rendered attachment space into the ordinary
+        // parent Layer space. Their shared ancestor space cancels out.
+        // Baked actions can add their own placement even when the attachment
+        // uses its owner-local fallback.
+        const parentInverse = invertAffineMatrix(layerPoseMatrix(ownerEvaluated));
+        if (!parentInverse) return fallbackOffset;
+        const attachedSpace = layerAttachmentWorldMatrix(
+          ownerEvaluated,
+          targetLocal ?? attachment.ownerLocalFallback,
+          undefined,
+        );
+        const compensated = multiplyAffineMatrices(
+          parentInverse,
+          multiplyAffineMatrices(attachedSpace, offset ?? identity),
+        );
+        return Object.values(compensated).every(Number.isFinite)
+          ? compensated
+          : fallbackOffset;
+      };
+      const belongsToRemovedPart = (
+        parentLayerId: string | null | undefined,
+        attachment:
+          | { target: { kind: string; partId?: string } }
+          | undefined,
+      ): boolean => {
+        if (
+          attachment?.target.kind !== 'character-part' ||
+          attachment.target.partId === undefined ||
+          !removedPartIds.has(attachment.target.partId)
+        ) {
+          return false;
+        }
+        const parent = parentLayerId
+          ? templateLayersById.get(parentLayerId)
+          : undefined;
+        return (
+          parent?.source.kind === 'character' &&
+          parent.source.characterId === character.id
+        );
+      };
+      const layers = template.snapshot.layers.map((layer) => {
+        let nextLayer = layer;
+        if (
+          layer.source.kind === 'character' &&
+          layer.source.characterId === character.id &&
+          layer.animationClip?.version === 1
+        ) {
+          const clip = layer.animationClip;
+          const hasRemovedTarget =
+            clip.targetBases.some((basis) =>
+              removedPartIds.has(basis.target.partId),
+            ) ||
+            clip.tracks.some((track) =>
+              track.target.kind === 'character-part' && removedPartIds.has(track.target.partId),
+            );
+          if (hasRemovedTarget) {
+            const remainingBases = clip.targetBases
+              .filter((basis) => !removedPartIds.has(basis.target.partId))
+              .sort((left, right) => left.drawOrder - right.drawOrder)
+              .map((basis, drawOrder) => ({ ...basis, drawOrder }));
+            const remainingTracks = clip.tracks.filter(
+              (track) => !(track.target.kind === 'character-part' && removedPartIds.has(track.target.partId)),
+            );
+            nextLayer = {
+              ...nextLayer,
+              animationClip: CharacterPoseAnimationClipV0Schema.parse({
+                ...clip,
+                targetBases: remainingBases,
+                tracks: remainingTracks,
+              }),
+            };
+            templateChanged = true;
+          }
+        }
+        if (belongsToRemovedPart(nextLayer.parentLayerId, nextLayer.parentAttachment)) {
+          const attachment = nextLayer.parentAttachment!;
+          const compensated = compensateRemovedAttachment(
+            nextLayer.parentLayerId,
+            attachment,
+            nextLayer.parentSpaceOffset,
+            0,
+          );
+          const withoutAttachment = {
+            ...nextLayer,
+            parentSpaceOffset: compensated,
+          };
+          delete withoutAttachment.parentAttachment;
+          nextLayer = withoutAttachment;
+          templateChanged = true;
+        }
+        if (
+          nextLayer.parentKeys?.some((key) =>
+            belongsToRemovedPart(key.parentLayerId, key.parentAttachment),
+          )
+        ) {
+          nextLayer = {
+            ...nextLayer,
+            parentKeys: nextLayer.parentKeys!.map((key) => {
+              if (!belongsToRemovedPart(key.parentLayerId, key.parentAttachment)) {
+                return key;
+              }
+              const attachment = key.parentAttachment!;
+              const nextKey = {
+                ...key,
+                parentSpaceOffset: compensateRemovedAttachment(
+                  key.parentLayerId,
+                  attachment,
+                  key.parentSpaceOffset,
+                  key.timeMs,
+                ),
+              };
+              delete nextKey.parentAttachment;
+              return nextKey;
+            }),
+          };
+          templateChanged = true;
+        }
+        return nextLayer;
+      });
+      if (!templateChanged) return template;
+      templatesChanged = true;
+      return {
+        ...template,
+        snapshot: { ...template.snapshot, layers },
+      };
+    });
+
+    if (!shotsChanged && !templatesChanged) {
       return this.replaceCharacter(project, next);
     }
     return this.finish(project, {
@@ -609,7 +886,8 @@ export class CharacterService {
       characters: project.characters.map((candidate) =>
         candidate.id === next.id ? next : candidate,
       ),
-      shots,
+      ...(shotsChanged ? { shots } : {}),
+      ...(templatesChanged && shotTemplates ? { shotTemplates } : {}),
     });
   }
 

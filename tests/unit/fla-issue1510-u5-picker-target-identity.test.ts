@@ -287,6 +287,8 @@ describe('issue #1510 U5 native add draft target identity', () => {
 
     // The remaining empty layer is still a valid target for a new draft.
     clickTestId(container, 'native-content-picker-cancel');
+    const enterShared = container.querySelector<HTMLElement>('[data-testid="native-enter-shared-edit"]');
+    if (enterShared) act(() => enterShared.click());
     openEmptyTarget();
     clickTestId(container, 'native-content-picker-confirm');
     expect(layerNodeIds(fixture.animationId, 1)).toHaveLength(1);
