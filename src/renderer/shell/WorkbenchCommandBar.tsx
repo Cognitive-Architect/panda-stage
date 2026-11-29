@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode, type Ref } from 'react';
+import { useEffect, type ReactNode, type Ref } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2 } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
@@ -12,6 +12,7 @@ export type ProjectSaveState = 'saved' | 'dirty' | 'saving' | 'failed';
 
 interface WorkbenchCommandBarProps {
   windowMenu: ReactNode;
+  fileMenuTrigger?: Ref<HTMLButtonElement>;
   snapshot: EditorProjectSnapshot;
   shotId: string | null;
   busy: boolean;
@@ -23,10 +24,10 @@ interface WorkbenchCommandBarProps {
   saveState: ProjectSaveState;
   status: string;
   onShotChange(id: string): void;
-  onNew(opener: HTMLButtonElement | null): void;
+  onNew(): void;
   onOpen(): void;
   onSave(): void;
-  onClose(opener: HTMLButtonElement | null): void;
+  onClose(): void;
   onProjectCenter(): void;
   onFolder(): void;
   onImport(kind: 'files' | 'fla'): void;
@@ -64,12 +65,11 @@ function CommandMenu({ label, children, testId, triggerRef }: {
 }
 
 export function WorkbenchCommandBar({
-  windowMenu, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
+  windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, status, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
-  const fileMenuTrigger = useRef<HTMLButtonElement>(null);
   const blocked = busy || modalOpen || previewOpen;
   const navigationDisabled = blocked || navigationBlocked;
   const saveDisabled = blocked || saveState === 'saving' || !snapshot.dirty;
@@ -124,7 +124,7 @@ export function WorkbenchCommandBar({
     <div className="workbench-menu-bar">
       <span className="workbench-brand">Panda Stage</span>
       <CommandMenu label="文件" testId="workbench-file-menu" triggerRef={fileMenuTrigger}>
-        <Menu.Item disabled={navigationDisabled} onSelect={() => onNew(fileMenuTrigger.current)}>新建项目…</Menu.Item>
+        <Menu.Item disabled={navigationDisabled} onSelect={onNew}>新建项目…</Menu.Item>
         <Menu.Item disabled={navigationDisabled} onSelect={onOpen}>打开项目…</Menu.Item>
         <Menu.Item disabled={saveDisabled} onSelect={onSave}>保存项目 <kbd>Ctrl+S</kbd></Menu.Item>
         <Menu.Item disabled={blocked} onSelect={onFolder} data-testid="quick-action-folder">打开项目文件夹</Menu.Item>
@@ -134,7 +134,7 @@ export function WorkbenchCommandBar({
         <Menu.Separator />
         <Menu.Item disabled={settingsDisabled} onSelect={onExportSettings} data-testid="quick-action-export-settings">导出设置… <kbd>Ctrl+M</kbd></Menu.Item>
         <Menu.Item disabled={navigationDisabled} onSelect={onProjectCenter} data-testid="quick-action-home" data-task4-core="project-center">项目中心</Menu.Item>
-        <Menu.Item disabled={navigationDisabled} onSelect={() => onClose(fileMenuTrigger.current)} data-testid="quick-action-close" data-task4-core="close-project">关闭当前项目…</Menu.Item>
+        <Menu.Item disabled={navigationDisabled} onSelect={onClose} data-testid="quick-action-close" data-task4-core="close-project">关闭当前项目…</Menu.Item>
       </CommandMenu>
       <CommandMenu label="编辑">
         <Menu.Item disabled={blocked || history.undoCount === 0} onSelect={undo}>撤销 <kbd>Ctrl+Z</kbd></Menu.Item>

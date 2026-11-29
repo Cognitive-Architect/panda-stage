@@ -45,7 +45,7 @@ describe('Issue #486 recovery overlay contract', () => {
     expect(styles).not.toContain('.quick-action-drawer');
     expect(styles).toContain('transform: translateX(-50%);');
     expect(styles).toContain('display: flex;');
-    expect(styles).toContain("content: '·';");
+    expect(styles).toMatch(/\.recovery-prompt-summary span\s*\{[^}]*color: var\(--ui-color-text-secondary\);/u);
     expect(banner).toContain('发现可恢复内容');
     expect(banner).toContain('onClick={() => void onRestore()}');
     expect(banner).toContain('onClick={() => void onIgnore()}');

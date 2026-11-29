@@ -127,6 +127,8 @@ async function run() {
 
   await js(() => { document.querySelector('[data-testid="right-activity-rail-tools"]')?.click(); return true; });
   await waitFor(() => Boolean(document.querySelector('[data-testid="project-tools-home"]')), 'tools home');
+  const diagnostics = await waitFor(() => document.querySelector('[data-testid="desktop-automation-card"] [role="status"]')?.textContent,
+    'desktop automation status');
   const tools = {};
   const clickTool = id => js(value => document.querySelector('[data-testid="project-tools-' + value + '"]').click(), id);
   const back = () => js(() => document.querySelector('[data-testid="project-tools-back"]').click());
@@ -184,8 +186,8 @@ async function run() {
   assert.equal(Number(applied.undo), Number(after.undo) + 1, 'the array is one History entry');
   await undo();
   assert.equal((await state()).undo, after.undo, 'Undo removes the array edit');
-  fs.writeFileSync(path.join(acceptance, 'tools-check.json'), JSON.stringify({ initial, tools, openCount, before, after }, null, 2));
-  console.log('R06 tools check:', JSON.stringify({ initial, tools, openCount, before, after }));
+  fs.writeFileSync(path.join(acceptance, 'tools-check.json'), JSON.stringify({ initial, tools, openCount, diagnostics, before, after }, null, 2));
+  console.log('R06 tools check:', JSON.stringify({ initial, tools, openCount, diagnostics, before, after }));
   console.log('R06-F single tools entry, full tool set and single ActionPreset owner passed');
 }
 

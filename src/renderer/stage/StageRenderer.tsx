@@ -859,7 +859,7 @@ export function StageRenderer({
             style={displayCaptionStyle}
           />
           <Text
-            fill="rgba(16, 45, 34, 0.7)"
+            fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"
             fontSize={24}
             text="PANDA STAGE · 1920 × 1080"

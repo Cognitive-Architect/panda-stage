@@ -60,12 +60,14 @@ export function NewProjectDialog({
   }, []);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || busy) return;
+      if (event.key !== 'Escape') return;
       event.preventDefault();
-      onCancel();
+      event.stopPropagation();
+      if (!busy) onCancel();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    // Consume Escape before background tools and subtitle editors see it.
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onCancel]);
   const savingTemplate = mode === 'save-template';
   const heading = savingTemplate ? '存为模板' : mode === 'from-template' ? '从模板创建工程' : '新建项目';

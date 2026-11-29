@@ -18,8 +18,9 @@ const designV2Revisions: Record<string, { sha: string; length: number }> = {
   G002: { sha: '005126f042474c2dfeb1d96ed1ff4825180d353440f28da9fa35830a9c945444', length: 234 },
   G018: { sha: '86fc1684daba75f4aec2bc4f187ceff8238f97c6289fa5e2df76b91bd1f5eedc', length: 9202 },
   G020: { sha: 'be2da10f86af8774cdbea43bace33e56c9dd122f08908903336c9b135ea65323', length: 4461 },
-  // Issue #1496 retires the decorative launcher banner from the project center.
-  G028: { sha: '73902807dd53a25621b3bbea489232b7aa3a75a02b47a73b56eb63d7132c3118', length: 24676 },
+  // Issues #1496 and #1509 converge the launcher and recovery prompt on DESIGN v2.0.
+  G028: { sha: 'db401a255d32ed5964a2e6e4eef1771167ded961ac0bd80cf65e32082bfbce5a', length: 23451 },
+  G040: { sha: '73eafd3909d7b917a557a921339a554ba5b6392d9c554cd3cc01e2b8991eb306', length: 3735 },
   G034: { sha: 'f70ad4555457527ab88fe72eaae7615eabf88575872628fea1293adf6d751cf9', length: 5752 },
   G045: { sha: 'd3bcd1c23be2d11975a07ed469630b16e43791c6cdebcf3fb2da45ba44f77337', length: 1572 },
   G047: { sha: '188382a3a369d749f723dfa41d7dd11a4963f5a5f3f3bcf7aa45520db8244ff8', length: 1099 },

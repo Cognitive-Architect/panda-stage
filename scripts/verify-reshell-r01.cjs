@@ -209,7 +209,7 @@ async function pressKey(keyCode) {
 async function pointInside(selector, horizontal = 0.5) {
   return waitFor((sel, ratio) => {
     const el = document.querySelector(sel);
-    if (!el?.getBoundingClientRect().width || !el.getBoundingClientRect().height) return false;
+    if (!el?.getClientRects().length) return false;
     const timeline = el.closest('[data-testid="timeline-ruler-scroll"]');
     const scrollLeft = timeline?.scrollLeft;
     el.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -343,6 +343,7 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
+  if (phase === 'dialogue-drop') win.webContents.setBackgroundThrottling(false);
   if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
     if (details.level === 'error') console.error(details.message);
   });
@@ -1816,12 +1817,7 @@ async function run() {
     return;
   }
   if (phase === 'dialogue-drop') {
-    // Reopen the timeline if Dockview first mounted it while it had no width.
     const target = '[data-testid="timeline-subtitle-track"] [data-pending-drop-surface]';
-    if (!(await js(sel => document.querySelector(sel)?.getBoundingClientRect().width > 0, target))) {
-      await click('[aria-label="折叠时间轴"]');
-      await click('[aria-label="展开时间轴"]');
-    }
     await click('[data-testid="right-activity-rail-subtitles"]');
     const source = '[data-testid="dialogue-untimed-select"]';
     const before = await editingState();
@@ -1831,27 +1827,32 @@ async function run() {
     }, pendingId);
     const dragState = () => js(() => document.querySelector('[data-testid="pending-dialogue-drag-ghost"]')?.dataset.dropState);
     const start = await pointInside(source);
-    console.log('Subtitle lane geometry:', await js(() => [...document.querySelectorAll('[data-testid="timeline-ruler-scroll"]')].map(ruler => ({
-      width: ruler.clientWidth, scale: ruler.dataset.pixelsPerMs,
-      duration: ruler.querySelector('[data-testid="timeline-ruler-track"]')?.dataset.duration,
-      laneWidth: ruler.querySelector('[data-pending-drop-surface]')?.getBoundingClientRect().width,
-    }))));
-    const end = await pointInside(target, 0.04);
     assert(await js(({ x, y }, selector) => Boolean(document.elementFromPoint(x, y)?.closest(selector)), start, source), 'the drag starts on the pending card');
     // Deliver a below-threshold press, then a release whose target is outside the tray.
     await js((selector, from, to) => {
-      const pointer = { bubbles: true, pointerId: 1, pointerType: 'mouse', button: 0 };
-      document.querySelector(selector).dispatchEvent(new window.PointerEvent('pointerdown', {
+      const pointer = { bubbles: true, pointerId: 77, pointerType: 'mouse', button: 0 };
+      const card = document.querySelector(selector);
+      card.dispatchEvent(new window.PointerEvent('pointerdown', {
         ...pointer, buttons: 1, clientX: from.x, clientY: from.y,
+      }));
+      card.dispatchEvent(new window.PointerEvent('pointermove', {
+        ...pointer, buttons: 1, clientX: from.x - 1, clientY: from.y,
       }));
       const outside = document.elementFromPoint(to.x, to.y);
       if (outside.closest('[data-testid="dialogue-pending-tray-list"]')) throw new Error('Release target is still inside the pending tray');
       outside.dispatchEvent(new window.PointerEvent('pointerup', {
         ...pointer, clientX: to.x, clientY: to.y,
       }));
-    }, source, start, end);
+    }, source, start, { x: 20, y: start.y });
     assert.equal(await dragState(), undefined, 'leaving before the tray starts dragging keeps the gesture pending');
     assert.deepEqual(await editingState(), before, 'releasing outside the tray does not arrange the subtitle');
+    await drag(start.x, start.y, start.x, start.y - 24, async () => {
+      assert.equal(await dragState(), 'outside', 'a new native mouse drag starts after the early outside release');
+    });
+    assert.deepEqual(await editingState(), before);
+    console.log('Below-threshold outside release clears the gesture and the next native drag can start');
+    await waitFor(sel => document.querySelector(sel)?.getBoundingClientRect().width > 0, target);
+    const end = await pointInside(target, 0.04);
     await drag(start.x, start.y, end.x, end.y, async () => {
       const feedback = await dragState();
       const hit = await js(({ x, y }) => ({
@@ -1885,6 +1886,13 @@ async function run() {
       assert.equal(await dragState(), 'valid');
       await pressKey('Escape');
     });
+    await attempt(await pointInside(target, 0.04), async () => {
+      assert.equal(await dragState(), 'valid');
+      await js(() => document.querySelector('[data-testid="dialogue-pending-tray-list"]').dispatchEvent(
+        new window.PointerEvent('pointercancel', { bubbles: true, pointerId: 1, pointerType: 'mouse' }),
+      ));
+      assert.equal(await dragState(), undefined);
+    });
     await click('[aria-label="折叠时间轴"]');
     await delay(300);
     await attempt(end, async () => assert.equal(await dragState(), 'outside'));
@@ -1895,7 +1903,10 @@ async function run() {
     await waitFor(() => !document.querySelector('[role="menu"]'));
     await delay(250);
     await attempt(end, async () => assert.equal(await dragState(), 'outside'));
-    console.log('desktop pending subtitle: feedback, one edit, Undo/Redo, overlap, Escape, and unavailable targets passed');
+    await click(source);
+    await waitFor(sel => document.querySelector(sel)?.getAttribute('aria-pressed') === 'true', source);
+    assert.deepEqual(await editingState(), undone, 'a single click selects the subtitle without arranging it');
+    console.log('desktop pending subtitle: selection, one edit, Undo/Redo, overlap, Escape, pointercancel, and unavailable targets passed');
     return;
   }
   if (phase === 'curve-visibility') {
@@ -2025,6 +2036,7 @@ async function run() {
     await click(fileMenu);
     await click('[data-testid="quick-action-close"]');
     await waitFor(() => document.querySelector('[data-testid="close-confirm-dialog"]'));
+    assert(await js(() => document.querySelector('[data-testid="editor-body"]').inert), 'dirty-close confirmation excludes the workbench from keyboard focus');
     await pressKey('Escape');
     assert.equal(await js(() => Boolean(document.querySelector('[data-testid="close-confirm-dialog"]'))), false);
     assert.equal(await js(selector => document.querySelector(selector)?.value, p1x), edited);
@@ -2034,7 +2046,18 @@ async function run() {
     await pressKey('Escape');
     assert.equal(await js(() => document.querySelector('[data-testid="right-workspace"]').dataset.activeActivity), 'none');
     assert.equal(await js(() => document.activeElement?.dataset.testid), 'right-activity-rail-tools');
-    console.log('new-project and dirty-close Escape preserve the edited curve and preview; plain Escape closes the tools');
+    await click('[data-testid="right-activity-rail-subtitles"]');
+    await click('[data-testid="dialogue-authoring-open"], [data-testid="dialogue-pending-queue-create"]');
+    const subtitle = 'R06 subtitle draft';
+    await click('[data-testid="dialogue-add-text"]');
+    await win.webContents.insertText(subtitle);
+    await click(fileMenu);
+    await clickText('[role="menuitem"]', '新建项目…');
+    await waitFor(() => document.querySelector('[data-testid="new-project-dialog"]'));
+    await pressKey('Escape');
+    assert.equal(await js(() => document.querySelector('[data-testid="dialogue-add-text"]')?.value), subtitle);
+    assert.deepEqual(await editingState(), before);
+    console.log('modal Escape preserves curve motion, its preview, and a subtitle draft; plain Escape closes the tools');
     return;
   }
   if (phase === 'inspector-focus') {

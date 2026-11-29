@@ -2,6 +2,9 @@
 // review for a real fixture, keeps inspection read-only, and cancels cleanly.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-fla.cjs
+// For Graphic character creation, set PANDA_R06_FLA_CHARACTER_SOURCE to
+// tests/fixtures/fla-object-motion/R06-CHARACTER.fla. It adapts the OM-2D
+// fixture to two static stage occurrences and two independently editable parts.
 /* global document, window */
 'use strict';
 
@@ -73,9 +76,8 @@ async function verifyGraphicCharacter() {
     await js(() => document.querySelector('[data-testid="character-create-fla-import"]').click());
     await waitFor(() => Boolean(document.querySelector('[data-testid="fla-character-import-dialog"]')), 'character import dialog');
     await waitFor(() => {
-      if (document.querySelector('[data-testid="fla-character-import-graphic-preview"]')) return true;
       const target = document.querySelector('[data-testid="fla-character-import-target"][data-candidate-mode="graphic"]:enabled');
-      if (!target) return false;
+      if (!target) return Boolean(document.querySelector('[data-testid="fla-character-import-graphic-preview"]'));
       target.click();
       return true;
     }, 'real Graphic occurrence candidate').catch(async error => {
@@ -87,6 +89,11 @@ async function verifyGraphicCharacter() {
       throw new Error(`${error.message}. Dialog: ${JSON.stringify(observed)}`, { cause: error });
     });
     await waitFor(() => document.querySelector('[data-testid="fla-character-import-graphic-preview"]')?.naturalWidth > 0, 'Graphic occurrence preview');
+    const choice = await js(() => ({
+      candidates: document.querySelectorAll('[data-testid="fla-character-import-target"][data-candidate-mode="graphic"]').length,
+      selected: Boolean(document.querySelector('[data-testid="fla-character-import-target"][data-candidate-mode="graphic"][aria-pressed="true"]')),
+    }));
+    if (choice.candidates > 1) assert.equal(choice.selected, true, 'the explicitly selected Graphic owns the preview');
     await waitFor(() => Boolean(document.querySelector('[data-testid="fla-character-import-create"]:enabled')), 'Graphic create command');
   };
   await open();
@@ -96,12 +103,21 @@ async function verifyGraphicCharacter() {
   assert.deepEqual(await state(), before, 'cancelling Graphic character import does not commit');
   await open();
   await js(() => document.querySelector('[data-testid="fla-character-import-create"]').click());
-  await waitFor(() => Boolean(document.querySelector('[data-testid="adaptive-parts-assembly-workbench"]')), 'import hands off to adaptive assembly', 400);
+  await waitFor(() => Boolean(document.querySelector('[data-testid="adaptive-parts-assembly-workbench"]')), 'import hands off to adaptive assembly', 240).catch(async error => {
+    const observed = await js(() => ({
+      status: document.querySelector('[data-testid="fla-character-import-status"]')?.textContent,
+      visible: [...document.querySelectorAll('[data-testid]')].filter(node =>
+        /character-(float|detail)|adaptive-parts/.test(node.dataset.testid) && node.getClientRects().length).map(node => node.dataset.testid).slice(0, 18),
+    }));
+    fs.writeFileSync(path.join(acceptance, 'character-import-result.png'), (await win.webContents.capturePage()).toPNG());
+    throw new Error(`${error.message}. Project: ${JSON.stringify(await state())}. Dialog: ${JSON.stringify(observed)}`, { cause: error });
+  });
   const parts = await js(() => document.querySelectorAll('[data-testid="adaptive-parts-assembly-row"]').length);
-  assert(parts > 0, 'the created adaptive character has editable parts');
+  assert(parts >= 2, 'the created adaptive character has multiple editable parts');
   const after = await state();
-  assert.equal(Number(after.revision), Number(before.revision) + 1);
-  assert.equal(Number(after.undo), Number(before.undo) + 1);
+  assert.equal(Number(after.revision), Number(before.revision) + 2, 'the Graphic and the adaptive character are each recorded');
+  assert.equal(Number(after.undo), Number(before.undo) + 2);
+  fs.writeFileSync(path.join(acceptance, 'character-import-result.png'), (await win.webContents.capturePage()).toPNG());
   console.log('Graphic occurrence preview, cancel, creation and adaptive assembly passed:', JSON.stringify({ parts, before, after }));
 }
 

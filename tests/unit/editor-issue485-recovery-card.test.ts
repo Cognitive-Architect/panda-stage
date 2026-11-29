@@ -30,10 +30,10 @@ describe('Issue #485 recovery card contract', () => {
     expect(banner).toContain('onClick={() => void onRestore()}');
     expect(banner).toContain('onClick={() => void onIgnore()}');
     expect(banner).toContain('aria-label="查看恢复详情"');
-    expect(banner).toContain('···');
+    expect(banner).toContain('<DecorativeIcon icon={Ellipsis}');
     expect(banner).toContain('className="recovery-details-content"');
     expect(styles).toContain('width: fit-content;');
-    expect(styles).toContain('max-width: min(560px, calc(100vw - 32px));');
+    expect(styles).toMatch(/\.recovery-prompt\s*\{[^}]*max-width: calc\(100vw - 32px\);/u);
     expect(styles).toContain(
       '.recovery-details[open] .recovery-details-content',
     );

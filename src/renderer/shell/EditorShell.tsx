@@ -754,7 +754,7 @@ export function EditorShell({
     [],
   );
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
-  const closeProjectOpener = useRef<HTMLButtonElement | null>(null);
+  const fileMenuTrigger = useRef<HTMLButtonElement>(null);
   const [closeConfirmStatus, setCloseConfirmStatus] = useState('');
   const [exportTask, setExportTask] = useState<ExportTaskState>({
     status: 'idle',
@@ -2673,14 +2673,13 @@ export function EditorShell({
     });
   };
 
-  const requestCloseProject = (opener: HTMLButtonElement | null): void => {
+  const requestCloseProject = (): void => {
     if (blockSessionChangeDuringExport()) return;
     if (!projectSnapshot) return;
     if (
       closeProjectRequestAction(projectSnapshot.dirty) ===
       'show-dirty-confirmation'
     ) {
-      closeProjectOpener.current = opener;
       setCloseConfirmStatus(CLOSE_PROJECT_DIRTY_PROMPT);
       setCloseConfirmOpen(true);
       return;
@@ -2906,7 +2905,7 @@ export function EditorShell({
         >
           <div
             className="editor-top-region"
-            inert={productPreviewOpen || undefined}
+            inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}
             data-testid="editor-top-region"
           >
             {recoveryCandidate ? (
@@ -2931,7 +2930,7 @@ export function EditorShell({
           <CanvasPropertyPreviewProvider>
           <PendingDialoguePlacementProvider desktopWorkbench>
             <GraphicFrameTargetProvider>
-              <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || undefined}>
+              <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}>
                 <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility}
                   controls={workbench}
                   canHide={(panel) => {
@@ -2947,7 +2946,8 @@ export function EditorShell({
                     exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
                     saveState={saveState} status={status}
                     onShotChange={(id) => shotStore.select(id)}
-                    onNew={(opener) => { if (!blockSessionChangeDuringExport()) requestNewProject(opener); }}
+                    fileMenuTrigger={fileMenuTrigger}
+                    onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
                     onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
                     onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
                     onProjectCenter={openProjectCenter}
@@ -3093,7 +3093,7 @@ export function EditorShell({
               busy={busy}
               dirty={projectSnapshot.dirty}
               onChoose={(choice) => void closeProject(choice)}
-              opener={closeProjectOpener.current}
+              opener={fileMenuTrigger.current}
               projectName={projectSnapshot.project.name}
               status={closeConfirmStatus}
             />

@@ -422,7 +422,7 @@ describe('EditorShell project session integration', () => {
     expect(bannerMarkup).not.toContain('检测到未保存的恢复内容');
     expect(bannerMarkup).toContain('恢复');
     expect(bannerMarkup).toContain('忽略');
-    expect(bannerMarkup).toContain('···');
+    expect(bannerMarkup).toMatch(/<summary[^>]*aria-label="查看恢复详情"[^>]*><svg/u);
     expect(bannerMarkup).toContain('aria-label="查看恢复详情"');
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });

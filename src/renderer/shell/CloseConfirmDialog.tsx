@@ -50,12 +50,13 @@ export function CloseConfirmDialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || busy) return;
+      if (event.key !== 'Escape') return;
       event.preventDefault();
-      onChoose('cancel');
+      event.stopPropagation();
+      if (!busy) onChoose('cancel');
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onChoose]);
 
   return (
