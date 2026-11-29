@@ -310,6 +310,102 @@ it('cancels a projected source-key drag when the effective source mapping change
   }
 });
 
+it.each([
+  {
+    change: 'moves the whole segment',
+    startMs: 2125,
+    endMs: 3000,
+    sourceAtOrigin: 125,
+    movedSource: 208,
+    expectedKeys: [0, 208, 250, 1000],
+  },
+  {
+    change: 'trims only the segment end',
+    startMs: 2000,
+    endMs: 2750,
+    sourceAtOrigin: 250,
+    movedSource: 333,
+    expectedKeys: [0, 125, 333, 1000],
+  },
+])('cancels a projected source-key drag when an edit $change', async ({
+  startMs, endMs, sourceAtOrigin, movedSource, expectedKeys,
+}) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const base = mappingRig();
+  const atNormalRate = applyCharacterActionEventSourceMapping(base.project, {
+    shotId: IDS.shot,
+    layerId: base.layerId,
+    eventId: EVENT_A,
+  }, { playbackRate: 1 });
+  const project = upsertCharacterActionEvent(atNormalRate, IDS.shot, base.layerId, {
+    eventId: EVENT_A,
+    actionId: COPY_A,
+    startMs: 2000,
+    endMs: 2875,
+  });
+  const rig = { ...base, project };
+  openRig(rig, 'D:/h1-event-timing-drag');
+  timelineUiStore.seek(2250, 3000);
+  const lane = await renderLane(rig);
+  try {
+    const origin = 2250;
+    const x = origin * PIXELS_PER_MS;
+    expect(lane.marker(origin)!.dataset.sourceFrameTimeMs).toBe('250');
+    const keysBefore = rotationKeys(project, COPY_A);
+    const revisionBefore = editorProjectStore.getSnapshot()!.revision;
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointerdown', x));
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointermove', x + 9));
+    expect(lane.marker(origin)!.dataset.dragging).toBe('true');
+
+    // Keep the event ID, source window, rate and loop unchanged. The same Shot
+    // marker survives, but a whole-segment move gives it a different source key.
+    // An end-only trim must also invalidate the pinned gesture.
+    const retimed = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      eventId: EVENT_A,
+      actionId: COPY_A,
+      startMs,
+      endMs,
+    });
+    await act(async () => {
+      editorProjectStore.updateProject(retimed, '调整动作段时间');
+      lane.draw();
+    });
+    expect(lane.marker(origin)!.dataset.sourceFrameTimeMs).toBe(String(sourceAtOrigin));
+    expect(lane.marker(startMs + 250)!.dataset.sourceFrameTimeMs).toBe('250');
+    expect(lane.marker(origin)!.dataset.dragging).toBe('false');
+
+    // The cancelled gesture cannot write either source key on late pointer-up.
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointerup', x + 9));
+    expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_A)).toEqual(keysBefore);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore + 1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+
+    // A fresh gesture at the same marker moves the current source key by two
+    // frames. Both cases project that new source frame to Shot 2333ms.
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointerdown', x));
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointermove', x + 17));
+    expect(lane.marker(origin)!.dataset.dragging).toBe('true');
+    expect(Number.parseFloat(lane.marker(origin)!.style.left)).toBeCloseTo(2333 * PIXELS_PER_MS, 6);
+    await act(async () => lane.dispatchPointer(lane.marker(origin)!, 'pointerup', x + 17));
+    await act(async () => lane.draw());
+    expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_A)).toEqual(expectedKeys);
+    expect(lane.selectedMarkers().map((entry) => entry.dataset.sourceFrameTimeMs)).toEqual([String(movedSource)]);
+    expect(lane.selectedMarkers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2333]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 2);
+
+    await act(async () => {
+      editorProjectStore.undo();
+      lane.draw();
+    });
+    expect(rotationKeys(editorProjectStore.getSnapshot()!.project, COPY_A)).toEqual(keysBefore);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
 it('keeps an ordinary source-key selection re-projected by source identity across a mapping change', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const rig = mappingRig();

@@ -1408,6 +1408,8 @@ export function CharacterMotionLane({
           layerId: instanceEdit.layerId,
           partId: targetKey,
           eventId: instanceEdit.event.id,
+          eventStartMs: instanceEdit.event.startMs,
+          eventEndMs: instanceEdit.event.endMs,
           actionId: instanceEdit.actionId,
           loopIndex: instanceEdit.loopIndex,
           mapping: {
@@ -1476,9 +1478,9 @@ export function CharacterMotionLane({
           // displayed at the playhead, never to a re-pointed or sibling copy.
           if (!sourceIdentity) return true;
           // #1508 H1: the gesture also depends on the effective source mapping
-          // (rate, source window, loop cycle) frozen at pointer-down. Any change
-          // re-projects Shot times, so the old gesture must be cancelled rather
-          // than re-claimed by the new mapping.
+          // (rate, source window, loop cycle) and the event's Shot range frozen
+          // at pointer-down. A segment move/trim can invalidate the projection
+          // even when its source mapping and both old keys still exist.
           const mapping = instanceEdit?.mapping;
           if (!instanceEdit ||
               !mapping ||
@@ -1486,6 +1488,8 @@ export function CharacterMotionLane({
               sourceIdentity.partId !== targetKey ||
               sourceIdentity.layerId !== instanceEdit.layerId ||
               sourceIdentity.eventId !== instanceEdit.event.id ||
+              sourceIdentity.eventStartMs !== instanceEdit.event.startMs ||
+              sourceIdentity.eventEndMs !== instanceEdit.event.endMs ||
               sourceIdentity.actionId !== instanceEdit.actionId ||
               sourceIdentity.loopIndex !== instanceEdit.loopIndex ||
               sourceIdentity.mapping.sourceStartMs !== mapping.sourceStartMs ||
