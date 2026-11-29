@@ -168,6 +168,69 @@ export function definitionOf(project: Project, animationId: string): FlaGraphicD
   return candidate;
 }
 
+export const MULTI_LAYER_GRAPHIC_ID = '70000000-0000-4000-8000-0000000000e2';
+
+function bitmapLayerNode(
+  id: string,
+  tx: number,
+  ty: number,
+): {
+  type: 'bitmap';
+  id: string;
+  authored: 'native';
+  drawOrder: number;
+  localTransform: { a: number; b: number; c: number; d: number; tx: number; ty: number };
+  bitmapRef: string;
+  assetId: string;
+} {
+  return {
+    type: 'bitmap',
+    id,
+    authored: 'native',
+    drawOrder: 0,
+    localTransform: identity(tx, ty),
+    bitmapRef: '星形.png',
+    assetId: UNUSED_MEDIA_ASSET_ID,
+  };
+}
+
+function multiLayerNativeFrame(ordinal: number) {
+  return {
+    ordinal,
+    layers: [
+      {
+        name: `底层 ${ordinal + 1}`,
+        nodes: [bitmapLayerNode(`frame-${ordinal}-lower`, 0, ordinal * 10)],
+      },
+      {
+        name: `上层 ${ordinal + 1}`,
+        nodes: [bitmapLayerNode(`frame-${ordinal}-upper`, 20, ordinal * 10 + 5)],
+      },
+    ],
+  };
+}
+
+/**
+ * Issue #1488 fixture: a native Definition with two content layers per frame so
+ * "add to the selected content layer" is observable on a non-zero authored frame.
+ */
+export function buildMultiLayerNativeProject(): FrameFixture {
+  const base = buildSourceGraphicFixture();
+  const definition = FlaGraphicDefinitionSchema.parse({
+    ...nativeDefinitionBase(MULTI_LAYER_GRAPHIC_ID, '双层原生元件', 3),
+    structure: {
+      version: 1,
+      frames: [0, 1, 2].map(multiLayerNativeFrame),
+    },
+  });
+  const withDefinition = ProjectSchema.parse({
+    ...base.project,
+    animations: [definition],
+  });
+  const placed = placeNativeLayer(withDefinition, base.shotId, definition.id);
+  return finishFixture(placed.project, base.shotId, placed.layerId, definition.id);
+}
+
 export function frameTargetAt(
   fixture: Pick<FrameFixture, 'project' | 'shotId' | 'layerId' | 'animationId'>,
   exposureFrameOrdinal?: number,
