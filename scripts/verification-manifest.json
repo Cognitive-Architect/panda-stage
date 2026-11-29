@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 110,
+  "count": 111,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1343,6 +1343,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-H bounded Electron proof that the command-bar export settings dialog offers the real format/resolution/fps choices, submits the production export task, completes with an MP4 on disk and a visible receipt, and leaves the Project, dirty state and History untouched."
+    },
+    {
+      "id": "r06-recovery-candidate",
+      "script": "verify:r06-recovery",
+      "suite": "recovery",
+      "subsystem": "recovery",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-I bounded Electron proof that a genuine autosave recovery candidate survives an application restart, is surfaced with restore/ignore/details, and restore loads the recovered project into memory (hidden-layer state, dirty status) without pretending it was saved."
     }
   ]
 }
