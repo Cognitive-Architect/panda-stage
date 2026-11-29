@@ -2,7 +2,7 @@
 // real Dockview stage panel and subtract only overlays that actually cover it.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-assembly.cjs
-/* global document, getComputedStyle */
+/* global document, getComputedStyle, window */
 'use strict';
 
 const assert = require('node:assert/strict');
@@ -165,7 +165,42 @@ async function run() {
   assert.equal(observed.revision, '0', 'entering the assembly draft does not write the Project');
   assert.equal(observed.saveState, 'saved');
   console.log('R06 assembly check:', JSON.stringify(observed));
-  console.log('R06-B assembly fit, stage ownership and draft isolation passed');
+
+  // Commit the creation session through the character workspace command. The
+  // open-draft guard asks a native confirm, so accept it inside the renderer.
+  await js(() => { window.confirm = () => true; });
+  const commitEntry = await js(() => {
+    const button = [...document.querySelectorAll('button')].find(node =>
+      node.textContent.replace(/\s+/gu, '').includes('创建角色') && node.getBoundingClientRect().height > 0);
+    if (!button) {
+      return { clicked: false, labels: [...document.querySelectorAll('button')]
+        .filter(node => node.getBoundingClientRect().height > 0)
+        .map(node => node.textContent.replace(/\s+/gu, '')).filter(Boolean).slice(0, 24) };
+    }
+    button.click();
+    return { clicked: true, label: button.textContent.replace(/\s+/gu, '') };
+  });
+  await delay(1500);
+  const committed = await js(() => ({
+    assemblyActive: document.querySelector('.editor-shell')?.dataset.characterAssemblyActive ?? null,
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    saveState: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
+    undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    redo: document.querySelector('[data-testid="history-controls"]')?.dataset.redoCount ?? null,
+    layers: document.querySelectorAll('[data-testid="timeline-layer-track"]').length,
+    characterVisible: document.body.innerText.includes('R06 Assembly Check'),
+  }));
+  fs.writeFileSync(path.join(acceptance, 'assembly-commit.json'), JSON.stringify({ commitEntry, committed }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'assembly-commit.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('R06 assembly commit:', JSON.stringify({ commitEntry, committed }));
+  assert.equal(commitEntry.clicked, true, 'the creation commit command is reachable: ' + JSON.stringify(commitEntry.labels ?? []));
+  assert.equal(committed.saveState, 'dirty', 'the created character is an unsaved formal edit');
+  assert.equal(Number(committed.revision), 1, 'creating a character is exactly one formal revision');
+  assert.equal(committed.undo, '1', 'creating a character is exactly one History entry');
+  assert.equal(committed.characterVisible, true, 'the created character appears in the workspace');
+
+
+  console.log('R06-B assembly fit, stage ownership, draft isolation and single-edit creation passed');
 }
 
 run().then(() => {
