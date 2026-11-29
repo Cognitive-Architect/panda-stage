@@ -2,8 +2,8 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { AudioClip } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { ProductPreviewAudioTransport, type EditorAudioClipSamples } from '../../shell/productPreviewAudio';
+import { planWaveformLeases } from './waveformLeasePolicy';
 
-const MAX_VISIBLE_WAVEFORM_LEASES = 6;
 const MAX_FAILED_WAVEFORM_KEYS = 32;
 
 type WaveformRead = { samples: EditorAudioClipSamples | null; unavailable: boolean };
@@ -14,11 +14,14 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
   const transport = useRef<ProductPreviewAudioTransport | null>(null);
   const leases = useRef(new Map<string, WaveformLease>());
   const failures = useRef(new Set<string>());
-  const [, invalidate] = useState(0);
+  // Bumped when a read settles so the next queued clip in the bounded window is admitted
+  // and the strip re-reads the settled lease.
+  const [admitted, admit] = useState(0);
   const snapshot = editorProjectStore.getSnapshot();
   const instance = editorProjectStore.getProjectInstanceId();
-  const requests = enabled && snapshot && shotId
-    ? [...(clip ? [clip] : []), ...visible.filter(entry => entry.id !== clip?.id)].slice(0, MAX_VISIBLE_WAVEFORM_LEASES)
+  const candidates = enabled && snapshot && shotId
+    ? [...(clip ? [clip] : []), ...visible.filter(entry => entry.id !== clip?.id)]
+      .map(entry => ({ entry, selected: entry.id === clip?.id }))
     : [];
   const readKey = (entry: AudioClip) => {
     const selected = entry.id === clip?.id;
@@ -26,7 +29,8 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
     return JSON.stringify([instance, shotId, entry.id, entry.assetId, asset?.sha256, entry.offsetMs,
       entry.endMs - entry.startMs, selected ? entry.startMs : null, selected ? entry.volume : null]);
   };
-  const keys = JSON.stringify(requests.map(readKey));
+  const keys = JSON.stringify(candidates.map(candidate => readKey(candidate.entry)));
+  const candidateIds = new Set(candidates.map(candidate => candidate.entry.id));
 
   useLayoutEffect(() => {
     if (!enabled || instance === null || !shotId) return;
@@ -44,15 +48,24 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
   useLayoutEffect(() => {
     const owner = transport.current;
     if (!owner || !snapshot) return;
-    const next = new Set(requests.map(readKey));
+    const inFlight: string[] = [];
+    const settled: string[] = [];
     for (const [key, lease] of leases.current) {
-      if (next.has(key)) continue;
-      lease.controller.abort();
+      if (lease.read) settled.push(key);
+      else inFlight.push(key);
+    }
+    const plan = planWaveformLeases({
+      candidates: candidates.map(candidate => ({ key: readKey(candidate.entry), selected: candidate.selected })),
+      inFlight,
+      settled: [...settled, ...failures.current],
+    });
+    for (const key of plan.abort) {
+      leases.current.get(key)?.controller.abort();
       leases.current.delete(key);
     }
-    for (const entry of requests) {
-      const key = readKey(entry);
-      if (leases.current.has(key) || failures.current.has(key)) continue;
+    for (const key of plan.start) {
+      const entry = candidates.find(candidate => readKey(candidate.entry) === key)?.entry;
+      if (!entry) continue;
       const controller = new AbortController();
       const lease: WaveformLease = { controller };
       leases.current.set(key, lease);
@@ -66,15 +79,15 @@ export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefi
             if (oldest) failures.current.delete(oldest);
           }
         }
-        invalidate(value => value + 1);
+        admit(value => value + 1);
       };
       void owner.readEditorClip(snapshot, entry, controller.signal, entry.id === clip?.id ? 'selected' : 'waveform')
         .then(accept, () => accept(null));
     }
-  }, [keys, enabled, instance, shotId]);
+  }, [keys, admitted, admit, enabled, instance, shotId]);
 
   const waveform = (entry: AudioClip): WaveformRead | undefined => {
-    if (!enabled || !requests.some(request => request.id === entry.id)) return undefined;
+    if (!enabled || !candidateIds.has(entry.id)) return undefined;
     const key = readKey(entry);
     return leases.current.get(key)?.read ?? (failures.current.has(key) ? { samples: null, unavailable: true } : undefined);
   };

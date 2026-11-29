@@ -46,6 +46,10 @@ export function CharacterActionAtTimeControl({
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
   const section = useRef<HTMLDetailsElement>(null);
+  // Selection can arrive while the timeline owns a pointer gesture. Only an
+  // explicit "edit this action" intent may pull keyboard focus into the field;
+  // passive selection sync must not steal pointer capture mid-drag.
+  const focusStartInput = useRef(false);
   const selectedEventId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const externalEdit = useRef<string | null>(null);
   const selectedEvent = shot.timelineEvents.find((event): event is CharacterActionEvent =>
@@ -67,7 +71,10 @@ export function CharacterActionAtTimeControl({
     setError('');
   }, [selectedEvent?.id, selectedEvent?.actionId, selectedEvent?.startMs, selectedEvent?.endMs]);
   useLayoutEffect(() => {
-    if (editing) startInput.current?.focus();
+    const requested = focusStartInput.current;
+    focusStartInput.current = false;
+    if (!requested || !editing) return;
+    startInput.current?.focus();
   }, [editing?.id]);
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
   const events = shot.timelineEvents
@@ -140,6 +147,11 @@ export function CharacterActionAtTimeControl({
                 </button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
                   aria-label={`编辑动作段 ${name}`} onClick={() => {
+                    if (editing?.id === event.id) {
+                      startInput.current?.focus();
+                      return;
+                    }
+                    focusStartInput.current = true;
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
                   }}>编辑</button>

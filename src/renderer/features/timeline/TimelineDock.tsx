@@ -478,6 +478,7 @@ export function TimelineDock({
         trackWidth={trackWidth}
         toolbarHost={motionToolbarHost}
         productPreviewOpen={productPreviewOpen}
+        playbackActive={playbackActive}
       />
     ) : null}
     {shot && snapshot && selectedLayerId ? <MouthPoseLane
@@ -495,6 +496,7 @@ export function TimelineDock({
         trackWidth={trackWidth}
         toolbarHost={motionToolbarHost}
         productPreviewOpen={productPreviewOpen}
+        playbackActive={playbackActive}
       />
     ) : null}
   </>;
@@ -593,6 +595,7 @@ export function TimelineDock({
           className="character-motion-toolbar-host"
           data-testid="character-motion-toolbar-host"
           ref={setMotionToolbarHost}
+          inert={playbackActive || undefined}
         />
         {playbackWarning && <span role="status" className="timeline-audio-notice">{playbackWarning}</span>}
         {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (timelineAudio.unavailable ? (
@@ -714,7 +717,7 @@ export function TimelineDock({
                   {desktop && shot && snapshot ? <TimelineLayerTracks
                     key={String(projectInstance) + ":" + shot.id} shot={shot} snapshot={snapshot}
                     selectedLayerId={selectedLayerId} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs} trackWidth={trackWidth}
-                    disabled={productPreviewOpen} activeTracks={<>{mainTracks}{motionTracks}</>}
+                    disabled={productPreviewOpen || playbackActive} activeTracks={<>{mainTracks}{motionTracks}</>}
                     openInspector={onOpenInspector} openCurve={onOpenCurve} /> : mainTracks}
                   <div
                     className="timeline-media-lanes"

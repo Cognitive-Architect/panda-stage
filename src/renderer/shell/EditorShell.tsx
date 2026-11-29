@@ -3017,6 +3017,7 @@ export function EditorShell({
                         <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}
+                          autoCameraEnabled={autoCameraEnabled}
                           onCharacterPartSelected={() => workbench.current?.show('props')}
                           curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
                           curveMotionDraft={!editorPlaybackActive && panelVisibility.props ? curveMotionStageDraft : null} />
@@ -3037,7 +3038,7 @@ export function EditorShell({
                         <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />
                       </RightWorkspace>
                     </div>,
-                    curve: <div className="workbench-scroll" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
+                    curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
                       <DockedAnimationCurve onDraft={setDockedCurveDraft} />
                     </div>,
                     timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>

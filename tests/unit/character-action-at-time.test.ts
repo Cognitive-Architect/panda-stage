@@ -71,3 +71,55 @@ it.each([
     vi.unstubAllGlobals();
   }
 });
+
+it('does not pull focus into the range fields when selection arrives without an edit intent', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const project = new CharacterService().setAction(buildProjectWithAnimation(), IDS.character, {
+    animationId: IDS.animation, name: '挥手',
+  });
+  project.shots[0]!.timelineEvents = [];
+  const element = document.createElement('div');
+  const outside = document.createElement('button');
+  outside.textContent = 'timeline owner';
+  document.body.append(element, outside);
+  const root = createRoot(element);
+  const button = (label: string) => Array.from(element.querySelectorAll('button'))
+    .find((entry) => entry.textContent === label)!;
+  const range = () => [...element.querySelectorAll<HTMLInputElement>('input')];
+  const currentShot = () => editorProjectStore.getSnapshot()!.project.shots[0]!;
+  const draw = () => {
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const shot = currentShot();
+    root.render(createElement(CharacterActionAtTimeControl, {
+      project: snapshot.project, shot, layer: shot.layers.find((layer) => layer.id === IDS.layerChar)!,
+    }));
+  };
+  try {
+    editorProjectStore.open('D:/action-drag-focus-test', project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerChar);
+    timelineUiStore.seek(0, 3000);
+    await act(async () => draw());
+    await act(async () => button('添加动作').click());
+    const eventId = currentShot().timelineEvents[0]!.id;
+    await act(async () => draw());
+    outside.focus();
+    expect(document.activeElement).toBe(outside);
+    // A timeline gesture syncs selection; it must keep the pointer target's focus.
+    await act(async () => selectionStore.selectCharacterAction(null));
+    await act(async () => selectionStore.selectCharacterAction(eventId));
+    expect(range().length).toBeGreaterThan(0);
+    expect(document.activeElement).toBe(outside);
+    // An explicit edit intent still moves focus to the start field.
+    await act(async () => button('取消').click());
+    await act(async () => button('编辑').click());
+    expect(document.activeElement).toBe(range()[0]);
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
+    outside.remove();
+    selectionStore.clear();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});

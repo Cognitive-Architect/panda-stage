@@ -18,14 +18,14 @@ fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
-const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
+const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, prepareShotCamera, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r05-joint', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
+const regression = ['r05-joint', 'r05-followup', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'inspector-focus'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection', 'r05-viewport'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection', 'r05-viewport', 'r05-followup'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -53,6 +53,21 @@ if (['r04-inspector', 'r04-camera-selection', 'r05-viewport', 'r05-joint'].inclu
         ...(phase === 'r05-joint' ? [{ ...standalone, id: '95200000-0000-4000-8000-000000000002', role: 'bgm',
           name: 'Music cue', startMs: 175, endMs: 1700, offsetMs: 220 }] : [])] } : shot) });
 }
+if (phase === 'r05-followup') {
+  const shotId = project.shots[0].id;
+  const base = project.shots[0].audioClips[0];
+  const extra = ['bgm', 'bgm', 'bgm', 'sfx', 'sfx', 'sfx'].map((role, index) => ({
+    ...base,
+    id: '95200000-0000-4000-8000-00000000020' + index,
+    role,
+    name: `Waveform ${role} ${index}`,
+    startMs: 60 + index * 300,
+    endMs: 60 + index * 300 + 480,
+    offsetMs: index * 60,
+  }));
+  project = ProjectSchema.parse({ ...project, shots: project.shots.map(shot => shot.id === shotId
+    ? { ...shot, audioClips: [...shot.audioClips, ...extra] } : shot) });
+}
 if (phase === 'commands') {
   const shots = new ShotService();
   project = shots.duplicate(project, project.shots[0].id);
@@ -60,7 +75,7 @@ if (phase === 'commands') {
 }
 let curveLayerId;
 let curveFrameSvg;
-if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression', 'r04-curve', 'r05-joint'].includes(phase)) {
+if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolbar', 'r03-toolbar-regression', 'r04-curve', 'r05-joint', 'r05-followup'].includes(phase)) {
   const animationId = '91000000-0000-4000-8000-000000001429';
   const frameId = '92000000-0000-4000-8000-000000001429';
   const size = { width: 160, height: 120 };
@@ -81,7 +96,7 @@ if (['curve-visibility', 'tools-visibility', 'r02-regression', 'r03-object-toolb
       }] }] } } : {}),
     }],
   });
-  if (phase === 'r05-joint') {
+  if (phase === 'r05-joint' || phase === 'r05-followup') {
     const actionId = '95400000-0000-4000-8000-000000000001';
     const characterId = project.shots[0].layers.find(layer => layer.id === pandaLayerId).source.characterId;
     project = ProjectSchema.parse({ ...project, characters: project.characters.map(character => character.id === characterId
@@ -437,6 +452,112 @@ async function run() {
     assert.equal(await js(sel => document.querySelector(sel).dataset.playbackStatus, play), 'idle');
     assert.deepEqual(await formal(), untouched);
     console.log('R05 joint: real action move/trim/history, visible decoded media waveforms, in-place camera/audio playback and movie preview handoff passed');
+    return;
+  }
+
+  if (phase === 'r05-followup') {
+    const play = '[data-testid="quick-action-play"]';
+    const stage = '[data-testid="project-canvas-stage"]';
+    const viewport = '[data-testid="timeline-ruler-scroll"]';
+    const clip = '[data-testid="timeline-character-action"]';
+    const bar = clip + ' > button:first-child';
+    const undoCount = n => waitFor(value => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(value), n);
+    const formal = async () => { const { revision, undo, redo, dirty } = await editingState(); return { revision, undo, redo, dirty }; };
+    const getRange = () => js(sel => {
+      const element = document.querySelector(sel);
+      return [Number(element.dataset.startMs), Number(element.dataset.endMs)];
+    }, clip);
+
+    // P2-03: the very first gesture on an unselected action segment must move it,
+    // even while the visible inspector syncs selection and would auto-focus a field.
+    await waitFor(sel => !!document.querySelector(sel), bar);
+    await click(`[data-testid="layer-list-row-${pandaLayerId}"] > button`);
+    await visibleTab('属性检查器');
+    await waitFor(() => document.querySelector('[data-testid="character-action-at-time"]'));
+    assert.equal(await js(sel => document.querySelector(sel).closest('[data-testid="timeline-character-action"]').dataset.selected, bar), 'false');
+    const scale = await js(sel => Number(document.querySelector(sel).dataset.pixelsPerMs), viewport);
+    const delta = Math.round(scale * 125);
+    const body = await pointInside(bar, .35);
+    await drag(body.x, body.y, body.x + delta, body.y, async () => { assert.equal((await formal()).undo, '0'); });
+    assert.deepEqual(await getRange(), [250, 750], 'first direct drag moves the action segment');
+    await undoCount(1);
+    assert.equal(await js(() => document.querySelector('[aria-label="动作开始时间"]')?.value), '250', 'inspector reflects the dragged action');
+    await click('[aria-label="撤销"]');
+    await undoCount(0);
+    assert.deepEqual(await getRange(), [125, 625], 'one gesture produces exactly one undo step');
+
+    // P3-01: seven simultaneously visible real clips exceed the six-read budget and
+    // must still reach real samples instead of being reported as failures.
+    await js(sel => { const element = document.querySelector(sel); element.scrollTop = element.scrollHeight; }, viewport);
+    await waitFor(() => document.querySelectorAll('[data-testid="timeline-audio-waveform"]').length >= 7);
+    assert.equal(await js(() => document.querySelectorAll('.timeline-waveform-unavailable').length), 0,
+      'queued clips are not reported as decode failures');
+
+    // P2-01 + P2-02: playback keeps a bounded automatic camera plan and locks every
+    // time-sensitive edit surface without changing the project.
+    await click('[data-testid="right-mode-auto-camera"]');
+    await waitFor(() => document.querySelector('[data-testid="right-mode-auto-camera"]')?.getAttribute('aria-pressed') === 'true');
+    await click(`[data-testid="layer-list-row-${curveLayerId}"] > button`);
+    await waitFor(() => document.querySelector('[data-testid="layer-motion-lane"]'));
+    await click('[data-testid="layer-motion-lane"] [data-time-ms="1000"]');
+    await click('[data-testid="layer-motion-key-actions"] > summary');
+    await waitFor(() => document.querySelector('[data-testid="layer-motion-copy-pose"]'));
+    await click('[data-testid="layer-motion-copy-pose"]');
+    await visibleTab('缓动曲线');
+    await delay(250);
+    const untouched = await formal();
+    await click('[aria-label="回到起点"]');
+    await click(play);
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'playing', play);
+    await delay(200);
+    const samples = [];
+    for (let index = 0; index < 3; index++) {
+      samples.push(await js(sel => ({
+        camera: document.querySelector(sel).dataset.cameraView,
+        time: Number(document.querySelector(sel).dataset.currentTimeMs),
+      }), stage));
+      await delay(160);
+    }
+    const guarded = await js(() => ({
+      lanesInert: document.querySelector('[data-testid="timeline-lanes"]').inert === true,
+      motionToolbar: Boolean(document.querySelector('[data-testid="layer-motion-toolbar"]')),
+      toolbarHostInert: document.querySelector('[data-testid="character-motion-toolbar-host"]')?.inert === true,
+      cameraLocked: document.querySelector('.shot-camera-control:not([data-embedded])')?.hasAttribute('inert') === true,
+      curveCovered: Boolean(document.querySelector('[data-workbench-panel="curve"] [inert]')),
+    }));
+    assert.equal(guarded.lanesInert, true);
+    assert.equal(guarded.motionToolbar, false, 'the motion key toolbar portal is closed during playback');
+    assert(guarded.toolbarHostInert, 'the motion key toolbar host is inert during playback');
+    assert.equal(guarded.cameraLocked, true, 'canvas camera controls are locked during playback');
+    assert.equal(guarded.curveCovered, true, 'the detached curve panel is inert during playback');
+    assert(samples[0].camera, 'in-place playback renders the project default automatic camera');
+    console.log('camera samples:', JSON.stringify(samples));
+    assert(samples.some(sample => sample.camera !== samples[0].camera), 'automatic framing changes across playback frames');
+    const cameraPlan = prepareShotCamera(project, project.shots[0], 'speaker-focus');
+    for (const sample of samples) {
+      const expected = cameraPlan(sample.time);
+      assert(expected, 'fixture automatic framing has a camera at ' + sample.time);
+      const actual = JSON.parse(sample.camera);
+      for (const field of ['centerX', 'centerY', 'zoom', 'rotationDeg']) {
+        const value = cameraValue => (typeof cameraValue?.[field] === 'number' ? cameraValue[field] : 0);
+        assert(Math.abs(value(actual) - value(expected)) < 1e-6,
+          `in-place camera ${field} matches the formal plan at ${sample.time}ms`);
+      }
+    }
+    await click('[data-testid="timeline-play-pause"]');
+    await waitFor(sel => document.querySelector(sel).dataset.playbackStatus === 'idle', play);
+    const released = await js(() => ({
+      motionToolbar: Boolean(document.querySelector('[data-testid="layer-motion-toolbar"]')),
+      toolbarHostInert: document.querySelector('[data-testid="character-motion-toolbar-host"]')?.inert === true,
+      cameraLocked: document.querySelector('.shot-camera-control:not([data-embedded])')?.hasAttribute('inert') === true,
+      curveCovered: Boolean(document.querySelector('[data-workbench-panel="curve"] [inert]')),
+    }));
+    assert.equal(released.toolbarHostInert, false, 'motion toolbar host unlocks after playback');
+    assert.equal(released.motionToolbar, true, 'motion toolbar returns after playback');
+    assert.equal(released.cameraLocked, false, 'canvas camera controls unlock after playback');
+    assert.equal(released.curveCovered, false, 'curve panel unlocks after playback');
+    assert.deepEqual(await formal(), untouched, 'playback and its guards do not touch project, history or dirty state');
+    console.log('R05 follow-up: first direct action drag, queued waveform admission, playback edit guards and in-place automatic camera passed');
     return;
   }
 

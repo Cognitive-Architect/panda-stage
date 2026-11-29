@@ -108,7 +108,7 @@ function defaultAmplitudeForPreset(preset: CameraMotionPresetId): number {
   }
 }
 
-export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false }: {
+export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false, readOnly = false }: {
   shot: Shot;
   timeMs: number;
   throughCamera?: boolean;
@@ -116,6 +116,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   cameraTool?: boolean;
   onToolChange?: (enabled: boolean) => void;
   embedded?: boolean;
+  readOnly?: boolean;
   onCurveDraft?: (draft: ShotCameraCurveDraft | null) => void;
 }): React.JSX.Element {
   const [error, setError] = useState('');
@@ -387,6 +388,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   return <details
     className="shot-camera-control"
     data-embedded={embedded || undefined}
+    data-playback-locked={readOnly || undefined}
+    inert={readOnly || undefined}
     open={embedded || undefined}
     data-canvas-interactive-chrome="true"
     onToggle={(event) => setPanelOpen(event.currentTarget.open)}

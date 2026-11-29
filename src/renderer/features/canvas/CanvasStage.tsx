@@ -297,6 +297,7 @@ function isCurrentCanvasAssetReady(
 export interface CanvasStageProps {
   objectToolbarSuspended?: boolean;
   playbackActive?: boolean;
+  autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   dialogueSilence?: DialogueSilence;
@@ -308,6 +309,7 @@ export interface CanvasStageProps {
 export function CanvasStage({
   objectToolbarSuspended = false,
   playbackActive = false,
+  autoCameraEnabled = false,
   curveDraft,
   curveMotionDraft,
   dialogueSilence,
@@ -401,10 +403,10 @@ export function CanvasStage({
   }, [assemblingArm, setAssembly]);
 
   const effectsPreview = useContext(LayerEffectPreviewContext);
-  const activeEffects = !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
+  const activeEffects = !playbackActive && !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
     effectsPreview?.revision === snapshot?.revision && effectsPreview?.shotId === currentShotId &&
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
-  const activeCurveMotion = !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
+  const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
@@ -433,18 +435,21 @@ export function CanvasStage({
   const [showCameraView, setShowCameraView] = useState(true);
   const [cameraToolShotId, setCameraToolShotId] = useState<string | null>(null);
   const [cameraCurveDraft, setCameraCurveDraft] = useState<ShotCameraCurveDraft | null>(null);
-  const activeCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
+  const validCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
     projectInstanceId,
     revision: snapshot?.revision,
     shotId: currentShotId,
     blocked: Boolean(armAssembly),
   });
+  // Playback keeps the draft alive but keeps it out of the frame: stopping
+  // restores it when it is still valid for the current project revision.
+  const activeCameraCurveDraft = playbackActive ? null : validCameraCurveDraft;
   useLayoutEffect(() => {
-    if (cameraCurveDraft && !activeCameraCurveDraft) {
+    if (cameraCurveDraft && !validCameraCurveDraft) {
       setCameraCurveDraft((current) => (current === cameraCurveDraft ? null : current));
     }
-  }, [activeCameraCurveDraft, cameraCurveDraft]);
-  const activeDepthPreview = !armAssembly && depthPreview &&
+  }, [validCameraCurveDraft, cameraCurveDraft]);
+  const activeDepthPreview = !playbackActive && !armAssembly && depthPreview &&
     depthPreview.projectInstanceId === projectInstanceId &&
     depthPreview.projectId === snapshot?.project.id &&
     depthPreview.projectRoot === snapshot?.projectRoot &&
@@ -471,21 +476,29 @@ export function CanvasStage({
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
   const cameraTool = !playbackActive && !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
   const shotCameraPlan = useMemo(
-    () => effectiveCameraProject && effectiveCameraShot &&
+    () => !playbackActive && effectiveCameraProject && effectiveCameraShot &&
       (effectiveCameraShot.camera?.mode === 'manual' || effectiveCameraShot.camera?.mode === 'hybrid')
       ? prepareShotCamera(effectiveCameraProject, effectiveCameraShot, 'speaker-focus')
       : null,
-    [effectiveCameraProject, effectiveCameraShot],
+    [effectiveCameraProject, effectiveCameraShot, playbackActive],
   );
-  const displayCamera = (showCameraView || playbackActive) && !armAssembly && shotCameraPlan
-    ? shotCameraPlan(effectiveCameraTimeMs)
-    : undefined;
+  // In-place playback evaluates the same formal plan as the standalone preview:
+  // every shot mode, the project camera default, and the formal project only.
+  const playbackCameraPlan = useMemo(
+    () => playbackActive && snapshot?.project && shot
+      ? prepareShotCamera(snapshot.project, shot, autoCameraEnabled ? 'speaker-focus' : 'static')
+      : null,
+    [autoCameraEnabled, playbackActive, shot, snapshot?.project],
+  );
+  const displayCamera = armAssembly ? undefined : playbackActive
+    ? playbackCameraPlan?.(timelineUi.currentTimeMs)
+    : showCameraView ? shotCameraPlan?.(effectiveCameraTimeMs) : undefined;
   const cameraViewActive = Boolean(displayCamera);
   const [parentPick, setParentPick] = useState<{ shotId: string; childId: string; instance: number | null } | null>(null);
   const pickingParent = !cameraTool && !cameraViewActive && !armAssembly &&
     parentPick?.shotId === shot?.id && parentPick?.instance === projectInstanceId &&
     parentPick?.childId === selectedLayerId ? parentPick : null;
-  const activeCurveDraft = !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
+  const activeCurveDraft = !playbackActive && !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
   const effectivePreviewTimeMs =
@@ -849,7 +862,7 @@ export function CanvasStage({
     exitOrPopFlaGraphicScope();
   }, [exitOrPopFlaGraphicScope, flaGraphicEditActive]);
   const activeOpacityPreview =
-    !armAssembly && opacityPreview &&
+    !playbackActive && !armAssembly && opacityPreview &&
     snapshot &&
     shot &&
     opacityPreview.projectInstanceId ===
@@ -1561,6 +1574,7 @@ export function CanvasStage({
                 timeMs={timelineUi.currentTimeMs}
                 throughCamera={showCameraView}
                 cameraTool={cameraTool}
+                readOnly={playbackActive}
                 onCurveDraft={setCameraCurveDraft}
                 onViewChange={(enabled) => { setCameraToolShotId(null); setShowCameraView(enabled); }}
                 onToolChange={(enabled) => {
@@ -1993,7 +2007,7 @@ export function CanvasStage({
                                  : render
                              }
                             positionAuthoringSession={
-                               !displayCamera && !cameraTool && !stageLayer.evaluated.parentSpace &&
+                               !playbackActive && !displayCamera && !cameraTool && !stageLayer.evaluated.parentSpace &&
                                positionAuthoringSnapshot?.layerId === layer.id &&
                                selectedLayerId === layer.id
                                  ? positionAuthoringSession

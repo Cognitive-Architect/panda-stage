@@ -139,6 +139,7 @@ export interface MotionKeyLaneControlProps {
   trackWidth: number;
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
+  playbackActive?: boolean;
   hasClipboard: boolean;
   hasOutgoingInterval: (timeMs: number) => boolean;
   readEasing: (timeMs: number) => AnimationInterpolation | null;
@@ -959,6 +960,7 @@ export function MotionKeyLaneControl({
   trackWidth,
   toolbarHost = null,
   productPreviewOpen = false,
+  playbackActive = false,
   hasClipboard,
   hasOutgoingInterval,
   readEasing,
@@ -1001,7 +1003,7 @@ export function MotionKeyLaneControl({
     followingAnchor !== undefined
       ? timesMs.find((timeMs) => timeMs > followingAnchor)
       : timesMs.find((timeMs) => timeMs > currentTimeMs);
-  const canEditKeys = !layer.locked && !productPreviewOpen;
+  const canEditKeys = !layer.locked && !productPreviewOpen && !playbackActive;
   const validPasteTime =
     shot.durationMs > 0 &&
     isValidFrameTime(currentTimeMs) &&

@@ -61,6 +61,7 @@ export interface CharacterMotionLaneProps {
   trackWidth?: number;
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
+  playbackActive?: boolean;
 }
 
 interface PoseClipboard {
@@ -306,6 +307,7 @@ export function CharacterMotionLane({
   trackWidth = shot.durationMs * pixelsPerMs,
   toolbarHost = null,
   productPreviewOpen = false,
+  playbackActive = false,
 }: CharacterMotionLaneProps): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -924,7 +926,7 @@ export function CharacterMotionLane({
         testIdPrefix="character-motion"
         toolbarHost={toolbarHost}
         toolbarTestId="character-motion-toolbar"
-        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen)}
+        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen && !playbackActive)}
         onCopyPose={copySelectedPose}
         onDeleteKey={deleteSelectedKey}
         onPastePose={pasteAtPlayhead}
