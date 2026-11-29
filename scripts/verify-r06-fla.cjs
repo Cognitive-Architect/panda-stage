@@ -119,6 +119,45 @@ async function verifyGraphicCharacter() {
   assert.equal(Number(after.undo), Number(before.undo) + 2);
   fs.writeFileSync(path.join(acceptance, 'character-import-result.png'), (await win.webContents.capturePage()).toPNG());
   console.log('Graphic occurrence preview, cancel, creation and adaptive assembly passed:', JSON.stringify({ parts, before, after }));
+  if (path.basename(flaPath) === 'R06-CHARACTER.fla') await verifyCanvasArmDraft();
+}
+
+async function verifyCanvasArmDraft() {
+  await js(() => document.querySelector('[data-testid="adaptive-parts-join-current-shot"]').click());
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-arm-chain"]')), 'imported character arm controls');
+  await js(() => {
+    const controls = document.querySelector('[data-testid="character-arm-chain"]');
+    controls.open = true;
+    [...controls.querySelectorAll('button')].find(button => button.textContent === '在画布装配').click();
+  });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-arm-assembly"]')), 'arm draft on the canvas');
+  const chosenPart = await js(() => {
+    const controls = document.querySelector('[data-testid="character-arm-chain"]');
+    controls.querySelector('details').open = true;
+    const part = controls.querySelector('fieldset select');
+    part.value = [...part.options].find(option => option.value && !option.disabled).value;
+    part.dispatchEvent(new Event('change', { bubbles: true }));
+    return part.value;
+  });
+  assert(chosenPart, 'a part is picked before opening the dialog');
+  const before = await state();
+  const point = await js(() => {
+    const bounds = document.querySelector('[data-testid="workbench-file-menu"]').getBoundingClientRect();
+    return { x: Math.round(bounds.x + bounds.width / 2), y: Math.round(bounds.y + bounds.height / 2) };
+  });
+  for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
+  await waitFor(() => [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === '新建项目…'), 'File menu');
+  await js(() => [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent === '新建项目…').click());
+  await waitFor(() => Boolean(document.querySelector('[data-testid="new-project-dialog"]')), 'new project over arm draft');
+  const escape = () => ['keyDown', 'keyUp'].forEach(type => win.webContents.sendInputEvent({ type, keyCode: 'Escape' }));
+  escape();
+  await waitFor(() => !document.querySelector('[data-testid="new-project-dialog"]'), 'new project cancelled');
+  assert(await js(() => Boolean(document.querySelector('[data-testid="character-arm-assembly"]'))), 'the canvas arm draft stays open');
+  assert.equal(await js(() => document.querySelector('[data-testid="character-arm-chain"] fieldset select').value), chosenPart);
+  assert.deepEqual(await state(), before, 'the arm draft and dialog do not write the project');
+  escape();
+  await waitFor(() => !document.querySelector('[data-testid="character-arm-assembly"]'), 'plain Escape closes the arm draft');
+  console.log('The canvas arm draft survives the new project dialog and still cancels with plain Escape');
 }
 
 async function run() {

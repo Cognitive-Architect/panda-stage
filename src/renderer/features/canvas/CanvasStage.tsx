@@ -1,6 +1,7 @@
 import { CanvasPropertyPreviewContext } from '../properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
+import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import {
   createRef,
   useCallback,
@@ -394,7 +395,7 @@ export function CanvasStage({
   useEffect(() => {
     if (!assemblingArm) return;
     function onKey(event: KeyboardEvent): void {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || hasVisibleModal()) return;
       event.preventDefault();
       event.stopPropagation();
       setAssembly?.(undefined);

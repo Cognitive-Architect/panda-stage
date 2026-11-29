@@ -19,6 +19,7 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon } from '../../ui';
+import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
 export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -33,13 +34,6 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
 export function isMenuOrModalKeyboardTarget(target: EventTarget | null): boolean {
   return typeof Element !== 'undefined' && target instanceof Element &&
     Boolean(target.closest('[role="menu"], [aria-modal="true"], dialog[open], [inert]'));
-}
-
-export function hasVisibleModal(): boolean {
-  return Array.from(document.querySelectorAll('[aria-modal="true"], dialog[open]')).some(
-    modal => !modal.closest('[inert], [hidden]') && modal.getClientRects().length > 0 &&
-      window.getComputedStyle(modal).visibility === 'visible',
-  );
 }
 
 export function shouldDeleteSelectedLayer(

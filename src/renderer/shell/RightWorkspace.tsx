@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
 import { DialogueSheet } from '../features/dialogue/DialogueSheet';
-import { hasVisibleModal } from '../features/properties/LayerOrderControls';
+import { hasVisibleModal } from '../ui/hasVisibleModal';
 import { usePendingDialoguePlacement } from '../features/timeline/PendingDialoguePlacement';
 import { ProjectToolsDrawer } from './ProjectToolsDrawer';
 import { RightInspector } from './RightInspector';
