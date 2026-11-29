@@ -144,6 +144,7 @@
     "verify:issue798-add-to-shot-navigation": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue798-add-to-shot-navigation",
     "verify:issue799-layout-reuse": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue799-layout-reuse",
     "verify:issue813-assembly-canvas-space": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue813-assembly-canvas-space",
+    "verify:r06-assembly": "pnpm build && electron scripts/verify-r06-assembly.cjs",
     "verify:issue820-c04-s01": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue820-c04-s01",
     "verify:issue822-c04-s04": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue822-c04-s04",
     "verify:issue657-audio-foundation": "pnpm build && electron scripts/verify-issue657-audio-foundation.cjs",
