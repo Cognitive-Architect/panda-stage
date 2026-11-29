@@ -189,6 +189,51 @@ export function characterBoneRestLocalMatrix(
   };
 }
 
+export interface CharacterBoneRotationLimits {
+  readonly minDeg: number;
+  readonly maxDeg: number;
+}
+
+/**
+ * Authored FK rotation limits of one Bone, or `null` when the Bone is not
+ * limited. Limits constrain the authored `transform.rotationDeg` pose value,
+ * which is exactly the rule the #1456 end-effector solver applies.
+ */
+export function characterBoneRotationLimits(
+  bone: Pick<CharacterBone, 'minDeg' | 'maxDeg'>,
+): CharacterBoneRotationLimits | null {
+  const { minDeg, maxDeg } = bone;
+  if (minDeg === undefined || maxDeg === undefined) return null;
+  return minDeg <= maxDeg
+    ? { minDeg, maxDeg }
+    : { minDeg: maxDeg, maxDeg: minDeg };
+}
+
+/**
+ * Shared direct-posing rule for Canvas handles and the Inspector: a limited
+ * Bone can never author a rotation outside its range. Unlimited Bones and
+ * non-finite input pass through unchanged so callers keep their own validation.
+ */
+export function clampCharacterBonePoseRotation(
+  bone: Pick<CharacterBone, 'minDeg' | 'maxDeg'>,
+  rotationDeg: number,
+): number {
+  const limits = characterBoneRotationLimits(bone);
+  if (!limits || !Number.isFinite(rotationDeg)) return rotationDeg;
+  return Math.min(limits.maxDeg, Math.max(limits.minDeg, rotationDeg));
+}
+
+/**
+ * Direct translation is offered for the root Bone and for Bones that opt out
+ * of inherited rotation (`inheritRotation: false`, a translation-only joint).
+ * Every other Bone is a rotation joint in the first direct-posing version.
+ */
+export function characterBoneAllowsPoseTranslation(
+  bone: Pick<CharacterBone, 'parentBoneId' | 'inheritRotation'>,
+): boolean {
+  return bone.parentBoneId === null || bone.inheritRotation === false;
+}
+
 function translationOnly(matrix: AffineMatrix2D): AffineMatrix2D {
   return { a: 1, b: 0, c: 0, d: 1, tx: matrix.tx, ty: matrix.ty };
 }

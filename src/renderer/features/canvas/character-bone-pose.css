@@ -1,0 +1,72 @@
+.character-bone-pose,
+.character-bone-pose svg {
+  position: absolute;
+  inset: 0;
+}
+
+.character-bone-pose {
+  z-index: 2;
+  pointer-events: none;
+}
+
+.character-bone-pose line {
+  stroke: var(--ui-color-selected-border);
+  stroke-width: 2px;
+  opacity: 0.85;
+}
+
+.character-bone-joint,
+.character-bone-translate {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.character-bone-joint {
+  width: 44px;
+  height: 44px;
+}
+
+.character-bone-joint::before {
+  content: '';
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--ui-color-selected-border);
+  border-radius: 50%;
+  background: var(--ui-color-surface-overlay);
+  box-shadow: 0 0 0 1px var(--ui-color-surface-app);
+}
+
+.character-bone-joint[data-selected='true']::before {
+  width: 15px;
+  height: 15px;
+  background: var(--ui-color-selected-border);
+}
+
+.character-bone-translate {
+  width: 26px;
+  height: 26px;
+}
+
+.character-bone-translate::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--ui-color-selected-border);
+  background: var(--ui-color-surface-overlay);
+}
+
+.character-bone-translate[data-selected='true']::before {
+  background: var(--ui-color-selected-border);
+}
+
+.character-bone-joint:active,
+.character-bone-translate:active {
+  cursor: grabbing;
+}
