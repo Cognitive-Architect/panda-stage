@@ -1432,24 +1432,29 @@ function pruneReplacedPathInstanceOverrides(
 
 /**
  * Reconciles the Shape Tween tracks attached to the replaced authored frame with
- * the replacement content (#1507 G3).
+ * the replacement content (#1507 G3, #1508 H2).
  *
  * The replace command is the only boundary that can tell an external content
  * replacement apart from a normal Shape Tween endpoint edit: endpoint authoring
  * writes the authored region and the owning pose together, while a replacement
- * rewrites only the authored region. A replacement that still equals one authored
- * pose keeps the track byte-for-byte; a same-geometry replacement with different
- * paint explicitly rebinds the affected poses so the new fill/opacity/stroke is
- * what formal evaluation shows; a geometry replacement leaves the track authored
- * (the evaluator's existing content guard already keeps it inert). Only tracks
- * targeting this authored frame/node/region are considered, so other nodes,
- * frames, Definitions and instances' tracks are never touched.
+ * rewrites only the authored region. `replacedRegions` carries the region content
+ * actually authored before the replacement, so "content unchanged" means
+ * byte-identical pre/post content — not "matches one authored tween pose", which
+ * would keep the old style track when the replacement merely equals its other
+ * endpoint (#1508 H2). Identical content keeps the track byte-for-byte; a
+ * same-geometry replacement with different paint explicitly rebinds the affected
+ * poses so the new fill/opacity/stroke is what formal evaluation shows; a
+ * geometry replacement leaves the track authored (the evaluator's existing
+ * content guard already keeps it inert). Only tracks targeting this authored
+ * frame/node/region are considered, so other nodes, frames, Definitions and
+ * instances' tracks are never touched.
  */
 function reconcileShapeTweensForReplacedContent(input: {
   readonly structure: FlaGraphicStructure;
   readonly authoredOrdinal: number;
   readonly nodePath: readonly string[];
   readonly replacementRegions: readonly FlaEditableShapeRegion[];
+  readonly replacedRegions: readonly FlaEditableShapeRegion[];
 }): FlaGraphicStructure {
   const tracks = input.structure.shapeTweenTracks;
   if (!tracks || tracks.length === 0 || input.replacementRegions.length === 0) {
@@ -1480,12 +1485,29 @@ function reconcileShapeTweensForReplacedContent(input: {
       (region) => region.regionRef === track.target.regionRef,
     );
     if (!replacement) return track;
-    const rebound = rebindFlaShapeTweenForReplacedRegion(track, replacement);
+    const replaced = input.replacedRegions.find(
+      (region) => region.regionRef === track.target.regionRef,
+    );
+    const rebound = rebindFlaShapeTweenForReplacedRegion(track, replacement, replaced);
     if (!rebound) return track;
     changed = true;
     return rebound;
   });
   return changed ? { ...input.structure, shapeTweenTracks: nextTracks } : input.structure;
+}
+
+/**
+ * Reads the region content authored for one node path before a replacement, so
+ * the replace command can compare actual pre/post content instead of matching
+ * an authored tween pose (#1508 H2).
+ */
+function authoredShapeRegionsForPath(
+  overrides: FlaGraphicDefinition['flaGraphicSharedShapeOverrides'],
+  authoredOrdinal: number,
+  nodePath: readonly string[],
+): readonly FlaEditableShapeRegion[] {
+  const override = overrides?.[String(authoredOrdinal)]?.[JSON.stringify(nodePath)];
+  return override?.regions ?? [];
 }
 
 /**
@@ -1504,7 +1526,10 @@ function reconcileShapeTweensForReplacedContent(input: {
  * mismatch to the authored content instead of silently deleting it), while a
  * same-geometry style replacement explicitly rebinds the affected track's poses
  * to the new paint so the replacement's real fill/opacity/stroke is visible
- * (#1507 G3).
+ * (#1507 G3). "Identical" is decided against the content actually authored before
+ * the replacement, never against one authored tween pose, so a replacement that
+ * only equals the tween's other endpoint cannot keep its old style track
+ * (#1508 H2).
  */
 export function replaceNativeGraphicNode(
   project: Project,
@@ -1581,6 +1606,13 @@ export function replaceNativeGraphicNode(
       authoredOrdinal,
       nodePath: completePath,
       replacementRegions: built.shapeOverride.regions,
+      // The real pre-replacement content is what proves "content unchanged"
+      // (#1508 H2): matching an authored tween pose is not sufficient.
+      replacedRegions: authoredShapeRegionsForPath(
+        definition.flaGraphicSharedShapeOverrides,
+        authoredOrdinal,
+        completePath,
+      ),
     });
   }
   const prunedProject = pruneReplacedPathInstanceOverrides(
