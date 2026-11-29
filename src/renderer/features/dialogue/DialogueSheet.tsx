@@ -41,7 +41,6 @@ import {
 import subtitleEmptyStateArt from './assets/subtitle-empty-state.png';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 import { formatTimecode, integerFrameSpanMs } from '../timeline/timeGeometry';
-import { isHorizontalPendingTrayGesture } from '../timeline/pendingDialogueDrag';
 import type { PendingTrayInteractionController } from '../timeline/PendingDialoguePlacement';
 
 export { isHorizontalPendingTrayGesture } from '../timeline/pendingDialogueDrag';
@@ -62,21 +61,6 @@ export type DialogueAuthoringMode = 'none' | 'single' | 'batch';
 // 150ms when opening a Task Tray state clears dialogue selection. Run after
 // that established transition so the newly active task keeps final focus.
 const TASK_TRAY_FOCUS_DELAY_MS = 180;
-
-function isCloudTouchLandscapeTray(element: HTMLElement): boolean {
-  return Boolean(
-    element.closest(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']",
-    ),
-  );
-}
-
-interface PendingTrayPointerState {
-  pointerId: number;
-  startX: number;
-  startY: number;
-  swiping: boolean;
-}
 
 export interface DialogueSheetProps {
   onClose?: () => void;
@@ -299,7 +283,6 @@ export function DialogueSheet({
     message: string;
   } | null>(null);
   const taskSheetRef = useRef<HTMLDivElement>(null);
-  const pendingTrayPointerRef = useRef<PendingTrayPointerState | null>(null);
 
   const focusDefaultTaskControl = useCallback((): void => {
     window.setTimeout(() => {
@@ -516,100 +499,39 @@ export function DialogueSheet({
   const handlePendingTrayPointerDown = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerDown(
-        event,
-        pendingDialogueIdFromTarget(event.target),
-      );
-      return;
-    }
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (event.pointerType === 'mouse' && event.button !== 0) {
-      pendingTrayPointerRef.current = null;
-      return;
-    }
-    pendingTrayPointerRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      swiping: false,
-    };
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerDown(
+      event,
+      pendingDialogueIdFromTarget(event.target),
+    );
   };
 
   const handlePendingTrayPointerMove = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerMove(event);
-      return;
-    }
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    const gesture = pendingTrayPointerRef.current;
-    if (!gesture || gesture.pointerId !== event.pointerId || gesture.swiping) {
-      return;
-    }
-    if (
-      isHorizontalPendingTrayGesture(
-        gesture.startX,
-        gesture.startY,
-        event.clientX,
-        event.clientY,
-      )
-    ) {
-      gesture.swiping = true;
-    }
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerMove(event);
   };
 
   const handlePendingTrayPointerUp = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerUp(event);
-      return;
-    }
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    const gesture = pendingTrayPointerRef.current;
-    if (!gesture || gesture.pointerId !== event.pointerId) return;
-    if (!gesture.swiping) {
-      pendingTrayPointerRef.current = null;
-      return;
-    }
-
-    // Keep the swipe marker through the browser's subsequent click dispatch,
-    // then clear it even when the platform emits no click for the swipe.
-    const pointerId = gesture.pointerId;
-    window.setTimeout(() => {
-      if (pendingTrayPointerRef.current?.pointerId === pointerId) {
-        pendingTrayPointerRef.current = null;
-      }
-    }, 0);
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerUp(event);
   };
 
   const handlePendingTrayPointerCancel = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerCancel(event);
-      return;
-    }
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayPointerRef.current?.pointerId === event.pointerId) {
-      pendingTrayPointerRef.current = null;
-    }
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerCancel(event);
   };
 
   const handlePendingTrayClickCapture = (
     event: React.MouseEvent<HTMLUListElement>,
   ): void => {
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onClickCapture(event);
-      return;
-    }
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (!pendingTrayPointerRef.current?.swiping) return;
-    event.preventDefault();
-    event.stopPropagation();
-    pendingTrayPointerRef.current = null;
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onClickCapture(event);
   };
 
   const speakerName = (dialogue: Dialogue): string =>

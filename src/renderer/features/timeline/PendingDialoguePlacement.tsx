@@ -80,12 +80,6 @@ interface PendingDialoguePlacementContextValue {
 const PendingDialoguePlacementContext =
   createContext<PendingDialoguePlacementContextValue | null>(null);
 
-const CLOUD_TOUCH_LANDSCAPE_SELECTOR =
-  ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']";
-
-function isCloudTouchLandscapeElement(element: HTMLElement): boolean {
-  return Boolean(element.closest(CLOUD_TOUCH_LANDSCAPE_SELECTOR));
-}
 
 export function PendingDialoguePlacementProvider({
   children,
@@ -264,7 +258,7 @@ export function PendingDialoguePlacementProvider({
 
   const interaction = useMemo<PendingTrayInteractionController>(() => ({
     onPointerDown(event, dialogueId) {
-      if (!desktopWorkbench && !isCloudTouchLandscapeElement(event.currentTarget)) return;
+      if (!desktopWorkbench) return;
       if (pointerRef.current) return;
       if (event.pointerType === 'mouse' && event.button !== 0) return;
       if (!dialogueId) return;

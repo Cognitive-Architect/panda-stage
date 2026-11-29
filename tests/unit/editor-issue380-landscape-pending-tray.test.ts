@@ -67,8 +67,8 @@ describe('Issue #380 Cloud Touch landscape Pending Subtitle Tray', () => {
     expect(isHorizontalPendingTrayGesture(0, 0, 18, 20)).toBe(false);
     expect(sheet).toContain('onClickCapture={handlePendingTrayClickCapture}');
     expect(sheet).toContain('onPointerCancel={handlePendingTrayPointerCancel}');
-    expect(sheet).toContain("data-editor-device-mode='cloud-touch'");
-    expect(sheet).toContain("data-editor-shell-layout='landscape'");
+    expect(sheet).not.toContain("data-editor-device-mode='cloud-touch'");
+    expect(sheet).not.toContain("data-editor-shell-layout='landscape'");
     expect(sheet).not.toMatch(/dragGhost|dropTarget|draggable=/iu);
     expect(sheet).not.toContain('updateProject');
     expect(sheet).not.toContain('historyStore');
