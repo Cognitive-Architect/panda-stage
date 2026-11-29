@@ -7,6 +7,9 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  characterActionInstanceCompositeKeyEasingAtShotTime,
+  characterActionInstanceHasOutgoingIntervalAtShotTime,
+  characterActionInstanceKeyShotTimes,
   characterCompositeKeyEasing,
   characterCompositeKeyTimes,
   CharacterMotionService,
@@ -22,6 +25,7 @@ import {
   hasCompositeKeyOutgoingInterval,
   isValidFrameTime,
   lastValidFrameTime,
+  resolveCharacterActionInstanceEditForInput,
   TIMELINE_FPS,
   type AnimationInterpolation,
   type CharacterMotionValues,
@@ -29,6 +33,7 @@ import {
   type Layer,
   type MouthCueEvent,
   type Project,
+  type ResolvedCharacterActionInstanceEdit,
   type Shot,
 } from '../../../domain';
 import {
@@ -92,6 +97,23 @@ interface MotionTargetAdapter {
   hasTarget(project: Project, layer: Layer, targetId: string): boolean;
   isSelected(targetId: string): boolean;
   select(targetId: string): void;
+  /**
+   * #1492: when the playhead is inside an instance-scoped action copy, the lane
+   * renders that copy's SOURCE keys mapped onto the current loop cycle instead
+   * of the Layer clip keys. Returning `null`/omitting keeps the historical clip
+   * marker behaviour.
+   */
+  instanceKeyTimes?(edit: ResolvedCharacterActionInstanceEdit, partId: string): number[];
+  instanceHasOutgoingInterval?(
+    edit: ResolvedCharacterActionInstanceEdit,
+    partId: string,
+    shotTimeMs: number,
+  ): boolean;
+  instanceEasing?(
+    edit: ResolvedCharacterActionInstanceEdit,
+    partId: string,
+    shotTimeMs: number,
+  ): AnimationInterpolation | null;
 }
 
 const motionService = new CharacterMotionService();
@@ -158,6 +180,11 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
       characterMotionParts(project, layer).some((part) => part.partId === targetId),
     isSelected: (targetId) => selectionStore.getSelectedCharacterPartId() === targetId,
     select: (targetId) => selectionStore.selectCharacterPart(targetId),
+    instanceKeyTimes: (edit, partId) => characterActionInstanceKeyShotTimes(edit, partId),
+    instanceHasOutgoingInterval: (edit, partId, shotTimeMs) =>
+      characterActionInstanceHasOutgoingIntervalAtShotTime(edit, partId, shotTimeMs),
+    instanceEasing: (edit, partId, shotTimeMs) =>
+      characterActionInstanceCompositeKeyEasingAtShotTime(edit, partId, shotTimeMs),
   },
   v3: {
     kind: 'v3',
@@ -246,6 +273,8 @@ function isCurrentCharacterMotionContext(input: {
   requireSelectedTarget?: boolean;
   keyTimeMs?: number;
   keyTimesMs?: readonly number[];
+  /** #1492: source keys of the active instance copy, when present. */
+  instanceKeyTimes?: readonly number[];
 }): input is typeof input & { snapshot: EditorProjectSnapshot } {
   const {
     adapter,
@@ -276,7 +305,7 @@ function isCurrentCharacterMotionContext(input: {
   }
   const timesToCheck = keyTimesMs ?? (keyTimeMs === undefined ? null : [keyTimeMs]);
   if (!timesToCheck) return true;
-  const currentTimes = adapter.keyTimes(layer, targetId);
+  const currentTimes = input.instanceKeyTimes ?? adapter.keyTimes(layer, targetId);
   return timesToCheck.every((candidate) => currentTimes.includes(candidate));
 }
 
@@ -552,11 +581,37 @@ export function CharacterMotionLane({
   }
 
   const adapter = ADAPTERS[laneMode];
+  // #1492: inside an instance-scoped action copy the lane shows the copy's
+  // source keys on the current loop cycle; every key operation then goes
+  // through the same source-time resolver as formal playback.
+  const instanceEdit = laneMode === 'v1'
+    ? resolveCharacterActionInstanceEditForInput(project, {
+        shotId: shot.id,
+        layerId: layer.id,
+        timeMs: currentTimeMs,
+      })
+    : undefined;
+  const instanceKeyTimesFor = (targetId: string): number[] | null =>
+    instanceEdit && adapter.instanceKeyTimes
+      ? adapter.instanceKeyTimes(instanceEdit, targetId)
+      : null;
+  const keyTimesFor = (targetId: string): number[] =>
+    instanceKeyTimesFor(targetId) ?? adapter.keyTimes(layer, targetId);
+  const hasOutgoingIntervalFor = (targetId: string, shotTimeMs: number): boolean =>
+    instanceEdit && adapter.instanceHasOutgoingInterval
+      ? adapter.instanceHasOutgoingInterval(instanceEdit, targetId, shotTimeMs)
+      : adapter.hasOutgoingInterval(layer, targetId, shotTimeMs);
+  const easingFor = (targetId: string, shotTimeMs: number): AnimationInterpolation | null =>
+    instanceEdit && adapter.instanceEasing
+      ? adapter.instanceEasing(instanceEdit, targetId, shotTimeMs)
+      : adapter.easing(layer, targetId, shotTimeMs);
   const authoredPartIds =
     laneMode === 'v1'
       ? new Set(
           allParts
-            .filter((part) => hasAuthoredCharacterPartMotion(layer, part.partId))
+            .filter((part) =>
+              hasAuthoredCharacterPartMotion(layer, part.partId) ||
+              (instanceKeyTimesFor(part.partId)?.length ?? 0) > 0)
             .map((part) => part.partId),
         )
       : new Set<string>();
@@ -582,14 +637,14 @@ export function CharacterMotionLane({
             visibleParts
               .filter((part) => authoredPartIds.has(part.partId))
               .flatMap((part) =>
-                adapter.keyTimes(layer, part.partId).filter((time) => time <= shot.durationMs),
+                keyTimesFor(part.partId).filter((time) => time <= shot.durationMs),
               ),
           ),
         ].sort((left, right) => left - right)
       : [];
 
   const activeTimes = activeTarget
-    ? adapter.keyTimes(layer, activeTarget).filter((time) => time <= shot.durationMs)
+    ? keyTimesFor(activeTarget).filter((time) => time <= shot.durationMs)
     : [];
   const selectedKeyTimes =
     activeTarget && selectedKey?.targetId === activeTarget
@@ -612,11 +667,11 @@ export function CharacterMotionLane({
   const hasOutgoingInterval = Boolean(
     activeTarget &&
       singleSelectedKeyTime !== null &&
-      adapter.hasOutgoingInterval(layer, activeTarget, singleSelectedKeyTime),
+      hasOutgoingIntervalFor(activeTarget, singleSelectedKeyTime),
   );
   const selectedEasing =
     hasOutgoingInterval && activeTarget && singleSelectedKeyTime !== null
-      ? adapter.easing(layer, activeTarget, singleSelectedKeyTime)
+      ? easingFor(activeTarget, singleSelectedKeyTime)
       : null;
   const clipboardMatches = clipboard?.scope === scopeKey;
   const validPasteTime =
@@ -771,7 +826,7 @@ export function CharacterMotionLane({
     selected: boolean,
     extraMarkerAttributes?: Record<string, string>,
   ) => {
-    const times = adapter.keyTimes(layer, targetKey).filter((time) => time <= shot.durationMs);
+    const times = keyTimesFor(targetKey).filter((time) => time <= shot.durationMs);
     return (
       <MotionKeyTrackStrip
         currentTimeMs={currentTimeMs}

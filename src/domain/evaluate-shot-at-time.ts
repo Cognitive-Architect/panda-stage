@@ -60,6 +60,10 @@ import {
   type LayerBasePose,
 } from './layer-animation';
 import { resolveCharacterActionForLayer } from './character-part-animation';
+import {
+  resolveCharacterActionSourceSample,
+  type CharacterActionSourceMapping,
+} from './character-action-source-time';
 import { evaluateLayerPinWarp, type EvaluatedPinWarp } from './pin-warp';
 
 /**
@@ -119,7 +123,19 @@ export interface EvaluatedLayer {
   mouthPose?: MouthPose;
   /** Transient named Character action replacing the base Character visual. */
   characterAction?: BakedCharacterAction;
-  layeredCharacterAction?: { action: LayeredCharacterAction; localTimeMs: number };
+  /**
+   * Transient layered Character action with the resolved source clock. Editing
+   * (`sourceFrameTime`) and playback (`localTimeMs`) both come from the single
+   * #1492 source-time resolver.
+   */
+  layeredCharacterAction?: {
+    action: LayeredCharacterAction;
+    localTimeMs: number;
+    sourceFrameTimeMs: number;
+    loopIndex: number;
+    holding: boolean;
+    mapping: CharacterActionSourceMapping;
+  };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
   animationFrame?: {
@@ -938,8 +954,38 @@ export function evaluateShotAtTime(
       const activeCharacterAction = bakedAction && actionAnimation && actionFrame
         ? bakedAction
         : undefined;
+      // #1492: the layered action always samples the single pure source-time
+      // resolver. Unsupported authored windows degrade to the legacy
+      // `shotTimeMs - event.startMs` clock rather than guessing a window.
       const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
-        ? { action: characterAction, localTimeMs: timeMs - actionEvent.startMs }
+        ? (() => {
+            const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
+            if (!sample) {
+              return {
+                action: characterAction,
+                localTimeMs: timeMs - actionEvent.startMs,
+                sourceFrameTimeMs: frameTimeMs(Math.round(((timeMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
+                loopIndex: 0,
+                holding: false,
+                mapping: {
+                  sourceStartMs: 0,
+                  sourceEndMs: actionEvent.endMs - actionEvent.startMs,
+                  playbackRate: 1,
+                  loop: false,
+                  passDurationMs: actionEvent.endMs - actionEvent.startMs,
+                  lineage: 'legacy',
+                } as CharacterActionSourceMapping,
+              };
+            }
+            return {
+              action: characterAction,
+              localTimeMs: sample.continuousSourceTimeMs,
+              sourceFrameTimeMs: sample.sourceFrameTimeMs,
+              loopIndex: sample.loopIndex,
+              holding: sample.holding,
+              mapping: sample.mapping,
+            };
+          })()
         : undefined;
       const preTrack = evaluateLayerPreTrackState(
         shot,

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  characterActionSourceExtentMs,
   resolveTimelineFrameTime,
   type CharacterAction,
   type CharacterActionEvent,
@@ -47,6 +48,13 @@ export function CharacterActionAtTimeControl({
   const [editing, setEditing] = useState<{ id: string; actionId: string } | null>(null);
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
+  const [sourceDraft, setSourceDraft] = useState<{
+    eventId: string;
+    sourceStartMs: number;
+    sourceEndMs: number;
+    playbackRate: number;
+    loop: boolean;
+  } | null>(null);
   const [error, setError] = useState('');
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
   const events = shot.timelineEvents
@@ -85,6 +93,43 @@ export function CharacterActionAtTimeControl({
   const revertFromInstance = (eventId: string): void => {
     const result = characterActionAuthoringStore.revertFromInstance(eventId);
     setError(result.ok ? '' : result.error ?? '无法恢复共享角色动作。');
+  };
+  // #1492: source window / rate / loop draft. Nothing is written until "应用";
+  // one confirmation is one History entry, "取消" leaves the project untouched.
+  const layeredActionForEvent = (event: CharacterActionEvent) => {
+    const action = allActions.find((candidate) => candidate.id === event.actionId);
+    return action && 'kind' in action ? action : undefined;
+  };
+  const sourceDraftForEvent = (event: CharacterActionEvent) => {
+    const action = layeredActionForEvent(event);
+    if (!action) return null;
+    const extent = Math.max(1, characterActionSourceExtentMs(action));
+    const eventDuration = Math.max(1, event.endMs - event.startMs);
+    const authored = event.sourceStartMs !== undefined || event.sourceEndMs !== undefined;
+    return {
+      eventId: event.id,
+      sourceStartMs: event.sourceStartMs ?? 0,
+      sourceEndMs: event.sourceEndMs ?? (authored ? extent : Math.min(extent, eventDuration)),
+      playbackRate: event.playbackRate ?? 1,
+      loop: event.loop === true,
+    };
+  };
+  const applySourceDraft = (): void => {
+    if (!sourceDraft) return;
+    const result = characterActionAuthoringStore.applySourceMapping(sourceDraft.eventId, {
+      sourceStartMs: sourceDraft.sourceStartMs,
+      sourceEndMs: sourceDraft.sourceEndMs,
+      playbackRate: sourceDraft.playbackRate,
+      loop: sourceDraft.loop,
+    });
+    if (result.ok) setSourceDraft(null);
+    setError(result.ok ? '' : result.error ?? '无法调整动作源时间段。');
+  };
+  const resetSourceDraft = (): void => {
+    if (!sourceDraft) return;
+    const result = characterActionAuthoringStore.resetSourceMapping(sourceDraft.eventId);
+    if (result.ok) setSourceDraft(null);
+    setError(result.ok ? '' : result.error ?? '无法恢复动作源时间。');
   };
 
   return (
@@ -145,12 +190,46 @@ export function CharacterActionAtTimeControl({
               <div className="character-action-instance-row">
                 {baked
                   ? <span className="character-action-instance-note">整图动作不支持局部修改</span>
-                  : instanceCopy
-                    ? <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
-                        onClick={() => revertFromInstance(event.id)}>恢复共享动作</button>
-                    : <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
-                        onClick={() => copyForInstance(event.id)}>复制为可编辑副本</button>}
+                  : <>
+                      {instanceCopy
+                        ? <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                            onClick={() => revertFromInstance(event.id)}>恢复共享动作</button>
+                        : <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                            onClick={() => copyForInstance(event.id)}>复制为可编辑副本</button>}
+                      <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                        aria-label={`调整源时间段 ${name}`}
+                        onClick={() => { setSourceDraft(sourceDraftForEvent(event)); setError(''); }}>
+                        裁剪/变速
+                      </button>
+                    </>}
               </div>
+              {!baked && sourceDraft?.eventId === event.id
+                ? <div className="character-action-range-fields" data-testid="character-action-source-fields">
+                    <label>源起点（毫秒） <input aria-label="源起点时间" type="number" min={0} step={1}
+                      disabled={layer.locked} value={sourceDraft.sourceStartMs}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, sourceStartMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>源终点（毫秒） <input aria-label="源终点时间" type="number" min={1} step={1}
+                      disabled={layer.locked} value={sourceDraft.sourceEndMs}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, sourceEndMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>播放速率 <input aria-label="动作播放速率" type="number" min={0.05} max={8} step={0.25}
+                      disabled={layer.locked} value={sourceDraft.playbackRate}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, playbackRate: Number(change.target.value) }
+                        : current)} /></label>
+                    <label><input aria-label="循环播放源片段" type="checkbox" disabled={layer.locked}
+                      checked={sourceDraft.loop}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, loop: change.target.checked }
+                        : current)} />循环</label>
+                    <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
+                    <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
+                    <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>
+                  </div>
+                : null}
             </li>;
           })}
         </ul>

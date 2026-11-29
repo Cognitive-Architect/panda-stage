@@ -29,7 +29,13 @@ import {
 import { ProjectSchema, type Project } from '../models/project';
 import { CharacterService } from './CharacterService';
 import {
+  deleteCharacterActionInstanceKey,
+  pasteCharacterActionInstancePose,
+  planCharacterActionInstanceKeysRetime,
   resolveCharacterActionInstanceEditForInput,
+  retimeCharacterActionInstanceKey,
+  retimeCharacterActionInstanceKeys,
+  setCharacterActionInstanceKeyEasing,
   writeCharacterActionInstanceValues,
   type CharacterActionInstanceEdit,
 } from './CharacterActionCopyService';
@@ -40,6 +46,7 @@ import {
 import {
   isValidFrameTime,
   lastValidFrameTime,
+  TIMELINE_FPS,
 } from '../timeline/frame-grid';
 
 export const NEUTRAL_CHARACTER_MOTION = { ...NEUTRAL_ANIMATION_MOTION };
@@ -134,7 +141,9 @@ export function characterMotionValues(project: Project, input: CharacterMotionIn
   }
   for (const track of actionEdit.action.tracks) {
     if (track.partId !== input.partId) continue;
-    values[track.property] = evaluateAnimationTrackAtTime(track, actionEdit.localTimeMs);
+    // Editing display and preview read the quantized source frame; formal
+    // playback samples the continuous source clock.
+    values[track.property] = evaluateAnimationTrackAtTime(track, actionEdit.sourceFrameTimeMs);
   }
   return values;
 }
@@ -276,6 +285,12 @@ export class CharacterMotionService {
     const { shot, layer } = requireEditableClipContext(project, input);
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     if (input.timeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
+    // #1492: inside an instance-scoped copy the source action tracks are the
+    // only formal playback data; the Layer clip must not receive competing keys.
+    const actionEdit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: input.shotId, layerId: input.layerId, timeMs: input.timeMs,
+    });
+    if (actionEdit) return deleteCharacterActionInstanceKey(project, actionEdit, input.partId);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     if (!clip) throw new Error('找不到要删除的动作关键帧。');
     const nextTracks = deleteTargetKeyAtTime(
@@ -303,6 +318,20 @@ export class CharacterMotionService {
     if (!isValidFrameTime(input.toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
     if (input.fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
     if (input.toTimeMs === 0) throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
+    // #1492: instance copies retime their source keys; the Shot-time drag is
+    // mapped through the same rate/trim source-time resolver.
+    const actionEdit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: input.shotId, layerId: input.layerId, timeMs: input.fromTimeMs,
+    });
+    if (actionEdit) {
+      return retimeCharacterActionInstanceKey(
+        project,
+        actionEdit,
+        input.partId,
+        input.fromTimeMs,
+        input.toTimeMs,
+      );
+    }
 
     const target = partTargetRef(layer.id, input.partId);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
@@ -327,6 +356,15 @@ export class CharacterMotionService {
     input: CharacterMotionBatchRetimeInput,
   ): CharacterMotionBatchRetimePlan {
     const { shot, layer } = requireEditableClipContext(project, input);
+    const batchEdit = input.fromTimesMs.length
+      ? resolveCharacterActionInstanceEditForInput(project, {
+          shotId: input.shotId, layerId: input.layerId, timeMs: input.fromTimesMs[0]!,
+        })
+      : undefined;
+    if (batchEdit) {
+      const deltaFrames = input.deltaFrames ?? Math.round(((input.deltaMs ?? 0) * TIMELINE_FPS) / 1_000);
+      return planCharacterActionInstanceKeysRetime(batchEdit, input.partId, input.fromTimesMs, deltaFrames);
+    }
     const plan = planTargetKeysRetime(
       (layer.animationClip?.version === 1 ? layer.animationClip.tracks : []),
       partTargetRef(layer.id, input.partId),
@@ -344,9 +382,18 @@ export class CharacterMotionService {
 
   /** Atomically shift multiple selected Composite Keys on the same Part once with full-batch validation. */
   retimeCompositeKeys(project: Project, input: CharacterMotionBatchRetimeInput): Project {
+    const { shot, layer } = requireEditableClipContext(project, input);
+    const actionEdit = input.fromTimesMs.length
+      ? resolveCharacterActionInstanceEditForInput(project, {
+          shotId: input.shotId, layerId: input.layerId, timeMs: input.fromTimesMs[0]!,
+        })
+      : undefined;
+    if (actionEdit) {
+      const deltaFrames = input.deltaFrames ?? Math.round(((input.deltaMs ?? 0) * TIMELINE_FPS) / 1_000);
+      return retimeCharacterActionInstanceKeys(project, actionEdit, input.partId, input.fromTimesMs, deltaFrames);
+    }
     const plan = this.planCompositeKeysRetime(project, input);
     if (!plan.changed) return project;
-    const { shot, layer } = requireEditableClipContext(project, input);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     if (!clip) throw new Error('找不到要移动的动作关键帧。');
     const nextTracks = applyTargetKeyMoves(
@@ -380,6 +427,12 @@ export class CharacterMotionService {
       }
     }
 
+    const actionEdit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: input.shotId, layerId: input.layerId, timeMs: input.targetTimeMs,
+    });
+    if (actionEdit) {
+      return pasteCharacterActionInstancePose(project, actionEdit, input.partId, input.pose);
+    }
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
     const basis = clip.targetBases.find((candidate) => candidate.target.partId === input.partId);
     if (!basis || !basis.visible) throw new Error('无法编辑此动画部件。');
@@ -407,6 +460,12 @@ export class CharacterMotionService {
     const { shot, layer } = requireEditableClipContext(project, input);
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     const easing = AnimationInterpolationSchema.parse(input.interpolationToNext);
+    const actionEdit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: input.shotId, layerId: input.layerId, timeMs: input.timeMs,
+    });
+    if (actionEdit) {
+      return setCharacterActionInstanceKeyEasing(project, actionEdit, input.partId, easing);
+    }
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     const compositeTimes = characterCompositeKeyTimes(layer, input.partId);
     if (!clip || !compositeTimes.includes(input.timeMs)) {

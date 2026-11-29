@@ -109,6 +109,12 @@ export function upsertCharacterActionEvent(
     startMs: values.startMs,
     endMs: values.endMs,
     actionId: values.actionId,
+    // Whole-segment moves must not silently drop the optional #1492 source
+    // window / rate / loop fields.
+    ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),
+    ...(existing?.sourceEndMs !== undefined ? { sourceEndMs: existing.sourceEndMs } : {}),
+    ...(existing?.playbackRate !== undefined ? { playbackRate: existing.playbackRate } : {}),
+    ...(existing?.loop !== undefined ? { loop: existing.loop } : {}),
   });
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)
@@ -123,13 +129,35 @@ export function deleteCharacterActionEvent(
   layerId: string,
   eventId: string,
 ): Project {
-  const { shot } = selectedCharacterShot(project, shotId, layerId);
+  const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const event = shot.timelineEvents.find((candidate) => candidate.id === eventId);
   if (event?.type !== 'character-action' || event.layerId !== layerId) {
     throw new Error('该角色动作段已不存在。');
   }
-  return replaceShot(project, {
+  const nextShot = {
     ...shot,
     timelineEvents: shot.timelineEvents.filter((candidate) => candidate.id !== eventId),
-  });
+  };
+  // #1492: only clean up an instance-private copy that this project no longer
+  // references. Shared actions and the #1470 mapping/shared sources are kept.
+  const character = project.characters.find((candidate) => candidate.id === characterId);
+  if (!character || character.mode !== 'adaptive-parts') {
+    return replaceShot(project, nextShot);
+  }
+  const action = character.actions?.find((candidate) => candidate.id === event.actionId);
+  if (!action || !('kind' in action) || !action.instanceScope || !action.originActionId) {
+    return replaceShot(project, nextShot);
+  }
+  const stillReferenced = project.shots.some((candidateShot) => candidateShot.timelineEvents.some(
+    (candidateEvent) =>
+      candidateEvent.type === 'character-action' &&
+      candidateEvent.id !== eventId &&
+      candidateEvent.actionId === event.actionId,
+  ));
+  if (stillReferenced) return replaceShot(project, nextShot);
+  const nextCharacters = project.characters.map((candidate) =>
+    candidate.id === character.id
+      ? { ...character, actions: (character.actions ?? []).filter((entry) => entry.id !== event.actionId) }
+      : candidate);
+  return ProjectSchema.parse({ ...project, characters: nextCharacters, shots: project.shots.map((candidate) => candidate.id === shot.id ? nextShot : candidate) });
 }
