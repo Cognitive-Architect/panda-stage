@@ -23,7 +23,9 @@ import {
 } from '../models';
 import {
   FlaGraphicStructureSchema,
+  isFlaGraphicEditableSubtreeShapeNode,
   resolveFlaGraphicStructureFrame,
+  unapplyFlaGraphicSubtreeViewBox,
   type FlaGraphicStructure,
   type FlaGraphicStructureFrame,
   type FlaGraphicStructureLayer,
@@ -249,12 +251,50 @@ function leafContentRect(leaf: ResolvedContentLeaf): { x: number; y: number; wid
   }
   const bounds = unionFlaShapeRegionBounds(leaf.regions, leaf.residueStrokes);
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) return null;
+  // `leaf.worldTransform` is already the content's visual matrix (the viewBox
+  // origin was removed when the leaf was captured), so region path coordinates
+  // are measured without subtracting `baseViewBox` a second time (#1510 U1).
   return {
-    x: bounds.x - leaf.baseViewBox.x,
-    y: bounds.y - leaf.baseViewBox.y,
+    x: bounds.x,
+    y: bounds.y,
     width: bounds.width,
     height: bounds.height,
   };
+}
+
+/**
+ * Converts an evaluated leaf's visible matrix into the authored matrix a new
+ * native node stores (#1510 U1).
+ *
+ * The evaluator composes a subtree Shape's `fallbackViewBox` origin into
+ * `worldTransform`, and a native leaf re-applies its own viewBox through
+ * `applyFlaGraphicSubtreeViewBox`. Removing that origin exactly once here keeps
+ * the copied/created content at the same visible position and bounds instead of
+ * drifting by the origin on every extraction. Replacement entry points keep the
+ * target's authored placement and must not use this conversion.
+ */
+function authoredLeafTransform(node: EvaluatedFlaGraphicNode): AffineMatrix2D {
+  // Extracted region siblings are evaluated from the same subtree contract with
+  // a synthetic source node that the exported helper's editable-Shape guard does
+  // not cover, so mirror `applyFlaGraphicSubtreeViewBox`'s own condition.
+  const appliedViewBox =
+    node.source.type === 'opaque' && node.source.fallbackScope === 'subtree'
+      ? node.source.fallbackViewBox
+      : undefined;
+  if (appliedViewBox && isFlaGraphicEditableSubtreeShapeNode(node.source)) {
+    return finiteMatrix(unapplyFlaGraphicSubtreeViewBox(node.source, node.worldTransform));
+  }
+  if (!appliedViewBox) return finiteMatrix(node.worldTransform);
+  return finiteMatrix(
+    multiplyAffineMatrices(node.worldTransform, {
+      a: 1,
+      b: 0,
+      c: 0,
+      d: 1,
+      tx: -appliedViewBox.x,
+      ty: -appliedViewBox.y,
+    }),
+  );
 }
 
 function collectEvaluatedNodes(
@@ -307,7 +347,7 @@ function collectContentLeaves(input: {
       leaves.push({
         kind: 'vector',
         label: labelOfNode(node),
-        worldTransform: finiteMatrix(node.worldTransform),
+        worldTransform: authoredLeafTransform(node),
         baseViewBox: { ...node.vectorVisual.baseViewBox },
         regions: node.vectorVisual.regions.map(cloneRegion),
         residueStrokes: (node.vectorVisual.residueStrokes ?? []).map(cloneStroke),
@@ -334,7 +374,7 @@ function collectContentLeaves(input: {
       leaves.push({
         kind: 'bitmap',
         label: asset.name || source.bitmapRef,
-        worldTransform: finiteMatrix(node.worldTransform),
+        worldTransform: authoredLeafTransform(node),
         assetId: asset.id,
         assetName: asset.name,
         width: asset.width ?? 0,
