@@ -122,6 +122,46 @@ export interface FlaGraphicInternalTimelineContext {
   readonly internalTimeMs: number;
   readonly fps: number;
   readonly timelineAuthoringActive: boolean;
+  /**
+   * Playback formally suspends the interactive internal-timeline view. The
+   * context is kept (internal time and authoring flag included) so the paused
+   * definition scope resumes when playback stops, but seek and authoring
+   * writes are rejected while suspended.
+   */
+  readonly suspended: boolean;
+}
+
+/**
+ * True when both contexts describe the same Graphic definition timeline target.
+ * Internal time and authoring state may only carry over inside one layer /
+ * animation / structure frame; matching `animationId` alone is not enough.
+ */
+export function isSameFlaGraphicInternalTimelineTarget(
+  previous: Pick<
+    FlaGraphicInternalTimelineContext,
+    'layerId' | 'animationId' | 'frameOrdinal'
+  > | null,
+  next: Pick<
+    FlaGraphicInternalTimelineContext,
+    'layerId' | 'animationId' | 'frameOrdinal'
+  >,
+): boolean {
+  return Boolean(
+    previous &&
+      previous.layerId === next.layerId &&
+      previous.animationId === next.animationId &&
+      previous.frameOrdinal === next.frameOrdinal,
+  );
+}
+
+/**
+ * The internal-timeline tools render only while playback has not formally
+ * suspended the session; the context itself intentionally stays alive.
+ */
+export function isFlaGraphicInternalTimelineInteractive(
+  context: FlaGraphicInternalTimelineContext | null,
+): context is FlaGraphicInternalTimelineContext {
+  return context !== null && !context.suspended;
 }
 
 export interface TimelineUiState {
@@ -229,10 +269,11 @@ export class TimelineUiStore {
     context:
       | (Omit<
           FlaGraphicInternalTimelineContext,
-          'internalTimeMs' | 'timelineAuthoringActive'
+          'internalTimeMs' | 'timelineAuthoringActive' | 'suspended'
         > & {
           readonly internalTimeMs?: number;
           readonly timelineAuthoringActive?: boolean;
+          readonly suspended?: boolean;
         })
       | null,
   ): void {
@@ -242,24 +283,20 @@ export class TimelineUiStore {
       return;
     }
     const prev = this.state.flaGraphicInternalContext;
+    const sameTarget = isSameFlaGraphicInternalTimelineTarget(prev, context);
     const internalTimeMs =
-      context.internalTimeMs ??
-      (prev && prev.animationId === context.animationId
-        ? prev.internalTimeMs
-        : 0);
+      context.internalTimeMs ?? (sameTarget && prev ? prev.internalTimeMs : 0);
     const timelineAuthoringActive =
       context.timelineAuthoringActive ??
-      (prev && prev.animationId === context.animationId
-        ? prev.timelineAuthoringActive
-        : false);
+      (sameTarget && prev ? prev.timelineAuthoringActive : false);
+    const suspended = context.suspended ?? false;
     if (
       prev &&
-      prev.layerId === context.layerId &&
-      prev.animationId === context.animationId &&
-      prev.frameOrdinal === context.frameOrdinal &&
+      sameTarget &&
       prev.internalTimeMs === internalTimeMs &&
       prev.fps === context.fps &&
       prev.timelineAuthoringActive === timelineAuthoringActive &&
+      prev.suspended === suspended &&
       JSON.stringify(prev.selectedNodePath) ===
         JSON.stringify(context.selectedNodePath)
     ) {
@@ -274,13 +311,16 @@ export class TimelineUiStore {
         internalTimeMs,
         fps: context.fps,
         timelineAuthoringActive,
+        suspended,
       },
     });
   }
 
   setFlaGraphicTimelineAuthoringActive(active: boolean): void {
     const current = this.state.flaGraphicInternalContext;
-    if (!current || current.timelineAuthoringActive === active) return;
+    if (!current || current.suspended || current.timelineAuthoringActive === active) {
+      return;
+    }
     this.patch({
       flaGraphicInternalContext: {
         ...current,
@@ -291,7 +331,7 @@ export class TimelineUiStore {
 
   seekFlaGraphicInternalTime(timeMs: number, durationMs = 10_000): void {
     const current = this.state.flaGraphicInternalContext;
-    if (!current) return;
+    if (!current || current.suspended) return;
     const clamped = clampTime(timeMs, durationMs);
     const snapped = Math.min(snapToFrame(clamped), durationMs);
     if (

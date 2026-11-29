@@ -686,6 +686,7 @@ describe('STRUCT-04-E6-FIX-01 internal timeline fixes & regressions', () => {
           internalTimeMs: 0,
           fps: 12,
           timelineAuthoringActive: true,
+          suspended: false,
         },
         project: seeded,
       }),
