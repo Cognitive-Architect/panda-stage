@@ -18,6 +18,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { adaptiveCharacterOf, buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
 const BONE_ROOT = '00000000-0000-4000-8000-000000000301';
 const BONE_CHILD = '00000000-0000-4000-8000-000000000302';
@@ -284,6 +285,64 @@ describe('character bone composite key authoring', () => {
     expect(layerOf(pasted, input.layerId).animationClip).not.toBe(
       layerOf(project, input.layerId).animationClip,
     );
+  });
+
+  it('clamps a pasted pose to the current authored FK limits without rewriting old keys', () => {
+    const input = fixture();
+    // The 90° pose was authored while the limit was still [-140, 140].
+    let project = key(input, BONE_CHILD, 0, { 'transform.rotationDeg': 90 });
+    // Tightening the authored limit afterwards must apply to the future paste.
+    project = service.updateBone(project, input.characterId, BONE_CHILD, { maxDeg: 45 });
+    const source = readCharacterBoneAuthoredKeyValues(layerOf(project, input.layerId), BONE_CHILD, 0)!;
+    const copiedPose = {
+      'transform.offsetX': source['transform.offsetX'] ?? 0,
+      'transform.offsetY': source['transform.offsetY'] ?? 0,
+      'transform.rotationDeg': source['transform.rotationDeg'] ?? 0,
+      'transform.scaleX': source['transform.scaleX'] ?? 1,
+      'transform.scaleY': source['transform.scaleY'] ?? 1,
+    };
+    expect(copiedPose['transform.rotationDeg']).toBe(90);
+    const pasted = service.pasteBonePose(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      boneId: BONE_CHILD,
+      targetTimeMs: 500,
+      pose: copiedPose,
+    });
+    expect(pasted).not.toBe(project);
+    // The pasted frame follows the current Bone definition, not the copied 90°.
+    expect(characterBonePoseValues(pasted, {
+      shotId: input.shotId, layerId: input.layerId, boneId: BONE_CHILD, timeMs: 500,
+    })['transform.rotationDeg']).toBe(45);
+    // The old key is history: pasting never rewrites the 0 ms authored 90°.
+    expect(readCharacterBoneAuthoredKeyValues(layerOf(pasted, input.layerId), BONE_CHILD, 0))
+      .toMatchObject({ 'transform.rotationDeg': 90 });
+    // Other Bones gain no copied track, and the Schema is untouched.
+    expect(layerOf(pasted, input.layerId).animationClip!.tracks.some((track) =>
+      track.target.kind === 'character-bone' && track.target.boneId === BONE_ROOT)).toBe(false);
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(pasted)))).toEqual(pasted);
+    // The shared formal evaluation and the Bone track agree at the pasted frame.
+    const shot = pasted.shots.find(({ id }) => id === input.shotId)!;
+    const evaluatedChild = evaluateShotAtTime(shot, 500, pasted).layers
+      .find(({ id }) => id === input.layerId)!.characterBonePose!
+      .find(({ boneId }) => boneId === BONE_CHILD)!;
+    expect(evaluatedChild.values.rotationDeg).toBe(45);
+    // An unlimited Bone still accepts the very same copied 90° pose.
+    const rootPasted = service.pasteBonePose(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      boneId: BONE_ROOT,
+      targetTimeMs: 500,
+      pose: { ...copiedPose, 'transform.rotationDeg': 90 },
+    });
+    expect(characterBonePoseValues(rootPasted, {
+      shotId: input.shotId, layerId: input.layerId, boneId: BONE_ROOT, timeMs: 500,
+    })['transform.rotationDeg']).toBe(90);
+    // One paste is one Project update, so the caller records exactly one Undo.
+    const editor = new EditorProjectStore();
+    editor.open('D:/test-paste-bone-limit', project);
+    editor.updateProject(pasted, '粘贴骨骼姿势');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
   });
 
   it('marks a Bone as authored only after non-neutral keys exist', () => {
