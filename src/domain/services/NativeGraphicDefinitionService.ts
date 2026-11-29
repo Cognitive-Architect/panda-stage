@@ -1,6 +1,12 @@
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
-import { multiplyAffineMatrices } from '../../shared/affine-matrix';
-import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicNode } from '../evaluate-fla-graphic';
+import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
+import type { FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
+import {
+  evaluateFlaGraphicNodeCompositePlan,
+  evaluateFlaGraphicVisual,
+  type EvaluatedFlaGraphicClipPath,
+  type EvaluatedFlaGraphicNode,
+} from '../evaluate-fla-graphic';
 import {
   cloneFlaEditableShapeRegion,
   unionFlaShapeRegionBounds,
@@ -40,7 +46,20 @@ export const NATIVE_GRAPHIC_SOURCE_FPS = 24;
 export const NATIVE_GRAPHIC_LAYER_NAME = '原生内容';
 const NATIVE_GRAPHIC_DEFAULT_NAME = '原生元件';
 const NAME_MAX_LENGTH = 200;
+const IDENTITY_MATRIX: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 
+/** One supported static clip Shape, in the source Definition's world space. */
+interface ResolvedLeafClipShape {
+  readonly shapeId: string;
+  readonly pathData: readonly string[];
+  readonly worldTransform: AffineMatrix2D;
+}
+
+interface ResolvedLeafClipPath {
+  readonly shapes: readonly ResolvedLeafClipShape[];
+}
+
+type StructureClipPaths = NonNullable<FlaGraphicStructureNode['clipPaths']>;
 
 interface ResolvedVectorLeaf {
   readonly kind: 'vector';
@@ -50,6 +69,8 @@ interface ResolvedVectorLeaf {
   readonly regions: readonly FlaEditableShapeRegion[];
   readonly residueStrokes: readonly FlaEditableStroke[];
   readonly defsSvg?: string;
+  readonly clipPaths: readonly ResolvedLeafClipPath[];
+  readonly blendMode?: FlaSupportedBlendMode;
 }
 
 interface ResolvedBitmapLeaf {
@@ -60,6 +81,7 @@ interface ResolvedBitmapLeaf {
   readonly assetName: string;
   readonly width: number;
   readonly height: number;
+  readonly clipPaths: readonly ResolvedLeafClipPath[];
 }
 
 type ResolvedContentLeaf = ResolvedVectorLeaf | ResolvedBitmapLeaf;
@@ -320,6 +342,65 @@ function labelOfNode(node: EvaluatedFlaGraphicNode): string {
   return node.displayName?.trim() || node.regionRef?.trim() || node.source.id;
 }
 
+function cloneLeafClipPath(clipPath: EvaluatedFlaGraphicClipPath): ResolvedLeafClipPath {
+  return {
+    shapes: clipPath.shapes.map((shape) => ({
+      shapeId: shape.shapeId,
+      pathData: [...shape.pathData],
+      worldTransform: finiteMatrix(shape.worldTransform),
+    })),
+  };
+}
+
+/**
+ * Supported static clips that a collected leaf must carry into the native
+ * Definition: every visual clip path on the leaf plus the ones authored on its
+ * (already flattened) ancestors. The innermost/extracted sibling already owns
+ * its source node's evaluated clips, so the immediate extracted-region parent is
+ * not inherited twice (#1510 U2).
+ */
+function inheritedLeafClipPaths(input: {
+  readonly nodesByPath: ReadonlyMap<string, EvaluatedFlaGraphicNode>;
+  readonly node: EvaluatedFlaGraphicNode;
+}): ResolvedLeafClipPath[] {
+  const own = input.node.clipPaths.map(cloneLeafClipPath);
+  const extractedFromKey = input.node.extractedFromNodePath
+    ? JSON.stringify(input.node.extractedFromNodePath)
+    : null;
+  const inherited: ResolvedLeafClipPath[] = [];
+  for (let depth = 1; depth < input.node.path.length; depth += 1) {
+    const ancestorPath = input.node.path.slice(0, depth);
+    const ancestor = input.nodesByPath.get(JSON.stringify(ancestorPath));
+    if (!ancestor) continue;
+    if (ancestor.source.type === 'symbol') {
+      assertAncestorCompositeFlattenable(ancestor);
+    }
+    if (JSON.stringify(ancestorPath) === extractedFromKey) continue;
+    inherited.push(...ancestor.clipPaths.map(cloneLeafClipPath));
+  }
+  return [...inherited, ...own];
+}
+
+/**
+ * Native leaf nodes can carry their own paint and an opaque node can keep its
+ * own blend mode, but the structure has no opacity/RGB/RGBA/blend owner for a
+ * flattened ancestor composite. Silently dropping it would change the visible
+ * appearance, so the source is refused locally with an explicit reason while
+ * healthy sources stay editable (#1510 U2).
+ */
+function assertAncestorCompositeFlattenable(ancestor: EvaluatedFlaGraphicNode): void {
+  const plan = evaluateFlaGraphicNodeCompositePlan(ancestor);
+  const flattened: string[] = [];
+  if (plan.opacity !== 1) flattened.push('不透明度');
+  if (plan.rgbTransform || plan.rgbaTransform) flattened.push('颜色变换');
+  if (plan.blendMode !== 'normal') flattened.push('混合模式');
+  if (flattened.length === 0) return;
+  throw new LayerServiceError(
+    'NATIVE_GRAPHIC_COMPOSITE_UNSUPPORTED',
+    `所选内容位于带${flattened.join('、')}合成的元件“${labelOfNode(ancestor)}”内，展平为原生内容会改变外观；请先解除该合成，或改选不受其影响的内容。`,
+  );
+}
+
 function collectContentLeaves(input: {
   readonly project: Project;
   readonly evaluatedNodes: readonly EvaluatedFlaGraphicNode[];
@@ -331,6 +412,10 @@ function collectContentLeaves(input: {
       'NATIVE_GRAPHIC_SELECTION_INVALID',
       '所选节点在当前元件结构中不存在，请重新选择后再试。',
     );
+  }
+  const nodesByPath = new Map<string, EvaluatedFlaGraphicNode>();
+  for (const candidate of input.evaluatedNodes) {
+    nodesByPath.set(JSON.stringify(candidate.path), candidate);
   }
   const leaves: ResolvedContentLeaf[] = [];
   const visited = new Set<string>();
@@ -352,6 +437,12 @@ function collectContentLeaves(input: {
         regions: node.vectorVisual.regions.map(cloneRegion),
         residueStrokes: (node.vectorVisual.residueStrokes ?? []).map(cloneStroke),
         ...(node.vectorVisual.defsSvg ? { defsSvg: node.vectorVisual.defsSvg } : {}),
+        clipPaths: inheritedLeafClipPaths({ nodesByPath, node }),
+        // Opaque nodes own a supported blend mode, so a source Shape's own
+        // blend is preserved losslessly instead of being dropped.
+        ...(source.type === 'opaque' && source.blendMode
+          ? { blendMode: source.blendMode }
+          : {}),
       });
       return;
     }
@@ -379,6 +470,7 @@ function collectContentLeaves(input: {
         assetName: asset.name,
         width: asset.width ?? 0,
         height: asset.height ?? 0,
+        clipPaths: inheritedLeafClipPaths({ nodesByPath, node }),
       });
       return;
     }
@@ -452,12 +544,53 @@ function requireFrame(definition: FlaGraphicDefinition, frameOrdinal: number): v
   }
 }
 
+/**
+ * Re-expresses a leaf's supported static clips for the new/replaced native node
+ * (#1510 U2). `leaf.worldTransform` is the source content's visible matrix, so
+ * `targetLocalMatrix * inverse(leaf.worldTransform)` is exactly the rigid
+ * mapping that carries the clip with the content to its new authored placement.
+ * Storing the parent-local form keeps the clip attached to the new node's
+ * parent (including Group ancestors) instead of a stale Definition position.
+ */
+function mapLeafClipPaths(input: {
+  readonly leaf: ResolvedContentLeaf;
+  readonly targetLocalMatrix: AffineMatrix2D;
+  readonly parentAuthoredWorld: AffineMatrix2D;
+}): StructureClipPaths | undefined {
+  if (input.leaf.clipPaths.length === 0) return undefined;
+  const inverseSource = invertAffineMatrix(input.leaf.worldTransform);
+  if (!inverseSource) return undefined;
+  const contentMapping = multiplyAffineMatrices(input.targetLocalMatrix, inverseSource);
+  return input.leaf.clipPaths.map((clipPath) => ({
+    shapes: clipPath.shapes.map((shape) => {
+      const parentLocalTransform = multiplyAffineMatrices(
+        contentMapping,
+        shape.worldTransform,
+      );
+      return {
+        shapeId: shape.shapeId,
+        worldTransform: finiteMatrix(
+          multiplyAffineMatrices(input.parentAuthoredWorld, parentLocalTransform),
+        ),
+        parentLocalTransform: finiteMatrix(parentLocalTransform),
+        pathData: [...shape.pathData],
+      };
+    }),
+  }));
+}
+
 function buildNativeNodeFromLeaf(
   leaf: ResolvedContentLeaf,
   id: string,
   drawOrder: number,
   localTransform: AffineMatrix2D,
+  parentAuthoredWorld: AffineMatrix2D,
 ): { readonly node: FlaGraphicStructureNode; readonly shapeOverride?: FlaGraphicShapeNodeOverride } {
+  const clipPaths = mapLeafClipPaths({
+    leaf,
+    targetLocalMatrix: localTransform,
+    parentAuthoredWorld,
+  });
   if (leaf.kind === 'bitmap') {
     return {
       node: {
@@ -468,6 +601,7 @@ function buildNativeNodeFromLeaf(
         localTransform: finiteMatrix(localTransform),
         bitmapRef: leaf.assetName.trim().slice(0, 1_000) || '原生媒体',
         assetId: leaf.assetId,
+        ...(clipPaths ? { clipPaths } : {}),
       },
     };
   }
@@ -481,6 +615,8 @@ function buildNativeNodeFromLeaf(
       opaqueKind: 'shape',
       fallbackScope: 'subtree',
       fallbackViewBox: { ...leaf.baseViewBox },
+      ...(clipPaths ? { clipPaths } : {}),
+      ...(leaf.blendMode ? { blendMode: leaf.blendMode } : {}),
     },
     shapeOverride: {
       baseViewBox: { ...leaf.baseViewBox },
@@ -669,6 +805,31 @@ function locateNodeInFrame(
   return null;
 }
 
+/**
+ * Authored world matrix of the parent container holding a located node. Native
+ * replacement targets are top-level nodes or Group children (`locateNodeInFrame`
+ * only descends Groups), so composing authored Group matrices is exact and the
+ * carried clips can be stored relative to that parent (#1510 U2).
+ */
+function authoredParentWorld(
+  structure: FlaGraphicStructure,
+  frameOrdinal: number,
+  parentPath: readonly string[],
+): AffineMatrix2D {
+  if (parentPath.length === 0) return IDENTITY_MATRIX;
+  const frame = structure.frames.find((candidate) => candidate.ordinal === frameOrdinal);
+  if (!frame) return IDENTITY_MATRIX;
+  let world = IDENTITY_MATRIX;
+  let nodes: readonly FlaGraphicStructureNode[] = frame.layers.flatMap((layer) => layer.nodes);
+  for (const id of parentPath) {
+    const node = nodes.find((candidate) => candidate.id === id);
+    if (!node) return IDENTITY_MATRIX;
+    world = multiplyAffineMatrices(world, node.localTransform);
+    nodes = node.type === 'group' ? node.children : [];
+  }
+  return world;
+}
+
 function replaceSiblingsInStructure(
   structure: FlaGraphicStructure,
   frameOrdinal: number,
@@ -776,7 +937,7 @@ export function createNativeGraphicDefinitionFromNodes(
   leaves.forEach((leaf, index) => {
     const nodeId = newNativeNodeId(createId);
     const shifted = matrixTranslation(leaf.worldTransform, bounds.minX, bounds.minY);
-    const built = buildNativeNodeFromLeaf(leaf, nodeId, index, shifted);
+    const built = buildNativeNodeFromLeaf(leaf, nodeId, index, shifted, IDENTITY_MATRIX);
     nodes.push(built.node);
     if (built.shapeOverride) {
       shapeOverrides = insertShapeOverride(shapeOverrides, 0, [nodeId], built.shapeOverride);
@@ -1122,6 +1283,9 @@ function mediaLeafFromAsset(project: Project, assetId: string): ResolvedBitmapLe
     assetName: asset.name,
     width: asset.width ?? 0,
     height: asset.height ?? 0,
+    // A library media asset is used as already-bound media; it carries no
+    // authored source clip context.
+    clipPaths: [],
   };
 }
 
@@ -1317,7 +1481,13 @@ export function addNativeGraphicNode(
       input.source.kind === 'media-asset'
         ? centeredMediaTransform(definition, leaf)
         : leaf.worldTransform;
-    const built = buildNativeNodeFromLeaf(leaf, nodeId, insertIndex + offset, placement);
+    const built = buildNativeNodeFromLeaf(
+      leaf,
+      nodeId,
+      insertIndex + offset,
+      placement,
+      IDENTITY_MATRIX,
+    );
     newNodes.push(built.node);
     newPaths.push([nodeId]);
     if (built.shapeOverride) {
@@ -1611,6 +1781,7 @@ export function replaceNativeGraphicNode(
     targetNode.id,
     targetNode.drawOrder,
     targetNode.localTransform,
+    authoredParentWorld(structure, authoredOrdinal, location.parentPath),
   );
   let shapeOverrides: Record<string, Record<string, FlaGraphicShapeNodeOverride>> =
     removeShapeOverridePathsInFrame(
@@ -1682,8 +1853,6 @@ export function replaceNativeGraphicNode(
  * removed node is never consulted by the evaluator and stays harmless data
  * until the creator deletes it.
  * ------------------------------------------------------------------------- */
-
-const IDENTITY_MATRIX: AffineMatrix2D = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
 
 export type NativeGraphicFrameGeometry = Pick<
   FlaGraphicDefinition['frames'][number],
