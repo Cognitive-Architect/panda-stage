@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 107,
+  "count": 108,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1307,6 +1307,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-C bounded Electron proof that the desktop character detail host exposes the expression list, set-default action, mouth pose settings and mouth resource picker, and that opening and cancelling an expression preview writes neither the Project nor History."
+    },
+    {
+      "id": "r06-fla-review",
+      "script": "verify:r06-fla",
+      "suite": "assets",
+      "subsystem": "fla-import",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-D1 bounded Electron proof that the asset workspace enters the real FLA review for the dynamic-mask fixture, exposes the Graphic tab, search and multi-select, drives the shared candidate preview with a real focus label, and cancels without writing the Project or History."
     }
   ]
 }
