@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 114,
+  "count": 115,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1319,6 +1319,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-D1 bounded Electron proof that the asset workspace enters the real FLA review for the dynamic-mask fixture, exposes the Graphic tab, search and multi-select, drives the shared candidate preview with a real focus label, and cancels without writing the Project or History."
+    },
+    {
+      "id": "r07b-fla-character-recovery",
+      "script": "verify:r07b-fla-character-recovery",
+      "suite": "character",
+      "subsystem": "fla-import",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R07-B bounded Electron proof on the real Main journal using the dynamic-mask fixture: a FLA Character commit whose IPC reply is lost persists a complete pending credential, stays locked, and after an application restart resolves COMMITTED through the Project Center recovery panel, reopens the Project with exactly one new revision and Character, preserves existing content, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. Synthetic fault injection is not OWNER human acceptance."
     },
     {
       "id": "r06-product-preview",

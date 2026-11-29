@@ -7,6 +7,7 @@ import {
   useState,
 } from 'react';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import type { Project } from '../../domain';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
 import { AssetLibrary } from '../features/assets/AssetLibrary';
 import type { AssetWorkspaceView } from '../features/assets/AssetLibrary';
@@ -90,6 +91,7 @@ export interface ResourceActivityDockProps {
   onResolvePendingFlaCharacterRecovery?(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedProject?: Project,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange?(
     credential: PendingFlaCharacterCreateCredential | null,

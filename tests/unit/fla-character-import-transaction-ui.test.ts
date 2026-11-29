@@ -135,6 +135,35 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(queryBody).not.toContain("status.status === 'RECOVERY_REQUIRED') {\n        setSafeExitAvailable(true)");
   });
 
+  it('verifies the reopened persisted Project instead of a fresh revision counter', () => {
+    const shell = source('src/renderer/shell/EditorShell.tsx');
+    const recovery = source('src/renderer/features/fla-import/FlaCharacterCreateRecoveryPanel.tsx');
+    const recoveryBlock = shell.slice(
+      shell.indexOf('const resolvePendingFlaCharacterRecovery'),
+      shell.indexOf('const openProjectCenter'),
+    );
+
+    // A fresh open restarts the session revision at 0, so the reentry branch
+    // must compare the committed Project content, not require revision >= base+1.
+    expect(recovery).toContain("const committedProject = 'project' in status.result");
+    expect(recovery).toContain(
+      "await onResolved(credential, 'committed', committedProject)",
+    );
+    expect(recoveryBlock).toContain('committedProject?: Project');
+    expect(recoveryBlock).toContain(
+      'JSON.stringify(reopened.project) !== JSON.stringify(committedProject)',
+    );
+    expect(recoveryBlock).toContain('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+    expect(recoveryBlock).toContain(
+      'reopened.revision < credential.baseRevision + 1',
+    );
+    expect(
+      recoveryBlock.indexOf('JSON.stringify(reopened.project)'),
+    ).toBeLessThan(
+      recoveryBlock.indexOf('reopened.revision < credential.baseRevision + 1'),
+    );
+  });
+
   it('keeps the assembled preview, unsupported whole-image fallback, and part collapse in one viewport', () => {
     const flow = source('src/renderer/features/fla-import/FlaCharacterImportFlow.tsx');
     const partsControl = source('src/renderer/features/fla-import/FlaCharacterImportPartsControl.tsx');

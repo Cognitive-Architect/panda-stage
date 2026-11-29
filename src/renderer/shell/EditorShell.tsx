@@ -1678,6 +1678,7 @@ export function EditorShell({
   const resolvePendingFlaCharacterRecovery = async (
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedProject?: Project,
   ): Promise<boolean> => {
     if (result === 'not-committed') {
       if (!clearPendingFlaCharacterCreateCredential(credential)) {
@@ -1722,9 +1723,20 @@ export function EditorShell({
       const reopened = editorProjectStore.getSnapshot();
       if (
         reopened?.projectRoot !== credential.projectRoot ||
-        reopened.project.id !== credential.projectId ||
-        reopened.revision < credential.baseRevision + 1
+        reopened.project.id !== credential.projectId
       ) {
+        setStatus('重新打开的项目与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+        return false;
+      }
+      if (committedProject) {
+        // A freshly opened Project always starts from the persisted snapshot,
+        // not from an in-memory revision counter. Verify the committed content
+        // instead of requiring a revision the reopen cannot carry.
+        if (JSON.stringify(reopened.project) !== JSON.stringify(committedProject)) {
+          setStatus('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+          return false;
+        }
+      } else if (reopened.revision < credential.baseRevision + 1) {
         setStatus('重新打开的项目与本次已确认保存记录不匹配。保留核对信息并继续核查。');
         return false;
       }

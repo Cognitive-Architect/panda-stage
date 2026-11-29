@@ -1,4 +1,5 @@
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import type { Project } from '../../domain';
 import { ResourceActivityDock } from './ResourceActivityDock';
 import type { Ref } from 'react';
 import type { ResourceActivity, ResourceCommands } from './ResourceActivityDock';
@@ -39,6 +40,7 @@ export interface LeftWorkspaceProps {
   onResolvePendingFlaCharacterRecovery(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedProject?: Project,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange(
     credential: PendingFlaCharacterCreateCredential | null,

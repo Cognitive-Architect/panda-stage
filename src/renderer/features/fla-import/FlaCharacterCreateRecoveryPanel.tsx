@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { Project } from '../../../domain';
 import type { FlaCharacterCreateStatusResponse } from '../../../shared/fla-character-create-api';
 import type {
   FlaCharacterCreateOperationState,
@@ -19,6 +20,7 @@ export interface FlaCharacterCreateRecoveryPanelProps {
   onResolved(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedProject?: Project,
   ): boolean | Promise<boolean>;
   onOperationStateChange(state: FlaCharacterCreateOperationState): void;
   onSafeExit(operationId: string): void;
@@ -92,7 +94,10 @@ export function FlaCharacterCreateRecoveryPanel({
           setMessage('Main 已确认保存，但本机核对记录无法验证。保持窗口打开并复制核对信息。');
           return;
         }
-        const resolved = await onResolved(credential, 'committed');
+        const committedProject = 'project' in status.result
+          ? status.result.project
+          : undefined;
+        const resolved = await onResolved(credential, 'committed', committedProject);
         if (!resolved) {
           if (decision.canClose) {
             setSafeExitAvailable(true);

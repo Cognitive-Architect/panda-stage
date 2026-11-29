@@ -155,6 +155,7 @@ export interface CharacterManagerProps {
   onResolvePendingFlaCharacterRecovery?(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedProject?: Project,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange?(
     credential: PendingFlaCharacterCreateCredential | null,
