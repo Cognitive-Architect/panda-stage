@@ -73,6 +73,8 @@ export function PinWarpEditorLayer({
   const sessionRef = useRef<PinWarpEditSessionDescriptor | null>(null);
   const ownershipRef = useRef<PinWarpEditOwnership | null>(null);
   const nextSessionIdRef = useRef(0);
+  const draggedPinRef = useRef<{ pinIndex: number; node: Konva.Node } | null>(null);
+  const committedPinsRef = useRef(pinWarp.pins);
 
   const editingShotId = editing?.shotId ?? null;
   const editingTimeMs = editing?.timeMs ?? null;
@@ -91,6 +93,7 @@ export function PinWarpEditorLayer({
   // tool) must already observe the invalidation. A late dragend then writes
   // nothing instead of committing the stale gesture.
   ownershipRef.current = ownership;
+  committedPinsRef.current = pinWarp.pins;
   if (!sessionCurrent) sessionRef.current = null;
   // A draft only paints while its session is current and its committed state is
   // unchanged; otherwise the committed mesh/bounds are drawn instead.
@@ -109,11 +112,35 @@ export function PinWarpEditorLayer({
     setDraft(null);
   }, []);
 
-  // Ownership changes (seek, Layer/shot switch, exit editing) invalidate the
-  // gesture instead of committing onto the new frame.
-  useEffect(() => {
-    if (session !== null && !sessionCurrent) endSession();
-  }, [endSession, session, sessionCurrent]);
+  // Konva moves its actual node before emitting dragmove. Clearing the draft
+  // alone does not stop that motion (or restore a non-strict React-Konva node).
+  // Disarm the session first: stopDrag can synchronously emit dragend.
+  const stopPinDrag = useCallback((): void => {
+    const drag = draggedPinRef.current;
+    draggedPinRef.current = null;
+    if (!drag || !drag.node.getStage()) return;
+    if (drag.node.isDragging()) drag.node.stopDrag();
+    const point = committedPinsRef.current[drag.pinIndex];
+    if (point && drag.node.getStage()) {
+      drag.node.position({ x: point.x, y: point.y });
+      drag.node.getLayer()?.batchDraw();
+    }
+  }, []);
+  const cancelSession = useCallback((): void => {
+    endSession();
+    stopPinDrag();
+  }, [endSession, stopPinDrag]);
+
+  // Ownership changes (seek, Layer/shot switch, exit editing) cancel the
+  // actual handle drag as well as its draft, before the next paint.
+  useLayoutEffect(() => {
+    if (session !== null && !sessionCurrent) cancelSession();
+  }, [cancelSession, session, sessionCurrent]);
+
+  useLayoutEffect(() => () => {
+    sessionRef.current = null;
+    stopPinDrag();
+  }, [stopPinDrag]);
 
   // A draft that no longer matches the current committed state or session is
   // discarded instead of merged.
@@ -126,16 +153,16 @@ export function PinWarpEditorLayer({
   // pointer-up), so those events bubble to `window` during a real gesture.
   // `lostpointercapture` is not used as a cancel signal because Konva also
   // releases capture on an ordinary pointer-up when pointer capture is enabled.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (session === null) return;
-    const cancel = (): void => endSession();
+    const cancel = (): void => cancelSession();
     window.addEventListener('pointercancel', cancel, true);
     window.addEventListener('touchcancel', cancel, true);
     return () => {
       window.removeEventListener('pointercancel', cancel, true);
       window.removeEventListener('touchcancel', cancel, true);
     };
-  }, [endSession, session]);
+  }, [cancelSession, session]);
 
   const frame = useMemo(
     () =>
@@ -176,7 +203,7 @@ export function PinWarpEditorLayer({
     node.getLayer?.()?.batchDraw();
   });
 
-  const beginPinDrag = (): void => {
+  const beginPinDrag = (pinIndex: number, node: Konva.Node): void => {
     if (sessionRef.current !== null) return;
     const current = ownershipRef.current;
     if (!current) return;
@@ -184,6 +211,7 @@ export function PinWarpEditorLayer({
     const next = createPinWarpEditSession(nextSessionIdRef.current, current);
     if (!next) return;
     sessionRef.current = next;
+    draggedPinRef.current = { pinIndex, node };
     setSession(next);
     setDraft(null);
   };
@@ -191,7 +219,7 @@ export function PinWarpEditorLayer({
     const active = sessionRef.current;
     if (!active || !isPinWarpEditSessionCurrent(active, ownershipRef.current)) {
       // A preview from an already invalidated gesture must not revive a draft.
-      if (active !== null) endSession();
+      if (active !== null) cancelSession();
       return;
     }
     setDraft((current) =>
@@ -200,10 +228,15 @@ export function PinWarpEditorLayer({
   };
   const commitPin = (pinIndex: number, point: PinWarpPoint): void => {
     const active = sessionRef.current;
+    // stopDrag may fire dragend during cancellation; the disarmed session
+    // must neither commit nor discard the handle before it has been restored.
+    if (!active) return;
+    if (!isPinWarpEditSessionCurrent(active, ownershipRef.current)) {
+      cancelSession();
+      return;
+    }
+    draggedPinRef.current = null;
     endSession();
-    // Compare the descriptor against the ownership captured by the latest
-    // render: a late dragend from a stale session writes nothing.
-    if (!active || !isPinWarpEditSessionCurrent(active, ownershipRef.current)) return;
     editing?.onCommitPin(pinIndex, point, active);
   };
   return (

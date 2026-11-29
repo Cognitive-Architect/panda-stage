@@ -197,7 +197,7 @@ function propsOf(node: HTMLElement): Record<string, unknown> {
 }
 
 function pointTarget(point: PinWarpPoint) {
-  return { x: () => point.x, y: () => point.y };
+  return { x: () => point.x, y: () => point.y, getStage: () => null };
 }
 
 function dragPinTo(

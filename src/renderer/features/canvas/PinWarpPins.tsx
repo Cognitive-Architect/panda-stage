@@ -8,7 +8,7 @@ export interface PinWarpPinsProps {
   readonly radius: number;
   readonly draggable: boolean;
   /** Binds the gesture to its shot/layer/frame before the first drag frame (#1479 G2). */
-  readonly onBegin: (pinIndex: number) => void;
+  readonly onBegin: (pinIndex: number, node: Konva.Node) => void;
   readonly onPreview: (pinIndex: number, point: PinWarpPoint) => void;
   readonly onCommit: (pinIndex: number, point: PinWarpPoint) => void;
 }
@@ -53,7 +53,7 @@ export function PinWarpPins({
           }}
           onDragStart={(event) => {
             stop(event);
-            onBegin(index);
+            onBegin(index, event.target);
           }}
           onTap={stop}
           radius={radius}

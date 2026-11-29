@@ -213,7 +213,7 @@ function handlerFor(
 }
 
 function pointTarget(point: PinWarpPoint) {
-  return { x: () => point.x, y: () => point.y };
+  return { x: () => point.x, y: () => point.y, getStage: () => null };
 }
 
 function beginDrag(container: HTMLElement, pinIndex: number): void {
@@ -348,6 +348,75 @@ describe('pin-warp drag session ownership and time (#1479 G2)', () => {
 });
 
 describe('pin-warp drag session cancellation (#1479 G2)', () => {
+  it.each(['seek', 'pointercancel'] as const)(
+    'stops and restores the actual dragged handle on %s without committing',
+    (reason) => {
+      const pinWarp = pinWarpFixture();
+      const onCommitPin = vi.fn();
+      const handle = renderLayer({
+        pinWarp,
+        editing: editingAt(FRAME_A, { onCommitPin }),
+      });
+      const pin = pinWarp.pins[1]!;
+      const moved = { x: pin.x + 30, y: pin.y + 20 };
+      let actualPosition = { ...pin };
+      let dragging = true;
+      const batchDraw = vi.fn();
+      const target = {
+        x: () => actualPosition.x,
+        y: () => actualPosition.y,
+        getStage: () => ({}),
+        getLayer: () => ({ batchDraw }),
+        isDragging: () => dragging,
+        position: vi.fn((point: PinWarpPoint) => {
+          actualPosition = { ...point };
+        }),
+        stopDrag: vi.fn((): void => {
+          dragging = false;
+          // Konva stopDrag synchronously emits dragend.
+          handlerFor(handle.container, 1, 'onDragEnd')({
+            cancelBubble: false,
+            target,
+          });
+        }),
+      };
+
+      act(() => {
+        handlerFor(handle.container, 1, 'onDragStart')({
+          cancelBubble: false,
+          target,
+        });
+      });
+      actualPosition = moved;
+      act(() => {
+        handlerFor(handle.container, 1, 'onDragMove')({
+          cancelBubble: false,
+          target,
+        });
+      });
+      expect(cacheCalls[cacheCalls.length - 1]!.bounds)
+        .not.toEqual(committedBounds(pinWarp));
+
+      if (reason === 'seek') {
+        handle.rerender({ editing: editingAt(FRAME_B, { onCommitPin }) });
+      } else {
+        act(() => window.dispatchEvent(new Event('pointercancel')));
+      }
+
+      expect(target.stopDrag).toHaveBeenCalledTimes(1);
+      expect(target.isDragging()).toBe(false);
+      expect(actualPosition).toEqual(pin);
+      expect(batchDraw).toHaveBeenCalled();
+      expect(cacheCalls[cacheCalls.length - 1]!.bounds)
+        .toEqual(committedBounds(pinWarp));
+      // A real Konva node is no longer draggable by this old gesture.
+      if (target.isDragging()) actualPosition = moved;
+      endDrag(handle.container, 1, moved);
+      expect(actualPosition).toEqual(pin);
+      expect(onCommitPin).not.toHaveBeenCalled();
+    },
+  );
+
   it('cancels on a real window pointercancel event and ignores the late dragend', () => {
     const pinWarp = pinWarpFixture();
     const onCommitPin = vi.fn();
