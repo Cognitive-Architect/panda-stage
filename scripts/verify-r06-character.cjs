@@ -161,8 +161,48 @@ async function run() {
     renamed: document.body.innerText.includes('R06 Expression Renamed'),
   }));
   assert.equal(undone.renamed, false, 'Undo removes the applied expression rename');
-  console.log('R06 character check:', JSON.stringify({ detail, expressions, before, typed, applied, undone }));
-  console.log('R06-C expression and mouth entries stay read-only until one applied edit is undoable');
+
+  // Mouth resource binding: swap the 张嘴图 through the real picker dialog.
+  const beforeSwap = await state();
+  await js(() => {
+    document.querySelector('[data-testid="character-detail-mouth-visual-picker-change-action"]')?.click();
+    return true;
+  });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="character-resource-swap-dialog"]')), 'mouth swap dialog');
+  const swap = await js(() => ({
+    dialog: Boolean(document.querySelector('[data-testid="character-resource-swap-dialog"]')),
+    imageTab: Boolean(document.querySelector('[data-testid="character-swap-tab-image"]')),
+    candidates: document.querySelectorAll('[data-testid^="character-swap-candidate-image-"]').length,
+  }));
+  assert.equal(swap.dialog, true, 'the mouth picker opens the real resource swap dialog');
+  assert(swap.candidates > 0, 'the swap dialog lists real image candidates');
+  const picked = await js(() => {
+    const candidate = document.querySelector('[data-testid^="character-swap-candidate-image-"]');
+    candidate?.click();
+    return Boolean(candidate);
+  });
+  assert.equal(picked, true, 'a mouth image candidate can be selected');
+  await delay(300);
+  await js(() => { document.querySelector('[data-testid="character-swap-confirm"]')?.click(); return true; });
+  const expectedRevision = String(Number(beforeSwap.revision) + 1);
+  await delay(1200);
+  await win.webContents.executeJavaScript(
+    `document.body.dataset.r06ExpectedRevision = ${JSON.stringify(expectedRevision)}; true`,
+  );
+  await waitFor(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision === document.body.dataset.r06ExpectedRevision, 'mouth binding revision');
+  const afterSwap = await js(() => ({
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    dirty: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
+    selected: (document.querySelector('[data-testid="character-detail-mouth-visual-picker-selected"]')?.textContent ?? '').trim(),
+    dialogClosed: !document.querySelector('[data-testid="character-resource-swap-dialog"]'),
+  }));
+  assert.equal(afterSwap.undo, String(Number(beforeSwap.undo) + 1), 'binding a mouth image is exactly one History entry');
+  assert.equal(afterSwap.dialogClosed, true, 'confirming the swap closes the dialog');
+  fs.writeFileSync(path.join(acceptance, 'character-mouth.json'), JSON.stringify({ beforeSwap, swap, afterSwap }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'character-mouth.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('R06 character check:', JSON.stringify({ detail, expressions, before, typed, applied, undone, swap, afterSwap }));
+  console.log('R06-C expression edit and mouth resource binding are real, undoable single edits');
 }
 
 run().then(() => {
