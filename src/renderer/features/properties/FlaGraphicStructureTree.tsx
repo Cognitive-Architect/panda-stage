@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
+import { ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
 import {
   assessFlaGraphicSubtreeCandidate,
   buildAdaptivePartsFromFlaGraphicSubtrees,
@@ -26,6 +26,7 @@ import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import {
   getFlaGraphicNodeAtPath,
   isFlaGraphicNodeEnterable,
+  revalidateFlaGraphicNodePathWithParentFallback,
   resolveEffectiveFlaShapeFrameOverrides,
   resolveFlaGraphicEditTarget,
   resolveFlaGraphicExitScopeTransition,
@@ -114,6 +115,9 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   const [stagedSubtrees, setStagedSubtrees] = useState<readonly StagedSubtreeSelection[]>([]);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [nativeNotice, setNativeNotice] = useState<string | null>(null);
+  // The independent-copy confirmation describes a Definition switch that the
+  // target/session reset below would otherwise clear immediately.
+  const [instanceCopyNotice, setInstanceCopyNotice] = useState<string | null>(null);
   const [nativePicker, setNativePicker] = useState<NativePickerState | null>(null);
   const [nativePickerError, setNativePickerError] = useState<string | null>(null);
   const [targetLayerIndex, setTargetLayerIndex] = useState<number | null>(null);
@@ -132,6 +136,10 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     setNativePickerError(null);
     setTargetLayerIndex(null);
   }, [target?.sessionKey, target?.frameOrdinal]);
+  useEffect(() => {
+    // A different instance/layer no longer owns the last copy notice.
+    setInstanceCopyNotice(null);
+  }, [target?.layerId]);
   useEffect(() => {
     if (!revealPath?.length) return;
     setExpanded(current => new Set([...current, ...rows.map(row => row.key), ...structureAncestorKeys(revealPath), ...(scope && !path ? [JSON.stringify(scope.path)] : [])]));
@@ -423,6 +431,79 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     });
     setNativeNotice('已进入共享编辑：结构修改会同步到所有实例。');
     setExtractError(null);
+  };
+
+  /**
+   * #1488 entry: explicitly make the *current instance* independent by copying
+   * its shared Definition through the existing independent-copy capability and
+   * re-pointing only this layer. Nothing else is changed implicitly; the legal
+   * scope/selection is re-resolved onto the private copy and shared editing is
+   * then safe because the copy is no longer shared with other instances.
+   */
+  const handleMakeInstanceDefinitionIndependent = (): void => {
+    setExtractError(null);
+    setNativeNotice(null);
+    setNativePickerError(null);
+    if (!isNativeDefinition) return;
+    if (scope?.editMode === 'definition') {
+      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
+      return;
+    }
+    if (target.layer.locked) {
+      setExtractError('当前实例图层已锁定，无法建立独立副本。');
+      return;
+    }
+    let copied: { animationId: string; name: string };
+    try {
+      copied = layerStore.duplicateNativeGraphicDefinitionForInstance({
+        animationId: target.animation.id,
+        shotId: target.shotId,
+        layerId: target.layerId,
+      });
+    } catch (error) {
+      setExtractError(
+        error instanceof Error ? error.message : '建立实例独立副本失败。',
+      );
+      return;
+    }
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find(
+      (candidate) => candidate.id === target.shotId,
+    ) ?? null;
+    const liveTarget = resolveFlaGraphicEditTarget({
+      project: liveSnapshot?.project ?? null,
+      projectRoot: liveSnapshot?.projectRoot ?? null,
+      projectInstanceId: editorProjectStore.getProjectInstanceId(),
+      shot: liveShot,
+      layerId: target.layerId,
+    });
+    if (liveTarget) {
+      const structure = liveTarget.animation.structure;
+      const nextScopePath =
+        revalidateFlaGraphicNodePathWithParentFallback(
+          liveTarget.frame,
+          scope?.path ?? [],
+          structure,
+        ).path ?? [];
+      selectionStore.setStructuredEditScope({
+        targetKey: liveTarget.key,
+        sessionKey: liveTarget.sessionKey,
+        editMode: 'definition',
+        frameOrdinal: liveTarget.frameOrdinal,
+        path: nextScopePath,
+      });
+      const nextSelection = revalidateFlaGraphicNodePathWithParentFallback(
+        liveTarget.frame,
+        path,
+        structure,
+      ).path;
+      if (nextSelection) {
+        selectionStore.setSelectedStructuredNodeSelection(nextSelection, regionRef);
+      }
+    }
+    setInstanceCopyNotice(
+      `已为当前实例建立独立副本「${copied.name}」，后续内容修改只影响此实例；其他共享实例仍使用原元件。`,
+    );
   };
 
   const openNativeContentPicker = (mode: 'add' | 'replace'): void => {
@@ -871,15 +952,27 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
           <p className="fla-subtree-note">
             当前为实例编辑。结构修改会同步到所有共享实例，请先进入共享编辑。
           </p>
-          <button
-            className="fla-subtree-stage-button"
-            data-testid="native-enter-shared-edit"
-            onClick={enterSharedDefinitionEditing}
-            type="button"
-          >
-            <Link2 aria-hidden="true" size={14} />
-            进入共享编辑
-          </button>
+          <div className="fla-subtree-action-row">
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-enter-shared-edit"
+              onClick={enterSharedDefinitionEditing}
+              type="button"
+            >
+              <Link2 aria-hidden="true" size={14} />
+              进入共享编辑
+            </button>
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-definition-copy-for-instance"
+              onClick={handleMakeInstanceDefinitionIndependent}
+              title="复制当前共享元件为一个只属于此实例的独立副本，之后可安全添加或替换内容"
+              type="button"
+            >
+              <Copy aria-hidden="true" size={14} />
+              独立此实例的 Definition 副本
+            </button>
+          </div>
         </div>
       )
     ) : null}
@@ -908,6 +1001,15 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
             }
           : {})}
       />
+    ) : null}
+    {instanceCopyNotice ? (
+      <p
+        className="fla-subtree-note"
+        data-testid="native-instance-copy-notice"
+        role="status"
+      >
+        {instanceCopyNotice}
+      </p>
     ) : null}
     {path?.length || stagedSubtrees.length > 0 || extractError ? (
       <div className="fla-subtree-panel" data-testid="fla-subtree-panel">

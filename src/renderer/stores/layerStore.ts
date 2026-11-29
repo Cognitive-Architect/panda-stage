@@ -8,6 +8,7 @@ import {
   createNativeGraphicDefinitionFromNodes,
   deleteNativeGraphicDefinition,
   duplicateNativeGraphicDefinition,
+  duplicateNativeGraphicDefinitionForInstance,
   extendNativeGraphicExposure,
   groupNativeGraphicNodes,
   moveNativeGraphicLayer,
@@ -560,6 +561,27 @@ export class LayerStore {
     return { animationId: result.animationId, name: result.name };
   }
 
+  /**
+   * One explicit "make this instance independent" step (#1506 / #1488 entry):
+   * duplicate the shared Definition and re-point only the current instance
+   * layer. One History entry; other instances keep the original Definition.
+   */
+  duplicateNativeGraphicDefinitionForInstance(input: {
+    readonly animationId: string;
+    readonly shotId: string;
+    readonly layerId: string;
+    readonly name?: string;
+  }): { animationId: string; name: string } {
+    const snapshot = this.editorStore.getSnapshot();
+    if (!snapshot) throw new Error('请先打开项目。');
+    const result = duplicateNativeGraphicDefinitionForInstance(snapshot.project, {
+      ...input,
+      createId: () => crypto.randomUUID(),
+    });
+    this.editorStore.updateProject(result.project, '独立此实例的元件副本');
+    return { animationId: result.animationId, name: result.name };
+  }
+
   deleteNativeGraphicDefinition(animationId: string): readonly { assetId: string; name: string }[] {
     const snapshot = this.editorStore.getSnapshot();
     if (!snapshot) throw new Error('请先打开项目。');
@@ -821,6 +843,48 @@ export class LayerStore {
     });
     if (next !== project) {
       this.editorStore.updateProject(next, '修改区域颜色');
+    }
+    return next;
+  }
+
+  updateFlaGraphicShapeRegionFillOpacity(input: {
+    readonly layerId: string;
+    readonly frameOrdinal: number;
+    readonly nodePath: readonly string[];
+    readonly regionRef?: string;
+    readonly mode: 'instance' | 'definition';
+    readonly opacity: number;
+    readonly svgText?: string;
+    readonly internalTimeMs?: number;
+  }): Project {
+    const { project, shotId } = this.context();
+    const next = this.service.updateFlaGraphicShapeRegionFillOpacity(project, {
+      shotId,
+      ...input,
+    });
+    if (next !== project) {
+      this.editorStore.updateProject(next, '修改区域透明度');
+    }
+    return next;
+  }
+
+  updateFlaGraphicShapeRegionStrokeWidth(input: {
+    readonly layerId: string;
+    readonly frameOrdinal: number;
+    readonly nodePath: readonly string[];
+    readonly regionRef?: string;
+    readonly mode: 'instance' | 'definition';
+    readonly lineWidth: number;
+    readonly svgText?: string;
+    readonly internalTimeMs?: number;
+  }): Project {
+    const { project, shotId } = this.context();
+    const next = this.service.updateFlaGraphicShapeRegionStrokeWidth(project, {
+      shotId,
+      ...input,
+    });
+    if (next !== project) {
+      this.editorStore.updateProject(next, '修改描边宽度');
     }
     return next;
   }
