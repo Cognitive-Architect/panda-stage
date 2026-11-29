@@ -1,3 +1,4 @@
+import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
   applyTargetKeyMoves,
@@ -457,31 +458,19 @@ export class CharacterBoneService {
         : {}),
     });
     // #1456: a deleted Bone must not leave an unsolvable end-effector lock behind.
-    const affectedLayerIds = new Set(project.shots.flatMap((shot) =>
-      shot.layers.flatMap((layer) =>
-        layer.source.kind === 'character' &&
-        layer.source.characterId === characterId &&
-        (layer.endEffectorLocks ?? []).some((lock) => descendants.has(lock.boneId))
-          ? [layer.id]
-          : [])));
+    const cleaned = mapProjectShotLayers(project, (layer) => {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId ||
+          !layer.endEffectorLocks?.some((lock) => descendants.has(lock.boneId))) {
+        return layer;
+      }
+      const remaining = layer.endEffectorLocks.filter((lock) => !descendants.has(lock.boneId));
+      return { ...layer, endEffectorLocks: remaining.length > 0 ? remaining : undefined };
+    });
     return ProjectSchema.parse({
-      ...project,
+      ...cleaned,
       updatedAt: new Date().toISOString(),
       characters: project.characters.map((candidate) =>
         candidate.id === character.id ? nextCharacter : candidate),
-      ...(affectedLayerIds.size === 0 ? {} : {
-        shots: project.shots.map((shot) => ({
-          ...shot,
-          layers: shot.layers.map((layer) => {
-            if (!affectedLayerIds.has(layer.id)) return layer;
-            const remaining = (layer.endEffectorLocks ?? [])
-              .filter((lock) => !descendants.has(lock.boneId));
-            return remaining.length > 0
-              ? { ...layer, endEffectorLocks: remaining }
-              : { ...layer, endEffectorLocks: undefined };
-          }),
-        })),
-      }),
     });
   }
 

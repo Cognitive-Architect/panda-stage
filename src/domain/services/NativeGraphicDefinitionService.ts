@@ -1,3 +1,4 @@
+import { mapProjectShotLayers } from './mapProjectShotLayers';
 import type { AffineMatrix2D } from '../../shared/affine-matrix';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import type { FlaSupportedBlendMode } from '../../shared/fla-blend-mode';
@@ -1171,75 +1172,61 @@ function pruneRemovedPathsFromLayers(
     return parsed.length >= removedPath.length &&
       removedPath.every((id, index) => parsed[index] === id);
   };
-  let changed = false;
-  const shots = project.shots.map((shot) => {
-    let shotChanged = false;
-    const layers = shot.layers.map((layer) => {
-      if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) return layer;
-      let layerChanged = false;
-      const nextLayer = { ...layer };
-      if (layer.flaGraphicInstanceTransformOverrides) {
-        const nextOverrides: typeof layer.flaGraphicInstanceTransformOverrides = {};
-        for (const [frameKey, frameOverrides] of Object.entries(layer.flaGraphicInstanceTransformOverrides)) {
-          const kept: typeof frameOverrides = {};
-          for (const [overrideKey, matrix] of Object.entries(frameOverrides)) {
-            if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = matrix;
-            else layerChanged = true;
-          }
-          if (Object.keys(kept).length > 0) nextOverrides[frameKey] = kept;
+  return mapProjectShotLayers(project, (layer) => {
+    if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) return layer;
+    let layerChanged = false;
+    const nextLayer = { ...layer };
+    if (layer.flaGraphicInstanceTransformOverrides) {
+      const nextOverrides: typeof layer.flaGraphicInstanceTransformOverrides = {};
+      for (const [frameKey, frameOverrides] of Object.entries(layer.flaGraphicInstanceTransformOverrides)) {
+        const kept: typeof frameOverrides = {};
+        for (const [overrideKey, matrix] of Object.entries(frameOverrides)) {
+          if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = matrix;
+          else layerChanged = true;
         }
-        if (layerChanged) {
-          if (Object.keys(nextOverrides).length > 0) nextLayer.flaGraphicInstanceTransformOverrides = nextOverrides;
-          else delete nextLayer.flaGraphicInstanceTransformOverrides;
-        }
-      }
-      if (layer.flaGraphicInstanceShapeOverrides) {
-        let shapeChanged = false;
-        const nextShape: NonNullable<typeof layer.flaGraphicInstanceShapeOverrides> = {};
-        for (const [frameKey, frameMap] of Object.entries(layer.flaGraphicInstanceShapeOverrides)) {
-          const kept: (typeof frameMap) = {};
-          for (const [overrideKey, override] of Object.entries(frameMap)) {
-            if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = override;
-            else shapeChanged = true;
-          }
-          if (Object.keys(kept).length > 0) nextShape[frameKey] = kept;
-        }
-        if (shapeChanged) {
-          layerChanged = true;
-          if (Object.keys(nextShape).length > 0) nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
-          else delete nextLayer.flaGraphicInstanceShapeOverrides;
-        }
-      }
-      if (layer.flaGraphicInstanceTextOverrides) {
-        let textChanged = false;
-        const nextText: NonNullable<typeof layer.flaGraphicInstanceTextOverrides> = {};
-        for (const [frameKey, frameMap] of Object.entries(layer.flaGraphicInstanceTextOverrides)) {
-          const kept: (typeof frameMap) = {};
-          for (const [overrideKey, value] of Object.entries(frameMap)) {
-            if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = value;
-            else textChanged = true;
-          }
-          if (Object.keys(kept).length > 0) nextText[frameKey] = kept;
-        }
-        if (textChanged) {
-          layerChanged = true;
-          if (Object.keys(nextText).length > 0) nextLayer.flaGraphicInstanceTextOverrides = nextText;
-          else delete nextLayer.flaGraphicInstanceTextOverrides;
-        }
+        if (Object.keys(kept).length > 0) nextOverrides[frameKey] = kept;
       }
       if (layerChanged) {
-        shotChanged = true;
-        return nextLayer;
+        if (Object.keys(nextOverrides).length > 0) nextLayer.flaGraphicInstanceTransformOverrides = nextOverrides;
+        else delete nextLayer.flaGraphicInstanceTransformOverrides;
       }
-      return layer;
-    });
-    if (shotChanged) {
-      changed = true;
-      return { ...shot, layers };
     }
-    return shot;
+    if (layer.flaGraphicInstanceShapeOverrides) {
+      let shapeChanged = false;
+      const nextShape: NonNullable<typeof layer.flaGraphicInstanceShapeOverrides> = {};
+      for (const [frameKey, frameMap] of Object.entries(layer.flaGraphicInstanceShapeOverrides)) {
+        const kept: (typeof frameMap) = {};
+        for (const [overrideKey, override] of Object.entries(frameMap)) {
+          if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = override;
+          else shapeChanged = true;
+        }
+        if (Object.keys(kept).length > 0) nextShape[frameKey] = kept;
+      }
+      if (shapeChanged) {
+        layerChanged = true;
+        if (Object.keys(nextShape).length > 0) nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
+        else delete nextLayer.flaGraphicInstanceShapeOverrides;
+      }
+    }
+    if (layer.flaGraphicInstanceTextOverrides) {
+      let textChanged = false;
+      const nextText: NonNullable<typeof layer.flaGraphicInstanceTextOverrides> = {};
+      for (const [frameKey, frameMap] of Object.entries(layer.flaGraphicInstanceTextOverrides)) {
+        const kept: (typeof frameMap) = {};
+        for (const [overrideKey, value] of Object.entries(frameMap)) {
+          if (!pathIsUnderRemoved(overrideKey)) kept[overrideKey] = value;
+          else textChanged = true;
+        }
+        if (Object.keys(kept).length > 0) nextText[frameKey] = kept;
+      }
+      if (textChanged) {
+        layerChanged = true;
+        if (Object.keys(nextText).length > 0) nextLayer.flaGraphicInstanceTextOverrides = nextText;
+        else delete nextLayer.flaGraphicInstanceTextOverrides;
+      }
+    }
+    return layerChanged ? nextLayer : layer;
   });
-  return changed ? { ...project, shots } : project;
 }
 
 function commitNativeStructure(
@@ -1600,54 +1587,46 @@ function pruneReplacedPathInstanceOverrides(
       path.every((entry, index) => entry === pathKey[index])
     );
   };
-  let changed = false;
-  const shots = project.shots.map((shot) => {
-    let shotChanged = false;
-    const layers = shot.layers.map((layer) => {
-      if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
-        return layer;
+  return mapProjectShotLayers(project, (layer) => {
+    if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
+      return layer;
+    }
+    const shapeFrame = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
+    const textFrame = layer.flaGraphicInstanceTextOverrides?.[frameKey];
+    const hasShapeEdit = Boolean(shapeFrame && Object.keys(shapeFrame).some(matchesPath));
+    const hasTextEdit = Boolean(textFrame && Object.keys(textFrame).some(matchesPath));
+    if (!hasShapeEdit && !hasTextEdit) return layer;
+    const nextLayer = { ...layer };
+    if (hasShapeEdit && layer.flaGraphicInstanceShapeOverrides) {
+      const nextFrame = { ...shapeFrame };
+      for (const key of Object.keys(shapeFrame!)) {
+        if (matchesPath(key)) delete nextFrame[key];
       }
-      const shapeFrame = layer.flaGraphicInstanceShapeOverrides?.[frameKey];
-      const textFrame = layer.flaGraphicInstanceTextOverrides?.[frameKey];
-      const hasShapeEdit = Boolean(shapeFrame && Object.keys(shapeFrame).some(matchesPath));
-      const hasTextEdit = Boolean(textFrame && Object.keys(textFrame).some(matchesPath));
-      if (!hasShapeEdit && !hasTextEdit) return layer;
-      shotChanged = true;
-      const nextLayer = { ...layer };
-      if (hasShapeEdit && layer.flaGraphicInstanceShapeOverrides) {
-        const nextFrame = { ...shapeFrame };
-        for (const key of Object.keys(shapeFrame!)) {
-          if (matchesPath(key)) delete nextFrame[key];
-        }
-        const nextShape = { ...layer.flaGraphicInstanceShapeOverrides };
-        if (Object.keys(nextFrame).length > 0) nextShape[frameKey] = nextFrame;
-        else delete nextShape[frameKey];
-        if (Object.keys(nextShape).length > 0) {
-          nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
-        } else {
-          delete nextLayer.flaGraphicInstanceShapeOverrides;
-        }
+      const nextShape = { ...layer.flaGraphicInstanceShapeOverrides };
+      if (Object.keys(nextFrame).length > 0) nextShape[frameKey] = nextFrame;
+      else delete nextShape[frameKey];
+      if (Object.keys(nextShape).length > 0) {
+        nextLayer.flaGraphicInstanceShapeOverrides = nextShape;
+      } else {
+        delete nextLayer.flaGraphicInstanceShapeOverrides;
       }
-      if (hasTextEdit && layer.flaGraphicInstanceTextOverrides) {
-        const nextFrame = { ...textFrame };
-        for (const key of Object.keys(textFrame!)) {
-          if (matchesPath(key)) delete nextFrame[key];
-        }
-        const nextText = { ...layer.flaGraphicInstanceTextOverrides };
-        if (Object.keys(nextFrame).length > 0) nextText[frameKey] = nextFrame;
-        else delete nextText[frameKey];
-        if (Object.keys(nextText).length > 0) {
-          nextLayer.flaGraphicInstanceTextOverrides = nextText;
-        } else {
-          delete nextLayer.flaGraphicInstanceTextOverrides;
-        }
+    }
+    if (hasTextEdit && layer.flaGraphicInstanceTextOverrides) {
+      const nextFrame = { ...textFrame };
+      for (const key of Object.keys(textFrame!)) {
+        if (matchesPath(key)) delete nextFrame[key];
       }
-      return nextLayer;
-    });
-    if (shotChanged) changed = true;
-    return shotChanged ? { ...shot, layers } : shot;
+      const nextText = { ...layer.flaGraphicInstanceTextOverrides };
+      if (Object.keys(nextFrame).length > 0) nextText[frameKey] = nextFrame;
+      else delete nextText[frameKey];
+      if (Object.keys(nextText).length > 0) {
+        nextLayer.flaGraphicInstanceTextOverrides = nextText;
+      } else {
+        delete nextLayer.flaGraphicInstanceTextOverrides;
+      }
+    }
+    return nextLayer;
   });
-  return changed ? { ...project, shots } : project;
 }
 
 /**
@@ -2058,46 +2037,38 @@ function pruneFrameOrdinalOverridesFromLayers(
   if (frameOrdinals.length === 0) return project;
   const removed = new Set(frameOrdinals.map((ordinal) => String(ordinal)));
   const pruneFrameMap = <T>(map: Record<string, T> | undefined): Record<string, T> | undefined => {
-    if (!map) return undefined;
+    if (!map || !Object.keys(map).some((frameKey) => removed.has(frameKey))) return map;
     const next = Object.fromEntries(
       Object.entries(map).filter(([frameKey]) => !removed.has(frameKey)),
     );
     return Object.keys(next).length > 0 ? next : undefined;
   };
-  let changed = false;
-  const shots = project.shots.map((shot) => {
-    let shotChanged = false;
-    const layers = shot.layers.map((layer) => {
-      if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
-        return layer;
-      }
-      const nextLayer = { ...layer };
-      let layerChanged = false;
-      const transform = pruneFrameMap(layer.flaGraphicInstanceTransformOverrides);
-      if (transform !== layer.flaGraphicInstanceTransformOverrides) {
-        layerChanged = true;
-        if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
-        else delete nextLayer.flaGraphicInstanceTransformOverrides;
-      }
-      const shape = pruneFrameMap(layer.flaGraphicInstanceShapeOverrides);
-      if (shape !== layer.flaGraphicInstanceShapeOverrides) {
-        layerChanged = true;
-        if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
-        else delete nextLayer.flaGraphicInstanceShapeOverrides;
-      }
-      const text = pruneFrameMap(layer.flaGraphicInstanceTextOverrides);
-      if (text !== layer.flaGraphicInstanceTextOverrides) {
-        layerChanged = true;
-        if (text) nextLayer.flaGraphicInstanceTextOverrides = text;
-        else delete nextLayer.flaGraphicInstanceTextOverrides;
-      }
-      if (layerChanged) shotChanged = true;
-      return layerChanged ? nextLayer : layer;
-    });
-    if (shotChanged) changed = true;
-    return shotChanged ? { ...shot, layers } : shot;
+  return mapProjectShotLayers(project, (layer) => {
+    if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
+      return layer;
+    }
+    const nextLayer = { ...layer };
+    let layerChanged = false;
+    const transform = pruneFrameMap(layer.flaGraphicInstanceTransformOverrides);
+    if (transform !== layer.flaGraphicInstanceTransformOverrides) {
+      layerChanged = true;
+      if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
+      else delete nextLayer.flaGraphicInstanceTransformOverrides;
+    }
+    const shape = pruneFrameMap(layer.flaGraphicInstanceShapeOverrides);
+    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+      layerChanged = true;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      else delete nextLayer.flaGraphicInstanceShapeOverrides;
+    }
+    const text = pruneFrameMap(layer.flaGraphicInstanceTextOverrides);
+    if (text !== layer.flaGraphicInstanceTextOverrides) {
+      layerChanged = true;
+      if (text) nextLayer.flaGraphicInstanceTextOverrides = text;
+      else delete nextLayer.flaGraphicInstanceTextOverrides;
+    }
+    return layerChanged ? nextLayer : layer;
   });
-  return changed ? { ...project, shots } : project;
 }
 
 function commitNativeDefinition(
@@ -2789,58 +2760,50 @@ function remapInstanceOverridePaths(
     layer: Project['shots'][number]['layers'][number],
   ) => UngroupTransformComposition | undefined,
 ): Project {
-  let changed = false;
-  const shots = project.shots.map((shot) => {
-    let shotChanged = false;
-    const layers = shot.layers.map((layer) => {
-      if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
-        return layer;
+  return mapProjectShotLayers(project, (layer) => {
+    if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
+      return layer;
+    }
+    const composition = compositionFor?.(layer);
+    let layerChanged = false;
+    const nextLayer = { ...layer };
+    const remapFrameMaps = <T>(map: Record<string, Record<string, T>> | undefined):
+      | Record<string, Record<string, T>>
+      | undefined => {
+      if (!map) return undefined;
+      let mapChanged = false;
+      const nextMap: Record<string, Record<string, T>> = {};
+      for (const [frameKey, frameMap] of Object.entries(map)) {
+        const result = remapPathKeyedRecord(frameMap, remap);
+        if (result.changed) mapChanged = true;
+        if (result.next) nextMap[frameKey] = result.next;
       }
-      const composition = compositionFor?.(layer);
-      let layerChanged = false;
-      const nextLayer = { ...layer };
-      const remapFrameMaps = <T>(map: Record<string, Record<string, T>> | undefined):
-        | Record<string, Record<string, T>>
-        | undefined => {
-        if (!map) return undefined;
-        let mapChanged = false;
-        const nextMap: Record<string, Record<string, T>> = {};
-        for (const [frameKey, frameMap] of Object.entries(map)) {
-          const result = remapPathKeyedRecord(frameMap, remap);
-          if (result.changed) mapChanged = true;
-          if (result.next) nextMap[frameKey] = result.next;
-        }
-        return mapChanged ? nextMap : map;
-      };
-      const transform = remapInstanceTransformFrameMaps(
-        layer.flaGraphicInstanceTransformOverrides,
-        remap,
-        composition,
-      );
-      if (transform !== layer.flaGraphicInstanceTransformOverrides) {
-        layerChanged = true;
-        if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
-        else delete nextLayer.flaGraphicInstanceTransformOverrides;
-      }
-      const shape = remapFrameMaps(layer.flaGraphicInstanceShapeOverrides);
-      if (shape !== layer.flaGraphicInstanceShapeOverrides) {
-        layerChanged = true;
-        if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
-        else delete nextLayer.flaGraphicInstanceShapeOverrides;
-      }
-      const text = remapFrameMaps(layer.flaGraphicInstanceTextOverrides);
-      if (text !== layer.flaGraphicInstanceTextOverrides) {
-        layerChanged = true;
-        if (text) nextLayer.flaGraphicInstanceTextOverrides = text;
-        else delete nextLayer.flaGraphicInstanceTextOverrides;
-      }
-      if (layerChanged) shotChanged = true;
-      return layerChanged ? nextLayer : layer;
-    });
-    if (shotChanged) changed = true;
-    return shotChanged ? { ...shot, layers } : shot;
+      return mapChanged ? nextMap : map;
+    };
+    const transform = remapInstanceTransformFrameMaps(
+      layer.flaGraphicInstanceTransformOverrides,
+      remap,
+      composition,
+    );
+    if (transform !== layer.flaGraphicInstanceTransformOverrides) {
+      layerChanged = true;
+      if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
+      else delete nextLayer.flaGraphicInstanceTransformOverrides;
+    }
+    const shape = remapFrameMaps(layer.flaGraphicInstanceShapeOverrides);
+    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+      layerChanged = true;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      else delete nextLayer.flaGraphicInstanceShapeOverrides;
+    }
+    const text = remapFrameMaps(layer.flaGraphicInstanceTextOverrides);
+    if (text !== layer.flaGraphicInstanceTextOverrides) {
+      layerChanged = true;
+      if (text) nextLayer.flaGraphicInstanceTextOverrides = text;
+      else delete nextLayer.flaGraphicInstanceTextOverrides;
+    }
+    return layerChanged ? nextLayer : layer;
   });
-  return changed ? { ...project, shots } : project;
 }
 
 export interface GroupNativeGraphicNodesInput {
@@ -3063,8 +3026,12 @@ export function ungroupNativeGraphicNode(
       );
     }
   }
-  for (const shot of project.shots) {
-    for (const candidate of shot.layers) {
+  const shotContents = [
+    ...project.shots,
+    ...(project.shotTemplates ?? []).map(({ snapshot }) => snapshot),
+  ];
+  for (const content of shotContents) {
+    for (const candidate of content.layers) {
       if (
         candidate.source.kind !== 'animation' ||
         candidate.source.animationId !== definition.id

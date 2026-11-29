@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService,
@@ -5,6 +6,7 @@ import {
   LayerMotionService,
   LayerService,
   ProjectSchema,
+  ShotService,
   applyCharacterEndEffectorLocks,
   characterEndEffectorLayerStageMatrix,
   characterEndEffectorLockActiveAt,
@@ -22,6 +24,7 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { AffineMatrix2D } from '../../src/shared/affine-matrix';
+import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { adaptiveCharacterOf, buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 const PELVIS = '00000000-0000-4000-8000-000000000601';
@@ -205,6 +208,83 @@ describe('character end-effector lock schema', () => {
       ok: false,
       message: '末端锁定需要至少两根可求解的父级骨骼。',
     });
+  });
+
+  it('removes only deleted subtree locks from an existing shot template', async () => {
+    const fixture = legFixture();
+    const rightIds = ['00000000-0000-4000-8000-000000000605', '00000000-0000-4000-8000-000000000606',
+      '00000000-0000-4000-8000-000000000607'];
+    const left = legBones(fixture.partIds[3]!);
+    const right = left.slice(1).map((bone, index) => ({
+      ...bone,
+      id: rightIds[index]!,
+      parentBoneId: index === 0 ? PELVIS : rightIds[index - 1]!,
+      partId: index === 2 ? fixture.partIds[2]! : undefined,
+      restLocal: { ...bone.restLocal, x: -bone.restLocal.x },
+    }));
+    const withTwoLegs = withBones(fixture.project, fixture.characterId, [...left, ...right]);
+    const service = lockService();
+    const address = { shotId: fixture.shotId, layerId: fixture.layerId };
+    const leftLocked = service.addLock(withTwoLegs, address, {
+      boneId: FOOT, space: 'stage', target: footSample(withTwoLegs, fixture, 0).stage,
+    });
+    const rightFoot = rightIds[2]!;
+    const target = footSample(withTwoLegs, fixture, 0, rightFoot).stage;
+    const locked = service.addLock(leftLocked, address, { boneId: rightFoot, space: 'stage', target });
+    const posedTarget = withPelvisKeys(locked, fixture, 0, 35);
+    // A different Character can legitimately use the same Character-local Bone IDs.
+    const targetCharacter = adaptiveCharacterOf(posedTarget, fixture.characterId);
+    const otherId = randomUUID();
+    const voice = posedTarget.voiceProfiles.find(({ id }) => id === targetCharacter.defaultVoiceProfileId)!;
+    const otherVoice = { ...voice, id: randomUUID(), characterId: otherId };
+    const withOtherCharacter = ProjectSchema.parse({
+      ...posedTarget,
+      characters: [...posedTarget.characters, {
+        ...targetCharacter, id: otherId, name: 'Another rig', defaultVoiceProfileId: otherVoice.id,
+      }],
+      voiceProfiles: [...posedTarget.voiceProfiles, otherVoice],
+    });
+    const other = new LayerService().createFromAdaptiveCharacter(withOtherCharacter, fixture.shotId, otherId, { x: 1000, y: 450 });
+    const otherFixture = { ...fixture, layerId: other.layer.id };
+    const withOtherClip = withClip(other.project, fixture.shotId, other.layer.id);
+    const posed = service.addLock(withOtherClip, { shotId: fixture.shotId, layerId: other.layer.id }, {
+      boneId: FOOT, space: 'stage', target: footSample(withOtherClip, otherFixture, 0).stage,
+    });
+    const shots = new ShotService();
+    const saved = shots.saveShotTemplate(posed, fixture.shotId, { name: 'Two locked feet' });
+    const beforeShot = saved.shots[0]!;
+    const index = beforeShot.layers.findIndex(({ id }) => id === fixture.layerId);
+    const beforeLayer = beforeShot.layers[index]!;
+    const beforeTemplate = saved.shotTemplates![0]!;
+    const expectedLocks = beforeLayer.endEffectorLocks!.filter(({ boneId }) => boneId === rightFoot);
+    const deleted = new CharacterBoneService().deleteBone(saved, fixture.characterId, SHIN);
+    expect(deleted.shots[0]!.layers[index]!.endEffectorLocks).toEqual(expectedLocks);
+    expect(deleted.shotTemplates![0]!.snapshot.layers[index]!.endEffectorLocks).toEqual(expectedLocks);
+    expect(deleted.shotTemplates![0]!.snapshot.layers[index]!.animationClip)
+      .toEqual(beforeTemplate.snapshot.layers[index]!.animationClip);
+    expect(deleted.shotTemplates![0]!.snapshot.layers.filter((_, i) => i !== index))
+      .toEqual(beforeTemplate.snapshot.layers.filter((_, i) => i !== index));
+
+    const store = new EditorProjectStore();
+    store.open('D:/bone-template-history', saved);
+    store.updateProject(deleted, 'Delete shin');
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(saved);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(deleted);
+
+    const reopened = await saveAndReopenProject(store.getSnapshot()!.project);
+    const restored = shots.createShotFromTemplate(reopened, beforeTemplate.id);
+    const newShot = restored.shots.at(-1)!;
+    expect(newShot.layers[index]!.endEffectorLocks).toEqual(expectedLocks);
+    const sample = footSample(restored, { ...fixture, shotId: newShot.id, layerId: newShot.layers[index]!.id }, 1_000, rightFoot);
+    expectClose(sample.stage.x, target.x, 0.5, 'template locked foot X');
+    expectClose(sample.stage.y, target.y, 0.5, 'template locked foot Y');
+    expect(sample.residual ?? []).toEqual([]);
+
+    const removedBoth = new CharacterBoneService().deleteBone(deleted, fixture.characterId, rightIds[0]!);
+    expect(removedBoth.shotTemplates![0]!.snapshot.layers[index]!.endEffectorLocks).toBeUndefined();
   });
 
   it('drops a dependent lock when its Bone tree node is deleted', () => {

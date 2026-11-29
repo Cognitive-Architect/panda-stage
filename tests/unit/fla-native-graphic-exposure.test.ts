@@ -13,8 +13,10 @@ import {
   listNativeGraphicExposureFrames,
   moveNativeGraphicLayer,
   ProjectSchema,
+  ShotService,
   removeNativeGraphicLayer,
   removeNativeGraphicNode,
+  replaceNativeGraphicNode,
   resolveFlaGraphicTimelineTarget,
   shortenNativeGraphicExposure,
   ungroupNativeGraphicNode,
@@ -30,6 +32,7 @@ import {
 } from '../../src/domain/models/flaGraphicStructure';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerStore } from '../../src/renderer/stores/layerStore';
+import { saveAndReopenProject } from '../helpers/saveAndReopenProject';
 import { buildSourceGraphicMultiFrameFixture } from '../helpers/nativeGraphicExposureFixtures';
 import {
   buildSourceGraphicFixture,
@@ -539,6 +542,137 @@ describe('issue #1453 native Graphic exposure and frame authoring', () => {
       frameOrdinal: 0,
       layerIndex: 0,
     })).toThrow(/至少需要保留一个图层/);
+  });
+
+  it('preserves a saved template instance edit through shared grouping and ungrouping', async () => {
+    const fixture = buildNativeFixture();
+    const { animationId, shotId, layerAId, firstNodeId, secondNodeId } = fixture;
+    const layers = new LayerService();
+    const shots = new ShotService();
+    const path = [firstNodeId];
+    const authored = definitionOf(fixture.project, animationId).structure!.frames[0]!.layers[0]!.nodes[0]!;
+    const matrix = { ...authored.localTransform, tx: authored.localTransform.tx + 50 };
+    const edited = layers.updateFlaGraphicInstanceTransform(fixture.project, shotId, layerAId, 0, path, matrix);
+    const withTemplate = shots.saveShotTemplate(edited, shotId, { name: 'Native overrides' });
+    const withEmptyShot = shots.create(withTemplate, { name: 'Unrelated shot', durationMs: 1000 });
+    const saved = shots.saveShotTemplate(withEmptyShot, withEmptyShot.shots.at(-1)!.id, { name: 'Unrelated template' });
+    const template = saved.shotTemplates![0]!;
+    const store = new EditorProjectStore();
+    store.open('D:/native-template-history', saved);
+    const layerStore = new LayerStore(store, { getCurrentShotId: () => shotId }, layers, { select: () => undefined });
+    const groupedPath = layerStore.groupNativeGraphicNodes({
+      animationId, frameOrdinal: 0, nodePaths: [path, [secondNodeId]],
+    });
+    const grouped = store.getSnapshot()!.project;
+    const remappedKey = JSON.stringify([...groupedPath, firstNodeId]);
+    const editedLayerIndex = saved.shots[0]!.layers.findIndex(({ id }) => id === layerAId);
+    expect(grouped.shots[0]!.layers[editedLayerIndex]!.flaGraphicInstanceTransformOverrides)
+      .toEqual({ '0': { [remappedKey]: matrix } });
+    expect(grouped.shotTemplates![0]!.snapshot.layers[editedLayerIndex]!.flaGraphicInstanceTransformOverrides)
+      .toEqual({ '0': { [remappedKey]: matrix } });
+    expect(grouped.shotTemplates![1]).toEqual(saved.shotTemplates![1]);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(saved);
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()!.project).toEqual(grouped);
+
+    const visualOffset = (project: Project, layerId: string, nodePath: readonly string[]) =>
+      flattenEvaluatedNodes(evaluateDefinition(project, animationId, 0, { mode: 'instance', layerId })
+        .layers!.flatMap(({ nodes }) => [...nodes]))
+        .find(({ path }) => path === JSON.stringify(nodePath))?.worldTransform;
+    const reopened = await saveAndReopenProject(grouped);
+    const instantiated = shots.createShotFromTemplate(reopened, template.id);
+    const newLayerId = instantiated.shots.at(-1)!.layers[editedLayerIndex]!.id;
+    expect(visualOffset(instantiated, newLayerId, [...groupedPath, firstNodeId])).toEqual(matrix);
+    expect(visualOffset(instantiated, fixture.layerBId, [...groupedPath, firstNodeId]))
+      .toEqual(authored.localTransform);
+    expect(definitionOf(instantiated, SOURCE_GRAPHIC_ID)).toEqual(definitionOf(saved, SOURCE_GRAPHIC_ID));
+
+    const movedGroup = layers.updateFlaGraphicInstanceTransform(grouped, shotId, layerAId, 0, groupedPath,
+      { a: 1, b: 0, c: 0, d: 1, tx: 125, ty: -30 });
+    const second = shots.saveShotTemplate(movedGroup, shotId, { name: 'Moved group' });
+    const expected = visualOffset(second, layerAId, [...groupedPath, firstNodeId]);
+    const ungrouped = ungroupNativeGraphicNode(second, {
+      animationId, frameOrdinal: 0, nodePath: groupedPath,
+    }).project;
+    const restored = shots.createShotFromTemplate(ungrouped, second.shotTemplates!.at(-1)!.id);
+    expect(visualOffset(restored, restored.shots.at(-1)!.layers[editedLayerIndex]!.id, path)).toEqual(expected);
+    const unmoved = shots.createShotFromTemplate(ungrouped, template.id);
+    expect(visualOffset(unmoved, unmoved.shots.at(-1)!.layers[editedLayerIndex]!.id, path)).toEqual(matrix);
+  });
+
+  it('keeps template override cleanup scoped to replaced, deleted or discarded content', () => {
+    const fixture = buildNativeFixture();
+    const { shotId, layerAId, animationId, firstNodeId, secondNodeId } = fixture;
+    const layers = new LayerService();
+    const shots = new ShotService();
+    const [first, second] = definitionOf(fixture.project, animationId).structure!.frames[0]!.layers[0]!.nodes;
+    const edited = [first!, second!].reduce((project, node) => {
+      const nodePath = [node.id];
+      const transformed = layers.updateFlaGraphicInstanceTransform(
+        project, shotId, layerAId, 0, nodePath, { ...node.localTransform, tx: node.localTransform.tx + 25 },
+      );
+      return layers.updateFlaGraphicShapeRegionFillColor(transformed, {
+        shotId, layerId: layerAId, frameOrdinal: 0, nodePath, mode: 'instance', color: '#661155',
+      });
+    }, fixture.project);
+    const snapshotOf = (project: Project) => project.shotTemplates!.at(-1)!.snapshot;
+    const saved = shots.saveShotTemplate(edited, shotId, { name: 'Instance content' });
+    const layerIndex = edited.shots[0]!.layers.findIndex(({ id }) => id === layerAId);
+    const templateLayer = (project: Project) => snapshotOf(project).layers[layerIndex]!;
+    const a = JSON.stringify([firstNodeId]);
+    const b = JSON.stringify([secondNodeId]);
+    const original = templateLayer(saved);
+    expect(Object.keys(original.flaGraphicInstanceShapeOverrides!['0']!)).toEqual([a, b]);
+
+    const replaced = replaceNativeGraphicNode(saved, {
+      animationId, frameOrdinal: 0, nodePath: [firstNodeId],
+      source: { animationId, frameOrdinal: 0, nodePath: [secondNodeId] },
+    });
+    expect(templateLayer(replaced).flaGraphicInstanceShapeOverrides?.['0'])
+      .toEqual({ [b]: original.flaGraphicInstanceShapeOverrides!['0']![b] });
+    expect(templateLayer(replaced).flaGraphicInstanceTransformOverrides)
+      .toEqual(original.flaGraphicInstanceTransformOverrides);
+
+    const removed = removeNativeGraphicNode(saved, { animationId, frameOrdinal: 0, nodePath: [firstNodeId] });
+    expect(templateLayer(removed).flaGraphicInstanceShapeOverrides?.['0'])
+      .toEqual({ [b]: original.flaGraphicInstanceShapeOverrides!['0']![b] });
+    expect(templateLayer(removed).flaGraphicInstanceTransformOverrides?.['0'])
+      .toEqual({ [b]: original.flaGraphicInstanceTransformOverrides!['0']![b] });
+
+    // A held exposure can carry its own instance matrix. Removing the tail must
+    // clear that frame without clearing valid edits on the authored frame.
+    const extended = extendNativeGraphicExposure(edited, { animationId, count: 1 }).project;
+    const held = layers.updateFlaGraphicInstanceTransform(extended, shotId, layerAId, 1,
+      [firstNodeId], { ...first!.localTransform, tx: first!.localTransform.tx + 90 });
+    const savedHeld = shots.saveShotTemplate(held, shotId, { name: 'Held exposure' });
+    expect(templateLayer(savedHeld).flaGraphicInstanceTransformOverrides?.['1']?.[a]).toBeDefined();
+    const shortened = shortenNativeGraphicExposure(savedHeld, { animationId, count: 1 }).project;
+    expect(templateLayer(shortened).flaGraphicInstanceTransformOverrides)
+      .toEqual(original.flaGraphicInstanceTransformOverrides);
+    const blanked = addNativeGraphicBlankKeyframe(shortened, { animationId, frameOrdinal: 0 }).project;
+    expect(templateLayer(blanked).flaGraphicInstanceTransformOverrides).toBeUndefined();
+    expect(templateLayer(blanked).flaGraphicInstanceShapeOverrides).toBeUndefined();
+    expect(snapshotOf(blanked).timelineEvents).toEqual(snapshotOf(savedHeld).timelineEvents);
+  });
+
+  it('blocks ungroup when only a saved template holds an extracted instance region', () => {
+    const fixture = buildNativeFixture();
+    const { shotId, layerAId, animationId, firstNodeId, secondNodeId } = fixture;
+    const layers = new LayerService();
+    const grouped = groupNativeGraphicNodes(fixture.project, {
+      animationId, frameOrdinal: 0, nodePaths: [[firstNodeId], [secondNodeId]],
+    });
+    const nodePath = [...grouped.groupPath, firstNodeId];
+    const extracted = layers.extractFlaGraphicShapeRegion(grouped.project, {
+      shotId, layerId: layerAId, frameOrdinal: 0, nodePath, regionRef: CIRCLE_REGION.regionRef, mode: 'instance',
+    }).project;
+    const saved = new ShotService().saveShotTemplate(extracted, shotId, { name: 'Extracted region' });
+    const templateOnly = layers.deleteLayer(saved, shotId, layerAId, 0);
+    expect(() => ungroupNativeGraphicNode(templateOnly, {
+      animationId, frameOrdinal: 0, nodePath: grouped.groupPath,
+    })).toThrow(/已拆分的独立区域/);
   });
 
   it('groups and ungroups nodes while preserving world transforms and overrides', () => {
