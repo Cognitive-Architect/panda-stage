@@ -9,7 +9,6 @@ import {
 import { CanvasToolbar } from '../../src/renderer/features/canvas/CanvasToolbar';
 import { ShotEditor } from '../../src/renderer/features/shots/ShotEditor';
 import { ShotListItem } from '../../src/renderer/features/shots/ShotListItem';
-import { AdaptiveWorkspaceSwitcher } from '../../src/renderer/shell/AdaptiveWorkspaceSwitcher';
 import { readFileSync } from 'node:fs';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -25,7 +24,6 @@ describe('Issue #342 Lucide icon pilot', () => {
   it('keeps readable labels while adding decorative Lucide icons to shared chrome', () => {
     const bar = source('src/renderer/shell/WorkbenchCommandBar.tsx');
     const history = source('src/renderer/features/editor/HistoryControls.tsx');
-    const switcher = source('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx');
 
     for (const name of ['Play', 'Save', 'Download']) {
       expect(bar).toContain(name);
@@ -34,11 +32,8 @@ describe('Issue #342 Lucide icon pilot', () => {
     for (const name of ['Undo2', 'Redo2']) {
       expect(history).toContain(name);
     }
-    for (const name of ['Images', 'PanelTop', 'Rows3', 'SlidersHorizontal']) {
-      expect(switcher).toContain(name);
-    }
     expect(bar).toContain('<DecorativeIcon');
-    for (const component of [history, switcher]) {
+    for (const component of [history]) {
       expect(component).toContain('aria-hidden="true"');
       expect(component).toContain('className="ui-icon');
     }
@@ -67,13 +62,7 @@ describe('Issue #342 Lucide icon pilot', () => {
     expect(toolbar).toContain('DecorativeIcon');
   });
 
-  it('keeps four workspace tabs and Shot behavior while adding the pilot icons', () => {
-    const tabs = renderToStaticMarkup(
-      createElement(AdaptiveWorkspaceSwitcher, {
-        onChange: () => undefined,
-        value: 'canvas',
-      }),
-    );
+  it('keeps Shot behavior while adding the pilot icons', () => {
     const shotItem = renderToStaticMarkup(
       createElement(ShotListItem, {
         index: 0,
@@ -97,11 +86,6 @@ describe('Issue #342 Lucide icon pilot', () => {
     const shotSource = source('src/renderer/features/shots/ShotEditor.tsx');
     const itemSource = source('src/renderer/features/shots/ShotListItem.tsx');
 
-    expect(tabs.match(/data-ui-segmented-tab="true"/gu)).toHaveLength(4);
-    expect(tabs).toContain('画布');
-    expect(tabs).toContain('素材');
-    expect(tabs).toContain('属性');
-    expect(tabs).toContain('时间轴');
     expect(shotItem).toContain('拖拽排序');
     expect(shotItem).toContain('aria-hidden="true"');
     expect(shotItem).not.toContain('⋮⋮');

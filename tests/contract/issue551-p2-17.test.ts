@@ -258,16 +258,10 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
       resolve(root, 'src/renderer/styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css'),
       'utf8',
     );
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
 
     expect(rightWorkspace).toContain('.right-workspace');
     expect(inspectorHandle).toContain('.inspector-rail-handle');
     expect(inspectorHandle).toContain('min-height: 132px;');
     expect(inspectorHandle).toContain('max-height: 168px;');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_BUTTON_MIN_HEIGHT = 72');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_GAP = 8');
-    expect(bottomWorkspace).toContain('[data-testid="inspector-rail-handle"]');
-    expect(bottomWorkspace).toContain('readLiveTimelineHeightBounds');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
   });
 });

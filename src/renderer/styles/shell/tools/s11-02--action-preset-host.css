@@ -3,15 +3,6 @@
   padding: 12px;
 }
 
-.project-tools-action-presets-view > .legacy-workspace {
-  min-height: 0;
-  padding: 0;
-  overflow: visible;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
 .project-tools-action-presets-view .action-preset-panel > div:first-child {
   display: none;
 }

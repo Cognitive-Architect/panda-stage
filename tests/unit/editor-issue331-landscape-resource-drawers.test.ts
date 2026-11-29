@@ -20,10 +20,9 @@ describe('Issue #331 landscape resource drawers', () => {
     expect(dock).toContain('data-testid="resource-activity-rail"');
     expect(dock).toContain('landscapePresentation ||');
     expect(dock).toContain('{hideLocalActivityTabs ? null : (');
-    expect(dock).toContain('resource-activity-auxiliary');
-    expect(dock).toContain(
-      '!landscapePresentation && auxiliaryContent ? (',
-    );
+    expect(dock).not.toContain('auxiliaryContent');
+    expect(dock).not.toContain('showCompatibility');
+    expect(dock).not.toContain('resource-activity-auxiliary');
     expect(dock).not.toContain('resource-activity-secondary-tools');
     expect(left).toContain(
       "presentation={shellMode === 'landscape' ? 'landscape' : 'default'}",

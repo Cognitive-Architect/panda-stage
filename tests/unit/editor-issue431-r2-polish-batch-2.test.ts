@@ -15,7 +15,6 @@ function source(path: string): string {
 describe('Issue #431 R2 Subtitle Workspace polish P-04 / P-05 / P-06', () => {
   it('P-04: removes the obsolete bottom Task Tray presentation reservation only', () => {
     const timeline = source('src/renderer/features/timeline/TimelineDock.tsx');
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
     const timelineUi = source(
       'src/renderer/features/timeline/timelineUiStore.ts',
     );
@@ -24,7 +23,6 @@ describe('Issue #431 R2 Subtitle Workspace polish P-04 / P-05 / P-06', () => {
     const issue431 = styles.slice(issue431Start);
 
     expect(timeline).not.toContain('timeline-task-tray');
-    expect(bottom).not.toContain('data-timeline-task-tray-density');
     expect(issue431Start).toBeGreaterThanOrEqual(0);
     expect(issue431).not.toContain('.timeline-task-tray');
     expect(timelineUi).toContain(
@@ -43,7 +41,6 @@ describe('Issue #431 R2 Subtitle Workspace polish P-04 / P-05 / P-06', () => {
     expect(timeline).toContain('data-track-kind="subtitle"');
     expect(timeline).toContain('data-track-kind="audio"');
     expect(timeline).toContain('data-testid="timeline-collapse"');
-    expect(bottom).toContain('<TimelineDock presentation={presentation} productPreviewOpen={productPreviewOpen} />');
   });
 
   it('P-05: gives AUTHORING one stable scroll body and one shared content gutter', () => {

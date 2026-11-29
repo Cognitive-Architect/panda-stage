@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,28 +8,20 @@ function source(path: string): string {
 }
 
 describe('Issue #330 portrait Timeline first pass', () => {
-  it('uses the approved Chinese top-level Timeline label', () => {
-    const switcher = source(
-      'src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx',
+  it('retires the Cloud Touch workspace switcher with its label mapping', () => {
+    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
+      false,
     );
-
-    expect(switcher).toContain("{ value: 'timeline', label: '时间轴' }");
-    expect(switcher).not.toContain("label: 'Timeline'");
-    expect(switcher).toContain("label: '画布'");
-    expect(switcher).toContain("label: '素材'");
-    expect(switcher).toContain("label: '属性'");
   });
 
   it('keeps the single Canvas and direct Timeline entry', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell).toContain('timeline: <div className="workbench-timeline"');
     expect(shell.match(/<TimelineDock/gu)).toHaveLength(1);
     expect(shell).not.toContain('<BottomWorkspace');
     expect(shell).not.toContain('timelineStore');
-    expect(bottom).toContain('<TimelineDock presentation={presentation} productPreviewOpen={productPreviewOpen} />');
   });
 
   it('promotes the existing ruler and current subtitle/audio clip owners', () => {

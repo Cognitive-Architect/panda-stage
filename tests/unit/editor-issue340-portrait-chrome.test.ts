@@ -50,7 +50,6 @@ describe('Issue #340 Cloud Touch portrait chrome', () => {
 
   it('renders one HistoryControls presentation per layout and preserves shortcuts', () => {
     const bar = source('src/renderer/shell/WorkbenchCommandBar.tsx');
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
     const history = source('src/renderer/features/editor/HistoryControls.tsx');
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const shortcuts = source(
@@ -58,13 +57,6 @@ describe('Issue #340 Cloud Touch portrait chrome', () => {
     );
 
     expect(bar).toContain('useHistoryCommands(blocked)');
-    expect(bottom).toContain(
-      '<HistoryControls presentation="bottom" />',
-    );
-    expect(bottom).toContain('showHistoryControls?: boolean');
-    expect(bottom).toContain(
-      '{showHistoryControls ? <HistoryControls presentation="bottom" /> : null}',
-    );
     expect(shell).toContain('<WorkbenchCommandBar');
     expect(shell).not.toContain('<BottomWorkspace');
     expect(history).toContain('presentation?: HistoryControlsPresentation');

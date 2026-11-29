@@ -7,9 +7,7 @@
 @import './styles/shell/layout/s01-06--recovery-host-and-body.css';
 @import './styles/shell/right-workspace/s01-07--inspector-and-layer-host.css';
 @import './styles/shell/resources/s01-08--resource-host-base.css';
-@import './styles/shell/tools/s01-09--legacy-compatibility.css';
 @import './styles/shell/layout/s01-10--canvas-host.css';
-@import './styles/shell/tools/s01-11--legacy-workspace-placeholder.css';
 @import './styles/features/timeline/s01-12--bottom-and-track-base.css';
 @import './styles/features/editor/history/s01-13--bottom-history-host.css';
 @import './styles/compat/debug-preview/s01-14--gate-probe-and-transport.css';

@@ -62,7 +62,7 @@ import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { DecorativeIcon } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
 import { PortraitPropertiesSections } from './PortraitPropertiesSections';
-import type { EditorShellLayoutMode } from './adaptiveEditorShell';
+import type { EditorShellLayoutMode } from './shellMode';
 import {
   Layers3,
   Move,

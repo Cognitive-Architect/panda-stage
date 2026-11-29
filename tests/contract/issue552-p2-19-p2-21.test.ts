@@ -128,7 +128,7 @@ function project(relocation: Relocation) {
   };
 }
 
-const retiredDrawerStyles = new Set(['G005', 'G077', 'G092', 'G121']);
+const retiredDrawerStyles = new Set(['G005', 'G009', 'G011', 'G077', 'G092', 'G121']);
 
 describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
   it('registers the seven P2-19 and five P2-21 segments with exact ownership', () => {
@@ -179,8 +179,12 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
   });
 
   it('checks every retained target against its approved revision', () => {
+    // R07-C (#1513) revised G098 when the retired wrapper selector left the
+    // action-preset host slice.
+    const revisedDuringR07C = new Set(['G098']);
     for (const expected of [...expectedP219, ...expectedP221]) {
       if (retiredDrawerStyles.has(expected.id)) continue;
+      if (revisedDuringR07C.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);
@@ -197,10 +201,9 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
     const shortcuts = readFileSync(resolve(root, 'src/renderer/features/editor/useHistoryShortcuts.ts'), 'utf8');
     const tools = readFileSync(resolve(root, 'src/renderer/shell/ProjectToolsDrawer.tsx'), 'utf8');
     const right = readFileSync(resolve(root, 'src/renderer/shell/RightWorkspace.tsx'), 'utf8');
-    const legacy = readFileSync(resolve(root, 'src/renderer/shell/LegacyWorkspace.tsx'), 'utf8');
     const action = readFileSync(resolve(root, 'src/renderer/features/actions/ActionPresetPanel.tsx'), 'utf8');
-    const bottom = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
     const editorShell = readFileSync(resolve(root, 'src/renderer/shell/EditorShell.tsx'), 'utf8');
+    const timelineUi = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
 
     expect(compact).toContain('useHistoryCommands(blocked)');
     expect(compact).toContain('data-save-state={saveState}');
@@ -217,22 +220,15 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
     expect(tools).not.toContain("project-tools-view-mode-card");
     expect(tools).not.toContain('HistoryControls');
     expect(tools).not.toContain('updateProject');
-    expect(legacy).toContain('<ActionPresetPanel');
+    expect(tools).toContain('<ActionPresetPanel');
     expect(action).toContain('actionPresetStore.apply');
 
-    expect(bottom).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
     expect(editorShell).toContain('data-testid="editor-body"');
-    // #655 adds only the Preview-open input and modal isolation at this owner.
-    // Keep the original whole-file protection for every other byte.
-    expect(bottom.match(/<TimelineDock\b/gu)).toHaveLength(1);
-    expect(bottom).toContain('inert={assemblyInactive || productPreviewOpen || undefined}');
-    expect(bottom).toContain('<TimelineDock presentation={presentation} productPreviewOpen={productPreviewOpen} />');
-    const beforePreviewIsolation = bottom.replace(/\r\n/gu, '\n')
-      .replace('  productPreviewOpen?: boolean;\n', '')
-      .replace('  productPreviewOpen = false,\n', '')
-      .replace('inert={assemblyInactive || productPreviewOpen || undefined}', 'inert={assemblyInactive || undefined}')
-      .replace('<TimelineDock presentation={presentation} productPreviewOpen={productPreviewOpen} />', '<TimelineDock presentation={presentation} />');
-    expect(sha256(beforePreviewIsolation)).toBe('f6bead7d4fbc6f62582fe8c1de42f97a60330a2098e32728d4ea21e2ca69fb1b');
+    // The retired BottomWorkspace no longer hosts Timeline/History; the
+    // Dockview timeline panel remains the single production owner.
+    expect(timelineUi).toContain('setHeightMax(');
+    expect(editorShell).toContain('timeline: <div className="workbench-timeline"');
+    expect(editorShell.match(/<TimelineDock\b/gu)).toHaveLength(1);
     // #653 adds a session-only Camera mode to this shell. Keep the historical
     // Quick/History/Tools ownership checks above, not a whole-file freeze.
     expect(editorShell).toContain('<WorkbenchCommandBar');

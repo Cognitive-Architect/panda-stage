@@ -158,46 +158,13 @@ describe('Issue #432 R3 Timeline vertical resize and Subtitle Workspace height r
       expect(issue378).toContain('height: 50px;');
     });
 
-    it('clamps the live pointer-move path to the product cap 2×MIN on the resize owner', () => {
-      // The corrective round requires the clamp to live on the path that
-      // actually updates the rendered BottomWorkspace height, not just in
-      // store constants / CSS fallback values.
-      const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
-
-      // The product cap constant must be imported and used as a hard cap
-      // on the pointer-move handler.
-      expect(bottom).toMatch(
-        /import\s*\{[^}]*\bTIMELINE_EXPANDED_MAX_HEIGHT\b[^}]*\}/u,
-      );
-      expect(bottom).toContain('TIMELINE_EXPANDED_MAX_HEIGHT');
-
-      // The pointer-move handler must apply the product cap to drag.maxHeight
-      // before the live height is computed.
-      const pointerMoveBlock = bottom.match(
-        /handleResizePointerMove[\s\S]*?\n {2}\};/u,
-      );
-      expect(pointerMoveBlock).toBeTruthy();
-      expect(pointerMoveBlock?.[0]).toContain('TIMELINE_EXPANDED_MAX_HEIGHT');
-      expect(pointerMoveBlock?.[0]).toContain('productCappedMax');
-      expect(pointerMoveBlock?.[0]).toContain(
-        'getTimelineHeightFromPointer(',
-      );
-
-      // The keyboard handler must also respect the product cap on End key.
-      const keyboardBlock = bottom.match(
-        /handleResizeKeyDown[\s\S]*?\n {2}\};/u,
-      );
-      expect(keyboardBlock).toBeTruthy();
-      expect(keyboardBlock?.[0]).toContain('TIMELINE_EXPANDED_MAX_HEIGHT');
-
-      // The inline CSS variable must be product-capped too, so the rendered
-      // height cannot exceed 2×MIN even if the live layout-derived bound
-      // momentarily exceeds it.
-      const inlineStyle = bottom.match(
-        /style=\{[\s\S]*?--timeline-expanded-max-height[\s\S]*?\}/u,
-      );
-      expect(inlineStyle).toBeTruthy();
-      expect(inlineStyle?.[0]).toContain('TIMELINE_EXPANDED_MAX_HEIGHT');
+    it('retires the BottomWorkspace resize owner while Dockview owns the timeline geometry', () => {
+      // R07-C (#1513): the old BottomWorkspace resize owner is gone. The
+      // product-cap geometry assertions stay in the CSS constants above; the
+      // live height is now owned by the Dockview panel.
+      expect(() =>
+        source('src/renderer/shell/BottomWorkspace.tsx'),
+      ).toThrow();
     });
   });
 

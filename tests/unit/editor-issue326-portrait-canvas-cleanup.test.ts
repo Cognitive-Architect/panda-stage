@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,16 +8,10 @@ function source(path: string): string {
 }
 
 describe('Issue #326 portrait Canvas cleanup', () => {
-  it('renames only the top-level Canvas entry', () => {
-    const switcher = source(
-      'src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx',
+  it('retires the Cloud Touch workspace switcher without a label mapping', () => {
+    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
+      false,
     );
-
-    expect(switcher).toContain("{ value: 'canvas', label: '画布' }");
-    expect(switcher).not.toContain("{ value: 'canvas', label: 'Canvas' }");
-    for (const label of ['素材', '属性', '时间轴']) {
-      expect(switcher).toContain(`label: '${label}'`);
-    }
   });
 
   it('keeps one Canvas and one resource owner in the desktop workbench', () => {

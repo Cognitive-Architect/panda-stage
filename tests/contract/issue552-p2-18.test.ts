@@ -141,7 +141,11 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
   });
 
   it('keeps every moved host block byte-exact after Phase 3 begins', () => {
+    // R07-C (#1513) revised G056 when the retired portrait workspace switcher
+    // rules left the portrait layout slice.
+    const revisedDuringR07C = new Set(['G056']);
     for (const expected of expectedP218) {
+      if (revisedDuringR07C.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);
@@ -159,14 +163,7 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
       { id: 'G122', kind: 'semantic', relocationId: 'G122', sourceRange: { startLine: 1227, endLine: 1286 }, targetPath: 'src/renderer/styles/shell/layout/s14-11--top-overlay-456-486.css' },
     ]));
 
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
     const timelineUiStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_BUTTON_MIN_HEIGHT = 72');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_GAP = 8');
-    expect(bottomWorkspace).toContain('[data-testid="resource-activity-rail"]');
-    expect(bottomWorkspace).toContain('[data-testid="inspector-rail-handle"]');
-    expect(bottomWorkspace).toContain('readLiveTimelineHeightBounds');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
     expect(timelineUiStore).toContain('setHeightMax');
   });
 });

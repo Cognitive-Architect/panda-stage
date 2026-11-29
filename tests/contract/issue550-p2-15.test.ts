@@ -212,7 +212,6 @@ describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () =
     expect(manifest.remainderParts.find(({ id }) => id === 'S13-R02')).toBeUndefined();
 
     const timelineStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
     const boundaryCss = readFileSync(resolve(root, 'src/renderer/styles/shell/timeline-boundary/s11-08--resize-boundary.css'), 'utf8');
     const flexCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s13-03--final-resize-flex-422-432.css'), 'utf8');
     const pendingCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s12-03--pending-placement-and-overlays.css'), 'utf8');
@@ -222,10 +221,6 @@ describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () =
     expect(timelineStore).toMatch(/TIMELINE_TOOLBAR_HEIGHT = 48/u);
     expect(timelineStore).toMatch(/TIMELINE_RULER_SCROLL_HEIGHT = 112/u);
     expect(timelineStore).toMatch(/TIMELINE_EXPANDED_MAX_HEIGHT = TIMELINE_EXPANDED_MIN_HEIGHT \* 2/u);
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
-    expect(bottomWorkspace).toContain("'--timeline-expanded-height'");
-    expect(bottomWorkspace).toContain("'--timeline-expanded-min-height'");
-    expect(bottomWorkspace).toContain("'--timeline-expanded-max-height'");
     expect(boundaryCss).toMatch(/height: 50px;\s+min-height: 50px;\s+max-height: 50px;/u);
     expect(boundaryCss).toMatch(/min-height: var\(--timeline-expanded-min-height, 162px\)/u);
     expect(boundaryCss).toMatch(/max-height: var\(--timeline-expanded-max-height, 324px\)/u);

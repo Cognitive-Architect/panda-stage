@@ -5,7 +5,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from 'react';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
@@ -52,7 +51,6 @@ import {
   Plus,
   Smile,
   Upload,
-  Wrench,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
@@ -69,7 +67,6 @@ export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
   onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
   snapshot: EditorProjectSnapshot;
-  auxiliaryContent?: ReactNode;
   /** Force the existing resource owner into the landscape drawer contract. */
   compact?: boolean;
   /** Re-slot the same owners into the persistent landscape rail + drawer. */
@@ -161,7 +158,6 @@ export function ResourceActivityDock({
   commandsRef,
   onPreviewDraft,
   snapshot,
-  auxiliaryContent,
   compact,
   presentation = 'default',
   drawerOpen: requestedDrawerOpen,
@@ -206,7 +202,6 @@ export function ResourceActivityDock({
   const flaCharacterImportCommittingRef = useRef(false);
   const [characterCreateModeSwitchTarget, setCharacterCreateModeSwitchTarget] =
     useState<HTMLDivElement | null>(null);
-  const [showCompatibility, setShowCompatibility] = useState(false);
   const [assetImportRequest, setAssetImportRequest] = useState(0);
   const [assetFlaReviewRequest, setAssetFlaReviewRequest] = useState(0);
   const [assetReviewCloseRequest, setAssetReviewCloseRequest] = useState(0);
@@ -486,7 +481,6 @@ export function ResourceActivityDock({
 
   const startImport = (kind: 'files' | 'fla') => {
     if (flaCharacterImportCommittingRef.current) return;
-    setShowCompatibility(false);
     if (kind === 'files') setAssetImportRequest(value => value + 1);
     else setAssetFlaReviewRequest(value => value + 1);
   };
@@ -535,7 +529,6 @@ export function ResourceActivityDock({
       return;
     }
     if (activity !== 'characters') setFlaCharacterImportAttempt(null);
-    setShowCompatibility(false);
     setInternalActivity(activity);
     onActiveActivityChange?.(activity);
     setDrawerOpen(true);
@@ -641,10 +634,6 @@ export function ResourceActivityDock({
             <button type="button" aria-label="导入 FLA" title="导入 FLA" data-testid="resource-asset-import-fla" onClick={() => startImport('fla')}>
               <DecorativeIcon icon={FileArchive} size={15} />
             </button>
-            {auxiliaryContent && <button type="button" aria-label="兼容工具" title="兼容工具" aria-pressed={showCompatibility}
-              onClick={() => setShowCompatibility(open => !open)}>
-              <DecorativeIcon icon={Wrench} size={15} />
-            </button>}
           </div>
         ) : !collapseLandscapeCharacterDetailHeader ? (
           <div className="resource-activity-header">
@@ -820,7 +809,7 @@ export function ResourceActivityDock({
             id="resource-activity-panel"
           >
             {(docked || activeActivity === 'assets') && (
-              <div className={docked ? 'workbench-asset-owner' : undefined} hidden={activeActivity !== 'assets' || showCompatibility}>
+              <div className={docked ? 'workbench-asset-owner' : undefined} hidden={activeActivity !== 'assets'}>
               <AssetLibrary
                 closeRequestToken={assetReviewCloseRequest}
                 compactImport={docked}
@@ -899,11 +888,6 @@ export function ResourceActivityDock({
               />
             ) : null}
           </div>
-          {!landscapePresentation && auxiliaryContent ? (
-            <div className="resource-activity-auxiliary" hidden={docked && (activeActivity !== 'assets' || !showCompatibility)}>
-              {auxiliaryContent}
-            </div>
-          ) : null}
         </div>
       </div>
     </section>

@@ -9,7 +9,7 @@ import { GraphicBakePanel } from '../features/tools/GraphicBakePanel';
 import { CurveMotionPanel } from '../features/tools/CurveMotionPanel';
 import { GridArrayPanel } from '../features/tools/GridArrayPanel';
 import { RadialBurstPanel } from '../features/tools/RadialBurstPanel';
-import { LegacyWorkspace } from './LegacyWorkspace';
+import { ActionPresetPanel } from '../features/actions/ActionPresetPanel';
 import { DesktopAutomationCard } from './DesktopAutomationCard';
 
 export interface ProjectToolsDrawerProps {
@@ -237,7 +237,9 @@ export function ProjectToolsDrawer({
           className="project-tools-action-presets-view"
           data-testid="project-tools-action-presets-view"
         >
-          <LegacyWorkspace onPreview={onPreview} />
+          <section aria-label="Action presets" className="day25-action-shell">
+            <ActionPresetPanel onPreview={onPreview} />
+          </section>
         </section>
       ) : view === 'grid-array' ? (
         <section

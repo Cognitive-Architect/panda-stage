@@ -148,19 +148,6 @@
   scrollbar-color: #3f6d4e #0a100c;
 }
 
-.resource-activity-auxiliary {
-  display: grid;
-  min-width: 0;
-  padding: 10px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-  gap: 10px;
-}
-
-.resource-activity-auxiliary > * {
-  max-width: none;
-  margin: 0;
-}
-
 .resource-activity-panel > .shot-manager,
 .resource-activity-panel > .asset-library,
 .resource-activity-panel > .character-manager {

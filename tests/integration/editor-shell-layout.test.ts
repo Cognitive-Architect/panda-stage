@@ -71,19 +71,16 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(day24Receipt).not.toContain('.then(() => app.quit())');
   });
 
-  it('keeps CanvasWorkspace central and gates LegacyWorkspace behind a left compatibility entry', () => {
+  it('keeps CanvasWorkspace central and retires the left compatibility entry', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
     const canvas = readSource('src/renderer/shell/CanvasWorkspace.tsx');
-    const compatibility = readSource(
-      'src/renderer/shell/LegacyCompatibilityActivity.tsx',
-    );
     const dock = readSource(
       'src/renderer/shell/ResourceActivityDock.tsx',
     );
-    const legacy = readSource('src/renderer/shell/LegacyWorkspace.tsx');
+    const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const panel = readSource(
-      'src/renderer/features/recovery/ProjectRecoveryPanel.tsx',
+      'src/renderer/shell/StartScreen.tsx',
     );
     const styles = readOrderedStylesheetSource();
 
@@ -91,24 +88,18 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(count(shell, /<LegacyWorkspace/gu)).toBe(0);
     expect(count(shell, /<LeftWorkspace/gu)).toBe(1);
     expect(left).toContain('data-testid="left-workspace-scroll"');
-    expect(left).toContain('<ProjectRecoveryPanel');
+    expect(left).not.toContain('<ProjectRecoveryPanel');
     expect(left).toContain('<ResourceActivityDock');
     expect(left).not.toContain('<LegacyCompatibilityActivity');
-    expect(compatibility).toContain(
-      'data-testid="legacy-compatibility-activity"',
-    );
-    expect(compatibility).toContain(
-      'data-testid="legacy-compatibility-toggle"',
-    );
-    expect(count(compatibility, /<LegacyWorkspace/gu)).toBe(1);
+    expect(styles).not.toContain('.legacy-compatibility-activity');
     expect(canvas).toContain('data-testid="canvas-workspace-scroll"');
     expect(count(canvas, /<CanvasStage/gu)).toBe(1);
-    expect(legacy).toContain('className="legacy-workspace"');
-    expect(legacy).toContain('data-testid="legacy-workspace-scroll"');
-    expect(count(legacy, /data-testid="legacy-workspace-scroll"/gu)).toBe(1);
-    expect(legacy).not.toContain('<ProjectRecoveryPanel');
-    expect(legacy).toContain('<ActionPresetPanel');
-    expect(count(legacy, /<CanvasStage/gu)).toBe(0);
+    expect(tools).toContain('className="project-tools-action-presets-view"');
+    expect(tools).toContain('data-testid="project-tools-action-presets-view"');
+    expect(count(tools, /data-testid="project-tools-action-presets-view"/gu)).toBe(1);
+    expect(tools).not.toContain('<ProjectRecoveryPanel');
+    expect(tools).toContain('<ActionPresetPanel');
+    expect(count(tools, /<CanvasStage/gu)).toBe(0);
     expect(panel).toContain('<RecentProjectsPanel');
     expect(panel).not.toContain('<AssetLibrary');
     expect(panel).not.toContain('<CharacterManager');
@@ -125,9 +116,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
       /\.left-workspace\s*\{[\s\S]*?overflow-x:\s*hidden;/u,
     );
     expect(styles).toMatch(
-      /\.legacy-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
-    );
-    expect(styles).toMatch(
       /\.canvas-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
     );
   });
@@ -138,18 +126,18 @@ describe('EditorShell Stage 2-B composition contract', () => {
       'src/renderer/shell/ResourceActivityDock.tsx',
     );
     const panel = readSource(
-      'src/renderer/features/recovery/ProjectRecoveryPanel.tsx',
+      'src/renderer/shell/StartScreen.tsx',
     );
 
     expect(count(left, /data-testid="left-workspace-scroll"/gu)).toBe(1);
-    expect(count(left, /<ProjectRecoveryPanel/gu)).toBe(1);
+    expect(count(left, /<ProjectRecoveryPanel/gu)).toBe(0);
     expect(count(left, /<ResourceActivityDock/gu)).toBe(1);
     expect(count(dock, /<ShotManager/gu)).toBe(1);
     expect(count(dock, /<AssetLibrary/gu)).toBe(1);
     expect(count(dock, /<CharacterManager/gu)).toBe(1);
     expect(dock).toContain("useState<ResourceActivity>(docked ? 'assets' : 'shots')");
     expect(dock).not.toContain('display: none');
-    expect(dock).toContain("hidden={activeActivity !== 'assets' || showCompatibility}");
+    expect(dock).toContain("hidden={activeActivity !== 'assets'}");
     expect(dock.match(/<AssetLibrary[\s\n]/gu)).toHaveLength(1);
     expect(panel.match(/<RecentProjectsPanel/gu)).toHaveLength(1);
     expect(panel).not.toMatch(/<(?:ShotManager|AssetLibrary|CharacterManager|CanvasStage)/u);
@@ -157,9 +145,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
 
   it('keeps the compatibility tree absent by default without hiding a duplicate tree', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
-    const compatibility = readSource(
-      'src/renderer/shell/LegacyCompatibilityActivity.tsx',
-    );
     const styles = readOrderedStylesheetSource();
 
     expect(shell).not.toContain('CurrentNoProjectLegacySurface');
@@ -168,19 +153,18 @@ describe('EditorShell Stage 2-B composition contract', () => {
     );
     expect(shell).toContain('<CanvasWorkspace');
     expect(shell).not.toContain('<LegacyWorkspace');
-    expect(compatibility).toContain('{active ? <LegacyWorkspace');
     expect(styles).not.toMatch(
       /\.legacy-workspace\s*\{[^}]*display:\s*none/u,
     );
   });
 
   it('keeps CanvasStage and HistoryControls unique in the central editor path', () => {
-    const legacy = readSource('src/renderer/shell/LegacyWorkspace.tsx');
+    const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const canvasWorkspace = readSource(
       'src/renderer/shell/CanvasWorkspace.tsx',
     );
     const panel = readSource(
-      'src/renderer/features/recovery/ProjectRecoveryPanel.tsx',
+      'src/renderer/shell/StartScreen.tsx',
     );
     const canvas = readSource(
       'src/renderer/features/canvas/CanvasStage.tsx',
@@ -190,11 +174,11 @@ describe('EditorShell Stage 2-B composition contract', () => {
       'src/renderer/features/editor/useHistoryShortcuts.ts',
     );
 
-    expect(count(legacy, /<CanvasStage/gu)).toBe(0);
+    expect(count(tools, /<CanvasStage/gu)).toBe(0);
     expect(count(canvasWorkspace, /<CanvasStage/gu)).toBe(1);
     expect(count(panel, /<CanvasStage/gu)).toBe(0);
-    expect(count(canvasWorkspace + legacy + panel, /<CanvasStage/gu)).toBe(1);
-    expect(legacy).not.toContain('<HistoryControls');
+    expect(count(canvasWorkspace + tools + panel, /<CanvasStage/gu)).toBe(1);
+    expect(tools).not.toContain('<HistoryControls');
     expect(panel).not.toContain('<HistoryControls');
     expect(canvas).not.toContain('<HistoryControls');
     expect(count(bottom, /<HistoryControls/gu)).toBe(1);
@@ -289,7 +273,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
       readSource('src/renderer/shell/EditorShell.tsx'),
       readSource('src/renderer/shell/CanvasWorkspace.tsx'),
       readSource('src/renderer/shell/BottomWorkspace.tsx'),
-      readSource('src/renderer/shell/LegacyWorkspace.tsx'),
+      readSource('src/renderer/shell/ProjectToolsDrawer.tsx'),
     ].join('\n');
 
     expect(sources).toContain('LeftWorkspace');
@@ -297,18 +281,18 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(sources).toContain('BottomWorkspace');
     expect(sources).toContain('RightInspector');
     expect(sources).not.toContain('BottomHistory');
-    expect(readSource('src/renderer/shell/LegacyWorkspace.tsx')).not.toContain(
+    expect(readSource('src/renderer/shell/ProjectToolsDrawer.tsx')).not.toContain(
       'CloseConfirmDialog',
     );
   });
 
   it('mounts the Stage 1B product preview overlay inside the editor layout only', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
-    const legacy = readSource('src/renderer/shell/LegacyWorkspace.tsx');
+    const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const styles = readOrderedStylesheetSource();
 
     expect(count(shell, /<ProductPreviewOverlay/gu)).toBe(1);
-    expect(legacy).not.toContain('ProductPreviewOverlay');
+    expect(tools).not.toContain('ProductPreviewOverlay');
     // The overlay lives in the editor branch, never in the start screen.
     expect(shell.indexOf('<ProductPreviewOverlay')).toBeGreaterThan(
       shell.indexOf(': projectSnapshot ?'),
@@ -328,12 +312,12 @@ describe('EditorShell Stage 2-B composition contract', () => {
 
   it('mounts the Stage 1B close confirmation as a transient overlay only', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
-    const legacy = readSource('src/renderer/shell/LegacyWorkspace.tsx');
+    const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const start = readSource('src/renderer/shell/StartScreen.tsx');
     const styles = readOrderedStylesheetSource();
 
     expect(count(shell, /<CloseConfirmDialog/gu)).toBe(1);
-    expect(legacy).not.toContain('CloseConfirmDialog');
+    expect(tools).not.toContain('CloseConfirmDialog');
     expect(start).not.toContain('CloseConfirmDialog');
     // The dialog lives in the editor branch, never in the start screen.
     expect(shell.indexOf('<CloseConfirmDialog')).toBeGreaterThan(
@@ -362,9 +346,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
       'src/renderer/features/characters/CharacterManager.tsx',
     );
     const dock = readSource('src/renderer/shell/ResourceActivityDock.tsx');
-    const compatibility = readSource(
-      'src/renderer/shell/LegacyCompatibilityActivity.tsx',
-    );
 
     for (const selector of [
       'data-testid="recent-projects-list"',
@@ -386,8 +367,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(dock.match(/<ShotManager/gu)).toHaveLength(1);
     expect(dock.match(/<AssetLibrary/gu)).toHaveLength(1);
     expect(dock.match(/<CharacterManager/gu)).toHaveLength(1);
-    expect(compatibility).toContain('{active ? <LegacyWorkspace');
-    expect(compatibility).not.toContain('display: none');
   });
 
   it('keeps the landscape Shot drawer focused while relocating project tools', () => {
@@ -403,17 +382,14 @@ describe('EditorShell Stage 2-B composition contract', () => {
     );
     const styles = readOrderedStylesheetSource();
 
-    expect(left).toContain(
-      "auxiliaryContent={shellMode === 'landscape' ? undefined : projectUtilities}",
-    );
     expect(left).not.toContain('<ProjectToolsDrawer');
+    expect(left).not.toContain('auxiliaryContent');
     expect(dock).not.toContain('resource-activity-rail-project-tools');
     expect(right).toContain('<ProjectToolsDrawer');
     expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
-    expect(dock).toContain('resource-activity-auxiliary');
-    expect(dock).toContain(
-      '!landscapePresentation && auxiliaryContent ? (',
-    );
+    expect(dock).not.toContain('auxiliaryContent');
+    expect(dock).not.toContain('showCompatibility');
+    expect(dock).not.toContain('resource-activity-auxiliary');
     expect(dock).not.toContain('resource-activity-secondary-tools');
     expect(shots).toContain('<ShotQuickActions');
     expect(shots).toContain("presentation === 'landscape' ? null");

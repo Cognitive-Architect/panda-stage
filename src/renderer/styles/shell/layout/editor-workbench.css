@@ -471,7 +471,7 @@
   border-bottom: 1px solid var(--ui-color-border);
 }
 .workbench-resource-views { flex: 1; }
-.editor-workbench :is(.workbench-asset-owner, .resource-activity-auxiliary)[hidden] { display: none; }
+.editor-workbench :is(.workbench-asset-owner)[hidden] { display: none; }
 .workbench-resource-bar button {
   min-width: 24px;
   min-height: 26px;

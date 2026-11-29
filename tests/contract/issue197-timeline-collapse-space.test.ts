@@ -59,7 +59,6 @@ function findResponsiveBlock(
 
 describe('Issue 197 Timeline collapse releases vertical space to Canvas', () => {
   const styles = readOrderedStylesheetSource();
-  const bottom = readSource('src/renderer/shell/BottomWorkspace.tsx');
   const timelineDock = readSource(
     'src/renderer/features/timeline/TimelineDock.tsx',
   );
@@ -138,18 +137,15 @@ describe('Issue 197 Timeline collapse releases vertical space to Canvas', () => 
   });
 
   it('drives the collapsed layout from the one existing expand state owner', () => {
-    expect(bottom).toContain("data-timeline-expanded={expanded ? 'true' : 'false'}");
-    expect(bottom).toContain('useTimelineUi');
-    // Exactly one collapse state owner: the bottom owner only reads it.
-    expect(bottom).not.toMatch(/useState|setExpanded|createContext/u);
     expect(timelineUi).toContain('setExpanded');
     expect(timelineDock).toContain('timelineUiStore.setExpanded(!ui.expanded)');
+    expect(timelineDock).toContain("data-expanded={ui.expanded ? 'true' : 'false'}");
   });
 
   it('keeps the open/close operation UI-only for project, dirty, revision and History', () => {
     // Asserts the absence of real writes/reads (identifiers and property
     // access), not the absence of the words in explanatory comments.
-    for (const source of [bottom, timelineUi]) {
+    for (const source of [timelineUi]) {
       expect(source).not.toContain('editorProjectStore');
       expect(source).not.toContain('updateProject');
       expect(source).not.toContain('historyStore');
@@ -166,7 +162,6 @@ describe('Issue 197 Timeline collapse releases vertical space to Canvas', () => 
     expect(timelineDock).toContain('data-testid="timeline-collapse"');
     expect(timelineDock).toContain('data-testid="timeline-timecode"');
     expect(timelineDock).toContain("{ui.expanded ? '收起时间轴' : '展开时间轴'}");
-    expect(bottom).toContain('<HistoryControls');
     expect(styles).not.toMatch(
       /\.bottom-workspace\[data-timeline-expanded='false'\]\s*\{[^}]*display:\s*none/u,
     );

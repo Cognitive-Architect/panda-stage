@@ -610,7 +610,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const flaSession = read('src/renderer/fla-import/FlaCompatibilityReviewSession.tsx');
     const flaWorkbench = read('src/renderer/fla-import/FlaRenderWorkbench.tsx');
     const flaSnapshot = read('src/renderer/fla-import/FlaStaticSnapshotReview.tsx');
-    const bottomWorkspace = read('src/renderer/shell/BottomWorkspace.tsx');
     const editorShell = read('src/renderer/shell/EditorShell.tsx');
     const timelineDock = read('src/renderer/features/timeline/TimelineDock.tsx');
 
@@ -623,7 +622,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     expect(flaSession).not.toContain('<FlaRenderWorkbench');
     expect(flaWorkbench).toContain('fla-render-workbench');
     expect(flaSnapshot).toContain('fla-snapshot-review');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax');
     expect(editorShell).toContain('data-testid="editor-body"');
     expect(timelineDock).not.toContain('timeline-task-tray');
   });
@@ -658,7 +656,7 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
       expect(relocation.targetPath).toBe(
         authorizedCanonicalTargetOverrides.get(row.id) ?? row.targetPath,
       );
-      const retiredStyles = ['G005', 'G077', 'G092', 'G097', 'G121'].includes(relocation.segment);
+      const retiredStyles = ['G005', 'G009', 'G011', 'G077', 'G092', 'G097', 'G121'].includes(relocation.segment);
       expect(existsSync(resolve(root, relocation.targetPath))).toBe(!retiredStyles);
       if (retiredStyles) expect(importPaths()).not.toContain(entryImportPath(relocation.targetPath));
     }

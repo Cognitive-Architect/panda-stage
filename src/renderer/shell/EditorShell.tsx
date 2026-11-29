@@ -2997,9 +2997,7 @@ export function EditorShell({
                           flaCharacterRecoveryBusy={busy}
                           onFlaCharacterCommitStateChange={setFlaCharacterCommitActive}
                           onFlaCharacterImportStart={() => workbench.current?.show('assets')}
-                        onOpenRecentProject={switchToRecentProject}
-                        projectSnapshot={projectSnapshot}
-                        recentRefreshToken={recentRefreshToken}
+                          projectSnapshot={projectSnapshot}
                         />
                       </CharacterFloatHost.Provider>
                     ),

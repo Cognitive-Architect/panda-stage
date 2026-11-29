@@ -71,8 +71,7 @@ describe('Issue #378 Cloud Touch landscape Timeline resize foundation', () => {
     }
   });
 
-  it('retains the legacy resize helper and gives production geometry to Dockview', () => {
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
+  it('retires the legacy resize owner and keeps production geometry on Dockview', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const timelineUi = source(
       'src/renderer/features/timeline/timelineUiStore.ts',
@@ -88,19 +87,11 @@ describe('Issue #378 Cloud Touch landscape Timeline resize foundation', () => {
     expect(shell).toContain('<EditorWorkbench');
     expect(shell).toContain('<TimelineDock');
     expect(shell).not.toContain('<BottomWorkspace');
-    expect(bottom).toContain('data-testid="timeline-resize-handle"');
-    expect(bottom).toContain('role="separator"');
-    expect(bottom).toContain('aria-label="调整时间轴高度"');
-    expect(bottom).toContain('setPointerCapture');
-    expect(bottom).toContain('onPointerCancel={finishResize}');
-    expect(bottom).toContain('timelineUiStore.setResizing(true)');
-    expect(bottom).toContain('timelineUiStore.setResizing(false)');
-    expect(bottom).toContain('getTimelineHeightFromPointer');
-    expect(bottom).toContain('<TimelineDock presentation={presentation} productPreviewOpen={productPreviewOpen} />');
-    expect(bottom.match(/<TimelineDock/gu)).toHaveLength(1);
-    expect(bottom).not.toContain('useState');
+    expect(() =>
+      source('src/renderer/shell/BottomWorkspace.tsx'),
+    ).toThrow();
 
-    for (const sourceText of [bottom, timelineUi]) {
+    for (const sourceText of [timelineUi]) {
       expect(sourceText).not.toContain('updateProject');
       expect(sourceText).not.toContain('editorProjectStore');
       expect(sourceText).not.toContain('historyStore');

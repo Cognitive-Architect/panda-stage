@@ -1,5 +1,4 @@
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { ProjectRecoveryPanel } from '../features/recovery/ProjectRecoveryPanel';
 import { ResourceActivityDock } from './ResourceActivityDock';
 import type { Ref } from 'react';
 import type { ResourceActivity, ResourceCommands } from './ResourceActivityDock';
@@ -16,13 +15,12 @@ import type {
 } from '../features/fla-import/fla-character-create-recovery';
 import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
-import type { EditorShellLayoutMode } from './adaptiveEditorShell';
+import type { EditorShellLayoutMode } from './shellMode';
 
 export interface LeftWorkspaceProps {
   projectSnapshot: EditorProjectSnapshot;
   commandsRef?: Ref<ResourceCommands>;
   onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
-  recentRefreshToken: number;
   shellMode?: EditorShellLayoutMode;
   drawerOpen?: boolean;
   docked?: boolean;
@@ -53,17 +51,12 @@ export interface LeftWorkspaceProps {
   flaCharacterRecoveryBusy?: boolean;
   onFlaCharacterImportStart?(): void;
   onFlaCharacterCommitStateChange?(committing: boolean): void;
-  onOpenRecentProject(
-    projectRoot: string,
-    expectedProjectId: string,
-  ): Promise<void>;
 }
 
 export function LeftWorkspace({
   projectSnapshot,
   commandsRef,
   onPreviewDraft,
-  recentRefreshToken,
   shellMode,
   drawerOpen,
   docked,
@@ -85,18 +78,7 @@ export function LeftWorkspace({
   flaCharacterRecoveryBusy,
   onFlaCharacterImportStart,
   onFlaCharacterCommitStateChange,
-  onOpenRecentProject,
 }: LeftWorkspaceProps): React.JSX.Element {
-  const projectUtilities = (
-    <>
-      {!docked && <ProjectRecoveryPanel
-        onOpenRecentProject={onOpenRecentProject}
-        projectSnapshot={projectSnapshot}
-        recentRefreshToken={recentRefreshToken}
-      />}
-    </>
-  );
-
   return (
     <aside
       aria-label="左侧工作区"
@@ -108,7 +90,6 @@ export function LeftWorkspace({
         onPreviewDraft={onPreviewDraft}
         activeActivity={activeActivity}
         adaptivePartsActionsRef={adaptivePartsActionsRef}
-        auxiliaryContent={shellMode === 'landscape' ? undefined : projectUtilities}
         compact={
           docked ? false : shellMode === undefined ? undefined : shellMode === 'landscape'
         }

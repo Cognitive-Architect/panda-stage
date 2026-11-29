@@ -45,17 +45,10 @@ describe('Issue #422 / #432 R3-A Cloud Touch landscape Timeline geometry', () =>
   });
 
   it('measures both landscape rails before applying the Timeline maximum', () => {
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
     const timelineUi = source(
       'src/renderer/features/timeline/timelineUiStore.ts',
     );
 
-    expect(bottom).toContain('readLandscapeLeftRailMinimumHeight');
-    expect(bottom).toContain('readLandscapeRightRailMinimumHeight');
-    expect(bottom).toContain('readEditorBodyMinimumHeight');
-    expect(bottom).toContain('TIMELINE_MIN_CANVAS_HEIGHT');
-    expect(bottom).toContain('readEditorBodyMinimumHeight(editorBody)');
-    expect(bottom).toContain("'--timeline-expanded-min-height'");
     expect(timelineUi).toContain('editorBodyMinimumHeight');
     expect(timelineUi).toContain('editorBodyPreservingMaximum');
   });

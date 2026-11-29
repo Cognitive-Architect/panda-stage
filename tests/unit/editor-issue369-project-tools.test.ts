@@ -33,7 +33,6 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     const recent = source(
       'src/renderer/features/welcome/RecentProjectsPanel.tsx',
     );
-    const legacy = source('src/renderer/shell/LegacyWorkspace.tsx');
 
     expect(drawer).not.toContain('编辑器工作区');
     expect(drawer).not.toContain('编辑辅助');
@@ -43,13 +42,14 @@ describe('Issue #369 landscape Project Tools launcher', () => {
     expect(drawer).toContain('data-testid="project-tools-back"');
     expect(drawer).not.toContain('<ProjectRecoveryPanel');
     expect(drawer).not.toContain('最近项目');
-    expect(drawer).toContain('<LegacyWorkspace');
+    expect(drawer).toContain('<ActionPresetPanel');
+    expect(drawer).not.toContain('<LegacyWorkspace');
     expect(drawer).not.toContain('兼容编辑工具');
     expect(drawer).not.toContain('兼容');
     expect(recent).toContain("presentation?: RecentProjectsPanelPresentation");
     expect(recent).toContain('data-testid="recent-project-more"');
     expect(recent).toContain('data-testid="recent-project-maintenance-menu"');
-    expect(legacy).toContain('<ActionPresetPanel');
+    expect(drawer).toContain('<ActionPresetPanel');
   });
 
   it('preserves recent-project relocation and record-only removal contracts', () => {

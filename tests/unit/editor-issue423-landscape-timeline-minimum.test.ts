@@ -30,14 +30,12 @@ describe('Issue #423 Cloud Touch landscape Timeline minimum composition', () => 
     );
   });
 
-  it('keeps the inherited R1 height owner without a removed tray density state', () => {
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
-
-    expect(bottom).toContain('TIMELINE_EXPANDED_MIN_HEIGHT');
-    expect(bottom).not.toContain('TIMELINE_TASK_TRAY_COMPACT_MAX_EXPANDED_HEIGHT');
-    expect(bottom).not.toContain('data-timeline-task-tray-density');
-    expect(bottom).not.toContain('taskTrayDensity');
-    expect(bottom).not.toContain('useState');
+  it('retires the inherited R1 height owner instead of keeping a dead resize state', () => {
+    // R07-C (#1513): the old BottomWorkspace (and its height owner) is gone;
+    // Dockview now owns the Timeline panel geometry.
+    expect(() =>
+      source('src/renderer/shell/BottomWorkspace.tsx'),
+    ).toThrow();
   });
 
   it('does not retain the obsolete landscape Task Tray CSS reservation', () => {
