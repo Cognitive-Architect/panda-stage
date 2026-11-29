@@ -103,6 +103,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
   const [error, setError] = useState('');
   const [lockError, setLockError] = useState('');
   const [rangeDraft, setRangeDraft] = useState<{ lockId: string; start: string; end: string }>();
+  const [weightDraft, setWeightDraft] = useState<{ lockId: string; value: string }>();
   const selected = bones.find((bone) => bone.id === storeBoneId) ??
     bones.find((bone) => bone.id === localBoneId) ??
     bones[0];
@@ -281,6 +282,36 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
       setLockError('');
     } catch (cause) {
       setLockError(cause instanceof Error ? cause.message : '无法设置生效区间。');
+    }
+  }
+
+  /** #1491: weight stays in the domain `(0,1]` range; resetting restores full authority. */
+  function applyLockWeight(lock: CharacterEndEffectorLock, reset: boolean): void {
+    try {
+      const state = editorProjectStore.getSnapshot();
+      if (!state) return;
+      const address = { shotId: shot.id, layerId: layer.id };
+      if (reset) {
+        mutate(endEffectorLockService.updateLock(state.project, address, lock.id, {
+          weight: null,
+        }), '恢复末端锁定权重');
+        setLockError('');
+        return;
+      }
+      const raw = weightDraft?.lockId === lock.id
+        ? weightDraft.value
+        : String(lock.weight ?? 1);
+      const weight = numberOrNull(raw);
+      if (weight === null) throw new Error('请输入 0 到 1 之间的权重。');
+      // The persisted schema also rejects this; keep the author-facing Chinese
+      // message before the Zod error can surface (see #1491 weight control).
+      if (weight <= 0 || weight > 1) throw new Error('末端锁定权重必须大于 0 且不超过 1。');
+      mutate(endEffectorLockService.updateLock(state.project, address, lock.id, {
+        weight,
+      }), '调整末端锁定权重');
+      setLockError('');
+    } catch (cause) {
+      setLockError(cause instanceof Error ? cause.message : '无法调整末端锁定权重。');
     }
   }
 
@@ -524,7 +555,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
             return <li key={lock.id}>
               <strong>{boneLabel(lock.boneId)}</strong>
               <span>{` · ${lock.space === 'stage' ? '舞台坐标' : '角色坐标'} · 目标 ${formatNumber(lock.target.x)}, ${formatNumber(lock.target.y)}`}</span>
-              <span>{` · 生效 ${lock.activeRange ? `${lock.activeRange.startMs}–${lock.activeRange.endMs} 毫秒` : '全段'}`}</span>
+              <span>{` · 生效 ${lock.activeRange ? `${lock.activeRange.startMs}–${lock.activeRange.endMs} 毫秒` : '全段'} · 权重 ${formatNumber(lock.weight ?? 1)}`}</span>
               <div className="animation-curve-fields">
                 <Button variant="secondary" disabled={!editable} onClick={() => toggleFootDirection(lock)}>
                   {lock.footRotationDeg === undefined
@@ -532,6 +563,20 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
                     : `解除脚掌方向（${formatNumber(lock.footRotationDeg)}°）`}
                 </Button>
                 <Button variant="secondary" disabled={!editable} onClick={() => removeLock(lock.id)}>移除末端锁定</Button>
+              </div>
+              <div className="animation-curve-fields">
+                <label>权重<input type="number" min={0.05} max={1} step={0.05} disabled={!editable}
+                  data-testid={`character-end-effector-weight-${lock.id}`}
+                  value={weightDraft?.lockId === lock.id
+                    ? weightDraft.value
+                    : formatNumber(lock.weight ?? 1)}
+                  onChange={(event) => setWeightDraft({ lockId: lock.id, value: event.target.value })} /></label>
+                <Button variant="secondary" disabled={!editable}
+                  data-testid={`character-end-effector-apply-weight-${lock.id}`}
+                  onClick={() => applyLockWeight(lock, false)}>应用权重</Button>
+                <Button variant="secondary" disabled={!editable || (lock.weight ?? 1) === 1}
+                  data-testid={`character-end-effector-reset-weight-${lock.id}`}
+                  onClick={() => applyLockWeight(lock, true)}>恢复权重</Button>
               </div>
               <div className="animation-curve-fields">
                 <label>开始毫秒<input type="number" step={1} disabled={!editable} value={draft.start}

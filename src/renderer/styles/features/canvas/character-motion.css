@@ -152,6 +152,25 @@
   pointer-events: none;
 }
 
+/* #1491 formal end-effector lock coverage on a Bone track row. */
+.character-motion-lock-segment {
+  position: absolute;
+  bottom: 2px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--ui-color-selected-border, #7fc794);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.character-motion-lock-icon {
+  position: absolute;
+  top: 1px;
+  color: var(--ui-color-selected-border, #7fc794);
+  opacity: 0.9;
+  pointer-events: none;
+}
+
 .character-motion-overview-marker {
   position: absolute;
   top: 50%;
