@@ -82,6 +82,7 @@ async function run() {
   await waitFor(() => Boolean(document.querySelector('[data-testid="resource-asset-import-fla"]')), 'asset workspace');
   await delay(300);
   const before = await state();
+  const assetsBefore = new Set(fs.readdirSync(path.join(projectRoot, 'assets')));
 
   await js(() => {
     const buttons = [...document.querySelectorAll('[data-testid="resource-asset-import-fla"]')];
@@ -127,14 +128,36 @@ async function run() {
   assert(preview.status.length > 0 || preview.image || preview.focused.length > 0,
     'selecting a candidate drives the shared preview');
   assert.deepEqual(await state(), before, 'reviewing an FLA does not write the project');
-  fs.writeFileSync(path.join(acceptance, 'fla-review.json'), JSON.stringify({ review, preview, before }, null, 2));
+
+  const importEnabled = await js(() => {
+    const button = document.querySelector('[data-testid="fla-single-import"]');
+    return button ? !button.disabled : null;
+  });
+  assert.equal(importEnabled, true, 'the selected real candidate can be imported');
+  await js(() => { document.querySelector('[data-testid="fla-single-import"]')?.click(); return true; });
+  await waitFor(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision === '1', 'FLA asset commit revision');
+  const assetsAfter = new Set(fs.readdirSync(path.join(projectRoot, 'assets')));
+  const newAssetFiles = [...assetsAfter].filter(name => !assetsBefore.has(name));
+  assert(newAssetFiles.length > 0, 'the commit writes a new asset file into the project');
+  const committed = await js(() => ({
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    dirty: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
+    undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    reviewOpen: Boolean(document.querySelector('[data-testid="fla-review-session"]')),
+    imported: document.body.innerText.includes('已导入'),
+  }));
+  assert.equal(committed.dirty, 'saved', 'the FLA commit persists the project');
+  assert.equal(committed.imported, true, 'the imported candidate reports a real result');
+  assert.equal(committed.reviewOpen, true, 'the review stays open for further candidates');
+  fs.writeFileSync(path.join(acceptance, 'fla-review.json'), JSON.stringify({ review, preview, before, committed, newAssetFiles }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'fla-review.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="fla-review-cancel"]')?.click(); return true; });
   await waitFor(() => !document.querySelector('[data-testid="fla-review-session"]'), 'review closed');
-  assert.deepEqual(await state(), before, 'cancelling the review leaves the project untouched');
-  console.log('R06 FLA check:', JSON.stringify({ review, preview, before }));
-  console.log('R06-D1 FLA review enters, selects, previews and cancels without project writes');
+  assert.equal(await js(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null), '1',
+    'closing the review keeps the committed asset');
+  console.log('R06 FLA check:', JSON.stringify({ review, preview, before, committed }));
+  console.log('R06-D1 FLA review enters, previews, commits one real asset and closes cleanly');
 }
 
 run().then(() => {
