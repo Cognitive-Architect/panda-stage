@@ -1350,6 +1350,10 @@ function applyCharacterVectorSkinVisuals(input: {
   const skins = input.character.vectorSkins ?? [];
   if (skins.length === 0) return [...input.parts];
   const skinByPartId = new Map(skins.map((skin) => [skin.partId, skin]));
+  // #1510 U6: protection is re-read from the current Character every frame. A
+  // skin authored before a Part became face/mouth/head-follow stays stored but
+  // must not deform it; removing the usage restores the same binding.
+  const protectedPartIds = characterBoneProtectedPartIds(input.character);
   const poses = input.poses ?? evaluateCharacterBonePose({
     character: input.character,
     values: input.values,
@@ -1373,6 +1377,9 @@ function applyCharacterVectorSkinVisuals(input: {
       ...part,
       vectorSkin: { ...statusBase, fallback: code },
     });
+    if (protectedPartIds.has(part.source.characterPartId)) {
+      return fallback('protected-part');
+    }
     if (!part.flaGraphic) return fallback('not-vector-content');
     if (!part.imageTransform) return fallback('missing-part');
     const basis = basisByPartId.get(skin.partId);

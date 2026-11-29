@@ -84,7 +84,9 @@ export type CharacterVectorSkinFallbackCode =
   | 'clip-path'
   | 'non-solid-style'
   | 'too-many-anchors'
-  | 'degenerate-transform';
+  | 'degenerate-transform'
+  /** Face/mouth/head-follow Parts keep their own system, so LBS pauses locally. */
+  | 'protected-part';
 
 export interface VectorSkinDeformationSuccess {
   readonly ok: true;

@@ -65,6 +65,8 @@ export function characterVectorSkinFallbackText(code: CharacterVectorSkinFallbac
       return '该元件锚点过多，超出小样上限，已按原样显示。';
     case 'degenerate-transform':
       return '该帧变换不可逆，蒙皮已跳过，按原样显示。';
+    case 'protected-part':
+      return '该部件由脸部、口型或随头系统控制，蒙皮暂不参与变形。';
   }
 }
 
