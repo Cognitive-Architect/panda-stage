@@ -195,9 +195,15 @@ export const FlaShapeTweenTargetSchema = FlaShapeTweenTargetV1Schema;
  * that stale tween would paint its old authored contours over the replacement at
  * every internal time, including the start pose. The evaluator therefore skips
  * (`locally disables`) a track whose authored source geometry matches neither
- * authored pose. Paint is intentionally not part of the check: interpolated
- * style is authored on the two poses and endpoint style edits keep it valid for
- * any same-geometry content, while `regionRef` already encodes the fill class.
+ * authored pose.
+ *
+ * Paint is intentionally not part of this evaluator check: interpolated style is
+ * authored on the two poses and a legal endpoint style edit keeps it valid for
+ * the authored content, while `regionRef` already encodes the fill class. A
+ * same-geometry *external content replacement* with different paint is therefore
+ * reconciled where the intent is knowable, at the real replace command boundary
+ * (`rebindFlaShapeTweenForReplacedRegion`, #1507 G3), not by guessing inside the
+ * pure evaluator.
  */
 export function flaShapeTweenAuthoredRegionMatches(
   authored: FlaEditableShapeRegion,
@@ -209,6 +215,94 @@ export function flaShapeTweenAuthoredRegionMatches(
     contours === JSON.stringify(track.from.contours) ||
     contours === JSON.stringify(track.to.contours)
   );
+}
+
+function flaShapeTweenRegionPaintEqual(
+  left: FlaEditableShapeRegion,
+  right: FlaEditableShapeRegion,
+): boolean {
+  return (
+    JSON.stringify(left.fill) === JSON.stringify(right.fill) &&
+    JSON.stringify(left.strokes) === JSON.stringify(right.strokes)
+  );
+}
+
+/**
+ * True when an authored region still carries exactly the authored content of one
+ * tween pose: the same region reference, contours, fill and strokes (#1507 G3).
+ *
+ * Normal Shape Tween endpoint style/geometry authoring writes the authored
+ * region and the owning tween pose *together*, so after a legal endpoint edit the
+ * authored region stays byte-identical to that pose. An external content
+ * replacement (`replaceNativeGraphicNode`) rewrites only the authored region, so
+ * changed paint with unchanged geometry proves the authored track no longer
+ * describes the new content even though `regionRef`/contours still match.
+ */
+export function flaShapeTweenAuthoredRegionContentMatches(
+  authored: FlaEditableShapeRegion,
+  pose: FlaEditableShapeRegion,
+): boolean {
+  return (
+    authored.regionRef === pose.regionRef &&
+    JSON.stringify(authored.contours) === JSON.stringify(pose.contours) &&
+    flaShapeTweenRegionPaintEqual(authored, pose)
+  );
+}
+
+function withFlaShapeTweenPosePaint(
+  pose: FlaEditableShapeRegion,
+  paint: FlaEditableShapeRegion,
+): FlaEditableShapeRegion {
+  const strokes = paint.strokes.map((stroke) => ({
+    ...stroke,
+    commands: stroke.commands.map((command) => ({ ...command })),
+  }));
+  return {
+    ...pose,
+    fill: { ...paint.fill },
+    strokes,
+    bounds: computeFlaShapeRegionBounds({ contours: pose.contours, strokes }),
+  };
+}
+
+/**
+ * Reconciles one authored Shape Tween with content that replaced its source
+ * region at the real replace-command boundary (#1507 G3).
+ *
+ * Returns `null` when the replacement still matches one authored pose exactly
+ * (identical content keeps the legal tween byte-for-byte) or when the
+ * replacement changed the geometry (the evaluator's existing
+ * `flaShapeTweenAuthoredRegionMatches` guard already keeps that track authored
+ * but inert, so there is nothing to rebind).
+ *
+ * When the replacement keeps the authored geometry but changes fill/opacity/
+ * stroke, the old track would paint its authored style over the new content at
+ * every internal time. The two poses keep their own contours (geometry
+ * interpolation stays valid) but explicitly adopt the replacement paint, so the
+ * replacement's real style is what formal evaluation shows. No track is deleted,
+ * no target identity changes, and no new persistent field is introduced.
+ */
+export function rebindFlaShapeTweenForReplacedRegion(
+  track: FlaShapeTweenTrack,
+  authored: FlaEditableShapeRegion,
+): FlaShapeTweenTrack | null {
+  if (authored.regionRef !== track.target.regionRef) return null;
+  if (
+    flaShapeTweenAuthoredRegionContentMatches(authored, track.from) ||
+    flaShapeTweenAuthoredRegionContentMatches(authored, track.to)
+  ) {
+    return null;
+  }
+  const contours = JSON.stringify(authored.contours);
+  const sameGeometry =
+    contours === JSON.stringify(track.from.contours) ||
+    contours === JSON.stringify(track.to.contours);
+  if (!sameGeometry) return null;
+  return {
+    ...track,
+    from: withFlaShapeTweenPosePaint(track.from, authored),
+    to: withFlaShapeTweenPosePaint(track.to, authored),
+  };
 }
 
 /** Stable uniqueness key for a tween target (one tween per region). */

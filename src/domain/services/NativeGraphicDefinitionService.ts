@@ -15,7 +15,9 @@ import {
   isFlaGraphicDefinition,
   isNativeFlaGraphicDefinition,
   ProjectSchema,
+  rebindFlaShapeTweenForReplacedRegion,
   resolveFlaGraphicStableNodeIdentity,
+  resolveFlaGraphicTimelineTarget,
   type FlaGraphicDefinition,
   type Project,
 } from '../models';
@@ -1429,6 +1431,64 @@ function pruneReplacedPathInstanceOverrides(
 }
 
 /**
+ * Reconciles the Shape Tween tracks attached to the replaced authored frame with
+ * the replacement content (#1507 G3).
+ *
+ * The replace command is the only boundary that can tell an external content
+ * replacement apart from a normal Shape Tween endpoint edit: endpoint authoring
+ * writes the authored region and the owning pose together, while a replacement
+ * rewrites only the authored region. A replacement that still equals one authored
+ * pose keeps the track byte-for-byte; a same-geometry replacement with different
+ * paint explicitly rebinds the affected poses so the new fill/opacity/stroke is
+ * what formal evaluation shows; a geometry replacement leaves the track authored
+ * (the evaluator's existing content guard already keeps it inert). Only tracks
+ * targeting this authored frame/node/region are considered, so other nodes,
+ * frames, Definitions and instances' tracks are never touched.
+ */
+function reconcileShapeTweensForReplacedContent(input: {
+  readonly structure: FlaGraphicStructure;
+  readonly authoredOrdinal: number;
+  readonly nodePath: readonly string[];
+  readonly replacementRegions: readonly FlaEditableShapeRegion[];
+}): FlaGraphicStructure {
+  const tracks = input.structure.shapeTweenTracks;
+  if (!tracks || tracks.length === 0 || input.replacementRegions.length === 0) {
+    return input.structure;
+  }
+  const target = resolveFlaGraphicTimelineTarget(
+    input.structure,
+    input.authoredOrdinal,
+    input.nodePath,
+  );
+  if (!target?.trackId) return input.structure;
+  const targetOwnerSymbolDefId = target.ownerSymbolDefId ?? undefined;
+  let changed = false;
+  const nextTracks = tracks.map((track) => {
+    if (track.target.nodeTrackId !== target.trackId) return track;
+    if (track.target.ownerKind !== target.ownerKind) return track;
+    if ((track.target.ownerSymbolDefId ?? undefined) !== targetOwnerSymbolDefId) return track;
+    // A track authored on another exposure cell/frame is out of scope: only the
+    // authored frame whose content was actually replaced may be reconciled.
+    const authoredFrame = resolveFlaGraphicStructureFrame(
+      input.structure,
+      track.target.sourceFrameOrdinal,
+    );
+    const trackAuthoredOrdinal =
+      authoredFrame?.authoredOrdinal ?? track.target.sourceFrameOrdinal;
+    if (trackAuthoredOrdinal !== input.authoredOrdinal) return track;
+    const replacement = input.replacementRegions.find(
+      (region) => region.regionRef === track.target.regionRef,
+    );
+    if (!replacement) return track;
+    const rebound = rebindFlaShapeTweenForReplacedRegion(track, replacement);
+    if (!rebound) return track;
+    changed = true;
+    return rebound;
+  });
+  return changed ? { ...input.structure, shapeTweenTracks: nextTracks } : input.structure;
+}
+
+/**
  * Replaces one native leaf node's content with an editable source shape/media
  * while keeping the node's author identity, draw order, and local matrix.
  *
@@ -1438,9 +1498,13 @@ function pruneReplacedPathInstanceOverrides(
  * shared Shape override for the replaced path is rewritten; other authored
  * frames, other nodes, other Definitions, and the placement contract stay
  * untouched. Stale instance-only Shape/text edits authored against the removed
- * content are pruned locally; internal-timeline tracks and Shape Tweens are
- * identity-based and stay as-is (a region mismatch degrades to the authored
- * content instead of being silently deleted).
+ * content are pruned locally; internal-timeline tracks stay identity-based, and
+ * Shape Tweens are reconciled at this boundary: an identical/geometry-changed
+ * replacement keeps the authored track (the evaluator degrades a geometry
+ * mismatch to the authored content instead of silently deleting it), while a
+ * same-geometry style replacement explicitly rebinds the affected track's poses
+ * to the new paint so the replacement's real fill/opacity/stroke is visible
+ * (#1507 G3).
  */
 export function replaceNativeGraphicNode(
   project: Project,
@@ -1505,12 +1569,20 @@ export function replaceNativeGraphicNode(
   }
   const siblings = [...location.siblings];
   siblings[location.index] = built.node;
-  const nextStructure = replaceSiblingsInStructure(
+  let nextStructure = replaceSiblingsInStructure(
     structure,
     authoredOrdinal,
     location,
     siblings,
   );
+  if (built.shapeOverride) {
+    nextStructure = reconcileShapeTweensForReplacedContent({
+      structure: nextStructure,
+      authoredOrdinal,
+      nodePath: completePath,
+      replacementRegions: built.shapeOverride.regions,
+    });
+  }
   const prunedProject = pruneReplacedPathInstanceOverrides(
     project,
     definition.id,
