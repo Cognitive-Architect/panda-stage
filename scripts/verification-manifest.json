@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 108,
+  "count": 109,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1319,6 +1319,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-D1 bounded Electron proof that the asset workspace enters the real FLA review for the dynamic-mask fixture, exposes the Graphic tab, search and multi-select, drives the shared candidate preview with a real focus label, and cancels without writing the Project or History."
+    },
+    {
+      "id": "r06-product-preview",
+      "script": "verify:r06-preview",
+      "suite": "preview",
+      "subsystem": "preview",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-G bounded Electron proof that the standalone product preview takes playback ownership (the editor becomes inert), plays, pauses, seeks through the real scrubber, closes cleanly, and never writes the Project or History."
     }
   ]
 }
