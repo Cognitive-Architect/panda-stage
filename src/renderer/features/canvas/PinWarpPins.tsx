@@ -7,6 +7,8 @@ export interface PinWarpPinsProps {
   readonly pins: readonly PinWarpPoint[];
   readonly radius: number;
   readonly draggable: boolean;
+  /** Binds the gesture to its shot/layer/frame before the first drag frame (#1479 G2). */
+  readonly onBegin: (pinIndex: number) => void;
   readonly onPreview: (pinIndex: number, point: PinWarpPoint) => void;
   readonly onCommit: (pinIndex: number, point: PinWarpPoint) => void;
 }
@@ -15,15 +17,17 @@ export interface PinWarpPinsProps {
  * Editor handles for the bitmap pin-warp prototype (#1460).
  *
  * Handles are drawn at the *evaluated* pin positions, so hit-testing always
- * matches what the user sees. A drag previews through `onPreview` (transient,
- * never persisted); only pointer-up commits through `onCommit`. Every handler
- * stops bubbling so the owning Layer's position/transform drag never reacts to
- * a pin drag.
+ * matches what the user sees. `dragstart` opens the edit session (#1479 G2); a
+ * drag previews through `onPreview` (transient, never persisted); only
+ * pointer-up commits through `onCommit`, and the owning session decides whether
+ * that pointer-up is still valid. Every handler stops bubbling so the owning
+ * Layer's position/transform drag never reacts to a pin drag.
  */
 export function PinWarpPins({
   pins,
   radius,
   draggable,
+  onBegin,
   onPreview,
   onCommit,
 }: PinWarpPinsProps): React.JSX.Element {
@@ -47,7 +51,10 @@ export function PinWarpPins({
             stop(event);
             onPreview(index, { x: event.target.x(), y: event.target.y() });
           }}
-          onDragStart={stop}
+          onDragStart={(event) => {
+            stop(event);
+            onBegin(index);
+          }}
           onTap={stop}
           radius={radius}
           stroke="#ffd166"
