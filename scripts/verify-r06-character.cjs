@@ -120,10 +120,50 @@ async function run() {
   assert.equal(firstPreview, true, 'an expression preview can be opened');
   await delay(600);
   assert.deepEqual(await state(), before, 'previewing an expression does not write the project or history');
-  fs.writeFileSync(path.join(acceptance, 'character-detail.json'), JSON.stringify({ detail, expressions, before }, null, 2));
+
+  await js(() => {
+    const button = document.querySelector('[data-testid^="expression-edit-"]');
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => Boolean(document.querySelector('[data-testid^="expression-apply-"]')), 'expression edit form');
+  const renamed = 'R06 Expression Renamed';
+  const typed = await js(() => {
+    const input = document.querySelector('[data-testid^="expression-name-"]');
+    if (!input) return false;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'R06 Expression Renamed');
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    return true;
+  });
+  await delay(300);
+  await js(() => {
+    const button = document.querySelector('[data-testid^="expression-apply-"]');
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision === '1', 'expression apply revision');
+  await delay(400);
+  const applied = await js(() => ({
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    dirty: document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState ?? null,
+    undo: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? null,
+    renamed: document.body.innerText.includes('R06 Expression Renamed'),
+  }));
+  assert.equal(applied.undo, '1', 'applying one expression edit is exactly one History entry');
+  assert.equal(applied.dirty, 'dirty');
+  assert.equal(applied.renamed, true, 'the applied expression name is visible in the detail');
+  fs.writeFileSync(path.join(acceptance, 'character-detail.json'), JSON.stringify({ detail, expressions, before, typed, applied }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'character-detail.png'), (await win.webContents.capturePage()).toPNG());
-  console.log('R06 character check:', JSON.stringify({ detail, expressions, before }));
-  console.log('R06-C expression and mouth entries reachable without project writes');
+  await js(() => { document.querySelector('[aria-label="撤销"]')?.click(); return true; });
+  await delay(500);
+  const undone = await js(() => ({
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    renamed: document.body.innerText.includes('R06 Expression Renamed'),
+  }));
+  assert.equal(undone.renamed, false, 'Undo removes the applied expression rename');
+  console.log('R06 character check:', JSON.stringify({ detail, expressions, before, typed, applied, undone }));
+  console.log('R06-C expression and mouth entries stay read-only until one applied edit is undoable');
 }
 
 run().then(() => {
