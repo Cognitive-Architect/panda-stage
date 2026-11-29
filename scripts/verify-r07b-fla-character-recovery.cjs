@@ -25,6 +25,7 @@ const root = path.resolve(__dirname, '..');
 const acceptance = path.resolve(
   process.env.PANDA_R07B_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r07b-fla-character-recovery',
 );
+const ACCEPTANCE_BASE = path.resolve('D:/PandaStage-Acceptance');
 const projectRoot = path.join(acceptance, 'recovery.pandastage');
 const profile = path.join(acceptance, 'profile');
 const sourceCopyPath = path.join(acceptance, 'source.fla');
@@ -46,13 +47,12 @@ function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
 
-function assertOwnAcceptancePath(target) {
-  const relative = path.relative(acceptance, target);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error('Refusing to touch a path outside the R07-B acceptance directory: ' + target);
+function assertAcceptanceRoot(target) {
+  const resolved = path.resolve(target);
+  if (resolved === ACCEPTANCE_BASE || !resolved.startsWith(ACCEPTANCE_BASE + path.sep)) {
+    throw new Error('The R07-B acceptance directory must be a child of ' + ACCEPTANCE_BASE + ': ' + resolved);
   }
 }
-void assertOwnAcceptancePath;
 
 function prepareAcceptance() {
   if (!fs.existsSync(FLA_SOURCE)) {
@@ -62,6 +62,7 @@ function prepareAcceptance() {
   if (FLA_SOURCE === SAMPLE_SOURCE) {
     assert.equal(sha256(sourceBytes), EXPECTED_SOURCE_SHA, 'Sample A no longer matches the authorized SHA-256');
   }
+  assertAcceptanceRoot(acceptance);
   fs.rmSync(acceptance, { recursive: true, force: true });
   fs.mkdirSync(acceptance, { recursive: true });
   fs.writeFileSync(sourceCopyPath, sourceBytes);
@@ -280,6 +281,7 @@ async function run() {
       status: document.querySelector('[data-testid="fla-character-import-status"]')?.textContent ?? null,
     })),
   }));
+  assert.equal(fault.createResponses.length, 1, 'the flow submitted the Character exactly once');
   const pending = await js(() => {
     const raw = window.localStorage.getItem('panda-stage:fla-character-create:pending:v1');
     return raw ? JSON.parse(raw) : null;
@@ -345,10 +347,7 @@ async function run() {
   await js(() => document.querySelector('[data-testid="fla-character-create-recovery-safe-exit"]').click());
   await waitFor(() => (document.querySelector('[data-testid="fla-character-create-recovery"]')?.textContent ?? '').includes('已允许安全关闭'), 'safe-exit armed');
   console.log('R07-B break phase: real commit, lost reply, locked receipt and verified safe-close passed');
-
-  // 3) A fresh application process (same profile) proves that reopening the
-  // project loads the persistent result and clears the resolved credential.
-  app.relaunch({ args: [path.join(root, 'scripts/verify-r07b-fla-character-recovery.cjs'), '--phase=resolve'] });
+  console.log('R07-B break phase complete; run the resolve phase in a fresh process.');
   app.quit();
 }
 

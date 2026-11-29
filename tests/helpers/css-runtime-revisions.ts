@@ -6,7 +6,10 @@ import { expect } from 'vitest';
 const designV2Revisions: Record<string, { sha: string; length: number }> = {
   // Issues #1432–#1434 retire the replaced drawer and layout selectors.
   G049: { sha: '8209abc1be91eaece924cf0a8fd4af542a5e53e7361e228d8735cb2e6c2c4aed', length: 6882 },
-  G056: { sha: '60a62e8f85c6af7a39a844cf265c5fcbee2be826c3393a5e8c5b2836d0a69fa8', length: 7320 },
+  // Issue #1513 retires the legacy compatibility auxiliary and wrapper rules.
+  G008: { sha: '674541ab67a79290193a002c76d364b923ea96d96c6a1f248fbb963a12656524', length: 5334 },
+  G056: { sha: 'f75c4a9143a0baf88faa18a94002ca9a75e97a23ad1007e9457f0dd8fcfe8b14', length: 5347 },
+  G098: { sha: '9a6ede26e4f84dbff112812ad7ffa7dda16cd4e03d3c677efd3b6fc070ce96a2', length: 256 },
   G122: { sha: '850d61a12fd8ba9fbb7b7b9b05c74594692712ab5cf7574f57e5c1e44056720a', length: 1148 },
   // Issues #1466 and #1468 add viewport and object controls to the canvas.
   G044: { sha: '511fb4e28f082e716497d025542a4548e3a02d1a3a77a686e0952bcb045273a7', length: 6614 },

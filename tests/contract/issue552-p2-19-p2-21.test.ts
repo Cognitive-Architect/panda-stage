@@ -179,12 +179,8 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
   });
 
   it('checks every retained target against its approved revision', () => {
-    // R07-C (#1513) revised G098 when the retired wrapper selector left the
-    // action-preset host slice.
-    const revisedDuringR07C = new Set(['G098']);
     for (const expected of [...expectedP219, ...expectedP221]) {
       if (retiredDrawerStyles.has(expected.id)) continue;
-      if (revisedDuringR07C.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);

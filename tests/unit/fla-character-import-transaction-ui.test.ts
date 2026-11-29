@@ -150,15 +150,16 @@ describe('F1-04 import transaction UI safeguards', () => {
       "await onResolved(credential, 'committed', committedProject)",
     );
     expect(recoveryBlock).toContain('committedProject?: Project');
+    expect(recoveryBlock).toContain('const contentMatches');
     expect(recoveryBlock).toContain(
-      'JSON.stringify(reopened.project) !== JSON.stringify(committedProject)',
+      'reopened.project.characters.map(character => character.id)',
     );
     expect(recoveryBlock).toContain('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
     expect(recoveryBlock).toContain(
       'reopened.revision < credential.baseRevision + 1',
     );
     expect(
-      recoveryBlock.indexOf('JSON.stringify(reopened.project)'),
+      recoveryBlock.indexOf('const contentMatches'),
     ).toBeLessThan(
       recoveryBlock.indexOf('reopened.revision < credential.baseRevision + 1'),
     );

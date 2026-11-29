@@ -141,11 +141,7 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
   });
 
   it('keeps every moved host block byte-exact after Phase 3 begins', () => {
-    // R07-C (#1513) revised G056 when the retired portrait workspace switcher
-    // rules left the portrait layout slice.
-    const revisedDuringR07C = new Set(['G056']);
     for (const expected of expectedP218) {
-      if (revisedDuringR07C.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);

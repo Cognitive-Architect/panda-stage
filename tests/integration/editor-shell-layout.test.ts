@@ -159,6 +159,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
   });
 
   it('keeps CanvasStage and HistoryControls unique in the central editor path', () => {
+    const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const tools = readSource('src/renderer/shell/ProjectToolsDrawer.tsx');
     const canvasWorkspace = readSource(
       'src/renderer/shell/CanvasWorkspace.tsx',
@@ -169,7 +170,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
     const canvas = readSource(
       'src/renderer/features/canvas/CanvasStage.tsx',
     );
-    const bottom = readSource('src/renderer/shell/BottomWorkspace.tsx');
+    const bar = readSource('src/renderer/shell/WorkbenchCommandBar.tsx');
     const shortcuts = readSource(
       'src/renderer/features/editor/useHistoryShortcuts.ts',
     );
@@ -181,15 +182,16 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(tools).not.toContain('<HistoryControls');
     expect(panel).not.toContain('<HistoryControls');
     expect(canvas).not.toContain('<HistoryControls');
-    expect(count(bottom, /<HistoryControls/gu)).toBe(1);
+    expect(count(bar, /data-testid="history-controls"/gu)).toBe(1);
+    expect(bar).toContain('data-undo-count={history.undoCount}');
     expect(count(shortcuts, /window\.addEventListener\(['"]keydown/gu)).toBe(1);
-    expect(bottom).toContain('<TimelineDock');
-    expect(bottom).not.toContain('ActionPresetPanel');
-    expect(bottom).not.toMatch(/track\b/iu);
+    expect(shell).toContain('<TimelineDock');
+    expect(bar).not.toContain('ActionPresetPanel');
+    expect(bar).not.toMatch(/track\b/iu);
   });
 
-  it('mounts the Day 26 Timeline Shell into the formal BottomWorkspace without a second owner', () => {
-    const bottom = readSource('src/renderer/shell/BottomWorkspace.tsx');
+  it('mounts the Day 26 Timeline Shell into the Dockview timeline panel without a second owner', () => {
+    const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const timelineDock = readSource(
       'src/renderer/features/timeline/TimelineDock.tsx',
     );
@@ -201,10 +203,9 @@ describe('EditorShell Stage 2-B composition contract', () => {
     );
 
     // Single Timeline surface, single History, single Canvas (unchanged).
-    expect(bottom).toContain('<TimelineDock');
-    expect(bottom).toContain('<HistoryControls');
-    expect(count(bottom, /<TimelineDock/gu)).toBe(1);
-    expect(count(bottom, /<HistoryControls/gu)).toBe(1);
+    expect(shell).toContain('timeline: <div className="workbench-timeline"');
+    expect(count(shell, /<TimelineDock/gu)).toBe(1);
+    expect(shell).not.toContain('<BottomWorkspace');
 
     // TimelineDock exposes the required, inspectable surfaces.
     expect(timelineDock).toContain('data-testid="timeline-dock"');
@@ -229,7 +230,7 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(timelineUi).not.toContain('ActionPreset');
 
     // No Stage 3-B / PR #177 / generic NLE resurrection.
-    for (const source of [bottom, timelineDock, timeGeometry, timelineUi]) {
+    for (const source of [shell, timelineDock, timeGeometry, timelineUi]) {
       expect(source).not.toContain('ActionPresetPanel');
       expect(source).not.toMatch(/Stage 3-B|PR #177|stage-3-b/iu);
     }
@@ -272,13 +273,12 @@ describe('EditorShell Stage 2-B composition contract', () => {
     const sources = [
       readSource('src/renderer/shell/EditorShell.tsx'),
       readSource('src/renderer/shell/CanvasWorkspace.tsx'),
-      readSource('src/renderer/shell/BottomWorkspace.tsx'),
       readSource('src/renderer/shell/ProjectToolsDrawer.tsx'),
     ].join('\n');
 
     expect(sources).toContain('LeftWorkspace');
     expect(sources).toContain('CanvasWorkspace');
-    expect(sources).toContain('BottomWorkspace');
+    expect(sources).not.toContain('<BottomWorkspace');
     expect(sources).toContain('RightInspector');
     expect(sources).not.toContain('BottomHistory');
     expect(readSource('src/renderer/shell/ProjectToolsDrawer.tsx')).not.toContain(

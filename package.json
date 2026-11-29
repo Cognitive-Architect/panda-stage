@@ -149,7 +149,7 @@
     "verify:r06-tools": "pnpm build && electron scripts/verify-r06-tools.cjs",
     "verify:r06-character": "pnpm build && electron scripts/verify-r06-character.cjs",
     "verify:r06-fla": "pnpm build && electron scripts/verify-r06-fla.cjs",
-    "verify:r07b-fla-character-recovery": "pnpm build && electron scripts/verify-r07b-fla-character-recovery.cjs",
+    "verify:r07b-fla-character-recovery": "pnpm build && electron scripts/verify-r07b-fla-character-recovery.cjs --phase=break && electron scripts/verify-r07b-fla-character-recovery.cjs --phase=resolve",
     "verify:issue820-c04-s01": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue820-c04-s01",
     "verify:issue822-c04-s04": "pnpm build && electron scripts/verify-issue609-character-assembly.cjs --issue822-c04-s04",
     "verify:issue657-audio-foundation": "pnpm build && electron scripts/verify-issue657-audio-foundation.cjs",

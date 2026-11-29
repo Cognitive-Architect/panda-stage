@@ -1730,9 +1730,35 @@ export function EditorShell({
       }
       if (committedProject) {
         // A freshly opened Project always starts from the persisted snapshot,
-        // not from an in-memory revision counter. Verify the committed content
-        // instead of requiring a revision the reopen cannot carry.
-        if (JSON.stringify(reopened.project) !== JSON.stringify(committedProject)) {
+        // not from an in-memory revision counter. Verify the committed
+        // identities, not raw JSON key order or schema defaults.
+        const sameIds = (
+          current: readonly string[],
+          committed: readonly string[],
+        ): boolean => {
+          if (current.length !== committed.length) return false;
+          const currentSorted = [...current].sort();
+          const committedSorted = [...committed].sort();
+          return currentSorted.every((id, index) => id === committedSorted[index]);
+        };
+        const contentMatches =
+          sameIds(
+            reopened.project.characters.map(character => character.id),
+            committedProject.characters.map(character => character.id),
+          ) &&
+          sameIds(
+            reopened.project.voiceProfiles.map(profile => profile.id),
+            committedProject.voiceProfiles.map(profile => profile.id),
+          ) &&
+          sameIds(
+            reopened.project.assets.map(asset => asset.id),
+            committedProject.assets.map(asset => asset.id),
+          ) &&
+          sameIds(
+            reopened.project.shots.map(shot => shot.id),
+            committedProject.shots.map(shot => shot.id),
+          );
+        if (!contentMatches) {
           setStatus('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
           return false;
         }
