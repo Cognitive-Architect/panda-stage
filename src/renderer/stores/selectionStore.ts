@@ -20,12 +20,23 @@ interface SelectionContext {
 }
 
 export class LayerSelectionStore {
+  private selectedCharacterActionId: string | null = null;
+  readonly getSelectedCharacterActionId = (): string | null => this.selectedCharacterActionId;
+  readonly selectCharacterAction = (eventId: string | null): void => {
+    const next = eventId && this.currentShotValue()?.timelineEvents.some(event =>
+      event.type === 'character-action' && event.id === eventId && event.layerId === this.selectedLayerId) ? eventId : null;
+    if (next === this.selectedCharacterActionId) return;
+    this.selectedCharacterActionId = next;
+    for (const listener of this.listeners) listener();
+  };
+
   private selectedCharacterNodeId: CharacterNodeId | null = null;
   readonly getSelectedCharacterNodeId = (): CharacterNodeId | null => this.selectedCharacterNodeId;
   readonly selectCharacterNode = (nodeId: CharacterNodeId | null): void => {
     if (nodeId && !this.characterNodeExists(nodeId)) throw new Error('找不到当前角色部件。');
     if (nodeId === this.selectedCharacterNodeId) return;
     this.selectedCharacterNodeId = nodeId;
+    if (nodeId && nodeId !== 'root') this.selectedCharacterActionId = null;
     for (const listener of this.listeners) listener();
   };
   readonly getSelectedCharacterPartId = (): string | null =>
@@ -242,6 +253,7 @@ export class LayerSelectionStore {
     ) {
       this.setSelectedLayerId(null, null);
     } else if (context.projectInstanceId !== this.selectedContext.projectInstanceId) {
+      this.selectedCharacterActionId = null;
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
       this.selectedContext = context;
       this.structuredEditScope = null;
@@ -253,6 +265,10 @@ export class LayerSelectionStore {
     } else if (this.selectedCharacterNodeId && !this.characterNodeExists(this.selectedCharacterNodeId)) {
       this.selectCharacterNode(this.characterNodeExists('root') ? 'root' : null);
     }
+    if (this.selectedCharacterActionId && !context?.shot.timelineEvents.some(event =>
+      event.type === 'character-action' && event.id === this.selectedCharacterActionId && event.layerId === this.selectedLayerId)) {
+      this.selectCharacterAction(null);
+    }
   }
 
   private setSelectedLayerId(
@@ -261,6 +277,7 @@ export class LayerSelectionStore {
   ): void {
     if (layerId === this.selectedLayerId) return;
     this.selectedLayerId = layerId;
+    this.selectedCharacterActionId = null;
     this.selectedCharacterNodeId = layerId && this.characterNodeExists('root') ? 'root' : null;
     this.selectedContext = context;
     this.structuredEditScope = null;

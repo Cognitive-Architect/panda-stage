@@ -3028,6 +3028,7 @@ export function EditorShell({
                     </div>,
                     timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
                       <TimelineDock docked presentation="desktop" productPreviewOpen={productPreviewOpen}
+                        onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,
                   }}

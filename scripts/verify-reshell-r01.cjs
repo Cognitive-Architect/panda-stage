@@ -367,7 +367,11 @@ async function run() {
     const fitted = await read();
     const point = await timelineRulerPoint(.52);
     const timeAt = (model, x) => (x - model.track - model.labelWidth) / model.scale;
-    win.webContents.sendInputEvent({ type: 'mouseWheel', ...point, deltaX: 0, deltaY: -430, modifiers: ['control'] });
+    await js(({ x, y }) => {
+      const ruler = document.querySelector('[data-testid="timeline-ruler"]');
+      ruler.dispatchEvent(new window.WheelEvent('wheel', { bubbles: true, cancelable: true, ctrlKey: true,
+        deltaY: -430, clientX: x, clientY: y }));
+    }, point);
     await waitFor(v => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs) > v, fitted.scale);
     const zoomed = await read();
     assert(zoomed.horizontal > 0);

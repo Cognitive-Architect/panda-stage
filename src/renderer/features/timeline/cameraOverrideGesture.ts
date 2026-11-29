@@ -35,9 +35,9 @@ function snapFrameAtOrBefore(maxMs: number): number {
  * Preview a camera override bar drag (body move or left/right edge resize)
  * with frame snapping, minimum duration, neighbor half-open bounds, and shot bounds.
  */
-export function previewCameraOverrideDrag(input: {
-  override: ShotCameraOverride;
-  overrides: readonly ShotCameraOverride[];
+export function previewBoundedRangeDrag(input: {
+  override: Pick<ShotCameraOverride, 'id' | 'startMs' | 'endMs'>;
+  overrides: readonly Pick<ShotCameraOverride, 'id' | 'startMs' | 'endMs'>[];
   mode: CameraOverrideDragMode;
   deltaPx: number;
   pixelsPerMs: number;
@@ -108,3 +108,5 @@ export function previewCameraOverrideDrag(input: {
 
   return { startMs: override.startMs, endMs: snappedEnd };
 }
+
+export { previewBoundedRangeDrag as previewCameraOverrideDrag };

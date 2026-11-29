@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   resolveTimelineFrameTime,
   type CharacterActionEvent,
@@ -10,6 +10,7 @@ import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../.
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
 import { Button } from '../../ui/Button';
 
@@ -44,6 +45,17 @@ export function CharacterActionAtTimeControl({
   const [adjusting, setAdjusting] = useState(false);
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
+  const section = useRef<HTMLDetailsElement>(null);
+  const selectedEventId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
+  const selectedEvent = shot.timelineEvents.find((event): event is CharacterActionEvent =>
+    event.type === 'character-action' && event.id === selectedEventId && event.layerId === layer.id);
+  useLayoutEffect(() => {
+    if (!selectedEvent) return;
+    if (section.current) section.current.open = true;
+    setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
+    setManualRange({ startMs: selectedEvent.startMs, endMs: selectedEvent.endMs });
+    setError('');
+  }, [selectedEvent?.id, selectedEvent?.actionId, selectedEvent?.startMs, selectedEvent?.endMs]);
   useLayoutEffect(() => {
     if (editing) startInput.current?.focus();
   }, [editing?.id]);
@@ -62,6 +74,7 @@ export function CharacterActionAtTimeControl({
   const validRange = Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs >= 0 && startMs < endMs && endMs <= shot.durationMs;
 
   const resetRange = (): void => {
+    if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
     setManualRange(null);
     setAdjusting(false);
@@ -79,7 +92,7 @@ export function CharacterActionAtTimeControl({
   };
 
   return (
-    <details className="right-inspector-section" data-testid="character-action-at-time">
+    <details ref={section} className="right-inspector-section" data-testid="character-action-at-time">
       <summary>动作</summary>
       <div className="expression-at-time character-action-at-time">
         <div className="expression-at-time-heading">

@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { ArrowDown, ArrowUp, Clapperboard, DiamondPlus, EyeOff, Lock, MoreHorizontal, Unlock } from 'lucide-react';
 import {
-  ACTION_PRESETS, layerCompositeKeyTimes, LayerMotionService, layerMotionValues, resolveTimelineFrameTime, userMotionPresetRange,
+  ACTION_PRESETS, layerCompositeKeyTimes, LayerMotionService, resolveTimelineFrameTime, userMotionPresetRange,
   type ActionPresetDefinition, type Layer, type Shot, type VisualLocalRect,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -15,6 +15,7 @@ import { actionPresetStore } from '../actions/actionPresetStore';
 import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
 import { isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
+import { addLayerMotionKey } from '../timeline/addLayerMotionKey';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { placeCanvasObjectToolbar } from './canvasObjectToolbarPosition';
 import type { CanvasSelectionGeometry } from './useCanvasSelectionGeometry';
@@ -71,14 +72,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
     try { command(); setError(''); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '无法修改当前图层。'); }
   };
-  const addKey = () => execute(() => {
-    const frame = resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs);
-    if (!isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, frame) || layerCompositeKeyTimes(layer).includes(frame)) return;
-    const target = { shotId: shot.id, layerId: layer.id, timeMs: frame };
-    const pose = layerMotionValues(snapshot.project, target);
-    const next = motion.pastePoseSnapshot(snapshot.project, target, pose);
-    if (next !== snapshot.project) editorProjectStore.updateProject(next, '添加对象动作关键帧');
-  });
+  const addKey = () => execute(() => addLayerMotionKey(snapshot, shot, layer));
   const lockLabel = layer.locked ? '解锁图层' : '锁定图层';
   const lock = () => execute(() => { layerStore.setLocked(layer.id, !layer.locked); });
   const reorder = (direction: 'forward' | 'backward') => execute(() => { layerStore.reorder(layer.id, direction); });

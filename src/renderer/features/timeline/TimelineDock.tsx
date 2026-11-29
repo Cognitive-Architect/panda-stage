@@ -1,3 +1,4 @@
+import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { MouthPoseLane } from './MouthPoseLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
 import { LayerMotionLane } from './LayerMotionLane';
@@ -67,6 +68,7 @@ export interface TimelineDockProps {
   productPreviewOpen?: boolean;
   docked?: boolean;
   onOpenCurve?(): void;
+  onOpenInspector?(): void;
   presentation?: 'desktop' | 'landscape' | 'portrait';
 }
 
@@ -103,6 +105,7 @@ export function TimelineDock({
   productPreviewOpen = false,
   docked = false,
   onOpenCurve,
+  onOpenInspector,
   presentation = 'landscape',
 }: TimelineDockProps = {}): React.JSX.Element {
   const currentShotId = useSyncExternalStore(
@@ -370,6 +373,75 @@ export function TimelineDock({
     timelineUiStore.setScrollPx(Math.max(0, timeToPx(target.startMs, scale) - contentWidth / 4));
   };
 
+  const mainTracks = <>
+    {shot && snapshot && motionLayer ? (
+      <ShotCameraLane key={shot.id + ":" + motionLayer.id + ":depth"} shot={shot} snapshot={snapshot}
+        depthLayer={motionLayer} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs}
+        trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
+    ) : null}
+    {shot && snapshot && motionLayer && shot.backgroundLayerId !== motionLayer.id && motionLayer.parentKeys?.length ? (
+      <LayerParentLane
+        key={shot.id + ":" + motionLayer.id + ":parent"}
+        shot={shot}
+        snapshot={snapshot}
+        layer={motionLayer}
+        currentTimeMs={ui.currentTimeMs}
+        pixelsPerMs={pixelsPerMs}
+        trackWidth={trackWidth}
+        disabled={Boolean(productPreviewOpen)}
+      />
+    ) : null}
+    {ui.flaGraphicInternalContext && snapshot?.project ? (
+      <FlaGraphicInternalTimelineBar
+        context={ui.flaGraphicInternalContext}
+        project={snapshot.project}
+      />
+    ) : null}
+    {positionLane && shot ? (
+      <PositionLane
+        productPreviewOpen={productPreviewOpen}
+        key={`${shot.id}:${positionLane.layer.id}`}
+        currentTimeMs={ui.currentTimeMs}
+        layer={positionLane.layer}
+        pixelsPerMs={pixelsPerMs}
+        shot={shot}
+        trackWidth={trackWidth}
+        snapshot={snapshot!}
+      />
+    ) : null}
+  </>;
+  const motionTracks = <>
+    {shot && snapshot ? (
+      <CharacterMotionLane
+        project={snapshot.project}
+        shot={shot}
+        layerId={selectedLayerId}
+        pixelsPerMs={pixelsPerMs}
+        currentTimeMs={ui.currentTimeMs}
+        trackWidth={trackWidth}
+        toolbarHost={motionToolbarHost}
+        productPreviewOpen={productPreviewOpen}
+      />
+    ) : null}
+    {shot && snapshot && selectedLayerId ? <MouthPoseLane
+      key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
+      project={snapshot.project} shot={shot} layerId={selectedLayerId}
+      pixelsPerMs={pixelsPerMs} currentTimeMs={ui.currentTimeMs}
+      trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} /> : null}
+    {shot && snapshot ? (
+      <LayerMotionLane
+        snapshot={snapshot}
+        shot={shot}
+        layerId={selectedLayerId}
+        pixelsPerMs={pixelsPerMs}
+        currentTimeMs={ui.currentTimeMs}
+        trackWidth={trackWidth}
+        toolbarHost={motionToolbarHost}
+        productPreviewOpen={productPreviewOpen}
+      />
+    ) : null}
+  </>;
+
   return (
     <section
       aria-label="镜头时间轴"
@@ -578,41 +650,11 @@ export function TimelineDock({
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
                   ) : null}
-                  {shot && snapshot && motionLayer ? (
-                    <ShotCameraLane key={shot.id + ":" + motionLayer.id + ":depth"} shot={shot} snapshot={snapshot}
-                      depthLayer={motionLayer} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs}
-                      trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
-                  ) : null}
-                  {shot && snapshot && motionLayer && shot.backgroundLayerId !== motionLayer.id && motionLayer.parentKeys?.length ? (
-                    <LayerParentLane
-                      key={shot.id + ":" + motionLayer.id + ":parent"}
-                      shot={shot}
-                      snapshot={snapshot}
-                      layer={motionLayer}
-                      currentTimeMs={ui.currentTimeMs}
-                      pixelsPerMs={pixelsPerMs}
-                      trackWidth={trackWidth}
-                      disabled={Boolean(productPreviewOpen)}
-                    />
-                  ) : null}
-                  {ui.flaGraphicInternalContext && snapshot?.project ? (
-                    <FlaGraphicInternalTimelineBar
-                      context={ui.flaGraphicInternalContext}
-                      project={snapshot.project}
-                    />
-                  ) : null}
-                  {positionLane && shot ? (
-                    <PositionLane
-                      productPreviewOpen={productPreviewOpen}
-                      key={`${shot.id}:${positionLane.layer.id}`}
-                      currentTimeMs={ui.currentTimeMs}
-                      layer={positionLane.layer}
-                      pixelsPerMs={pixelsPerMs}
-                      shot={shot}
-                      trackWidth={trackWidth}
-                      snapshot={snapshot!}
-                    />
-                  ) : null}
+                  {desktop && shot && snapshot ? <TimelineLayerTracks
+                    key={String(projectInstance) + ":" + shot.id} shot={shot} snapshot={snapshot}
+                    selectedLayerId={selectedLayerId} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs} trackWidth={trackWidth}
+                    disabled={productPreviewOpen} activeTracks={<>{mainTracks}{motionTracks}</>}
+                    openInspector={onOpenInspector} openCurve={onOpenCurve} /> : mainTracks}
                   <div
                     className="timeline-media-lanes"
                     onPointerDown={mediaPointerDown}
@@ -620,35 +662,7 @@ export function TimelineDock({
                     onPointerUp={mediaPointerEnd}
                     onPointerCancel={mediaPointerEnd}
                   >
-                  {shot && snapshot ? (
-                    <CharacterMotionLane
-                      project={snapshot.project}
-                      shot={shot}
-                      layerId={selectedLayerId}
-                      pixelsPerMs={pixelsPerMs}
-                      currentTimeMs={ui.currentTimeMs}
-                      trackWidth={trackWidth}
-                      toolbarHost={motionToolbarHost}
-                      productPreviewOpen={productPreviewOpen}
-                    />
-                  ) : null}
-                  {shot && snapshot && selectedLayerId ? <MouthPoseLane
-                    key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
-                    project={snapshot.project} shot={shot} layerId={selectedLayerId}
-                    pixelsPerMs={pixelsPerMs} currentTimeMs={ui.currentTimeMs}
-                    trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} /> : null}
-                  {shot && snapshot ? (
-                    <LayerMotionLane
-                      snapshot={snapshot}
-                      shot={shot}
-                      layerId={selectedLayerId}
-                      pixelsPerMs={pixelsPerMs}
-                      currentTimeMs={ui.currentTimeMs}
-                      trackWidth={trackWidth}
-                      toolbarHost={motionToolbarHost}
-                      productPreviewOpen={productPreviewOpen}
-                    />
-                  ) : null}
+                  {!desktop && motionTracks}
                   <div
                     className="timeline-lane timeline-subtitle-lane"
                     data-testid="timeline-subtitle-track"
