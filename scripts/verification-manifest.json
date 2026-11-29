@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 113,
+  "count": 114,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -1379,6 +1379,18 @@
       "owner": "reshell",
       "supersedes": null,
       "notes": "R06-I bounded Electron proof that restoring a recovery candidate whose file disappeared fails loudly (visible recovery error), keeps the candidate banner, and leaves the formal project at revision 0 saved with no recovered edits applied."
+    },
+    {
+      "id": "r06-preview-audio-degrade",
+      "script": "verify:r06-preview-audio",
+      "suite": "preview",
+      "subsystem": "preview",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-G bounded Electron proof that a project whose dialogue audio file is missing surfaces the real preview audio warning (\"部分音频无法预览，画面和字幕将继续播放。\"), keeps picture playback advancing, and writes neither the Project nor History."
     }
   ]
 }
