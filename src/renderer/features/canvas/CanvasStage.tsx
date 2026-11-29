@@ -171,11 +171,13 @@ import {
   flaGraphicNodeHasReadyVisual,
   flaGraphicNodePathKey,
   getFlaGraphicNodeAtPath,
-  isFlaGraphicEditGestureSessionCurrent,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
-  revalidateFlaGraphicNodePath,
+  recoverFlaGraphicEditScope,
+  revalidateFlaGraphicNodePathWithParentFallback,
   resolveFlaGraphicExitScopeTransition,
+  resolveFlaGraphicGestureCommit,
+  resolveFlaGraphicGestureOwnership,
   retainValidFlaGraphicEditDrafts,
   resolveFlaGraphicEditTarget,
   type FlaGraphicEditGestureSession,
@@ -186,6 +188,13 @@ import {
   type FlaShapeTweenHintDraft,
   type FlaShapeTweenHintSide,
 } from './flaShapeTweenHintAuthoring';
+import {
+  commitFlaShapeTweenHintDrag,
+  createFlaShapeTweenHintDragSession,
+  flaShapeTweenHintGestureIdentity,
+  type FlaShapeTweenHintDragSession,
+  type FlaShapeTweenHintDragSource,
+} from './flaShapeTweenHintDragSession';
 
 // Keep the editor backing store sharp on Windows 125%/150% scaling without
 // allowing an unbounded DPR to multiply canvas memory.
@@ -413,6 +422,8 @@ export function CanvasStage({
     Readonly<Record<string, Readonly<Record<string, AffineMatrix2D>>>>
   >({});
   const flaGraphicGestureSessionRef = useRef<FlaGraphicEditGestureSession | null>(null);
+  const flaShapeTweenHintGestureRef = useRef<FlaShapeTweenHintDragSession | null>(null);
+  const flaShapeTweenHintGestureIdRef = useRef(0);
   const flaGraphicEditParentNodeRef = useRef<Konva.Group | null>(null);
   const flaGraphicEditSelectedNodeRef = useRef<Konva.Group | null>(null);
   const canvasStageElementRef = useRef<HTMLDivElement>(null);
@@ -809,6 +820,36 @@ export function CanvasStage({
     // written, so the project stays exactly at its last legal state.
     setFlaShapeTweenHintDraftState(null);
   }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
+  /**
+   * The live hint-drag ownership source: tween, endpoint pose, authored frame,
+   * internal Graphic time and stable node identity of the current candidate.
+   * Marker drags pin this at real `dragStart`; a switch restores the marker and
+   * never writes (#1506 F4).
+   */
+  const flaShapeTweenHintDragSource = useMemo<FlaShapeTweenHintDragSource | null>(() => {
+    if (!flaShapeTweenHintAuthoring || sharedInternalTimeMs === undefined) return null;
+    const frameOrdinal =
+      selectedFlaGraphicTarget?.frameOrdinal ??
+      flaShapeTweenHintAuthoring.track.target.sourceFrameOrdinal;
+    return {
+      targetKey: flaShapeTweenHintAuthoring.targetKey,
+      layerId: flaShapeTweenHintAuthoring.layerId,
+      tweenId: flaShapeTweenHintAuthoring.tweenId,
+      pose: flaShapeTweenHintAuthoring.pose,
+      frameOrdinal,
+      internalTimeMs: sharedInternalTimeMs,
+      nodePathKey: flaGraphicNodePathKey(flaShapeTweenHintAuthoring.nodePath),
+    };
+  }, [flaShapeTweenHintAuthoring, selectedFlaGraphicTarget, sharedInternalTimeMs]);
+  const flaShapeTweenHintGestureKey = useMemo(
+    () => flaShapeTweenHintGestureIdentity(flaShapeTweenHintDragSource),
+    [flaShapeTweenHintDragSource],
+  );
+  useEffect(() => {
+    // Leaving the endpoint / switching tween / frame invalidates the gesture
+    // immediately, before a late `dragEnd` from the old marker can arrive.
+    flaShapeTweenHintGestureRef.current = null;
+  }, [flaShapeTweenHintGestureKey]);
   const activeFlaGraphicEditDraftMatrices = selectedFlaGraphicTarget
     ? flaGraphicEditDrafts[selectedFlaGraphicTarget.key] ?? {}
     : {};
@@ -853,30 +894,29 @@ export function CanvasStage({
   }, [editContextKey]);
   useEffect(() => {
     if (flaGraphicEditScope && !validFlaGraphicTargetKeys.has(flaGraphicEditScope.targetKey)) {
-      if (
-        flaGraphicEditScope.editMode === 'definition' &&
-        selectedFlaGraphicTarget &&
-        flaGraphicEditScope.sessionKey === selectedFlaGraphicTarget.sessionKey
-      ) {
-        const scopeStillValid =
-          flaGraphicEditScope.path.length === 0 ||
-          Boolean(
-            getFlaGraphicNodeAtPath(
-              selectedFlaGraphicTarget.frame,
-              flaGraphicEditScope.path,
-              selectedFlaGraphicTarget.animation.structure,
-            ),
-          );
-        if (scopeStillValid) {
-          setFlaGraphicEditScope({
-            ...flaGraphicEditScope,
-            targetKey: selectedFlaGraphicTarget.key,
-          });
-          setFlaGraphicEditDrafts((current) =>
-            retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
-          );
-          return;
+      // A frame copy / blank keyframe / exposure resize changes the mutable
+      // Definition frame list (and the transient target key built from its
+      // structure). The stable session identity decides whether this is still
+      // the same edit session: keep the scope on the live target, refresh its
+      // authored frame, and fall back only where a persisted node disappeared.
+      const recovery = recoverFlaGraphicEditScope({
+        scope: flaGraphicEditScope,
+        target: selectedFlaGraphicTarget,
+        validTargetKeys: validFlaGraphicTargetKeys,
+      });
+      if (recovery.scope) {
+        const nextScope = recovery.scope;
+        if (
+          nextScope.targetKey !== flaGraphicEditScope.targetKey ||
+          nextScope.frameOrdinal !== flaGraphicEditScope.frameOrdinal ||
+          JSON.stringify(nextScope.path) !== JSON.stringify(flaGraphicEditScope.path)
+        ) {
+          setFlaGraphicEditScope(nextScope);
         }
+        setFlaGraphicEditDrafts((current) =>
+          retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
+        );
+        return;
       }
       setFlaGraphicEditScope(null);
       setSelectedFlaGraphicNodePath(null);
@@ -887,8 +927,11 @@ export function CanvasStage({
   }, [flaGraphicEditScope, selectedFlaGraphicTarget, validFlaGraphicTargetKeys]);
   useEffect(() => {
     if (flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget?.key) return;
+    // Same stable session (the transient target key changed because the
+    // Definition frame list/content changed) keeps the active scope; the
+    // recovery effect above re-keys it to the live target.
     if (
-      flaGraphicEditScope?.editMode === 'definition' &&
+      flaGraphicEditScope &&
       selectedFlaGraphicTarget &&
       flaGraphicEditScope.sessionKey === selectedFlaGraphicTarget.sessionKey
     ) {
@@ -925,12 +968,15 @@ export function CanvasStage({
     };
     const currentScope = selectionStore.getStructuredEditScope();
     if (currentScope) {
+      // Keep the persisted scope path when it still resolves; only a node that
+      // no longer exists in the new authored frame falls back to its nearest
+      // valid parent (the root for a lost first segment).
       const revalidatedPath =
-        revalidateFlaGraphicNodePath(
+        revalidateFlaGraphicNodePathWithParentFallback(
           selectedFlaGraphicTarget.frame,
           currentScope.path,
           structure,
-        ) ?? [];
+        ).path ?? [];
       const nextScope = {
         ...currentScope,
         targetKey: selectedFlaGraphicTarget.key,
@@ -945,12 +991,12 @@ export function CanvasStage({
     }
     const currentSelection = selectionStore.getSelectedStructuredNodePath();
     if (currentSelection) {
-      const revalidatedSelection = revalidateFlaGraphicNodePath(
+      const revalidatedSelection = revalidateFlaGraphicNodePathWithParentFallback(
         selectedFlaGraphicTarget.frame,
         currentSelection,
         structure,
         shapeOverrides,
-      );
+      ).path;
       if (
         !revalidatedSelection ||
         JSON.stringify(revalidatedSelection) !== JSON.stringify(currentSelection)
@@ -966,18 +1012,57 @@ export function CanvasStage({
     flaGraphicTargetKey,
     selectedFlaGraphicTarget,
   ]);
+  /**
+   * The live gesture ownership axes that a transform gesture pins at
+   * `dragStart`/`transformStart` and the commit must still match: edit mode,
+   * internal Graphic time, and the Project snapshot identity. A frame, scope,
+   * internal-time or snapshot change invalidates the gesture instead of
+   * retargeting its late preview/commit (#1506 F2).
+   */
+  const currentFlaGraphicGestureState = useCallback(
+    () => ({
+      editMode: flaGraphicEditMode,
+      internalTimeMs: sharedInternalTimeMs ?? null,
+      snapshotKey: String(editorProjectStore.getSnapshot()?.revision ?? 0),
+    }),
+    [flaGraphicEditMode, sharedInternalTimeMs],
+  );
+  const beginFlaGraphicChildTransformGesture = useCallback((
+    nodePath: readonly string[],
+  ) => {
+    if (!selectedFlaGraphicTarget) return;
+    // Pin the authoritative target/frame/node/mode/internal time/snapshot at
+    // the real gesture start. Previews never create ownership afterwards, so a
+    // late preview from an already-cancelled gesture cannot reclaim it.
+    flaGraphicGestureSessionRef.current = createFlaGraphicEditGestureSession(
+      selectedFlaGraphicTarget,
+      nodePath,
+      currentFlaGraphicGestureState(),
+    );
+    setFlaGraphicEditDrafts((current) =>
+      clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+    );
+  }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
   const updateFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
   ) => {
     if (!selectedFlaGraphicTarget) return;
-    // Capture the authoritative edit target when the gesture starts. A later
-    // pointer-up that lands after a frame/scope switch is rejected in commit.
-    if (flaGraphicGestureSessionRef.current === null) {
-      flaGraphicGestureSessionRef.current = createFlaGraphicEditGestureSession(
-        selectedFlaGraphicTarget,
-        nodePath,
+    const ownership = resolveFlaGraphicGestureOwnership({
+      session: flaGraphicGestureSessionRef.current,
+      target: selectedFlaGraphicTarget,
+      nodePath,
+      state: currentFlaGraphicGestureState(),
+    });
+    // No pinned session -> a cancelled/never-started gesture: drop the preview
+    // instead of silently claiming the current target.
+    if (ownership === 'ignore') return;
+    if (ownership === 'cancel') {
+      flaGraphicGestureSessionRef.current = null;
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
       );
+      return;
     }
     setFlaGraphicEditDrafts((current) =>
       recordFlaGraphicEditDraft(
@@ -987,7 +1072,7 @@ export function CanvasStage({
         matrix,
       ),
     );
-  }, [selectedFlaGraphicTarget]);
+  }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
   useEffect(() => {
     if (flaGraphicEditActive && flaGraphicEditMode === 'definition' && selectedFlaGraphicTarget) {
       const existingContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
@@ -1024,34 +1109,40 @@ export function CanvasStage({
     if (!selectedFlaGraphicTarget) return;
     const gestureSession = flaGraphicGestureSessionRef.current;
     flaGraphicGestureSessionRef.current = null;
-    // A late pointer-up after a frame/scope switch must not write into the new
-    // authoritative frame. Revert the transient preview and write nothing.
-    if (!gestureSession) {
+    const decision = resolveFlaGraphicGestureCommit({
+      session: gestureSession,
+      target: selectedFlaGraphicTarget,
+      nodePath,
+      state: currentFlaGraphicGestureState(),
+    });
+    // A cancelled gesture or a late pointer-up after a frame/scope/internal-time
+    // switch must not write into the new authoritative target. Revert the
+    // transient preview and write nothing (no revision/dirty/History change).
+    if (decision.status === 'missing-session') {
       setFlaGraphicEditDrafts((current) =>
         clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
       );
       return;
     }
-    if (
-      !isFlaGraphicEditGestureSessionCurrent(
-        gestureSession,
-        selectedFlaGraphicTarget,
-        nodePath,
-      )
-    ) {
+    if (decision.status === 'stale') {
       setFlaGraphicEditDrafts((current) =>
         clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
       );
       setInteractionStatus('帧或作用域已切换，本次操作未写入。');
       return;
     }
+    const commitTarget = decision.target;
+    // Write with the axes pinned at gesture start, never with whatever the
+    // canvas happens to show at pointer-up time.
+    const gestureMode = gestureSession?.editMode ?? flaGraphicEditMode;
+    const gestureInternalTimeMs = gestureSession?.internalTimeMs ?? null;
     try {
-      if (flaGraphicEditScope?.editMode === 'definition') {
-        if (sharedTimelineAuthoringActive) {
-          const internalTime = sharedInternalTimeMs ?? 0;
+      if (gestureMode === 'definition') {
+        if (gestureInternalTimeMs !== null) {
+          const internalTime = gestureInternalTimeMs;
           const authoringState = resolveFlaGraphicInternalAuthoringState({
-            structure: selectedFlaGraphicTarget.animation.structure,
-            frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+            structure: commitTarget.animation.structure,
+            frameOrdinal: commitTarget.frameOrdinal,
             nodePath,
             internalTimeMs: internalTime,
             timelineAuthoringActive: true,
@@ -1069,24 +1160,24 @@ export function CanvasStage({
             return;
           }
           layerStore.updateFlaGraphicTimelineKeyframeTransform(
-            selectedFlaGraphicTarget.layerId,
-            selectedFlaGraphicTarget.frameOrdinal,
+            commitTarget.layerId,
+            commitTarget.frameOrdinal,
             nodePath,
             internalTime,
             matrix,
           );
         } else {
           layerStore.updateFlaGraphicSharedDefinitionTransform(
-            selectedFlaGraphicTarget.layerId,
-            selectedFlaGraphicTarget.frameOrdinal,
+            commitTarget.layerId,
+            commitTarget.frameOrdinal,
             nodePath,
             matrix,
           );
         }
       } else {
         layerStore.updateFlaGraphicInstanceTransform(
-          selectedFlaGraphicTarget.layerId,
-          selectedFlaGraphicTarget.frameOrdinal,
+          commitTarget.layerId,
+          commitTarget.frameOrdinal,
           nodePath,
           matrix,
         );
@@ -1105,10 +1196,9 @@ export function CanvasStage({
       );
     }
   }, [
-    flaGraphicEditScope?.editMode,
+    currentFlaGraphicGestureState,
+    flaGraphicEditMode,
     selectedFlaGraphicTarget,
-    sharedInternalTimeMs,
-    sharedTimelineAuthoringActive,
   ]);
   const exitOrPopFlaGraphicScope = useCallback(() => {
     if (!selectedFlaGraphicTarget || !flaGraphicEditActive || !flaGraphicEditScope) return;
@@ -1353,29 +1443,62 @@ export function CanvasStage({
     }
   }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
 
+  /**
+   * Shape Tween hint marker drag (#1506 F4): the real `dragStart` owns the
+   * gesture, a real cancel drops it, and only the still-current gesture may
+   * commit one formal track edit. A late end from a cancelled/older gesture
+   * writes nothing and keeps the previously valid track.
+   */
+  const handleStartFlaShapeTweenHintGesture = useCallback((
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+  ): number | null => {
+    const source = flaShapeTweenHintDragSource;
+    if (!source || source.pose !== pose) return null;
+    flaShapeTweenHintGestureIdRef.current += 1;
+    const session = createFlaShapeTweenHintDragSession({
+      gestureId: flaShapeTweenHintGestureIdRef.current,
+      source,
+      hintId,
+    });
+    flaShapeTweenHintGestureRef.current = session;
+    return session?.gestureId ?? null;
+  }, [flaShapeTweenHintDragSource]);
+  const handleCancelFlaShapeTweenHintGesture = useCallback((gestureId?: number): void => {
+    const session = flaShapeTweenHintGestureRef.current;
+    if (!session) return;
+    if (gestureId !== undefined && session.gestureId !== gestureId) return;
+    flaShapeTweenHintGestureRef.current = null;
+  }, []);
   const handleMoveFlaShapeTweenHint = useCallback((
     hintId: string,
     pose: FlaShapeTweenHintSide,
     location: FlaShapeTweenHintLocation,
+    gestureId?: number,
   ): boolean => {
-    const authoring = flaShapeTweenHintAuthoring;
-    if (!authoring) return false;
-    try {
-      layerStore.updateFlaGraphicShapeTweenHint({
-        layerId: authoring.layerId,
-        tweenId: authoring.tweenId,
-        hintId,
-        ...(pose === 'from' ? { from: location } : { to: location }),
-      });
-      setInteractionStatus('提示点已移动。');
-      return true;
-    } catch (error) {
+    const outcome = commitFlaShapeTweenHintDrag({
+      session: flaShapeTweenHintGestureRef.current,
+      source: flaShapeTweenHintDragSource,
+      hintId,
+      pose,
+      location,
+      ...(gestureId === undefined ? {} : { gestureId }),
+    });
+    if (outcome.status === 'stale') {
+      flaShapeTweenHintGestureRef.current = null;
+      setInteractionStatus('提示点或作者帧已切换，本次移动未写入。');
+      return false;
+    }
+    flaShapeTweenHintGestureRef.current = null;
+    if (outcome.status === 'failed') {
       setInteractionStatus(
-        error instanceof Error ? error.message : '提示点移动失败。',
+        outcome.error instanceof Error ? outcome.error.message : '提示点移动失败。',
       );
       return false;
     }
-  }, [flaShapeTweenHintAuthoring]);
+    setInteractionStatus('提示点已移动。');
+    return true;
+  }, [flaShapeTweenHintDragSource]);
   useLayoutEffect(() => {
     if (!readAssemblyParts || !snapshot || !shot || positionAuthoringSession || flaGraphicEditScope) return;
     readAssemblyParts.current = (sourceSnapshot, address) => {
@@ -2409,9 +2532,13 @@ export function CanvasStage({
                                 onMoveVertex: handleMoveFlaShapeVertex,
                                 shapeTweenHintEdit: flaShapeTweenHintAuthoring,
                                 shapeTweenHintDraft: flaShapeTweenHintDraft,
+                                shapeTweenHintGestureIdentity: flaShapeTweenHintGestureKey,
                                 onPickShapeTweenHint: handlePickFlaShapeTweenHint,
+                                onStartShapeTweenHintGesture: handleStartFlaShapeTweenHintGesture,
+                                onCancelShapeTweenHintGesture: handleCancelFlaShapeTweenHintGesture,
                                 onMoveShapeTweenHint: handleMoveFlaShapeTweenHint,
                                 onEnter: enterFlaGraphicScope,
+                                onTransformStart: beginFlaGraphicChildTransformGesture,
                                 onTransformPreview: updateFlaGraphicChildTransform,
                                 onCommitTransform: commitFlaGraphicChildTransform,
                                 onError: setInteractionStatus,

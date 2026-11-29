@@ -12,6 +12,7 @@ import {
   type Project,
 } from '../../../domain';
 import { layerStore } from '../../stores/layerStore';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
   formatTimecode,
   integerFrameSpanMs,
@@ -128,6 +129,34 @@ export function FlaGraphicInternalTimelineBar({
     }
   };
 
+  /**
+   * Re-resolves a played/exposure cell to its authoritative authored frame from
+   * the live Project after an exposure operation mutated the mutable frame list.
+   * The shared internal session is updated with both ordinals so it never points
+   * at a frame that no longer owns the displayed content (#1506 F1).
+   */
+  const resolveLiveAuthoredOrdinal = (exposureOrdinal: number): number => {
+    if (!nativeDefinition) return exposureOrdinal;
+    const liveProject = editorProjectStore.getSnapshot()?.project;
+    const liveAnimation = liveProject?.animations.find(
+      (candidate) => candidate.id === nativeDefinition.id,
+    );
+    if (!liveAnimation || !isNativeFlaGraphicDefinition(liveAnimation)) {
+      return exposureOrdinal;
+    }
+    const liveCell = listNativeGraphicExposureFrames(liveAnimation).find(
+      (cell) => cell.ordinal === exposureOrdinal,
+    );
+    return liveCell?.authoredOrdinal ?? exposureOrdinal;
+  };
+
+  const selectExposureCell = (exposureOrdinal: number): void => {
+    timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(
+      exposureOrdinal,
+      resolveLiveAuthoredOrdinal(exposureOrdinal),
+    );
+  };
+
   const resolveExposureCount = (): number | null => {
     const parsed = Number(exposureFrameCount);
     if (!Number.isSafeInteger(parsed) || parsed < 1) {
@@ -144,7 +173,7 @@ export function FlaGraphicInternalTimelineBar({
         nativeDefinition.id,
         activeExposureIndex,
       );
-      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(ordinal);
+      selectExposureCell(ordinal);
       setExposureLayerIndex(0);
     });
   };
@@ -156,7 +185,7 @@ export function FlaGraphicInternalTimelineBar({
         nativeDefinition.id,
         activeExposureIndex,
       );
-      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(ordinal);
+      selectExposureCell(ordinal);
       setExposureLayerIndex(0);
     });
   };
@@ -179,9 +208,7 @@ export function FlaGraphicInternalTimelineBar({
       // Trailing cells may disappear under the current selection; clamp to the
       // last legal exposure cell instead of leaving the session out of range.
       const lastLegalIndex = Math.max(0, nativeFrames.length - Math.max(0, removed) - 1);
-      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(
-        Math.min(activeExposureIndex, lastLegalIndex),
-      );
+      selectExposureCell(Math.min(activeExposureIndex, lastLegalIndex));
     });
   };
 

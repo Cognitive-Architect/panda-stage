@@ -321,16 +321,31 @@ export class TimelineUiStore {
    * Selects the played/exposure cell shown by the internal timeline. Does not
    * change the authored frame ordinal, the internal millisecond clock, the
    * Project snapshot, dirty state, or History.
+   *
+   * An exposure operation can also re-resolve the cell to a different authored
+   * frame (copy frame, blank keyframe, extend/shorten). Callers that already
+   * know the new authored ordinal pass it so the shared session never keeps a
+   * stale authored frame until another component re-resolves it (#1506 F1).
    */
-  setFlaGraphicInternalExposureFrameOrdinal(exposureFrameOrdinal: number): void {
+  setFlaGraphicInternalExposureFrameOrdinal(
+    exposureFrameOrdinal: number,
+    authoredFrameOrdinal?: number,
+  ): void {
     const current = this.state.flaGraphicInternalContext;
     if (!current) return;
     const normalized = normalizeExposureFrameOrdinal(exposureFrameOrdinal);
-    if (normalized === current.exposureFrameOrdinal) return;
+    const nextAuthored =
+      authoredFrameOrdinal !== undefined && Number.isFinite(authoredFrameOrdinal)
+        ? Math.max(0, Math.trunc(authoredFrameOrdinal))
+        : current.frameOrdinal;
+    if (normalized === current.exposureFrameOrdinal && nextAuthored === current.frameOrdinal) {
+      return;
+    }
     this.patch({
       flaGraphicInternalContext: {
         ...current,
         exposureFrameOrdinal: normalized,
+        frameOrdinal: nextAuthored,
       },
     });
   }

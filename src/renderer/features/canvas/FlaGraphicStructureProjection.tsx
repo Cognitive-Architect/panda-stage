@@ -74,6 +74,40 @@ interface Bounds {
   readonly height: number;
 }
 
+/**
+ * Node attribute holding one live Shape Tween hint marker drag session. Kept on
+ * the actual Konva node so it survives React re-renders of the projection while
+ * the same marker is dragged (#1506 F4).
+ */
+const FLA_SHAPE_TWEEN_HINT_DRAG_ATTR = 'flaShapeTweenHintDragSession';
+
+interface FlaShapeTweenHintDragAttr {
+  readonly gestureId: number;
+  readonly hintId: string;
+  readonly pose: FlaShapeTweenHintSide;
+  readonly identity: string | null;
+  readonly markerX: number;
+  readonly markerY: number;
+}
+
+/** Removes the native `pointercancel`/`touchcancel` listeners of one active drag. */
+const hintDragCancelCleanups = new WeakMap<object, () => void>();
+
+/**
+ * The Konva marker-node surface this overlay relies on. Typed explicitly so
+ * both drag handlers share one shape (Konva's event target is a Node|Stage
+ * union whose generic `getAttr` signatures are not callable together).
+ */
+interface FlaShapeTweenHintMarkerNode {
+  getAttr(name: string): unknown;
+  setAttr(name: string, value: unknown): unknown;
+  position(point: { readonly x: number; readonly y: number }): unknown;
+  getAbsoluteScale(): { readonly x: number; readonly y: number };
+  getLayer(): { batchDraw(): void } | null;
+  x(): number;
+  y(): number;
+}
+
 const identityMatrix: AffineMatrix2D = {
   a: 1,
   b: 0,
@@ -179,15 +213,35 @@ export interface FlaGraphicStructureProjectionProps {
   } | null;
   /** Transient one-sided hint selection; never persisted until both sides exist. */
   readonly shapeTweenHintDraft?: FlaShapeTweenHintDraft | null;
+  /**
+   * Stable identity of the current hint-authoring candidate (tween, endpoint,
+   * authored frame, internal time, node). Marker drags pin it at drag start so a
+   * frame/endpoint/tween switch restores the marker instead of writing (#1506 F4).
+   */
+  readonly shapeTweenHintGestureIdentity?: string | null;
   readonly onPickShapeTweenHint?: (
     pose: FlaShapeTweenHintSide,
     location: FlaShapeTweenHintLocation,
   ) => void;
-  /** Returns false when the gesture was rejected; the overlay reverts the marker. */
+  /**
+   * Owns the gesture at real `dragStart`; returns the per-gesture id echoed to
+   * the cancel/move callbacks, or null when the gesture must not start.
+   */
+  readonly onStartShapeTweenHintGesture?: (
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+  ) => number | null;
+  /** `pointercancel`/`touchcancel` or a stale gesture: drop ownership and restore the marker. */
+  readonly onCancelShapeTweenHintGesture?: (gestureId?: number) => void;
+  /**
+   * Returns false when the gesture was rejected; the overlay reverts the marker.
+   * The per-gesture id lets the Canvas reject a late end from an older gesture.
+   */
   readonly onMoveShapeTweenHint?: (
     hintId: string,
     pose: FlaShapeTweenHintSide,
     location: FlaShapeTweenHintLocation,
+    gestureId?: number,
   ) => boolean;
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
@@ -209,6 +263,12 @@ export interface FlaGraphicStructureProjectionProps {
     y: number,
   ) => void;
   readonly onEnter: (path: readonly string[]) => void;
+  /**
+   * Fired once when a real transform gesture starts (`dragstart`/
+   * `transformstart`). The Canvas pins the gesture ownership at this point; a
+   * later preview must never create/retarget ownership by itself (#1506 F2).
+   */
+  readonly onTransformStart?: (path: readonly string[]) => void;
   readonly onTransformPreview: (path: readonly string[], matrix: AffineMatrix2D) => void;
   readonly onCommitTransform: (path: readonly string[], matrix: AffineMatrix2D) => void;
   readonly onError: (message: string) => void;
@@ -370,7 +430,10 @@ export function FlaGraphicStructureProjection({
   selectedVertexTarget = null,
   shapeTweenHintEdit = null,
   shapeTweenHintDraft = null,
+  shapeTweenHintGestureIdentity = null,
   onPickShapeTweenHint,
+  onStartShapeTweenHintGesture,
+  onCancelShapeTweenHintGesture,
   onMoveShapeTweenHint,
   instanceTransformOverrides,
   instanceShapeOverrides,
@@ -385,6 +448,7 @@ export function FlaGraphicStructureProjection({
   onSelectVertex,
   onMoveVertex,
   onEnter,
+  onTransformStart,
   onTransformPreview,
   onCommitTransform,
   onError,
@@ -571,6 +635,11 @@ export function FlaGraphicStructureProjection({
         path,
         unapplyFlaGraphicSubtreeViewBox(node, localized.value),
       );
+    };
+    const handleTransformStart = (event: Konva.KonvaEventObject<Event>): void => {
+      event.cancelBubble = true;
+      if (!transformable) return;
+      onTransformStart?.(path);
     };
     const handleTransformPreview = (event: Konva.KonvaEventObject<Event>): void => {
       event.cancelBubble = true;
@@ -944,6 +1013,52 @@ export function FlaGraphicStructureProjection({
                 {markers.map((marker) => {
                   const markerX = marker.x - originX;
                   const markerY = marker.y - originY;
+                  const captureGesture = (
+                    event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+                  ): void => {
+                    event.cancelBubble = true;
+                    if (!onStartShapeTweenHintGesture) return;
+                    const node = event.target as unknown as FlaShapeTweenHintMarkerNode;
+                    const gestureId = onStartShapeTweenHintGesture(marker.hintId, pose);
+                    if (gestureId === null) return;
+                    const revertMarker = (): void => {
+                      node.position({ x: markerX, y: markerY });
+                      node.getLayer()?.batchDraw();
+                    };
+                    hintDragCancelCleanups.get(node)?.();
+                    // A real `pointercancel`/`touchcancel` invalidates the drag
+                    // before Konva's late `dragend`: restore the authored marker
+                    // and drop ownership so nothing is written (#1506 F4).
+                    const cancel = (): void => {
+                      const active = node.getAttr(
+                        FLA_SHAPE_TWEEN_HINT_DRAG_ATTR,
+                      ) as FlaShapeTweenHintDragAttr | undefined;
+                      node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, undefined);
+                      if (active) revertMarker();
+                      cleanup();
+                      if (active) onCancelShapeTweenHintGesture?.(active.gestureId);
+                    };
+                    const cleanup = (): void => {
+                      if (typeof window !== 'undefined') {
+                        window.removeEventListener('pointercancel', cancel, true);
+                        window.removeEventListener('touchcancel', cancel, true);
+                      }
+                      hintDragCancelCleanups.delete(node);
+                    };
+                    node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, {
+                      gestureId,
+                      hintId: marker.hintId,
+                      pose,
+                      identity: shapeTweenHintGestureIdentity,
+                      markerX,
+                      markerY,
+                    } satisfies FlaShapeTweenHintDragAttr);
+                    if (typeof window !== 'undefined') {
+                      window.addEventListener('pointercancel', cancel, true);
+                      window.addEventListener('touchcancel', cancel, true);
+                      hintDragCancelCleanups.set(node, cleanup);
+                    }
+                  };
                   return (
                     <Group key={`hint-marker-${marker.hintId}`}>
                       <Circle
@@ -953,12 +1068,35 @@ export function FlaGraphicStructureProjection({
                         onClick={(event) => {
                           event.cancelBubble = true;
                         }}
-                        onDragStart={(event) => {
-                          event.cancelBubble = true;
-                        }}
+                        onDragStart={captureGesture}
                         onDragEnd={(event) => {
                           event.cancelBubble = true;
-                          const absoluteScale = event.target.getAbsoluteScale();
+                          const node = event.target as unknown as FlaShapeTweenHintMarkerNode;
+                          const active = node.getAttr(
+                            FLA_SHAPE_TWEEN_HINT_DRAG_ATTR,
+                          ) as FlaShapeTweenHintDragAttr | undefined;
+                          node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, undefined);
+                          hintDragCancelCleanups.get(node)?.();
+                          const revertMarker = (): void => {
+                            node.position({ x: markerX, y: markerY });
+                            node.getLayer()?.batchDraw();
+                          };
+                          // No start, cancelled gesture, or a switch of tween /
+                          // endpoint / authored frame: never write.
+                          if (!active) {
+                            revertMarker();
+                            return;
+                          }
+                          if (
+                            active.hintId !== marker.hintId ||
+                            active.pose !== pose ||
+                            active.identity !== shapeTweenHintGestureIdentity
+                          ) {
+                            revertMarker();
+                            onCancelShapeTweenHintGesture?.(active.gestureId);
+                            return;
+                          }
+                          const absoluteScale = node.getAbsoluteScale();
                           const tolerance =
                             resolveFlaShapeTweenHintTolerance(
                               absoluteScale.x,
@@ -967,8 +1105,8 @@ export function FlaGraphicStructureProjection({
                           const location = snapFlaShapeTweenHintLocation(
                             region,
                             {
-                              x: event.target.x() + originX,
-                              y: event.target.y() + originY,
+                              x: node.x() + originX,
+                              y: node.y() + originY,
                             },
                             tolerance,
                           );
@@ -977,10 +1115,11 @@ export function FlaGraphicStructureProjection({
                                 marker.hintId,
                                 pose,
                                 location,
+                                active.gestureId,
                               ) ?? false
                             : false;
                           if (!committed) {
-                            event.target.position({ x: markerX, y: markerY });
+                            revertMarker();
                           }
                         }}
                         radius={7}
@@ -1036,9 +1175,11 @@ export function FlaGraphicStructureProjection({
         onDragStart={transformable && !editingVerticesHere && !hintEditHere ? (event) => {
           event.cancelBubble = true;
           onSelect(path);
+          onTransformStart?.(path);
         } : undefined}
         onDragMove={transformable && !editingVerticesHere && !hintEditHere ? handleTransformPreview : undefined}
         onDragEnd={transformable && !editingVerticesHere && !hintEditHere ? handleDragEnd : undefined}
+        onTransformStart={transformable ? handleTransformStart : undefined}
         onTransform={transformable ? handleTransformPreview : undefined}
         onTransformEnd={transformable ? handleTransformEnd : undefined}
         opacity={node.type === 'symbol' ? node.opacity ?? 1 : 1}

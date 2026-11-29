@@ -185,6 +185,32 @@ export type FlaShapeTweenTrack = z.infer<typeof FlaShapeTweenTrackV1Schema>;
 export const FlaShapeTweenTrackSchema = FlaShapeTweenTrackV1Schema;
 export const FlaShapeTweenTargetSchema = FlaShapeTweenTargetV1Schema;
 
+/**
+ * True when the region currently authored for a tween's source frame still
+ * describes the content the tween was authored from (#1506 F3).
+ *
+ * A region replacement can legitimately keep the same `regionRef` (for example
+ * a real region copied from an independent Definition copy whose geometry was
+ * edited). Matching only the reference is not a compatibility proof: applying
+ * that stale tween would paint its old authored contours over the replacement at
+ * every internal time, including the start pose. The evaluator therefore skips
+ * (`locally disables`) a track whose authored source geometry matches neither
+ * authored pose. Paint is intentionally not part of the check: interpolated
+ * style is authored on the two poses and endpoint style edits keep it valid for
+ * any same-geometry content, while `regionRef` already encodes the fill class.
+ */
+export function flaShapeTweenAuthoredRegionMatches(
+  authored: FlaEditableShapeRegion,
+  track: Pick<FlaShapeTweenTrack, 'from' | 'to'>,
+): boolean {
+  if (authored.regionRef !== track.from.regionRef) return false;
+  const contours = JSON.stringify(authored.contours);
+  return (
+    contours === JSON.stringify(track.from.contours) ||
+    contours === JSON.stringify(track.to.contours)
+  );
+}
+
 /** Stable uniqueness key for a tween target (one tween per region). */
 export function flaShapeTweenTargetKey(target: FlaShapeTweenTarget): string {
   return JSON.stringify([

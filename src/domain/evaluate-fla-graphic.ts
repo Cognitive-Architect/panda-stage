@@ -5,6 +5,7 @@ import {
 } from '../shared/fla-instance-color';
 import type { FlaStaticTextDescriptor } from '../shared/fla-static-text';
 import type { FlaGraphicInstanceTextOverrides } from './models/flaGraphicInstanceText';
+import { flaShapeTweenAuthoredRegionMatches } from './models/flaShapeTween';
 import {
   flaBlendModeToCanvasCompositeOperation,
   type FlaBlendMode,
@@ -410,6 +411,21 @@ function applyFlaShapeTweensToShapeNodeOverride(input: {
           )
         : -1;
     if (regionIndex < 0 && extractedIndex < 0) continue;
+    // Content compatibility (#1506 F3): the authored region that still owns
+    // this reference is the tween's source content. A replacement can keep the
+    // same `regionRef` while its geometry/paint changed, so a reference match
+    // alone must not let the stale tween paint over the new content. The track
+    // itself stays authored (no global deletion); only its application to this
+    // now-incompatible region is locally disabled.
+    const authoredRegion =
+      regionIndex >= 0
+        ? current.regions[regionIndex]!
+        : current.extractedRegions[extractedIndex]!.region;
+    if (
+      !flaShapeTweenAuthoredRegionMatches(authoredRegion, track)
+    ) {
+      continue;
+    }
     if (!augmented) augmented = cloneFlaGraphicShapeNodeOverride(current);
     const applyToRegion = (region: FlaEditableShapeRegion): FlaEditableShapeRegion =>
       withFlaShapeTweenEvaluation(region, {

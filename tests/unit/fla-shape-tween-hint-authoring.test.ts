@@ -425,6 +425,7 @@ describe('canvas hint overlay wiring (#1489)', () => {
         nodePath: [...SHAPE_PATH],
       },
       shapeTweenHintDraft: { from: { contourIndex: 0, segmentIndex: 0, t: 0.5 } },
+      shapeTweenHintGestureIdentity: 'hint-gesture-identity',
       draftMatrices: {},
       layerLocked: false,
       scopeParentNodeRef: createRef<Konva.Group | null>(),
@@ -434,6 +435,7 @@ describe('canvas hint overlay wiring (#1489)', () => {
       onSelectVertex: vi.fn(),
       onMoveVertex: vi.fn(),
       onPickShapeTweenHint: onPick,
+      onStartShapeTweenHintGesture: () => 1,
       onMoveShapeTweenHint: onMove,
       onEnter: vi.fn(),
       onTransformPreview: vi.fn(),
@@ -476,12 +478,24 @@ describe('canvas hint overlay wiring (#1489)', () => {
       (element) => element.props.name === 'fla-shape-tween-hint-marker-0',
     )!;
     const position = vi.fn();
+    const attributes = new Map<string, unknown>();
     const dragTarget = {
       x: () => 10,
       y: () => 4,
       getAbsoluteScale: () => ({ x: 1, y: 1 }),
+      getAttr: (name: string) => attributes.get(name),
+      setAttr: (name: string, value: unknown) => {
+        if (value === undefined) attributes.delete(name);
+        else attributes.set(name, value);
+      },
+      getLayer: () => null,
       position,
     };
+    // A real gesture starts first: the marker pins its drag session.
+    (markerElement.props.onDragStart as (event: unknown) => void)({
+      cancelBubble: false,
+      target: dragTarget,
+    });
     (markerElement.props.onDragEnd as (event: unknown) => void)({
       cancelBubble: false,
       target: dragTarget,
@@ -493,10 +507,15 @@ describe('canvas hint overlay wiring (#1489)', () => {
     expect(moveLocation).toEqual(
       expect.objectContaining({ contourIndex: 0, segmentIndex: 0 }),
     );
+    expect(moveCalls[0]![3]).toBe(1);
     expect(position).not.toHaveBeenCalled();
 
     // A rejected drag (invalid pair / service error) reverts the marker.
     moveResult = false;
+    (markerElement.props.onDragStart as (event: unknown) => void)({
+      cancelBubble: false,
+      target: dragTarget,
+    });
     (markerElement.props.onDragEnd as (event: unknown) => void)({
       cancelBubble: false,
       target: dragTarget,

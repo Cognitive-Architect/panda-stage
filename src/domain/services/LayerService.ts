@@ -88,7 +88,9 @@ import {
   decomposeSvgToEditableShapeRegions,
   findFlaExtractedShapeRegionByPath,
   moveFlaShapeRegionVertex as moveShapeRegionVertexPure,
+  setFlaShapeRegionFillOpacity as setShapeRegionFillOpacityPure,
   setFlaShapeRegionSolidFillColor as setShapeRegionSolidFillColorPure,
+  setFlaShapeRegionStrokeWidth as setShapeRegionStrokeWidthPure,
   type FlaEditableShapeRegion,
   type FlaGraphicShapeNodeOverride,
   type FlaGraphicShapeOverrides,
@@ -287,6 +289,7 @@ export type LayerServiceErrorCode =
   | 'SHAPE_REGION_NOT_FOUND'
   | 'SHAPE_REGION_REQUIRED'
   | 'SHAPE_FILL_NOT_SOLID'
+  | 'SHAPE_STROKE_REQUIRED'
   | 'SHAPE_TWEEN_DEFINITION_ONLY'
   | 'SHAPE_TWEEN_GEOMETRY_UNSUPPORTED'
   | 'SHAPE_TWEEN_REGION_REQUIRED'
@@ -2535,6 +2538,85 @@ export class LayerService {
       failReason: {
         code: 'SHAPE_FILL_NOT_SOLID',
         message: '仅纯色填充区域支持修改填充色，渐变或位图填充暂保持只读。',
+      },
+    });
+  }
+
+  /**
+   * Direct endpoint authoring of the fill opacity (#1506 / #1489 entry).
+   *
+   * Reuses the existing pure/solid fill style interpolation. In shared
+   * Definition mode with a direct internal time, the edit is mirrored into the
+   * Shape Tween endpoint that owns that time (a mid-range time is rejected by the
+   * shared mutation path instead of silently writing both poses). Complex
+   * gradient/bitmap fills stay read-only and keep their local degradation.
+   */
+  updateFlaGraphicShapeRegionFillOpacity(
+    project: Project,
+    input: {
+      readonly shotId: string;
+      readonly layerId: string;
+      readonly frameOrdinal: number;
+      readonly nodePath: readonly string[];
+      readonly regionRef?: string;
+      readonly mode: 'instance' | 'definition';
+      readonly opacity: number;
+      readonly svgText?: string;
+      readonly internalTimeMs?: number;
+    },
+  ): Project {
+    return this.mutateFlaGraphicShapeRegion(project, {
+      ...input,
+      ...(input.mode === 'definition'
+        ? {
+            tweenPoseScope:
+              input.internalTimeMs !== undefined
+                ? ('current-endpoint' as const)
+                : ('both' as const),
+          }
+        : {}),
+      mutator: (region) => setShapeRegionFillOpacityPure(region, input.opacity),
+      failReason: {
+        code: 'SHAPE_FILL_NOT_SOLID',
+        message: '仅纯色填充区域支持修改透明度，渐变或位图填充暂保持只读。',
+      },
+    });
+  }
+
+  /**
+   * Direct endpoint authoring of the stroke width (#1506 / #1489 entry). The
+   * width channel is already interpolated along the same eased progress for a
+   * compatible same-class stroke pair; incompatible stroke sets stay read-only
+   * and never widen the supported style boundary.
+   */
+  updateFlaGraphicShapeRegionStrokeWidth(
+    project: Project,
+    input: {
+      readonly shotId: string;
+      readonly layerId: string;
+      readonly frameOrdinal: number;
+      readonly nodePath: readonly string[];
+      readonly regionRef?: string;
+      readonly mode: 'instance' | 'definition';
+      readonly lineWidth: number;
+      readonly svgText?: string;
+      readonly internalTimeMs?: number;
+    },
+  ): Project {
+    return this.mutateFlaGraphicShapeRegion(project, {
+      ...input,
+      ...(input.mode === 'definition'
+        ? {
+            tweenPoseScope:
+              input.internalTimeMs !== undefined
+                ? ('current-endpoint' as const)
+                : ('both' as const),
+          }
+        : {}),
+      mutator: (region) => setShapeRegionStrokeWidthPure(region, input.lineWidth),
+      failReason: {
+        code: 'SHAPE_STROKE_REQUIRED',
+        message: '当前区域没有可编辑的统一描边，描边宽度暂保持只读。',
       },
     });
   }

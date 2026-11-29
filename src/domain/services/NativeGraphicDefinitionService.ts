@@ -808,6 +808,87 @@ export function duplicateNativeGraphicDefinition(
   return { project: nextProject, animationId: copy.id, name };
 }
 
+export interface DuplicateNativeGraphicDefinitionForInstanceInput {
+  readonly animationId: string;
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly name?: string;
+  readonly createId?: () => string;
+}
+
+export interface DuplicateNativeGraphicDefinitionForInstanceResult {
+  readonly project: Project;
+  readonly animationId: string;
+  readonly name: string;
+  /** Instance layer whose source was re-pointed to the independent copy. */
+  readonly layerId: string;
+}
+
+/**
+ * Explicit "make this instance independent" operation (#1506 / #1488 entry).
+ *
+ * Duplicates the current native Definition through the existing independent
+ * copy capability and re-points *only the selected instance layer* to the copy.
+ * Every other layer keeps sharing the original Definition, so no shared
+ * instance is changed implicitly. Instance-only overrides, the layer chain and
+ * its selection remain untouched because the copy starts byte-identical.
+ */
+export function duplicateNativeGraphicDefinitionForInstance(
+  project: Project,
+  input: DuplicateNativeGraphicDefinitionForInstanceInput,
+): DuplicateNativeGraphicDefinitionForInstanceResult {
+  const shot = project.shots.find((candidate) => candidate.id === input.shotId);
+  if (!shot) {
+    throw new LayerServiceError('SHOT_NOT_FOUND', '找不到目标镜头。');
+  }
+  const layerIndex = shot.layers.findIndex((candidate) => candidate.id === input.layerId);
+  const layer = layerIndex >= 0 ? shot.layers[layerIndex]! : null;
+  if (!layer) {
+    throw new LayerServiceError('LAYER_NOT_FOUND', '找不到当前图形实例图层。');
+  }
+  if (layer.source.kind !== 'animation' || layer.source.animationId !== input.animationId) {
+    throw new LayerServiceError(
+      'ANIMATION_LAYER_REQUIRED',
+      '当前图层已不再引用该图形元件，请重新选择实例后再建立独立副本。',
+    );
+  }
+  if (layer.locked) {
+    throw new LayerServiceError('LAYER_LOCKED', '当前实例图层已锁定，无法建立独立副本。');
+  }
+  const duplicated = duplicateNativeGraphicDefinition(project, {
+    animationId: input.animationId,
+    ...(input.name ? { name: input.name } : {}),
+    ...(input.createId ? { createId: input.createId } : {}),
+  });
+  const nextShots = duplicated.project.shots.map((candidate) =>
+    candidate.id !== input.shotId
+      ? candidate
+      : {
+          ...candidate,
+          layers: candidate.layers.map((entry, index) =>
+            index !== layerIndex
+              ? entry
+              : {
+                  ...entry,
+                  source: {
+                    ...entry.source,
+                    animationId: duplicated.animationId,
+                  },
+                },
+          ),
+        },
+  );
+  return {
+    project: ProjectSchema.parse({
+      ...duplicated.project,
+      shots: nextShots,
+    }),
+    animationId: duplicated.animationId,
+    name: duplicated.name,
+    layerId: input.layerId,
+  };
+}
+
 function structuralAssetIds(definition: FlaGraphicDefinition): string[] {
   const ids = new Set<string>();
   const visit = (nodes: readonly FlaGraphicStructureNode[]): void => {

@@ -11,6 +11,7 @@ import {
   listFlaShapeTweenHintAnchors,
   resolveFlaGraphicInternalAuthoringState,
   resolveFlaGraphicTimelineTarget,
+  resolveFlaShapeTweenPoseEdit,
   unapplyFlaGraphicSubtreeViewBox,
   type EvaluatedFlaGraphicNode,
   type FlaShapeTweenEasing,
@@ -140,6 +141,25 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
   const tweenDurationMs = shapeTween
     ? shapeTween.endTimeMs - shapeTween.startTimeMs
     : 1000;
+  /**
+   * Direct endpoint style authoring (#1506 / #1489 entry): the Inspector exposes
+   * the compatible interpolatable opacity / stroke-width channels of the *pose
+   * that owns the current internal time*. A mid-tween time is not editable, so
+   * an intermediate frame can never rewrite an endpoint.
+   */
+  const shapeTweenPose =
+    shapeTween && internalTimeMs !== undefined
+      ? resolveFlaShapeTweenPoseEdit(shapeTween, internalTimeMs)
+      : null;
+  const shapeTweenPoseEditable = shapeTweenPose === 'from' || shapeTweenPose === 'to';
+  const shapeTweenPoseRegion =
+    shapeTween && shapeTweenPoseEditable ? shapeTween[shapeTweenPose] : null;
+  const shapeTweenPoseLabel = shapeTweenPose === 'to' ? '终点' : '起点';
+  const pom = (value: number): number => Math.round(Math.min(1, Math.max(0, value)) * 100);
+  const shapeTweenPoseOpacityPercent = shapeTweenPoseRegion
+    ? pom(shapeTweenPoseRegion.fill.opacity)
+    : null;
+  const shapeTweenPoseStrokeWidth = shapeTweenPoseRegion?.strokes[0]?.lineWidth ?? null;
   const canCreateTween = Boolean(
     internal &&
       activeRegion &&
@@ -385,7 +405,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     }
   };
 
-  const handleDeleteShapeTween = () => {
+  const handleShapeTweenDelete = () => {
     if (!shapeTween) return;
     try {
       layerStore.deleteFlaGraphicShapeTween({
@@ -395,6 +415,54 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
       setError('');
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : '删除形状补间失败。');
+    }
+  };
+
+  const handleShapeTweenFillOpacityCommit = (raw: string) => {
+    if (!shapeTween || !shapeTweenPoseEditable || target.layer.locked) return;
+    const percent = Number(raw);
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
+      setError('请输入 0–100 的透明度。');
+      return;
+    }
+    try {
+      layerStore.updateFlaGraphicShapeRegionFillOpacity({
+        layerId: target.layerId,
+        frameOrdinal: target.frameOrdinal,
+        nodePath: path,
+        ...(activeRegion ? { regionRef: activeRegion.regionRef } : {}),
+        mode: scope.editMode,
+        opacity: Math.min(1, Math.max(0, percent / 100)),
+        ...(svgText ? { svgText } : {}),
+        ...(internalTimeMs !== undefined ? { internalTimeMs } : {}),
+      });
+      setError('');
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '透明度修改失败。');
+    }
+  };
+
+  const handleShapeTweenStrokeWidthCommit = (raw: string) => {
+    if (!shapeTween || !shapeTweenPoseEditable || target.layer.locked) return;
+    const lineWidth = Number(raw);
+    if (!Number.isFinite(lineWidth) || lineWidth <= 0) {
+      setError('请输入大于 0 的描边宽度。');
+      return;
+    }
+    try {
+      layerStore.updateFlaGraphicShapeRegionStrokeWidth({
+        layerId: target.layerId,
+        frameOrdinal: target.frameOrdinal,
+        nodePath: path,
+        ...(activeRegion ? { regionRef: activeRegion.regionRef } : {}),
+        mode: scope.editMode,
+        lineWidth,
+        ...(svgText ? { svgText } : {}),
+        ...(internalTimeMs !== undefined ? { internalTimeMs } : {}),
+      });
+      setError('');
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : '描边宽度修改失败。');
     }
   };
 
@@ -580,11 +648,71 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
                   type="button"
                   className="fla-subtree-stage-button"
                   data-testid="fla-shape-tween-delete"
-                  onClick={handleDeleteShapeTween}
+                  onClick={handleShapeTweenDelete}
                 >
                   删除补间
                 </button>
                 <span className="fla-subtree-note">拖到补间起点或终点可直接编辑对应姿态</span>
+                <div
+                  className="fla-shape-vector-row"
+                  data-testid="fla-shape-tween-style-row"
+                >
+                  <label>
+                    <span>透明度 %（{shapeTweenPoseLabel}）</span>
+                    <input
+                      aria-label="形状补间起终姿态透明度"
+                      data-testid="fla-shape-tween-fill-opacity"
+                      disabled={
+                        !shapeTweenPoseEditable ||
+                        shapeTweenPoseRegion?.fill.kind !== 'solid' ||
+                        target.layer.locked
+                      }
+                      key={`tween-opacity:${shapeTween.tweenId}:${shapeTweenPose ?? 'mid'}:${shapeTweenPoseOpacityPercent ?? ''}`}
+                      max={100}
+                      min={0}
+                      step={1}
+                      type="number"
+                      defaultValue={shapeTweenPoseOpacityPercent ?? 100}
+                      onBlur={(event) =>
+                        handleShapeTweenFillOpacityCommit(event.currentTarget.value)
+                      }
+                    />
+                  </label>
+                  <label>
+                    <span>描边宽度（{shapeTweenPoseLabel}）</span>
+                    <input
+                      aria-label="形状补间起终姿态描边宽度"
+                      data-testid="fla-shape-tween-stroke-width"
+                      disabled={
+                        !shapeTweenPoseEditable ||
+                        shapeTweenPoseStrokeWidth === null ||
+                        target.layer.locked
+                      }
+                      key={`tween-stroke:${shapeTween.tweenId}:${shapeTweenPose ?? 'mid'}:${shapeTweenPoseStrokeWidth ?? ''}`}
+                      max={10000}
+                      min={0.01}
+                      step="any"
+                      type="number"
+                      defaultValue={shapeTweenPoseStrokeWidth ?? ''}
+                      onBlur={(event) =>
+                        handleShapeTweenStrokeWidthCommit(event.currentTarget.value)
+                      }
+                    />
+                  </label>
+                  {!shapeTweenPoseEditable ? (
+                    <span className="fla-subtree-note">
+                      补间区间内不能直接编辑端点样式，请拖到起点或终点后再编辑。
+                    </span>
+                  ) : shapeTweenPoseRegion?.fill.kind !== 'solid' ? (
+                    <span className="fla-subtree-note">
+                      当前姿态为非纯色填充，透明度暂保持只读。
+                    </span>
+                  ) : shapeTweenPoseStrokeWidth === null ? (
+                    <span className="fla-subtree-note">
+                      当前姿态没有可统一编辑的描边，宽度暂保持只读。
+                    </span>
+                  ) : null}
+                </div>
                 <div className="fla-shape-tween-hints" data-testid="fla-shape-tween-hints">
                   <div className="fla-shape-vector-row">
                     <output data-testid="fla-shape-tween-hint-count">

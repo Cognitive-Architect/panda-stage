@@ -1115,6 +1115,46 @@ export function setFlaShapeRegionSolidFillColor(
   };
 }
 
+/** Updates a solid-fill region's opacity (gradient/bitmap fills stay read-only). */
+export function setFlaShapeRegionFillOpacity(
+  region: FlaEditableShapeRegion,
+  opacity: number,
+): FlaEditableShapeRegion | null {
+  if (!Number.isFinite(opacity) || opacity < 0 || opacity > 1) return null;
+  if (region.fill.kind !== 'solid') return null;
+  if (region.fill.opacity === opacity) return null;
+  return {
+    ...region,
+    fill: {
+      ...region.fill,
+      opacity,
+    },
+  };
+}
+
+/**
+ * Updates every authored stroke of a region to one width. Stroke width is an
+ * interpolatable channel of an already compatible same-class stroke pair, so a
+ * direct endpoint edit stays a local style edit and never widens the supported
+ * style boundary (#1506 / #1489 entry).
+ */
+export function setFlaShapeRegionStrokeWidth(
+  region: FlaEditableShapeRegion,
+  lineWidth: number,
+): FlaEditableShapeRegion | null {
+  if (!Number.isFinite(lineWidth) || lineWidth <= 0 || lineWidth > 10_000) {
+    return null;
+  }
+  if (region.strokes.length === 0) return null;
+  if (region.strokes.every((stroke) => stroke.lineWidth === lineWidth)) return null;
+  const strokes = region.strokes.map((stroke) => ({ ...stroke, lineWidth }));
+  return {
+    ...region,
+    strokes,
+    bounds: computeFlaShapeRegionBounds({ contours: region.contours, strokes }),
+  };
+}
+
 export function unionFlaShapeRegionBounds(
   regions: readonly FlaEditableShapeRegion[],
   residueStrokes: readonly FlaEditableStroke[] = [],
