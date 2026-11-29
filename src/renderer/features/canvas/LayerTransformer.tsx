@@ -78,6 +78,12 @@ export interface LayerTransformerProps {
   locked: boolean;
   scale: number;
   scaleY?: number;
+  /**
+   * Optional owner-provided handle (#1507 G4). The Canvas needs the live
+   * transformer to stop a real transform gesture when its pinned context is
+   * invalidated, before the late `transformend` can commit.
+   */
+  transformerRef?: React.RefObject<Konva.Transformer | null>;
 }
 
 export function LayerTransformer({
@@ -87,11 +93,16 @@ export function LayerTransformer({
   locked,
   scale,
   scaleY = scale,
+  transformerRef,
 }: LayerTransformerProps): React.JSX.Element | null {
-  const transformerRef = useRef<Konva.Transformer>(null);
+  const localTransformerRef = useRef<Konva.Transformer>(null);
+  const attachTransformer = (node: Konva.Transformer | null): void => {
+    localTransformerRef.current = node;
+    if (transformerRef) transformerRef.current = node;
+  };
 
   useEffect(() => {
-    const transformer = transformerRef.current;
+    const transformer = localTransformerRef.current;
     const node = nodeRef.current;
     if (!transformer) return;
     transformer.nodes(selected && !locked && node ? [node] : []);
@@ -120,7 +131,7 @@ export function LayerTransformer({
       flipEnabled={false}
       keepRatio
       name="layer-transformer"
-      ref={transformerRef}
+      ref={attachTransformer}
       rotateAnchorOffset={42}
       rotateEnabled
     />
