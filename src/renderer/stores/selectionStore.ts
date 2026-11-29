@@ -50,6 +50,7 @@ export class LayerSelectionStore {
   private selectedStructuredRegionRef: string | null = null;
   private flaShapeVertexEditActive = false;
   private selectedFlaShapeVertex: FlaShapeVertexTarget | null = null;
+  private flaShapeTweenHintEditActive = false;
   private selectedLayerId: string | null = null;
   private batchLayerIds: readonly string[] = [];
   private batchContext: SelectionContext | null = null;
@@ -101,10 +102,14 @@ export class LayerSelectionStore {
   readonly getSelectedStructuredRegionRef = (): string | null => this.selectedStructuredRegionRef;
   readonly isFlaShapeVertexEditActive = (): boolean => this.flaShapeVertexEditActive;
   readonly getSelectedFlaShapeVertex = (): FlaShapeVertexTarget | null => this.selectedFlaShapeVertex;
+  readonly isFlaShapeTweenHintEditActive = (): boolean => this.flaShapeTweenHintEditActive;
 
   readonly setStructuredEditScope = (scope: FlaGraphicEditScopeState | null): void => {
     if (this.structuredEditScope === scope) return;
     this.structuredEditScope = scope;
+    if (!scope || scope.editMode !== 'definition') {
+      this.flaShapeTweenHintEditActive = false;
+    }
     for (const listener of this.listeners) listener();
   };
 
@@ -127,6 +132,7 @@ export class LayerSelectionStore {
     this.selectedStructuredRegionRef = regionRef;
     this.selectedFlaShapeVertex = null;
     if (!path) this.flaShapeVertexEditActive = false;
+    if (!path) this.flaShapeTweenHintEditActive = false;
     for (const listener of this.listeners) listener();
   };
 
@@ -141,6 +147,24 @@ export class LayerSelectionStore {
     if (this.flaShapeVertexEditActive === active) return;
     this.flaShapeVertexEditActive = active;
     if (!active) this.selectedFlaShapeVertex = null;
+    // Vertex dragging and hint dragging share the same overlay space; only one
+    // direct-authoring mode may be active at a time.
+    if (active) this.flaShapeTweenHintEditActive = false;
+    for (const listener of this.listeners) listener();
+  };
+
+  /**
+   * Canvas Shape Tween hint authoring mode (#1489). Transient session state: no
+   * project revision, no history entry, and nothing is written until a gesture
+   * completes.
+   */
+  readonly setFlaShapeTweenHintEditActive = (active: boolean): void => {
+    if (this.flaShapeTweenHintEditActive === active) return;
+    this.flaShapeTweenHintEditActive = active;
+    if (active) {
+      this.flaShapeVertexEditActive = false;
+      this.selectedFlaShapeVertex = null;
+    }
     for (const listener of this.listeners) listener();
   };
 
@@ -275,6 +299,7 @@ export class LayerSelectionStore {
       this.selectedStructuredNodePath = null;
       this.selectedStructuredRegionRef = null;
       this.flaShapeVertexEditActive = false;
+      this.flaShapeTweenHintEditActive = false;
       this.selectedFlaShapeVertex = null;
       for (const listener of this.listeners) listener();
     } else if (
@@ -300,6 +325,7 @@ export class LayerSelectionStore {
     this.selectedStructuredNodePath = null;
     this.selectedStructuredRegionRef = null;
     this.flaShapeVertexEditActive = false;
+    this.flaShapeTweenHintEditActive = false;
     this.selectedFlaShapeVertex = null;
     for (const listener of this.listeners) listener();
   }

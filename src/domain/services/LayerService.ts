@@ -126,10 +126,10 @@ import {
   FLA_SHAPE_TWEEN_MAX_HINTS,
   findFlaShapeTweenTrackById,
   findFlaShapeTweenTrackForTarget,
+  flaShapeTweenStylePairSupported,
   flaShapeTweenTargetKey,
   prepareFlaShapeTweenTrack,
   resolveFlaShapeTweenPoseEdit,
-  sameFlaShapeTweenStyle,
   stableFlaShapeTweenHintId,
   toFlaShapeTweenHintLocation,
   withFlaShapeTweenHintLocations,
@@ -2307,10 +2307,10 @@ export class LayerService {
     if (input.pose && input.region) {
       const nextRegion = cloneFlaEditableShapeRegion(input.region);
       const otherPose = input.pose === 'from' ? track.to : track.from;
-      if (!sameFlaShapeTweenStyle(nextRegion, otherPose)) {
+      if (!flaShapeTweenStylePairSupported(nextRegion, otherPose)) {
         throw new LayerServiceError(
           'SHAPE_TWEEN_GEOMETRY_UNSUPPORTED',
-          '形状补间的两个姿态必须使用相同的填充和描边样式。',
+          '形状补间的两个姿态需要可插值的填充和描边样式：纯色填充（颜色/不透明度可不同）或相同渐变引用；描边数量、几何与端点样式需一致。',
         );
       }
       this.assertFlaShapeTweenGeometrySupported(
@@ -2510,12 +2510,25 @@ export class LayerService {
       readonly color: string;
       readonly opacity?: number;
       readonly svgText?: string;
+      /**
+       * Current internal Graphic time. A definition-mode fill edit is mirrored
+       * into the tween pose that owns that endpoint (#1489), so a start-frame
+       * edit only rewrites the `from` pose and an end-frame edit only rewrites
+       * the `to` pose; mid-range edits are rejected instead of silently writing
+       * both endpoints.
+       */
+      readonly internalTimeMs?: number;
     },
   ): Project {
     return this.mutateFlaGraphicShapeRegion(project, {
       ...input,
       ...(input.mode === 'definition'
-        ? { tweenPoseScope: 'both' as const }
+        ? {
+            tweenPoseScope:
+              input.internalTimeMs !== undefined
+                ? ('current-endpoint' as const)
+                : ('both' as const),
+          }
         : {}),
       mutator: (region) => setShapeRegionSolidFillColorPure(region, input.color, input.opacity),
       failReason: {

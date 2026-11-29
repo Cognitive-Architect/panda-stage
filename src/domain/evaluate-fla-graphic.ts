@@ -33,7 +33,7 @@ import {
 } from './models/flaGraphicTimeline';
 import {
   evaluateFlaShapeTweenTrack,
-  withFlaShapeTweenContours,
+  withFlaShapeTweenEvaluation,
   type FlaShapeTweenTrack,
 } from './models/flaShapeTween';
 import {
@@ -377,15 +377,20 @@ function resolveFlaShapeTweenSourceOverride(
 }
 
 /**
- * Replaces the targeted region's contours with the evaluated shape-tween
- * geometry. Pure: works on a clone, never mutates the structure's stored
- * geometry. Unsupported / stale targets degrade to the authored override.
+ * Replaces the targeted region's contours (and compatible interpolated paint)
+ * with the evaluated shape-tween result. Pure: works on a clone, never mutates
+ * the structure's stored geometry. Unsupported / stale targets degrade to the
+ * authored override. `preservePaint` keeps an explicit instance region paint:
+ * when the whole region carries an instance override we cannot tell which paint
+ * channels the author intentionally overrode, so the instance paint wins and
+ * only the tween geometry is applied.
  */
 function applyFlaShapeTweensToShapeNodeOverride(input: {
   readonly nodeOverride: FlaGraphicShapeNodeOverride | undefined;
   readonly fallbackSourceOverride: FlaGraphicShapeNodeOverride | undefined;
   readonly tracks: readonly FlaShapeTweenTrack[];
   readonly internalTimeMs: number;
+  readonly preservePaint: boolean;
 }): FlaGraphicShapeNodeOverride | undefined {
   if (input.tracks.length === 0) return input.nodeOverride;
   const base = input.nodeOverride ?? input.fallbackSourceOverride;
@@ -406,14 +411,16 @@ function applyFlaShapeTweensToShapeNodeOverride(input: {
         : -1;
     if (regionIndex < 0 && extractedIndex < 0) continue;
     if (!augmented) augmented = cloneFlaGraphicShapeNodeOverride(current);
+    const applyToRegion = (region: FlaEditableShapeRegion): FlaEditableShapeRegion =>
+      withFlaShapeTweenEvaluation(region, {
+        contours: evaluation.contours,
+        style: input.preservePaint ? null : evaluation.style,
+      });
     if (regionIndex >= 0) {
-      augmented.regions[regionIndex] = withFlaShapeTweenContours(
-        augmented.regions[regionIndex]!,
-        evaluation.contours,
-      );
+      augmented.regions[regionIndex] = applyToRegion(augmented.regions[regionIndex]!);
     } else {
       const entry = augmented.extractedRegions[extractedIndex]!;
-      entry.region = withFlaShapeTweenContours(entry.region, evaluation.contours);
+      entry.region = applyToRegion(entry.region);
     }
   }
   return augmented ?? input.nodeOverride;
@@ -855,6 +862,20 @@ export function evaluateFlaGraphicVisual(input: {
             childTimelineContext,
           );
         }
+        const instanceOwnsShapePaint =
+          mode === 'instance' &&
+          Boolean(
+            instanceShapeOverrides?.[String(authoredFrameOrdinal)]?.[
+              flaGraphicInstanceNodePathKey(path)
+            ] ||
+              shapeTweenTracksForNode.some((track) =>
+                Boolean(
+                  instanceShapeOverrides?.[String(track.target.sourceFrameOrdinal)]?.[
+                    flaGraphicInstanceNodePathKey(track.target.sourceNodePath)
+                  ],
+                ),
+              ),
+          );
         const shapeNodeOverride =
           node.type === 'opaque' && shapeTweenTracksForNode.length > 0
             ? applyFlaShapeTweensToShapeNodeOverride({
@@ -867,6 +888,7 @@ export function evaluateFlaGraphicVisual(input: {
                 ),
                 tracks: shapeTweenTracksForNode,
                 internalTimeMs: timelineContext.internalTimeMs,
+                preservePaint: instanceOwnsShapePaint,
               })
             : authoredShapeNodeOverride;
         const excludedRegionRefs = shapeNodeOverride

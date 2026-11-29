@@ -810,6 +810,7 @@ export class LayerStore {
     readonly color: string;
     readonly opacity?: number;
     readonly svgText?: string;
+    readonly internalTimeMs?: number;
   }): Project {
     const { project, shotId } = this.context();
     const next = this.service.updateFlaGraphicShapeRegionFillColor(project, {

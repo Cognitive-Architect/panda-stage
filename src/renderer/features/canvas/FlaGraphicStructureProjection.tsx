@@ -8,14 +8,18 @@ import {
   Image as KonvaImage,
   Rect,
   Shape,
+  Text,
 } from 'react-konva';
 import type {
   EvaluatedFlaGraphicNode,
+  FlaEditableShapeRegion,
   FlaGraphicDefinition,
   FlaGraphicShapeOverrides,
   FlaGraphicStructureFrame,
   FlaGraphicStructureNode,
   FlaGraphicInstanceTransformOverrides,
+  FlaShapeTweenHintLocation,
+  FlaShapeTweenTrack,
   FlaShapeVertexTarget,
   ImageAsset,
 } from '../../../domain';
@@ -52,6 +56,16 @@ import {
   extractFlaSvgTextForAsset,
   parseFlaSvgShapeHitGeometry,
 } from './flaSvgShapeHit';
+import {
+  listRenderedFlaShapeTweenHintAnchors,
+  pickFlaShapeTweenHintAnchor,
+  resolveFlaShapeTweenHintMarkers,
+  resolveFlaShapeTweenHintTolerance,
+  sampleFlaShapeTweenHintPoint,
+  snapFlaShapeTweenHintLocation,
+  type FlaShapeTweenHintDraft,
+  type FlaShapeTweenHintSide,
+} from './flaShapeTweenHintAuthoring';
 
 interface Bounds {
   readonly x: number;
@@ -152,6 +166,29 @@ export interface FlaGraphicStructureProjectionProps {
   readonly selectedRegionRef?: string | null;
   readonly vertexEditActive?: boolean;
   readonly selectedVertexTarget?: FlaShapeVertexTarget | null;
+  /**
+   * Active direct Shape Tween hint authoring session (#1489). The track pose
+   * region is the authored endpoint geometry; the overlay is only mounted for
+   * the selected shape node while an endpoint pose is directly editable.
+   */
+  readonly shapeTweenHintEdit?: {
+    readonly track: FlaShapeTweenTrack;
+    readonly pose: FlaShapeTweenHintSide;
+    readonly region: FlaEditableShapeRegion;
+    readonly nodePath: readonly string[];
+  } | null;
+  /** Transient one-sided hint selection; never persisted until both sides exist. */
+  readonly shapeTweenHintDraft?: FlaShapeTweenHintDraft | null;
+  readonly onPickShapeTweenHint?: (
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ) => void;
+  /** Returns false when the gesture was rejected; the overlay reverts the marker. */
+  readonly onMoveShapeTweenHint?: (
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ) => boolean;
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
   readonly instanceTextOverrides?: FlaGraphicInstanceTextOverrides;
@@ -331,6 +368,10 @@ export function FlaGraphicStructureProjection({
   selectedRegionRef = null,
   vertexEditActive = false,
   selectedVertexTarget = null,
+  shapeTweenHintEdit = null,
+  shapeTweenHintDraft = null,
+  onPickShapeTweenHint,
+  onMoveShapeTweenHint,
   instanceTransformOverrides,
   instanceShapeOverrides,
   instanceTextOverrides,
@@ -596,6 +637,15 @@ export function FlaGraphicStructureProjection({
           (regionsForShape.length === 1 ? regionsForShape[0] : undefined)
         : undefined;
     const editingVerticesHere = Boolean(activeEditRegion && baseViewBoxForShape);
+    const hintEditHere =
+      shapeTweenHintEdit &&
+      selected &&
+      !layerLocked &&
+      !editingVerticesHere &&
+      Boolean(baseViewBoxForShape) &&
+      equalPath(shapeTweenHintEdit.nodePath, path)
+        ? shapeTweenHintEdit
+        : null;
 
     const setLeafSelection = (
       event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
@@ -815,26 +865,180 @@ export function FlaGraphicStructureProjection({
           })()
         : null;
 
+    const shapeTweenHintOverlay =
+      hintEditHere && baseViewBoxForShape && content
+        ? (() => {
+            const { track, pose, region } = hintEditHere;
+            const originX = baseViewBoxForShape.x;
+            const originY = baseViewBoxForShape.y;
+            const poseColor = pose === 'from' ? '#57b8ff' : '#ffb74d';
+            const anchors = listRenderedFlaShapeTweenHintAnchors(region);
+            const markers = resolveFlaShapeTweenHintMarkers(region, track, pose);
+            const draftLocation = shapeTweenHintDraft?.[pose];
+            const draftPoint = draftLocation
+              ? sampleFlaShapeTweenHintPoint(region, draftLocation)
+              : null;
+            /**
+             * One full-shape hit surface keeps the pick reachable at any zoom /
+             * mirror: Konva resolves the pointer through the node's inverse
+             * transform, then the screen-pixel tolerance (derived from the
+             * absolute scale) snaps it to the nearest contour vertex first and
+             * to a refined segment-t second. Anchor dots stay visual only.
+             */
+            const handleHintSurfacePick = (
+              event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+            ): void => {
+              event.cancelBubble = true;
+              const pointer = event.target.getRelativePointerPosition();
+              if (!pointer) return;
+              const absoluteScale = event.target.getAbsoluteScale();
+              const tolerance =
+                resolveFlaShapeTweenHintTolerance(
+                  absoluteScale.x,
+                  absoluteScale.y,
+                ) ?? 2;
+              const shapePoint = {
+                x: pointer.x + content.x + originX,
+                y: pointer.y + content.y + originY,
+              };
+              const picked =
+                pickFlaShapeTweenHintAnchor(region, shapePoint, tolerance) ??
+                snapFlaShapeTweenHintLocation(region, shapePoint, tolerance);
+              if (!picked) return;
+              onPickShapeTweenHint?.(pose, {
+                contourIndex: picked.contourIndex,
+                segmentIndex: picked.segmentIndex,
+                t: picked.t,
+              });
+            };
+            return (
+              <Group name="fla-shape-tween-hint-overlay">
+                <Shape
+                  height={content.height}
+                  hitFunc={(context, shape) => {
+                    context.beginPath();
+                    context.rect(0, 0, content.width, content.height);
+                    context.closePath();
+                    context.fillStrokeShape(shape);
+                  }}
+                  name="fla-shape-tween-hint-surface"
+                  onClick={handleHintSurfacePick}
+                  onTap={handleHintSurfacePick}
+                  width={content.width}
+                  x={content.x}
+                  y={content.y}
+                />
+                {anchors.map((anchor) => (
+                  <Circle
+                    key={`hint-anchor-${anchor.contourIndex}:${anchor.segmentIndex}:${anchor.t}`}
+                    fill="#ffffff"
+                    listening={false}
+                    name={`fla-shape-tween-hint-anchor-${anchor.contourIndex}-${anchor.segmentIndex}`}
+                    radius={3.5}
+                    stroke={poseColor}
+                    strokeWidth={1.5}
+                    x={anchor.x - originX}
+                    y={anchor.y - originY}
+                  />
+                ))}
+                {markers.map((marker) => {
+                  const markerX = marker.x - originX;
+                  const markerY = marker.y - originY;
+                  return (
+                    <Group key={`hint-marker-${marker.hintId}`}>
+                      <Circle
+                        draggable
+                        fill={poseColor}
+                        name={`fla-shape-tween-hint-marker-${marker.index}`}
+                        onClick={(event) => {
+                          event.cancelBubble = true;
+                        }}
+                        onDragStart={(event) => {
+                          event.cancelBubble = true;
+                        }}
+                        onDragEnd={(event) => {
+                          event.cancelBubble = true;
+                          const absoluteScale = event.target.getAbsoluteScale();
+                          const tolerance =
+                            resolveFlaShapeTweenHintTolerance(
+                              absoluteScale.x,
+                              absoluteScale.y,
+                            ) ?? 2;
+                          const location = snapFlaShapeTweenHintLocation(
+                            region,
+                            {
+                              x: event.target.x() + originX,
+                              y: event.target.y() + originY,
+                            },
+                            tolerance,
+                          );
+                          const committed = location
+                            ? onMoveShapeTweenHint?.(
+                                marker.hintId,
+                                pose,
+                                location,
+                              ) ?? false
+                            : false;
+                          if (!committed) {
+                            event.target.position({ x: markerX, y: markerY });
+                          }
+                        }}
+                        radius={7}
+                        stroke="#10232f"
+                        strokeWidth={1.5}
+                        x={markerX}
+                        y={markerY}
+                      />
+                      <Text
+                        fill="#10232f"
+                        fontSize={8}
+                        fontStyle="bold"
+                        listening={false}
+                        text={marker.letter}
+                        x={markerX - 3.2}
+                        y={markerY - 4}
+                      />
+                    </Group>
+                  );
+                })}
+                {draftPoint ? (
+                  <Circle
+                    dash={[3, 2]}
+                    fill="rgba(245, 217, 10, 0.18)"
+                    listening={false}
+                    name="fla-shape-tween-hint-draft"
+                    radius={8}
+                    stroke="#f5d90a"
+                    strokeWidth={1.5}
+                    x={draftPoint.x - originX}
+                    y={draftPoint.y - originY}
+                  />
+                ) : null}
+              </Group>
+            );
+          })()
+        : null;
+
     return (
       <Group
         {...transform}
-        draggable={transformable && !editingVerticesHere}
+        draggable={transformable && !editingVerticesHere && !hintEditHere}
         key={key}
         listening={listening}
         name={`fla-structure-node-${node.id}`}
-        onClick={selectable ? setSelection : undefined}
-        onTap={selectable ? setSelection : undefined}
+        onClick={selectable && !hintEditHere ? setSelection : undefined}
+        onTap={selectable && !hintEditHere ? setSelection : undefined}
         onDblClick={canEnter ? (event) => {
           event.cancelBubble = true;
           onSelect(path);
           onEnter(path);
         } : undefined}
-        onDragStart={transformable && !editingVerticesHere ? (event) => {
+        onDragStart={transformable && !editingVerticesHere && !hintEditHere ? (event) => {
           event.cancelBubble = true;
           onSelect(path);
         } : undefined}
-        onDragMove={transformable && !editingVerticesHere ? handleTransformPreview : undefined}
-        onDragEnd={transformable && !editingVerticesHere ? handleDragEnd : undefined}
+        onDragMove={transformable && !editingVerticesHere && !hintEditHere ? handleTransformPreview : undefined}
+        onDragEnd={transformable && !editingVerticesHere && !hintEditHere ? handleDragEnd : undefined}
         onTransform={transformable ? handleTransformPreview : undefined}
         onTransformEnd={transformable ? handleTransformEnd : undefined}
         opacity={node.type === 'symbol' ? node.opacity ?? 1 : 1}
@@ -855,6 +1059,7 @@ export function FlaGraphicStructureProjection({
           />
         ) : null}
         {vertexEditOverlay}
+        {shapeTweenHintOverlay}
       </Group>
     );
   };

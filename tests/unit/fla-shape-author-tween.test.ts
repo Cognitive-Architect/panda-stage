@@ -468,9 +468,30 @@ describe('native author Shape Tween (#1457 F02)', () => {
     })();
     expect(JSON.stringify(quarter.contours)).not.toBe(JSON.stringify(linearQuarter.contours));
 
-    const mismatchedStyle: FlaEditableShapeRegion = {
+    // #1489: a solid color change is a compatible style pair (interpolated),
+    // so it is accepted instead of rejected as a strict mismatch.
+    const compatibleStyle: FlaEditableShapeRegion = {
       ...findTween(retimed, tweenId)!.to,
       fill: { ...findTween(retimed, tweenId)!.to.fill, color: '#00FF00' },
+    };
+    const withCompatibleStyle = service.updateFlaGraphicShapeTween(retimed, {
+      shotId: fixture.shotId,
+      layerId: fixture.layerId,
+      tweenId,
+      pose: 'to',
+      region: compatibleStyle,
+    });
+    expect(findTween(withCompatibleStyle, tweenId)!.to.fill.color).toBe('#00FF00');
+
+    // A non-interpolable paint kind is still rejected before it is persisted.
+    const incompatibleStyle: FlaEditableShapeRegion = {
+      ...findTween(retimed, tweenId)!.to,
+      fill: {
+        kind: 'gradient-ref',
+        opacity: 1,
+        fillRule: 'nonzero',
+        svgPaint: 'url(#grad)',
+      },
     };
     expect(() =>
       service.updateFlaGraphicShapeTween(retimed, {
@@ -478,9 +499,9 @@ describe('native author Shape Tween (#1457 F02)', () => {
         layerId: fixture.layerId,
         tweenId,
         pose: 'to',
-        region: mismatchedStyle,
+        region: incompatibleStyle,
       }),
-    ).toThrow(/相同的填充和描边样式/u);
+    ).toThrow(/可插值的填充和描边样式/u);
 
     const midRangeEdit = () =>
       service.moveFlaGraphicShapeRegionVertex(retimed, {
