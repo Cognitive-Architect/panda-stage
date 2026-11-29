@@ -166,6 +166,47 @@ async function run() {
   assert.equal(observed.saveState, 'saved');
   console.log('R06 assembly check:', JSON.stringify(observed));
 
+  // Layout rebuild: fold and unfold the stage panel while the creation draft is
+  // open. The draft session must survive and must not touch the Project.
+  const fold = await js(() => {
+    const button = document.querySelector('[aria-label="折叠画布"]');
+    button?.click();
+    return Boolean(button);
+  });
+  await delay(500);
+  const foldState = await js(() => ({
+    folded: document.querySelector('.editor-shell')?.dataset.stageFolded ?? null,
+    workbench: Boolean(document.querySelector('[data-testid="character-assembly-workbench"]')),
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+  }));
+  const canvasControls = await js(() => [...document.querySelectorAll('[aria-label*="画布"]')].map(node => node.getAttribute('aria-label')));
+  const unfold = await js(() => {
+    const button = document.querySelector('[aria-label="展开画布"]')
+      ?? document.querySelector('[aria-label="折叠画布"]');
+    button?.click();
+    return Boolean(button);
+  });
+  await delay(700);
+  const afterLayout = await js(() => ({
+    workbench: Boolean(document.querySelector('[data-testid="character-assembly-workbench"]')),
+    workbenchHeight: Math.round(document.querySelector('[data-testid="character-assembly-workbench"]')?.getBoundingClientRect().height ?? 0),
+    assemblyActive: document.querySelector('.editor-shell')?.dataset.characterAssemblyActive ?? null,
+    revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
+    partCount: document.querySelectorAll('.character-assembly-part').length,
+    bodyAssetId: document.querySelector('[data-testid="character-assembly-body-drag-target"]')?.getAttribute('data-asset-id') ?? null,
+    faceAssetId: document.querySelector('[data-testid="character-assembly-face-drag-target"]')?.getAttribute('data-asset-id') ?? null,
+  }));
+  fs.writeFileSync(path.join(acceptance, 'assembly-layout.json'), JSON.stringify({ fold, foldState, canvasControls, unfold, afterLayout }, null, 2));
+  assert.equal(fold, true, 'the stage panel can be folded during an open draft');
+  assert.equal(unfold, true, 'the stage panel can be unfolded during an open draft');
+  assert.equal(afterLayout.workbench, true, 'the assembly workbench survives the layout rebuild');
+  assert(afterLayout.workbenchHeight > 200, 'the stage panel is expanded again after the rebuild: ' + afterLayout.workbenchHeight);
+  assert.equal(afterLayout.assemblyActive, 'true', 'the assembly session survives the layout rebuild');
+  assert.equal(afterLayout.revision, '0', 'the layout rebuild does not write the Project');
+  assert.equal(afterLayout.partCount, 2, 'the draft keeps both parts across the layout rebuild');
+
+  console.log('R06 assembly layout:', JSON.stringify({ foldState, afterLayout }));
+
   // Commit the creation session through the character workspace command. The
   // open-draft guard asks a native confirm, so accept it inside the renderer.
   await js(() => { window.confirm = () => true; });
