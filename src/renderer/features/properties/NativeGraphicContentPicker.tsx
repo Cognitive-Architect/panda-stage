@@ -31,8 +31,12 @@ export interface NativeGraphicContentPickerProps {
   readonly onConfirm: (source: NativeGraphicNodeSource) => void;
 }
 
-/** Bounds one frame's rendered candidate list; the definition/frame chips narrow it. */
-const MAX_VISIBLE_SOURCE_CANDIDATES = 120;
+/**
+ * Issue #1510 U7 — one page of rendered node candidates. Every candidate stays
+ * reachable; the previous/next controls page through them without truncating
+ * the candidate data. 120 keeps one page's DOM bounded like the media picker.
+ */
+const SOURCE_CANDIDATE_PAGE_SIZE = 120;
 
 function usePickerThumbnails(
   projectRoot: string,
@@ -129,6 +133,7 @@ export function NativeGraphicContentPicker({
   const [definitionId, setDefinitionId] = useState(targetDefinitionId);
   const [frameOrdinal, setFrameOrdinal] = useState(targetFrameOrdinal);
   const [candidateKey, setCandidateKey] = useState<string | null>(null);
+  const [candidatePage, setCandidatePage] = useState(1);
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
 
   const selectedDefinition = definitions.find((entry) => entry.id === definitionId) ?? null;
@@ -140,6 +145,20 @@ export function NativeGraphicContentPicker({
     () =>
       listNativeGraphicNodeCandidates(project, definitionId, effectiveFrameOrdinal),
     [definitionId, effectiveFrameOrdinal, project],
+  );
+  const candidatePageCount = Math.max(
+    1,
+    Math.ceil(candidates.length / SOURCE_CANDIDATE_PAGE_SIZE),
+  );
+  // A Project/source change may shrink the candidate set while the picker is
+  // open; clamping keeps the rendered page and its selection consistent.
+  const effectiveCandidatePage = Math.min(
+    Math.max(1, candidatePage),
+    candidatePageCount,
+  );
+  const visibleCandidates = candidates.slice(
+    (effectiveCandidatePage - 1) * SOURCE_CANDIDATE_PAGE_SIZE,
+    effectiveCandidatePage * SOURCE_CANDIDATE_PAGE_SIZE,
   );
   const selectedCandidate =
     candidates.find((candidate) => candidate.key === candidateKey) ?? null;
@@ -228,6 +247,7 @@ export function NativeGraphicContentPicker({
                 onClick={() => {
                   setDefinitionId(definition.id);
                   setCandidateKey(null);
+                  setCandidatePage(1);
                 }}
                 type="button"
               >
@@ -251,6 +271,7 @@ export function NativeGraphicContentPicker({
                   onClick={() => {
                     setFrameOrdinal(ordinal);
                     setCandidateKey(null);
+                    setCandidatePage(1);
                   }}
                   type="button"
                 >
@@ -270,7 +291,7 @@ export function NativeGraphicContentPicker({
                 该帧没有真实可用的矢量形状或已绑定媒体。
               </p>
             ) : (
-              candidates.slice(0, MAX_VISIBLE_SOURCE_CANDIDATES).map((candidate) => {
+              visibleCandidates.map((candidate) => {
                 const selected = candidate.key === candidateKey;
                 return (
                   <button
@@ -298,12 +319,33 @@ export function NativeGraphicContentPicker({
                 );
               })
             )}
-            {candidates.length > MAX_VISIBLE_SOURCE_CANDIDATES ? (
-              <p className="native-content-picker-empty">
-                共 {candidates.length} 个节点，仅显示前 {MAX_VISIBLE_SOURCE_CANDIDATES} 个；可用来源元件或帧缩小范围。
-              </p>
-            ) : null}
           </div>
+          {candidatePageCount > 1 ? (
+            <div
+              aria-label="来源节点分页"
+              className="native-content-picker-pagination"
+            >
+              <button
+                data-testid="native-source-node-previous"
+                disabled={effectiveCandidatePage === 1}
+                onClick={() => setCandidatePage(effectiveCandidatePage - 1)}
+                type="button"
+              >
+                上一页
+              </button>
+              <span data-testid="native-source-node-page">
+                {effectiveCandidatePage} / {candidatePageCount}
+              </span>
+              <button
+                data-testid="native-source-node-next"
+                disabled={effectiveCandidatePage === candidatePageCount}
+                onClick={() => setCandidatePage(effectiveCandidatePage + 1)}
+                type="button"
+              >
+                下一页
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="native-content-picker-body">
