@@ -1,0 +1,156 @@
+/* R06-A (#1496) — compact desktop project center.
+ *
+ * The #412 pass sized the launcher for a wide marketing-style page: a
+ * decorative banner, a 164px current-project card, 56px action tiles and
+ * 44px path fields at touch density. R06 converges the project center into a
+ * two-column desktop launcher that follows DESIGN v2.0 density (13px body,
+ * 12px labels, 28px controls, 5px radii) while keeping every existing entry,
+ * test id and lifecycle callback unchanged.
+ */
+.project-center-screen .start-screen.project-launcher {
+  width: min(100%, 1180px);
+  padding: 20px 24px 28px;
+  align-content: safe center;
+  gap: 0;
+}
+
+.launcher-columns {
+  display: grid;
+  min-width: 0;
+  align-items: start;
+  gap: 18px;
+  grid-template-columns: minmax(0, 460px) minmax(0, 1fr);
+}
+
+.launcher-columns > .launcher-primary {
+  display: grid;
+  min-width: 0;
+  gap: 14px;
+}
+
+.launcher-columns > .launcher-recent {
+  min-width: 0;
+}
+
+.launcher-columns .recent-projects-panel[data-presentation='launcher'] {
+  margin: 0;
+}
+
+@media (max-width: 1099px) {
+  .launcher-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.project-center-screen .project-launcher-header {
+  padding-bottom: 10px;
+}
+
+.project-center-screen .project-launcher-lede {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.project-center-screen .launcher-current-project {
+  min-height: 0;
+  padding: 12px 14px;
+  border-radius: var(--ui-radius-medium);
+  box-shadow: none;
+  gap: 10px;
+}
+
+.project-center-screen .launcher-current-project h3 {
+  font-size: 14px;
+}
+
+.project-center-screen .launcher-continue-button {
+  min-height: 28px;
+  padding: 0 12px;
+}
+
+.project-center-screen .project-launcher-actions {
+  gap: 8px;
+}
+
+.project-center-screen .project-launcher-actions button.launcher-action-tile {
+  min-height: 46px;
+  padding: 6px 10px;
+  border-radius: var(--ui-radius-medium);
+  gap: 8px;
+}
+
+.project-center-screen .launcher-action-copy {
+  gap: 1px;
+}
+
+.project-center-screen .launcher-action-copy strong {
+  font-size: 13px;
+  line-height: 1.3;
+}
+
+.project-center-screen .launcher-action-copy small {
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.project-center-screen .project-launcher-template-actions {
+  gap: 8px;
+}
+
+.project-center-screen .project-launcher-template-actions button {
+  min-height: 28px;
+}
+
+.project-center-screen .launcher-advanced-open {
+  width: 100%;
+}
+
+.project-center-screen .launcher-advanced-open summary {
+  min-height: 24px;
+  padding: 4px 2px;
+  font-size: 12px;
+}
+
+.project-center-screen .launcher-advanced-open .recovery-open-row {
+  padding: 10px;
+  border-radius: var(--ui-radius-medium);
+  gap: 8px;
+}
+
+.project-center-screen .launcher-advanced-open .recovery-open-row label {
+  gap: 4px;
+  font-size: 12px;
+}
+
+.project-center-screen .launcher-advanced-field-note,
+.project-center-screen .launcher-advanced-open .open-path-hint {
+  font-size: 11px;
+}
+
+.project-center-screen .launcher-advanced-open .recovery-open-row input {
+  min-height: 28px;
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-small);
+  font-size: 12px;
+}
+
+.project-center-screen .launcher-advanced-open .recovery-open-row > button {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.project-center-screen .project-launcher-status {
+  min-height: 0;
+  font-size: 12px;
+}
+
+.project-center-screen .recent-projects-panel[data-presentation='launcher'] .recent-projects-heading h2 {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.project-center-screen .recent-projects-panel[data-presentation='launcher'] .recent-projects-empty-state {
+  border-radius: var(--ui-radius-medium);
+}

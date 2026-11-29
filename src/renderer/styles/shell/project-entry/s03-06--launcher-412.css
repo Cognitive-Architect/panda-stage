@@ -950,19 +950,6 @@
 
 /* Issue #414 — final Project Launcher visual refinement. The Banner is
    decorative; all product copy remains in React/HTML. */
-.project-center-screen .project-launcher-banner {
-  min-height: clamp(112px, 12vw, 168px);
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-large);
-  background-image:
-    linear-gradient(90deg, rgb(8 16 12 / 18%), rgb(8 16 12 / 4%)),
-    url('/project-launcher-banner.png');
-  background-position: center;
-  background-size: cover;
-  box-shadow: 0 12px 30px rgb(0 0 0 / 18%);
-  overflow: hidden;
-}
-
 .project-center-screen .launcher-current-project {
   min-height: 164px;
   padding: 28px 30px;

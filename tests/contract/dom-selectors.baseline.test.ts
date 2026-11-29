@@ -55,7 +55,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(shell).toContain('<CanvasWorkspace');
     expect(shell).not.toContain('CurrentNoProjectLegacySurface');
     expect(leftWorkspace).toContain('<ProjectRecoveryPanel');
-    expect(startScreen).toContain('className="recovery-panel"');
+    expect(startScreen).toContain('className="recovery-panel launcher-primary"');
     expect(startScreen).toContain('id="recovery-heading"');
     expect(startScreen).toContain('className="clean-state"');
     expect(startScreen).toContain('<NewProjectEntry');
