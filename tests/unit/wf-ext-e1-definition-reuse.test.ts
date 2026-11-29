@@ -458,11 +458,16 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
   });
 
   it('writes a one-to-one shared action map when two private copies have the same origin', () => {
-    const { project, charAId, charAActionId } = buildSourceProjectWithTwoCharacters();
+    const { project, charAId, charAActionId, charBId } = buildSourceProjectWithTwoCharacters();
     const source = project.characters[0]!;
     const shared = source.actions![0]!;
     if (!('kind' in shared)) throw new Error('Expected a layered action');
     const privateIds = [randomUUID(), randomUUID()];
+    const dependent = project.characters[1]!;
+    if (dependent.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const generated = dependent.actions![0]!;
+    const extraActionId = randomUUID();
+    const mapping = dependent.motionMappings![0]!;
     const sourceProject = ProjectSchema.parse({
       ...project,
       characters: [
@@ -475,7 +480,15 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
             })),
           ],
         },
-        project.characters[1],
+        {
+          ...dependent,
+          actions: [generated, { ...generated, id: extraActionId, name: 'Generated from private source' }],
+          motionMappings: [
+            { ...mapping, sourceActionId: privateIds[0]!, generatedActionId: extraActionId },
+            { ...mapping, sourceActionId: privateIds[1]!, generatedActionId: extraActionId },
+            mapping,
+          ],
+        },
       ],
     });
     const selections = [{ kind: 'character' as const, id: charAId }];
@@ -494,6 +507,30 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
     expect(target.importProvenance?.actionIdMap).toEqual({ [charAActionId]: target.actions![0]!.id });
     expect(buildProjectResourceImportPreview(sourceProject, imported, selections, false).reusableDefinitions)
       .toContainEqual(expect.objectContaining({ sourceId: charAId, targetId: target.id }));
+
+    const mixedSelections = [...selections, { kind: 'character' as const, id: charBId }];
+    const mixedClosure = collectProjectResourceClosure(sourceProject, mixedSelections);
+    const analysis = analyzeProjectResourceReuse({ sourceProject, targetProject: imported, closure: mixedClosure });
+    const choices = analysis.reusableDefinitions.map(({ kind, sourceId, targetId }) => ({ kind, sourceId, targetId }));
+    const reuse = resolveDefinitionReusePlan(analysis, choices, mixedClosure, imported);
+    expect(reuse.reusedCharacters.has(charAId)).toBe(true);
+    const scope = collectEffectiveImportScope(sourceProject, mixedSelections, mixedClosure, reuse.reusedAnimations, reuse.reusedCharacters);
+    const mixed = buildImportedProjectCandidate({
+      targetProject: imported, sourceProject, closure: mixedClosure,
+      plannedAssets: planFreshAssets(scope.assetsToTransfer), createId: randomUUID,
+      updatedAtIso: '2026-11-29T00:00:00.000Z', selections: mixedSelections,
+      reusedAnimations: reuse.reusedAnimations, reusedCharacters: reuse.reusedCharacters,
+    }).project;
+    const copied = mixed.characters[1]!;
+    if (copied.mode !== 'adaptive-parts') throw new Error('Expected the copied dependent Character');
+    expect(copied.actions).toHaveLength(2);
+    expect(copied.motionMappings).toMatchObject([{
+      sourceCharacterId: target.id,
+      sourceActionId: target.actions![0]!.id,
+      generatedActionId: copied.importProvenance?.actionIdMap?.[generated.id],
+    }]);
+    const repeat = analyzeProjectResourceReuse({ sourceProject, targetProject: mixed, closure: mixedClosure });
+    expect(repeat.reusableCharacterBySourceId.get(charBId)?.targetId).toBe(copied.id);
   });
 
   it('AC-1: identifies compatible unmodified character/animation on repeat import, supports explicit reuse without duplicates, and preserves copy option', () => {

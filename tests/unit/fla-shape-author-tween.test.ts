@@ -1,6 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   FlaGraphicDefinitionSchema,
+  buildProjectResourceImportPreview,
+  buildImportedProjectCandidate,
+  collectProjectResourceClosure,
+  migrateProject,
   LayerService,
   ProjectSchema,
   computeFlaShapeRegionBounds,
@@ -419,6 +424,51 @@ describe('native author Shape Tween (#1457 F02)', () => {
       command.type === 'M' || command.type === 'C' || command.type === 'Z')).toBe(true);
     expect(middleA.contours[0]!.commands.at(-1)!.type).toBe('Z');
     expect(Number.isFinite(middleA.bounds.width) && middleA.bounds.width > 0).toBe(true);
+  });
+
+  it('imports a tween with its fallback asset and declines reuse when only the tween changes', () => {
+    const fixture = buildTweenProject();
+    const { project, tweenId } = withAuthoredSecondPose(fixture);
+    const selections = [{ kind: 'animation' as const, id: GRAPHIC_ID }];
+    const closure = collectProjectResourceClosure(project, selections);
+    expect(closure.assets.map(({ id }) => id)).toEqual([IDS.assetChar]);
+    const { project: imported } = buildImportedProjectCandidate({
+      sourceProject: project,
+      targetProject: { ...buildProjectWithAnimation(), id: randomUUID() },
+      closure,
+      plannedAssets: closure.assets.map((sourceAsset) => ({
+        sourceAsset, targetId: randomUUID(), reused: false,
+        targetRelativePath: 'assets/tween-fallback.svg', sha256: sourceAsset.sha256,
+      })),
+      createId: randomUUID,
+      selections,
+      updatedAtIso: '2026-11-29T00:00:00.000Z',
+    });
+    const reopened = migrateProject(JSON.parse(JSON.stringify(imported)) as unknown);
+    const target = reopened.animations.find((entry) => entry.importProvenance?.sourceDefinitionId === GRAPHIC_ID)!;
+    const copied = FlaGraphicDefinitionSchema.parse(target);
+    const original = findDefinition(project);
+    expect(copied.structure?.shapeTweenTracks).toEqual(original.structure?.shapeTweenTracks);
+    const sample = (definition: FlaGraphicDefinition) => {
+      const visual = evaluateFlaGraphicVisual({ definition, frameOrdinal: 0, internalTimeMs: 500, mode: 'definition' });
+      return findNode(visual?.layers?.flatMap(({ nodes }) => nodes) ?? [], SHAPE_PATH)?.vectorVisual?.regions;
+    };
+    expect(sample(copied)).toBeDefined();
+    expect(sample(copied)).toEqual(sample(original));
+
+    const choices = [{ kind: 'animation' as const, sourceId: GRAPHIC_ID, targetId: copied.id }];
+    expect(buildProjectResourceImportPreview(project, reopened, selections, false, choices).reusedAnimationCount).toBe(1);
+    const changed = ProjectSchema.parse({
+      ...project,
+      animations: project.animations.map((entry) => entry.id !== GRAPHIC_ID ? entry : {
+        ...original,
+        structure: {
+          ...original.structure!,
+          shapeTweenTracks: original.structure!.shapeTweenTracks!.filter((track) => track.tweenId !== tweenId),
+        },
+      }),
+    });
+    expect(buildProjectResourceImportPreview(changed, reopened, selections, false, choices).reusedAnimationCount).toBe(0);
   });
 
   it('drives the same evaluated geometry through the Stage/Export visual-part path', () => {

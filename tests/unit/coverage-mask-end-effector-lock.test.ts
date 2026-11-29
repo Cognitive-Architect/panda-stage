@@ -1,8 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService,
   CharacterEndEffectorLockService,
   ProjectSchema,
+  ShotService,
+  buildImportedProjectCandidate,
+  collectProjectResourceClosure,
+  migrateProject,
   buildCoverageMaskClips,
   buildEditorStageRenderModel,
   evaluateShotAtTime,
@@ -11,7 +16,7 @@ import {
   type Project,
 } from '../../src/domain';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
-import { IDS } from './domain/testProject';
+import { buildProject, IDS } from './domain/testProject';
 import { buildBoneFixture, withBones, withClip } from '../helpers/boneTreeFixtures';
 
 /**
@@ -183,6 +188,44 @@ function clipEntriesOf(project: Project, evaluated: ReturnType<typeof evaluateSh
 }
 
 describe('coverage mask survives the end-effector lock re-evaluation (#1464 R1)', () => {
+  it('keeps mask and bone lock evaluation in local and cross-project template instances', () => {
+    const fixture = lockedFixture(60);
+    const service = new ShotService();
+    const project = service.saveShotTemplate(fixture.project, fixture.shotId, { name: 'Masked rig' });
+    const template = project.shotTemplates![0]!;
+    const instantiated = service.createShotFromTemplate(project, template.id);
+    const local = instantiated.shots.at(-1)!;
+
+    const selections = [{ kind: 'shot-template' as const, id: template.id }];
+    const closure = collectProjectResourceClosure(project, selections);
+    expect(closure.issues).toEqual([]);
+    const { project: imported } = buildImportedProjectCandidate({
+      sourceProject: project,
+      targetProject: { ...buildProject(), id: randomUUID() },
+      closure,
+      selections,
+      plannedAssets: closure.assets.map((sourceAsset, index) => ({
+        sourceAsset, targetId: randomUUID(), reused: false,
+        targetRelativePath: 'assets/masked-rig-' + index + '.png', sha256: sourceAsset.sha256,
+      })),
+      createId: randomUUID,
+      updatedAtIso: '2026-11-29T00:00:00.000Z',
+    });
+    const reopened = migrateProject(JSON.parse(JSON.stringify(imported)) as unknown);
+    const original = evaluatedAt(fixture, 1_000).layers.find(({ id }) => id === fixture.layerId)!;
+    for (const [owner, shot] of [[instantiated, local], [reopened, reopened.shots.at(-1)!]] as const) {
+      const evaluated = evaluateShotAtTime(shot, 1_000, owner);
+      const mask = evaluated.layers.find(({ coverageMask }) => coverageMask?.role === 'mask-layer')!;
+      const masked = evaluated.layers.find(({ coverageMask }) => coverageMask?.role === 'masked-target')!;
+      const rig = evaluated.layers.find(({ characterBonePose }) => characterBonePose?.length)!;
+      expect(mask.id).not.toBe(MASK_LAYER_ID);
+      expect(mask.coverageMask).toEqual({ role: 'mask-layer', targetLayerIds: [masked.id] });
+      expect(masked.coverageMask).toEqual({ role: 'masked-target', maskLayerId: mask.id });
+      expect(rig.characterBonePose).toEqual(original.characterBonePose);
+      expect(rig.endEffectorResiduals ?? []).toEqual([]);
+    }
+  });
+
   it('keeps the mask projection when a lock solves a moved pelvis', () => {
     const fixture = lockedFixture(60);
     const evaluated = evaluatedAt(fixture, 1_000);

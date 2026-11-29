@@ -11,6 +11,7 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   buildImportedProjectCandidate,
+  buildProjectResourceImportPreview,
   collectProjectResourceClosure,
   migrateProject,
   removeAdaptivePartFromDefinition,
@@ -264,7 +265,17 @@ describe('vector skin cascade and import remap', () => {
 
   it('remaps the skin Part across projects while keeping Character-local Bone ids', () => {
     const fixture = buildVectorSkinFixture();
-    const skinned = withVectorSkin(fixture);
+    const skinned = withVectorSkin({
+      ...fixture,
+      project: ProjectSchema.parse({
+        ...fixture.project,
+        assets: fixture.project.assets.map((asset, index) =>
+          asset.kind === 'image' && !asset.sha256
+            ? { ...asset, sha256: index.toString(16).padStart(64, '0') }
+            : asset,
+        ),
+      }),
+    });
     const closure = collectProjectResourceClosure(skinned.project, [{
       kind: 'character' as const,
       id: fixture.characterId,
@@ -296,6 +307,30 @@ describe('vector skin cascade and import remap', () => {
       VECTOR_SKIN_BONE_B_ID,
     ]);
     expect(() => ProjectSchema.parse(candidate.project)).not.toThrow();
+    const selections = [{ kind: 'character' as const, id: fixture.characterId }];
+    const choices = [
+      { kind: 'character' as const, sourceId: fixture.characterId, targetId: imported.id },
+      ...candidate.project.animations.flatMap((animation) => animation.importProvenance ? [{
+        kind: 'animation' as const,
+        sourceId: animation.importProvenance.sourceDefinitionId,
+        targetId: animation.id,
+      }] : []),
+    ];
+    const unchanged = buildProjectResourceImportPreview(skinned.project, candidate.project, selections, false, choices);
+    expect(unchanged.reusedCharacterCount, JSON.stringify(unchanged.reuseDiagnostics)).toBe(1);
+    const changed = ProjectSchema.parse({
+      ...skinned.project,
+      characters: skinned.project.characters.map((character) =>
+        character.id !== fixture.characterId || character.mode !== 'adaptive-parts' ? character : {
+          ...character,
+          bones: character.bones?.map((bone, index) => index === 0 ? {
+            ...bone, restLocal: { ...bone.restLocal, rotationDeg: bone.restLocal.rotationDeg + 1 },
+          } : bone),
+        }),
+    });
+    const preview = buildProjectResourceImportPreview(changed, candidate.project, selections, false, choices);
+    expect(preview.reusedCharacterCount).toBe(0);
+    expect(preview.characterCount).toBe(1);
   });
 });
 

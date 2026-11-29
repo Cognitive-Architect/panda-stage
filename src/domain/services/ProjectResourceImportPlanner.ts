@@ -25,6 +25,8 @@ import {
   analyzeProjectResourceReuse,
   resolveDefinitionReusePlan,
   resolveSharedActionForImport,
+  dedupeImportedMotionMappings,
+  type ImportedMotionMappingCandidate,
   type ProjectResourceReusableDefinition,
   type ProjectResourceReuseDiagnostic,
   type ProjectResourceReuseSelection,
@@ -1184,71 +1186,6 @@ function remapFlaGraphicStructure(
       })),
     })),
   };
-}
-
-interface ImportedMotionMappingCandidate {
-  readonly mapping: CharacterMotionMapping;
-  /** True when the authored source action was the shared action itself. */
-  readonly preferShared: boolean;
-  /** Authored (source-project) ids, used only for the deterministic tie-break. */
-  readonly sourceActionId: string;
-  readonly generatedActionId: string;
-}
-
-/**
- * #1470: after #1469 F2, every private copy aliases its shared origin, so two
- * formally distinct mappings can remap onto the same
- * `(sourceCharacterId, sourceActionId)` pair while the source project was
- * valid. The target schema allows one reusable mapping per source action, so
- * collapse the collision deterministically:
- * 1. a mapping authored against the shared origin wins,
- * 2. otherwise the smallest authored source action id wins (stable under any
- *    authored/incoming order),
- * 3. ties fall back to the smallest authored generated action id.
- * Collapsed-away mappings only lose their mapping row; their generated actions
- * stay independent and the private source actions are never promoted.
- */
-function dedupeImportedMotionMappings(
-  candidates: readonly ImportedMotionMappingCandidate[],
-): CharacterMotionMapping[] | undefined {
-  if (candidates.length === 0) return undefined;
-  const winners = new Map<string, ImportedMotionMappingCandidate>();
-  let hasConflict = false;
-  for (const candidate of candidates) {
-    const key = `${candidate.mapping.sourceCharacterId}\u0000${candidate.mapping.sourceActionId}`;
-    const current = winners.get(key);
-    if (!current) {
-      winners.set(key, candidate);
-      continue;
-    }
-    hasConflict = true;
-    if (candidate.preferShared !== current.preferShared) {
-      if (candidate.preferShared) winners.set(key, candidate);
-      continue;
-    }
-    if (compareMotionMappingCandidates(candidate, current) < 0) {
-      winners.set(key, candidate);
-    }
-  }
-  if (!hasConflict) return candidates.map((candidate) => candidate.mapping);
-  // A conflict makes the surviving rows a deterministic set, independent of the
-  // authored mapping order or of the order the batch was planned in.
-  return [...winners.entries()]
-    .sort(([leftKey], [rightKey]) => (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0))
-    .map(([, candidate]) => candidate.mapping);
-}
-
-function compareMotionMappingCandidates(
-  left: ImportedMotionMappingCandidate,
-  right: ImportedMotionMappingCandidate,
-): number {
-  if (left.sourceActionId !== right.sourceActionId) {
-    return left.sourceActionId < right.sourceActionId ? -1 : 1;
-  }
-  if (left.generatedActionId !== right.generatedActionId) {
-    return left.generatedActionId < right.generatedActionId ? -1 : 1;
-  }
-  return 0;
 }
 
 function remapCharacterActions(
