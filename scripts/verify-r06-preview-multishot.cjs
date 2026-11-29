@@ -119,30 +119,32 @@ async function run() {
   assert(start.startsWith('镜头 1 / 2'), 'the project range keeps the shot position: ' + start);
   assert(start.includes('0:06.00'), 'the project range covers both shots: ' + start);
 
-  await js(() => {
-    const play = document.querySelector('[data-testid="product-preview-play"]')
-      ?? document.querySelector('[data-testid="product-preview-play-pause"]');
-    play?.click();
-    return Boolean(play);
-  });
-  await delay(2500);
-  const playbackProbe = await js(() => ({
-    timecode: (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim(),
-    pauseVisible: Boolean(document.querySelector('[data-testid="product-preview-pause"]')),
-    playVisible: Boolean(document.querySelector('[data-testid="product-preview-play"]')),
-  }));
-  const crossed = playbackProbe.timecode;
-  console.log('R06 multishot playback probe:', JSON.stringify(playbackProbe));
+  const alreadyPlaying = await js(() => Boolean(document.querySelector('[data-testid="product-preview-pause"]')));
+  if (!alreadyPlaying) {
+    await js(() => {
+      document.querySelector('[data-testid="product-preview-play"]')?.click();
+      return true;
+    });
+  }
+  let crossedNow = '';
+  for (let index = 0; index < 40; index += 1) {
+    crossedNow = await timecode();
+    if (crossedNow.startsWith('镜头 2')) break;
+    await delay(500);
+  }
+  assert(crossedNow.startsWith('镜头 2 / 2'), 'whole-project playback advances into the second shot: ' + crossedNow);
+  assert(crossedNow.includes('0:06.00'), 'the project range keeps the full duration while crossing shots: ' + crossedNow);
+  const crossed = crossedNow;
   assert.deepEqual(await state(), before, 'previewing a multi-shot project does not write the project');
 
-  fs.writeFileSync(path.join(acceptance, 'preview-multishot.json'), JSON.stringify({ shots, shotRange, start, crossed, playbackProbe, before }, null, 2));
+  fs.writeFileSync(path.join(acceptance, 'preview-multishot.json'), JSON.stringify({ shots, shotRange, start, crossed, alreadyPlaying, before }, null, 2));
   fs.writeFileSync(path.join(acceptance, 'preview-multishot.png'), (await win.webContents.capturePage()).toPNG());
 
   await js(() => { document.querySelector('[data-testid="product-preview-close"]')?.click(); return true; });
   await waitFor(() => !document.querySelector('[data-testid="product-preview-overlay"]'), 'preview closed');
   assert.deepEqual(await state(), before, 'closing the multi-shot preview leaves the project untouched');
-  console.log('R06 multishot preview check:', JSON.stringify({ shots, shotRange, start, crossed, playbackProbe, before }));
-  console.log('R06-G two-shot preview reports both shots and the whole-project range without project writes');
+  console.log('R06 multishot preview check:', JSON.stringify({ shots, shotRange, start, crossed, alreadyPlaying, before }));
+  console.log('R06-G whole-project playback crosses into the second shot without project writes');
 }
 
 run().then(() => {
