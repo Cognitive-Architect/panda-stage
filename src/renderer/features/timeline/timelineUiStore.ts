@@ -5,6 +5,7 @@ import {
   resolveTimelineFrameTime,
 } from '../../../domain';
 import { shotStore } from '../../stores/shotStore';
+import type { FlaGraphicExposureSelection } from '../canvas/flaGraphicEditScope';
 import { clampTime, clampZoom, snapToFrame } from './timeGeometry';
 
 type Listener = () => void;
@@ -117,11 +118,42 @@ export function getTimelineHeightFromPointer(
 export interface FlaGraphicInternalTimelineContext {
   readonly layerId: string;
   readonly animationId: string;
+  /**
+   * Authoritative authored frame ordinal that owns the displayed content.
+   * This is the write target for transforms/structural edits; a held exposure
+   * cell resolves to the earlier authored keyframe it exposes.
+   */
   readonly frameOrdinal: number;
+  /**
+   * Played/exposure cell ordinal selected in the internal timeline. Kept
+   * separate from `frameOrdinal` so the author can select the 2nd+ played frame
+   * and still edit the real authored frame underneath it.
+   */
+  readonly exposureFrameOrdinal: number;
   readonly selectedNodePath: readonly string[] | null;
   readonly internalTimeMs: number;
   readonly fps: number;
   readonly timelineAuthoringActive: boolean;
+}
+
+/**
+ * Bridges the shared internal-timeline session to the authoritative edit-target
+ * resolver. Returns null when the session belongs to another layer, so an
+ * unrelated Graphic instance can never inherit a stale exposure selection.
+ */
+export function flaGraphicExposureSelectionFromContext(
+  context: FlaGraphicInternalTimelineContext | null | undefined,
+  layerId: string | null | undefined,
+): FlaGraphicExposureSelection | null {
+  if (!context || !layerId || context.layerId !== layerId) return null;
+  return {
+    animationId: context.animationId,
+    exposureFrameOrdinal: context.exposureFrameOrdinal,
+  };
+}
+
+function normalizeExposureFrameOrdinal(ordinal: number): number {
+  return Number.isFinite(ordinal) ? Math.max(0, Math.trunc(ordinal)) : 0;
 }
 
 export interface TimelineUiState {
@@ -229,10 +261,11 @@ export class TimelineUiStore {
     context:
       | (Omit<
           FlaGraphicInternalTimelineContext,
-          'internalTimeMs' | 'timelineAuthoringActive'
+          'internalTimeMs' | 'timelineAuthoringActive' | 'exposureFrameOrdinal'
         > & {
           readonly internalTimeMs?: number;
           readonly timelineAuthoringActive?: boolean;
+          readonly exposureFrameOrdinal?: number;
         })
       | null,
   ): void {
@@ -242,21 +275,26 @@ export class TimelineUiStore {
       return;
     }
     const prev = this.state.flaGraphicInternalContext;
+    const sameAnimation = Boolean(prev && prev.animationId === context.animationId);
     const internalTimeMs =
       context.internalTimeMs ??
-      (prev && prev.animationId === context.animationId
-        ? prev.internalTimeMs
-        : 0);
+      (sameAnimation ? prev!.internalTimeMs : 0);
     const timelineAuthoringActive =
       context.timelineAuthoringActive ??
-      (prev && prev.animationId === context.animationId
-        ? prev.timelineAuthoringActive
-        : false);
+      (sameAnimation ? prev!.timelineAuthoringActive : false);
+    // Selecting another exposure cell keeps the internal millisecond clock and
+    // the exposure selection distinct: only the authored frame ordinal follows
+    // the resolved target, while the played cell stays where the author put it.
+    const exposureFrameOrdinal = normalizeExposureFrameOrdinal(
+      context.exposureFrameOrdinal ??
+        (sameAnimation ? prev!.exposureFrameOrdinal : 0),
+    );
     if (
       prev &&
       prev.layerId === context.layerId &&
       prev.animationId === context.animationId &&
       prev.frameOrdinal === context.frameOrdinal &&
+      prev.exposureFrameOrdinal === exposureFrameOrdinal &&
       prev.internalTimeMs === internalTimeMs &&
       prev.fps === context.fps &&
       prev.timelineAuthoringActive === timelineAuthoringActive &&
@@ -270,10 +308,44 @@ export class TimelineUiStore {
         layerId: context.layerId,
         animationId: context.animationId,
         frameOrdinal: context.frameOrdinal,
+        exposureFrameOrdinal,
         selectedNodePath: context.selectedNodePath,
         internalTimeMs,
         fps: context.fps,
         timelineAuthoringActive,
+      },
+    });
+  }
+
+  /**
+   * Selects the played/exposure cell shown by the internal timeline. Does not
+   * change the authored frame ordinal, the internal millisecond clock, the
+   * Project snapshot, dirty state, or History.
+   *
+   * An exposure operation can also re-resolve the cell to a different authored
+   * frame (copy frame, blank keyframe, extend/shorten). Callers that already
+   * know the new authored ordinal pass it so the shared session never keeps a
+   * stale authored frame until another component re-resolves it (#1506 F1).
+   */
+  setFlaGraphicInternalExposureFrameOrdinal(
+    exposureFrameOrdinal: number,
+    authoredFrameOrdinal?: number,
+  ): void {
+    const current = this.state.flaGraphicInternalContext;
+    if (!current) return;
+    const normalized = normalizeExposureFrameOrdinal(exposureFrameOrdinal);
+    const nextAuthored =
+      authoredFrameOrdinal !== undefined && Number.isFinite(authoredFrameOrdinal)
+        ? Math.max(0, Math.trunc(authoredFrameOrdinal))
+        : current.frameOrdinal;
+    if (normalized === current.exposureFrameOrdinal && nextAuthored === current.frameOrdinal) {
+      return;
+    }
+    this.patch({
+      flaGraphicInternalContext: {
+        ...current,
+        exposureFrameOrdinal: normalized,
+        frameOrdinal: nextAuthored,
       },
     });
   }

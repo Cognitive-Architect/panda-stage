@@ -632,7 +632,7 @@ describe('Adaptive Parts templates resource protection (#1484 P2-05)', () => {
     ).toBe(false);
     expect(
       characterLayer.animationClip.tracks.some(
-        (track) => track.target.partId === partId,
+        (track) => track.target.kind === 'character-part' && track.target.partId === partId,
       ),
     ).toBe(false);
     const propLayer = template.snapshot.layers.find(

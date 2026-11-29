@@ -7,6 +7,7 @@ export type ShotTemplateDialogMode = 'save' | 'create';
 
 export interface ShotTemplateDialogProps {
   mode: ShotTemplateDialogMode;
+  hasPrivateActions?: boolean;
   shot: Shot | null;
   templates: readonly ShotTemplate[];
   onClose: () => void;
@@ -46,6 +47,7 @@ function templateSummary(template: ShotTemplate): string {
  */
 export function ShotTemplateDialog({
   mode,
+  hasPrivateActions,
   shot,
   templates,
   onClose,
@@ -154,6 +156,9 @@ export function ShotTemplateDialog({
           </button>
         ) : null}
 
+        {saving && hasPrivateActions ? (
+          <p role="status">模板会改用共享动作，实例专属的动作修改只保留在原镜头。</p>
+        ) : null}
         {saving ? (
           <>
             <p className="shot-template-dialog-hint">

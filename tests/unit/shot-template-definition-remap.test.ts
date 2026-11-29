@@ -320,7 +320,7 @@ describe('cross-project template definition remapping (#1484 P2-01/02/03)', () =
       kind: 'image',
       assetId: NEW.propAsset,
     });
-    expect(clipV1.tracks[0]!.target.partId).toBe(NEW.partA);
+    expect(clipV1.tracks[0]!.target).toMatchObject({ kind: 'character-part', partId: NEW.partA });
     expect(clipV1.tracks[0]!.keys[1]!.value).toBe(42);
 
     const animLayer = shot.layers.find((layer) => layer.name === 'Graphic')!;

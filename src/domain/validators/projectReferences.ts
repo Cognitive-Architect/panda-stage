@@ -1,11 +1,13 @@
 import type { z } from 'zod';
 import {
+  resolveFlaGraphicStructureFrame,
   resolveFlaGraphicSymbolChildren,
   type FlaGraphicStructureNode,
 } from '../models/flaGraphicStructure';
 import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
 import { isNarratorDialogue } from '../models/dialogue';
@@ -150,9 +152,9 @@ export function validateProjectReferences(
     };
 
     animation.frames.forEach((frame, frameIndex) => {
-      const structureFrame = structure?.frames.find(
-        (candidate) => candidate.ordinal === frame.ordinal,
-      );
+      const structureFrame = structure
+        ? resolveFlaGraphicStructureFrame(structure, frame.ordinal)?.frame
+        : undefined;
       if (structureFrame) {
         structureFrame.layers.forEach((layer, layerIndex) => {
           validateStructureNodes(layer.nodes, [
@@ -169,7 +171,7 @@ export function validateProjectReferences(
         return;
       }
 
-      const asset = assets.get(frame.assetId);
+      const asset = frame.assetId ? assets.get(frame.assetId) : undefined;
       if (!asset || asset.kind !== 'image') {
         addIssue(
           context,
@@ -906,8 +908,33 @@ export function validateProjectReferences(
           addIssue(context, [...path, 'layerId'], 'Character actions require a character layer.');
         } else {
           const owner = characters.get(layer.source.characterId);
-          if (!owner?.actions?.some((action) => action.id === event.actionId)) {
+          const action = owner?.actions?.find((candidate) => candidate.id === event.actionId);
+          if (!action) {
             addIssue(context, [...path, 'actionId'], 'Character action is not defined on the instance character.');
+          } else if (!('kind' in action)) {
+            // #1492: baked full-image actions keep their existing playback and
+            // do not support local source-time windows or rate changes.
+            if (
+              event.sourceStartMs !== undefined ||
+              event.sourceEndMs !== undefined ||
+              event.playbackRate !== undefined ||
+              event.loop !== undefined
+            ) {
+              addIssue(
+                context,
+                [...path, 'sourceStartMs'],
+                'Baked character actions do not support local source-time edits.',
+              );
+            }
+          } else {
+            const resolved = resolveCharacterActionSourceMapping(event, action);
+            if (!resolved.supported) {
+              addIssue(
+                context,
+                [...path, 'sourceStartMs'],
+                `Invalid character action source window: ${resolved.reason}`,
+              );
+            }
           }
         }
         const overlap = shot.timelineEvents.find((candidate, candidateIndex) =>

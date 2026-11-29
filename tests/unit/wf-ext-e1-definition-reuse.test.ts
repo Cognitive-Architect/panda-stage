@@ -7,6 +7,8 @@ import {
   collectEffectiveImportScope,
   collectProjectResourceClosure,
   planMappedCharacterMotion,
+  migrateProject,
+  evaluateFlaGraphicVisual,
   PROJECT_FPS,
   PROJECT_HEIGHT,
   PROJECT_SCHEMA_VERSION,
@@ -368,6 +370,169 @@ function buildSourceProjectWithTwoCharacters(): {
 }
 
 describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (#1441)', () => {
+  it('migrates, imports and reuses native Graphic exposures without placeholder media', () => {
+    const { project, graphicId, bitmapAssetId } = buildSourceProjectWithTwoCharacters();
+    const source = project.animations[0] as FlaGraphicDefinition;
+    const bitmap = project.assets.find(({ id }) => id === bitmapAssetId)!;
+    const frameDuration = source.frames[0]!.durationMs;
+    const native: FlaGraphicDefinition = {
+      ...source,
+      durationMs: 3 * frameDuration,
+      source: {
+        origin: 'native',
+        targetKind: 'graphic-symbol',
+        targetName: 'Native',
+        startFrameIndex: 0,
+        endFrameIndex: 2,
+        sourceFps: source.source.sourceFps,
+        canvas: source.source.canvas,
+        anchor: source.source.anchor,
+        documentCanvas: source.source.documentCanvas,
+      },
+      frames: [0, 1, 2].map((ordinal) => ({
+        ...source.frames[0]!,
+        ordinal,
+        sourceFrameIndex: ordinal,
+        assetId: undefined,
+        sha256: undefined,
+        startMs: ordinal * frameDuration,
+      })),
+      structure: {
+        version: 1,
+        frames: [
+          source.structure!.frames[0]!,
+          { ordinal: 1, layers: [{ name: 'Empty exposure', nodes: [] }] },
+          { ordinal: 2, layers: [], holdFromOrdinal: 0 },
+        ],
+        nodeIdentityAliases: { 'frame:0': { 'node-body': 'body-alias' } },
+      },
+    };
+    const sourceProject = migrateProject({
+      ...project,
+      schemaVersion: 47,
+      animations: [native],
+      assets: [bitmap],
+      characters: [],
+      voiceProfiles: [],
+    });
+    const selections = [{ kind: 'animation' as const, id: graphicId }];
+    const closure = collectProjectResourceClosure(sourceProject, selections);
+    expect(closure.assets.map(({ id }) => id)).toEqual([bitmapAssetId]);
+
+    const { project: imported } = buildImportedProjectCandidate({
+      targetProject: makeBaseProject(),
+      sourceProject,
+      closure,
+      plannedAssets: planFreshAssets(closure.assets),
+      createId: randomUUID,
+      updatedAtIso: '2026-11-29T00:00:00.000Z',
+      selections,
+    });
+    const reopened = migrateProject(JSON.parse(JSON.stringify(imported)) as unknown);
+    const actual = reopened.animations[0] as FlaGraphicDefinition;
+    expect(reopened.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+    expect(actual.importProvenance?.sourceDefinitionId).toBe(graphicId);
+    expect(actual.frames.every((frame) => frame.assetId === undefined)).toBe(true);
+    expect(evaluateFlaGraphicVisual({ definition: actual, frameOrdinal: 2, mode: 'definition' })?.layers)
+      .toEqual(evaluateFlaGraphicVisual({ definition: actual, frameOrdinal: 0, mode: 'definition' })?.layers);
+    const choices = [{ kind: 'animation' as const, sourceId: graphicId, targetId: actual.id }];
+    expect(buildProjectResourceImportPreview(sourceProject, reopened, selections, false, choices).reusedAnimationCount)
+      .toBe(1);
+
+    const changedSources = [
+      { ...native.structure!, frames: [
+        ...native.structure!.frames.slice(0, 2),
+        { ordinal: 2, layers: [], holdFromOrdinal: 1 },
+      ] },
+      { ...native.structure!, nodeIdentityAliases: { 'frame:0': { 'node-body': 'renamed-alias' } } },
+    ];
+    for (const structure of changedSources) {
+      const changed = ProjectSchema.parse({ ...sourceProject, animations: [{ ...native, structure }] });
+      const preview = buildProjectResourceImportPreview(changed, reopened, selections, false, choices);
+      expect(preview.reusedAnimationCount).toBe(0);
+      expect(preview.animationCount).toBe(1);
+      expect(preview.reuseDiagnostics).toEqual(expect.arrayContaining([
+        expect.objectContaining({ sourceId: graphicId, code: 'SOURCE_OR_DEPENDENCY_CHANGED' }),
+      ]));
+    }
+  });
+
+  it('writes a one-to-one shared action map when two private copies have the same origin', () => {
+    const { project, charAId, charAActionId, charBId } = buildSourceProjectWithTwoCharacters();
+    const source = project.characters[0]!;
+    const shared = source.actions![0]!;
+    if (!('kind' in shared)) throw new Error('Expected a layered action');
+    const privateIds = [randomUUID(), randomUUID()];
+    const dependent = project.characters[1]!;
+    if (dependent.mode !== 'adaptive-parts') throw new Error('Expected an adaptive character');
+    const generated = dependent.actions![0]!;
+    const extraActionId = randomUUID();
+    const mapping = dependent.motionMappings![0]!;
+    const sourceProject = ProjectSchema.parse({
+      ...project,
+      characters: [
+        {
+          ...source,
+          actions: [
+            shared,
+            ...privateIds.map((id, index) => ({
+              ...shared, id, name: 'Private ' + index, originActionId: shared.id, instanceScope: { layerId: randomUUID() },
+            })),
+          ],
+        },
+        {
+          ...dependent,
+          actions: [generated, { ...generated, id: extraActionId, name: 'Generated from private source' }],
+          motionMappings: [
+            { ...mapping, sourceActionId: privateIds[0]!, generatedActionId: extraActionId },
+            { ...mapping, sourceActionId: privateIds[1]!, generatedActionId: extraActionId },
+            mapping,
+          ],
+        },
+      ],
+    });
+    const selections = [{ kind: 'character' as const, id: charAId }];
+    const closure = collectProjectResourceClosure(sourceProject, selections);
+    const { project: imported } = buildImportedProjectCandidate({
+      targetProject: makeBaseProject(),
+      sourceProject,
+      closure,
+      plannedAssets: planFreshAssets(closure.assets),
+      createId: randomUUID,
+      updatedAtIso: '2026-11-29T00:00:00.000Z',
+      selections,
+    });
+    const target = imported.characters[0]!;
+    expect(target.actions).toHaveLength(1);
+    expect(target.importProvenance?.actionIdMap).toEqual({ [charAActionId]: target.actions![0]!.id });
+    expect(buildProjectResourceImportPreview(sourceProject, imported, selections, false).reusableDefinitions)
+      .toContainEqual(expect.objectContaining({ sourceId: charAId, targetId: target.id }));
+
+    const mixedSelections = [...selections, { kind: 'character' as const, id: charBId }];
+    const mixedClosure = collectProjectResourceClosure(sourceProject, mixedSelections);
+    const analysis = analyzeProjectResourceReuse({ sourceProject, targetProject: imported, closure: mixedClosure });
+    const choices = analysis.reusableDefinitions.map(({ kind, sourceId, targetId }) => ({ kind, sourceId, targetId }));
+    const reuse = resolveDefinitionReusePlan(analysis, choices, mixedClosure, imported);
+    expect(reuse.reusedCharacters.has(charAId)).toBe(true);
+    const scope = collectEffectiveImportScope(sourceProject, mixedSelections, mixedClosure, reuse.reusedAnimations, reuse.reusedCharacters);
+    const mixed = buildImportedProjectCandidate({
+      targetProject: imported, sourceProject, closure: mixedClosure,
+      plannedAssets: planFreshAssets(scope.assetsToTransfer), createId: randomUUID,
+      updatedAtIso: '2026-11-29T00:00:00.000Z', selections: mixedSelections,
+      reusedAnimations: reuse.reusedAnimations, reusedCharacters: reuse.reusedCharacters,
+    }).project;
+    const copied = mixed.characters[1]!;
+    if (copied.mode !== 'adaptive-parts') throw new Error('Expected the copied dependent Character');
+    expect(copied.actions).toHaveLength(2);
+    expect(copied.motionMappings).toMatchObject([{
+      sourceCharacterId: target.id,
+      sourceActionId: target.actions![0]!.id,
+      generatedActionId: copied.importProvenance?.actionIdMap?.[generated.id],
+    }]);
+    const repeat = analyzeProjectResourceReuse({ sourceProject, targetProject: mixed, closure: mixedClosure });
+    expect(repeat.reusableCharacterBySourceId.get(charBId)?.targetId).toBe(copied.id);
+  });
+
   it('AC-1: identifies compatible unmodified character/animation on repeat import, supports explicit reuse without duplicates, and preserves copy option', () => {
     const src = buildSourceProjectWithTwoCharacters();
     const emptyTarget = makeBaseProject();

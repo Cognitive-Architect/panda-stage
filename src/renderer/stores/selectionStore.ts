@@ -2,7 +2,7 @@ import {
   EditorProjectStore,
   editorProjectStore,
 } from './EditorProjectStore';
-import type { FlaShapeVertexTarget, Shot } from '../../domain';
+import { resolveCharacterBoneTree, type FlaShapeVertexTarget, type Shot } from '../../domain';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
 import type { FlaGraphicEditScopeState } from '../features/canvas/flaGraphicEditScope';
 import {
@@ -21,11 +21,24 @@ interface SelectionContext {
 
 export class LayerSelectionStore {
   private selectedCharacterNodeId: CharacterNodeId | null = null;
+  /** Selected Bone for direct Canvas posing; session-only, never Project data. */
+  private selectedBoneId: string | null = null;
   readonly getSelectedCharacterNodeId = (): CharacterNodeId | null => this.selectedCharacterNodeId;
+  readonly getSelectedBoneId = (): string | null => this.selectedBoneId;
   readonly selectCharacterNode = (nodeId: CharacterNodeId | null): void => {
     if (nodeId && !this.characterNodeExists(nodeId)) throw new Error('找不到当前角色部件。');
-    if (nodeId === this.selectedCharacterNodeId) return;
+    if (nodeId === this.selectedCharacterNodeId && this.selectedBoneId === null) return;
     this.selectedCharacterNodeId = nodeId;
+    // Selecting a Character node leaves direct Bone posing.
+    this.selectedBoneId = null;
+    for (const listener of this.listeners) listener();
+  };
+  readonly selectBone = (boneId: string | null): void => {
+    if (boneId === this.selectedBoneId) return;
+    if (boneId !== null && !this.characterBoneExists(boneId)) {
+      throw new Error('找不到当前角色骨骼。');
+    }
+    this.selectedBoneId = boneId;
     for (const listener of this.listeners) listener();
   };
   readonly getSelectedCharacterPartId = (): string | null =>
@@ -37,6 +50,7 @@ export class LayerSelectionStore {
   private selectedStructuredRegionRef: string | null = null;
   private flaShapeVertexEditActive = false;
   private selectedFlaShapeVertex: FlaShapeVertexTarget | null = null;
+  private flaShapeTweenHintEditActive = false;
   private selectedLayerId: string | null = null;
   private batchLayerIds: readonly string[] = [];
   private batchContext: SelectionContext | null = null;
@@ -88,10 +102,14 @@ export class LayerSelectionStore {
   readonly getSelectedStructuredRegionRef = (): string | null => this.selectedStructuredRegionRef;
   readonly isFlaShapeVertexEditActive = (): boolean => this.flaShapeVertexEditActive;
   readonly getSelectedFlaShapeVertex = (): FlaShapeVertexTarget | null => this.selectedFlaShapeVertex;
+  readonly isFlaShapeTweenHintEditActive = (): boolean => this.flaShapeTweenHintEditActive;
 
   readonly setStructuredEditScope = (scope: FlaGraphicEditScopeState | null): void => {
     if (this.structuredEditScope === scope) return;
     this.structuredEditScope = scope;
+    if (!scope || scope.editMode !== 'definition') {
+      this.flaShapeTweenHintEditActive = false;
+    }
     for (const listener of this.listeners) listener();
   };
 
@@ -114,6 +132,7 @@ export class LayerSelectionStore {
     this.selectedStructuredRegionRef = regionRef;
     this.selectedFlaShapeVertex = null;
     if (!path) this.flaShapeVertexEditActive = false;
+    if (!path) this.flaShapeTweenHintEditActive = false;
     for (const listener of this.listeners) listener();
   };
 
@@ -128,6 +147,24 @@ export class LayerSelectionStore {
     if (this.flaShapeVertexEditActive === active) return;
     this.flaShapeVertexEditActive = active;
     if (!active) this.selectedFlaShapeVertex = null;
+    // Vertex dragging and hint dragging share the same overlay space; only one
+    // direct-authoring mode may be active at a time.
+    if (active) this.flaShapeTweenHintEditActive = false;
+    for (const listener of this.listeners) listener();
+  };
+
+  /**
+   * Canvas Shape Tween hint authoring mode (#1489). Transient session state: no
+   * project revision, no history entry, and nothing is written until a gesture
+   * completes.
+   */
+  readonly setFlaShapeTweenHintEditActive = (active: boolean): void => {
+    if (this.flaShapeTweenHintEditActive === active) return;
+    this.flaShapeTweenHintEditActive = active;
+    if (active) {
+      this.flaShapeVertexEditActive = false;
+      this.selectedFlaShapeVertex = null;
+    }
     for (const listener of this.listeners) listener();
   };
 
@@ -199,6 +236,19 @@ export class LayerSelectionStore {
     return Boolean(project && resolveCharacterView(project, layer)?.nodes.some((node) => node.id === nodeId));
   }
 
+  private characterBoneExists(boneId: string): boolean {
+    const project = this.editorStore.getSnapshot()?.project;
+    const layer = this.currentShotValue()?.layers.find((entry) => entry.id === this.selectedLayerId);
+    if (!project || layer?.source.kind !== 'character') return false;
+    const characterId = layer.source.characterId;
+    const character = project.characters.find(
+      (candidate) => candidate.id === characterId,
+    );
+    if (character?.mode !== 'adaptive-parts') return false;
+    const tree = resolveCharacterBoneTree(character);
+    return tree.ok && tree.byId.has(boneId);
+  }
+
   private currentContext(): (SelectionContext & { shot: Shot }) | null {
     const snapshot = this.editorStore.getSnapshot();
     const shotId = this.currentShot.getCurrentShotId();
@@ -243,15 +293,22 @@ export class LayerSelectionStore {
       this.setSelectedLayerId(null, null);
     } else if (context.projectInstanceId !== this.selectedContext.projectInstanceId) {
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
+      this.selectedBoneId = null;
       this.selectedContext = context;
       this.structuredEditScope = null;
       this.selectedStructuredNodePath = null;
       this.selectedStructuredRegionRef = null;
       this.flaShapeVertexEditActive = false;
+      this.flaShapeTweenHintEditActive = false;
       this.selectedFlaShapeVertex = null;
       for (const listener of this.listeners) listener();
-    } else if (this.selectedCharacterNodeId && !this.characterNodeExists(this.selectedCharacterNodeId)) {
+    } else if (
+      this.selectedCharacterNodeId &&
+      !this.characterNodeExists(this.selectedCharacterNodeId)
+    ) {
       this.selectCharacterNode(this.characterNodeExists('root') ? 'root' : null);
+    } else if (this.selectedBoneId && !this.characterBoneExists(this.selectedBoneId)) {
+      this.selectBone(null);
     }
   }
 
@@ -262,11 +319,13 @@ export class LayerSelectionStore {
     if (layerId === this.selectedLayerId) return;
     this.selectedLayerId = layerId;
     this.selectedCharacterNodeId = layerId && this.characterNodeExists('root') ? 'root' : null;
+    this.selectedBoneId = null;
     this.selectedContext = context;
     this.structuredEditScope = null;
     this.selectedStructuredNodePath = null;
     this.selectedStructuredRegionRef = null;
     this.flaShapeVertexEditActive = false;
+    this.flaShapeTweenHintEditActive = false;
     this.selectedFlaShapeVertex = null;
     for (const listener of this.listeners) listener();
   }

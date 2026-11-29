@@ -1,0 +1,160 @@
+.character-bone-pose,
+.character-bone-pose svg {
+  position: absolute;
+  inset: 0;
+}
+
+.character-bone-pose {
+  z-index: 2;
+  pointer-events: none;
+}
+
+.character-bone-pose line {
+  stroke: var(--ui-color-selected-border);
+  stroke-width: 2px;
+  opacity: 0.85;
+}
+
+.character-bone-joint,
+.character-bone-translate {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.character-bone-joint {
+  width: 44px;
+  height: 44px;
+}
+
+.character-bone-joint::before {
+  content: '';
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--ui-color-selected-border);
+  border-radius: 50%;
+  background: var(--ui-color-surface-overlay);
+  box-shadow: 0 0 0 1px var(--ui-color-surface-app);
+}
+
+.character-bone-joint[data-selected='true']::before {
+  width: 15px;
+  height: 15px;
+  background: var(--ui-color-selected-border);
+}
+
+.character-bone-translate {
+  width: 26px;
+  height: 26px;
+}
+
+.character-bone-translate::before {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--ui-color-selected-border);
+  background: var(--ui-color-surface-overlay);
+}
+
+.character-bone-translate[data-selected='true']::before {
+  background: var(--ui-color-selected-border);
+}
+
+.character-bone-joint:active,
+.character-bone-translate:active {
+  cursor: grabbing;
+}
+
+/* #1491 end-effector feedback: light, non-blocking markers over the Canvas. */
+.character-end-effector-target-ring {
+  fill: none;
+  stroke: var(--ui-color-text-secondary);
+  stroke-dasharray: 3 3;
+  stroke-width: 1.5px;
+  opacity: 0.9;
+}
+
+.character-end-effector-target-cross {
+  stroke: var(--ui-color-text-secondary);
+  stroke-width: 1.5px;
+  opacity: 0.9;
+}
+
+.character-end-effector-actual {
+  fill: var(--ui-color-selected-border);
+  stroke: var(--ui-color-surface-app);
+  stroke-width: 1px;
+}
+
+.character-end-effector-gap {
+  stroke: var(--ui-color-action-warning);
+  stroke-dasharray: 2 3;
+  stroke-width: 1.5px;
+}
+
+.character-bone-end-effector-label-anchor {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.character-bone-end-effector-residual {
+  position: absolute;
+  bottom: 7px;
+  left: 50%;
+  padding: 1px 5px;
+  transform: translateX(-50%);
+  border: 1px solid var(--ui-color-action-warning);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-overlay);
+  color: var(--ui-color-text-primary);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.character-bone-end-effector-residual[data-reason='shared-ancestor'],
+.character-bone-end-effector-residual[data-reason='invalid-chain'],
+.character-bone-end-effector-residual[data-reason='invalid-target'] {
+  border-color: var(--ui-color-separator);
+  color: var(--ui-color-text-secondary);
+}
+
+.character-bone-end-effector-toggle {
+  position: absolute;
+  display: grid;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--ui-color-separator);
+  border-radius: 50%;
+  background: var(--ui-color-surface-overlay);
+  color: var(--ui-color-text-secondary);
+  cursor: pointer;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.character-bone-end-effector-toggle[data-locked='true'] {
+  border-color: var(--ui-color-selected-border);
+  background: var(--ui-color-selected-surface);
+  color: var(--ui-color-selected-border);
+}
+
+.character-bone-end-effector-toggle:hover {
+  filter: brightness(1.2);
+}
+
+.character-bone-end-effector-toggle:focus-visible {
+  outline: 2px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}

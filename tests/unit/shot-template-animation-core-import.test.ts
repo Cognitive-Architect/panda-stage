@@ -252,7 +252,7 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
       expect(partIds.has(basis.target.partId)).toBe(true);
     }
     for (const track of characterClip.tracks) {
-      expect(partIds.has(track.target.partId)).toBe(true);
+      expect(track.target.kind === 'character-part' && partIds.has(track.target.partId)).toBe(true);
       expect(track.keys[1]?.value).toBe(30);
     }
     const candidatePropId = shot.layers.find(

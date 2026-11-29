@@ -8,14 +8,18 @@ import {
   Image as KonvaImage,
   Rect,
   Shape,
+  Text,
 } from 'react-konva';
 import type {
   EvaluatedFlaGraphicNode,
+  FlaEditableShapeRegion,
   FlaGraphicDefinition,
   FlaGraphicShapeOverrides,
   FlaGraphicStructureFrame,
   FlaGraphicStructureNode,
   FlaGraphicInstanceTransformOverrides,
+  FlaShapeTweenHintLocation,
+  FlaShapeTweenTrack,
   FlaShapeVertexTarget,
   ImageAsset,
 } from '../../../domain';
@@ -52,12 +56,210 @@ import {
   extractFlaSvgTextForAsset,
   parseFlaSvgShapeHitGeometry,
 } from './flaSvgShapeHit';
+import {
+  listRenderedFlaShapeTweenHintAnchors,
+  pickFlaShapeTweenHintAnchor,
+  resolveFlaShapeTweenHintMarkers,
+  resolveFlaShapeTweenHintTolerance,
+  sampleFlaShapeTweenHintPoint,
+  snapFlaShapeTweenHintLocation,
+  type FlaShapeTweenHintDraft,
+  type FlaShapeTweenHintSide,
+} from './flaShapeTweenHintAuthoring';
 
 interface Bounds {
   readonly x: number;
   readonly y: number;
   readonly width: number;
   readonly height: number;
+}
+
+/**
+ * The Konva node surface one live normal-node transform gesture depends on
+ * (#1507 G4). Cancellation must stop the real drag and restore the authored
+ * matrix without requiring a real canvas in tests.
+ */
+interface FlaStructureTransformNode {
+  x(): number;
+  y(): number;
+  rotation(): number;
+  scaleX(): number;
+  scaleY(): number;
+  skewX(): number;
+  skewY(): number;
+  setAttrs(attrs: Record<string, number>): unknown;
+  getLayer(): { batchDraw(): void } | null;
+  isDragging?(): boolean;
+  stopDrag?(): unknown;
+}
+
+interface ActiveNodeTransformGesture {
+  readonly kind: 'drag' | 'transform';
+  readonly node: FlaStructureTransformNode;
+  readonly path: readonly string[];
+  readonly attrs: Readonly<Record<string, number>>;
+  readonly gestureId: number | null;
+  /** Clears Canvas ownership before the real Konva gesture is stopped. */
+  readonly onCancel: (() => void) | undefined;
+  cleanup(): void;
+}
+
+interface FlaStructureNodeTransformGestureState {
+  active: ActiveNodeTransformGesture | null;
+  cancelled: {
+    readonly node: FlaStructureTransformNode;
+    readonly attrs: Readonly<Record<string, number>>;
+  } | null;
+}
+
+/**
+ * Live normal-node transform gesture state (#1507 G4), keyed by one stable
+ * editor-owned object. It deliberately lives outside the component: the
+ * projection is also called as a pure function by contract tests, so it cannot
+ * depend on React hooks. Native listeners exist only while a gesture is live;
+ * the owning Canvas disposes the state on unmount.
+ */
+const nodeTransformGestureStates = new WeakMap<
+  object,
+  FlaStructureNodeTransformGestureState
+>();
+
+function nodeTransformGestureStateFor(
+  key: object | undefined,
+): FlaStructureNodeTransformGestureState | null {
+  if (!key) return null;
+  let state = nodeTransformGestureStates.get(key);
+  if (!state) {
+    state = { active: null, cancelled: null };
+    nodeTransformGestureStates.set(key, state);
+  }
+  return state;
+}
+
+/** Stops the real Konva drag and restores the authored matrix. */
+function stopNodeTransformGesture(
+  state: FlaStructureNodeTransformGestureState,
+  gesture: ActiveNodeTransformGesture,
+): void {
+  try {
+    if (gesture.kind === 'drag' && gesture.node.isDragging?.()) {
+      gesture.node.stopDrag?.();
+    }
+  } catch {
+    // A destroyed node has no drag state left to stop.
+  }
+  try {
+    gesture.node.setAttrs({ ...gesture.attrs });
+    gesture.node.getLayer()?.batchDraw();
+  } catch {
+    // Detached node: React renders the authored transform instead.
+  }
+  state.cancelled = { node: gesture.node, attrs: { ...gesture.attrs } };
+}
+
+/**
+ * Full gesture cancellation: the Canvas ownership is cleared FIRST, then the
+ * real Konva drag/transform is stopped and the authored matrix restored. The
+ * synchronous dragend/transformend emitted by the stop therefore cannot commit.
+ */
+function cancelNodeTransformGesture(
+  state: FlaStructureNodeTransformGestureState,
+): void {
+  const gesture = state.active;
+  if (!gesture) return;
+  state.active = null;
+  gesture.cleanup();
+  // Mark the gesture cancelled before the stop so any synchronous end event
+  // restores instead of committing.
+  state.cancelled = { node: gesture.node, attrs: { ...gesture.attrs } };
+  gesture.onCancel?.();
+  stopNodeTransformGesture(state, gesture);
+}
+
+/**
+ * Canvas-side cancellation (#1507 G4): the Canvas already cleared its ownership,
+ * so the real Konva transform/drag is stopped and the authored matrix restored.
+ * `stopRealTransform` stops the owner-provided Konva Transformer (the projection
+ * does not own it); the marker is set before stopping so the synchronous
+ * `transformend` restores and never commits.
+ */
+export function abortFlaStructureNodeTransformGesture(
+  key: object,
+  stopRealTransform?: () => void,
+): void {
+  const state = nodeTransformGestureStates.get(key);
+  if (!state) return;
+  const gesture = state.active;
+  if (!gesture) return;
+  state.active = null;
+  gesture.cleanup();
+  state.cancelled = { node: gesture.node, attrs: { ...gesture.attrs } };
+  try {
+    stopRealTransform?.();
+  } catch {
+    // A detached transformer has nothing left to stop.
+  }
+  stopNodeTransformGesture(state, gesture);
+}
+
+/** Removes the native cancel listeners of an unmounting editor instance. */
+export function disposeFlaStructureNodeTransformGesture(key: object): void {
+  const state = nodeTransformGestureStates.get(key);
+  if (!state) return;
+  const gesture = state.active;
+  state.active = null;
+  gesture?.cleanup();
+  nodeTransformGestureStates.delete(key);
+}
+
+/** Restores the authored matrix for a late move/end of a cancelled gesture. */
+function restoreCancelledNodeTransform(
+  state: FlaStructureNodeTransformGestureState | null,
+  event: Konva.KonvaEventObject<Event>,
+): boolean {
+  const cancelled = state?.cancelled;
+  if (!cancelled || cancelled.node !== (event.target as unknown)) return false;
+  try {
+    cancelled.node.setAttrs({ ...cancelled.attrs });
+    cancelled.node.getLayer()?.batchDraw();
+  } catch {
+    // Detached node: nothing to restore visually.
+  }
+  return true;
+}
+
+/**
+ * Node attribute holding one live Shape Tween hint marker drag session. Kept on
+ * the actual Konva node so it survives React re-renders of the projection while
+ * the same marker is dragged (#1506 F4).
+ */
+const FLA_SHAPE_TWEEN_HINT_DRAG_ATTR = 'flaShapeTweenHintDragSession';
+
+interface FlaShapeTweenHintDragAttr {
+  readonly gestureId: number;
+  readonly hintId: string;
+  readonly pose: FlaShapeTweenHintSide;
+  readonly identity: string | null;
+  readonly markerX: number;
+  readonly markerY: number;
+}
+
+/** Removes the native `pointercancel`/`touchcancel` listeners of one active drag. */
+const hintDragCancelCleanups = new WeakMap<object, () => void>();
+
+/**
+ * The Konva marker-node surface this overlay relies on. Typed explicitly so
+ * both drag handlers share one shape (Konva's event target is a Node|Stage
+ * union whose generic `getAttr` signatures are not callable together).
+ */
+interface FlaShapeTweenHintMarkerNode {
+  getAttr(name: string): unknown;
+  setAttr(name: string, value: unknown): unknown;
+  position(point: { readonly x: number; readonly y: number }): unknown;
+  getAbsoluteScale(): { readonly x: number; readonly y: number };
+  getLayer(): { batchDraw(): void } | null;
+  x(): number;
+  y(): number;
 }
 
 const identityMatrix: AffineMatrix2D = {
@@ -152,6 +354,49 @@ export interface FlaGraphicStructureProjectionProps {
   readonly selectedRegionRef?: string | null;
   readonly vertexEditActive?: boolean;
   readonly selectedVertexTarget?: FlaShapeVertexTarget | null;
+  /**
+   * Active direct Shape Tween hint authoring session (#1489). The track pose
+   * region is the authored endpoint geometry; the overlay is only mounted for
+   * the selected shape node while an endpoint pose is directly editable.
+   */
+  readonly shapeTweenHintEdit?: {
+    readonly track: FlaShapeTweenTrack;
+    readonly pose: FlaShapeTweenHintSide;
+    readonly region: FlaEditableShapeRegion;
+    readonly nodePath: readonly string[];
+  } | null;
+  /** Transient one-sided hint selection; never persisted until both sides exist. */
+  readonly shapeTweenHintDraft?: FlaShapeTweenHintDraft | null;
+  /**
+   * Stable identity of the current hint-authoring candidate (tween, endpoint,
+   * authored frame, internal time, node). Marker drags pin it at drag start so a
+   * frame/endpoint/tween switch restores the marker instead of writing (#1506 F4).
+   */
+  readonly shapeTweenHintGestureIdentity?: string | null;
+  readonly onPickShapeTweenHint?: (
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ) => void;
+  /**
+   * Owns the gesture at real `dragStart`; returns the per-gesture id echoed to
+   * the cancel/move callbacks, or null when the gesture must not start.
+   */
+  readonly onStartShapeTweenHintGesture?: (
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+  ) => number | null;
+  /** `pointercancel`/`touchcancel` or a stale gesture: drop ownership and restore the marker. */
+  readonly onCancelShapeTweenHintGesture?: (gestureId?: number) => void;
+  /**
+   * Returns false when the gesture was rejected; the overlay reverts the marker.
+   * The per-gesture id lets the Canvas reject a late end from an older gesture.
+   */
+  readonly onMoveShapeTweenHint?: (
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+    gestureId?: number,
+  ) => boolean;
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
   readonly instanceShapeOverrides?: FlaGraphicShapeOverrides;
   readonly instanceTextOverrides?: FlaGraphicInstanceTextOverrides;
@@ -172,8 +417,37 @@ export interface FlaGraphicStructureProjectionProps {
     y: number,
   ) => void;
   readonly onEnter: (path: readonly string[]) => void;
-  readonly onTransformPreview: (path: readonly string[], matrix: AffineMatrix2D) => void;
-  readonly onCommitTransform: (path: readonly string[], matrix: AffineMatrix2D) => void;
+  /**
+   * Fired once when a real transform gesture starts (`dragstart`/
+   * `transformstart`). The Canvas pins the gesture ownership at this point; a
+   * later preview must never create/retarget ownership by itself (#1506 F2).
+   * Returns the per-gesture id echoed to cancel/preview/commit, or null when the
+   * gesture must not start (#1507 G4).
+   */
+  readonly onTransformStart?: (path: readonly string[]) => number | null;
+  /**
+   * Stable editor-owned object keying the live gesture cancellation state for
+   * this projection instance (#1507 G4). The owning Canvas aborts/disposes the
+   * state when the pinned context changes or the editor unmounts. Omitted in
+   * pure-function contract renders (no live gesture state).
+   */
+  readonly gestureStateKey?: object;
+  /**
+   * Called before the projection stops the real Konva gesture. The Canvas clears
+   * its gesture ownership synchronously here so the `dragend`/`transformend`
+   * emitted by `stopDrag`/`stopTransform` can never commit (#1507 G4).
+   */
+  readonly onCancelTransform?: (path: readonly string[], gestureId?: number) => void;
+  readonly onTransformPreview: (
+    path: readonly string[],
+    matrix: AffineMatrix2D,
+    gestureId?: number,
+  ) => void;
+  readonly onCommitTransform: (
+    path: readonly string[],
+    matrix: AffineMatrix2D,
+    gestureId?: number,
+  ) => void;
   readonly onError: (message: string) => void;
 }
 
@@ -331,6 +605,13 @@ export function FlaGraphicStructureProjection({
   selectedRegionRef = null,
   vertexEditActive = false,
   selectedVertexTarget = null,
+  shapeTweenHintEdit = null,
+  shapeTweenHintDraft = null,
+  shapeTweenHintGestureIdentity = null,
+  onPickShapeTweenHint,
+  onStartShapeTweenHintGesture,
+  onCancelShapeTweenHintGesture,
+  onMoveShapeTweenHint,
   instanceTransformOverrides,
   instanceShapeOverrides,
   instanceTextOverrides,
@@ -344,10 +625,87 @@ export function FlaGraphicStructureProjection({
   onSelectVertex,
   onMoveVertex,
   onEnter,
+  onTransformStart,
+  gestureStateKey,
+  onCancelTransform,
   onTransformPreview,
   onCommitTransform,
   onError,
 }: FlaGraphicStructureProjectionProps): React.JSX.Element {
+  const gestureState = nodeTransformGestureStateFor(gestureStateKey);
+  const beginNodeTransformGesture = (
+    event: Konva.KonvaEventObject<Event>,
+    path: readonly string[],
+    kind: 'drag' | 'transform',
+    gestureId: number | null,
+  ): void => {
+    if (!gestureState) return;
+    // Defensive: a newer real start replaces any stale tracked gesture.
+    cancelNodeTransformGesture(gestureState);
+    gestureState.cancelled = null;
+    const node = event.target as unknown as FlaStructureTransformNode;
+    const cancel = (): void => cancelNodeTransformGesture(gestureState);
+    const cleanup = (): void => {
+      if (typeof window === 'undefined') return;
+      window.removeEventListener('pointercancel', cancel, true);
+      window.removeEventListener('touchcancel', cancel, true);
+    };
+    gestureState.active = {
+      kind,
+      node,
+      path: [...path],
+      attrs: {
+        x: node.x(),
+        y: node.y(),
+        rotation: node.rotation(),
+        scaleX: node.scaleX(),
+        scaleY: node.scaleY(),
+        skewX: node.skewX(),
+        skewY: node.skewY(),
+      },
+      gestureId,
+      onCancel: onCancelTransform
+        ? () => onCancelTransform(path, gestureId ?? undefined)
+        : undefined,
+      cleanup,
+    };
+    if (typeof window !== 'undefined') {
+      // Native listeners exist only for the duration of one live gesture.
+      window.addEventListener('pointercancel', cancel, true);
+      window.addEventListener('touchcancel', cancel, true);
+    }
+  };
+  const activeNodeTransformGestureId = (
+    path: readonly string[],
+    node: unknown,
+  ): number | undefined => {
+    const gesture = gestureState?.active;
+    // A delayed event from the node a cancelled gesture used must never be
+    // attributed to the replacement gesture that now owns the same path
+    // (#1508 H3).
+    return gesture &&
+      (gesture.node as unknown) === node &&
+      equalPath(gesture.path, path)
+      ? gesture.gestureId ?? undefined
+      : undefined;
+  };
+  const finishNodeTransformGesture = (
+    path: readonly string[],
+    node: unknown,
+  ): number | undefined => {
+    const gesture = gestureState?.active;
+    if (
+      !gestureState ||
+      !gesture ||
+      (gesture.node as unknown) !== node ||
+      !equalPath(gesture.path, path)
+    ) {
+      return undefined;
+    }
+    gestureState.active = null;
+    gesture.cleanup();
+    return gesture.gestureId ?? undefined;
+  };
   const evaluatedVisual = evaluateFlaGraphicProjectionVisual({
     definition,
     frameOrdinal: frame.ordinal,
@@ -507,6 +865,10 @@ export function FlaGraphicStructureProjection({
     };
     const handleTransformEnd = (event: Konva.KonvaEventObject<Event>): void => {
       event.cancelBubble = true;
+      // A late end from a gesture cancelled by a context switch/native cancel
+      // restores the authored matrix and never commits.
+      if (restoreCancelledNodeTransform(gestureState, event)) return;
+      const gestureId = finishNodeTransformGesture(path, event.target);
       if (!transformable) return;
       const parentKonvaMatrix = scopeParentNodeRef.current
         ?.getAbsoluteTransform()
@@ -529,10 +891,18 @@ export function FlaGraphicStructureProjection({
       onCommitTransform(
         path,
         unapplyFlaGraphicSubtreeViewBox(node, localized.value),
+        gestureId,
       );
+    };
+    const handleTransformStart = (event: Konva.KonvaEventObject<Event>): void => {
+      event.cancelBubble = true;
+      if (!transformable) return;
+      const gestureId = onTransformStart?.(path) ?? null;
+      beginNodeTransformGesture(event, path, 'transform', gestureId);
     };
     const handleTransformPreview = (event: Konva.KonvaEventObject<Event>): void => {
       event.cancelBubble = true;
+      if (restoreCancelledNodeTransform(gestureState, event)) return;
       if (!transformable) return;
       const parentKonvaMatrix = scopeParentNodeRef.current
         ?.getAbsoluteTransform()
@@ -547,8 +917,16 @@ export function FlaGraphicStructureProjection({
         onTransformPreview(
           path,
           unapplyFlaGraphicSubtreeViewBox(node, localized.value),
+          activeNodeTransformGestureId(path, event.target),
         );
       }
+    };
+    const handleDragStart = (event: Konva.KonvaEventObject<DragEvent>): void => {
+      event.cancelBubble = true;
+      if (!transformable) return;
+      onSelect(path);
+      const gestureId = onTransformStart?.(path) ?? null;
+      beginNodeTransformGesture(event as Konva.KonvaEventObject<Event>, path, 'drag', gestureId);
     };
     const handleDragEnd = (event: Konva.KonvaEventObject<DragEvent>): void => {
       event.cancelBubble = true;
@@ -596,6 +974,15 @@ export function FlaGraphicStructureProjection({
           (regionsForShape.length === 1 ? regionsForShape[0] : undefined)
         : undefined;
     const editingVerticesHere = Boolean(activeEditRegion && baseViewBoxForShape);
+    const hintEditHere =
+      shapeTweenHintEdit &&
+      selected &&
+      !layerLocked &&
+      !editingVerticesHere &&
+      Boolean(baseViewBoxForShape) &&
+      equalPath(shapeTweenHintEdit.nodePath, path)
+        ? shapeTweenHintEdit
+        : null;
 
     const setLeafSelection = (
       event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
@@ -815,26 +1202,248 @@ export function FlaGraphicStructureProjection({
           })()
         : null;
 
+    const shapeTweenHintOverlay =
+      hintEditHere && baseViewBoxForShape && content
+        ? (() => {
+            const { track, pose, region } = hintEditHere;
+            const originX = baseViewBoxForShape.x;
+            const originY = baseViewBoxForShape.y;
+            const poseColor = pose === 'from' ? '#57b8ff' : '#ffb74d';
+            const anchors = listRenderedFlaShapeTweenHintAnchors(region);
+            const markers = resolveFlaShapeTweenHintMarkers(region, track, pose);
+            const draftLocation = shapeTweenHintDraft?.[pose];
+            const draftPoint = draftLocation
+              ? sampleFlaShapeTweenHintPoint(region, draftLocation)
+              : null;
+            /**
+             * One full-shape hit surface keeps the pick reachable at any zoom /
+             * mirror: Konva resolves the pointer through the node's inverse
+             * transform, then the screen-pixel tolerance (derived from the
+             * absolute scale) snaps it to the nearest contour vertex first and
+             * to a refined segment-t second. Anchor dots stay visual only.
+             */
+            const handleHintSurfacePick = (
+              event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+            ): void => {
+              event.cancelBubble = true;
+              const pointer = event.target.getRelativePointerPosition();
+              if (!pointer) return;
+              const absoluteScale = event.target.getAbsoluteScale();
+              const tolerance =
+                resolveFlaShapeTweenHintTolerance(
+                  absoluteScale.x,
+                  absoluteScale.y,
+                ) ?? 2;
+              const shapePoint = {
+                x: pointer.x + content.x + originX,
+                y: pointer.y + content.y + originY,
+              };
+              const picked =
+                pickFlaShapeTweenHintAnchor(region, shapePoint, tolerance) ??
+                snapFlaShapeTweenHintLocation(region, shapePoint, tolerance);
+              if (!picked) return;
+              onPickShapeTweenHint?.(pose, {
+                contourIndex: picked.contourIndex,
+                segmentIndex: picked.segmentIndex,
+                t: picked.t,
+              });
+            };
+            return (
+              <Group name="fla-shape-tween-hint-overlay">
+                <Shape
+                  height={content.height}
+                  hitFunc={(context, shape) => {
+                    context.beginPath();
+                    context.rect(0, 0, content.width, content.height);
+                    context.closePath();
+                    context.fillStrokeShape(shape);
+                  }}
+                  name="fla-shape-tween-hint-surface"
+                  onClick={handleHintSurfacePick}
+                  onTap={handleHintSurfacePick}
+                  width={content.width}
+                  x={content.x}
+                  y={content.y}
+                />
+                {anchors.map((anchor) => (
+                  <Circle
+                    key={`hint-anchor-${anchor.contourIndex}:${anchor.segmentIndex}:${anchor.t}`}
+                    fill="#ffffff"
+                    listening={false}
+                    name={`fla-shape-tween-hint-anchor-${anchor.contourIndex}-${anchor.segmentIndex}`}
+                    radius={3.5}
+                    stroke={poseColor}
+                    strokeWidth={1.5}
+                    x={anchor.x - originX}
+                    y={anchor.y - originY}
+                  />
+                ))}
+                {markers.map((marker) => {
+                  const markerX = marker.x - originX;
+                  const markerY = marker.y - originY;
+                  const captureGesture = (
+                    event: Konva.KonvaEventObject<MouseEvent | TouchEvent>,
+                  ): void => {
+                    event.cancelBubble = true;
+                    if (!onStartShapeTweenHintGesture) return;
+                    const node = event.target as unknown as FlaShapeTweenHintMarkerNode;
+                    const gestureId = onStartShapeTweenHintGesture(marker.hintId, pose);
+                    if (gestureId === null) return;
+                    const revertMarker = (): void => {
+                      node.position({ x: markerX, y: markerY });
+                      node.getLayer()?.batchDraw();
+                    };
+                    hintDragCancelCleanups.get(node)?.();
+                    // A real `pointercancel`/`touchcancel` invalidates the drag
+                    // before Konva's late `dragend`: restore the authored marker
+                    // and drop ownership so nothing is written (#1506 F4).
+                    const cancel = (): void => {
+                      const active = node.getAttr(
+                        FLA_SHAPE_TWEEN_HINT_DRAG_ATTR,
+                      ) as FlaShapeTweenHintDragAttr | undefined;
+                      node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, undefined);
+                      if (active) revertMarker();
+                      cleanup();
+                      if (active) onCancelShapeTweenHintGesture?.(active.gestureId);
+                    };
+                    const cleanup = (): void => {
+                      if (typeof window !== 'undefined') {
+                        window.removeEventListener('pointercancel', cancel, true);
+                        window.removeEventListener('touchcancel', cancel, true);
+                      }
+                      hintDragCancelCleanups.delete(node);
+                    };
+                    node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, {
+                      gestureId,
+                      hintId: marker.hintId,
+                      pose,
+                      identity: shapeTweenHintGestureIdentity,
+                      markerX,
+                      markerY,
+                    } satisfies FlaShapeTweenHintDragAttr);
+                    if (typeof window !== 'undefined') {
+                      window.addEventListener('pointercancel', cancel, true);
+                      window.addEventListener('touchcancel', cancel, true);
+                      hintDragCancelCleanups.set(node, cleanup);
+                    }
+                  };
+                  return (
+                    <Group key={`hint-marker-${marker.hintId}`}>
+                      <Circle
+                        draggable
+                        fill={poseColor}
+                        name={`fla-shape-tween-hint-marker-${marker.index}`}
+                        onClick={(event) => {
+                          event.cancelBubble = true;
+                        }}
+                        onDragStart={captureGesture}
+                        onDragEnd={(event) => {
+                          event.cancelBubble = true;
+                          const node = event.target as unknown as FlaShapeTweenHintMarkerNode;
+                          const active = node.getAttr(
+                            FLA_SHAPE_TWEEN_HINT_DRAG_ATTR,
+                          ) as FlaShapeTweenHintDragAttr | undefined;
+                          node.setAttr(FLA_SHAPE_TWEEN_HINT_DRAG_ATTR, undefined);
+                          hintDragCancelCleanups.get(node)?.();
+                          const revertMarker = (): void => {
+                            node.position({ x: markerX, y: markerY });
+                            node.getLayer()?.batchDraw();
+                          };
+                          // No start, cancelled gesture, or a switch of tween /
+                          // endpoint / authored frame: never write.
+                          if (!active) {
+                            revertMarker();
+                            return;
+                          }
+                          if (
+                            active.hintId !== marker.hintId ||
+                            active.pose !== pose ||
+                            active.identity !== shapeTweenHintGestureIdentity
+                          ) {
+                            revertMarker();
+                            onCancelShapeTweenHintGesture?.(active.gestureId);
+                            return;
+                          }
+                          const absoluteScale = node.getAbsoluteScale();
+                          const tolerance =
+                            resolveFlaShapeTweenHintTolerance(
+                              absoluteScale.x,
+                              absoluteScale.y,
+                            ) ?? 2;
+                          const location = snapFlaShapeTweenHintLocation(
+                            region,
+                            {
+                              x: node.x() + originX,
+                              y: node.y() + originY,
+                            },
+                            tolerance,
+                          );
+                          const committed = location
+                            ? onMoveShapeTweenHint?.(
+                                marker.hintId,
+                                pose,
+                                location,
+                                active.gestureId,
+                              ) ?? false
+                            : false;
+                          if (!committed) {
+                            revertMarker();
+                          }
+                        }}
+                        radius={7}
+                        stroke="#10232f"
+                        strokeWidth={1.5}
+                        x={markerX}
+                        y={markerY}
+                      />
+                      <Text
+                        fill="#10232f"
+                        fontSize={8}
+                        fontStyle="bold"
+                        listening={false}
+                        text={marker.letter}
+                        x={markerX - 3.2}
+                        y={markerY - 4}
+                      />
+                    </Group>
+                  );
+                })}
+                {draftPoint ? (
+                  <Circle
+                    dash={[3, 2]}
+                    fill="rgba(245, 217, 10, 0.18)"
+                    listening={false}
+                    name="fla-shape-tween-hint-draft"
+                    radius={8}
+                    stroke="#f5d90a"
+                    strokeWidth={1.5}
+                    x={draftPoint.x - originX}
+                    y={draftPoint.y - originY}
+                  />
+                ) : null}
+              </Group>
+            );
+          })()
+        : null;
+
     return (
       <Group
         {...transform}
-        draggable={transformable && !editingVerticesHere}
+        draggable={transformable && !editingVerticesHere && !hintEditHere}
         key={key}
         listening={listening}
         name={`fla-structure-node-${node.id}`}
-        onClick={selectable ? setSelection : undefined}
-        onTap={selectable ? setSelection : undefined}
+        onClick={selectable && !hintEditHere ? setSelection : undefined}
+        onTap={selectable && !hintEditHere ? setSelection : undefined}
         onDblClick={canEnter ? (event) => {
           event.cancelBubble = true;
           onSelect(path);
           onEnter(path);
         } : undefined}
-        onDragStart={transformable && !editingVerticesHere ? (event) => {
-          event.cancelBubble = true;
-          onSelect(path);
-        } : undefined}
-        onDragMove={transformable && !editingVerticesHere ? handleTransformPreview : undefined}
-        onDragEnd={transformable && !editingVerticesHere ? handleDragEnd : undefined}
+        onDragStart={transformable && !editingVerticesHere && !hintEditHere ? handleDragStart : undefined}
+        onDragMove={transformable && !editingVerticesHere && !hintEditHere ? handleTransformPreview : undefined}
+        onDragEnd={transformable && !editingVerticesHere && !hintEditHere ? handleDragEnd : undefined}
+        onTransformStart={transformable ? handleTransformStart : undefined}
         onTransform={transformable ? handleTransformPreview : undefined}
         onTransformEnd={transformable ? handleTransformEnd : undefined}
         opacity={node.type === 'symbol' ? node.opacity ?? 1 : 1}
@@ -855,6 +1464,7 @@ export function FlaGraphicStructureProjection({
           />
         ) : null}
         {vertexEditOverlay}
+        {shapeTweenHintOverlay}
       </Group>
     );
   };

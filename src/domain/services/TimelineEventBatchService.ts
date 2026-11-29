@@ -348,7 +348,9 @@ export interface InsertGapUnsupportedEntry {
     | 'graphic-frame'
     | 'manual-mouth-pose'
     | 'mouth-cue'
-    | 'character-clip-key';
+    | 'character-clip-key'
+    | 'pin-warp-pose'
+    | 'end-effector-lock';
   readonly layerId?: string;
   readonly label: string;
   readonly reason: string;
@@ -1514,20 +1516,37 @@ export class TimelineEventBatchService {
           reason: `「${layer.name}」的父级交接尚未纳入 Spacer，已保留原位。`,
         });
       }
-      const nonRootClipTimes =
-        layer.animationClip && layer.animationClip.version !== 2
-          ? layer.animationClip.tracks.flatMap((track) =>
-              track.keys
-                .map((key) => key.timeMs)
-                .filter((timeMs) => timeMs > 0 && timeMs >= atMs),
-            )
-          : [];
-      if (nonRootClipTimes.length > 0) {
+      if (layer.pinWarp?.poses.some((pose) => pose.timeMs >= atMs)) {
+        unsupported.push({
+          kind: 'pin-warp-pose',
+          layerId: layer.id,
+          label: layer.name + ' · 图钉变形姿态',
+          reason: '图钉变形姿态尚未纳入 Spacer，已保留原位。',
+        });
+      }
+      if (layer.endEffectorLocks?.some((lock) => lock.activeRange && lock.activeRange.endMs > atMs)) {
+        unsupported.push({
+          kind: 'end-effector-lock',
+          layerId: layer.id,
+          label: layer.name + ' · 末端锁时间范围',
+          reason: '末端锁时间范围尚未纳入 Spacer，已保留原位。',
+        });
+      }
+      const clip = layer.animationClip;
+      const affectedTracks = clip && clip.version !== 2
+        ? clip.tracks.filter((track) => track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs))
+        : [];
+      if (affectedTracks.length > 0) {
+        const hasBonePose = affectedTracks.some((track) => track.target.kind === 'character-bone');
+        const hasOtherKeys = affectedTracks.some((track) => track.target.kind !== 'character-bone');
+        const label = hasBonePose
+          ? (hasOtherKeys ? '骨骼姿态和分件动画键' : '骨骼姿态')
+          : '分件动画键';
         unsupported.push({
           kind: 'character-clip-key',
           layerId: layer.id,
-          label: `${layer.name} · 分件动画键`,
-          reason: `「${layer.name}」的分件动画键不属于根运动，尚未纳入 Spacer，已保留原位。`,
+          label: `${layer.name} · ${label}`,
+          reason: `「${layer.name}」的${label}不属于根运动，尚未纳入 Spacer，已保留原位。`,
         });
       }
     }

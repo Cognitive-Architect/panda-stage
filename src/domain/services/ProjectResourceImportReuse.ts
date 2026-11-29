@@ -312,7 +312,11 @@ function compareFlaGraphicStructure(
 ): { ok: true } | { ok: false; code: ProjectResourceReuseDiagnosticCode } {
   if (!src && !tgt) return { ok: true };
   if (!src || !tgt) return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED' };
-  if (src.version !== tgt.version) {
+  if (
+    src.version !== tgt.version ||
+    !stableJsonEqual(src.nodeIdentityAliases, tgt.nodeIdentityAliases) ||
+    !stableJsonEqual(src.shapeTweenTracks, tgt.shapeTweenTracks)
+  ) {
     return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED' };
   }
   // Root timeline: keyframe semantics on the top-level Graphic.
@@ -325,7 +329,8 @@ function compareFlaGraphicStructure(
   for (let i = 0; i < src.frames.length; i += 1) {
     const sf = src.frames[i]!;
     const tf = tgt.frames[i]!;
-    if (sf.ordinal !== tf.ordinal || sf.layers.length !== tf.layers.length) {
+    if (sf.ordinal !== tf.ordinal || sf.holdFromOrdinal !== tf.holdFromOrdinal ||
+        sf.layers.length !== tf.layers.length) {
       return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED' };
     }
     for (let j = 0; j < sf.layers.length; j += 1) {
@@ -438,16 +443,16 @@ function evaluateAnimationCompatibility(
         reason: '动画帧定义已变化，将复制为独立定义。',
       };
     }
-    const srcHasAsset = sourceAssetsById.has(srcAssetId);
-    const tgtHasAsset = targetAssetsById.has(tgtAssetId);
-    if (srcHasAsset !== tgtHasAsset) {
+    const srcHasAsset = srcAssetId !== undefined && sourceAssetsById.has(srcAssetId);
+    const tgtHasAsset = tgtAssetId !== undefined && targetAssetsById.has(tgtAssetId);
+    if ((srcAssetId === undefined) !== (tgtAssetId === undefined) || srcHasAsset !== tgtHasAsset) {
       return {
         ok: false,
         code: 'SOURCE_OR_DEPENDENCY_CHANGED',
         reason: '动画依赖的帧素材已变化，将复制为独立定义。',
       };
     }
-    if (srcHasAsset) {
+    if (srcAssetId && tgtAssetId && srcHasAsset) {
       const check = assetChecker.check(srcAssetId, tgtAssetId, {
         allowFlaGraphicFrameForTargetAnimationId: isTgtGraphic
           ? targetAnim.id
@@ -630,6 +635,35 @@ function compareMouthPoseSet(
   return true;
 }
 
+/**
+ * Resolves the shared action an authored action ultimately belongs to. An
+ * instance-scoped copy is private to the Character Layer instance named in
+ * `instanceScope`; importing a Character never brings the source Shot's Layers,
+ * and a target project merely containing a same-id/same-name Layer never proves
+ * ownership. The shared origin is therefore the only action identity an import
+ * may expose (#1469 F2 / #1449).
+ */
+export function resolveSharedActionForImport(
+  action: CharacterAction,
+  actionsById: ReadonlyMap<string, CharacterAction>,
+): CharacterAction | undefined {
+  let current: CharacterAction | undefined = action;
+  const seen = new Set<string>();
+  while (current) {
+    if (seen.has(current.id)) return undefined;
+    seen.add(current.id);
+    if (!('kind' in current) || !current.instanceScope) return current;
+    current = current.originActionId
+      ? actionsById.get(current.originActionId)
+      : undefined;
+  }
+  return undefined;
+}
+
+function sharedActions(actions: readonly CharacterAction[] | undefined): CharacterAction[] {
+  return (actions ?? []).filter((action) => !('kind' in action && action.instanceScope));
+}
+
 function compareActions(
   srcActions: readonly CharacterAction[] | undefined,
   tgtActions: readonly CharacterAction[] | undefined,
@@ -728,6 +762,71 @@ function compareBodyPoses(
   return true;
 }
 
+export interface ImportedMotionMappingCandidate {
+  readonly mapping: CharacterMotionMapping;
+  /** True when the authored source action was the shared action itself. */
+  readonly preferShared: boolean;
+  /** Authored (source-project) ids, used only for the deterministic tie-break. */
+  readonly sourceActionId: string;
+  readonly generatedActionId: string;
+}
+
+/**
+ * #1470: after #1469 F2, every private copy aliases its shared origin, so two
+ * formally distinct mappings can remap onto the same
+ * `(sourceCharacterId, sourceActionId)` pair while the source project was
+ * valid. The target schema allows one reusable mapping per source action, so
+ * collapse the collision deterministically:
+ * 1. a mapping authored against the shared origin wins,
+ * 2. otherwise the smallest authored source action id wins (stable under any
+ *    authored/incoming order),
+ * 3. ties fall back to the smallest authored generated action id.
+ * Collapsed-away mappings only lose their mapping row; their generated actions
+ * stay independent and the private source actions are never promoted.
+ */
+export function dedupeImportedMotionMappings(
+  candidates: readonly ImportedMotionMappingCandidate[],
+): CharacterMotionMapping[] | undefined {
+  if (candidates.length === 0) return undefined;
+  const winners = new Map<string, ImportedMotionMappingCandidate>();
+  let hasConflict = false;
+  for (const candidate of candidates) {
+    const key = `${candidate.mapping.sourceCharacterId}\u0000${candidate.mapping.sourceActionId}`;
+    const current = winners.get(key);
+    if (!current) {
+      winners.set(key, candidate);
+      continue;
+    }
+    hasConflict = true;
+    if (candidate.preferShared !== current.preferShared) {
+      if (candidate.preferShared) winners.set(key, candidate);
+      continue;
+    }
+    if (compareMotionMappingCandidates(candidate, current) < 0) {
+      winners.set(key, candidate);
+    }
+  }
+  if (!hasConflict) return candidates.map((candidate) => candidate.mapping);
+  // A conflict makes the surviving rows a deterministic set, independent of the
+  // authored mapping order or of the order the batch was planned in.
+  return [...winners.entries()]
+    .sort(([leftKey], [rightKey]) => (leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0))
+    .map(([, candidate]) => candidate.mapping);
+}
+
+function compareMotionMappingCandidates(
+  left: ImportedMotionMappingCandidate,
+  right: ImportedMotionMappingCandidate,
+): number {
+  if (left.sourceActionId !== right.sourceActionId) {
+    return left.sourceActionId < right.sourceActionId ? -1 : 1;
+  }
+  if (left.generatedActionId !== right.generatedActionId) {
+    return left.generatedActionId < right.generatedActionId ? -1 : 1;
+  }
+  return 0;
+}
+
 function compareMotionMappings(
   srcMappings: readonly CharacterMotionMapping[] | undefined,
   tgtMappings: readonly CharacterMotionMapping[] | undefined,
@@ -739,33 +838,37 @@ function compareMotionMappings(
 ): boolean {
   const s = srcMappings ?? [];
   const t = tgtMappings ?? [];
-  // Filter source mappings to those that would survive in this batch vs already persisted in target.
-  const expectedSource = s.filter((m) =>
-    inBatchSourceCharacterIds.has(m.sourceCharacterId),
-  );
-  if (expectedSource.length === 0 && t.length === 0) return true;
+  const characters = new Map(sourceProject.characters.map((character) => [character.id, character]));
+  const expectedSource = dedupeImportedMotionMappings(s.flatMap((mapping) => {
+    if (!inBatchSourceCharacterIds.has(mapping.sourceCharacterId)) return [];
+    const source = characters.get(mapping.sourceCharacterId);
+    const actions = new Map(source?.actions?.map((action) => [action.id, action]));
+    const original = actions.get(mapping.sourceActionId);
+    const shared = original && resolveSharedActionForImport(original, actions);
+    if (!shared) return [];
+    return [{
+      mapping: { ...mapping, sourceActionId: shared.id },
+      preferShared: shared.id === mapping.sourceActionId,
+      sourceActionId: mapping.sourceActionId,
+      generatedActionId: mapping.generatedActionId,
+    }];
+  })) ?? [];
   if (expectedSource.length !== t.length) return false;
 
   const targetCharById = new Map(targetProject.characters.map((c) => [c.id, c]));
-  for (let i = 0; i < expectedSource.length; i += 1) {
-    const sm = expectedSource[i]!;
-    const tm = t[i]!;
-    const tgtSrcChar = targetCharById.get(tm.sourceCharacterId);
-    if (
-      !tgtSrcChar ||
-      tgtSrcChar.importProvenance?.sourceProjectId !== sourceProject.id ||
-      tgtSrcChar.importProvenance?.sourceDefinitionId !== sm.sourceCharacterId
-    ) {
+  const usedTargetMappings = new Set<CharacterMotionMapping>();
+  for (const sm of expectedSource) {
+    const tm = t.find((mapping) => {
+      const provenance = targetCharById.get(mapping.sourceCharacterId)?.importProvenance;
+      return provenance?.sourceProjectId === sourceProject.id &&
+        provenance.sourceDefinitionId === sm.sourceCharacterId &&
+        provenance.actionIdMap?.[sm.sourceActionId] === mapping.sourceActionId;
+    });
+    if (!tm || usedTargetMappings.has(tm) || actionIdMap.get(sm.generatedActionId) !== tm.generatedActionId) {
       return false;
     }
-    const srcCharActionMap = tgtSrcChar.importProvenance.actionIdMap;
-    const srcCharPartMap = tgtSrcChar.importProvenance.partIdMap;
-    if (
-      srcCharActionMap?.[sm.sourceActionId] !== tm.sourceActionId ||
-      actionIdMap.get(sm.generatedActionId) !== tm.generatedActionId
-    ) {
-      return false;
-    }
+    usedTargetMappings.add(tm);
+    const srcCharPartMap = targetCharById.get(tm.sourceCharacterId)?.importProvenance?.partIdMap;
     if (sm.rules.length !== tm.rules.length) return false;
     for (let r = 0; r < sm.rules.length; r += 1) {
       const sr = sm.rules[r]!;
@@ -895,7 +998,7 @@ function evaluateCharacterCompatibility(options: {
 
   // Validate internal action ID bijection first.
   const actionIdMap = validateBijectiveIdMap(
-    (sourceChar.actions ?? []).map((a) => a.id),
+    sharedActions(sourceChar.actions).map((a) => a.id),
     (targetChar.actions ?? []).map((a) => a.id),
     targetChar.importProvenance?.actionIdMap,
   );
@@ -1077,6 +1180,36 @@ function evaluateCharacterCompatibility(options: {
           reason: '角色头部运动绑定部件已变化，将复制为独立定义。',
         };
       }
+    }
+
+    const armChains = sourceChar.armChains?.map((entry) => ({
+      ...entry,
+      chain: {
+        ...entry.chain,
+        segments: entry.chain.segments.map((segment) => ({
+          ...segment,
+          partId: partIdMap.get(segment.partId),
+        })),
+      },
+    }));
+    const bones = sourceChar.bones?.map((bone) => ({
+      ...bone,
+      ...(bone.partId ? { partId: partIdMap.get(bone.partId) } : {}),
+    }));
+    const skins = sourceChar.vectorSkins?.map((skin) => ({
+      ...skin,
+      partId: partIdMap.get(skin.partId),
+    }));
+    if (
+      !stableJsonEqual(armChains, targetChar.armChains) ||
+      !stableJsonEqual(bones, targetChar.bones) ||
+      !stableJsonEqual(skins, targetChar.vectorSkins)
+    ) {
+      return {
+        ok: false,
+        code: 'TARGET_MODIFIED',
+        reason: '角色骨骼或蒙皮配置已变化，将复制为独立定义。',
+      };
     }
 
     // armChain
@@ -1384,7 +1517,7 @@ function evaluateCharacterCompatibility(options: {
   // actions
   if (
     !compareActions(
-      sourceChar.actions,
+      sharedActions(sourceChar.actions),
       targetChar.actions,
       actionIdMap,
       partIdMap,
@@ -1754,12 +1887,14 @@ export function resolveDefinitionReusePlan(
                 ? tgtChar.motionMappings
                 : undefined;
             if (tgtMappings?.length) {
+              const actionsById = new Map(charById.get(depSourceId)?.actions?.map((action) => [action.id, action]));
+              const sourceAction = actionsById.get(mapping.sourceActionId);
+              const sharedAction = sourceAction && resolveSharedActionForImport(sourceAction, actionsById);
               const matchingMapping = tgtMappings.find(
                 (m) =>
                   m.sourceCharacterId === depTarget.targetId &&
                   m.sourceActionId ===
-                    (depTarget.actionIdMap?.[mapping.sourceActionId] ??
-                      mapping.sourceActionId),
+                    (depTarget.actionIdMap?.[sharedAction?.id ?? mapping.sourceActionId] ?? mapping.sourceActionId),
               );
               if (!matchingMapping) {
                 toDegrade.push(sourceId);

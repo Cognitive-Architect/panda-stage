@@ -3,10 +3,13 @@ import {
   type Project,
   type Shot,
   type ShotCameraAutoFraming,
+  type TimelineEvent,
   type ShotTemplateSnapshot,
 } from '../models';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { remapLayerMotionOwner } from '../layer-animation';
+import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
+import { resolveSharedActionForImport } from './ProjectResourceImportReuse';
 import { setShotCameraAutoFraming } from '../shot-camera';
 import {
   applyCameraMotionPreset as applyCameraMotionPresetToProject,
@@ -103,6 +106,12 @@ function maximumContentEndMs(
     ...content.layers.flatMap((layer) => layer.layerMotionTracks?.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
     ...content.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
     ...content.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
+    // #1471 R4: an authored pin-warp pose is content too. Shortening past the
+    // last pose must use the same content-end rule instead of accepting a
+    // duration that every later pin write is then rejected against.
+    ...content.layers.flatMap(
+      (layer) => layer.pinWarp?.poses.map((pose) => pose.timeMs) ?? [],
+    ),
     content.camera?.keys.at(-1)?.timeMs ?? 0,
     ...(content.camera?.overrides?.map((override) => override.endMs) ?? []),
   );
@@ -263,6 +272,11 @@ function cloneShotContent(
           delete cloned.animationTimeLink;
         }
       }
+      if (cloned.maskTargets) {
+        cloned.maskTargets = cloned.maskTargets
+          .map((id) => layerIds.get(id))
+          .filter((id): id is string => id !== undefined);
+      }
       return {
         ...cloned,
         id: layerId,
@@ -298,6 +312,47 @@ function cloneShotContent(
     }),
     ...(camera !== undefined ? { camera } : {}),
   };
+}
+
+/** Copyable shot content can only reference shared actions. */
+export function rebindShotContentCharacterActions<T extends Pick<Shot, 'layers' | 'timelineEvents'>>(
+  project: Pick<Project, 'characters'>,
+  content: T,
+): T {
+  const layersById = new Map(content.layers.map((layer) => [layer.id, layer]));
+  const characters = new Map(project.characters.map((character) => [character.id, character]));
+  const removedEvents = new Set<string>();
+  const timelineEvents = content.timelineEvents.flatMap((event): TimelineEvent[] => {
+    if (event.type !== 'character-action') return [event];
+    const source = layersById.get(event.layerId)?.source;
+    const character = source?.kind === 'character' ? characters.get(source.characterId) : undefined;
+    const actions = new Map(character?.actions?.map((action) => [action.id, action]));
+    const original = actions.get(event.actionId);
+    const shared = original && resolveSharedActionForImport(original, actions);
+    if (!shared) {
+      removedEvents.add(event.id);
+      return [];
+    }
+    if (shared.id === event.actionId) return [event];
+    if ('kind' in shared && resolveCharacterActionSourceMapping(event, shared).supported) {
+      return [{ ...event, actionId: shared.id }];
+    }
+    // A private segment can have keys beyond the shared action's extent.
+    // Keep the placement and fall back to the shared action's default playback.
+    const { sourceStartMs, sourceEndMs, playbackRate, loop, ...placement } = event;
+    void sourceStartMs;
+    void sourceEndMs;
+    void playbackRate;
+    void loop;
+    return [{ ...placement, actionId: shared.id }];
+  });
+  const layers = removedEvents.size === 0 ? content.layers : content.layers.map((layer) => {
+    if (!layer.animationTimeLink || !removedEvents.has(layer.animationTimeLink.eventId)) return layer;
+    const next = { ...layer };
+    delete next.animationTimeLink;
+    return next;
+  });
+  return { ...content, timelineEvents, layers };
 }
 
 /**
@@ -360,10 +415,7 @@ function remapClipDefinition(
         ...clip,
         targetBases: clip.targetBases.map((basis) => ({
           ...basis,
-          target: {
-            ...basis.target,
-            partId: remapPart(basis.target.partId),
-          },
+          target: { ...basis.target, partId: remapPart(basis.target.partId) },
           visualSource:
             basis.visualSource.kind === 'image'
               ? remap.assetId
@@ -383,7 +435,9 @@ function remapClipDefinition(
         })),
         tracks: clip.tracks.map((track) => ({
           ...track,
-          target: { ...track.target, partId: remapPart(track.target.partId) },
+          target: track.target.kind === 'character-part'
+            ? { ...track.target, partId: remapPart(track.target.partId) }
+            : track.target,
         })),
       };
     }
@@ -643,7 +697,7 @@ export class ShotService {
       ...content,
     };
     const shots = [...project.shots];
-    shots.splice(sourceIndex + 1, 0, duplicate);
+    shots.splice(sourceIndex + 1, 0, rebindShotContentCharacterActions(project, duplicate));
     return this.replaceShots(project, shots);
   }
 
@@ -660,10 +714,10 @@ export class ShotService {
     const source = project.shots[this.shotIndex(project, shotId)]!;
     const includeNonDialogueAudio = Boolean(input.includeNonDialogueAudio);
     const usedIds = this.projectIds(project);
-    const content = cloneShotContent(
+    const content = rebindShotContentCharacterActions(project, cloneShotContent(
       retainShotContent(source, 'structure-only', includeNonDialogueAudio),
       () => this.nextUniqueId(usedIds),
-    );
+    ));
     const timestamp = this.now().toISOString();
     const template = {
       id: this.nextUniqueId(usedIds),
@@ -726,7 +780,7 @@ export class ShotService {
       name,
       durationMs,
     });
-    return this.replaceShots(project, [...project.shots, shot]);
+    return this.replaceShots(project, [...project.shots, rebindShotContentCharacterActions(project, shot)]);
   }
 
   renameShotTemplate(

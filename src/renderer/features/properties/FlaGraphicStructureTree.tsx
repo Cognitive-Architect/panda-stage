@@ -1,15 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Diamond, Folder, Image, Layers, LockKeyhole, Plus, X } from 'lucide-react';
+import { ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
 import {
   assessFlaGraphicSubtreeCandidate,
   buildAdaptivePartsFromFlaGraphicSubtrees,
+  describeNativeGraphicNodeSource,
   doFlaGraphicSubtreeSelectionsOverlap,
   flaGraphicNodePathsEqual,
   isFlaGraphicDefinition,
   isFlaGraphicEditableSubtreeShapeNode,
   isFlaGraphicNodeTransformable,
+  isNativeFlaGraphicDefinition,
   type FlaEditableShapeRegion,
+  type FlaGraphicStructureFrame,
+  type FlaGraphicStructureNode,
   type FlaGraphicSubtreeCandidateAssessment,
+  type NativeGraphicNodeSource,
 } from '../../../domain';
 import { characterAssemblySessionStore } from '../../stores/characterAssemblySessionStore';
 import { characterStore } from '../../stores/characterStore';
@@ -21,10 +26,13 @@ import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import {
   getFlaGraphicNodeAtPath,
   isFlaGraphicNodeEnterable,
+  revalidateFlaGraphicNodePathWithParentFallback,
   resolveEffectiveFlaShapeFrameOverrides,
+  resolveFlaGraphicEditTarget,
   resolveFlaGraphicExitScopeTransition,
   resolveFlaGraphicNodeShapeInfo,
 } from '../canvas/flaGraphicEditScope';
+import { NativeGraphicContentPicker } from './NativeGraphicContentPicker';
 import { projectStructureTree, structureAncestorKeys, type StructureTreeRow } from './flaGraphicStructureTreeModel';
 import { useStructuredGraphicSelection } from './useStructuredGraphicSelection';
 import './structuredGraphicInspector.css';
@@ -35,6 +43,98 @@ interface StagedSubtreeSelection {
   readonly label: string;
   readonly regionRef?: string;
   readonly regionVector?: FlaEditableShapeRegion;
+}
+
+/**
+ * Issue #1510 U5 — the authored frame's layers have no persisted identity, so an
+ * add draft captures the target layer's name and root node ids and re-resolves
+ * that identity against the live frame on confirm. Deleting/reordering sibling
+ * layers may only retarget the captured layer itself; an ambiguous or missing
+ * identity invalidates the draft instead of writing a neighbouring layer.
+ */
+interface NativeTargetLayerIdentity {
+  readonly index: number;
+  readonly name: string;
+  readonly nodeIds: readonly string[];
+  readonly projectRevision: number;
+}
+
+function captureNativeTargetLayer(
+  layer: FlaGraphicStructureFrame['layers'][number],
+  index: number,
+  projectRevision: number,
+): NativeTargetLayerIdentity {
+  return { index, name: layer.name, nodeIds: layer.nodes.map((node) => node.id), projectRevision };
+}
+
+function nativeTargetLayerMatches(
+  layer: FlaGraphicStructureFrame['layers'][number],
+  identity: NativeTargetLayerIdentity,
+): boolean {
+  if (layer.name !== identity.name) return false;
+  const currentIds = layer.nodes.map((node) => node.id);
+  if (currentIds.length !== identity.nodeIds.length) return false;
+  const sortedCurrent = [...currentIds].sort();
+  const sortedCaptured = [...identity.nodeIds].sort();
+  return sortedCaptured.every((id, idIndex) => id === sortedCurrent[idIndex]);
+}
+
+function resolveNativeTargetLayerIndex(
+  frame: FlaGraphicStructureFrame,
+  identity: NativeTargetLayerIdentity,
+  projectRevision: number,
+): number | null {
+  // Empty layers have no node identity. After a Project edit, an identically
+  // named empty layer may be a different layer (including delete/recreate).
+  // Invalidate only this add draft; nonempty targets still re-resolve by IDs.
+  if (identity.nodeIds.length === 0 && identity.projectRevision !== projectRevision) return null;
+  const captured = frame.layers[identity.index];
+  if (captured && nativeTargetLayerMatches(captured, identity)) return identity.index;
+  const matches = frame.layers.flatMap((layer, index) =>
+    nativeTargetLayerMatches(layer, identity) ? [index] : [],
+  );
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+/**
+ * Issue #1488 — one confirmed content-add/replace gesture. The target identity
+ * and authored frame are captured when the picker opens; confirm re-resolves
+ * them against the live Project so a stale or switched target never writes.
+ */
+interface NativePickerState {
+  readonly mode: 'add' | 'replace';
+  readonly sessionKey: string;
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly animationId: string;
+  readonly authoredFrameOrdinal: number;
+  readonly exposureFrameOrdinal: number;
+  readonly targetLayer: NativeTargetLayerIdentity;
+  readonly nodePath?: readonly string[];
+}
+
+function layerIndexOfNodePath(
+  frame: FlaGraphicStructureFrame,
+  path: readonly string[],
+): number | null {
+  if (path.length === 0) return null;
+  const contains = (
+    nodes: readonly FlaGraphicStructureNode[],
+    rest: readonly string[],
+  ): boolean => {
+    if (rest.length === 0) return false;
+    const [head, ...next] = rest;
+    for (const node of nodes) {
+      if (node.id !== head) continue;
+      if (next.length === 0) return true;
+      return node.type === 'group' ? contains(node.children, next) : false;
+    }
+    return false;
+  };
+  for (const [index, layer] of frame.layers.entries()) {
+    if (contains(layer.nodes, path)) return index;
+  }
+  return null;
 }
 
 export function FlaGraphicStructureTree(): React.JSX.Element | null {
@@ -65,6 +165,13 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [stagedSubtrees, setStagedSubtrees] = useState<readonly StagedSubtreeSelection[]>([]);
   const [extractError, setExtractError] = useState<string | null>(null);
+  const [nativeNotice, setNativeNotice] = useState<string | null>(null);
+  // The independent-copy confirmation describes a Definition switch that the
+  // target/session reset below would otherwise clear immediately.
+  const [instanceCopyNotice, setInstanceCopyNotice] = useState<string | null>(null);
+  const [nativePicker, setNativePicker] = useState<NativePickerState | null>(null);
+  const [nativePickerError, setNativePickerError] = useState<string | null>(null);
+  const [targetLayerIndex, setTargetLayerIndex] = useState<number | null>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const selectedKey = path ? JSON.stringify(path) : null;
   const revealPath = path ?? scope?.path;
@@ -75,7 +182,15 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   useEffect(() => {
     setStagedSubtrees([]);
     setExtractError(null);
+    setNativeNotice(null);
+    setNativePicker(null);
+    setNativePickerError(null);
+    setTargetLayerIndex(null);
   }, [target?.sessionKey, target?.frameOrdinal]);
+  useEffect(() => {
+    // A different instance/layer no longer owns the last copy notice.
+    setInstanceCopyNotice(null);
+  }, [target?.layerId]);
   useEffect(() => {
     if (!revealPath?.length) return;
     setExpanded(current => new Set([...current, ...rows.map(row => row.key), ...structureAncestorKeys(revealPath), ...(scope && !path ? [JSON.stringify(scope.path)] : [])]));
@@ -183,6 +298,29 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   }, [snapshot?.project.assets, stagedSubtrees, target?.animation, target?.frameOrdinal, target?.layer.flaGraphicInstanceShapeOverrides, target?.layer.flaGraphicInstanceTransformOverrides]);
 
   if (!target?.animation.structure) return null;
+  const frameLayers = target.frame.layers;
+  const selectedNodeLayerIndex = path?.length
+    ? layerIndexOfNodePath(target.frame, path)
+    : null;
+  const effectiveTargetLayerIndex =
+    frameLayers.length === 0
+      ? 0
+      : Math.min(
+          Math.max(0, targetLayerIndex ?? selectedNodeLayerIndex ?? 0),
+          frameLayers.length - 1,
+        );
+  const effectiveTargetLayerName =
+    frameLayers[effectiveTargetLayerIndex]?.name || `图层 ${effectiveTargetLayerIndex + 1}`;
+  // The open draft follows its captured layer while that identity still
+  // resolves, so a sibling layer change can never silently relabel the target.
+  const pendingTargetLayerIndex = nativePicker && snapshot
+    ? resolveNativeTargetLayerIndex(target.frame, nativePicker.targetLayer, snapshot.revision)
+    : null;
+  const pendingTargetLayerName =
+    (pendingTargetLayerIndex !== null
+      ? frameLayers[pendingTargetLayerIndex]?.name
+      : nativePicker?.targetLayer.name) ||
+    `图层 ${(pendingTargetLayerIndex ?? nativePicker?.targetLayer.index ?? 0) + 1}`;
   const setScope = (
     scopePath: readonly string[],
     selectedPath: readonly string[] | null,
@@ -196,16 +334,28 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     const open = expanded.has(row.key);
     const selected = selectedKey === row.key;
     const currentScope = scope && JSON.stringify(scope.path) === row.key;
+    const isTargetLayer =
+      row.type === 'layer' && row.layerIndex === effectiveTargetLayerIndex;
     const icon = row.type === 'layer' ? Layers : row.type === 'group' ? Folder : row.type === 'bitmap' ? Image : Diamond;
     return <div role="none" key={row.key}>
       <div role="treeitem" aria-label={row.label} aria-selected={selected}
         aria-expanded={row.children.length ? open : undefined} aria-level={depth + 1}
         tabIndex={0} className="fla-structure-row" data-current-scope={currentScope || undefined}
+        data-target-layer={isTargetLayer || undefined}
         style={{ paddingInlineStart: depth * 16 }}
-        onClick={() => { if (row.node) {
-          if (!scope) setScope([], row.path, row.regionRef ?? null);
-          else selectionStore.setSelectedStructuredNodeSelection(row.path, row.regionRef ?? null);
-        } else selectionStore.setSelectedStructuredNodeSelection(null, null); }}
+        onClick={() => {
+          if (row.type === 'layer') {
+            if (row.layerIndex !== undefined) setTargetLayerIndex(row.layerIndex);
+            selectionStore.setSelectedStructuredNodeSelection(null, null);
+            return;
+          }
+          if (row.node) {
+            if (!scope) setScope([], row.path, row.regionRef ?? null);
+            else selectionStore.setSelectedStructuredNodeSelection(row.path, row.regionRef ?? null);
+            const layerIndex = layerIndexOfNodePath(target.frame, row.path);
+            if (layerIndex !== null) setTargetLayerIndex(layerIndex);
+          } else selectionStore.setSelectedStructuredNodeSelection(null, null);
+        }}
         onDoubleClick={() => { if (row.node && isFlaGraphicNodeEnterable(row.node, target.animation.structure)) setScope(row.path, null); }}
         onKeyDown={event => {
           if ((event.key === 'ArrowRight' || event.key === 'ArrowLeft') && row.children.length) {
@@ -232,6 +382,11 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
         >
           {row.label}
         </span>
+        {isTargetLayer ? (
+          <small className="fla-structure-layer-target" data-testid={`native-target-layer-badge-${row.layerIndex}`}>
+            目标层
+          </small>
+        ) : null}
         {row.type === 'opaque' && (!row.node || !isFlaGraphicNodeTransformable(row.node)) &&
           !(scope?.editMode === 'instance' && row.node?.type === 'opaque' && row.node.editableText)
           ? <span title="当前对象只读" aria-label="当前对象只读"><LockKeyhole size={12} /></span> : null}
@@ -296,6 +451,398 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
           : selectedAssessment?.reason ?? null);
   const hasInvalidStaged = stagedAssessments.some((entry) => !entry.assessment.extractable);
   const canCreateAdaptiveCharacter = stagedSubtrees.length >= 2 && !hasInvalidStaged;
+  const isNativeDefinition = isNativeFlaGraphicDefinition(target.animation);
+  const stagedHasRegionSelection = stagedSubtrees.some(
+    (item) => item.regionRef !== undefined || item.regionVector !== undefined,
+  );
+  const canCreateNativeGraphic =
+    stagedSubtrees.length >= 2 && !hasInvalidStaged && !stagedHasRegionSelection;
+  const selectedStructureNode = path?.length
+    ? getFlaGraphicNodeAtPath(target.frame, path, target.animation.structure)
+    : null;
+  const selectedNativeNodeEditable =
+    isNativeDefinition &&
+    selectedStructureNode !== null &&
+    selectedStructureNode.authored === 'native' &&
+    !target.layer.locked;
+  const selectedNativeGroupEditable =
+    selectedNativeNodeEditable &&
+    selectedStructureNode?.type === 'group';
+  const isDefinitionEditing = scope?.editMode === 'definition';
+  const selectedNativeLeafEditable =
+    isNativeDefinition &&
+    isDefinitionEditing &&
+    selectedStructureNode !== null &&
+    selectedStructureNode.authored === 'native' &&
+    (selectedStructureNode.type === 'opaque' || selectedStructureNode.type === 'bitmap') &&
+    !target.layer.locked;
+
+  /**
+   * Instance structure edits are never implicit: the creator explicitly enters
+   * the shared Definition, where one confirmed edit updates every shared
+   * instance (and an independent copy stays independent).
+   */
+  const enterSharedDefinitionEditing = (): void => {
+    selectionStore.setStructuredEditScope({
+      targetKey: target.key,
+      sessionKey: target.sessionKey,
+      editMode: 'definition',
+      frameOrdinal: target.frameOrdinal,
+      path: path ? [...path] : (scope?.path ?? []),
+    });
+    setNativeNotice('已进入共享编辑：结构修改会同步到所有实例。');
+    setExtractError(null);
+  };
+
+  /**
+   * #1488 entry: explicitly make the *current instance* independent by copying
+   * its shared Definition through the existing independent-copy capability and
+   * re-pointing only this layer. Nothing else is changed implicitly; the legal
+   * scope/selection is re-resolved onto the private copy and shared editing is
+   * then safe because the copy is no longer shared with other instances.
+   */
+  const handleMakeInstanceDefinitionIndependent = (): void => {
+    setExtractError(null);
+    setNativeNotice(null);
+    setNativePickerError(null);
+    if (!isNativeDefinition) return;
+    if (scope?.editMode === 'definition') {
+      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
+      return;
+    }
+    if (target.layer.locked) {
+      setExtractError('当前实例图层已锁定，无法建立独立副本。');
+      return;
+    }
+    let copied: { animationId: string; name: string };
+    try {
+      copied = layerStore.duplicateNativeGraphicDefinitionForInstance({
+        animationId: target.animation.id,
+        shotId: target.shotId,
+        layerId: target.layerId,
+      });
+    } catch (error) {
+      setExtractError(
+        error instanceof Error ? error.message : '建立实例独立副本失败。',
+      );
+      return;
+    }
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find(
+      (candidate) => candidate.id === target.shotId,
+    ) ?? null;
+    const liveTarget = resolveFlaGraphicEditTarget({
+      project: liveSnapshot?.project ?? null,
+      projectRoot: liveSnapshot?.projectRoot ?? null,
+      projectInstanceId: editorProjectStore.getProjectInstanceId(),
+      shot: liveShot,
+      layerId: target.layerId,
+    });
+    if (liveTarget) {
+      const structure = liveTarget.animation.structure;
+      const nextScopePath =
+        revalidateFlaGraphicNodePathWithParentFallback(
+          liveTarget.frame,
+          scope?.path ?? [],
+          structure,
+        ).path ?? [];
+      selectionStore.setStructuredEditScope({
+        targetKey: liveTarget.key,
+        sessionKey: liveTarget.sessionKey,
+        editMode: 'definition',
+        frameOrdinal: liveTarget.frameOrdinal,
+        path: nextScopePath,
+      });
+      const nextSelection = revalidateFlaGraphicNodePathWithParentFallback(
+        liveTarget.frame,
+        path,
+        structure,
+      ).path;
+      if (nextSelection) {
+        selectionStore.setSelectedStructuredNodeSelection(nextSelection, regionRef);
+      }
+    }
+    setInstanceCopyNotice(
+      `已为当前实例建立独立副本「${copied.name}」，后续内容修改只影响此实例；其他共享实例仍使用原元件。`,
+    );
+  };
+
+  const openNativeContentPicker = (mode: 'add' | 'replace'): void => {
+    if (!snapshot) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    setNativePickerError(null);
+    if (!isDefinitionEditing) {
+      setExtractError('结构修改需要先进入共享编辑，避免默默影响所有实例。');
+      return;
+    }
+    if (target.layer.locked) {
+      setExtractError('当前实例图层已锁定，无法修改共享元件内容。');
+      return;
+    }
+    if (mode === 'add' && frameLayers.length === 0) {
+      setExtractError('当前作者帧没有内容图层，请先新增图层再添加内容。');
+      return;
+    }
+    if (mode === 'replace' && (!path?.length || !selectedNativeLeafEditable)) {
+      return;
+    }
+    const targetLayer = frameLayers[effectiveTargetLayerIndex];
+    if (!targetLayer) {
+      setExtractError('当前作者帧找不到目标内容层，请重新选择目标层。');
+      return;
+    }
+    setNativePicker({
+      mode,
+      sessionKey: target.sessionKey,
+      shotId: target.shotId,
+      layerId: target.layerId,
+      animationId: target.animation.id,
+      authoredFrameOrdinal: target.frameOrdinal,
+      exposureFrameOrdinal: target.exposureFrameOrdinal,
+      targetLayer: captureNativeTargetLayer(targetLayer, effectiveTargetLayerIndex, snapshot.revision),
+      ...(mode === 'replace' && path ? { nodePath: [...path] } : {}),
+    });
+  };
+
+  /**
+   * One confirmation = one History step. The target and the source are both
+   * re-resolved from the live Project before writing, so a cancelled picker or a
+   * target/frame/instance switch can never write into the wrong Definition.
+   */
+  const confirmNativeContentPicker = (source: NativeGraphicNodeSource): void => {
+    const pending = nativePicker;
+    if (!pending) return;
+    setNativePickerError(null);
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    if (!liveSnapshot) {
+      setNativePickerError('当前项目未打开，无法写入。');
+      return;
+    }
+    const liveShot = liveSnapshot.project.shots.find(
+      (candidate) => candidate.id === pending.shotId,
+    );
+    const liveTarget = resolveFlaGraphicEditTarget({
+      project: liveSnapshot.project,
+      projectRoot: liveSnapshot.projectRoot,
+      projectInstanceId: editorProjectStore.getProjectInstanceId(),
+      shot: liveShot ?? null,
+      layerId: pending.layerId,
+      exposure: {
+        animationId: pending.animationId,
+        exposureFrameOrdinal: pending.exposureFrameOrdinal,
+      },
+    });
+    if (
+      !liveTarget ||
+      liveTarget.animation.id !== pending.animationId ||
+      liveTarget.layerId !== pending.layerId ||
+      liveTarget.sessionKey !== pending.sessionKey
+    ) {
+      setNativePickerError('目标元件或实例已变化，请重新选择内容。');
+      return;
+    }
+    if (liveTarget.frameOrdinal !== pending.authoredFrameOrdinal) {
+      setNativePickerError('目标作者帧已切换，请重新选择内容。');
+      return;
+    }
+    const liveScope = selectionStore.getStructuredEditScope();
+    if (!liveScope || liveScope.editMode !== 'definition') {
+      setNativePickerError('请先进入共享编辑，避免默默影响所有实例。');
+      return;
+    }
+    if (liveScope.frameOrdinal !== pending.authoredFrameOrdinal) {
+      setNativePickerError('目标作者帧已切换，请重新选择内容。');
+      return;
+    }
+    if (liveTarget.layer.locked) {
+      setNativePickerError('当前实例图层已锁定，无法修改共享元件内容。');
+      return;
+    }
+    try {
+      describeNativeGraphicNodeSource(liveSnapshot.project, source);
+    } catch (error) {
+      setNativePickerError(
+        error instanceof Error ? error.message : '所选内容已不可用，请重新选择。',
+      );
+      return;
+    }
+    try {
+      if (pending.mode === 'add') {
+        const targetLayerIndex = resolveNativeTargetLayerIndex(
+          liveTarget.frame,
+          pending.targetLayer,
+          liveSnapshot.revision,
+        );
+        if (targetLayerIndex === null) {
+          setNativePickerError('目标内容层已变化，请重新选择目标层。');
+          return;
+        }
+        const createdPath = layerStore.addNativeGraphicNode({
+          animationId: pending.animationId,
+          frameOrdinal: liveTarget.frameOrdinal,
+          layerIndex: targetLayerIndex,
+          source,
+        });
+        if (createdPath.length > 0) {
+          selectionStore.setSelectedStructuredNodeSelection(createdPath, null);
+        }
+        setNativeNotice(
+          `已添加内容到「${liveTarget.frame.layers[targetLayerIndex]?.name || `图层 ${targetLayerIndex + 1}`}」。`,
+        );
+      } else {
+        if (!pending.nodePath?.length) {
+          setNativePickerError('缺少要替换的节点，请重新选择。');
+          return;
+        }
+        const liveNode = getFlaGraphicNodeAtPath(
+          liveTarget.frame,
+          pending.nodePath,
+          liveTarget.animation.structure,
+        );
+        if (
+          !liveNode ||
+          liveNode.authored !== 'native' ||
+          liveNode.type === 'group' ||
+          liveNode.type === 'symbol'
+        ) {
+          setNativePickerError('目标节点已变化，请重新选择要替换的节点。');
+          return;
+        }
+        layerStore.replaceNativeGraphicNode({
+          animationId: pending.animationId,
+          frameOrdinal: liveTarget.frameOrdinal,
+          nodePath: pending.nodePath,
+          source,
+        });
+        setNativeNotice('已替换所选节点内容，节点身份与位置保持不变。');
+      }
+      setNativePicker(null);
+    } catch (error) {
+      setNativePickerError(
+        error instanceof Error ? error.message : '写入原生内容失败。',
+      );
+    }
+  };
+
+  const handleCreateNativeGraphic = (): void => {
+    if (!canCreateNativeGraphic) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    try {
+      const result = layerStore.createNativeGraphicFromSelection({
+        shotId: target.shotId,
+        layerId: target.layerId,
+        frameOrdinal: target.frameOrdinal,
+        nodePaths: stagedSubtrees.map((item) => item.nodePath),
+      });
+      setStagedSubtrees([]);
+      setNativeNotice(`已创建原生元件“${result.name}”，可在素材库中放置多个实例。`);
+    } catch (error) {
+      setExtractError(
+        error instanceof Error ? error.message : '创建原生元件失败。',
+      );
+    }
+  };
+
+  const handleNativeNodeDelete = (): void => {
+    if (!path?.length) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    try {
+      layerStore.removeNativeGraphicNode(target.animation.id, target.frameOrdinal, path);
+      selectionStore.setSelectedStructuredNodeSelection(null, null);
+      setNativeNotice('已删除节点及其子节点。');
+    } catch (error) {
+      setExtractError(error instanceof Error ? error.message : '删除节点失败。');
+    }
+  };
+
+  const handleNativeNodeMove = (direction: 1 | -1): void => {
+    if (!path?.length) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    try {
+      layerStore.moveNativeGraphicNode(target.animation.id, target.frameOrdinal, path, direction);
+      setNativeNotice(direction > 0 ? '已前移节点。' : '已后移节点。');
+    } catch (error) {
+      setExtractError(error instanceof Error ? error.message : '调整节点顺序失败。');
+    }
+  };
+
+  const handleNativeNodeDuplicate = (): void => {
+    if (!path?.length) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    const duplicateLayerIndex = layerIndexOfNodePath(target.frame, path) ?? 0;
+    try {
+      const createdPath = layerStore.addNativeGraphicNode({
+        animationId: target.animation.id,
+        frameOrdinal: target.frameOrdinal,
+        layerIndex: duplicateLayerIndex,
+        source: {
+          animationId: target.animation.id,
+          frameOrdinal: target.frameOrdinal,
+          nodePath: path,
+        },
+        afterNodePath: path,
+      });
+      if (createdPath.length > 0) {
+        selectionStore.setSelectedStructuredNodeSelection(createdPath, null);
+      }
+      setNativeNotice('已把所选节点复制为新节点。');
+    } catch (error) {
+      setExtractError(error instanceof Error ? error.message : '复制节点失败。');
+    }
+  };
+
+  const handleNativeNodeUngroup = (): void => {
+    if (!path?.length) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    try {
+      const nodePaths = layerStore.ungroupNativeGraphicNode(
+        target.animation.id,
+        target.frameOrdinal,
+        path,
+      );
+      const firstPath = nodePaths[0];
+      selectionStore.setSelectedStructuredNodeSelection(firstPath ?? null, null);
+      setNativeNotice('已解组所选节点。');
+    } catch (error) {
+      setExtractError(error instanceof Error ? error.message : '解组节点失败。');
+    }
+  };
+
+  const canGroupStagedNodes =
+    isNativeDefinition &&
+    isDefinitionEditing &&
+    stagedSubtrees.length >= 2 &&
+    stagedSubtrees.every(
+      (item) =>
+        item.nodePath.length === 1 &&
+        item.regionRef === undefined &&
+        item.regionVector === undefined,
+    );
+
+  const handleNativeGroupStagedNodes = (): void => {
+    if (!canGroupStagedNodes) return;
+    setExtractError(null);
+    setNativeNotice(null);
+    try {
+      const groupPath = layerStore.groupNativeGraphicNodes({
+        animationId: target.animation.id,
+        frameOrdinal: target.frameOrdinal,
+        nodePaths: stagedSubtrees.map((item) => item.nodePath),
+      });
+      setStagedSubtrees([]);
+      const groupId = groupPath[0];
+      selectionStore.setSelectedStructuredNodeSelection(groupId ? [groupId] : null, null);
+      setNativeNotice('已将所选节点组合为分组。');
+    } catch (error) {
+      setExtractError(error instanceof Error ? error.message : '组合节点失败。');
+    }
+  };
 
   const handleExtractIndependentRegion = (): void => {
     if (!path?.length || !activeRegionForSelection || shapeEditInfo?.isExtractedSibling) {
@@ -411,6 +958,125 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
         {allRows.find(row => row.key === JSON.stringify(ancestor))?.label ?? '组'}</button></span>; })}
     </nav> : null}
     <div role="tree" aria-label="元件结构" className="fla-structure-tree" ref={treeRef}>{rows.map(row => renderRow(row, 0))}</div>
+    {isNativeDefinition ? (
+      isDefinitionEditing ? (
+        <div className="native-content-authoring" data-testid="native-content-authoring">
+          <div className="native-content-authoring-head">
+            <DecorativeIcon icon={Link2} size={14} />
+            <strong>共享元件内容</strong>
+            <small>修改同步到所有实例</small>
+          </div>
+          <div className="native-content-layer-row" role="group" aria-label="目标内容层">
+            {frameLayers.length === 0 ? (
+              <span className="native-content-layer-empty">当前作者帧没有内容图层</span>
+            ) : (
+              frameLayers.map((layer, index) => (
+                <button
+                  aria-pressed={index === effectiveTargetLayerIndex}
+                  className={`native-content-layer-chip${index === effectiveTargetLayerIndex ? ' is-selected' : ''}`}
+                  data-testid={`native-target-layer-${index}`}
+                  key={`${layer.name}:${index}`}
+                  onClick={() => setTargetLayerIndex(index)}
+                  title={`添加到「${layer.name || `图层 ${index + 1}`}」`}
+                  type="button"
+                >
+                  {layer.name || `图层 ${index + 1}`}
+                </button>
+              ))
+            )}
+          </div>
+          <div className="native-content-authoring-actions">
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-content-add"
+              disabled={target.layer.locked || frameLayers.length === 0}
+              onClick={() => openNativeContentPicker('add')}
+              type="button"
+            >
+              <Plus aria-hidden="true" size={14} />
+              添加内容
+            </button>
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-content-replace"
+              disabled={!selectedNativeLeafEditable}
+              onClick={() => openNativeContentPicker('replace')}
+              title={
+                selectedNativeLeafEditable
+                  ? `替换「${selectedStructureNode?.id ?? ''}」的内容`
+                  : '请先选择一个原生叶节点'
+              }
+              type="button"
+            >
+              替换内容
+            </button>
+            <span className="fla-subtree-create-hint">
+              目标：{effectiveTargetLayerName}
+              {path?.length ? ` · ${selectedNativeLeafEditable ? '可替换所选节点' : '所选节点不可替换'}` : ''}
+            </span>
+          </div>
+        </div>
+      ) : (
+        <div className="native-content-enter-shared" data-testid="native-content-instance-note">
+          <p className="fla-subtree-note">
+            当前为实例编辑。结构修改会同步到所有共享实例，请先进入共享编辑。
+          </p>
+          <div className="fla-subtree-action-row">
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-enter-shared-edit"
+              onClick={enterSharedDefinitionEditing}
+              type="button"
+            >
+              <Link2 aria-hidden="true" size={14} />
+              进入共享编辑
+            </button>
+            <button
+              className="fla-subtree-stage-button"
+              data-testid="native-definition-copy-for-instance"
+              onClick={handleMakeInstanceDefinitionIndependent}
+              title="复制当前共享元件为一个只属于此实例的独立副本，之后可安全添加或替换内容"
+              type="button"
+            >
+              <Copy aria-hidden="true" size={14} />
+              独立此实例的 Definition 副本
+            </button>
+          </div>
+        </div>
+      )
+    ) : null}
+    {isNativeDefinition && nativePicker && snapshot ? (
+      <NativeGraphicContentPicker
+        error={nativePickerError}
+        mode={nativePicker.mode}
+        onCancel={() => {
+          setNativePicker(null);
+          setNativePickerError(null);
+        }}
+        onConfirm={confirmNativeContentPicker}
+        project={snapshot.project}
+        projectRoot={snapshot.projectRoot}
+        targetDefinitionId={target.animation.id}
+        targetFrameOrdinal={nativePicker.authoredFrameOrdinal}
+        targetLayerName={pendingTargetLayerName}
+        {...(nativePicker.mode === 'replace' && nativePicker.nodePath
+          ? {
+              targetNodeLabel:
+                allRows.find((row) => row.key === JSON.stringify(nativePicker.nodePath))?.label ??
+                '所选节点',
+            }
+          : {})}
+      />
+    ) : null}
+    {instanceCopyNotice ? (
+      <p
+        className="fla-subtree-note"
+        data-testid="native-instance-copy-notice"
+        role="status"
+      >
+        {instanceCopyNotice}
+      </p>
+    ) : null}
     {path?.length || stagedSubtrees.length > 0 || extractError ? (
       <div className="fla-subtree-panel" data-testid="fla-subtree-panel">
         {path?.length ? (
@@ -434,6 +1100,52 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
               >
                 提取为独立区域
               </button>
+            ) : null}
+            {isNativeDefinition && selectedNativeNodeEditable && isDefinitionEditing ? (
+              <>
+                <button
+                  type="button"
+                  className="fla-subtree-stage-button"
+                  data-testid="native-node-move-backward"
+                  onClick={() => handleNativeNodeMove(-1)}
+                >
+                  后移
+                </button>
+                <button
+                  type="button"
+                  className="fla-subtree-stage-button"
+                  data-testid="native-node-move-forward"
+                  onClick={() => handleNativeNodeMove(1)}
+                >
+                  前移
+                </button>
+                <button
+                  type="button"
+                  className="fla-subtree-stage-button"
+                  data-testid="native-node-duplicate"
+                  onClick={handleNativeNodeDuplicate}
+                >
+                  复制为节点
+                </button>
+                <button
+                  type="button"
+                  className="fla-subtree-stage-button"
+                  data-testid="native-node-delete"
+                  onClick={handleNativeNodeDelete}
+                >
+                  删除节点
+                </button>
+                {selectedNativeGroupEditable ? (
+                  <button
+                    type="button"
+                    className="fla-subtree-stage-button"
+                    data-testid="native-node-ungroup"
+                    onClick={handleNativeNodeUngroup}
+                  >
+                    解组
+                  </button>
+                ) : null}
+              </>
             ) : null}
             <span className="fla-subtree-selection-name" title={selectedDisplayLabel}>
               {selectedDisplayLabel}
@@ -478,18 +1190,43 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
               >
                 创建角色
               </button>
+              <button
+                type="button"
+                className="fla-subtree-create-button"
+                data-testid="native-graphic-create"
+                disabled={!canCreateNativeGraphic}
+                onClick={handleCreateNativeGraphic}
+              >
+                创建原生元件
+              </button>
+              <button
+                type="button"
+                className="fla-subtree-create-button"
+                data-testid="native-group-staged"
+                disabled={!canGroupStagedNodes}
+                onClick={handleNativeGroupStagedNodes}
+              >
+                组合为分组
+              </button>
               <span className="fla-subtree-create-hint">
                 {stagedSubtrees.length < 2
                   ? '再选 1 个零件即可创建'
-                  : hasInvalidStaged
-                    ? '请先移除失效节点'
-                    : `已选 ${stagedSubtrees.length} 个独立零件`}
+                  : stagedHasRegionSelection
+                    ? '创建原生元件需选择整节点，不支持区域级选择'
+                    : hasInvalidStaged
+                      ? '请先移除失效节点'
+                      : `已选 ${stagedSubtrees.length} 个独立零件`}
               </span>
             </div>
           </div>
         ) : null}
         {extractError ? (
           <p className="fla-subtree-error" role="alert">{extractError}</p>
+        ) : null}
+        {nativeNotice ? (
+          <p className="fla-subtree-note" role="status" data-testid="native-graphic-notice">
+            {nativeNotice}
+          </p>
         ) : null}
       </div>
     ) : null}

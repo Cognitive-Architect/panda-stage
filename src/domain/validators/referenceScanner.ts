@@ -53,7 +53,7 @@ export interface ExpressionReference {
 }
 
 export interface CharacterActionReference {
-  kind: 'timeline-character-action-event' | 'shot-template-character-action-event';
+  kind: 'timeline-character-action-event' | 'shot-template-character-action-event' | 'character-action-origin';
   path: string;
   label: string;
 }
@@ -346,6 +346,167 @@ export function scanAssetReferences(
   return references;
 }
 
+export type AnimationDefinitionReferenceKind =
+  | 'shot-clip-visual'
+  | 'shot-layer'
+  | 'shot-background'
+  | 'timeline-graphic-event'
+  | 'character-expression'
+  | 'character-mouth'
+  | 'character-talking'
+  | 'character-action'
+  | 'character-part'
+  | 'animation-segment';
+
+export interface AnimationDefinitionReference {
+  kind: AnimationDefinitionReferenceKind;
+  path: string;
+  label: string;
+}
+
+/**
+ * Lists every persisted owner that still references one Animation Definition.
+ * Reused by Definition deletion protection so a shared/native Graphic can never
+ * be removed while a Layer instance, Character part, event, or saved segment
+ * still points at it.
+ */
+export function scanAnimationDefinitionReferences(
+  project: Project,
+  animationId: string,
+): AnimationDefinitionReference[] {
+  const references: AnimationDefinitionReference[] = [];
+
+  const scanShot = (
+    content: Pick<Project['shots'][number], 'layers' | 'backgroundLayerId' | 'timelineEvents'>,
+    path: string,
+    label: string,
+  ): void => {
+    content.layers.forEach((layer, layerIndex) => {
+      if (layer.source.kind === 'animation' && layer.source.animationId === animationId) {
+        const isBackground = content.backgroundLayerId === layer.id;
+        references.push({
+          kind: isBackground ? 'shot-background' : 'shot-layer',
+          path: `${path}.layers[${layerIndex}].source.animationId`,
+          label: `${label}的${isBackground ? '背景' : '动画'}图层“${layer.name}”`,
+        });
+      }
+      const clip = layer.animationClip;
+      if (clip?.version === 1) {
+        clip.targetBases.forEach(({ visualSource }, basisIndex) => {
+          if (visualSource.kind === 'fla-graphic' && visualSource.animationId === animationId) {
+            references.push({
+              kind: 'shot-clip-visual',
+              path: `${path}.layers[${layerIndex}].animationClip.targetBases[${basisIndex}].visualSource.animationId`,
+              label: `${label}的冻结动画视觉“${layer.name}”`,
+            });
+          }
+        });
+      } else if (clip?.version === 2) {
+        clip.targetBases.forEach((basis, basisIndex) => {
+          if (basis.animationId === animationId) {
+            references.push({
+              kind: 'shot-clip-visual',
+              path: `${path}.layers[${layerIndex}].animationClip.targetBases[${basisIndex}].animationId`,
+              label: `${label}的元件动画“${layer.name}”`,
+            });
+          }
+        });
+      }
+    });
+    content.timelineEvents.forEach((event, eventIndex) => {
+      if (
+        (event.type === 'graphic-frame' || event.type === 'graphic-playback') &&
+        event.animationId === animationId
+      ) {
+        references.push({
+          kind: 'timeline-graphic-event',
+          path: `${path}.timelineEvents[${eventIndex}].animationId`,
+          label: `${label}的元件帧事件`,
+        });
+      }
+    });
+  };
+  project.shots.forEach((shot, index) => scanShot(shot, `shots[${index}]`, `镜头“${shot.name}”`));
+  project.shotTemplates?.forEach((template, index) => {
+    scanShot(template.snapshot, `shotTemplates[${index}].snapshot`, `镜头模板“${template.name}”`);
+  });
+
+  for (const [animationSegmentIndex, segment] of (project.animationSegments ?? []).entries()) {
+    if (segment.animationId !== animationId) continue;
+    references.push({
+      kind: 'animation-segment',
+      path: `animationSegments[${animationSegmentIndex}].animationId`,
+      label: `可复用片段“${segment.name}”`,
+    });
+  }
+
+  project.characters.forEach((character, characterIndex) => {
+    if (character.talkingAnimationId === animationId) {
+      references.push({
+        kind: 'character-talking',
+        path: `characters[${characterIndex}].talkingAnimationId`,
+        label: `角色“${character.name}”的说话动画`,
+      });
+    }
+    for (const [expressionId, source] of Object.entries(character.expressionTalkingSources ?? {})) {
+      if (source.animationId !== animationId) continue;
+      const expression = (character.expressions ?? []).find((entry) => entry.id === expressionId);
+      references.push({
+        kind: 'character-talking',
+        path: `characters[${characterIndex}].expressionTalkingSources.${expressionId}.animationId`,
+        label: `角色“${character.name}”的表情“${expression?.name ?? ''}”专属说话动画`,
+      });
+    }
+    for (const [poseIndex, pose] of (character.mouthPoseSet?.poses ?? []).entries()) {
+      if (pose.source.kind !== 'fla-graphic' || pose.source.animationId !== animationId) continue;
+      references.push({
+        kind: 'character-mouth',
+        path: `characters[${characterIndex}].mouthPoseSet.poses[${poseIndex}].source.animationId`,
+        label: `角色“${character.name}”的口型“${pose.name}”`,
+      });
+    }
+    if (
+      character.mouthOpenVisualSource &&
+      character.mouthOpenVisualSource.animationId === animationId
+    ) {
+      references.push({
+        kind: 'character-mouth',
+        path: `characters[${characterIndex}].mouthOpenVisualSource.animationId`,
+        label: `角色“${character.name}”的张嘴状态`,
+      });
+    }
+    (character.actions ?? []).forEach((action, actionIndex) => {
+      if (!('animationId' in action) || action.animationId !== animationId) return;
+      references.push({
+        kind: 'character-action',
+        path: `characters[${characterIndex}].actions[${actionIndex}].animationId`,
+        label: `角色“${character.name}”的动作`,
+      });
+    });
+    (character.expressions ?? []).forEach((expression, expressionIndex) => {
+      if (expression.visualSource?.animationId !== animationId) return;
+      references.push({
+        kind: 'character-expression',
+        path: `characters[${characterIndex}].expressions[${expressionIndex}].visualSource.animationId`,
+        label: `角色“${character.name}”的表情“${expression.name}”`,
+      });
+    });
+    if (character.mode === 'adaptive-parts') {
+      character.parts.forEach((part, partIndex) => {
+        const visualSource = resolveCharacterPartVisualSource(part);
+        if (visualSource.kind !== 'fla-graphic' || visualSource.animationId !== animationId) return;
+        references.push({
+          kind: 'character-part',
+          path: `characters[${characterIndex}].parts[${partIndex}].visualSource.animationId`,
+          label: `角色“${character.name}”的零件“${part.displayName ?? part.partId}”`,
+        });
+      });
+    }
+  });
+
+  return references;
+}
+
 export function scanCharacterReferences(
   project: Project,
   characterId: string,
@@ -505,6 +666,17 @@ export function scanCharacterActionReferences(
         path: `shots[${shotIndex}].timelineEvents[${eventIndex}].actionId`,
         label: `镜头“${shot.name}”中的角色动作段`,
       });
+    });
+  });
+  // #1449: instance-scoped copies keep a provenance link to their origin action.
+  const character = project.characters.find((entry) => entry.id === characterId);
+  const characterIndex = project.characters.findIndex((entry) => entry.id === characterId);
+  (character && 'actions' in character ? character.actions ?? [] : []).forEach((action, actionIndex) => {
+    if (!('originActionId' in action) || action.originActionId !== actionId) return;
+    references.push({
+      kind: 'character-action-origin',
+      path: `characters[${characterIndex}].actions[${actionIndex}].originActionId`,
+      label: `动作“${action.name}”是它的独立副本`,
     });
   });
   project.shotTemplates?.forEach((template, templateIndex) => {

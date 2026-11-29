@@ -2,12 +2,14 @@ import {
   isFlaGraphicDefinition,
   ProjectSchema,
   resolveCharacterPartVisualSource,
+  type AnimationDefinition,
   type Asset,
   type Character,
   type CharacterAction,
   type CharacterBodyPose,
   type CharacterExpression,
   type CharacterMotionMapping,
+  type FlaGraphicDefinition,
   type FlaGraphicStructure,
   type FlaGraphicStructureNode,
   type ImageAsset,
@@ -22,11 +24,14 @@ import {
 import {
   analyzeProjectResourceReuse,
   resolveDefinitionReusePlan,
+  resolveSharedActionForImport,
+  dedupeImportedMotionMappings,
+  type ImportedMotionMappingCandidate,
   type ProjectResourceReusableDefinition,
   type ProjectResourceReuseDiagnostic,
   type ProjectResourceReuseSelection,
 } from './ProjectResourceImportReuse';
-import { buildShotFromTemplateSnapshot } from './ShotService';
+import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions } from './ShotService';
 
 export type ProjectResourceImportItemKind =
   | 'character'
@@ -407,10 +412,10 @@ export function collectProjectResourceClosure(
       );
       if (hasStructureFrame) {
         // Optional display/fallback SVG frame asset if present in source project.
-        if (assetsById.has(frame.assetId)) {
+        if (frame.assetId && assetsById.has(frame.assetId)) {
           collectAsset(frame.assetId, 'image', animLabel);
         }
-      } else {
+      } else if (frame.assetId) {
         collectAsset(frame.assetId, 'image', animLabel);
       }
     }
@@ -544,6 +549,15 @@ export function collectProjectResourceClosure(
             collectAnimation(basis.visualSource.animationId, templateLabel);
           }
         }
+      } else if (layer.animationClip?.version === 2) {
+        for (const basis of layer.animationClip.targetBases) {
+          collectAnimation(basis.animationId, templateLabel);
+        }
+      }
+    }
+    for (const event of snapshot.timelineEvents) {
+      if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
+        collectAnimation(event.animationId, templateLabel);
       }
     }
     for (const clip of snapshot.audioClips) {
@@ -1181,15 +1195,26 @@ function remapCharacterActions(
   allocateId: () => string,
   preallocatedActionIdMap?: ReadonlyMap<string, string>,
 ): { actions?: CharacterAction[]; actionIdMap: Map<string, string> } {
-  const actionIdMap = new Map<string, string>();
+  // The preallocated map covers every imported shared action, plus every
+  // importable private copy as an alias of its imported shared origin.
+  const actionIdMap = new Map<string, string>(preallocatedActionIdMap ?? []);
   if (!actions) return { actionIdMap };
-  const mapped: CharacterAction[] = actions.map((action) => {
-    const nextId = preallocatedActionIdMap?.get(action.id) ?? allocateId();
+  const mapped: CharacterAction[] = [];
+  for (const action of actions) {
+    // #1469 F2: instance isolation is the default. A private modified copy is
+    // never silently promoted into the target project's shared action library:
+    // it is excluded here, while references to it resolve to the imported
+    // shared origin through `actionIdMap` (or degrade when that origin is
+    // missing). The copy's private owner Layer lives in the source project and
+    // cannot be re-created by a resource import.
+    if ('kind' in action && action.instanceScope) continue;
+    const nextId = actionIdMap.get(action.id) ?? allocateId();
     actionIdMap.set(action.id, nextId);
     if ('kind' in action) {
-      return {
-        ...action,
+      mapped.push({
         id: nextId,
+        name: action.name,
+        kind: 'layered',
         tracks: action.tracks.map((track) => ({
           ...track,
           partId: remapPartId(track.partId),
@@ -1207,16 +1232,20 @@ function remapCharacterActions(
               })),
             }
           : {}),
-      };
+      });
+      continue;
     }
-    return {
+    mapped.push({
       ...action,
       id: nextId,
       animationId: remapAnimation(action.animationId),
       placement: { ...action.placement },
-    };
-  });
-  return { actions: mapped, actionIdMap };
+    });
+  }
+  return {
+    ...(mapped.length > 0 ? { actions: mapped } : {}),
+    actionIdMap,
+  };
 }
 
 function remapMouthPoseSet(
@@ -1444,6 +1473,12 @@ export function buildImportedProjectCandidate(options: {
   const characterNameMap = new Map<string, string>();
   const characterPartIdMaps = new Map<string, Map<string, string>>();
   const characterActionIdMaps = new Map<string, Map<string, string>>();
+  /**
+   * Source action ids that are shared (not instance-private) per Character. A
+   * `motionMapping` that already referenced a shared origin must win the #1470
+   * dedupe over one that only referenced a private copy.
+   */
+  const characterSharedActionIds = new Map<string, Set<string>>();
   const voiceProfileIdMap = new Map<string, string>();
   const reusedCharacterIds: string[] = [];
   const occupiedCharacterNames = new Set(
@@ -1468,12 +1503,16 @@ export function buildImportedProjectCandidate(options: {
           new Map(Object.entries(reused.partIdMap)),
         );
       }
-      if (reused.actionIdMap) {
-        characterActionIdMaps.set(
-          character.id,
-          new Map(Object.entries(reused.actionIdMap)),
-        );
+      const sharedIds = new Set(Object.keys(reused.actionIdMap ?? {}));
+      const actionsById = new Map(character.actions?.map((action) => [action.id, action]));
+      const referenceIds = new Map<string, string>(reused.actionIdMap ? Object.entries(reused.actionIdMap) : []);
+      for (const action of actionsById.values()) {
+        const shared = resolveSharedActionForImport(action, actionsById);
+        const targetId = shared && referenceIds.get(shared.id);
+        if (targetId) referenceIds.set(action.id, targetId);
       }
+      characterActionIdMaps.set(character.id, referenceIds);
+      characterSharedActionIds.set(character.id, sharedIds);
       continue;
     }
     if (!charactersToCreateIds.has(character.id)) {
@@ -1504,11 +1543,29 @@ export function buildImportedProjectCandidate(options: {
       characterPartIdMaps.set(character.id, partIdMap);
     }
     if (character.actions && character.actions.length > 0) {
+      const actionsById = new Map(
+        character.actions.map((action) => [action.id, action]),
+      );
       const actionIdMap = new Map<string, string>();
+      const sharedActionIds = new Set<string>();
+      // #1469 F2: allocate one target id per imported shared action and alias
+      // every importable private copy to it, so `motionMappings` and any other
+      // formal reference remap deterministically regardless of authored order.
       for (const action of character.actions) {
-        actionIdMap.set(action.id, allocateId());
+        const sharedAction = resolveSharedActionForImport(action, actionsById);
+        if (!sharedAction) continue;
+        const targetId = actionIdMap.get(sharedAction.id) ?? allocateId();
+        actionIdMap.set(sharedAction.id, targetId);
+        actionIdMap.set(action.id, targetId);
+        // #1470: remember which source ids are real shared actions so a
+        // collapsed alias group can prefer the mapping that was authored
+        // against the shared origin.
+        if (sharedAction.id === action.id) sharedActionIds.add(action.id);
       }
       characterActionIdMaps.set(character.id, actionIdMap);
+      if (sharedActionIds.size > 0) {
+        characterSharedActionIds.set(character.id, sharedActionIds);
+      }
     }
   }
   for (const voiceProfile of effectiveScope.voiceProfilesToCreate) {
@@ -1551,6 +1608,10 @@ export function buildImportedProjectCandidate(options: {
     }
     return targetId;
   };
+  // #1449: an instance-scoped action copy is private to the Character Layer
+  // instance that owns it in the source project. Cross-project import never
+  // brings that Shot/Layer, so no target-project Layer id can re-establish the
+  // private owner (#1469 F2).
 
   // Phase 2: Rewrite all formal references.
   const importedAssets: Asset[] = [];
@@ -1588,16 +1649,16 @@ export function buildImportedProjectCandidate(options: {
     effectiveScope.animationsToCreate.map((animation) => {
       const targetId = remapAnimation(animation.id);
       const targetName = animationNameMap.get(animation.id)!;
-      const frames = animation.frames.map((frame) => ({
-        ...frame,
-        assetId: remapAssetOptional(frame.assetId),
-      }));
       const importProvenance = {
         sourceProjectId: sourceProject.id,
         sourceDefinitionId: animation.id,
         importedName: targetName,
       };
       if (isFlaGraphicDefinition(animation)) {
+        const frames: FlaGraphicDefinition['frames'] = animation.frames.map((frame) => ({
+          ...frame,
+          ...(frame.assetId ? { assetId: remapAssetOptional(frame.assetId) } : {}),
+        }));
         return {
           ...animation,
           id: targetId,
@@ -1614,11 +1675,15 @@ export function buildImportedProjectCandidate(options: {
           importProvenance,
         };
       }
+      const plainFrames: AnimationDefinition['frames'] = animation.frames.map((frame) => ({
+        ...frame,
+        assetId: remapAssetOptional(frame.assetId),
+      }));
       return {
         ...animation,
         id: targetId,
         name: targetName,
-        frames,
+        frames: plainFrames,
         importProvenance,
       };
     });
@@ -1718,13 +1783,39 @@ export function buildImportedProjectCandidate(options: {
             tip: { ...character.armChain.tip },
           }
         : undefined;
+      const armChains = character.armChains?.map((entry) => ({
+        ...entry,
+        chain: {
+          ...entry.chain,
+          segments: entry.chain.segments.map((segment) => ({
+            ...segment,
+            partId: remapPartId(segment.partId),
+            joint: { ...segment.joint },
+          })),
+          tip: { ...entry.chain.tip },
+        },
+      }));
+      // #1455: a Bone `partId` references the Character's own Part identity,
+      // so it must reuse the same Part remap as the Parts/arm chains.
+      // `parentBoneId` is Character-local and stays intact, keeping the tree
+      // shape unchanged.
+      const bones = character.bones?.map((bone) => ({
+        ...bone,
+        ...(bone.partId ? { partId: remapPartId(bone.partId) } : {}),
+      }));
+      // #1459: a vector skin's Bone ids are Character-local like `parentBoneId`,
+      // while its Part identity must reuse the same Part remap as the Parts.
+      const vectorSkins = character.vectorSkins?.map((skin) => ({
+        ...skin,
+        partId: remapPartId(skin.partId),
+      }));
       // Preserve motionMappings only when the referenced source character, its
       // source action, every rule's sourcePartId, the generatedActionId, and
       // every defined targetPartId are all completely remapped in this batch.
       // When the source character is not imported, drop the dangling mapping
       // while keeping the target character's independent generatedAction usable.
-      const motionMappings: CharacterMotionMapping[] | undefined =
-        character.motionMappings?.flatMap((mapping): CharacterMotionMapping[] => {
+      const mappingCandidates: ImportedMotionMappingCandidate[] =
+        character.motionMappings?.flatMap((mapping): ImportedMotionMappingCandidate[] => {
           const mappedSourceCharacterId = characterIdMap.get(
             mapping.sourceCharacterId,
           );
@@ -1774,14 +1865,23 @@ export function buildImportedProjectCandidate(options: {
           }
           return [
             {
-              ...mapping,
-              sourceCharacterId: mappedSourceCharacterId,
-              sourceActionId: mappedSourceActionId,
-              generatedActionId: mappedGeneratedActionId,
-              rules: remappedRules,
+              mapping: {
+                ...mapping,
+                sourceCharacterId: mappedSourceCharacterId,
+                sourceActionId: mappedSourceActionId,
+                generatedActionId: mappedGeneratedActionId,
+                rules: remappedRules,
+              },
+              preferShared:
+                characterSharedActionIds
+                  .get(mapping.sourceCharacterId)
+                  ?.has(mapping.sourceActionId) ?? false,
+              sourceActionId: mapping.sourceActionId,
+              generatedActionId: mapping.generatedActionId,
             },
           ];
-        });
+        }) ?? [];
+      const motionMappings = dedupeImportedMotionMappings(mappingCandidates);
 
       return {
         ...character,
@@ -1826,9 +1926,14 @@ export function buildImportedProjectCandidate(options: {
           : {}),
         ...(mouthPoseSet ? { mouthPoseSet } : {}),
         ...(expressionTalkingSources ? { expressionTalkingSources } : {}),
-        ...(actions ? { actions } : {}),
+        // #1469 F2: clearing this explicitly prevents the source Character's
+        // promoted private actions from leaking through `...character`.
+        ...(actions ? { actions } : { actions: undefined }),
         ...(bodyPoses ? { bodyPoses } : {}),
         ...(armChain ? { armChain } : {}),
+        ...(armChains ? { armChains } : {}),
+        ...(bones ? { bones } : {}),
+        ...(vectorSkins ? { vectorSkins } : {}),
         ...(motionMappings && motionMappings.length > 0
           ? { motionMappings }
           : { motionMappings: undefined }),
@@ -1840,7 +1945,8 @@ export function buildImportedProjectCandidate(options: {
             ? { partIdMap: Object.fromEntries(partIdMap.entries()) }
             : {}),
           ...(actionIdMap.size > 0
-            ? { actionIdMap: Object.fromEntries(actionIdMap.entries()) }
+            ? { actionIdMap: Object.fromEntries([...actionIdMap].filter(([id]) =>
+                characterSharedActionIds.get(character.id)?.has(id))) }
             : {}),
         },
       };
@@ -1907,14 +2013,17 @@ export function buildImportedProjectCandidate(options: {
         : {}),
       ...(mouthPoseSet ? { mouthPoseSet } : {}),
       ...(expressionTalkingSources ? { expressionTalkingSources } : {}),
-      ...(actions ? { actions } : {}),
+      // #1469 F2: clearing this explicitly prevents the source Character's
+      // promoted private actions from leaking through `...character`.
+      ...(actions ? { actions } : { actions: undefined }),
       importProvenance: {
         sourceProjectId: sourceProject.id,
         sourceDefinitionId: character.id,
         importedName: targetName,
         ...(nonAdaptiveActionIdMap.size > 0
           ? {
-              actionIdMap: Object.fromEntries(nonAdaptiveActionIdMap.entries()),
+              actionIdMap: Object.fromEntries([...nonAdaptiveActionIdMap].filter(([id]) =>
+                characterSharedActionIds.get(character.id)?.has(id))),
             }
           : {}),
       },
@@ -2036,7 +2145,7 @@ export function buildImportedProjectCandidate(options: {
       occupiedShotNames,
     );
     createdShots.push(
-      buildShotFromTemplateSnapshot(template.snapshot, {
+      buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, template.snapshot), {
         allocateId,
         name: allocatedName.name,
         remap: {
@@ -2061,6 +2170,14 @@ export function buildImportedProjectCandidate(options: {
     ) {
       const rest = { ...character };
       delete rest.motionMappings;
+      // #1469 F2: a source Character whose whole action library was private
+      // must not keep its promoted copies through the spread above.
+      if (character.actions === undefined) delete rest.actions;
+      return rest;
+    }
+    if (character.actions === undefined) {
+      const rest = { ...character };
+      delete rest.actions;
       return rest;
     }
     return character;
