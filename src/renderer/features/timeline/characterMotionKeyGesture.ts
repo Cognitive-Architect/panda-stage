@@ -10,6 +10,9 @@ export interface CharacterMotionKeyGroupPreview {
   deltaFrames: number;
   anchorPreviewTimeMs: number;
   previewTimesByOrigin: ReadonlyMap<number, number>;
+  /** #1506 F7: present only when the preview is computed on the SOURCE grid. */
+  sourceDeltaFrames?: number;
+  sourceAnchorFrameTimeMs?: number;
 }
 
 /**

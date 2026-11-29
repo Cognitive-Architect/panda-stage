@@ -90,8 +90,10 @@ it('shows instance-copy source keys on the lane mapped through trim and 2x rate'
     await act(async () => render());
     const markerTimes = [...element.querySelectorAll<HTMLButtonElement>('.character-motion-keys button[data-time-ms]')]
       .map((marker) => Number(marker.dataset.timeMs));
-    // Source keys 250/500 inside [250, 1000) map to Shot 2000/2125 at 2x.
-    expect(markerTimes).toEqual([2000, 2125]);
+    // Source keys 250/500 inside the window map to Shot 2000/2125 at 2x. The
+    // non-loop terminal frame 1000ms is the reachable hold (Shot 2375) and, per
+    // #1506 F8, stays editable instead of being dropped by a theoretical floor.
+    expect(markerTimes).toEqual([2000, 2125, 2375]);
     // Moving the playhead out of the segment falls back to the untouched Layer
     // clip, which has no authored keys for this Part.
     await act(async () => timelineUiStore.seek(1500, 3000));
