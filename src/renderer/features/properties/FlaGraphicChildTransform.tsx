@@ -63,14 +63,14 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     ? node.editableText
     : undefined;
   const textValue = editableText
-    ? target.layer.flaGraphicInstanceTextOverrides?.[String(scope.frameOrdinal)]?.[JSON.stringify(path)] ??
+    ? target.layer.flaGraphicInstanceTextOverrides?.[String(target.frameOrdinal)]?.[JSON.stringify(path)] ??
       editableText.runs[0].characters
     : undefined;
   const internal = scope.editMode === 'definition' && Boolean(time.flaGraphicInternalContext?.timelineAuthoringActive);
   const internalTimeMs = internal ? time.flaGraphicInternalContext?.internalTimeMs ?? 0 : undefined;
   const visual = evaluateFlaGraphicProjectionVisual({
     definition: target.animation,
-    frameOrdinal: scope.frameOrdinal,
+    frameOrdinal: target.frameOrdinal,
     editMode: scope.editMode,
     internalTimeMs,
     timelineAuthoringActive: internal,
@@ -98,7 +98,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
   const legacySkewComposition =
     !internal && !isAffineMatrixTimelineRepresentable(matrix);
   const editable = !target.layer.locked && flaGraphicNodeCanTransform(node) && (!internal || resolveFlaGraphicInternalAuthoringState({
-    structure: target.animation.structure, frameOrdinal: scope.frameOrdinal, nodePath: path, internalTimeMs: internalTimeMs ?? 0, timelineAuthoringActive: true,
+    structure: target.animation.structure, frameOrdinal: target.frameOrdinal, nodePath: path, internalTimeMs: internalTimeMs ?? 0, timelineAuthoringActive: true,
   }).canEditTransform);
 
   const fallbackAssetId = node.type === 'opaque' ? node.fallbackAssetId : undefined;
@@ -122,7 +122,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
   const tweenStructure = target.animation.structure;
   const tweenTargetInfo =
     tweenStructure && activeRegion && !shapeEditInfo?.isExtractedSibling
-      ? resolveFlaGraphicTimelineTarget(tweenStructure, scope.frameOrdinal, path)
+      ? resolveFlaGraphicTimelineTarget(tweenStructure, target.frameOrdinal, path)
       : null;
   const shapeTween = tweenStructure && activeRegion && tweenTargetInfo?.trackId
     ? findFlaShapeTweenTrackForTarget(tweenStructure.shapeTweenTracks, {
@@ -132,7 +132,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
           ? { ownerSymbolDefId: tweenTargetInfo.ownerSymbolDefId }
           : {}),
         regionRef: activeRegion.regionRef,
-        sourceFrameOrdinal: scope.frameOrdinal,
+        sourceFrameOrdinal: target.frameOrdinal,
         sourceNodePath: [...path],
       })
     : null;
@@ -263,9 +263,9 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     }
     if (Object.keys(next).every(key => Math.abs(next[key as keyof typeof next] - matrix[key as keyof typeof matrix]) < 1e-9)) return;
     try {
-      if (scope.editMode === 'instance') layerStore.updateFlaGraphicInstanceTransform(target.layerId, scope.frameOrdinal, path, next);
-      else if (internal) layerStore.updateFlaGraphicTimelineKeyframeTransform(target.layerId, scope.frameOrdinal, path, internalTimeMs ?? 0, next);
-      else layerStore.updateFlaGraphicSharedDefinitionTransform(target.layerId, scope.frameOrdinal, path, next);
+      if (scope.editMode === 'instance') layerStore.updateFlaGraphicInstanceTransform(target.layerId, target.frameOrdinal, path, next);
+      else if (internal) layerStore.updateFlaGraphicTimelineKeyframeTransform(target.layerId, target.frameOrdinal, path, internalTimeMs ?? 0, next);
+      else layerStore.updateFlaGraphicSharedDefinitionTransform(target.layerId, target.frameOrdinal, path, next);
       setError('');
     } catch (failure) { setError(failure instanceof Error ? failure.message : '变换失败。'); }
   };
@@ -275,7 +275,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     try {
       layerStore.updateFlaGraphicShapeRegionFillColor({
         layerId: target.layerId,
-        frameOrdinal: scope.frameOrdinal,
+        frameOrdinal: target.frameOrdinal,
         nodePath: path,
         regionRef: activeRegion.regionRef,
         mode: scope.editMode,
@@ -303,7 +303,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     try {
       layerStore.moveFlaGraphicShapeRegionVertex({
         layerId: target.layerId,
-        frameOrdinal: scope.frameOrdinal,
+        frameOrdinal: target.frameOrdinal,
         nodePath: path,
         regionRef: activeRegion.regionRef,
         mode: scope.editMode,
@@ -339,7 +339,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     try {
       layerStore.createFlaGraphicShapeTween({
         layerId: target.layerId,
-        frameOrdinal: scope.frameOrdinal,
+        frameOrdinal: target.frameOrdinal,
         nodePath: path,
         regionRef: activeRegion.regionRef,
         mode: scope.editMode,
@@ -477,13 +477,13 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
       <label>
         文字
         <textarea
-          key={JSON.stringify([target.key, scope.frameOrdinal, path, textValue])}
+          key={JSON.stringify([target.key, target.frameOrdinal, path, textValue])}
           defaultValue={textValue}
           disabled={target.layer.locked}
           maxLength={FLA_STATIC_TEXT_LIMITS.maxCharsPerText}
           onBlur={event => {
             try {
-              layerStore.updateFlaGraphicInstanceText(target.layerId, scope.frameOrdinal, path, event.currentTarget.value);
+              layerStore.updateFlaGraphicInstanceText(target.layerId, target.frameOrdinal, path, event.currentTarget.value);
               setError('');
             } catch (failure) {
               setError(failure instanceof Error ? failure.message : '替换文字失败。');

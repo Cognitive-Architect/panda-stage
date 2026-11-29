@@ -1068,6 +1068,7 @@ describe('FLA Graphic cross-frame node identity aliases (#1450)', () => {
       layerId: fixture.layerAId,
       animationId: definition.id,
       frameOrdinal: 0,
+      exposureFrameOrdinal: 0,
       selectedNodePath: ['arm-a'],
       internalTimeMs: 500,
       fps: 24,

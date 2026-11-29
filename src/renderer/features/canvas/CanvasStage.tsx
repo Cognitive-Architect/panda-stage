@@ -114,6 +114,7 @@ import { StageLayerSpace } from '../../stage/StageLayerSpace';
 import { CoverageMaskClipGroup } from '../../stage/coverageMaskClip';
 import { SubtitleRenderer } from '../subtitles/SubtitleRenderer';
 import {
+  flaGraphicExposureSelectionFromContext,
   timelineUiStore,
   useTimelineUi,
 } from '../timeline/timelineUiStore';
@@ -157,15 +158,19 @@ import {
   collectFlaGraphicStructureAssetIds,
   clearFlaGraphicEditDraft,
   clearFlaGraphicEditTargetDrafts,
+  createFlaGraphicEditGestureSession,
   flaGraphicNodeCanTransform,
   flaGraphicNodeHasReadyVisual,
   flaGraphicNodePathKey,
   getFlaGraphicNodeAtPath,
+  isFlaGraphicEditGestureSessionCurrent,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
+  revalidateFlaGraphicNodePath,
   resolveFlaGraphicExitScopeTransition,
   retainValidFlaGraphicEditDrafts,
   resolveFlaGraphicEditTarget,
+  type FlaGraphicEditGestureSession,
 } from './flaGraphicEditScope';
 
 // Keep the editor backing store sharp on Windows 125%/150% scaling without
@@ -367,6 +372,7 @@ export function CanvasStage({
   const [flaGraphicEditDrafts, setFlaGraphicEditDrafts] = useState<
     Readonly<Record<string, Readonly<Record<string, AffineMatrix2D>>>>
   >({});
+  const flaGraphicGestureSessionRef = useRef<FlaGraphicEditGestureSession | null>(null);
   const flaGraphicEditParentNodeRef = useRef<Konva.Group | null>(null);
   const flaGraphicEditSelectedNodeRef = useRef<Konva.Group | null>(null);
   const canvasStageElementRef = useRef<HTMLDivElement>(null);
@@ -533,6 +539,30 @@ export function CanvasStage({
   const editContextKey = snapshot && shot && projectInstanceId !== null
     ? JSON.stringify([projectInstanceId, snapshot.project.id, snapshot.projectRoot, shot.id])
     : null;
+  // The played/exposure cell comes from the shared internal-timeline session.
+  // Searching the internal clock never retargets editing; only the played cell
+  // (and the layer/animation identity) can.
+  const flaGraphicInternalContextLayerId =
+    timelineUi.flaGraphicInternalContext?.layerId;
+  const flaGraphicInternalContextAnimationId =
+    timelineUi.flaGraphicInternalContext?.animationId;
+  const flaGraphicInternalExposureOrdinal =
+    timelineUi.flaGraphicInternalContext?.exposureFrameOrdinal;
+  const flaGraphicExposureSelection = useMemo(
+    () =>
+      flaGraphicExposureSelectionFromContext(
+        timelineUi.flaGraphicInternalContext,
+        selectedLayerId,
+      ),
+    // The internal millisecond clock and authoring toggle are intentionally not
+    // dependencies: they render poses, they do not select another exposure.
+    [
+      flaGraphicInternalContextLayerId,
+      flaGraphicInternalContextAnimationId,
+      flaGraphicInternalExposureOrdinal,
+      selectedLayerId,
+    ],
+  );
   const selectedFlaGraphicTarget = useMemo(
     () => resolveFlaGraphicEditTarget({
       project: snapshot?.project ?? null,
@@ -540,8 +570,16 @@ export function CanvasStage({
       projectInstanceId,
       shot,
       layerId: selectedLayerId,
+      exposure: flaGraphicExposureSelection,
     }),
-    [projectInstanceId, selectedLayerId, shot, snapshot?.project, snapshot?.projectRoot],
+    [
+      flaGraphicExposureSelection,
+      projectInstanceId,
+      selectedLayerId,
+      shot,
+      snapshot?.project,
+      snapshot?.projectRoot,
+    ],
   );
   const validFlaGraphicTargetKeys = useMemo(() => {
     if (!snapshot || !shot) return new Set<string>();
@@ -689,11 +727,83 @@ export function CanvasStage({
     if (flaGraphicEditScope) setFlaGraphicEditScope(null);
     if (selectedFlaGraphicNodePath) setSelectedFlaGraphicNodePath(null);
   }, [flaGraphicEditScope, selectedFlaGraphicNodePath, selectedFlaGraphicTarget]);
+  // Switching the played/exposure cell changes the authoritative authored frame
+  // (or its exposure segment). Re-validate the scope and selected node by their
+  // persisted identity/path, drop in-flight gesture drafts, and reject a late
+  // pointer-up that still belongs to the previous frame.
+  const flaGraphicTargetKey = selectedFlaGraphicTarget?.key ?? null;
+  const flaGraphicAuthoredFrameOrdinal = selectedFlaGraphicTarget?.frameOrdinal ?? null;
+  const flaGraphicExposureFrameOrdinal = selectedFlaGraphicTarget?.exposureFrameOrdinal ?? null;
+  useEffect(() => {
+    flaGraphicGestureSessionRef.current = null;
+    if (!selectedFlaGraphicTarget) return;
+    setFlaGraphicEditDrafts((current) =>
+      clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+    );
+    const structure = selectedFlaGraphicTarget.animation.structure;
+    const shapeOverrides = {
+      shared: selectedFlaGraphicTarget.animation.flaGraphicSharedShapeOverrides,
+      instance:
+        flaGraphicEditMode === 'definition'
+          ? undefined
+          : selectedFlaGraphicTarget.layer.flaGraphicInstanceShapeOverrides,
+    };
+    const currentScope = selectionStore.getStructuredEditScope();
+    if (currentScope) {
+      const revalidatedPath =
+        revalidateFlaGraphicNodePath(
+          selectedFlaGraphicTarget.frame,
+          currentScope.path,
+          structure,
+        ) ?? [];
+      const nextScope = {
+        ...currentScope,
+        targetKey: selectedFlaGraphicTarget.key,
+        frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+        path: revalidatedPath,
+      };
+      const unchanged =
+        currentScope.targetKey === nextScope.targetKey &&
+        currentScope.frameOrdinal === nextScope.frameOrdinal &&
+        JSON.stringify(currentScope.path) === JSON.stringify(nextScope.path);
+      if (!unchanged) selectionStore.setStructuredEditScope(nextScope);
+    }
+    const currentSelection = selectionStore.getSelectedStructuredNodePath();
+    if (currentSelection) {
+      const revalidatedSelection = revalidateFlaGraphicNodePath(
+        selectedFlaGraphicTarget.frame,
+        currentSelection,
+        structure,
+        shapeOverrides,
+      );
+      if (
+        !revalidatedSelection ||
+        JSON.stringify(revalidatedSelection) !== JSON.stringify(currentSelection)
+      ) {
+        setSelectedFlaGraphicNodePath(revalidatedSelection);
+      }
+    }
+    // Only the frame identity (played cell or authored frame) retargets here.
+  }, [
+    flaGraphicAuthoredFrameOrdinal,
+    flaGraphicExposureFrameOrdinal,
+    flaGraphicEditMode,
+    flaGraphicTargetKey,
+    selectedFlaGraphicTarget,
+  ]);
   const updateFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
   ) => {
     if (!selectedFlaGraphicTarget) return;
+    // Capture the authoritative edit target when the gesture starts. A later
+    // pointer-up that lands after a frame/scope switch is rejected in commit.
+    if (flaGraphicGestureSessionRef.current === null) {
+      flaGraphicGestureSessionRef.current = createFlaGraphicEditGestureSession(
+        selectedFlaGraphicTarget,
+        nodePath,
+      );
+    }
     setFlaGraphicEditDrafts((current) =>
       recordFlaGraphicEditDraft(
         current,
@@ -718,6 +828,7 @@ export function CanvasStage({
         layerId: selectedFlaGraphicTarget.layerId,
         animationId: selectedFlaGraphicTarget.animation.id,
         frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+        exposureFrameOrdinal: selectedFlaGraphicTarget.exposureFrameOrdinal,
         selectedNodePath: selectedFlaGraphicNodePath,
         fps: Math.max(1, selectedFlaGraphicTarget.animation.source.sourceFps || 24),
         timelineAuthoringActive: defaultAuthoringActive,
@@ -736,6 +847,29 @@ export function CanvasStage({
     matrix: AffineMatrix2D,
   ) => {
     if (!selectedFlaGraphicTarget) return;
+    const gestureSession = flaGraphicGestureSessionRef.current;
+    flaGraphicGestureSessionRef.current = null;
+    // A late pointer-up after a frame/scope switch must not write into the new
+    // authoritative frame. Revert the transient preview and write nothing.
+    if (!gestureSession) {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+      return;
+    }
+    if (
+      !isFlaGraphicEditGestureSessionCurrent(
+        gestureSession,
+        selectedFlaGraphicTarget,
+        nodePath,
+      )
+    ) {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+      setInteractionStatus('帧或作用域已切换，本次操作未写入。');
+      return;
+    }
     try {
       if (flaGraphicEditScope?.editMode === 'definition') {
         if (sharedTimelineAuthoringActive) {
@@ -803,6 +937,7 @@ export function CanvasStage({
   ]);
   const exitOrPopFlaGraphicScope = useCallback(() => {
     if (!selectedFlaGraphicTarget || !flaGraphicEditActive || !flaGraphicEditScope) return;
+    flaGraphicGestureSessionRef.current = null;
     setFlaGraphicEditDrafts((current) =>
       clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
     );
@@ -830,6 +965,7 @@ export function CanvasStage({
   }, [flaGraphicEditActive, flaGraphicEditScope, selectedFlaGraphicTarget]);
   const enterFlaGraphicScope = useCallback((path: readonly string[]) => {
     if (!selectedFlaGraphicTarget || !flaGraphicEditActive) return;
+    flaGraphicGestureSessionRef.current = null;
     setFlaGraphicEditScope({
       targetKey: selectedFlaGraphicTarget.key,
       sessionKey: flaGraphicEditScope?.sessionKey ?? selectedFlaGraphicTarget.sessionKey,

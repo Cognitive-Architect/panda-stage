@@ -18,7 +18,7 @@ export function FlaGraphicInspectorPreview(): React.JSX.Element | null {
     const playback = shot ? evaluateShotAtTime(shot, time.currentTimeMs, snapshot.project).layers.find(layer => layer.id === target.layerId) : null;
     const { source } = target.layer;
     const instanceColor = source.kind === 'animation' ? source.flaOccurrence?.instanceColor : undefined;
-    return scope ? evaluateFlaGraphicProjectionVisual({ definition: target.animation, frameOrdinal: scope.frameOrdinal,
+    return scope ? evaluateFlaGraphicProjectionVisual({ definition: target.animation, frameOrdinal: target.frameOrdinal,
       editMode: scope.editMode, internalTimeMs: scope.editMode === 'definition' && time.flaGraphicInternalContext?.timelineAuthoringActive ? time.flaGraphicInternalContext.internalTimeMs : undefined,
       instanceTransformOverrides: target.layer.flaGraphicInstanceTransformOverrides,
       instanceShapeOverrides: target.layer.flaGraphicInstanceShapeOverrides,

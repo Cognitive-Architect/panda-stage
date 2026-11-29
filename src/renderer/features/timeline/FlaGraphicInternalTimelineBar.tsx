@@ -63,7 +63,6 @@ export function FlaGraphicInternalTimelineBar({
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [associationOpen, setAssociationOpen] = useState(false);
   const [associationGroupId, setAssociationGroupId] = useState('');
-  const [exposureFrameOrdinal, setExposureFrameOrdinal] = useState(0);
   const [exposureFrameCount, setExposureFrameCount] = useState('1');
   const [exposureLayerIndex, setExposureLayerIndex] = useState(0);
   const frameStepMs = integerFrameSpanMs(TIMELINE_FPS);
@@ -95,8 +94,11 @@ export function FlaGraphicInternalTimelineBar({
   const nativeFrames = nativeDefinition
     ? listNativeGraphicExposureFrames(nativeDefinition)
     : [];
+  // The played/exposure cell lives in the shared internal-timeline session, so
+  // the canvas, structure tree, Inspector, and write target all follow the same
+  // authoritative authored frame instead of a component-local dropdown value.
   const activeExposureIndex = nativeFrames.length > 0
-    ? Math.min(exposureFrameOrdinal, nativeFrames.length - 1)
+    ? Math.min(Math.max(0, context.exposureFrameOrdinal), nativeFrames.length - 1)
     : 0;
   const activeExposure = nativeFrames[activeExposureIndex] ?? null;
   const activeAuthoredFrame =
@@ -142,7 +144,8 @@ export function FlaGraphicInternalTimelineBar({
         nativeDefinition.id,
         activeExposureIndex,
       );
-      setExposureFrameOrdinal(ordinal);
+      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(ordinal);
+      setExposureLayerIndex(0);
     });
   };
 
@@ -153,7 +156,8 @@ export function FlaGraphicInternalTimelineBar({
         nativeDefinition.id,
         activeExposureIndex,
       );
-      setExposureFrameOrdinal(ordinal);
+      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(ordinal);
+      setExposureLayerIndex(0);
     });
   };
 
@@ -171,7 +175,13 @@ export function FlaGraphicInternalTimelineBar({
     const count = resolveExposureCount();
     if (count === null) return;
     runExposureOperation(() => {
-      layerStore.shortenNativeGraphicExposure(nativeDefinition.id, count);
+      const removed = layerStore.shortenNativeGraphicExposure(nativeDefinition.id, count);
+      // Trailing cells may disappear under the current selection; clamp to the
+      // last legal exposure cell instead of leaving the session out of range.
+      const lastLegalIndex = Math.max(0, nativeFrames.length - Math.max(0, removed) - 1);
+      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(
+        Math.min(activeExposureIndex, lastLegalIndex),
+      );
     });
   };
 
@@ -648,20 +658,32 @@ export function FlaGraphicInternalTimelineBar({
         {nativeDefinition ? (
           <span
             className="fla-internal-exposure-controls"
+            data-authored-frame-ordinal={
+              activeExposure ? String(activeExposure.authoredOrdinal) : undefined
+            }
+            data-selected-exposure-ordinal={
+              activeExposure ? String(activeExposure.ordinal) : undefined
+            }
             data-testid="fla-internal-exposure-controls"
           >
             <select
               aria-label="曝光帧"
               data-testid="fla-internal-exposure-frame"
               onChange={(event) => {
-                setExposureFrameOrdinal(Number(event.target.value));
+                timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(
+                  Number(event.target.value),
+                );
                 setExposureLayerIndex(0);
               }}
               value={activeExposureIndex}
             >
               {nativeFrames.map((frame, index) => (
                 <option key={frame.ordinal} value={index}>
-                  {`帧 ${index + 1}${frame.held ? '（保持）' : frame.blank ? '（空白）' : ''}`}
+                  {frame.held
+                    ? `帧 ${index + 1}（保持：作者帧 ${frame.authoredOrdinal + 1}）`
+                    : frame.blank
+                      ? `帧 ${index + 1}（空白）`
+                      : `帧 ${index + 1}`}
                 </option>
               ))}
             </select>
