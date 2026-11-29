@@ -130,6 +130,33 @@ function gesture(
   );
 }
 
+/**
+ * Two half-weight locks whose target sits off the authored rest foot, so the
+ * sample really reports an unreachable residual before any gesture starts.
+ */
+function setupResidual(weight = 0.5): LockedSetup {
+  const fixture = buildLegPairFixture();
+  const service = lockService();
+  const targets = new Map<string, { x: number; y: number }>();
+  let project = fixture.project;
+  const rest = sample(project, fixture, 0);
+  for (const boneId of [leftFoot, rightFoot]) {
+    const pose = rest.poses.get(boneId)!;
+    const stage = applyPoint(rest.localToStage, { x: pose.world.tx, y: pose.world.ty });
+    const target = { x: stage.x + 36, y: stage.y - 24 };
+    project = service.addLock(project, { shotId: fixture.shotId, layerId: fixture.layerId }, {
+      boneId,
+      space: 'stage',
+      target,
+      weight,
+    });
+    targets.set(boneId, target);
+  }
+  const editor = new EditorProjectStore();
+  editor.open('D:/test-pelvis-net-zero', project);
+  return { fixture, editor, targets };
+}
+
 describe('pelvis gesture under end-effector locks (#1491)', () => {
   it('previews the formal locked solve without writing Project, revision, dirty or History', () => {
     const { fixture, editor, targets } = setup();
@@ -455,5 +482,105 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     const before = footStage(editor.getSnapshot()!.project, fixture, 0, leftFoot);
     const after = footStage(candidate, fixture, 0, leftFoot);
     expect(after.y - before.y).toBeCloseTo(60, 0);
+  });
+
+  it('restores the start Project when a pelvis drag returns to its start pose (#1491)', () => {
+    const { fixture, editor, targets } = setupResidual();
+    const before = editor.getSnapshot()!;
+    // The sample is a half-weight lock that cannot reach its target: residual exists.
+    const startSample = sample(before.project, fixture, 0);
+    expect(startSample.residuals?.length).toBe(2);
+    for (const residual of startSample.residuals!) {
+      expect(residual.reason).toBe('unreachable');
+      expect(residual.distance).toBeGreaterThan(0.75);
+    }
+    const drag = gesture(editor, fixture);
+    expect(drag.preview({ 'transform.offsetY': 60 })).not.toBeNull();
+    // Dragging back to the exact start pose is a real net-zero: no solved leg keys.
+    expect(drag.preview({ 'transform.offsetX': 0, 'transform.offsetY': 0 })).toBeNull();
+    expect(drag.commit()).toBe('noop');
+    expect(editor.getSnapshot()!).toBe(before);
+    expect(editor.getSnapshot()!.revision).toBe(0);
+    expect(editor.getSnapshot()!.dirty).toBe(false);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(footRotationKeyBones(before.project, fixture, 0)).toEqual(new Set());
+    // The authored lock targets and half weight are untouched.
+    expect(layerOf(before.project, fixture).endEffectorLocks!.map((lock) => lock.target))
+      .toEqual([targets.get(leftFoot)!, targets.get(rightFoot)!]);
+    expect(layerOf(before.project, fixture).endEffectorLocks!.map((lock) => lock.weight))
+      .toEqual([0.5, 0.5]);
+  });
+
+  it('keeps repeated net-zero pelvis gestures from accumulating solve keys (#1491)', () => {
+    const { fixture, editor } = setupResidual();
+    const before = editor.getSnapshot()!;
+    for (let index = 0; index < 3; index += 1) {
+      const drag = gesture(editor, fixture);
+      drag.preview({ 'transform.offsetY': 80 });
+      expect(drag.preview({ 'transform.offsetX': 0, 'transform.offsetY': 0 })).toBeNull();
+      expect(drag.commit()).toBe('noop');
+    }
+    expect(editor.getSnapshot()!).toBe(before);
+    expect(editor.getSnapshot()!.revision).toBe(0);
+    expect(editor.getSnapshot()!.dirty).toBe(false);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+    expect(footRotationKeyBones(before.project, fixture, 0)).toEqual(new Set());
+  });
+
+  it('still commits a real half-weight pelvis drag with its solved leg keys once (#1491)', () => {
+    const { fixture, editor, targets } = setupResidual();
+    const drag = gesture(editor, fixture);
+    const candidate = drag.preview({ 'transform.offsetY': 60 })!;
+    expect(footRotationKeyBones(candidate, fixture, 0))
+      .toEqual(new Set([leftThigh, leftShin, rightThigh, rightShin]));
+    expect(drag.commit()).toBe('committed');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const committed = editor.getSnapshot()!.project;
+    const clip = layerOf(committed, fixture).animationClip!;
+    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const hasKey = (boneId: string, property: string) => clip.tracks.some((track) =>
+      track.target.kind === 'character-bone' &&
+      track.target.boneId === boneId &&
+      track.property === property &&
+      track.keys.some(({ timeMs }) => timeMs === 0));
+    expect(hasKey(pelvis, 'transform.offsetY')).toBe(true);
+    for (const boneId of [leftThigh, leftShin, rightThigh, rightShin]) {
+      expect(hasKey(boneId, 'transform.rotationDeg')).toBe(true);
+    }
+    // The authored lock targets, the half weight and the honest residual stay intact.
+    expect(layerOf(committed, fixture).endEffectorLocks!.map((lock) => lock.target))
+      .toEqual([targets.get(leftFoot)!, targets.get(rightFoot)!]);
+    expect(layerOf(committed, fixture).endEffectorLocks!.map((lock) => lock.weight))
+      .toEqual([0.5, 0.5]);
+    expect((sample(committed, fixture, 0).residuals ?? []).length).toBeGreaterThan(0);
+  });
+
+  it('keeps the explicit solve command writing keys for an unchanged authored pose', () => {
+    const { fixture, editor } = setupResidual();
+    const project = editor.getSnapshot()!.project;
+    const solved = lockService().solveAtFrame(project, {
+      shotId: fixture.shotId,
+      layerId: fixture.layerId,
+      timeMs: 0,
+    });
+    expect(solved).not.toBe(project);
+    expect(footRotationKeyBones(solved, fixture, 0))
+      .toEqual(new Set([leftThigh, leftShin, rightThigh, rightShin]));
+    expect(editor.getSnapshot()!.project).toBe(project);
+    // The Inspector record command keeps that deliberate solve even when the
+    // authored pose is unchanged; the Canvas gesture seam (no option) does not.
+    const address = { shotId: fixture.shotId, layerId: fixture.layerId, boneId: pelvis, timeMs: 0 };
+    const recorded = lockService().applyBonePoseWithLocks(
+      project,
+      address,
+      { 'transform.offsetY': 0 },
+      { solveUnchangedPose: true },
+    );
+    expect(recorded).not.toBe(project);
+    expect(footRotationKeyBones(recorded, fixture, 0))
+      .toEqual(new Set([leftThigh, leftShin, rightThigh, rightShin]));
+    expect(lockService().applyBonePoseWithLocks(project, address, {
+      'transform.offsetY': 0,
+    })).toBe(project);
   });
 });

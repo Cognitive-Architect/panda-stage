@@ -33,6 +33,15 @@ export interface CharacterEndEffectorLockFrameAddress extends CharacterEndEffect
   readonly timeMs: number;
 }
 
+export interface CharacterBonePoseWithLocksOptions {
+  /**
+   * Keep the explicit record/solve command working when the authored pose did
+   * not change. Direct Canvas gestures never pass this, so a net-zero gesture
+   * stays a true no-op (#1491).
+   */
+  readonly solveUnchangedPose?: boolean;
+}
+
 export interface CharacterEndEffectorLockTarget {
   readonly x: number;
   readonly y: number;
@@ -434,16 +443,24 @@ export class CharacterEndEffectorLockService {
   /**
    * One edit gesture for the pelvis/root Bone: writes the moved Bone pose keys
    * and the solved leg keys in a single Project update (one undo entry).
+   *
+   * #1491: when the requested pose is exactly the authored pose (a gesture that
+   * returns to its start), this is a real net-zero and returns the untouched
+   * Project. Solving locks here would otherwise persist leg keys the user never
+   * dragged. Callers that expose an explicit "record pose / solve" command pass
+   * `solveUnchangedPose` to keep that deliberate action working.
    */
   applyBonePoseWithLocks(
     project: Project,
     address: CharacterBonePoseInput,
     changes: Partial<Record<AnimationProperty, number>>,
+    options: CharacterBonePoseWithLocksOptions = {},
   ): Project {
     const context = requireEditableContext(project, address);
     const hasLocks = (context.layer.endEffectorLocks ?? []).length > 0;
     const applied = new CharacterBoneService().applyBonePose(project, address, changes);
     if (!hasLocks) return applied;
+    if (applied === project && options.solveUnchangedPose !== true) return project;
     return this.solveAtFrame(applied, address);
   }
 }

@@ -614,7 +614,7 @@ export class CharacterBoneService {
 
   /** Atomically writes the full copied Bone pose onto another frame as one update. */
   pasteBonePose(project: Project, input: CharacterBonePasteInput): Project {
-    const { shot, layer } = requireEditableBonePoseContext(project, {
+    const { shot, layer, character } = requireEditableBonePoseContext(project, {
       shotId: input.shotId,
       layerId: input.layerId,
       boneId: input.boneId,
@@ -623,6 +623,19 @@ export class CharacterBoneService {
     for (const value of Object.values(input.pose)) {
       if (!Number.isFinite(value)) throw new Error('复制的骨骼姿势数值无效。');
     }
+    // #1490: a copied pose must obey the *current* authored FK limit of the
+    // target Bone, exactly like Canvas handles and Inspector edits. A pose
+    // authored before the limit was tightened can never bypass it by pasting.
+    const pastedRotation = input.pose['transform.rotationDeg'];
+    const boundedPose: AnimationMotionValues = pastedRotation === undefined
+      ? input.pose
+      : {
+          ...input.pose,
+          'transform.rotationDeg': clampCharacterBonePoseRotation(
+            requireBone(character, input.boneId),
+            pastedRotation,
+          ),
+        };
     const clip = layer.animationClip?.version === 1
       ? layer.animationClip
       : createCharacterPartAnimationClip(project, shot.id, layer.id);
@@ -632,7 +645,7 @@ export class CharacterBoneService {
       target,
       shot.durationMs,
       input.targetTimeMs,
-      input.pose,
+      boundedPose,
       { invalidFrameMessage: '请先将播放头移到镜头内的有效帧。' },
     );
     if (layer.animationClip && nextTracks === clip.tracks) return project;
