@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { Button } from '../ui';
 import { validateNewProjectInput } from './projectCreateFlow';
 
@@ -42,6 +43,28 @@ export function NewProjectDialog({
   onCancel,
 }: NewProjectDialogProps): React.JSX.Element {
   const validation = validateNewProjectInput(parentDirectory, projectName);
+  // Capture the invoking control before autofocus moves into the dialog so an
+  // Escape or cancel returns keyboard focus to the launcher entry.
+  const returnFocusRef = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
+  );
+  useEffect(() => {
+    const target = returnFocusRef.current;
+    return () => {
+      if (target?.isConnected) target.focus();
+    };
+  }, []);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || busy) return;
+      event.preventDefault();
+      onCancel();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busy, onCancel]);
   const savingTemplate = mode === 'save-template';
   const heading = savingTemplate ? '存为模板' : mode === 'from-template' ? '从模板创建工程' : '新建项目';
   const showParentDirectoryValidation =

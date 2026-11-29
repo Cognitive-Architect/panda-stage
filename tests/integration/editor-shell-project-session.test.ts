@@ -1,3 +1,4 @@
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
@@ -269,7 +270,7 @@ describe('EditorShell project session integration', () => {
 
   it('gates the create button until both submitted parts are valid', () => {
     const empty = renderToStaticMarkup(
-      NewProjectDialog({
+      createElement(NewProjectDialog, {
         parentDirectory: '',
         projectName: '',
         status: '',
@@ -282,7 +283,7 @@ describe('EditorShell project session integration', () => {
       }),
     );
     const illegal = renderToStaticMarkup(
-      NewProjectDialog({
+      createElement(NewProjectDialog, {
         parentDirectory: 'D:\\作品',
         projectName: '子目录\\短片',
         status: '请修正项目名称。',
@@ -297,7 +298,7 @@ describe('EditorShell project session integration', () => {
       }),
     );
     const ready = renderToStaticMarkup(
-      NewProjectDialog({
+      createElement(NewProjectDialog, {
         parentDirectory: 'D:\\作品',
         projectName: '短片',
         status: '已选择存放文件夹，请填写项目名称。',

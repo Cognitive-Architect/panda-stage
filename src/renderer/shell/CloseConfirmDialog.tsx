@@ -1,5 +1,5 @@
 import { Button } from '../ui';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import {
   describeCloseConfirm,
   type CloseProjectChoice,
@@ -33,6 +33,18 @@ export function CloseConfirmDialog({
   onChoose,
 }: CloseConfirmDialogProps): React.JSX.Element {
   const presentation = describeCloseConfirm(dirty);
+  // Return keyboard focus to the control that opened the confirmation.
+  const returnFocusRef = useRef<HTMLElement | null>(
+    typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null,
+  );
+  useEffect(() => {
+    const target = returnFocusRef.current;
+    return () => {
+      if (target?.isConnected) target.focus();
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
