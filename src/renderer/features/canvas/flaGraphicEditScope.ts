@@ -3,6 +3,7 @@ import {
   findFlaExtractedShapeRegionByPath,
   isFlaGraphicEditableSubtreeShapeNode,
   isFlaGraphicNodeTransformable,
+  resolveFlaGraphicStructureFrame,
   resolveFlaGraphicSymbolChildren,
   type FlaEditableShapeRegion,
   type FlaGraphicDefinition,
@@ -24,6 +25,18 @@ export type FlaGraphicEditDrafts = Readonly<
 
 export type FlaGraphicEditMode = 'instance' | 'definition';
 
+/**
+ * Played/exposure cell requested by the internal timeline. This is deliberately
+ * separate from the authored frame ordinal: a played cell may be a held
+ * exposure of an earlier authored keyframe (native Graphic authoring), and the
+ * canvas/structure/Inspector/write path must follow the authored frame while
+ * the exposure control keeps showing the played cell.
+ */
+export interface FlaGraphicExposureSelection {
+  readonly animationId: string;
+  readonly exposureFrameOrdinal: number;
+}
+
 export interface FlaGraphicEditTarget {
   readonly key: string;
   readonly sessionKey: string;
@@ -34,7 +47,12 @@ export interface FlaGraphicEditTarget {
   readonly layerId: string;
   readonly layer: Layer;
   readonly animation: FlaGraphicDefinition;
+  /** Played exposure cell ordinal (the internal timeline selection). */
+  readonly exposureFrameOrdinal: number;
+  /** Authoritative authored frame ordinal that owns the displayed content. */
   readonly frameOrdinal: number;
+  /** True when the played cell holds an earlier authored keyframe. */
+  readonly heldExposure: boolean;
   readonly frame: FlaGraphicStructureFrame;
 }
 
@@ -152,8 +170,10 @@ export function resolveFlaGraphicEditTarget(input: {
   readonly projectInstanceId: number | null;
   readonly shot: Shot | null;
   readonly layerId: string | null;
+  /** Internal-timeline exposure selection; ignored for another Definition. */
+  readonly exposure?: FlaGraphicExposureSelection | null;
 }): FlaGraphicEditTarget | null {
-  const { project, projectRoot, projectInstanceId, shot, layerId } = input;
+  const { project, projectRoot, projectInstanceId, shot, layerId, exposure } = input;
   if (!project || !projectRoot || projectInstanceId === null || !shot || !layerId) {
     return null;
   }
@@ -167,8 +187,25 @@ export function resolveFlaGraphicEditTarget(input: {
     animation.kind !== 'fla-graphic' ||
     !animation.structure
   ) return null;
-  const frame = animation.structure.frames.find((candidate) => candidate.ordinal === 0);
-  if (!frame) return null;
+  const requestedExposureOrdinal =
+    exposure && exposure.animationId === animation.id
+      ? exposure.exposureFrameOrdinal
+      : 0;
+  const exposureFrameOrdinal = resolveFlaGraphicExposureFrameOrdinal(
+    animation.structure,
+    requestedExposureOrdinal,
+  );
+  const resolved = resolveFlaGraphicStructureFrame(
+    animation.structure,
+    exposureFrameOrdinal,
+  );
+  if (!resolved) return null;
+  const frame = resolved.frame;
+  const frameOrdinal = resolved.authoredOrdinal;
+  // Played exposure cells, the authored frame, and the internal millisecond
+  // clock are three different axes. The edit target identity must not change
+  // when only the played cell changes, otherwise switching frames silently
+  // drops the active edit scope; the authored frame is validated separately.
   const sessionParts = [
     projectInstanceId,
     project.id,
@@ -179,7 +216,6 @@ export function resolveFlaGraphicEditTarget(input: {
     layer.source.flaOccurrence?.sourceAddress ?? null,
     layer.source.flaOccurrence?.adapterIdentity ?? null,
     animation.id,
-    frame.ordinal,
     animation.source.sha256,
     animation.source.targetName,
     animation.source.anchor,
@@ -206,9 +242,93 @@ export function resolveFlaGraphicEditTarget(input: {
     layerId: layer.id,
     layer,
     animation,
-    frameOrdinal: frame.ordinal,
+    exposureFrameOrdinal,
+    frameOrdinal,
+    heldExposure: frameOrdinal !== exposureFrameOrdinal,
     frame,
   };
+}
+
+/**
+ * Clamps a requested played/exposure ordinal into the Definition's real,
+ * contiguous exposure cells. An out-of-range request (for example after the
+ * exposure was shortened) resolves to the nearest legal cell instead of
+ * silently falling back to frame 0.
+ */
+export function resolveFlaGraphicExposureFrameOrdinal(
+  structure: Pick<FlaGraphicStructure, 'frames'>,
+  requested: number | null | undefined,
+): number {
+  const lastOrdinal = structure.frames.length - 1;
+  if (lastOrdinal < 0) return 0;
+  if (requested === null || requested === undefined || !Number.isFinite(requested)) {
+    return 0;
+  }
+  return Math.min(Math.max(0, Math.trunc(requested)), lastOrdinal);
+}
+
+/**
+ * Re-validates a selected scope/selection path against the authoritative frame
+ * after a frame or scope switch. Identity is the persisted node id path, so a
+ * path that no longer exists in the new authored frame is dropped rather than
+ * kept as a stale write target.
+ */
+export function revalidateFlaGraphicNodePath(
+  frame: FlaGraphicStructureFrame,
+  path: readonly string[] | null | undefined,
+  structure?: Pick<FlaGraphicStructure, 'symbolDefinitions'> | null,
+  shapeOverrides?: {
+    readonly shared?: FlaGraphicShapeOverrides;
+    readonly instance?: FlaGraphicShapeOverrides;
+  },
+): readonly string[] | null {
+  // Node selections never carry the empty instance-root path; `null` and `[]`
+  // both mean "nothing selected" here so a stale path is dropped.
+  if (!path || path.length === 0) return null;
+  return getFlaGraphicNodeAtPath(frame, path, structure, shapeOverrides)
+    ? [...path]
+    : null;
+}
+
+/**
+ * A pointer gesture started on one edit target/frame must never commit into a
+ * different one. The session records the authoritative target identity at
+ * gesture start; a late pointer-up after a frame/scope switch is rejected
+ * without writing.
+ */
+export interface FlaGraphicEditGestureSession {
+  readonly targetKey: string;
+  readonly layerId: string;
+  readonly exposureFrameOrdinal: number;
+  readonly frameOrdinal: number;
+  readonly nodePathKey: string;
+}
+
+export function createFlaGraphicEditGestureSession(
+  target: FlaGraphicEditTarget,
+  nodePath: readonly string[],
+): FlaGraphicEditGestureSession {
+  return {
+    targetKey: target.key,
+    layerId: target.layerId,
+    exposureFrameOrdinal: target.exposureFrameOrdinal,
+    frameOrdinal: target.frameOrdinal,
+    nodePathKey: flaGraphicNodePathKey(nodePath),
+  };
+}
+
+export function isFlaGraphicEditGestureSessionCurrent(
+  session: FlaGraphicEditGestureSession,
+  target: FlaGraphicEditTarget,
+  nodePath: readonly string[],
+): boolean {
+  return (
+    session.targetKey === target.key &&
+    session.layerId === target.layerId &&
+    session.exposureFrameOrdinal === target.exposureFrameOrdinal &&
+    session.frameOrdinal === target.frameOrdinal &&
+    session.nodePathKey === flaGraphicNodePathKey(nodePath)
+  );
 }
 
 export function getFlaGraphicScopeNodes(

@@ -79,6 +79,7 @@ describe('issue #1453 native Graphic exposure controls (static render)', () => {
       layerId,
       animationId,
       frameOrdinal: 0,
+      exposureFrameOrdinal: 0,
       selectedNodePath: null,
       internalTimeMs: 0,
       fps: 24,
@@ -108,8 +109,8 @@ describe('issue #1453 native Graphic exposure controls (static render)', () => {
     expect(markup).toContain('删除层');
     expect(markup).toContain('层后移');
     expect(markup).toContain('层前移');
-    // Held exposure cells are labelable so the creator can navigate them.
-    expect(markup).toContain('帧 2（保持）');
+    // Held exposure cells label the real authored frame they expose (#1487).
+    expect(markup).toContain('帧 2（保持：作者帧 1）');
   });
 
   it('keeps exposure controls out of source-backed Definitions', () => {

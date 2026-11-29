@@ -459,6 +459,7 @@ describe('FLA Graphic Internal Timeline Editing (E6)', () => {
       layerId: layerAId,
       animationId: withOverride.animations[0]!.id,
       frameOrdinal: 0,
+      exposureFrameOrdinal: 0,
       selectedNodePath: ['arm-bmp'],
       fps: 24,
     });
@@ -630,6 +631,7 @@ describe('FLA Graphic Internal Timeline Editing (E6)', () => {
           layerId: layerAId,
           animationId: def.id,
           frameOrdinal: 0,
+          exposureFrameOrdinal: 0,
           selectedNodePath: ['sym-loop', 'hand-bmp'],
           internalTimeMs: 500,
           fps: 24,
@@ -648,6 +650,7 @@ describe('FLA Graphic Internal Timeline Editing (E6)', () => {
           layerId: layerAId,
           animationId: def.id,
           frameOrdinal: 0,
+          exposureFrameOrdinal: 0,
           selectedNodePath: ['opaque-txt'],
           internalTimeMs: 500,
           fps: 24,
