@@ -57,14 +57,12 @@
 @import './styles/shell/project-entry/s06-10--close-confirm.css';
 @import './styles/features/dialogue/workspace/s06-11--dialogue-base.css';
 @import './styles/shell/layout/s06-12--adaptive-shell.css';
-@import './styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css';
 @import './styles/shell/layout/s06-14--portrait-layout.css';
 @import './styles/shell/resources/s06-16--portrait-shot-header.css';
 @import './styles/features/assets/s07-02--portrait-assets-content.css';
 @import './styles/shell/right-workspace/s07-03--portrait-inspector-host.css';
 @import './styles/shell/resources/s07-04--portrait-assets-hidden-title.css';
 @import './styles/shell/right-workspace/s07-05--portrait-inspector-drawer.css';
-@import './styles/shell/layout/s07-06--portrait-timeline-host.css';
 @import './styles/features/timeline/s07-07--portrait-track-internals.css';
 @import './styles/compat/retained-task-surfaces/s07-08--portrait-dialogue-original.css';
 @import './styles/features/properties/s07-10--portrait-layer-forms.css';

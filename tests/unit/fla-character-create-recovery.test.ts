@@ -6,6 +6,7 @@ import type {
 } from '../../src/shared/fla-character-create-api';
 import {
   clearPendingFlaCharacterCreateCredential,
+  decideCommittedSettlementForOpenProject,
   decideFlaCharacterCreateQueryFailure,
   decideFlaCharacterCreateCommittedOutcome,
   decideFlaCharacterCreateStatus,
@@ -437,6 +438,7 @@ describe('FLA Character committed artifact verification', () => {
 
   function artifactProject(overrides: Record<string, unknown> = {}): Project {
     return {
+      id: credential.projectId,
       characters: [{
         id: 'character-artifact',
         mode: 'adaptive-parts',
@@ -526,5 +528,99 @@ describe('FLA Character committed artifact verification', () => {
       voiceProfiles: [{ id: 'other-voice', characterId: 'other-character' }],
       assets: [{ id: 'other-asset', kind: 'image', relativePath: 'assets/other.png', sha256: '4'.repeat(64) }],
     }))).toBe('absent');
+  });
+
+  it('settles only when the saved baseline and the current related artifacts both match', () => {
+    const saved = artifactProject();
+    const current = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        name: 'Unsaved rename',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [
+          { partId: 'part-a', assetId: 'asset-a' },
+          { partId: 'part-b', assetId: 'asset-b' },
+          { partId: 'snapshot-only-part', assetId: 'snapshot-only-asset' },
+        ],
+      }],
+      assets: [
+        ...(artifactProject().assets as Array<{ id: string }>),
+        { id: 'snapshot-only-asset', kind: 'image', relativePath: 'assets/snapshot.png', sha256: '3'.repeat(64) },
+      ],
+      shots: [{ id: 'unsaved-shot' }],
+    });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'settled' });
+  });
+
+  it('keeps the credential when the saved baseline is stale but the unsaved current Project is complete', () => {
+    const saved = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [{ partId: 'part-a', assetId: 'asset-a' }],
+      }],
+    });
+    const current = artifactProject();
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-artifacts' });
+  });
+
+  it('keeps the credential when the saved baseline matches but the current related artifacts are unsaved or broken', () => {
+    const saved = artifactProject();
+    const current = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [{ partId: 'part-a', assetId: 'asset-a' }],
+      }],
+    });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'current-artifacts' });
+  });
+
+  it('keeps the credential for a missing saved baseline or an identity mismatch', () => {
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: null,
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-missing' });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: {
+        projectRoot: credential.projectRoot,
+        project: artifactProject({ id: 'other-project' }),
+      },
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-identity' });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: artifactProject() },
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: null,
+    })).toEqual({ kind: 'keep', reason: 'current-identity' });
   });
 });

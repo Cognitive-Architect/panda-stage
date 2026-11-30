@@ -91,11 +91,10 @@ describe('Issue #368 landscape editor chrome', () => {
     expect(inspector).toContain('className="inspector-rail-icon"');
     expect(inspector).toContain('className="inspector-rail-label"');
     expect(inspector).toContain('className="inspector-rail-chevron"');
-    expect(styles).toContain('Issue #417');
-    expect(styles).toContain('align-content: center;');
-    expect(styles).toContain('writing-mode: horizontal-tb;');
-    expect(styles).toContain('background: rgb(45 104 62 / 28%);');
-    expect(styles).toContain('min-width: 44px;');
+    expect(styles).not.toContain('Issue #417');
+    expect(styles).not.toMatch(
+      /data-editor-device-mode='cloud-touch'\][\s\S]{0,120}\.inspector-rail-handle/u,
+    );
     expect(source('src/renderer/styles/shell/layout/editor-workbench.css')).toContain('.workbench-command-history');
   });
 

@@ -46,7 +46,7 @@
       "runIn": "manual",
       "owner": "dialogue",
       "supersedes": null,
-      "notes": "RETIRED from the active R07 gate set (#1517): the harness registers a historical IPC subset and no longer matches the desktop workbench's audio-preview routes. The Cloud Touch/landscape root assertion was migrated to the fixed desktop root, but the script still needs a separate harness repair before it can run. Dialogue audio binding, unavailable assets and one-command History remain covered by focused unit tests (`dialogue-audio-trim`, `dialogue-silence-export-capture`); real listening remains OWNER UAT."
+      "notes": "RETIRED from the active R07 gate set (#1517/#1519): the harness registers a historical IPC subset and no longer matches the desktop workbench's audio-preview routes. The Cloud Touch/landscape root assertion was migrated to the fixed desktop root and a missing info handler was added, but the script still cannot complete a real run. `dialogue-audio-trim` and `dialogue-silence-export-capture` cover trimming, silence analysis and export, NOT the chooser's available/not-ready/unavailable, bind/replace/unbind, one-History, Undo/Redo and BGM/SFX isolation. Those real desktop chooser scenarios are explicitly handed to #1514 joint acceptance; no claim of full replacement."
     },
     {
       "id": "issue659-preview-mixer",
@@ -994,7 +994,7 @@
       "runIn": "manual",
       "owner": "character",
       "supersedes": null,
-      "notes": "RETIRED from the active R07 gate set (#1517): the fixture schema drifted (missing `keywords`) before any UI step, and its BottomWorkspace resize/timeline-handle modes no longer exist in the Dockview shell. The still-valid assembly creation/single-revision behavior is covered by `r06-assembly`; composite Character editing remains OWNER UAT until the historical harness is repaired in a scoped follow-up."
+      "notes": "RETIRED from the active R07 gate set (#1517/#1519): the fixture schema drifted (missing `keywords`) before any UI step, and its BottomWorkspace resize/timeline-handle modes no longer exist in the Dockview shell. `r06-assembly` covers the current assembly creation path: fit/stage ownership, creation draft isolation and exactly one revision plus one History entry. It does NOT cover later editing/save-reopen of an already-created composite Character; that remaining real scenario is handed to #1514 joint acceptance, not claimed as replaced."
     },
     {
       "id": "issue816-dl01",
@@ -1330,7 +1330,7 @@
       "runIn": "local",
       "owner": "reshell",
       "supersedes": null,
-      "notes": "R07-FIX bounded Electron proof on the real Main journal using a fresh owned per-run acceptance directory: a FLA Character commit whose IPC reply is lost persists a complete pending credential and stays locked; a real subsequent save then makes Main return an identity-only COMMITTED receipt; after an application restart the Project Center panel verifies the created Character/VoiceProfile/Assets/Part links, preserves the follow-up edit, reopens the Project, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. The verifier never recursively deletes an existing directory. Synthetic fault injection is not OWNER human acceptance."
+      "notes": "R07-FIX bounded Electron proof on the real Main journal using a fresh owned per-run acceptance directory: a FLA Character commit whose IPC reply is lost persists a complete pending credential and stays locked; a real subsequent save then makes Main return an identity-only COMMITTED receipt; after an application restart the Project Center panel verifies the created Character/VoiceProfile/Assets/Part links against the acknowledged saved baseline and current Project, preserves the follow-up edit, reopens the Project, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. Unsaved in-memory edits are never treated as persisted proof; the verifier never recursively deletes an existing directory. Synthetic fault injection is not OWNER human acceptance."
     },
     {
       "id": "r06-product-preview",

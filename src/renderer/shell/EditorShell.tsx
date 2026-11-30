@@ -64,6 +64,7 @@ import {
 } from '../features/fla-import/FlaCharacterCreateRecoveryPanel';
 import {
   clearPendingFlaCharacterCreateCredential,
+  decideCommittedSettlementForOpenProject,
   decideFlaCharacterNativeClose,
   isFlaCharacterOperationLocked,
   queryPendingFlaCharacterCreateStatus,
@@ -1699,17 +1700,26 @@ export function EditorShell({
       current.project.id === credential.projectId
     ) {
       if (committedOutcome) {
-        // The Project may already be open in this new session (revision 0).
-        // Content, not the old session's revision counter, proves the commit.
-        const artifacts = verifyCommittedFlaCharacterArtifacts(
+        // The Project may already be open with unsaved edits. Only the last
+        // acknowledged saved baseline can prove Main's result persisted; the
+        // current in-memory Project must stay coherent but is never treated as
+        // a saved result before it is written.
+        const settlement = decideCommittedSettlementForOpenProject({
+          credential,
           committedOutcome,
-          current.project,
-        );
-        if (artifacts !== 'complete') {
-          setFlaCharacterOperationState('safe-to-close');
-          setStatus(artifacts === 'absent'
-            ? '保存已确认，但当前编辑器中没有找到本次创建的角色、默认语音或资源。核对记录已保留；请稍后重新打开项目核对。'
-            : '保存已确认，但本次创建的角色、语音、资源或部件关联已被修改，无法完整核对。核对记录已保留；请重新打开项目核对。');
+          saved: editorProjectStore.getSavedProjectSnapshot(),
+          current,
+          currentInstanceId: editorProjectStore.getProjectInstanceId(),
+        });
+        if (settlement.kind === 'keep') {
+          setFlaCharacterOperationState('unknown');
+          setStatus(settlement.reason === 'current-artifacts'
+            ? '保存已确认，但当前工程中的相关产物与本次创建记录不一致（可能尚未保存）。核对记录已保留；请保存或放弃当前修改后重新查询。'
+            : settlement.reason === 'saved-artifacts'
+              ? 'Main 已确认保存，但已保存的项目内容与本次创建记录不一致。核对记录已保留；请复制编号后联系维护者核查。'
+              : settlement.reason === 'saved-missing'
+                ? 'Main 已确认角色保存，但当前会话没有可核对的已保存基线。核对记录已保留；请重新打开项目核对。'
+                : '当前工程或已保存基线与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。');
           return false;
         }
       } else if (current.revision < credential.baseRevision + 1) {

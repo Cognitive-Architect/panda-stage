@@ -150,8 +150,9 @@ describe('F1-04 import transaction UI safeguards', () => {
       "await onResolved(credential, 'committed', status.result)",
     );
     expect(recoveryBlock).toContain('committedOutcome?: FlaCharacterCreateOutcome');
-    expect(recoveryBlock).toContain('verifyCommittedFlaCharacterArtifacts(');
-    expect(recoveryBlock).toContain('current.project');
+    expect(recoveryBlock).toContain('decideCommittedSettlementForOpenProject({');
+    expect(recoveryBlock).toContain('editorProjectStore.getSavedProjectSnapshot()');
+    expect(recoveryBlock).toContain('getProjectInstanceId()');
     expect(recoveryBlock).toContain('artifacts !== \'complete\'');
     expect(recoveryBlock).toContain('没有找到本次创建的角色、默认语音或资源');
     expect(recoveryBlock).toContain('无法完整核对。核对记录已保留');

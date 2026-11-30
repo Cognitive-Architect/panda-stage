@@ -197,6 +197,9 @@ function project(relocation: Relocation) {
 }
 
 describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
+  // R07-FIX (#1519) retires the Cloud Touch landscape inspector-handle slice.
+  const retiredP217 = new Set(['G055']);
+
   it('registers the ten approved host segments and all twelve unique Sections', () => {
     const ids = expectedP217.map(({ id }) => id);
     const actual = manifest.semanticRelocations
@@ -218,7 +221,9 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
 
   it('loads each host target exactly once at canonical source order', () => {
     const imports = importPaths();
-    const expectedImports = expectedP217.map(({ targetPath }) => entryImportPath(targetPath));
+    const expectedImports = expectedP217
+      .filter(({ id }) => !retiredP217.has(id))
+      .map(({ targetPath }) => entryImportPath(targetPath));
 
     for (const expectedImport of expectedImports) {
       expect(imports.filter((candidate) => candidate === expectedImport)).toHaveLength(1);
@@ -232,6 +237,7 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
 
   it('keeps host targets byte-exact after Phase 3 begins', () => {
     for (const expected of expectedP217) {
+      if (retiredP217.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);
@@ -254,14 +260,8 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
       resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
       'utf8',
     );
-    const inspectorHandle = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css'),
-      'utf8',
-    );
 
     expect(rightWorkspace).toContain('.right-workspace');
-    expect(inspectorHandle).toContain('.inspector-rail-handle');
-    expect(inspectorHandle).toContain('min-height: 132px;');
-    expect(inspectorHandle).toContain('max-height: 168px;');
+    expect(rightWorkspace).not.toContain('inspector-rail-handle');
   });
 });

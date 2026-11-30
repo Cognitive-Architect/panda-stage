@@ -113,6 +113,9 @@ function project(relocation: Relocation) {
 }
 
 describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
+  // R07-FIX (#1519) retires the Cloud Touch portrait timeline-host slice.
+  const retiredP218 = new Set(['G062']);
+
   it('registers the eight approved host segments and all nine Sections', () => {
     const ids = expectedP218.map(({ id }) => id);
     const actual = manifest.semanticRelocations
@@ -128,7 +131,9 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
 
   it('loads each layout target exactly once in canonical source order', () => {
     const imports = importPaths();
-    const expectedImports = expectedP218.map(({ targetPath }) => entryImportPath(targetPath));
+    const expectedImports = expectedP218
+      .filter(({ id }) => !retiredP218.has(id))
+      .map(({ targetPath }) => entryImportPath(targetPath));
 
     for (const expectedImport of expectedImports) {
       expect(imports.filter((candidate) => candidate === expectedImport)).toHaveLength(1);
@@ -142,6 +147,7 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
 
   it('keeps every moved host block byte-exact after Phase 3 begins', () => {
     for (const expected of expectedP218) {
+      if (retiredP218.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
       if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);

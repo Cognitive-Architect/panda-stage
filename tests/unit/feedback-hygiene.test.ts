@@ -142,11 +142,11 @@ describe('Issue #641 feedback hierarchy', () => {
     const design = readFileSync('DESIGN.md', 'utf8');
     const agents = readFileSync('AGENTS.md', 'utf8');
     const saveOwner = readFileSync('src/renderer/shell/WorkbenchCommandBar.tsx', 'utf8');
-    for (const phrase of ['结果已经在界面可见', '极短的素材准备 / 加载', '真正需要等待的长任务', '失败、部分成功、未知结果、资源冲突、恢复']) {
+    for (const phrase of ['普通成功已经能在界面看到结果时', '短暂加载不刻意展示瞬闪提示', '长任务反馈保持可见直到实际结束', '部分成功 / 结果未知']) {
       expect(design).toContain(phrase);
     }
-    expect(design).toContain('项目保存状态由项目级界面负责');
-    expect(design).toContain('不编造进度，不被普通 toast 定时器隐藏');
+    expect(design).toContain('项目级入口统一负责');
+    expect(design).toContain('保存失败明确显示重试');
     expect(agents).toContain('Before adding or changing visible status');
     expect(agents).toContain('项目尚未保存');
     expect(agents).toContain('Do not delete a status');

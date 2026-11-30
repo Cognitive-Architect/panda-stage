@@ -429,6 +429,69 @@ export function verifyCommittedFlaCharacterArtifacts(
   return 'complete';
 }
 
+export type FlaCharacterOpenProjectSettlement =
+  | { kind: 'settled' }
+  | {
+      kind: 'keep';
+      reason:
+        | 'current-identity'
+        | 'saved-missing'
+        | 'saved-identity'
+        | 'saved-artifacts'
+        | 'current-artifacts';
+    };
+
+export interface FlaCharacterOpenProjectSettlementInput {
+  credential: PendingFlaCharacterCreateCredential;
+  committedOutcome: FlaCharacterCreateOutcome;
+  saved: { projectRoot: string; project: Project } | null;
+  current: { projectRoot: string; project: Project } | null;
+  currentInstanceId: number | null;
+}
+
+/**
+ * Decides whether an already-open Project can settle a COMMITTED receipt.
+ *
+ * Only the last acknowledged saved baseline can prove that Main's result is
+ * persistent. The current in-memory Project may contain unsaved edits, so it
+ * is checked only to keep the identity coherent and to avoid clearing a
+ * credential while the user's related edit is still unsaved. A matching saved
+ * baseline with unrelated unsaved edits settles and leaves those edits alone.
+ */
+export function decideCommittedSettlementForOpenProject(
+  input: FlaCharacterOpenProjectSettlementInput,
+): FlaCharacterOpenProjectSettlement {
+  const { credential, committedOutcome, saved, current, currentInstanceId } = input;
+  if (
+    !current ||
+    currentInstanceId === null ||
+    current.projectRoot !== credential.projectRoot ||
+    current.project.id !== credential.projectId
+  ) {
+    return { kind: 'keep', reason: 'current-identity' };
+  }
+  if (!saved) return { kind: 'keep', reason: 'saved-missing' };
+  if (
+    saved.projectRoot !== credential.projectRoot ||
+    saved.project.id !== credential.projectId
+  ) {
+    return { kind: 'keep', reason: 'saved-identity' };
+  }
+  if (
+    verifyCommittedFlaCharacterArtifacts(committedOutcome, saved.project) !==
+    'complete'
+  ) {
+    return { kind: 'keep', reason: 'saved-artifacts' };
+  }
+  if (
+    verifyCommittedFlaCharacterArtifacts(committedOutcome, current.project) !==
+    'complete'
+  ) {
+    return { kind: 'keep', reason: 'current-artifacts' };
+  }
+  return { kind: 'settled' };
+}
+
 export async function queryPendingFlaCharacterCreateStatus(
   credential: PendingFlaCharacterCreateCredential,
   api: FlaCharacterCreateStatusApi,

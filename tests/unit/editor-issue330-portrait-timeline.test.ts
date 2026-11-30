@@ -65,14 +65,9 @@ describe('Issue #330 portrait Timeline first pass', () => {
     const styles = source('src/renderer/styles.css');
     const preview = source('src/renderer/shell/ProductPreviewOverlay.tsx');
 
-    expect(styles).toContain(
-      ".editor-layout[data-active-workspace='timeline']",
-    );
-    expect(styles).toContain(
-      ".editor-body[data-active-workspace='timeline']",
-    );
     expect(styles).toContain('.dialogue-authoring-shell');
     expect(styles).toContain('.timeline-audio-clip');
+    expect(styles).not.toContain(".editor-body[data-active-workspace='timeline']");
     expect(preview).toContain('product-preview-play');
     expect(preview).toContain('product-preview-pause');
     expect(styles).not.toContain('.timeline-transport');

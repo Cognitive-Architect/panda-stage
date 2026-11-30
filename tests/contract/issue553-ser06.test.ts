@@ -660,7 +660,7 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
         authorizedCanonicalTargetOverrides.get(row.id) ?? row.targetPath,
       );
       const retiredStyles = [
-        'G005', 'G009', 'G011', 'G013', 'G046', 'G065', 'G077', 'G092', 'G097', 'G121',
+        'G005', 'G009', 'G011', 'G013', 'G046', 'G055', 'G062', 'G065', 'G077', 'G092', 'G097', 'G121',
         'G101', 'G102', 'G103', 'G104', 'G105', 'G107', 'G108', 'G109', 'G110',
       ].includes(relocation.segment);
       expect(existsSync(resolve(root, relocation.targetPath))).toBe(!retiredStyles);
