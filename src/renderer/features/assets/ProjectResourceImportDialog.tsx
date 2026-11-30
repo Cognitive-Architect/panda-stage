@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, X } from 'lucide-react';
 import type {
@@ -31,6 +31,12 @@ export interface ProjectResourceImportDialogProps {
 
 type PreviewData = Extract<ProjectResourceImportPreviewResponse, { ok: true }>;
 
+type PreviewState =
+  | { status: 'idle' }
+  | { status: 'pending'; key: string }
+  | { status: 'ready'; key: string; preview: PreviewData }
+  | { status: 'failed'; key: string; message: string };
+
 function effectiveReuseKeys(
   preview: PreviewData | null,
 ): Set<string> {
@@ -43,6 +49,33 @@ function effectiveReuseKeys(
 
 function optionKey(option: { kind: string; id: string }): string {
   return `${option.kind}:${option.id}`;
+}
+
+/**
+ * Identity of one preview request: source selection plus the target session
+ * and the exact reuse configuration. A preview only authorizes Apply while its
+ * key still equals the current request key.
+ */
+function buildPreviewRequestKey(input: {
+  sourceToken: string;
+  projectRoot: string;
+  projectId: string;
+  revision: number;
+  resources: readonly ProjectResourceImportSelection[];
+  reuseIdenticalAssets: boolean;
+  reuseDefinitions: readonly ProjectResourceImportReuseChoice[];
+}): string {
+  return JSON.stringify({
+    sourceToken: input.sourceToken,
+    projectRoot: input.projectRoot,
+    projectId: input.projectId,
+    revision: input.revision,
+    resources: input.resources.map((item) => `${item.kind}:${item.id}`),
+    reuseIdenticalAssets: input.reuseIdenticalAssets,
+    reuseDefinitions: input.reuseDefinitions
+      .map((item) => `${item.kind}:${item.sourceId}->${item.targetId}`)
+      .sort(),
+  });
 }
 
 function optionTypeLabel(option: ProjectResourceImportOption): string {
@@ -91,9 +124,13 @@ export function ProjectResourceImportDialog({
   const [reuseChoiceByKey, setReuseChoiceByKey] = useState<
     Record<string, ProjectResourceImportReuseChoice>
   >({});
-  const [preview, setPreview] = useState<PreviewData | null>(null);
+  const [previewState, setPreviewState] = useState<PreviewState>({
+    status: 'idle',
+  });
+  const [retryToken, setRetryToken] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [committing, setCommitting] = useState(false);
+  const previewRequestId = useRef(0);
 
   const selectedResources = useMemo<ProjectResourceImportSelection[]>(() => {
     const out: ProjectResourceImportSelection[] = [];
@@ -110,6 +147,41 @@ export function ProjectResourceImportDialog({
     [reuseChoiceByKey],
   );
 
+  const requestKey = useMemo(
+    () =>
+      buildPreviewRequestKey({
+        sourceToken: session.sourceToken,
+        projectRoot: snapshot.projectRoot,
+        projectId: snapshot.project.id,
+        revision: snapshot.revision,
+        resources: selectedResources,
+        reuseIdenticalAssets,
+        reuseDefinitions: activeReuseDefinitions,
+      }),
+    [
+      activeReuseDefinitions,
+      reuseIdenticalAssets,
+      selectedResources,
+      session.sourceToken,
+      snapshot.project.id,
+      snapshot.projectRoot,
+      snapshot.revision,
+    ],
+  );
+
+  const currentPreview =
+    previewState.status === 'ready' && previewState.key === requestKey
+      ? previewState.preview
+      : null;
+  const previewError =
+    previewState.status === 'failed' && previewState.key === requestKey
+      ? previewState.message
+      : null;
+  const previewPending =
+    selectedResources.length > 0 &&
+    currentPreview === null &&
+    previewError === null;
+
   const grouped = useMemo(() => {
     const templates = session.items.filter((item) => item.kind === 'shot-template');
     const characters = session.items.filter((item) => item.kind === 'character');
@@ -125,7 +197,8 @@ export function ProjectResourceImportDialog({
 
   useEffect(() => {
     if (selectedResources.length === 0) {
-      setPreview(null);
+      previewRequestId.current += 1;
+      setPreviewState({ status: 'idle' });
       // Only clear when there is something to clear; a fresh {} would change
       // the reference, re-trigger this effect through activeReuseDefinitions,
       // and spin forever on an empty selection.
@@ -134,6 +207,10 @@ export function ProjectResourceImportDialog({
       );
       return;
     }
+    const requestId = ++previewRequestId.current;
+    const key = requestKey;
+    setPreviewState({ status: 'pending', key });
+    setError(null);
     let cancelled = false;
     void window.pandaStage.projectResourceImport
       .preview({
@@ -148,38 +225,48 @@ export function ProjectResourceImportDialog({
           : {}),
       })
       .then((response) => {
-        if (cancelled) return;
+        // Ignore superseded responses: a later request may already be in
+        // flight, and a selection/reuse change must not let an older preview
+        // authorize Apply.
+        if (cancelled || requestId !== previewRequestId.current) return;
         if (!response.ok) {
-          setPreview(null);
-          setError(response.error.message);
+          setPreviewState({
+            status: 'failed',
+            key,
+            message: response.error.message,
+          });
           return;
         }
-        setError(null);
-        setPreview(response);
+        setPreviewState({ status: 'ready', key, preview: response });
         const validKeys = new Set(
           (response.reusableDefinitions ?? []).map(
             (item) => `${item.kind}:${item.sourceId}`,
           ),
         );
         setReuseChoiceByKey((previous) => {
-          const entries = Object.entries(previous).filter(([key]) =>
-            validKeys.has(key),
+          const entries = Object.entries(previous).filter(([choiceKey]) =>
+            validKeys.has(choiceKey),
           );
           if (entries.length === Object.keys(previous).length) return previous;
           return Object.fromEntries(entries);
         });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
-        setPreview(null);
-        setError(err instanceof Error ? err.message : '预览依赖失败。');
+        if (cancelled || requestId !== previewRequestId.current) return;
+        setPreviewState({
+          status: 'failed',
+          key,
+          message: err instanceof Error ? err.message : '预览依赖失败。',
+        });
       });
     return () => {
       cancelled = true;
     };
   }, [
     activeReuseDefinitions,
+    requestKey,
     reuseIdenticalAssets,
+    retryToken,
     selectedResources,
     session.sourceToken,
     snapshot.project,
@@ -199,7 +286,16 @@ export function ProjectResourceImportDialog({
   };
 
   const handleConfirm = async (): Promise<void> => {
-    if (selectedResources.length === 0 || committing) return;
+    // Apply is authorized only by the preview that matches the current
+    // source/target session, selection and reuse configuration.
+    if (
+      selectedResources.length === 0 ||
+      committing ||
+      !currentPreview ||
+      currentPreview.issues.length > 0
+    ) {
+      return;
+    }
     setCommitting(true);
     setError(null);
     const result = await commitCrossProjectResourceImport({
@@ -219,7 +315,8 @@ export function ProjectResourceImportDialog({
   const canConfirm =
     selectedResources.length > 0 &&
     !committing &&
-    (!preview || preview.issues.length === 0);
+    currentPreview !== null &&
+    currentPreview.issues.length === 0;
 
   return createPortal(
     <div
@@ -313,29 +410,53 @@ export function ProjectResourceImportDialog({
         </div>
 
         <div className="project-resource-import-summary">
-          {preview ? (
+          {selectedResources.length === 0 ? (
+            <div>勾选需要复用的角色、Graphic、背景或道具以预览依赖。</div>
+          ) : previewPending ? (
+            <div
+              data-testid="project-resource-import-preview-pending"
+              role="status"
+            >
+              正在预览当前选择…
+            </div>
+          ) : previewError ? (
+            <div className="project-resource-import-error" role="alert">
+              <AlertCircle aria-hidden="true" size={16} />
+              <span>{previewError}</span>
+              <button
+                className="project-resource-import-preview-retry"
+                data-testid="project-resource-import-preview-retry"
+                disabled={committing}
+                onClick={() => setRetryToken((value) => value + 1)}
+                type="button"
+              >
+                重试预览
+              </button>
+            </div>
+          ) : currentPreview ? (
             <>
               <div>
-                已选 {preview.selectedCount} 项 · 新增 {preview.characterCount}{' '}
-                个角色、{preview.animationCount} 个 Graphic/动画、
-                预计复制 {preview.newFileCount} 个素材文件
-                {(preview.templateCount ?? 0) > 0
-                  ? ` · 新建 ${preview.templateCount} 个镜头`
+                已选 {currentPreview.selectedCount} 项 · 新增{' '}
+                {currentPreview.characterCount} 个角色、
+                {currentPreview.animationCount} 个 Graphic/动画、
+                预计复制 {currentPreview.newFileCount} 个素材文件
+                {(currentPreview.templateCount ?? 0) > 0
+                  ? ` · 新建 ${currentPreview.templateCount} 个镜头`
                   : ''}
-                {(preview.reusedCharacterCount ?? 0) > 0 ||
-                (preview.reusedAnimationCount ?? 0) > 0
-                  ? ` · 复用 ${preview.reusedCharacterCount ?? 0} 个角色、${preview.reusedAnimationCount ?? 0} 个 Graphic/动画`
+                {(currentPreview.reusedCharacterCount ?? 0) > 0 ||
+                (currentPreview.reusedAnimationCount ?? 0) > 0
+                  ? ` · 复用 ${currentPreview.reusedCharacterCount ?? 0} 个角色、${currentPreview.reusedAnimationCount ?? 0} 个 Graphic/动画`
                   : ''}
               </div>
-              {(preview.reusableDefinitions?.length ?? 0) > 0 ? (
+              {(currentPreview.reusableDefinitions?.length ?? 0) > 0 ? (
                 <div
                   className="project-resource-import-reuse-list"
                   data-testid="project-resource-import-reuse-list"
                 >
-                  {preview.reusableDefinitions!.map((candidate) => {
+                  {currentPreview.reusableDefinitions!.map((candidate) => {
                     const key = `${candidate.kind}:${candidate.sourceId}`;
                     const reusing = Boolean(reuseChoiceByKey[key]);
-                    const effectiveKeys = effectiveReuseKeys(preview);
+                    const effectiveKeys = effectiveReuseKeys(currentPreview);
                     const isEffective = effectiveKeys.has(key);
                     return (
                       <div
@@ -384,22 +505,22 @@ export function ProjectResourceImportDialog({
                   })}
                 </div>
               ) : null}
-              {(preview.reuseDiagnostics?.length ?? 0) > 0 ? (
+              {(currentPreview.reuseDiagnostics?.length ?? 0) > 0 ? (
                 <div
                   className="project-resource-import-reuse-diagnostics"
                   data-testid="project-resource-import-reuse-diagnostics"
                 >
-                  {preview.reuseDiagnostics!.slice(0, 3).map((diag) => (
+                  {currentPreview.reuseDiagnostics!.slice(0, 3).map((diag) => (
                     <div key={`${diag.kind}:${diag.sourceId}`}>
                       {diag.sourceName}：{diag.reason}
                     </div>
                   ))}
-                  {preview.reuseDiagnostics!.length > 3
-                    ? `等 ${preview.reuseDiagnostics!.length} 项将复制为独立定义`
+                  {currentPreview.reuseDiagnostics!.length > 3
+                    ? `等 ${currentPreview.reuseDiagnostics!.length} 项将复制为独立定义`
                     : null}
                 </div>
               ) : null}
-              {preview.reusableAssetCount > 0 ? (
+              {currentPreview.reusableAssetCount > 0 ? (
                 <label className="project-resource-import-reuse-option">
                   <input
                     checked={reuseIdenticalAssets}
@@ -410,32 +531,31 @@ export function ProjectResourceImportDialog({
                     type="checkbox"
                   />
                   <span>
-                    复用目标工程中内容相同的已有素材（{preview.reusableAssetCount} 个候选）
+                    复用目标工程中内容相同的已有素材（
+                    {currentPreview.reusableAssetCount} 个候选）
                   </span>
                 </label>
               ) : null}
-              {preview.nameConflicts.length > 0 ? (
+              {currentPreview.nameConflicts.length > 0 ? (
                 <div>
                   名称冲突自动编号：
-                  {preview.nameConflicts
+                  {currentPreview.nameConflicts
                     .slice(0, 3)
                     .map((c) => `${c.sourceName} → ${c.resolvedName}`)
                     .join('；')}
-                  {preview.nameConflicts.length > 3
-                    ? ` 等 ${preview.nameConflicts.length} 项`
+                  {currentPreview.nameConflicts.length > 3
+                    ? ` 等 ${currentPreview.nameConflicts.length} 项`
                     : ''}
                 </div>
               ) : null}
-              {preview.issues.length > 0 ? (
+              {currentPreview.issues.length > 0 ? (
                 <div className="project-resource-import-error" role="alert">
                   <AlertCircle aria-hidden="true" size={16} />
-                  <span>{preview.issues[0]}</span>
+                  <span>{currentPreview.issues[0]}</span>
                 </div>
               ) : null}
             </>
-          ) : (
-            <div>勾选需要复用的角色、Graphic、背景或道具以预览依赖。</div>
-          )}
+          ) : null}
           {error ? (
             <div className="project-resource-import-error" role="alert">
               <AlertCircle aria-hidden="true" size={16} />

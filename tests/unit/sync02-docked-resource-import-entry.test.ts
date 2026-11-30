@@ -6,16 +6,104 @@ import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import type {
+  ProjectResourceImportApplyResponse,
+  ProjectResourceImportChooseResponse,
+  ProjectResourceImportOption,
+  ProjectResourceImportPreviewResponse,
+} from '../../src/shared/project-resource-import-api';
 
 const PROJECT_ROOT = 'D:/sync02-target.pandastage';
+const SOURCE_TOKEN = '15290000-0000-4000-8000-0000000000bb';
+const SOURCE_CHARACTER_ID = '15290000-0000-4000-8000-0000000000c1';
+const TARGET_CHARACTER_ID = '15290000-0000-4000-8000-0000000000c2';
+
+const OPTIONS = [
+  {
+    kind: 'character',
+    id: SOURCE_CHARACTER_ID,
+    name: '角色甲',
+    supported: true,
+    mode: 'single-image',
+    dependencyAnimationCount: 0,
+    dependencyAssetCount: 1,
+  },
+] as unknown as ProjectResourceImportOption[];
+
+type PreviewOk = Extract<ProjectResourceImportPreviewResponse, { ok: true }>;
+
+function previewResponse(): PreviewOk {
+  return {
+    ok: true,
+    selectedCount: 1,
+    characterCount: 1,
+    animationCount: 0,
+    assetCount: 2,
+    templateCount: 0,
+    subtitleStyleCount: 0,
+    reusableAssetCount: 2,
+    newFileCount: 0,
+    reusedCharacterCount: 1,
+    reusedAnimationCount: 0,
+    reusableDefinitions: [
+      {
+        kind: 'character',
+        sourceId: SOURCE_CHARACTER_ID,
+        sourceName: '角色甲',
+        targetId: TARGET_CHARACTER_ID,
+        targetName: '目标角色甲',
+      },
+    ],
+    effectiveReusedDefinitions: [
+      {
+        kind: 'character',
+        sourceId: SOURCE_CHARACTER_ID,
+        sourceName: '角色甲',
+        targetId: TARGET_CHARACTER_ID,
+        targetName: '目标角色甲',
+      },
+    ],
+    reuseDiagnostics: [],
+    nameConflicts: [],
+    issues: [],
+  };
+}
+
+function applyResponse(): ProjectResourceImportApplyResponse {
+  const snapshot = editorProjectStore.getSnapshot()!;
+  return {
+    ok: true,
+    status: 'completed',
+    projectRoot: snapshot.projectRoot,
+    projectId: snapshot.project.id,
+    openInstanceId: editorProjectStore.getProjectInstanceId()!,
+    project: snapshot.project,
+    baseRevision: snapshot.revision,
+    savedRevision: snapshot.revision,
+    sourceProjectName: '来源工程',
+    importedAssets: [],
+    reusedAssetIds: [
+      '15290000-0000-4000-8000-0000000000d1',
+      '15290000-0000-4000-8000-0000000000d2',
+    ],
+    importedAnimations: [],
+    reusedAnimationIds: [],
+    importedCharacters: [],
+    reusedCharacterIds: [TARGET_CHARACTER_ID],
+    importedVoiceProfiles: [],
+    createdShotIds: [],
+    nameConflicts: [],
+  };
+}
 
 describe('SYNC-02 docked resource bar import entries', () => {
   let root: Root;
   let container: HTMLDivElement;
-  const chooseSource = vi.fn(async () => ({
-    ok: true as const,
-    status: 'cancelled' as const,
-  }));
+  const chooseSource = vi.fn<
+    () => Promise<ProjectResourceImportChooseResponse>
+  >(async () => ({ ok: true, status: 'cancelled' }));
+  const preview = vi.fn(async () => previewResponse());
+  const apply = vi.fn(async () => applyResponse());
 
   beforeEach(() => {
     container = document.createElement('div');
@@ -26,11 +114,7 @@ describe('SYNC-02 docked resource bar import entries', () => {
       migrateProject(exampleProject as never),
     );
     (window as unknown as Record<string, unknown>).pandaStage = {
-      projectResourceImport: {
-        chooseSource,
-        preview: vi.fn(),
-        apply: vi.fn(),
-      },
+      projectResourceImport: { chooseSource, preview, apply },
       assets: {
         readThumbnail: vi.fn(async () => ({
           ok: false,
@@ -46,7 +130,21 @@ describe('SYNC-02 docked resource bar import entries', () => {
     });
     container.remove();
     chooseSource.mockClear();
+    preview.mockClear();
+    apply.mockClear();
   });
+
+  async function flush(): Promise<void> {
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
 
   function renderDocked(): void {
     const snapshot = editorProjectStore.getSnapshot();
@@ -60,6 +158,12 @@ describe('SYNC-02 docked resource bar import entries', () => {
         }),
       );
     });
+  }
+
+  function importProjectButton(): HTMLButtonElement {
+    return document.querySelector<HTMLButtonElement>(
+      '.workbench-resource-bar [data-testid="resource-asset-import-project"]',
+    )!;
   }
 
   it('exposes the cross-project import next to the other docked import entries', () => {
@@ -77,13 +181,11 @@ describe('SYNC-02 docked resource bar import entries', () => {
     renderDocked();
     const before = editorProjectStore.getSnapshot()!;
 
-    const button = document.querySelector<HTMLButtonElement>(
-      '.workbench-resource-bar [data-testid="resource-asset-import-project"]',
-    );
+    const button = importProjectButton();
     expect(button).not.toBeNull();
 
     await act(async () => {
-      button!.click();
+      button.click();
       await Promise.resolve();
     });
     await act(async () => {
@@ -97,5 +199,91 @@ describe('SYNC-02 docked resource bar import entries', () => {
     const after = editorProjectStore.getSnapshot()!;
     expect(after.revision).toBe(before.revision);
     expect(after.dirty).toBe(false);
+  });
+
+  it('carries a real docked import from source choice through reuse preview to Apply', async () => {
+    chooseSource.mockResolvedValueOnce({
+      ok: true as const,
+      status: 'selected' as const,
+      sourceToken: SOURCE_TOKEN,
+      sourceProjectName: '来源工程',
+      items: OPTIONS,
+    });
+    renderDocked();
+
+    await act(async () => {
+      importProjectButton().click();
+    });
+    await flush();
+
+    const dialog = document.querySelector(
+      '[data-testid="project-resource-import-dialog"]',
+    );
+    expect(dialog).not.toBeNull();
+    expect(document.body.textContent).toContain('从“来源工程”导入');
+
+    const checkbox = document.querySelector<HTMLInputElement>(
+      '.project-resource-import-item input[type="checkbox"]',
+    )!;
+    await act(async () => {
+      checkbox.click();
+    });
+    await flush();
+    expect(preview).toHaveBeenCalledTimes(1);
+
+    const reuseSelect = document.querySelector<HTMLSelectElement>(
+      `[data-testid="project-resource-reuse-select-${SOURCE_CHARACTER_ID}"]`,
+    );
+    expect(reuseSelect).not.toBeNull();
+    await act(async () => {
+      reuseSelect!.value = 'reuse';
+      reuseSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+    expect(preview).toHaveBeenCalledTimes(2);
+    expect(preview).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        reuseDefinitions: [
+          {
+            kind: 'character',
+            sourceId: SOURCE_CHARACTER_ID,
+            targetId: TARGET_CHARACTER_ID,
+          },
+        ],
+      }),
+    );
+
+    const confirm = document.querySelector<HTMLButtonElement>(
+      '[data-testid="project-resource-import-confirm"]',
+    )!;
+    expect(confirm.disabled).toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+
+    await act(async () => {
+      confirm.click();
+    });
+    await flush();
+
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceToken: SOURCE_TOKEN,
+        resources: [{ kind: 'character', id: SOURCE_CHARACTER_ID }],
+        reuseDefinitions: [
+          {
+            kind: 'character',
+            sourceId: SOURCE_CHARACTER_ID,
+            targetId: TARGET_CHARACTER_ID,
+          },
+        ],
+      }),
+    );
+    expect(
+      document.querySelector('[data-testid="project-resource-import-dialog"]'),
+    ).toBeNull();
+    expect(document.body.textContent).toContain(
+      '已从“来源工程”导入：复用 2 个素材、1 个角色。',
+    );
+    expect(document.body.textContent).not.toContain('复用未成立');
   });
 });

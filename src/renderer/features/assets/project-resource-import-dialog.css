@@ -204,6 +204,32 @@
   color: #f2a199;
 }
 
+.project-resource-import-preview-retry {
+  flex: none;
+  padding: 2px 8px;
+  border: 1px solid var(--ui-color-separator);
+  border-radius: var(--ui-radius-small);
+  color: var(--ui-color-text-primary);
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+.project-resource-import-preview-retry:hover:not(:disabled) {
+  border-color: var(--ui-color-border);
+  background: var(--ui-color-action-hover);
+}
+
+.project-resource-import-preview-retry:focus-visible {
+  outline: 2px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}
+
+.project-resource-import-preview-retry:disabled {
+  color: var(--ui-color-disabled-text);
+  cursor: default;
+}
+
 .project-resource-import-footer {
   display: flex;
   align-items: center;

@@ -8,6 +8,7 @@ import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
+import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
@@ -340,9 +341,7 @@ export function ShotManager({
             setTemplateImportSession(null);
             const createdShotId = result.createdShotIds[0];
             if (createdShotId) shotStore.select(createdShotId);
-            setStatus(
-              `已从“${result.sourceProjectName}”导入 ${result.createdShotCount} 个镜头模板镜头。`,
-            );
+            setStatus(describeCrossProjectImportResult(result));
           }}
           session={templateImportSession}
           snapshot={snapshot}

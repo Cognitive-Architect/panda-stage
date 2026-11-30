@@ -49,6 +49,7 @@ import {
   ProjectResourceImportDialog,
   type ProjectResourceImportSessionState,
 } from './ProjectResourceImportDialog';
+import { describeCrossProjectImportResult } from './projectResourceImportFlow';
 import {
   refreshImportedAudioMetadata,
   type AssetMetadataProjectIdentity,
@@ -1181,18 +1182,7 @@ export function AssetLibrary({
                 if (firstCreatedShotId) {
                   shotStore.select(firstCreatedShotId);
                 }
-                const shotSummary =
-                  result.createdShotCount > 0
-                    ? `，新建 ${result.createdShotCount} 个镜头`
-                    : '';
-                const reusedSummary =
-                  result.reusedCharacterCount > 0 ||
-                  result.reusedAnimationCount > 0
-                    ? `，复用 ${result.reusedCharacterCount} 个角色、${result.reusedAnimationCount} 个 Graphic/动画`
-                    : '';
-                setStatus(
-                  `已从“${result.sourceProjectName}”导入 ${result.importedCharacterCount} 个角色、${result.importedAnimationCount} 个 Graphic/动画、${result.importedAssetCount} 个新素材${reusedSummary}${shotSummary}。`,
-                );
+                setStatus(describeCrossProjectImportResult(result));
               }}
               session={crossProjectImportSession}
               snapshot={snapshot}
