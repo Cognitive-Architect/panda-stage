@@ -260,8 +260,16 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
       resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
       'utf8',
     );
+    const inspectorHost = readFileSync(
+      resolve(root, 'src/renderer/styles/shell/layout/s06-12--adaptive-shell.css'),
+      'utf8',
+    );
+    const imports = importPaths();
 
     expect(rightWorkspace).toContain('.right-workspace');
-    expect(rightWorkspace).not.toContain('inspector-rail-handle');
+    expect(inspectorHost).toContain('.inspector-rail-handle');
+    expect(imports).not.toContain(
+      entryImportPath('src/renderer/styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css'),
+    );
   });
 });

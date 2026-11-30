@@ -44,5 +44,8 @@ describe('Issue #371 Cloud Touch landscape inspector handle', () => {
     expect(inspector).not.toContain('editorProjectStore.update');
     expect(inspector).not.toContain('editorProjectStore.replace');
     expect(inspector).not.toContain('history');
+    expect(styles).toMatch(
+      /\.editor-layout\[data-shell-mode='portrait'\]\s+\.inspector-rail-handle\s*\{[\s\S]*?display:\s*none;/u,
+    );
   });
 });

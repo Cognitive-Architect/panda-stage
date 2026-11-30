@@ -509,6 +509,23 @@ interface ProductPreviewProjectIdentity {
   projectRoot: string;
 }
 
+function committedSettlementMessage(
+  reason: 'current-identity' | 'saved-missing' | 'saved-identity' | 'saved-artifacts' | 'current-artifacts',
+): string {
+  switch (reason) {
+    case 'current-artifacts':
+      return '保存已确认，但当前工程中的相关产物与本次创建记录不一致（可能尚未保存）。核对记录已保留；请保存或放弃当前修改后重新查询。';
+    case 'saved-artifacts':
+      return 'Main 已确认保存，但已保存的项目内容与本次创建记录不一致。核对记录已保留；请复制编号后联系维护者核查。';
+    case 'saved-missing':
+      return 'Main 已确认角色保存，但当前会话没有可核对的已保存基线。核对记录已保留；请重新打开项目核对。';
+    case 'saved-identity':
+      return '已保存的项目身份与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。';
+    case 'current-identity':
+      return '当前工程与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。';
+  }
+}
+
 export function EditorShell({
   debugSurface,
   gatePreview,
@@ -1713,13 +1730,7 @@ export function EditorShell({
         });
         if (settlement.kind === 'keep') {
           setFlaCharacterOperationState('unknown');
-          setStatus(settlement.reason === 'current-artifacts'
-            ? '保存已确认，但当前工程中的相关产物与本次创建记录不一致（可能尚未保存）。核对记录已保留；请保存或放弃当前修改后重新查询。'
-            : settlement.reason === 'saved-artifacts'
-              ? 'Main 已确认保存，但已保存的项目内容与本次创建记录不一致。核对记录已保留；请复制编号后联系维护者核查。'
-              : settlement.reason === 'saved-missing'
-                ? 'Main 已确认角色保存，但当前会话没有可核对的已保存基线。核对记录已保留；请重新打开项目核对。'
-                : '当前工程或已保存基线与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。');
+          setStatus(committedSettlementMessage(settlement.reason));
           return false;
         }
       } else if (current.revision < credential.baseRevision + 1) {
