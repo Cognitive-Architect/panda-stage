@@ -1,1116 +1,368 @@
-# Panda Stage DESIGN.md
+# Panda Stage 界面规范（DESIGN.md）
 
-> Version: v0.1
->
-> Status: Active design guidance
->
-> Scope: Panda Stage product UI / UX / visual system
->
-> This document records durable design principles, shared visual contracts, and design red lines that are supported by the current product, existing shared UI foundation, accepted responsive work, or validated implementation evidence.
->
-> It is a design governance document, not authorization for a product-wide redesign.
+> UI 2.0 · 产品设计合同 · v2.0（红线补全版） · 2026-11-30  
+> 基线：ReShell R06 修复后的提交 `add87854c69cbfe727967a9c70e3d8c4fd67c0d5`。  
+> Owner 已确认以本文替换仓库根目录 DESIGN.md，作为 ReShell UI 2.0 正式设计合同。#1517 的复审遗留已由 #1519 收口，独立增量源码复审 PASS；#1424、#1444、#1463 已进入 main，#1518 主线合流与 UI 适配、#1514 最终联合验收仍待完成。
 
----
+Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台。它把素材、角色、镜头、画布、关键帧、动作、对白、声音和成片输出组织在同一个项目内，并逐步扩展原生 FLA 创作和通用角色绑定。界面使用中性深灰的可停靠工作台、青蓝交互强调与画布直接操作；画布和时间轴是创作核心，属性与工具围绕选中的内容出现。桌面鼠标、键盘和可调窗口是正式目标，不再维护手机专用工作台。
 
-## 1. What this document is
+## 1. 规范如何维护
 
-`DESIGN.md` is the repository-level design contract for Panda Stage.
+本文按界面和操作组织，不按开发阶段组织。产品意图、默认布局、交互状态、反馈、操作边界和稳定视觉值属于本文；临时施工状态、研究记录、历史选型、测试回执属于 Issues / PR / Git 历史。当前任务授权由 Issue / PR 与 Owner 指示决定，工程数据与安全边界由 AGENTS.md 和正式 domain / IPC 合同决定。
 
-It exists to answer questions such as:
+本文中的 **已核对** 表示在上述固定提交或既有 DESIGN v2.0 中找到了依据；**基线值** 指已经选定、允许在实际体验中统一收敛的设计值；**待定稿** 指需要在合流后的实际工作台核对或由 Owner 确认的项目，不能宣称已经实现。新增功能不能借本文自行扩大施工范围。
 
-- What kind of product experience should Panda Stage provide?
-- What information deserves to be visible in the main interface?
-- What should be shared across features, and what should remain local?
-- When should an existing primitive or token be reused?
-- When is a new shared visual contract justified?
-- How should desktop and Cloud Touch remain consistent without becoming two products?
-- What UI anti-patterns must coding agents avoid by default?
+全局共享值以生产 `tokens.css` 为实现事实源，公共控件以 `primitives.css` 和 `src/renderer/ui/` 为事实源；本地尺寸由所属界面维护。修改一个视觉角色时统一修改共享值及受影响消费者，并同步本文，而不是留下多套相似但不一致的值。本文不要求为每个局部数字新增 token。
 
-This document does **not** attempt to describe every historical screen pixel by pixel.
+### 1.1 设计红线（Design red lines · MUST NOT）
 
-It records durable rules. Exact implementation values remain owned by the relevant source files.
+以下六条继承自旧版 DESIGN.md 的原始强制红线，不是可有可无的视觉偏好。所有新建或改动的 UI 必须遵守；当具体组件的设计存在多个可行方案时，先排除违反红线的方案，再选择符合本规范外观与交互合同的实现。确有用户任务或安全要求的例外按各条适用边界处理，不把例外扩散为常态，也不自行增删既定红线。
 
-### Authority
+#### Red line 01 · 禁止表单史山
 
-For current task scope and implementation authorization:
+**MUST NOT**
 
-> the active Issue / PR is authoritative.
+- 把 domain / schema 每个字段机械映射成 `label + input`；仅因字段存在就增加输入框、下拉、开关、设置项或技术参数。
+- 把可以用选择、缩略图、点击、拖动、Stepper 或画布直接操作完成的创作行为退化为长表单，或者让简单操作必须填写一串参数后确认。
+- 为了所谓功能完整暴露当前任务无关的字段、内部 ID、flag 和实现术语。
 
-For durable UI / UX principles:
+**首选做法：** 按创作任务组织界面。表情看图选、素材看缩略图、时间用时间轴、对象在画布直接编辑，必要时用数值精确输入。新增字段前确认用户是否真的需要修改、是否需要常驻、是否有更自然的交互。真正需要精确录入、批量编辑或参数配置的表单允许保留；禁止的是无意义的字段堆积，而不是表单本身。
 
-> `DESIGN.md` is the shared repository-level design reference.
+#### Red line 02 · 禁止套娃卡片 / Box 套 Box
 
-For exact shared visual values and primitive behavior:
+**MUST NOT**
 
-> `src/renderer/styles/tokens.css`, `src/renderer/styles/primitives.css`, and `src/renderer/ui/*` are implementation sources of truth.
+- 对已经拥有明确容器的内容无必要地叠加 panel / card / bordered box；用框的数量代替信息层级。
+- 为了填满空间或显得结构复杂而增加空容器、重复背景、边框与阴影；在资源、属性、表情、画布等区域形成框中套框。
 
-For feature-specific geometry and composition:
+**首选做法：** 使用对齐、间距、字体层级、轻量分隔线和已有表面层级组织内容。只有当容器确实承担独立交互、选择、状态、滚动、语义边界或所有权时才使用明确的 card / panel。Dockview 停靠面板本身有真实工作台职责，不属于应消除的套娃；面板内部不得因此继续无意义加框。
 
-> the owning feature stylesheet remains authoritative.
+#### Red line 03 · 禁止满屏解释性废话
 
-For historical stage-specific design detail:
+**MUST NOT**
 
-> `docs/design/*` is supporting context, not an automatic override of the current product or active Issue.
+- 让标题、副标题、helper text、placeholder、Tooltip 重复同一含义；添加 slogan、教学段落、装饰标签或为填空白而添加文字。
+- 把一句可说完的话拆成多层说明，使用内部技术术语解释普通创作者无需理解的机制。
+- 用常驻解释弥补不直观的交互，让说明占用画布、时间轴、资源或主操作空间。
 
----
+**首选做法：** 标签说明对象，状态说明变化，动作说明能做什么。用布局、视觉层级和明确主操作完成解释；必要的可选帮助优先使用 info 图标 + Tooltip（同时支持键盘焦点）。真实错误、阻塞原因、危险确认和用户必须知道的信息仍直接显示，不能借减少文案隐藏关键信息。
 
-## 2. Product design direction
+#### Red line 04 · 禁止信息堆叠 / 重复提示
 
-Panda Stage is a Windows Electron editor for individual creators making short 2D cutout animation from characters, backgrounds, dialogue, audio, shots, and simple motion.
+**MUST NOT**
 
-Its primary interface mode is:
+- 在同一视区的标题、列表、结果卡、状态条、弹窗和 toast 反复宣告相同的对象名称、选中身份、状态、结果或成功确认，除非各自承担明确不同的任务。
+- 已有结果或状态的正式承载位置时，再增加永久提示条；把一次性成功长期占据工作区。
+- 给普通局部成功附加泛化的“项目尚未保存”，或为增加安全感重复提示已完成操作。
 
-> **Operate — help the creator finish a task.**
+**首选做法：** 一个事实一个主要信息 owner。持久内容由所属列表或详情展示，当前状态在最接近对象的位置表达，一次性且确实需要的成功使用短暂反馈；结果已经明显可见时不再提示。轻提示不得撑开工作台或抢占焦点，按一次操作结果去重，约 3000ms 消失并支持悬停 / 焦点暂停。长任务、失败、部分成功、结果未知、破坏性确认和恢复不受短暂成功提示定时器约束。完整反馈合同见第 17 节。
 
-Panda Stage is not a marketing page and should not optimize for visual spectacle at the expense of editing efficiency.
+#### Red line 05 · 保持界面信息最小必要 / 禁止工程信息前台化
 
-The preferred order is:
+**MUST NOT**
 
-1. understandable;
-2. usable;
-3. consistent;
-4. visually clear;
-5. polished.
+- 默认展示普通创作者不需要理解的内部 ID、schema 字段、存储路径、路径状态、源文件存在性、调试 flag、技术元数据或程序内部状态；不把数据可显示当成显示理由。
+- 在上下文已明确时仍反复显示“当前选中”“已选素材”“正在查看”等身份说明；不让诊断信息与创作决策信息争夺主视觉层级。
+- 将开发者或排障信息长期铺在日常工作流，或者将每个数据字段直接变成详情项。
 
-Decoration, explanation, abstraction, and design-system purity are secondary to helping the creator complete the current task.
+**首选做法：** 主界面优先显示对象名称、外观、实际影响创作的类型 / 尺寸 / 时长、使用关系以及当前可执行操作。技术细节在确有排障价值时放到折叠的更多信息、专门诊断入口或调试模式。路径在打开项目、选择输出位置、定位丢失文件等真实任务中属于必要信息，不机械隐藏。判断标准：删除该信息后，普通创作者仍能正确完成当前任务，则通常不应默认展示。
 
----
+#### Red line 06 · 统一使用现成图标 / 禁止字符冒充 UI 图标
 
-## 3. Core design principles
+**MUST**
 
-### 3.1 Task first
+- 导航、工具、操作、状态图标优先使用项目现有 `lucide-react` 与 `IconButton`、`DecorativeIcon` 等公共组件。例如返回 `ArrowLeft`、关闭 `X`、更多 `Ellipsis`、编辑 `Pencil`。
+- 同一功能保持图标语义、尺寸、描边、颜色、hover 与 focus 状态一致；纯图标按钮具备明确 accessible name，装饰图标使用 `aria-hidden`。
 
-The user should be able to understand, with minimal effort:
+**MUST NOT**
 
-- where they are;
-- what is selected;
-- what they can do next;
-- whether an action succeeded;
-- whether an action is destructive;
-- what information actually matters to the current editing decision.
+- 用 `←`、`→`、`×`、`✎`、`⋯`、emoji 或字体字符充当按钮图标；这些符号用于真实文本、单位、键位说明等内容时不受此限制。
+- 对现成图标库已提供的图标再手绘 SVG 或用 CSS 拼图标；仅因少量缺项就引入第二套完整图标库、重复图标组件或平行设计系统。
 
-Important controls should not compete with decorative UI or engineering detail.
+**首选做法与边界：** 无合适 Lucide 语义时先查已有图标资源，再考虑许可兼容的成熟开源图标或少量一致风格的专业 SVG。品牌 Logo、用户素材、角色插画、画布内容不受操作图标规则限制。只处理新增或当前触达的 UI；不以本红线为由开展全仓图标大扫荡或新增 CI 门禁。
 
-### 3.2 Canvas is the visual center of the editor
+### 1.2 ReShell 已确认的补充约束
 
-When editing animation, the canvas is the primary creative work surface.
+以下是既有 UI 2.0 方向与工程保护的集中索引，不是额外发明的新红线：
 
-Resources, properties, inspectors, drawers, panels, and timeline controls exist to support the creative task rather than visually overpower it.
+- **画布优先、创作优先。** 辅助面板与工具不得无必要遮住画布或抢占时间轴；高频操作常驻，低频操作渐进披露。不可通过删减真实创作能力换取视觉简洁。
+- **桌面专业工作台。** 中性深灰、青蓝交互强调、适中紧凑、微圆角、轻边界；放弃手机 / Cloud Touch 专用布局，保留桌面可缩放窗口及键鼠可用性。禁止旧绿色视觉或竞争原型壳重新成为并行正式界面。
+- **共享外观，不强行共享骨架。** 复用已有公共控件与语义值；只有真实共享职责才从 local 提升为 family / global。不得因视觉一致性额外建立业务 owner、平行状态、全局 token 或无关抽象。
+- **实际行为优先于界面表象。** 不伪造波形、导出进度或支持状态；不以删除错误、降级提示、失败恢复、破坏性确认等必要功能实现“极简”。手势、布局、焦点和取消须保护项目、选区、草稿与历史。
+- **最小范围落地。** 红线用于当前任务触达的界面与必要关联消费者；违反红线是定点修复依据，不是无授权全仓巡检、无关重构或新增验证门禁的许可证。新的全局红线须由 Owner 明确确认，不从一次局部观察自动升级。
 
-A layout change should not consume canvas visibility unless the task genuinely requires that tradeoff.
+以上约束与各区域的具体默认值、交互、反馈及工程要求同时适用。遇到既有实现与红线冲突，按当前任务范围最小修复或记录待处理问题，不擅自扩张施工，也不把既有缺陷写成新的设计标准。
 
-### 3.3 Prefer fewer concepts
+## 2. 外观（Look）
 
-Panda Stage should remain approachable to individual creators.
+界面是持续工作的专业动画编辑器，不是展示型网站。应用底层最暗，面板稍亮，可编辑控件进一步区别于工作表面，菜单浮层清晰分离。使用明暗、分隔与对齐表现层级；只有真实浮层需要阴影。画布内容不继承 UI 的强调色。普通工作表面不使用大圆角卡片、渐变背景或无意义装饰。
 
-Prefer:
+### 色彩角色
 
-```text
-clear label
-+ clear state
-+ clear action
-```
-
-over:
-
-```text
-title
-+ subtitle
-+ helper text
-+ duplicate status
-+ technical metadata
-+ another confirmation line
-```
-
-Do not introduce a concept merely because the underlying data model contains a field for it.
-
-### 3.4 Consistency is a tool, not a goal by itself
-
-Things that perform the same visual role should normally look related.
-
-Things that only happen to look similar do not automatically need the same component, token, or CSS rule.
-
-Do not unify UI merely to increase the amount of shared code.
-
-### 3.5 Shared appearance, local geometry
-
-A component family may share:
-
-- border treatment;
-- surface treatment;
-- selected state;
-- hover treatment;
-- visual role;
-- semantic color.
-
-Individual consumers may still retain their own:
-
-- height;
-- width;
-- grid;
-- surrounding layout;
-- companion actions;
-- responsive geometry.
-
-This principle was validated by the first Phase 3 shared-visual-contract pilot.
-
-> Share the skin when appropriate. Do not force unrelated skeletons to become identical.
-
-### 3.6 Progressive disclosure over permanent complexity
-
-Information, controls, and technical detail should become visible when they are needed.
-
-Rare, advanced, diagnostic, or engineering-facing information should not permanently occupy the primary creative interface simply because it may be useful someday.
-
----
-
-# 4. Design red lines — MUST NOT
-
-These are repository-level anti-pattern guardrails.
-
-They are deliberately stronger than ordinary style preferences.
-
-They do not mean that forms, cards, helper text, status feedback, or technical information are forbidden in all circumstances. They mean those patterns must earn their place through a real user task.
-
-## Red line 01 — 禁止表单史山
-
-> Panda Stage 是创作工具，不是后台管理系统，也不是填工商年报。
-
-### MUST NOT
-
-- 把领域模型 / schema 里的每个字段机械映射成 `label + input`。
-- 因为“字段存在”就给用户增加输入框、下拉框、开关或设置项。
-- 把本来可以通过点击、拖动、缩略图、卡片、Stepper 或直接操作完成的创作行为，退化成“填写参数表单”。
-- 暴露内部 ID、schema 字段、技术 flag、实现术语，仅仅因为代码里有这些东西。
-- 为了“功能完整”添加当前工作流并不需要的控件。
-- 让一个本来简单的创作动作变成一长列字段、说明和确认按钮。
-
-### Preferred direction
-
-优先按用户任务和创作动作组织 UI，而不是按数据结构组织 UI。
-
-视觉概念优先使用视觉选择和直接操作：
-
-- 表情 → 看图选择；
-- 素材 → 缩略图选择；
-- 工作区 → 明确导航；
-- 时间位置 → 时间轴操作；
-- 常用数值 → Stepper / 直接操作；
-- 画布对象 → 选中后在上下文中调整。
-
-在新增字段前先问：
-
-1. 用户真的需要修改它吗？
-2. 它需要一直可见吗？
-3. 输入文字真的是最合适的交互吗？
-4. 能不能通过视觉选择或直接操作完成？
-5. 这项控件是在帮助完成任务，还是只是在暴露实现细节？
-
-如果答案不清楚，默认不要新增字段。
-
----
-
-## Red line 02 — 禁止套娃卡片 / Box 套 Box
-
-> 不要为了“看起来有结构”，把每一层内容都再包一层框。
-
-### MUST NOT
-
-- 无明确语义层级时连续使用 panel / card / bordered box 套娃。
-- 仅为了分组而给已经处于明确容器中的内容再加视觉外框。
-- 用边框数量代替信息层级。
-- 让画布、属性、资源、表情等区域出现“框里套框、框里再套框”的视觉噪声。
-- 因为一个区域看起来有点空，就再增加一个有边框的容器。
-
-### Preferred direction
-
-优先使用：
-
-- spacing；
-- alignment；
-- typography；
-- separator；
-- background hierarchy；
-- content grouping；
-
-来表达层级。
-
-只有当容器本身具有真实的交互、状态、选择、滚动、边界或所有权意义时，才值得增加明确的 card / panel surface。
-
----
-
-## Red line 03 — 禁止满屏解释性废话
-
-> 用户来做动画，不是来读操作说明书。
-
-### MUST NOT
-
-- 标题、副标题、helper text、placeholder、tooltip 重复表达同一件事。
-- 因为空间有空余就添加解释文字。
-- 把一句能说完的话拆成多层说明。
-- 用技术术语解释普通创作者并不需要理解的内部机制。
-- 让说明文字抢占画布、资源区、时间轴或主要操作区域。
-- 用永久说明文案弥补一个本来就应该更直观的交互。
-
-### Preferred direction
-
-需要说明时，只回答用户此刻真正可能产生的问题。
-
-优先让：
-
-```text
-标签说明它是什么
-状态说明现在怎样
-动作说明能做什么
-```
-
-而不是再添加一段文字解释界面本身。
-
----
-
-## Red line 04 — 禁止信息堆叠 / 重复提示
-
-> 同一件事说一遍就够了。状态、结果和内容不应在相邻区域反复重复。
-
-### MUST NOT
-
-- 在同一视区内连续重复同一状态、同一文件名、同一结果或同一确认信息。
-- 已经有明确结果卡片时，再额外保留永久状态条重复说明同一事实。
-- 把一次性成功反馈长期占据主工作区。
-- 同一信息同时出现在标题、状态条、提示条、卡片正文等多个层级，除非每一处承担明确不同的任务。
-- 为了“让用户更放心”而用多个长期提示重复确认已经完成的动作。
-
-### Preferred direction
-
-建立单一信息 owner：
-
-- 一次性结果 → 短暂反馈；
-- 当前状态 → 留在最接近该对象的位置；
-- 持久内容 → 由真正承载该对象的列表 / 卡片 / 详情展示。
-
-设计目标不是“多提醒一次更保险”，而是：
-
-> **一条信息只在最合适的位置出现一次。**
-
----
-
-## Red line 05 — 保持界面信息最小必要 / 禁止工程信息前台化
-
-> 用户进入一个界面，是为了完成当前任务，不是为了查看程序内部状态。
-
-### MUST NOT
-
-- 在主界面默认展示普通创作者不需要理解的工程化信息，例如内部 ID、schema 字段、存储路径、路径状态、源文件存在性、技术 flag、调试状态等。
-- 在上下文已经明确的情况下继续显示“当前选中”“已选素材”“正在查看”等重复性身份说明。
-- 因为某条数据“可以显示”就默认把它放到详情页。
-- 让技术元数据与真正影响创作决策的信息处于同一视觉层级。
-- 把排障、诊断或开发者信息长期暴露在普通创作工作流中。
-
-### Preferred direction
-
-主界面只保留当前任务真正需要的信息。
-
-以素材详情为例，优先回答：
-
-- 这是什么素材；
-- 它长什么样；
-- 类型 / 尺寸等是否会影响当前创作；
-- 当前是否被项目使用；
-- 用户现在可以执行什么动作。
-
-项目内路径、路径状态、源文件存在性等信息如果确实有排障价值，应优先放到：
-
-- 可折叠的“更多信息 / 技术信息”；
-- 专门的诊断入口；
-- 调试模式；
-
-而不是默认占据主要详情区域。
-
-判断标准：
-
-> **如果删掉这条信息，普通创作者仍然可以正确完成当前任务，那它通常不应该默认出现在主界面。**
-
----
-
-## Red line 06 — 统一使用现成图标 / 禁止字符冒充 UI 图标
-
-> **产品 UI 中的导航、操作、工具栏、状态类图标一律优先复用成熟图标库，首选项目已安装的 `lucide-react`，不再用文本符号临时充当图标。**
-
-### MUST
-
-- 返回、关闭、更多、编辑等操作统一使用现成语义图标，例如 Lucide 的 `ArrowLeft`、`X`、`Ellipsis`、`Pencil`；复用项目已有的 `IconButton`、`DecorativeIcon` 等组件。
-- 相同功能在不同界面保持统一的图标语义、大小、描边、颜色和 hover / focus 状态；按现有 tokens 与组件规范处理，不新造一套图标体系。
-- 纯图标按钮必须有明确的 accessible name（例如 `aria-label="返回角色列表"`）；纯装饰性图标使用 `aria-hidden`，不以图案代替必要的按钮语义。
-
-### MUST NOT
-
-- 用 `←`、`→`、`×`、`✎`、`⋯`、emoji、字体字形或类似字符充当按钮图标；这些字符作为真实文本内容时不受限制。
-- 对现成图标库已提供的图标另行手绘 SVG 或用 CSS 拼图标；也不要仅为一枚图标新增重复图标组件或新的图标系统。
-- 以落实这条规范为由开展全项目图标大扫荡、新增硬性 CI 门禁或无关重构；**新增 / 改动到的 UI 遵守本规则，历史界面按实际触达范围定点修复**。
-
-### 适用边界
-
-品牌 Logo、用户导入的素材、角色插画、画布内容不属于此处的操作图标。Lucide 没有合适语义时，先复用项目内已有图标资源或其他成熟开源图标（注意许可与兼容性），再考虑必要的定点补缺。
----
-
-## 4.1 Red-line interpretation
-
-以上红线禁止的是**不必要的堆积**，不是机械禁止某种 UI 形式。
-
-允许：
-
-- 真正需要精确输入的表单；
-- 具有明确语义和交互边界的卡片；
-- 能解决真实困惑的 helper text；
-- 高风险操作所需的明确确认；
-- 在不同上下文承担不同职责的状态信息；
-- 面向诊断或高级用户的技术信息入口。
-
-不允许默认形成这样的链条：
-
-```text
-data model
-→ every field becomes a control
-→ every control gets a card
-→ every card gets explanation text
-→ every result gets another status banner
-→ creator workflow becomes an admin panel
-```
-
-Panda Stage 应主动避免这种方向。
-
----
-
-## 5. Visual language
-
-Panda Stage 当前采用深色编辑器界面，并使用偏竹青 / 绿色的强调体系。
-
-共享语义值的实现来源是：
-
-`src/renderer/styles/tokens.css`
-
-设计文档应尽量引用语义角色，而不是复制具体 RGB / px 数值。
-
-### 5.1 Surface hierarchy
-
-当前共享语义包含：
-
-- app surface；
-- work surface；
-- panel surface；
-- overlay surface。
-
-新增表面前，优先复用已有语义层级。
-
-不要为了“层次感”不断制造新的深绿色 / 黑绿色背景。
-
-### 5.2 Text hierarchy
-
-当前共享角色包含：
-
-- primary text；
-- secondary text；
-- muted text；
-- section heading；
-- compact metadata / eyebrow。
-
-真正影响当前操作的信息应比说明性信息更醒目。
-
-Muted text 不应成为重要信息的默认样式。
-
-### 5.3 Accent and semantic states
-
-绿色用于正常的 active / selected / focus 家族，但**不同状态不等于同一种大面积绿色高亮**：
-
-- **selected（对象选中）**：用于确认当前编辑对象，优先轻背景、细边框或局部标记，不同时堆叠多种高强度强调。
-- **expanded / collapsed（面板开合）**：用面板可见性、手柄位置与图标反馈，不把收纳手柄整体画成 selected surface。
-- **hover（鼠标悬停）**：仅提供轻微、短暂的反馈；对悬浮收纳手柄优先提亮细握柄，不给整个点击热区铺浓绿色底。
-- **focus-visible（键盘焦点）**：提供清楚的独立焦点轮廓，不能用 hover 或 selected 来替代。
-
-状态强度服务操作而非装饰；现有 ImageAssetPicker 的 selected surface 是组件家族规范，不应直接套给无关按钮。
-
-Warning 与 danger 是独立语义，不应与普通强调混用。
-
-Danger styling 应只用于真正具有破坏性的动作，而不是为了“让按钮更显眼”。
-
----
-
-## 6. Spacing, radius, type and touch foundation
-
-共享基础值由 `tokens.css` 管理。
-
-当前基础包括：
-
-- 收敛的 spacing scale；
-- small / medium / large / pill radius 角色；
-- 适合编辑器的紧凑字号层级；
-- icon / regular / emphasized touch target 角色。
-
-新共享 UI 应优先复用这些值，而不是随手造一个“差不多”的新数值。
-
-但：
-
-> local geometry may remain local.
-
-如果某个功能布局确实需要特殊尺寸，可以保留局部值。
-
-不要为了一个局部需求去污染全局 token。
-
----
-
-## 7. Shared UI primitives
-
-当前共享 primitive 位于：
-
-`src/renderer/ui/`
-
-包括：
-
-- `Button`
-- `IconButton`
-- `SegmentedTabs`
-- `Field`
-- `Stepper`
-- `PanelSurface`
-- `SectionHeader`
-- `DecorativeIcon`
-
-共享样式主要由：
-
-`src/renderer/styles/primitives.css`
-
-负责。
-
-### Primitive rule
-
-当语义角色真正匹配时，优先使用已有 primitive。
-
-不要仅仅因为两个控件“看起来像按钮”，就强制迁移到同一个 primitive。
-
-行为、所有权和交互语义优先于代码复用率。
-
-### Button roles
-
-当前 Button primitive 支持：
-
-- primary；
-- secondary；
-- danger。
-
-视觉角色与尺寸是两个不同维度。
-
-例如：
-
-> danger ≠ 小红按钮
->
-> danger = destructive semantic role
-
-Icon-only action 必须拥有明确 accessible name。
-
----
-
-## 8. Component-family visual contracts
-
-Component-family contract 位于：
-
-```text
-global primitive
-        ↑
-family contract
-        ↑
-feature-local styling
-```
-
-之间。
-
-适用于多个真实 consumer 属于同一家族，但仍需要不同本地几何的场景。
-
-### 新建 family contract 的基本条件
-
-通常应同时满足：
-
-1. 至少两个真实 consumer；
-2. 有清晰的共同视觉角色；
-3. 重复样式是有意的一致性，而不是偶然数值相同；
-4. 各 consumer 的几何 / composition 仍需要本地所有权；
-5. negative-control 检查证明 unrelated UI 未受影响。
-
-如果只有一个 consumer：
-
-> 保持 local。
-
-如果 unrelated UI 跟着一起变化：
-
-> contract 太宽，应收窄。
-
-### Scope promotion rule
-
-共享范围按证据逐级扩大：
-
-```text
-local
-→ family
-→ global
-```
-
-只有证据足够时才向外提升。
-
-不要从 global 开始设计。
-
----
-
-## 9. Proven family contract — Selected Asset Surface
-
-Phase 3 的首个 pilot 已验证 `ImageAssetPicker` 家族可以共享 selected-asset surface 外观，同时保留各 consumer 的本地 geometry。
-
-共享角色包括：
-
-- selected border；
-- selected border hover state；
-- surface radius；
-- selected background；
-- hover / focus background treatment。
-
-已验证的真实消费场景包括：
-
-- Character Settings 中已配置的 mouth image surface；
-- Expression card 中的 inline image picker。
-
-其中：
-
-- Character Settings 保留 Picker + Clear 的 compound geometry；
-- inline Expression picker 保留自己的 compact dimensions；
-- unrelated Tools / Timeline / identity / delete controls 不应继承该 family surface。
-
-### Rule
-
-不要因为另一个控件也使用绿色边框，就把 `ImageAssetPicker` family contract 提升成 global Button 或应用级 token。
-
-当前证据只证明：
-
-> 这套 contract 属于 ImageAssetPicker family。
-
-更大范围的共享必须由新的真实证据证明。
-
----
-
-## 10. Interaction states
-
-交互控件应根据真实角色覆盖必要状态。
-
-常见状态包括：
-
-- normal；
-- hover；
-- active / pressed；
-- focus；
-- selected；
-- disabled；
-- empty / unconfigured；
-- warning / conflict；
-- danger。
-
-不是所有组件都需要所有状态。
-
-状态存在是因为交互需要，而不是为了补齐理论 checklist。
-
-### Focus
-
-键盘交互控件必须可达，并应提供足够清楚的 focus feedback。
-
-已有历史控件的弱 focus 表现可以作为非阻塞债务记录，但：
-
-> 不应把弱 focus 当成新 UI 的设计目标。
-
----
-
-## 11. Empty, conflict and disabled states
-
-Unavailable、empty、conflict、disabled 不是同一个概念。
-
-它们不应被统一成一个“灰掉的框”。
-
-例如 asset-selection UI：
-
-- unconfigured = 尚未绑定素材；
-- conflict = 当前候选因为明确产品规则不能使用；
-- disabled = 当前动作不可执行。
-
-这些含义应能通过文字、状态和交互共同理解，而不是只靠颜色猜。
-
----
-
-## 12. Information hierarchy and copy
-
-Panda Stage 应优先使用短、具体、接近创作者语言的 UI 文案。
-
-### Prefer verbs for actions
-
-例如：
-
-- 保存
-- 清除
-- 应用
-- 取消
-- 更换
-- 导入
-- 创建
-
-### Prefer recognizable nouns for destinations
-
-例如：
-
-- 镜头
-- 素材
-- 角色
-- 图层
-- 属性
-- 时间轴
-
-### Avoid engineering vocabulary in normal creator UI
-
-除非某个技术概念本身就是创作工作流的一部分，否则不要默认展示内部实现术语。
-
-Helper text 必须回答一个真实问题，而不是重复 label。
-
-### One-information-owner rule
-
-同一事实应有一个主要展示位置。
-
-避免：
-
-```text
-状态条说一次
-提示框再说一次
-卡片标题再说一次
-卡片正文再说一次
-```
-
-如果用户已经通过上下文明白“我正在看这个对象”，就不要继续重复“当前选中 / 已选素材 / 正在查看”。
-
-### Feedback by situation
-
-同一事实只由一个可见位置负责。项目保存状态属于项目级保存界面，普通角色、镜头等局部成功提示不重复附加“项目尚未保存”。
-
-| 情况 | 默认反馈 |
+以下为 R06 生产 `tokens.css` 已核对值。新功能优先引用语义变量，不复制 hex。
+
+| 角色 | CSS 变量后缀（`--ui-color-`） | 值 |
+| --- | --- | --- |
+| 应用背景 | `surface-app` | `#111316` |
+| 面板 | `surface-panel` | `#1a1d22` |
+| 字段与工作表面 | `surface-work` | `#20242a` |
+| 菜单及浮层 | `surface-overlay` | `#22262d` |
+| 边界、分隔线 | `border` / `separator` | `#30353d` |
+| 主文字 | `text-primary` | `#e3e7ed` |
+| 次文字 | `text-secondary` | `#a0a8b6` |
+| 弱文字、禁用文字 | `text-muted` / `disabled-text` | `#8a94a2` |
+| 主操作、焦点、选中边线 | `action-primary` / `focus-ring` / `selected-border` | `#54cdf3` |
+| 主色实底文字 | `on-accent` | `#13212a` |
+| 主操作 hover | `accent-hover` | `#87ddf9` |
+| 普通 hover | `action-hover` | `#2c333d` |
+| 按下、开关激活 | `action-pressed` | `#23363f` |
+| 对象选中底色 | `selected-surface` | `#23343e` |
+| 警告操作 | `action-warning` | `#a36d19` |
+| 危险操作 | `action-danger` | `#7c2e25` |
+| 错误文字 / 边线 | `error-text` / `error-border` | `#ffd4d0` / `#ff9b8f` |
+
+画布外侧 `#141619`、停靠区 `#121418`、停靠组边界 `#2b3038` 为 D 既定局部基线；R07 后核对生产局部样式再定稿，不额外创建平行色板。成功色沿用实际生产语义；不以绿色重建第二套产品强调体系。
+
+| 时间轴或内容语义 | D 基线值 | 识别方式 |
+| --- | --- | --- |
+| 普通关键帧 | `#f2b65c` | 菱形 |
+| 相机关键帧 | `#65c5a0` | 圆形 |
+| 角色动作 | `#493878` | 片段与名称 |
+| 非角色动作 | `#865337` | 片段与名称 |
+| 音频 | `#28594e` | 真实波形与名称 |
+| 角色 / 道具 / 背景图标 | `#b69bf2` / `#edb582` / `#8cb6cd` | 图标形状与内容类别 |
+| 已选片段 / 关键帧 | `#54cdf3` | 轮廓或内描边 |
+
+此表是既定视觉方向，不声称 R06 所有局部 CSS 值已逐项审计。口型、骨骼、遮罩、曲线和其他专业轨道的正式类型色以实际接线后的同一语义体系定稿；颜色之外始终保留形状、图标、名称或位置区别。
+
+## 3. 字体、间距、图标与公共控件
+
+| 项目 | 规范 |
 | --- | --- |
-| 操作结果已在界面中直接可见 | 不再显示重复的成功文案。 |
-| 极短的加载或素材准备 | 不显示瞬闪的加载提示，也不人为延长等待。 |
-| 用户确实需要等待 | 显示一条简短、中性的进度状态，例如“正在准备素材…”。 |
-| 错误、动作受阻或需要用户决定 | 明确说明发生了什么，以及下一步可采取的行动。 |
+| 字体 | Segoe UI Variable → Segoe UI → Microsoft YaHei UI → PingFang SC → system-ui → sans-serif |
+| 正文 | 13px / 1.4 |
+| 次要正文、常规面板文本 | 12px / 1.4 |
+| 区块标题 | 16px / 1.3（共享区块标题；不是每个面板标签的字号） |
+| 必要元数据 | 11px / 1.2 |
+| 时间轴标尺 | 10px 局部基线，不扩展为正文 |
+| 时间码 | 13px、600、Consolas / monospace 基线 |
+| 数值 | 等宽数字，字段文字可按局部密度使用 12px |
+| 共享间距 | 4 / 8 / 12 / 16 / 24px |
+| 共享圆角 | 小、中 5px；大 6px；pill 只用于有对应语义的形状 |
+| 普通控件 | 最小高 28px |
+| 图标按钮 | 28×28px 基线 |
+| 强调控件 | 30px 基线 |
+| 数值字段 | 最小高 29px |
+| 公共按钮内边距 | 3px 8px |
+| 分隔和字段边线 | 通常 1px |
 
-日常准备状态不应看起来像警告；真正耗时的任务仍需保留有意义的进度。错误、警告、破坏性确认与恢复指引必须清楚可见，不能为了“安静”一并删除。
+图标优先使用 Lucide，已有图标不得用 emoji 或任意文字字形替代。只有缺失专业动画语义时，补充少量风格一致的 SVG。装饰图标继承文字色且不重复被朗读；纯图标按钮具有可访问名称与 Tooltip。导出等关键动作保留短文字。品牌标志只在确实识别应用的位置出现，不在每个面板重复。
 
-### Global lightweight feedback contract / 全局轻量提示合同（MUST，OWNER 2026-10-25）
+### 按钮、字段、菜单的状态
 
-> **默认：能不提示就不提示；确实需要反馈时，普通成功/信息消息使用不占布局的轻量悬浮提示（toast），约 3 秒后自动消失。异常与需要用户决策的状态除外。** 此规则适用于整个 Panda Stage 的新建及修改过的创作界面，不限于素材库、FLA、角色、镜头或时间轴；不是一次性授权重构所有历史组件。
-
-| 反馈类型 | 必须采用的交互 |
+| 状态 | 行为与外观 |
 | --- | --- |
-| **结果已由画面直接确认**（新素材卡片出现、按钮状态已变） | **不再重复弹“已完成”**。 |
-| **普通成功 / 复用 / 非阻塞信息**（如「帧序列已处理：复用已有素材21帧」） | 默认**悬浮轻提示**，显示约 **3000ms** 后自动消失；短句说明结果，必要时展示简洁数量，不占素材列表、画布或时间轴的行高。 |
-| **仍在处理的长任务**（导入、渲染、保存） | 显示真实、简短的进行中状态，**随任务结束而结束**；不得用 3 秒定时器把仍在进行的任务隐藏掉，不可编造进度百分比。 |
-| **失败、部分成功、结果未知、资源冲突或需要恢复** | **持续可见且明确下一步操作**；可展开技术详情或手动关闭。**MUST NOT** 因 3 秒超时而消失、伪装成功或丢失诊断信息。 |
-| **删除确认、高风险操作及需要用户决定** | 使用可理解的持续确认/阻断界面，直到用户明确操作；**不得自动消失或自动确认**。 |
+| 默认 | 中性控件表面与可读名称，重要主动作使用主强调 |
+| Hover | 普通 hover 或主操作 hover，不能冒充选中 |
+| Pressed | 按压反馈；真实切换按钮同时表达 `aria-pressed` |
+| Selected | 选中底色与主色标识；不另加重复的“已选中”文案 |
+| Focus | 可辨认键盘焦点，不能被 selected 代替；2px 轮廓为 D 基线 |
+| Disabled | 真正禁用命令，使用禁用语义色；原因通过可发现的简短说明提供 |
+| Invalid | 错误边线与简短原因；不提交非法值，不污染项目 |
+| Busy | 使用真实任务状态；只有存在取消语义时提供取消，不虚构百分比 |
 
-统一执行细则：
+下拉与右键菜单使用成熟组件处理方向键、焦点、Escape 与边界定位。不要为同一个操作分别实现按钮版、菜单版和快捷键版业务。公共 Tooltip 的 350ms 为 D 基线，必要帮助不能只靠鼠标悬停。
 
-- **MUST NOT** 将普通成功/信息内容放在素材列表下方等位置，形成长期占用空间的 `status` 行；**MUST NOT** 仅把英文状态换成中文、或为删除一条提示补一条同义永久提示。
-- **MUST** 使用视觉轻量、不抢夺画布焦点的浮层：在真实的容器中悬浮覆盖（不参与正常文档流、不造成列表/画布/时间轴的位置和尺寸跳动），避开主要按钮、滚动区域和 Cloud Touch 触控目标；隐藏后不留空白占位。
-- **MUST** 以一次操作结果为单位去重/合并；同一事实不要在弹窗、状态栏、素材卡片和 toast 重复宣告。普通成功提示统一约 **3 秒**；鼠标悬停、键盘焦点或用户正在阅读/操作提示时暂停自动关闭，移开/失焦后继续。
-- **MUST** 维持可访问反馈语义（普通通知用适当的 live/status，严重错误用明确可访问的 alert），不突然抢焦点；长文本、需要点操作或诊断详情的情况不能依赖 3 秒阅读完成，应降级为稳定反馈。动画须尊重 reduced-motion。
-- **SHOULD** 优先沿用仓库已有可靠的短暂反馈机制或同一视觉约定，避免在每个页面造一套定时器/通知中心。应用此规则时，不得改变 Main 的提交、去重、撤销/重做、失败回滚与取消安全合同。
+## 4. 默认工作台（Default layout）
 
-**验收门槛：** 至少验证普通成功提示 3 秒左右消失（悬停/焦点暂停）、提示存在/消失前后素材列表和画布几何稳定、连续触发不堆叠、失败/部分成功/未知结果不会被误清除、桌面/窄窗口/Cloud Touch 不遮挡关键控件。未真实验证，不得仅凭修改了 CSS 就标记产品 PASS。
-
----
-
-## 13. Editor layout ownership
-
-Panda Stage 使用一个连续的 `EditorShell`。
-
-概念上的主要 owner 包括：
+布局由 Dockview 管理。以下六个面板、位置与尺寸已经在 R06 `editorWorkbenchLayout.ts` 核对。
 
 ```text
-EditorShell
-├── Resource workspace
-├── Canvas workspace
-├── Properties / Inspector
-└── Timeline / Bottom workspace
+┌────────────────── 文件 / 编辑 / 视图 / 窗口 · 项目 ──────────────────┐
+│  撤销 / 重做       当前镜头          播控 / 时间码        保存 / 导出  │
+├──────────────┬─────────────────────────────────┬────────────────────┤
+│ 资源库       │                                 │ 属性检查器         │
+│              │                                 │ 缓动曲线（同组）   │
+│              │             画布                │                    │
+├──────────────┤                                 │                    │
+│ 图层         │                                 │                    │
+├──────────────┴─────────────────────────────────┴────────────────────┤
+│ 时间轴 · 固定名称列 / 标尺 / 播放头 / 可滚动轨道                     │
+└─────────────────────────────────────────────────────────────────────┘
 ```
 
-布局改造不得为了视觉方便复制业务 owner。
+| ID | 名称 | 默认位置 |
+| --- | --- | --- |
+| `stage` | 画布 | 中央 |
+| `timeline` | 时间轴 | 底部全宽，初始高度 `round(dockHeight × 0.32)` |
+| `assets` | 资源库 | 左上，初始宽度 260px |
+| `layers` | 图层 | 左下，初始高度 `round((dockHeight − timelineHeight) × 0.40)` |
+| `props` | 属性检查器 | 右侧，初始宽度 275px |
+| `curve` | 缓动曲线 | 与属性同组，默认显示属性，可独立拖出 |
 
-不要为了做一套新布局，再造一套 Project / History / Resource / Inspector 状态。
+D 基线工作台外留白 5px、标签条 32px；生产 R07 完成后按实际样式复核。先划分底部时间轴，再布局上部三列，确保时间轴横跨整个工作区。资源、图层、属性各自在内部滚动，轨道增长不能自动吞掉画布。最小高度 34 / 100px 是现有布局参数，不是正常创作状态的可用性判据。
 
-UI composition 可以变化，业务所有权保持稳定。
+用户可拖动标签、停靠、合组、分割、折叠、关闭与重新打开面板，窗口菜单提供显示与恢复默认布局。关闭面板是工作台操作，不删除项目数据。布局重置只恢复面板结构及默认尺寸，不清除项目、选区、播放头、工具草稿或历史；已经选定的用户布局不因普通窗口 resize 重置。面板偏好由 `panda-stage:editor-workbench:v1` 保存，读取需验证结构，损坏或无法存储时恢复默认并保持可编辑。这里记录当前 key 供导航，不把它锁成永久存储协议。
 
----
+## 5. 窗口尺寸、焦点与滚动
 
-## 14. Desktop and Cloud Touch
+正式界面面向 Windows 桌面与可缩放窗口。初始采用 260 / 275px 两侧栏与中央可伸缩布局，用户调整后尊重其意图。必要时使用面板折叠、标签合组、内部滚动、名称省略和次级入口渐进披露，不按手机横竖屏重新组织产品。
 
-Wide desktop 是正式 editor baseline 之一。
+1440×900 与 1280×768 是已有验证样本，不是最低窗口尺寸声明。R07 后核实生产最小窗口与 Windows DPI 缩放行为，再将真实限制写进本节。缩窄窗口不应让关键命令越出屏幕、菜单被裁剪或当前操作无法完成；在空间不足时允许合理滚动，而非无穷压缩字体。界面不通过全页滚动替代工作台各区独立滚动。
 
-Cloud Touch 适配相同的 product owners，而不是创建第二套产品。
+## 6. 顶栏、菜单和命令（Top bar）
 
-### Landscape
+R06 `WorkbenchCommandBar.tsx` 使用两行顶栏。第一行显示品牌、文件 / 编辑 / 视图 / 窗口菜单及项目名称；第二行提供撤销重做、镜头选择、播放控制、时间码、保存与导出。项目名称长时省略并保留完整名称的获取方式；不重复添加页面标题与 slogan。
 
-- Canvas 保持 dominant center；
-- resources / properties 可以通过 rail / drawer 等方式出现；
-- 不应为了展开辅助工作区而无必要地遮住关键创作上下文。
+| 菜单 | R06 入口 |
+| --- | --- |
+| 文件 | 新建项目、打开项目、保存项目、打开项目文件夹；导入素材、导入 FLA / XFL；导出设置、项目中心、关闭当前项目 |
+| 编辑 | 撤销、重做 |
+| 视图 | 画布适合窗口、画布实际大小、成片预览 |
+| 窗口 | 面板显示与布局恢复 |
 
-### Portrait
+镜头下拉切换正式镜头，不另建一份项目或播放状态。保存按钮根据实际 dirty / saving / failed / saved 表达状态；未修改时无需可点击的保存动作。保存失败明确显示重试，不以成功 toast 掩盖失败。导出主按钮根据真实导出设置及任务状态决定文案；输出格式以正式服务和支持矩阵为准，不以原型的选项为功能依据。忙碌时主按钮可用于重新显示正在执行的任务，而不是重复启动导出。
 
-- 一次突出一个主要 workspace；
-- inactive workspace 不应留在正常 focus / touch path 中；
-- 用已有导航表达 workspace 切换，而不是同时把所有面板挤进小屏。
+## 7. 项目中心、项目创建与恢复（Home）
 
-### Responsive-state rule
+项目中心提供创建、打开及最近项目。按 R06 的紧凑两列方向组织，最近项目以识别名称和可用路径信息为主，不为每条目重复说明用途。新建或打开交给既有项目生命周期控制器；重复打开、损坏目录、非法项目格式和未保存改动使用真实可理解的反馈。切换失败保留原会话。
 
-方向或 workspace presentation 的变化本身不得修改：
+新建与关闭确认使用模态交互。Esc 或取消不得清空先前的画布、曲线、字幕、角色工具草稿与选择；确认后按正式项目事务改变会话。恢复候选属于项目生命周期，不是普通成功通知。用户能选择恢复或忽略，错误与下一步操作保持可见；恢复不应被描述为已经正式保存。
 
-- Project data；
-- dirty state；
-- revision；
-- History；
-- Shot data；
-- 持久化业务状态。
+## 8. 资源库（Library）
 
-Responsive layout 是 presentation state，不是 project content。
+资源按角色、道具、背景、音频、动作等真实类别组织。视觉素材默认网格，音频及动作优先列表；提供搜索与网格 / 列表切换。视觉素材缩略图比冗长说明优先，单击选择，双击或明确操作执行放入 / 应用，支持真实桌面拖放。悬停、选中、拖拽目标分别表达。
 
----
+D 的网格最小列宽参考 89px，缩略图高 56px，列表缩略图 26×26px，内容内边距 8px、网格间隙 6px；素材容器随面板调整，长名省略，不裁掉关键操作。以上局部尺寸在合流后核对生产 CSS。音频显示有意义的时长；动作只对合适目标应用；不适用命令禁用并说明原因。没有资源、没有搜索结果、资源加载失败是不同状态，分别提供最小必要信息。
 
-## 15. Touch interaction
+导入素材或跨项目复用只能通过正式资源服务、引用保护与事务机制；选择、预览、检查和取消不写入工程。结果已经出现在资源库或画布中时不重复提示成功。现有模板、资源复用、批量操作能力按原有业务接入，不增加平行素材库。
 
-Cloud Touch 场景应优先使用已有 shared target roles。
+## 9. 图层（Layers）
 
-触控目标不能因为桌面版“视觉上塞得下”就随意缩小。
+图层列表常驻名称、类型、显隐、锁定；父级、景深及复杂属性按需披露。行高 30px 为 D 基线。点击名称同步画布、时间轴和属性检查器的正式选择。图层名称在拖动、锁定和重命名期间保留身份，不用行号或名称猜测对象。
 
-Touch comfort 是 UI contract 的一部分。
+显隐和锁定不是同一状态：隐藏控制可见性，锁定阻止正式业务不允许的编辑。锁定约束在画布、时间轴、数值字段、菜单和快捷键同时生效。上移、下移、拖动排序、父子挂接通过同一套命令与正式引用校验；不形成父链环。删除有真实引用影响时遵守业务确认或局部拒绝，不为了 UI 方便静默删除依赖对象。
 
-在触控界面中应避免：
+## 10. 画布、视口与对象工具（Stage）
 
-- 极小点击目标；
-- 过密动作排列；
-- 需要高精度鼠标操作才能完成的基本任务；
-- hover 才能理解的唯一信息。
+画布按实际工程宽高比渲染，外部深灰衬托真实内容。视口适配以实际剩余空间（包含工具与遮挡）为准，保留 D 的 16px 内部留白作为几何基线。显式“适合窗口”让完整画面回到可见中心；“实际大小”与适合窗口倍率不同，不将 fit 的 100% 冒充像素 1:1。被动 resize 保持用户已设置的视口意图，不跳回默认。
 
----
+点选、框选、变换、平移、缩放均沿用正式画布命令。选框、手柄、吸附和路径反馈叠在编辑层，不出现在正式导出。能够操作的手柄才表现为可操作，锁定与播放状态保持一致。画布缩放和平移不产生项目 revision 或 History。
 
-## 16. Accessibility baseline
+对象悬浮工具栏跟随选中对象，在上方或下方显示高频适用操作，例如关键帧、动作、层级、锁定、隐藏。对象名称不重复显示；按钮由当前对象类型、可编辑性和真实功能决定。工具栏限制在实际画布区域内，靠边时重新定位，不盖住必需的变换手柄；拖动对象与播放期间收起，交互结束再按选择恢复。工具栏不成为第二个属性检查器。
 
-新共享 UI 应尽可能保留原生语义。
+直接操作跟随指针，连续手势实时预览，松手提交一次逻辑编辑；Esc、失焦或目标失效按现有手势取消机制处理，不留下半次提交。单次撤销恢复整个有效手势，零变化不制造历史记录。
 
-当前最低期望包括：
+## 11. 时间轴（Timeline）
 
-- interactive controls 可通过键盘到达；
-- focus 可见；
-- icon-only actions 有明确 accessible name；
-- Field label 与 control 正确关联；
-- help / error relationship 可被辅助技术理解；
-- disabled state 不只通过颜色表达；
-- inactive adaptive workspace 不留在正常交互路径中。
+名称列、标尺、轨道与播放头共享时间坐标和统一视口。名称列固定在左侧，标尺固定在顶部；垂直轨道滚动和水平时间缩放保持同步。拖动标尺定位播放头不改变内容。缩放以实际操作锚点保持时间位置；多轨、重叠动作和展开子轨通过内部滚动与轨道分层处理。
 
-Accessibility 应属于组件 contract，而不是最后再补的装饰性修复。
+| 几何项目 | D 基线 |
+| --- | --- |
+| 主轨高 / 子轨高 / 音频轨高 | 27 / 23 / 28px |
+| 标尺高 | 24px |
+| 名称列初始宽度 | 206px |
+| 刻度字号 | 10px |
 
----
+这些局部尺寸须在合流后的正式时间轴 CSS 确认。轨道类型使用正式数据区分角色动作、变换、相机、口型、景深、音频及其余实际能力，不用空占位声称支持；真实波形来自媒体数据，不使用伪波形。音频缓冲和解码容量限制使用明确的局部降级，不把容量不足当作源文件损坏。
 
-## 17. CSS ownership
+单击选择关键帧或片段并同步检查器；移动、调整长度、源时间编辑及合法的批量动作使用正式命令，保留原有最短长度、时间边界、引用及轨道所有权约束。手势期间预览，取消恢复原状态，完成一次提交与一次撤销。轨道展开不修改 Project；正在播放时遵守现有编辑保护，不允许从另一个 UI 入口绕过。
 
-目标 styling ownership 模型：
+## 12. 属性检查器与缓动曲线（Properties / Easing）
 
-```text
-styles/
-├── tokens.css
-├── primitives.css
-├── base/
-├── shell/
-├── features/
-└── compatibility / legacy layers where still required
-```
+属性根据选择动态显示，常用变换优先展开，低频父级与景深等组按需披露。不同选择展示不同的适用字段，而不是把整个 domain schema 翻译成表单。选择关键帧或动作片段时展示对应数据；无可操作对象时使用一句短空状态。字段名简短、单位明确，不重复输出对象全称、字段含义及状态。
 
-### Ownership rule
+曲线面板默认与属性同组，可独立停靠。存在合法的关键帧或动画轨时显示现有缓动预设、贝塞尔手柄和坐标输入；不适用时明确空状态。拖动、精确输入与预设选择使用同一正式求值与编辑命令。D 的手柄吸附与 Shift 临时解除吸附属于既定交互参考，最终映射以生产控件为准。
 
-- tokens → reusable semantic values；
-- primitives → reusable primitive presentation；
-- shell → application / workspace geometry；
-- features → feature-specific layout and composition；
-- family contracts → scoped to their real component family；
-- compatibility CSS → only while legacy behavior genuinely requires it。
+数值可键入、拖动、粗调、微调以及在适用时恢复默认；使用统一的公共控件适配。合法范围和精度由业务数据确定，不擅自从其他产品复制限制。**待定稿：** 两套供体粗细调倍率（×10 / ×0.1 与 ×5 / ×0.2）需核对生产行为统一；建议优先保留已成熟且一致的生产映射，不在本次文档中擅自修改快捷键。
 
-`src/renderer/styles.css` 应保持 entry / import role，而不是重新变成 feature-style dumping ground。
+## 13. 角色、表情、口型与装配（Character）
 
----
+角色管理、表情、口型和装配是正式工作流，不因原型未画出而缩减。角色列表与资源库的视觉类别一致；进入角色详情后按实际对象类型展示可用操作，表情改名、口型绑定及部件调整使用已有业务。装配工作区的画布 Fit 按实际遮挡计算；改变停靠布局不清除编辑草稿或重建角色。
 
-## 18. When to create a global token
+创建角色应保持一次正式创建事务及正确撤销粒度。预览、取消、选择其他候选不提前写入 Project；危险删除或跨工程依赖保护使用既有规则。画布与正式舞台的手臂链操作以当前对象归属为准，切换对象或作用域时旧手势不得写入新的对象。
 
-不要因为同一个 literal value 出现两次，就立刻创建 global token。
+## 14. FLA / XFL 导入、Graphic 与原生创作
 
-Token 应表示 durable semantic role。
+文件菜单及资源入口提供 FLA / XFL 导入。审核、搜索、单条或批量选择、预览与真正导入应分开表达；预览和取消不写工程。合法 Graphic 导入和角色装配接线保留已有路径，不把源解析限制隐藏成成功。导入候选不可用时指出当前对象或格式原因；其他可用内容继续处理。
 
-好的理由：
+创建角色的事务结果未确定时，显示真实未决状态，并沿用状态查询、恢复与防重复提交机制。界面关闭或重新打开不能把未知结果当失败然后重复创建，也不能假称已经完成。
 
-> 多个无关 family 明确共享同一个语义角色。
+**合流定稿区（#1463 / #1515 / #1516）：** 原生 Graphic 的内部帧、曝光、形状补间、遮罩、骨树、末端锁、私有动作和柔性变形已随 #1463 合并至 main，尚待接入 ReShell 工作台并核对实际交互。统一的产品交互要求如下：
 
-弱理由：
+- 内部编辑清晰区分定义、实例、当前帧和当前作用域；修改共享定义与创建独立副本必须有不同明确动作，不静默改写其他实例。
+- 定义编辑、骨姿态、约束和变形的直接操作与精确输入遵守同一手势 / 撤销合同；切换帧、图层、对象时取消已失效手势，防止迟到事件写错目标。
+- 私有动作仍属于原实例；复制、模板、跨项目复用发生局部降级时明确告知，不冒充完全复刻，也不全局阻断其他合法内容。
+- 复杂源内容不支持无损编辑时，显示真实支持边界，保留可安全操作的部分。
 
-> 两段 CSS 刚好用了相同 RGB 值。
+上述是设计行为要求；相关能力已经进入 main，但不声称已接入 ReShell 或获得产品验收；具体菜单名、默认参数、工具条顺序、轨道类型色与几何待合流后从真实界面定稿，不从 Flare 移植无关功能。
 
-证据不足时，从 local 或 family scope 开始。
+## 15. 对白、音频、动作与创作工具
 
----
+对白编辑保留单条与批量录入；音频与口型由正式时间数据和播放规则驱动，编辑过程中不要在多个区域维护相互独立的播放头。音频缺失、解码失败、容量降级和正常等待应有不同反馈。真实波形渐进读取，避免为装饰渲染阻塞播放或编辑。
 
-## 19. When not to refactor UI
+创作工具遵循一个活动工具、一个正式 owner；面板或菜单是调用入口，不是各自另起工具状态。参数草稿与正式内容分开，预览、应用、取消、撤销保持一致。低频参数在对应工具内部出现，不把所有工具参数堆在主检查器。动作与镜头模板沿用正式复用、时序和持久化规则。不能将私有修改静默推广为共享定义。
 
-默认不要把以下事情绑成一个任务：
+## 16. 预览、导出与任务反馈（Publish）
 
-- CSS ownership migration + redesign；
-- component migration + behavior change；
-- visual cleanup + broad class rename；
-- shared-contract work + global theme change；
-- feature implementation + unrelated legacy cleanup；
-- 一个小 UI 修复 + 全仓 design-system migration。
+工作台播控服务当前镜头原位播放，独立成片预览服务完整作品。两者使用正式求值、媒体及时间语义，不为预览和导出维护两套动画规则。播放准备、播放中、暂停及失败有真实状态；播放中禁用的动作必须在所有入口一致禁用。停止后恢复允许的编辑状态。
 
-小问题不自动授权大改造。
+导出设置只提供正式服务支持的选项，并保持用户真实偏好。导出任务显示实际进度、当前阶段、取消和失败恢复；未获得可计算百分比时使用不确定进度，不造假。相同导出任务可重新打开任务界面，不启动重复任务。已有目标文件的覆盖按正式确认及文件事务处理；失败或取消保留可恢复的用户数据。输出文件未成功生成时不能显示完成。
 
-设计规范也不是重构许可证。
+## 17. 对话框、提示、空状态与文案
 
----
+普通成功已经能在界面看到结果时，默认无重复 toast。短暂加载不刻意展示瞬闪提示；长任务反馈保持可见直到实际结束。必要的普通非阻塞轻提示约 3000ms（既定合同），悬停、焦点或操作时暂停，按结果去重，不占用工作台布局、不抢焦点。
 
-## 20. Human acceptance
+| 场景 | 展示 |
+| --- | --- |
+| 空列表 / 无搜索结果 | 简短区别状态；存在直接下一步时给主操作 |
+| 当前对象不适用 | 不展示巨大空表单；解释具体限制而不是笼统“不可用” |
+| 可恢复失败 | 明确对象、原因、下一步，持续可见 |
+| 部分成功 / 结果未知 | 单独反馈真实状态，不转成全成功或全失败 |
+| 破坏性操作 | 需要时明确对象、影响与确认，不自动消失 |
+| 项目保存状态 | 项目级入口统一负责，不给每次局部成功追加“项目尚未保存” |
 
-Source-level equality 不能替代真实 UI 验收。
+默认不添加 slogan、教学段落、装饰性标签、重复解释和次要描述。字段名称、Tooltip 与布局应先完成解释；可选帮助使用 info + Tooltip。帮助若涉及真实阻塞或安全决定，则直接显示必要信息，不藏在 Tooltip。对话框有明确标题、主动作、取消及正确焦点管理；Escape 不应清空后台工具草稿。
 
-有意义的视觉变化应在真实 Windows Electron 产品中检查其受影响表面。
+## 18. 快捷键、鼠标与可访问性
 
-Focused acceptance 通常应覆盖：
+已核对 R06 顶栏中的映射：Ctrl+S 保存、Ctrl+M 导出设置、Ctrl+Z / Ctrl+Y 撤销重做、Space 播放或暂停、左右方向键逐帧；实际分发受输入框、模态、焦点、播放状态与画布上下文约束。画布处于实际大小且鼠标位于画布时，空格优先遵循画布平移语义。其他键位以现行生产命令为准，不把 D 示例中 K、Alt、Delete 等参考映射直接覆盖到正式产品。合流后按实际快捷键注册表补齐完整清单。
 
-- expected consumer；
-- 至少一个相关 interaction state；
-- geometry 未被破坏；
-- 重要业务状态仍可识别；
-- shared rule 修改时，代表性 unrelated controls 未变化。
+输入框与可编辑文字优先处理自身键盘输入；菜单和对话框拥有对应焦点范围，关闭后返回合理入口。按钮、字段、列表、选择、禁用和错误具备合适可访问语义，纯图标有名称。焦点可见，隐藏面板不留可 Tab 到的幽灵控件。关键功能不应只提供鼠标右键或颜色提示。
 
-人验范围应与改动范围成比例。
+## 19. 动效与性能感知
 
-不要把一个小 UI change 扩大成无限期全产品视觉巡检。
+菜单、Tooltip、面板折叠和短暂反馈允许克制的过渡；连续画布拖动、时间轴 scrub、曲线手柄、数值拖动及播放头直接跟手，不加装饰性延时。尊重 reduced-motion。没有可核实的统一动效时长时沿用现有控件实现，不新增动画框架或为了规范强行指定一套未验收的毫秒数。异步昂贵操作优先局部准备、进度或降级，避免整套工作台冻结。
 
----
+## 20. 实现边界与日常维护
 
-## 21. Validation philosophy
+`EditorShell` 与既有项目会话控制器负责项目生命周期，Dockview 管理工作台，不拥有 Project。正式修改走 domain 服务与现有编辑命令，布局、搜索、只读预览与草稿不创建项目 revision / dirty / History。画布、检查器、图层、时间轴必须使用同一正式选择和求值语义。Main / Preload / IPC 的安全规则继续遵守 AGENTS.md。
 
-UI 验证遵循 minimum sufficient validation。
+现有技术优先：Dockview、Radix Dropdown Menu、React / HTML 控件、Lucide、Konva、正式 Panda domain 和已有数值 / 曲线组件。公共样式由 `tokens.css`、`primitives.css` 与 `src/renderer/ui/` 管理，shell 管工作台几何，feature 管本地内容布局。相同外观不代表必须抽象同一个组件；出现真实共享语义再提升为公共组件或 token。不移植 Flare 的 Rust / egui 运行时，不新增平行布局引擎或第二套正式 UI。参考外部实现遵守许可和出处记录。
 
-典型 renderer UI 工作通常使用：
+UI 修改根据触达的范围验证实际行为和代表性窗口，按 AGENTS.md 执行最小充分验证。源码、构建、自动测试和 Owner Windows UAT 是不同证据，不用截图替代真实功能，不新增像素级全仓门禁。已经通过验收的旧壳和移动端退役范围随 R07 正式交付清理，不提前删除共享业务。
 
-```text
-targeted source / contract tests
-+ relevant unit tests
-+ renderer build / required build
-+ normal automatic CI
-+ focused Windows Electron human acceptance
-```
+## 21. 定稿清单（合流后删除本节或移入当前 Issue）
 
-未经 maintainer 明确授权，不要因为一个小 design change 主动升级到：
+本次重写没有重新进行审美选型，也没有修改已确定的默认布局和全局生产 token。下列少量待定内容必须以实际合流结果为依据，而不是凭空写成正式值：
 
-- manual Full CI；
-- `pnpm verify:project`；
-- repo-wide historical verifier sweep；
-- unrelated technical-debt investigation。
+| 区域 | 定稿动作 |
+| --- | --- |
+| R07 工作台 | 核对最终顶栏、标签条、停靠 / 折叠、局部间距、最小窗口和 DPI 行为 |
+| 时间轴 / 资源 / 属性 | 核对最终 CSS、真实轨道与素材类型、数值手感及统一快捷键 |
+| FLA-RIG | 按实际入口补齐内部帧、骨骼、约束、柔性变形等各工具的默认值、图标、位置、操作与失败行为 |
+| 反馈与导出 | 核对实际进度、提示停留与取消机制、支持格式来源，不增造假状态 |
+| 源码导航 | 将下方基准链接换为最终合流后的稳定实现索引；不改变本文的产品目标 |
 
----
+本文已按 Owner 确认替换根目录 DESIGN.md，不新增长期平行 DESIGN 文件。完成定稿时保留现有 Q1–Q48 与原型实验记录的 Git 历史，避免让日常代理重复阅读已经完成的选型与迁移日志。
 
-## 22. Known limitations of v0.1
+## 源码索引与参考
 
-本文件不声称当前全部历史 UI 已经符合统一设计系统。
-
-当前仍可能存在：
-
-- legacy feature-local visual values；
-- compatibility CSS；
-- 历史控件未使用 `renderer/ui` primitives；
-- focus feedback 偏弱的旧控件；
-- 信息冗余、表单化、Box 套 Box 等历史 UI；
-- ImageAssetPicker 之外尚未被真实 pilot 证明的 component-family contract。
-
-这些问题的存在：
-
-> **不自动授权全仓整改。**
-
-优先在真实产品任务、明确授权的设计工作、或后续经过 maintainer 批准的专项中逐步改善。
-
----
-
-## 23. Non-goals
-
-`DESIGN.md` 不授权：
-
-- 全量视觉重设计；
-- 新主题或 Dark Navy 实施；
-- 把所有按钮迁移到 `Button.tsx`；
-- 把所有 local value 提升为 global token；
-- 删除看起来重复但用途未验证的 legacy CSS；
-- 为了视觉一致性改变业务行为；
-- 重做所有历史界面；
-- 因为发现一条红线被违反，就自动启动全仓 UI 清理；
-- 用 design-system 工作无限拖延产品功能开发。
-
-Panda Stage 应逐步变得更一致，而不是暂停产品开发去追求理论上的完美设计系统。
-
----
-
-## 24. Design decision rule
-
-新增或修改 UI 时，先判断问题属于哪一层。
-
-### A. Single local need
-
-只影响一个明确 surface / feature？
-
-> 保持 local。
-
-### B. Real component family
-
-多个真实 consumer 有同一种视觉角色，但 geometry 各自不同？
-
-> 考虑 family-scoped contract。
-
-### C. Durable cross-family semantic role
-
-多个无关 family 都明确共享同一个语义？
-
-> 再考虑 global token / primitive。
-
-始终遵循：
-
-```text
-local
-→ family
-→ global
-```
-
-而不是：
-
-```text
-看起来重复
-→ 立刻全局统一
-```
-
----
-
-## 25. Design review checklist for new UI work
-
-在交付一个新的或明显修改过的 UI surface 前，至少快速问一遍：
-
-### Purpose
-
-- 这个界面当前最主要的任务是什么？
-- 最重要的动作是否一眼可见？
-
-### Information
-
-- 有没有用户其实不需要看的工程信息？
-- 有没有同一事实重复出现？
-- 有没有“为了说明而说明”的文字？
-- 普通成功/信息提示是否遵守「无需提示则不提示，否则悬浮约 3 秒」；错误和需要决定的内容是否继续可见？
-
-### Structure
-
-- 有没有表单史山？
-- 有没有 Box 套 Box？
-- 能不能用 spacing / typography / separator 替代多余外框？
-
-### Interaction
-
-- 视觉概念是否优先使用视觉操作？
-- destructive action 是否明确？
-- focus / disabled / selected / conflict 状态是否能理解？
-
-### Scope
-
-- 这是 local、family 还是 global 问题？
-- 是否正在因为一个小改动扩大成设计系统重构？
-
-### Acceptance
-
-- 真机里是否仍然好用？
-- unrelated controls 是否保持不变？
-
----
-
-## 26. Maintenance and evolution
-
-`DESIGN.md` 应随着真实产品经验迭代，而不是一次性冻结成永久真理。
-
-新增 durable rule 的优先证据顺序：
-
-1. maintainer 明确产品判断；
-2. 真实 UI implementation；
-3. 多 consumer 使用证据；
-4. Windows Electron 人工验收；
-5. 反例 / negative-control 检查；
-6. 再记录为长期 design contract。
-
-不要把尚未经过真实使用验证的个人偏好直接升级为全局规则。
-
-### Red-line evolution
-
-新的 design red line 应由 maintainer 明确确认后加入。
-
-Coding agents 不应仅凭一次局部观察自动创造新的全局禁止项。
-
-### v0.1 current proven decisions
-
-第一版记录以下已确认方向：
-
-- Panda Stage 是 operation-first creator tool；
-- Canvas 是核心创作工作区；
-- Desktop 与 Cloud Touch 复用相同业务 owner；
-- shared primitives 已存在，应按语义匹配使用；
-- visual role 与 physical size 分离；
-- shared appearance 不要求 shared geometry；
-- component-family contract 应从窄范围开始；
-- Selected Asset Surface 是首个已验证 family contract；
-- unrelated UI 不应被 family-level rule 波及；
-- Windows Electron human acceptance 仍是重要 UI 交付证据；
-- design-system 工作不得成为无限期产品开发前置条件；
-- 第一批 5 条 design red lines 是全局 MUST NOT guardrails。
-
----
-
-## 27. Quick reference
-
-### Panda Stage 应该更像
-
-- 创作工具；
-- 编辑器；
-- 视觉优先；
-- 任务导向；
-- 简洁但不是空洞；
-- 有共享规则但不过度抽象；
-- 对新手友好，但不靠满屏说明文字实现“友好”。
-
-### Panda Stage 不应该变成
-
-- 后台管理系统；
-- 参数填写器；
-- Box 套 Box 展览馆；
-- 操作说明书；
-- 技术诊断面板常驻版；
-- 为了 design system 而 design system 的无限重构工程。
-
----
-
-## 28. First-version design red lines
-
-```text
-01. 禁止表单史山
-02. 禁止套娃卡片 / Box 套 Box
-03. 禁止满屏解释性废话
-04. 禁止信息堆叠 / 重复提示
-05. 保持界面信息最小必要 / 禁止工程信息前台化
-```
-
-These red lines are part of the durable design guidance of Panda Stage v0.1.
-
-They should guide future UI work without being interpreted as automatic authorization to rewrite historical UI.
+- [旧版 DESIGN.md 原始设计红线（固定提交）](https://github.com/Cognitive-Architect/panda-stage/blob/804bb05f1e6db8dbde402ba2a2fec949aebe9d6d/DESIGN.md#L167-L383)：六条原始 MUST NOT 约束、首选做法及适用边界；新版第 1.1 节完整继承其语义。
+- [Flare UI.md](https://github.com/Flare-Animate/Flare/blob/main/docs/UI.md)：参考按具体功能组织、记录外观值和操作合同的文档形式；不照搬 Flare 视觉或功能。
+- [现有 DESIGN v2.0，R06 固定基线](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/DESIGN.md)：既定融合方向、Owner 决策、D 局部值、反馈和工程边界。
+- [生产 tokens.css](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/styles/tokens.css) · [primitives.css](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/styles/primitives.css)：共享色彩、字体、间距、公共状态与尺寸。
+- [editorWorkbenchLayout.ts](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/editorWorkbenchLayout.ts) · [EditorWorkbench.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/EditorWorkbench.tsx)：默认布局、停靠及偏好。
+- [WorkbenchCommandBar.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/WorkbenchCommandBar.tsx) · [EditorShell.tsx](https://github.com/Cognitive-Architect/panda-stage/blob/add87854c69cbfe727967a9c70e3d8c4fd67c0d5/src/renderer/shell/EditorShell.tsx)：正式顶栏、命令与项目状态接线。
+- [ReShell 母路线图 #1419](https://github.com/Cognitive-Architect/panda-stage/issues/1419) · [母 PR #1423](https://github.com/Cognitive-Architect/panda-stage/pull/1423)：R06 状态与 R07 收尾、主线合流边界。
+- [FLA-RIG 母路线图 #1447](https://github.com/Cognitive-Architect/panda-stage/issues/1447) · [母 PR #1463](https://github.com/Cognitive-Architect/panda-stage/pull/1463) · [主线合流 #1515](https://github.com/Cognitive-Architect/panda-stage/issues/1515) · [模板定点收尾 #1516](https://github.com/Cognitive-Architect/panda-stage/issues/1516)：专业能力的真实集成状态与待确认范围。
