@@ -1073,6 +1073,7 @@ describe('FLA Graphic cross-frame node identity aliases (#1450)', () => {
       internalTimeMs: 500,
       fps: 24,
       timelineAuthoringActive: true,
+      suspended: false,
     } as const;
     const ambiguousMarkup = renderToStaticMarkup(
       createElement(FlaGraphicInternalTimelineBar, {

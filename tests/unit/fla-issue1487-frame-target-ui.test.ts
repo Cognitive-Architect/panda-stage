@@ -52,6 +52,7 @@ function contextFor(
     internalTimeMs: 0,
     fps: 24,
     timelineAuthoringActive: false,
+    suspended: false,
     ...overrides,
   };
 }
@@ -70,6 +71,7 @@ describe('issue #1487 shared internal-timeline exposure session', () => {
     const store = new TimelineUiStore();
     try {
       store.setFlaGraphicInternalContext({
+        sessionKey: 'project-instance-1/shot-1/layer-1/animation-1',
         layerId: 'layer-1',
         animationId: 'animation-1',
         frameOrdinal: 0,
@@ -98,6 +100,7 @@ describe('issue #1487 shared internal-timeline exposure session', () => {
 
       // The authored frame ordinal follows the resolver, not the played cell.
       store.setFlaGraphicInternalContext({
+        sessionKey: 'project-instance-1/shot-1/layer-1/animation-1',
         layerId: 'layer-1',
         animationId: 'animation-1',
         frameOrdinal: 1,
@@ -163,6 +166,13 @@ describe('issue #1487 shared internal-timeline exposure session', () => {
 });
 
 describe('issue #1487 internal timeline bar reads the shared exposure cell', () => {
+  it('does not expose internal authoring controls during playback suspension', () => {
+    const fixture = buildHeldNativeProject();
+    expect(renderBar(fixture.project, contextFor({
+      layerId: fixture.layerId, animationId: fixture.animationId, suspended: true,
+    }))).toBe('');
+  });
+
   it('selects the shared cell and shows the real authored frame of a held cell', () => {
     const fixture = buildHeldNativeProject();
     const markup = renderBar(

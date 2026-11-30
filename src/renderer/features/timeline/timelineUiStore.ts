@@ -86,6 +86,7 @@ export function flaGraphicExposureSelectionFromContext(
 ): FlaGraphicExposureSelection | null {
   if (!context || !layerId || context.layerId !== layerId) return null;
   return {
+    ...(context.sessionKey !== undefined ? { sessionKey: context.sessionKey } : {}),
     animationId: context.animationId,
     exposureFrameOrdinal: context.exposureFrameOrdinal,
   };

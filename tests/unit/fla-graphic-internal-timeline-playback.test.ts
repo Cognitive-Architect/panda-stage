@@ -16,11 +16,13 @@ import {
 } from '../../src/renderer/features/canvas/flaGraphicEditScope';
 import { resolveFlaGraphicInternalTimelineContext } from '../../src/renderer/features/canvas/flaGraphicInternalTimelineScope';
 import {
+  flaGraphicExposureSelectionFromContext,
   isFlaGraphicInternalTimelineInteractive,
   isSameFlaGraphicInternalTimelineTarget,
   timelineUiStore,
 } from '../../src/renderer/features/timeline/timelineUiStore';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
+import { buildHeldNativeProject } from '../helpers/nativeFrameTargetFixtures';
 
 const PROJECT_ROOT = 'D:\\PandaStage-Acceptance\\p3-02-internal-time.pandastage';
 const FLA_FRAME_ASSET_ID = '10000000-0000-4000-8000-000000000004';
@@ -223,6 +225,47 @@ beforeEach(() => {
 });
 
 describe('P3-02 Graphic definition internal time continuity across playback', () => {
+  it('keeps non-zero held exposure and the internal clock across frame changes and playback without leaking to a reopened project', () => {
+    const fixture = buildHeldNativeProject();
+    const resolveTarget = (projectInstanceId: number, exposure = flaGraphicExposureSelectionFromContext(currentContext(), fixture.layerId)) =>
+      resolveFlaGraphicEditTarget({
+        project: fixture.project,
+        projectRoot: PROJECT_ROOT,
+        projectInstanceId,
+        shot: fixture.project.shots.find(({ id }) => id === fixture.shotId)!,
+        layerId: fixture.layerId,
+        exposure,
+      })!;
+    const initial = resolveTarget(1);
+    const scope = definitionScope(initial);
+    timelineUiStore.setFlaGraphicInternalContext(resolveContext({ target: initial, scope, selectedNodePath: null }));
+    timelineUiStore.seekFlaGraphicInternalTime(500);
+    timelineUiStore.setFlaGraphicTimelineAuthoringActive(false);
+    timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(2);
+    const held = resolveTarget(1);
+    expect(held).toMatchObject({ exposureFrameOrdinal: 2, frameOrdinal: 1, heldExposure: true });
+    expect(held.sessionKey).toBe(initial.sessionKey);
+    timelineUiStore.setFlaGraphicInternalContext(resolveContext({ target: held, scope, selectedNodePath: null }));
+    expect(currentContext()).toMatchObject({ internalTimeMs: 500, frameOrdinal: 1, exposureFrameOrdinal: 2 });
+
+    timelineUiStore.setFlaGraphicInternalContext(resolveContext({ target: held, scope, playbackActive: true, selectedNodePath: null }));
+    timelineUiStore.seekFlaGraphicInternalTime(750);
+    timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(0, 0);
+    timelineUiStore.setFlaGraphicTimelineAuthoringActive(true);
+    expect(currentContext()).toMatchObject({ internalTimeMs: 500, exposureFrameOrdinal: 2, frameOrdinal: 1, timelineAuthoringActive: false, suspended: true });
+    timelineUiStore.setFlaGraphicInternalContext(resolveContext({ target: resolveTarget(1), scope, selectedNodePath: null }));
+    expect(currentContext()).toMatchObject({ internalTimeMs: 500, exposureFrameOrdinal: 2, frameOrdinal: 1, suspended: false });
+
+    // Same persisted IDs at the same root, but a different open instance. The
+    // stale kept context must not supply its exposure even for one render.
+    const reopened = resolveTarget(2);
+    expect(reopened.sessionKey).not.toBe(held.sessionKey);
+    expect(reopened).toMatchObject({ exposureFrameOrdinal: 0, frameOrdinal: 0 });
+    expect(resolveContext({ target: reopened, scope })).toBeNull();
+    timelineUiStore.setFlaGraphicInternalContext(resolveContext({ target: reopened, scope: definitionScope(reopened), selectedNodePath: null }));
+    expect(currentContext()).toMatchObject({ internalTimeMs: 0, exposureFrameOrdinal: 0, frameOrdinal: 0 });
+  });
+
   it('keeps a non-zero internal time and non-default authoring state across real play and pause', () => {
     const fixture = internalTimeGraphicFixture();
     const target = targetFor(fixture.project, fixture.layerAId);

@@ -63,9 +63,9 @@ function flaGraphicScopeHoldsTarget(
  * Playback suspends the interactive internal-timeline view instead of
  * discarding it, mirroring `resolveFlaGraphicEditActive`. The context keeps its
  * internal time and authoring flag while `suspended`, so stopping playback
- * resumes the same paused scope. Project instance / shot / layer / animation /
- * frame / path changes clear the context instead of restoring by animationId;
- * `sessionKey` continuity keeps it across legal structure updates, and the
+ * resumes the same paused scope. Project instance / shot / layer / animation
+ * changes or invalid scope paths clear the context, never restoring by animationId;
+ * `sessionKey` continuity keeps it across legal frame/structure updates, and the
  * internal time is never clamped to the last keyframe or forced back to 0ms.
  */
 export function resolveFlaGraphicInternalTimelineContext(

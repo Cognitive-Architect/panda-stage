@@ -479,6 +479,7 @@ function activateDefinitionSession(
     });
     selectionStore.setSelectedStructuredNodeSelection([...nodePath]);
     timelineUiStore.setFlaGraphicInternalContext({
+      sessionKey: target.sessionKey,
       layerId: harness.fixture.layerId,
       animationId: harness.fixture.animationId,
       frameOrdinal: target.frameOrdinal,
@@ -1098,7 +1099,10 @@ describe('issue #1507 G4 gesture null state and ownership', () => {
     const countCalls = (
       spy: typeof addListener,
       type: string,
-    ): number => spy.mock.calls.filter(([eventName]) => eventName === type).length;
+    ): number => spy.mock.calls.filter(([eventName, handler]) =>
+      eventName === type && addListener.mock.calls.some(([registeredName, registeredHandler]) =>
+        registeredName === type && registeredHandler === handler),
+    ).length;
     try {
       const node = startDrag(harness, nodeName);
       expect(countCalls(addListener, 'pointercancel')).toBe(1);

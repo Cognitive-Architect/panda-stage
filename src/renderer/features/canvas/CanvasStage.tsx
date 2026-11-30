@@ -672,6 +672,8 @@ export function CanvasStage({
     timelineUi.flaGraphicInternalContext?.layerId;
   const flaGraphicInternalContextAnimationId =
     timelineUi.flaGraphicInternalContext?.animationId;
+  const flaGraphicInternalSessionKey =
+    timelineUi.flaGraphicInternalContext?.sessionKey;
   const flaGraphicInternalExposureOrdinal =
     timelineUi.flaGraphicInternalContext?.exposureFrameOrdinal;
   const flaGraphicExposureSelection = useMemo(
@@ -685,6 +687,7 @@ export function CanvasStage({
     [
       flaGraphicInternalContextLayerId,
       flaGraphicInternalContextAnimationId,
+      flaGraphicInternalSessionKey,
       flaGraphicInternalExposureOrdinal,
       selectedLayerId,
     ],
