@@ -290,6 +290,7 @@ export function DialogueSheet({
     new Map<string, DialogueAuthoringMode>(),
   );
   const lastDraftIdentityKeyRef = useRef(draftIdentityKey);
+  const lastVisibleSelectionRef = useRef<string | null>(selectedDialogueId);
   const [singleTouched, setSingleTouched] = useState({
     speaker: false,
     text: false,
@@ -342,12 +343,24 @@ export function DialogueSheet({
   }, [draft, draftIdentityKey, projectRoot, shotId]);
 
   useEffect(() => {
-    if (selectedDialogueId === null) return;
+    if (suspended) {
+      // A timeline selection made while the sheet is hidden must not discard
+      // the suspended draft. Absorb it so returning to 字幕 keeps the task.
+      lastVisibleSelectionRef.current = selectedDialogueId;
+      return;
+    }
+    if (
+      selectedDialogueId === null ||
+      selectedDialogueId === lastVisibleSelectionRef.current
+    ) {
+      return;
+    }
+    lastVisibleSelectionRef.current = selectedDialogueId;
     if (authoringMode !== 'none') draft.clear();
     setAuthoringMode('none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
-  }, [authoringMode, draft, selectedDialogueId]);
+  }, [authoringMode, draft, selectedDialogueId, suspended]);
 
   useEffect(() => {
     if (authoringMode === 'none' || suspended) return undefined;

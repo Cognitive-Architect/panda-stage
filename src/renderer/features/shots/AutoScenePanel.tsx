@@ -178,12 +178,14 @@ export function AutoScenePanel({
   const [pinnedEntry, setPinnedEntry] = useState<{
     readonly key: string;
     readonly plan: ScriptPerformancePlan | null;
+    readonly revision: number;
   } | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [errorMessage, setErrorMessage] = useState('');
   const previousDialogueRowsRef = useRef<readonly StableDialogueDraftRow[]>([]);
   const nextDraftRowIdRef = useRef<() => string>(createDraftRowIdGenerator());
-  const projectSessionKey = `${snapshot?.projectRoot ?? ''}::${project?.id ?? ''}`;
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
+  const projectSessionKey = `${projectInstanceId ?? 'none'}::${snapshot?.projectRoot ?? ''}::${project?.id ?? ''}`;
   const lastProjectSessionKeyRef = useRef<string>(projectSessionKey);
 
   if (lastProjectSessionKeyRef.current !== projectSessionKey) {
@@ -284,14 +286,36 @@ export function AutoScenePanel({
       setPinnedEntry({
         key: inputKey,
         plan: activePlan,
+        revision: snapshot?.revision ?? -1,
       });
     }
-  }, [activePlan, inputKey, pinnedEntry, project, projectSessionKey, rawInput]);
+  }, [
+    activePlan,
+    inputKey,
+    pinnedEntry,
+    project,
+    projectSessionKey,
+    rawInput,
+    snapshot?.revision,
+  ]);
 
   const staleCheck = useMemo(() => {
     if (!project || !activePlan) return { stale: false };
-    return isScriptPerformancePlanStale(project, activePlan);
-  }, [activePlan, project]);
+    const referenceCheck = isScriptPerformancePlanStale(project, activePlan);
+    if (referenceCheck.stale) return referenceCheck;
+    // A plan is only confirmable for the revision it was planned against. A
+    // same-name or same-reference edit elsewhere still invalidates the plan.
+    if (
+      pinnedEntry !== null &&
+      pinnedEntry.revision !== (snapshot?.revision ?? -1)
+    ) {
+      return {
+        stale: true,
+        reason: '工程内容已变更，请重新解析剧本计划。',
+      };
+    }
+    return referenceCheck;
+  }, [activePlan, pinnedEntry, project, snapshot?.revision]);
 
   // Hidden/folded panel, another resource activity or playback suspends the
   // read-only canvas preview. The script, configuration and selected preview
@@ -469,15 +493,9 @@ export function AutoScenePanel({
     if (!currentSnapshot || !activePlan) return;
     // The button is disabled in these states; the handler repeats the check so
     // a queued click or a programmatic invocation can never write while the
-    // workspace is hidden or playback owns the canvas.
-    if (workspaceSuspended) {
-      setErrorMessage(suspendReason);
-      return;
-    }
-    if (staleCheck.stale) {
-      setErrorMessage('工程内容已变更，请重新解析后再生成。');
-      return;
-    }
+    // workspace is hidden, playback owns the canvas, or the plan is stale. The
+    // visible suspend note / stale banner already owns the explanation.
+    if (workspaceSuspended || staleCheck.stale) return;
     const result = applyScriptPerformancePlan(currentSnapshot.project, activePlan, {
       allowPartialConfirm: true,
     });

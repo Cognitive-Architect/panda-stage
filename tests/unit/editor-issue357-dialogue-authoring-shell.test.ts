@@ -163,7 +163,11 @@ describe('Issue #357 State D/E unified subtitle authoring shell', () => {
   it('preserves #354 selection interruption paths while the queue stays reachable', () => {
     const sheet = source('src/renderer/features/dialogue/DialogueSheet.tsx');
 
-    expect(sheet).toContain('if (selectedDialogueId === null) return;');
+    // A hidden (suspended) sheet absorbs a timeline selection instead of
+    // discarding the suspended draft; while visible, selection still
+    // interrupts authoring exactly as before.
+    expect(sheet).toContain('if (suspended) {');
+    expect(sheet).toContain('selectedDialogueId === lastVisibleSelectionRef.current');
     expect(sheet).toContain("if (authoringMode !== 'none') draft.clear();");
     expect(sheet).toContain('handleSelectDialogue(dialogue.id)');
     expect(sheet).toContain('dialogueSelectionStore.toggle(dialogueId);');

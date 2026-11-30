@@ -52,6 +52,8 @@ export interface RightWorkspaceProps {
   children?: ReactNode;
   autoCameraEnabled: boolean;
   docked?: boolean;
+  /** Clears the suspended subtitle draft when the open project instance changes. */
+  projectInstanceId?: number | null;
   onAutoCameraChange(enabled: boolean): void;
   onPreviewDraft?(project: Project): void;
   onCurveMotionDraft?(draft: CurveMotionStageDraft | null): void;
@@ -62,6 +64,7 @@ export function RightWorkspace({
   children,
   autoCameraEnabled,
   docked = false,
+  projectInstanceId = null,
   onAutoCameraChange,
   onPreviewDraft,
   onCurveMotionDraft,
@@ -148,6 +151,7 @@ export function RightWorkspace({
             hidden={activeActivity !== 'subtitles'}
           >
             <DialogueSheet
+              key={`dialogue-sheet:${projectInstanceId ?? 'none'}`}
               onClose={closeSurface}
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}

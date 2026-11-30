@@ -190,3 +190,14 @@
   line-height: 1.6;
 }
 
+
+/* The subtitle task surface stays mounted across right-activity switches so an
+   uncommitted draft is never unmounted. The host is layout-transparent and the
+   explicit hidden rule wins over display: contents. */
+.right-workspace-subtitles-host {
+  display: contents;
+}
+
+.right-workspace-subtitles-host[hidden] {
+  display: none;
+}

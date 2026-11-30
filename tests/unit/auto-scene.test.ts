@@ -15,7 +15,6 @@ import {
   planAutoScenes,
   planStandingPlacement,
   ProjectSchema,
-  ShotService,
   type AdaptivePartsCharacter,
   type FlaGraphicDefinition,
   type Project,
@@ -461,14 +460,12 @@ describe('WF-03 Auto Scene parser, resolver, and shared planner', () => {
       await render({});
       expect(scenePreviewStore.getSnapshot()).not.toBeNull();
 
-      // Externally changed project: the restored plan is stale, not submittable.
+      // An unrelated project revision invalidates the pinned plan even when
+      // every referenced asset/character is unchanged.
       const before = editorProjectStore.getSnapshot()!;
       editorProjectStore.updateProject(
-        new ShotService().create(before.project, {
-          name: '生命周期镜头',
-          durationMs: 5_000,
-        }),
-        'test: introduce a same-name shot',
+        { ...before.project, name: `${before.project.name} 编辑` },
+        'test: unrelated revision edit',
       );
       const staleRevision = editorProjectStore.getSnapshot()!.revision;
       await render({});

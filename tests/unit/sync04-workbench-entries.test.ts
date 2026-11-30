@@ -154,6 +154,8 @@ describe('SYNC-04 native Graphic workbench entries', () => {
     );
     expect(byTestId('native-content-add')).toBeNull();
     expect(byTestId('native-definition-copy-for-instance')).not.toBeNull();
+    // The same inspector owner exposes the legal coverage-mask relationship.
+    expect(byTestId('layer-coverage-mask')).not.toBeNull();
 
     const revisionBefore = editorProjectStore.getSnapshot()!.revision;
     await act(async () => byTestId<HTMLButtonElement>('native-enter-shared-edit')!.click());
@@ -184,6 +186,34 @@ describe('SYNC-04 native Graphic workbench entries', () => {
       definitionOf(editorProjectStore.getSnapshot()!.project, fixture.animationId)
         .structure!.frames,
     ).toHaveLength(frameCount);
+
+    // Creating a new native Definition from two staged real nodes is a single
+    // formal write, and it stays in the same structure-tree workflow.
+    for (let index = 0; index < 8; index += 1) {
+      const create = byTestId<HTMLButtonElement>('native-graphic-create');
+      if (create && !create.disabled) break;
+      const item = container.querySelectorAll<HTMLElement>('[role="treeitem"]')[index];
+      if (!item) break;
+      await act(async () => item.click());
+      const stage = byTestId<HTMLButtonElement>('fla-subtree-stage-toggle');
+      if (stage && !stage.disabled) {
+        await act(async () => stage.click());
+      }
+    }
+    const create = byTestId<HTMLButtonElement>('native-graphic-create');
+    expect(create).not.toBeNull();
+    expect(create!.disabled).toBe(false);
+    const beforeCreate = editorProjectStore.getSnapshot()!;
+    await act(async () => create!.click());
+    const afterCreate = editorProjectStore.getSnapshot()!;
+    expect(afterCreate.project.animations).toHaveLength(
+      beforeCreate.project.animations.length + 1,
+    );
+    expect(afterCreate.revision).toBe(beforeCreate.revision + 1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(byTestId('native-graphic-notice')?.textContent).toContain(
+      '已创建原生元件',
+    );
   });
 
   it('exposes exposure, frame and layer authoring in the real timeline and suspends it during playback', async () => {

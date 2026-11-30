@@ -174,7 +174,7 @@
 
 .auto-scene-suspend-note {
   margin: 0;
-  color: var(--ui-color-text-secondary, #a0a8b6);
+  color: var(--ui-color-text-secondary);
   font-size: 12px;
   line-height: 1.4;
 }

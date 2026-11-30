@@ -3093,6 +3093,7 @@ export function EditorShell({
                     props: <div className="workbench-properties" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
                       <RightWorkspace ref={rightWorkspace} docked autoCameraEnabled={autoCameraEnabled}
                         key={projectSnapshot.projectRoot}
+                        projectInstanceId={editorProjectStore.getProjectInstanceId()}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
                         <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />

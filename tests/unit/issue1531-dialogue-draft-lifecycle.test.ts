@@ -13,6 +13,8 @@ import { DialogueBatchPaste } from '../../src/renderer/features/dialogue/Dialogu
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { RightWorkspace } from '../../src/renderer/shell/RightWorkspace';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { dialogueStore } from '../../src/renderer/stores/dialogueStore';
+import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -84,15 +86,22 @@ describe('Issue #1531 A1: subtitle drafts survive navigation', () => {
           children: createElement(RightWorkspace, {
             autoCameraEnabled: false,
             onAutoCameraChange: () => undefined,
+            projectInstanceId: 1,
           }),
         }),
       );
     });
 
     await act(async () => byTestId('right-activity-rail-subtitles').click());
-    await act(async () => byTestId('subtitle-workspace-empty-action').click());
-
+    let selectableDialogueId = '';
+    await act(async () => {
+      selectableDialogueId = dialogueStore.create(
+        editorProjectStore.getSnapshot()!.project.characters[0]!.id,
+        '时间轴字幕',
+      );
+    });
     const opened = editorProjectStore.getSnapshot()!;
+    await act(async () => byTestId('dialogue-pending-queue-create').click());
     const textarea = byTestId<HTMLTextAreaElement>('dialogue-add-text');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!
@@ -103,6 +112,15 @@ describe('Issue #1531 A1: subtitle drafts survive navigation', () => {
     // 字幕 -> 工具 -> 字幕: the surface was not unmounted.
     await act(async () => byTestId('right-activity-rail-tools').click());
     expect(byTestId('right-workspace-subtitles-host').hidden).toBe(true);
+    await act(async () => byTestId('right-activity-rail-subtitles').click());
+    expect(byTestId<HTMLTextAreaElement>('dialogue-add-text').value).toBe(
+      '切换活动也要保留这句草稿',
+    );
+
+    // Selecting a timeline dialogue while 字幕 is hidden must not discard the
+    // suspended draft; the sheet stays suspended until it is shown again.
+    await act(async () => byTestId('right-activity-rail-tools').click());
+    await act(async () => dialogueSelectionStore.select(selectableDialogueId));
     await act(async () => byTestId('right-activity-rail-subtitles').click());
     expect(byTestId<HTMLTextAreaElement>('dialogue-add-text').value).toBe(
       '切换活动也要保留这句草稿',
@@ -124,7 +142,25 @@ describe('Issue #1531 A1: subtitle drafts survive navigation', () => {
     const after = editorProjectStore.getSnapshot()!;
     expect(after.revision).toBe(opened.revision);
     expect(after.dirty).toBe(opened.dirty);
-    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+    // A same-path project instance change must not carry the old draft into
+    // the reopened session.
+    await act(async () => {
+      root.render(
+        createElement(PendingDialoguePlacementProvider, {
+          desktopWorkbench: true,
+          children: createElement(RightWorkspace, {
+            autoCameraEnabled: false,
+            onAutoCameraChange: () => undefined,
+            projectInstanceId: 2,
+          }),
+        }),
+      );
+    });
+    expect(
+      container.querySelector('[data-testid="dialogue-add-text"]'),
+    ).toBeNull();
   });
 
   it('restores the remaining partially committed batch task after A -> B -> A', async () => {

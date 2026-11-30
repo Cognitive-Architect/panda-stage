@@ -13,7 +13,9 @@ const designV2Revisions: Record<string, { sha: string; length: number }> = {
   // reviewed G026 runtime bytes are pinned here instead.
   G026: { sha: '41e8ca8620a26cb14aaf74f3e4cc5f834a07ac05d848ff8119bd167f59f3bcb3', length: 5883 },
   // Issue #1513 retires the legacy compatibility auxiliary and wrapper rules.
-  G008: { sha: '674541ab67a79290193a002c76d364b923ea96d96c6a1f248fbb963a12656524', length: 5334 },
+  // #1531 keeps the subtitle/shot workspaces mounted across navigation; the
+  // two host wrappers stay layout-transparent, so only the host owners change.
+  G008: { sha: '76702e72979c07ccff88e4cd7d490be9d35a6ff622e7abeb6511d44b3dfd3cf7', length: 5651 },
   G056: { sha: '67af1ec4b205a310d4cec78a5611a39a4775ffa231f573ab9994fc945c8ada13', length: 4855 },
   G098: { sha: '9a6ede26e4f84dbff112812ad7ffa7dda16cd4e03d3c677efd3b6fc070ce96a2', length: 256 },
   G122: { sha: '850d61a12fd8ba9fbb7b7b9b05c74594692712ab5cf7574f57e5c1e44056720a', length: 1148 },
@@ -26,7 +28,7 @@ const designV2Revisions: Record<string, { sha: string; length: number }> = {
   G001: { sha: '890146dc15d36c3913ac573462afc2f9acbf88b5833923cfe879041bf3597011', length: 461 },
   G002: { sha: '005126f042474c2dfeb1d96ed1ff4825180d353440f28da9fa35830a9c945444', length: 234 },
   G018: { sha: '86fc1684daba75f4aec2bc4f187ceff8238f97c6289fa5e2df76b91bd1f5eedc', length: 9202 },
-  G020: { sha: 'be2da10f86af8774cdbea43bace33e56c9dd122f08908903336c9b135ea65323', length: 4461 },
+  G020: { sha: '28a4aa84860f99f2e57f11fab4c3339b134a2445dc05b554b1d33f799ffefad2', length: 4797 },
   // Issues #1496 and #1509 converge the launcher and recovery prompt on DESIGN v2.0.
   G028: { sha: 'db401a255d32ed5964a2e6e4eef1771167ded961ac0bd80cf65e32082bfbce5a', length: 23451 },
   G040: { sha: '73eafd3909d7b917a557a921339a554ba5b6392d9c554cd3cc01e2b8991eb306', length: 3735 },
