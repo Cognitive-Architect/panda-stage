@@ -13,6 +13,8 @@ export interface StructureTreeRow {
   readonly path: readonly string[];
   readonly node: FlaGraphicStructureNode | null;
   readonly children: readonly StructureTreeRow[];
+  /** Authored layer index for `type === 'layer'` rows (content-layer target). */
+  readonly layerIndex?: number;
   readonly regionRef?: string;
   readonly extractedFromPath?: readonly string[];
 }
@@ -123,6 +125,7 @@ export function projectStructureTree(
   };
   return frame.layers.map((layer, index) => ({
     key: `layer:${index}`, label: layer.name || `图层 ${index + 1}`, type: 'layer', path: [], node: null,
+    layerIndex: index,
     children: visit(layer.nodes, [], 0),
   }));
 }

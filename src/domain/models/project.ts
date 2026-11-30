@@ -81,6 +81,7 @@ import {
   ShotV7Schema,
 } from './shot';
 import { SubtitleStyleSchema, SubtitleStyleV22Schema } from './subtitle';
+import { ShotTemplateSchema } from './shotTemplate';
 import { DialogueV5Schema } from './dialogue';
 import { TimelineEventV26Schema } from './timeline-event';
 import { UserMotionPresetSchema, UserMotionPresetV32Schema } from './userMotionPreset';
@@ -239,6 +240,19 @@ export const ProjectV20Schema = ProjectDataSchema.extend({
   shots: z.array(ShotV20Schema),
 }).strict().superRefine(validateProjectReferences);
 
+function shotAndTemplateLayers<T>(project: {
+  shots: readonly { layers: readonly T[] }[];
+  shotTemplates?: readonly { snapshot: { layers: readonly T[] } }[];
+}): Array<{ layers: readonly T[]; path: (string | number)[] }> {
+  return [
+    ...project.shots.map(({ layers }, index) => ({ layers, path: ['shots', index] })),
+    ...(project.shotTemplates ?? []).map(({ snapshot: { layers } }, index) => ({
+      layers,
+      path: ['shotTemplates', index, 'snapshot'],
+    })),
+  ];
+}
+
 function validateAdaptiveClipOwnership(
   project: {
     characters: ProjectData['characters'];
@@ -248,11 +262,12 @@ function validateAdaptiveClipOwnership(
         animationClip?: { version: number };
       }[];
     }[];
+    shotTemplates?: ProjectData['shotTemplates'];
   },
   context: z.RefinementCtx,
 ): void {
-  project.shots.forEach((shot, shotIndex) => {
-    shot.layers.forEach((layer, layerIndex) => {
+  shotAndTemplateLayers(project).forEach(({ layers, path }) => {
+    layers.forEach((layer, layerIndex) => {
       if (!layer.animationClip || layer.animationClip.version !== 1 || layer.source.kind !== 'character') {
         return;
       }
@@ -260,7 +275,7 @@ function validateAdaptiveClipOwnership(
       if (character?.mode !== 'adaptive-parts') {
         context.addIssue({
           code: 'custom',
-          path: ['shots', shotIndex, 'layers', layerIndex, 'animationClip'],
+          path: [...path, 'layers', layerIndex, 'animationClip'],
           message: 'Animation Core V0 requires an Adaptive Parts Character.',
         });
       }
@@ -638,16 +653,16 @@ export function migrateFormalProject(input: unknown): unknown {
 }
 
 function validateLayerClipOwnership(
-  project: Pick<ProjectData, 'animations' | 'shots'>,
+  project: Pick<ProjectData, 'animations' | 'shots' | 'shotTemplates'>,
   context: z.RefinementCtx,
 ): void {
-  project.shots.forEach((shot, shotIndex) => {
-    shot.layers.forEach((layer, layerIndex) => {
+  shotAndTemplateLayers(project).forEach(({ layers, path }) => {
+    layers.forEach((layer, layerIndex) => {
       if (!layer.animationClip || layer.animationClip.version !== 2) return;
       if (layer.source.kind !== 'animation') {
         context.addIssue({
           code: 'custom',
-          path: ['shots', shotIndex, 'layers', layerIndex, 'animationClip'],
+          path: [...path, 'layers', layerIndex, 'animationClip'],
           message: 'Layer animation clip requires an animation Layer.',
         });
         return;
@@ -657,7 +672,7 @@ function validateLayerClipOwnership(
       if (!definition || !isFlaGraphicDefinition(definition)) {
         context.addIssue({
           code: 'custom',
-          path: ['shots', shotIndex, 'layers', layerIndex, 'animationClip'],
+          path: [...path, 'layers', layerIndex, 'animationClip'],
           message: 'Layer animation clip requires an FLA Graphic Definition.',
         });
       }
@@ -814,10 +829,23 @@ export const ProjectV41Schema = ProjectV40DataSchema.extend({
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
-const CurrentProjectDataSchema = ProjectV40DataSchema.extend({
-  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+const ProjectV47DataSchema = ProjectV40DataSchema.extend({
+  schemaVersion: z.literal(47),
   shots: z.array(ShotSchema),
 });
+
+const CurrentProjectDataSchema = ProjectV47DataSchema.extend({
+  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+  shotTemplates: z.array(ShotTemplateSchema).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Shot template IDs must be unique.',
+  ).optional(),
+});
+
+/** Frozen v47 envelope before named in-project Shot templates. */
+export const ProjectV47Schema = ProjectV47DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
 
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),

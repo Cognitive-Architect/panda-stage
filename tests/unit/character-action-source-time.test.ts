@@ -1,0 +1,737 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import {
+  CharacterMotionService,
+  CharacterService,
+  LayerService,
+  ProjectSchema,
+  calibrateCharacterActionInstancePivot,
+  characterActionSourceExtentMs,
+  characterMotionValues,
+  deleteCharacterActionEvent,
+  duplicateCharacterActionForInstance,
+  evaluateShotAtTime,
+  frameTimeMs,
+  resetCharacterActionEventSourceMapping,
+  resolveCharacterActionInstanceEditForInput,
+  resolveCharacterActionSourceMapping,
+  resolveCharacterActionSourceSample,
+  resolveLayerVisualParts,
+  resolveShotTimeForCharacterActionSource,
+  revertCharacterActionForInstance,
+  setCharacterActionEventLoop,
+  setCharacterActionEventPlaybackRate,
+  setCharacterActionEventSourceRange,
+  upsertCharacterActionEvent,
+  writeCharacterActionInstanceValues,
+  type CharacterActionEvent,
+  type LayeredCharacterAction,
+  type Project,
+} from '../../src/domain';
+import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
+import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
+import { IDS, buildProject } from './domain/testProject';
+
+const ACTION_ID = '71000000-0000-4000-8000-000000000110';
+const COPY_ID = '71000000-0000-4000-8000-000000000111';
+const EVENT_A = '71000000-0000-4000-8000-000000000112';
+const EVENT_B = '71000000-0000-4000-8000-000000000113';
+const EVENT_A2 = '71000000-0000-4000-8000-000000000114';
+
+interface SourceRig {
+  project: Project;
+  characterId: string;
+  layerA: string;
+  layerB: string;
+  armId: string;
+  foreArmId: string;
+  facePartId: string;
+}
+
+/**
+ * One Adaptive Parts Character with a shared layered wave action (shoulder
+ * rotation 0 -> 20 deg) that can be placed on two independent Character Layers.
+ * Events are added per test so they can start at different Shot times.
+ */
+function sourceRig(options: { withFaceBinding?: boolean } = {}): SourceRig {
+  const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 3).map((part, index) => ({
+    ...part,
+    restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 65, ty: 0 },
+    sourceRestTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 65, ty: 0 },
+  }));
+  const base = new CharacterService().createAdaptiveParts(buildProject(), {
+    name: 'Source time rig',
+    parts,
+  });
+  const characterId = base.characters.at(-1)!.id;
+  const [armId, foreArmId, facePartId] = parts.map((part) => part.partId) as [string, string, string];
+  const first = new LayerService().createFromAdaptiveCharacter(base, IDS.shot, characterId, { x: 650, y: 450 });
+  const second = new LayerService().createFromAdaptiveCharacter(first.project, IDS.shot, characterId, { x: 1400, y: 450 });
+  const project = ProjectSchema.parse({
+    ...second.project,
+    characters: second.project.characters.map((character) => character.id !== characterId ? character : {
+      ...character,
+      ...(options.withFaceBinding ? {
+        faceBinding: {
+          targetPartId: facePartId,
+          replacePartIds: [],
+          anchorRect: { x: 0, y: 0, width: 10, height: 10 },
+          placement: { offsetX: 0, offsetY: 0, scale: 1, rotationDeg: 0, flipX: false },
+        },
+      } : {}),
+      actions: [{
+        id: ACTION_ID,
+        name: '招手',
+        kind: 'layered' as const,
+        tracks: [{
+          partId: armId,
+          property: 'transform.rotationDeg' as const,
+          keys: [{ timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+            { timeMs: 1000, value: 20, interpolationToNext: 'linear' as const }],
+        }],
+      }],
+    }),
+  });
+  return {
+    project,
+    characterId,
+    layerA: first.layer.id,
+    layerB: second.layer.id,
+    armId,
+    foreArmId,
+    facePartId,
+  };
+}
+
+function placeEvents(project: Project, rig: SourceRig, range: { startMs: number; endMs: number }): Project {
+  let next = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+    actionId: ACTION_ID, startMs: range.startMs, endMs: range.endMs,
+  }, () => EVENT_A);
+  next = upsertCharacterActionEvent(next, IDS.shot, rig.layerB, {
+    actionId: ACTION_ID, startMs: range.startMs, endMs: range.endMs,
+  }, () => EVENT_B);
+  return next;
+}
+
+function actionEvent(project: Project, eventId: string): CharacterActionEvent {
+  const event = project.shots[0]!.timelineEvents.find(
+    (candidate): candidate is CharacterActionEvent =>
+      candidate.type === 'character-action' && candidate.id === eventId,
+  );
+  if (!event) throw new Error('Missing action event fixture.');
+  return event;
+}
+
+function adaptiveCharacter(project: Project, characterId: string) {
+  const character = project.characters.find((candidate) => candidate.id === characterId);
+  if (!character || character.mode !== 'adaptive-parts') throw new Error('Missing adaptive character fixture.');
+  return character;
+}
+
+function layeredAction(project: Project, characterId: string, actionId: string): LayeredCharacterAction {
+  const character = adaptiveCharacter(project, characterId);
+  const action = (character.actions ?? []).find((candidate) => candidate.id === actionId);
+  if (!action || !('kind' in action)) throw new Error('Missing layered action fixture.');
+  return action;
+}
+
+function shot(project: Project) {
+  return project.shots[0]!;
+}
+
+function partVisual(project: Project, layerId: string, partId: string, timeMs: number) {
+  const evaluated = evaluateShotAtTime(shot(project), timeMs, project).layers.find((layer) => layer.id === layerId)!;
+  const parts = resolveLayerVisualParts(project, shot(project), evaluated, timeMs).parts;
+  return parts.find((part) => part.partId === `${layerId}:${partId}`)!;
+}
+
+function copyForA(rig: SourceRig, project = rig.project) {
+  return duplicateCharacterActionForInstance(project, {
+    shotId: IDS.shot,
+    layerId: rig.layerA,
+    eventId: actionEvent(project, EVENT_A).id,
+  }, () => COPY_ID);
+}
+
+function withSource(
+  project: Project,
+  rig: SourceRig,
+  range: { sourceStartMs?: number; sourceEndMs?: number },
+): Project {
+  return setCharacterActionEventSourceRange(project, {
+    shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+  }, range);
+}
+
+describe('character action source-time resolver (#1492)', () => {
+  it('keeps legacy events on shot-time minus event start and exposes the mapping', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const action = layeredAction(project, rig.characterId, ACTION_ID);
+    const start = 2000;
+    const moved = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: start, endMs: start + 1000, eventId: EVENT_A,
+    });
+    const event = actionEvent(moved, EVENT_A);
+    const resolved = resolveCharacterActionSourceMapping(event, action);
+    expect(resolved.supported).toBe(true);
+    if (!resolved.supported) return;
+    expect(resolved.mapping).toMatchObject({
+      sourceStartMs: 0,
+      sourceEndMs: 1000,
+      playbackRate: 1,
+      loop: false,
+      usesAuthoredSource: false,
+    });
+    expect(characterActionSourceExtentMs(action)).toBe(1000);
+    for (const offset of [0, 42, 250, 999]) {
+      const sample = resolveCharacterActionSourceSample(event, action, start + offset)!;
+      expect(sample.continuousSourceTimeMs).toBe(offset);
+      expect(sample.loopIndex).toBe(0);
+      expect(sample.holding).toBe(false);
+    }
+  });
+
+  it('maps a trimmed source window and holds the last source pose after it ends', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    project = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    // The event still references the shared action; the window is event-scoped
+    // and therefore only this segment changes.
+    const event = actionEvent(project, EVENT_A);
+    const shared = layeredAction(project, rig.characterId, ACTION_ID);
+    const resolved = resolveCharacterActionSourceMapping(event, shared);
+    expect(resolved.supported).toBe(true);
+    if (!resolved.supported) return;
+    expect(resolved.mapping).toMatchObject({ sourceStartMs: 500, sourceEndMs: 1000, playbackRate: 1 });
+    const atStart = resolveCharacterActionSourceSample(event, shared, 0)!;
+    expect(atStart.continuousSourceTimeMs).toBe(500);
+    const midway = resolveCharacterActionSourceSample(event, shared, 250)!;
+    expect(midway.continuousSourceTimeMs).toBe(750);
+    const after = resolveCharacterActionSourceSample(event, shared, 750)!;
+    expect(after.holding).toBe(true);
+    expect(after.continuousSourceTimeMs).toBe(1000);
+  });
+
+  it('plays a 2x source window so Shot 2250 samples source 1000 (acceptance example)', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const withStart = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 2000, endMs: 3000, eventId: EVENT_A,
+    });
+    const withB = upsertCharacterActionEvent(withStart, IDS.shot, rig.layerB, {
+      actionId: ACTION_ID, startMs: 2000, endMs: 3000, eventId: EVENT_B,
+    });
+    const withRange = withSource(withB, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    const rate = setCharacterActionEventPlaybackRate(withRange, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, 2);
+    const action = layeredAction(rate, rig.characterId, ACTION_ID);
+    const event = actionEvent(rate, EVENT_A);
+    const resolved = resolveCharacterActionSourceMapping(event, action);
+    expect(resolved.supported).toBe(true);
+    if (!resolved.supported) return;
+    expect(resolved.mapping.passDurationMs).toBe(250);
+    const sample = resolveCharacterActionSourceSample(event, action, 2250)!;
+    expect(sample.continuousSourceTimeMs).toBe(1000);
+    expect(sample.sourceFrameTimeMs).toBe(1000);
+    expect(sample.sourceFrameIndex).toBe(24);
+    expect(sample.holding).toBe(true);
+    // Formal playback consumes the mapping: the layered action samples source
+    // 1000 at Shot 2250, so the 20deg terminal pose is reached.
+    const evaluated = evaluateShotAtTime(shot(rate), 2250, rate).layers.find((layer) => layer.id === rig.layerA)!;
+    expect(evaluated.layeredCharacterAction?.localTimeMs).toBe(1000);
+    expect(evaluated.layeredCharacterAction?.mapping.lineage).toBe('authored');
+  });
+
+  it('quantizes the source clock by frame index instead of accumulating 42ms', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 3000 });
+    const action = layeredAction(project, rig.characterId, ACTION_ID);
+    const baseEvent = actionEvent(project, EVENT_A);
+    expect(resolveCharacterActionSourceMapping({ ...baseEvent, sourceStartMs: 1_000 }, action)).toMatchObject({
+      supported: false,
+    });
+    let mapped = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    mapped = setCharacterActionEventPlaybackRate(mapped, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, 1.5);
+    const mappedAction = layeredAction(mapped, rig.characterId, ACTION_ID);
+    const mappedEvent = actionEvent(mapped, EVENT_A);
+    for (const offset of [0, 42, 84, 125, 250, 333, 500]) {
+      const sample = resolveCharacterActionSourceSample(mappedEvent, mappedAction, offset)!;
+      const expectedFrame = Math.round((sample.continuousSourceTimeMs * 24) / 1_000);
+      expect(sample.sourceFrameIndex).toBe(expectedFrame);
+      expect(sample.sourceFrameTimeMs).toBe(frameTimeMs(expectedFrame));
+    }
+  });
+
+  it('loops half-open and reports the current cycle', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1500 });
+    project = withSource(project, rig, { sourceStartMs: 0, sourceEndMs: 500 });
+    project = setCharacterActionEventLoop(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, true);
+    const action = layeredAction(project, rig.characterId, ACTION_ID);
+    const event = actionEvent(project, EVENT_A);
+    const first = resolveCharacterActionSourceSample(event, action, 100)!;
+    expect(first.loopIndex).toBe(0);
+    expect(first.continuousSourceTimeMs).toBe(100);
+    const boundary = resolveCharacterActionSourceSample(event, action, 500)!;
+    expect(boundary.loopIndex).toBe(1);
+    expect(boundary.continuousSourceTimeMs).toBe(0);
+    const third = resolveCharacterActionSourceSample(event, action, 1100)!;
+    expect(third.loopIndex).toBe(2);
+    expect(third.continuousSourceTimeMs).toBe(100);
+    expect(third.holding).toBe(false);
+    // Source -> Shot inverse picks the requested cycle.
+    const mapping = resolveCharacterActionSourceMapping(event, action);
+    expect(mapping.supported).toBe(true);
+    if (!mapping.supported) return;
+    expect(resolveShotTimeForCharacterActionSource(event, mapping.mapping, 100, 0)!.shotTimeMs).toBe(100);
+    expect(resolveShotTimeForCharacterActionSource(event, mapping.mapping, 100, 1)!.shotTimeMs).toBe(600);
+    expect(resolveShotTimeForCharacterActionSource(event, mapping.mapping, 100, 9)).toBeNull();
+  });
+
+  it('degrades unsupported authored mappings with a reason instead of guessing', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const action = layeredAction(project, rig.characterId, ACTION_ID);
+    const baseEvent = actionEvent(project, EVENT_A);
+    expect(resolveCharacterActionSourceMapping({ ...baseEvent, sourceStartMs: 900, sourceEndMs: 1500 }, action)).toMatchObject({
+      supported: false,
+    });
+    expect(resolveCharacterActionSourceMapping({ ...baseEvent, sourceStartMs: 500, sourceEndMs: 500 }, action)).toMatchObject({
+      supported: false,
+    });
+    expect(resolveCharacterActionSourceMapping({ ...baseEvent, playbackRate: 0 }, action)).toMatchObject({
+      supported: false,
+    });
+    // Playback never crashes on a stale hand-edited mapping: it falls back to the
+    // historical shot-local time.
+    const stale = {
+      ...shot(project),
+      timelineEvents: shot(project).timelineEvents.map((event) =>
+        event.id === EVENT_A
+          ? { ...event, sourceStartMs: 900, sourceEndMs: 1500 }
+          : event),
+    };
+    const evaluated = evaluateShotAtTime(stale, 250, project).layers.find((layer) => layer.id === rig.layerA)!;
+    expect(evaluated.layeredCharacterAction?.localTimeMs).toBe(250);
+  });
+});
+
+describe('character action source-time editing (#1492)', () => {
+  it('only changes the referenced source window, playback rate and loop on one event', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const before = project;
+    project = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    expect(actionEvent(project, EVENT_A)).toMatchObject({
+      sourceStartMs: 500,
+      sourceEndMs: 1000,
+      startMs: 0,
+      endMs: 1000,
+    });
+    expect(actionEvent(project, EVENT_B).sourceStartMs).toBeUndefined();
+    project = setCharacterActionEventPlaybackRate(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, 2);
+    expect(actionEvent(project, EVENT_A).playbackRate).toBe(2);
+    project = setCharacterActionEventLoop(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, true);
+    expect(actionEvent(project, EVENT_A).loop).toBe(true);
+    // Moving the whole segment only changes its Shot position: the referenced
+    // source window and rate survive the move.
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: ACTION_ID, startMs: 1500, endMs: 2500, eventId: EVENT_A,
+    });
+    expect(actionEvent(project, EVENT_A)).toMatchObject({
+      startMs: 1500,
+      endMs: 2500,
+      sourceStartMs: 500,
+      sourceEndMs: 1000,
+      playbackRate: 2,
+      loop: true,
+    });
+    const cleared = resetCharacterActionEventSourceMapping(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    });
+    expect(actionEvent(cleared, EVENT_A).sourceStartMs).toBeUndefined();
+    expect(actionEvent(cleared, EVENT_A).sourceEndMs).toBeUndefined();
+    expect(actionEvent(cleared, EVENT_A).playbackRate).toBeUndefined();
+    expect(actionEvent(cleared, EVENT_A).loop).toBeUndefined();
+    expect((before.shots[0]!.timelineEvents.find((event) => event.id === EVENT_A) as CharacterActionEvent | undefined)?.sourceStartMs).toBeUndefined();
+  });
+
+  it('rejects illegal source ranges, stale references and baked actions', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const address = { shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A };
+    expect(() => setCharacterActionEventSourceRange(project, address, { sourceStartMs: 900, sourceEndMs: 1500 }))
+      .toThrow(/源片段/);
+    expect(() => setCharacterActionEventSourceRange(project, address, { sourceStartMs: 500, sourceEndMs: 500 }))
+      .toThrow(/源片段/);
+    expect(() => setCharacterActionEventPlaybackRate(project, address, 0)).toThrow(/播放速率/);
+    expect(() => setCharacterActionEventPlaybackRate(project, address, 100)).toThrow(/播放速率/);
+    expect(() => setCharacterActionEventSourceRange(project, { ...address, expectedActionId: COPY_ID }, {}))
+      .toThrow(/动作段引用已变化/);
+    expect(() => setCharacterActionEventSourceRange(project, { ...address, eventId: EVENT_B }, {}))
+      .toThrow(/已不存在/);
+    expect(resolveCharacterActionInstanceEditForInput(project, {
+      shotId: IDS.shot, layerId: rig.layerA, timeMs: 1500,
+    })).toBeUndefined();
+  });
+
+  it('writes edits on the source frame grid and leaves the shared source and B untouched', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 });
+    project = copyForA(rig, project).project;
+    project = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    project = setCharacterActionEventPlaybackRate(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, 2);
+    const motion = new CharacterMotionService();
+    const beforeB = new Map([2042, 2083, 2125].map((timeMs) => [timeMs, partVisual(project, rig.layerB, rig.armId, timeMs)]));
+    const sourceBefore = layeredAction(project, rig.characterId, ACTION_ID);
+    let edited = project;
+    for (const [index, timeMs] of [2042, 2083, 2125].entries()) {
+      edited = motion.apply(edited, {
+        shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs, autoKey: true,
+      }, { 'transform.rotationDeg': [15, 45, 10][index]! });
+    }
+    const copy = layeredAction(edited, rig.characterId, COPY_ID);
+    const armTrack = copy.tracks.find((track) => track.partId === rig.armId && track.property === 'transform.rotationDeg')!;
+    // 2x mapping: Shot 2042/2083/2125 -> source 584/666/750 -> frames 14/16/18.
+    expect(armTrack.keys.map((key) => key.timeMs)).toEqual([0, 583, 667, 750, 1000]);
+    expect(armTrack.keys.slice(1).map((key) => key.value)).toEqual([15, 45, 10, 20]);
+    // The shared source action and the other Layer still play the original wave.
+    expect(layeredAction(edited, rig.characterId, ACTION_ID)).toEqual(sourceBefore);
+    for (const [timeMs, visual] of beforeB) {
+      expect(partVisual(edited, rig.layerB, rig.armId, timeMs)).toEqual(visual);
+    }
+    // The formatted Layer clip is never used as the competing source for this Part.
+    const editedLayerA = shot(edited).layers.find((layer) => layer.id === rig.layerA)!;
+    expect(editedLayerA.animationClip?.tracks ?? []).toEqual([]);
+    // Out-of-segment playback and the protected face Part stay intact.
+    expect(partVisual(edited, rig.layerA, rig.facePartId, 1500)).toEqual(partVisual(project, rig.layerA, rig.facePartId, 1500));
+    const resolved = resolveCharacterActionInstanceEditForInput(edited, {
+      shotId: IDS.shot, layerId: rig.layerA, timeMs: 2083,
+    })!;
+    expect(resolved.sourceFrameIndex).toBe(16);
+    expect(resolved.sourceFrameTimeMs).toBe(667);
+    expect(characterMotionValues(edited, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2083, autoKey: true,
+    })['transform.rotationDeg']).toBe(45);
+  });
+
+  it('applies a looped edit to every cycle of the same private copy', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1500 });
+    project = copyForA(rig, project).project;
+    project = withSource(project, rig, { sourceStartMs: 0, sourceEndMs: 500 });
+    project = setCharacterActionEventLoop(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, true);
+    const beforeCycle0 = partVisual(project, rig.layerA, rig.armId, 125);
+    const edited = new CharacterMotionService().apply(project, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 625, autoKey: true,
+    }, { 'transform.rotationDeg': 33 });
+    const afterCycle0 = partVisual(edited, rig.layerA, rig.armId, 125);
+    const afterCycle1 = partVisual(edited, rig.layerA, rig.armId, 625);
+    expect(afterCycle0).toEqual(afterCycle1);
+    expect(afterCycle0).not.toEqual(beforeCycle0);
+    expect(partVisual(edited, rig.layerB, rig.armId, 100)).toEqual(partVisual(project, rig.layerB, rig.armId, 100));
+  });
+
+  it('seeds a new source track from the mapped source-0 pose, not from the trimmed start', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 });
+    const motion = new CharacterMotionService();
+    // Author a base clip track for the forearm outside the action segment.
+    project = motion.apply(project, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.foreArmId, timeMs: 1500, autoKey: true,
+    }, { 'transform.rotationDeg': 15 });
+    project = motion.apply(project, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.foreArmId, timeMs: 2500, autoKey: true,
+    }, { 'transform.rotationDeg': 40 });
+    project = copyForA(rig, project).project;
+    // Trim to source [500, 1500] would exceed the shared action extent (1000).
+    project = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    const edit = resolveCharacterActionInstanceEditForInput(project, {
+      shotId: IDS.shot, layerId: rig.layerA, timeMs: 2250,
+    })!;
+    const edited = writeCharacterActionInstanceValues(project, edit, rig.foreArmId, {
+      'transform.rotationDeg': 30,
+    });
+    const copy = layeredAction(edited, rig.characterId, COPY_ID);
+    const track = copy.tracks.find((candidate) => candidate.partId === rig.foreArmId && candidate.property === 'transform.rotationDeg')!;
+    // Source 0 maps to Shot 1500 at rate 1; the trimmed start (Shot 2000) must not
+    // impersonate the original source initial pose.
+    expect(track.keys[0]).toMatchObject({ timeMs: 0, value: 15 });
+    expect(track.keys.at(-1)).toMatchObject({ value: 30 });
+  });
+
+  it('retimes, deletes, pastes and eases source keys on the formal copy instead of the Layer clip', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 });
+    project = copyForA(rig, project).project;
+    const motion = new CharacterMotionService();
+    // Ease the outgoing interval of the 0ms seed key while the event still uses
+    // the legacy mapping (Shot 2000 -> source 0).
+    const eased = motion.setCompositeKeyEasing(project, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2000, interpolationToNext: 'ease-in-out',
+    });
+    const easedTrack = layeredAction(eased, rig.characterId, COPY_ID).tracks[0]!;
+    expect(easedTrack.keys[0]!.interpolationToNext).toBe('ease-in-out');
+    expect(layeredAction(eased, rig.characterId, ACTION_ID).tracks[0]!.keys[0]!.interpolationToNext).toBe('linear');
+    // Trim to source [500, 1000): Shot 2500 lands on the held terminal source pose.
+    const trimmed = withSource(eased, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    const editBefore = resolveCharacterActionInstanceEditForInput(trimmed, {
+      shotId: IDS.shot, layerId: rig.layerA, timeMs: 2500,
+    })!;
+    expect(editBefore.sourceFrameTimeMs).toBe(1000);
+    // Drag the terminal source key left by two Shot frames (source 1000 -> 917).
+    const retimed = motion.retimeCompositeKey(trimmed, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, fromTimeMs: 2500, toTimeMs: 2417,
+    });
+    const retimedTrack = layeredAction(retimed, rig.characterId, COPY_ID).tracks[0]!;
+    expect(retimedTrack.keys.map((key) => key.timeMs)).toEqual([0, 917]);
+    // Paste a full pose at source 833 (Shot 2333 under the trimmed mapping).
+    const pasted = motion.pasteCompositePose(retimed, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, targetTimeMs: 2333,
+      pose: {
+        'transform.offsetX': 1, 'transform.offsetY': 2, 'transform.rotationDeg': 7,
+        'transform.scaleX': 1.1, 'transform.scaleY': 1.1,
+      },
+    });
+    const pastedTracks = layeredAction(pasted, rig.characterId, COPY_ID).tracks.filter((track) => track.partId === rig.armId);
+    expect(pastedTracks.map((track) => track.property).sort()).toEqual([
+      'transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY',
+    ]);
+    expect(pastedTracks.find((track) => track.property === 'transform.rotationDeg')!.keys.some((key) => key.value === 7)).toBe(true);
+    // Delete the retimed key at source 917: 0ms survives and at least two keys stay.
+    const deleted = motion.deleteCompositeKey(pasted, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2417,
+    });
+    const deletedTrack = layeredAction(deleted, rig.characterId, COPY_ID).tracks.find(
+      (track) => track.partId === rig.armId && track.property === 'transform.rotationDeg')!;
+    expect(deletedTrack.keys.length).toBeGreaterThanOrEqual(2);
+    expect(deletedTrack.keys[0]!.timeMs).toBe(0);
+    expect(deletedTrack.keys.some((key) => key.timeMs === 917)).toBe(false);
+    // Legacy Layer clip and the shared source stay untouched by every operation.
+    expect(shot(deleted).layers.find((layer) => layer.id === rig.layerA)!.animationClip?.tracks ?? []).toEqual([]);
+    expect(layeredAction(deleted, rig.characterId, ACTION_ID)).toEqual(layeredAction(project, rig.characterId, ACTION_ID));
+  });
+
+  it('calibrates the pivot on the private copy only, through the existing compensation matrix', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    project = copyForA(rig, project).project;
+    const before = {
+      a: partVisual(project, rig.layerA, rig.armId, 500),
+      b: partVisual(project, rig.layerB, rig.armId, 500),
+    };
+    const characterPivot = adaptiveCharacter(project, rig.characterId)
+      .parts.find((part) => part.partId === rig.armId)!.restTransform;
+    const calibrated = calibrateCharacterActionInstancePivot(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, rig.armId, { x: 40, y: 10 });
+    const copy = layeredAction(calibrated, rig.characterId, COPY_ID);
+    expect(copy.partPivotOffsets).toEqual([{ partId: rig.armId, offset: { x: 40, y: 10 } }]);
+    expect(layeredAction(calibrated, rig.characterId, ACTION_ID).partPivotOffsets).toBeUndefined();
+    expect(partVisual(calibrated, rig.layerA, rig.armId, 500)).not.toEqual(before.a);
+    expect(partVisual(calibrated, rig.layerB, rig.armId, 500)).toEqual(before.b);
+    // The calibration affects every time inside the same private copy.
+    expect(partVisual(calibrated, rig.layerA, rig.armId, 250)).not.toEqual(partVisual(project, rig.layerA, rig.armId, 250));
+    expect(adaptiveCharacter(calibrated, rig.characterId)
+      .parts.find((part) => part.partId === rig.armId)!.restTransform).toEqual(characterPivot);
+    expect(() => calibrateCharacterActionInstancePivot(calibrated, {
+      shotId: IDS.shot, layerId: rig.layerB, eventId: EVENT_B,
+    }, rig.armId, { x: 1, y: 1 })).toThrow(/独立副本/);
+  });
+
+  it('cleans up only unreferenced private copies when an event is deleted or restored', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    project = copyForA(rig, project).project;
+    expect(layeredAction(project, rig.characterId, COPY_ID)).toBeDefined();
+    const deleted = deleteCharacterActionEvent(project, IDS.shot, rig.layerA, EVENT_A);
+    expect(shot(deleted).timelineEvents.some((event) => event.id === EVENT_A)).toBe(false);
+    const actions = deleted.characters.find((candidate) => candidate.id === rig.characterId)!.actions ?? [];
+    expect(actions.some((action) => action.id === COPY_ID)).toBe(false);
+    // The shared origin survives for Layer B.
+    expect(actions.some((action) => action.id === ACTION_ID)).toBe(true);
+    expect(actionEvent(deleted, EVENT_B).actionId).toBe(ACTION_ID);
+    // Restoring a copy that still has another reference is not deleted.
+    const twoEvents = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: COPY_ID, startMs: 1500, endMs: 2500,
+    }, () => EVENT_A2);
+    const removed = deleteCharacterActionEvent(twoEvents, IDS.shot, rig.layerA, EVENT_A);
+    expect(removed.characters.find((candidate) => candidate.id === rig.characterId)!.actions!
+      .some((action) => action.id === COPY_ID)).toBe(true);
+    const reverted = revertCharacterActionForInstance(twoEvents, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    });
+    expect(actionEvent(reverted, EVENT_A).actionId).toBe(ACTION_ID);
+    expect(reverted.characters.find((candidate) => candidate.id === rig.characterId)!.actions!
+      .some((action) => action.id === COPY_ID)).toBe(true);
+  });
+
+  it('re-clones a shared private copy for exactly one segment when the user asks for that segment', () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    project = copyForA(rig, project).project;
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerA, {
+      actionId: COPY_ID, startMs: 1500, endMs: 2500,
+    }, () => EVENT_A2);
+    const sourceBefore = layeredAction(project, rig.characterId, ACTION_ID);
+    const oldCopy = layeredAction(project, rig.characterId, COPY_ID);
+    let cloneCount = 0;
+    const cloned = duplicateCharacterActionForInstance(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, () => `71000000-0000-4000-8000-00000000012${++cloneCount}`).project;
+    const actions = adaptiveCharacter(cloned, rig.characterId).actions ?? [];
+    const copies = actions.filter((action): action is LayeredCharacterAction => 'kind' in action && Boolean(action.instanceScope));
+    expect(copies).toHaveLength(2);
+    const nextCopyId = actions.find((action) => action.id !== COPY_ID && 'kind' in action && Boolean(action.instanceScope))!.id;
+    expect(actionEvent(cloned, EVENT_A).actionId).toBe(nextCopyId);
+    expect(actionEvent(cloned, EVENT_A2).actionId).toBe(COPY_ID);
+    const nextCopy = layeredAction(cloned, rig.characterId, nextCopyId);
+    expect(nextCopy.originActionId).toBe(ACTION_ID);
+    expect(nextCopy.instanceScope).toEqual({ layerId: rig.layerA });
+    expect(nextCopy.tracks).toEqual(oldCopy.tracks);
+    expect(layeredAction(cloned, rig.characterId, ACTION_ID)).toEqual(sourceBefore);
+  });
+
+  it('refuses local source-time edits on a baked full-image action', () => {
+    const fixture = characterPartAnimationFixture();
+    const bakedActionId = '71000000-0000-4000-8000-000000000131';
+    const bakedProject = ProjectSchema.parse({
+      ...fixture.project,
+      characters: fixture.project.characters.map((character) => character.id !== fixture.characterId ? character : {
+        ...character,
+        actions: [{
+          id: bakedActionId,
+          name: '整图挥手',
+          animationId: fixture.project.animations[0]!.id,
+          placement: { offsetX: 0, offsetY: 0, scale: 1 },
+        }],
+      }),
+    });
+    const withEvent = upsertCharacterActionEvent(bakedProject, IDS.shot, fixture.layerId, {
+      actionId: bakedActionId, startMs: 0, endMs: 500,
+    }, () => '71000000-0000-4000-8000-000000000132');
+    const address = { shotId: IDS.shot, layerId: fixture.layerId, eventId: '71000000-0000-4000-8000-000000000132' };
+    expect(() => setCharacterActionEventSourceRange(withEvent, address, { sourceStartMs: 0 }))
+      .toThrow(/整图动作不支持局部修改/);
+    expect(() => setCharacterActionEventPlaybackRate(withEvent, address, 2))
+      .toThrow(/整图动作不支持局部修改/);
+    expect(() => calibrateCharacterActionInstancePivot(withEvent, address, '71000000-0000-4000-8000-000000000001', { x: 1, y: 1 }))
+      .toThrow(/整图动作不支持局部修改|独立副本/);
+  });
+
+  it('keeps legacy projects without additive fields byte-identical', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    for (const event of project.shots[0]!.timelineEvents) {
+      expect(event).not.toHaveProperty('sourceStartMs');
+      expect(event).not.toHaveProperty('sourceEndMs');
+      expect(event).not.toHaveProperty('playbackRate');
+      expect(event).not.toHaveProperty('loop');
+    }
+    const evaluated = evaluateShotAtTime(shot(project), 250, project).layers.find((layer) => layer.id === rig.layerA)!;
+    expect(evaluated.layeredCharacterAction).toMatchObject({
+      localTimeMs: 250,
+      sourceFrameTimeMs: 250,
+      loopIndex: 0,
+      holding: false,
+    });
+    expect(evaluated.layeredCharacterAction?.mapping.lineage).toBe('legacy');
+  });
+});
+
+describe('character action source-time persistence (#1492)', () => {
+  it('round-trips the source window, loop and instance keys through Save / Reopen', async () => {
+    const rig = sourceRig();
+    let project = placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 });
+    project = copyForA(rig, project).project;
+    project = withSource(project, rig, { sourceStartMs: 500, sourceEndMs: 1000 });
+    project = setCharacterActionEventPlaybackRate(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, 2);
+    project = setCharacterActionEventLoop(project, {
+      shotId: IDS.shot, layerId: rig.layerA, eventId: EVENT_A,
+    }, true);
+    project = new CharacterMotionService().apply(project, {
+      shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2083, autoKey: true,
+    }, { 'transform.rotationDeg': 45 });
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(project)))).toEqual(project);
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'panda-1492-source-'));
+    try {
+      const root = path.join(tempDir, 'source-time.pandastage');
+      await mkdir(root);
+      await writeFile(path.join(root, 'project.json'), JSON.stringify(project));
+      await new ProjectService().save(root, project, 1);
+      const reopened = (await new ProjectService().open(root)).project;
+      expect(reopened).toEqual(project);
+      for (const timeMs of [2000, 2042, 2083, 2125, 2917]) {
+        expect(evaluateShotAtTime(shot(reopened), timeMs, reopened).layers.find((layer) => layer.id === rig.layerA))
+          .toEqual(evaluateShotAtTime(shot(project), timeMs, project).layers.find((layer) => layer.id === rig.layerA));
+        expect(partVisual(reopened, rig.layerA, rig.armId, timeMs))
+          .toEqual(partVisual(project, rig.layerA, rig.armId, timeMs));
+      }
+      // Layer B keeps the shared source throughout the reopen.
+      expect(partVisual(reopened, rig.layerB, rig.armId, 2083))
+        .toEqual(partVisual(project, rig.layerB, rig.armId, 2083));
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('character action source-time validator (#1492)', () => {
+  it('rejects an illegal persisted source window at the schema boundary', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const raw = JSON.parse(JSON.stringify(project)) as {
+      shots: { timelineEvents: Record<string, unknown>[] }[];
+    };
+    const event = raw.shots[0]!.timelineEvents.find((candidate) => candidate.id === EVENT_A)!;
+    // The authored start exceeds the referenced action extent, so the persisted
+    // project must not load a guessed window.
+    event.sourceStartMs = 1_500;
+    event.sourceEndMs = 2_000;
+    expect(() => ProjectSchema.parse(raw)).toThrow(/Invalid character action source window/);
+  });
+
+  it('rejects baked actions that carry local source-time fields', () => {
+    const fixture = characterPartAnimationFixture();
+    const bakedActionId = '71000000-0000-4000-8000-000000000141';
+    const bakedProject = ProjectSchema.parse({
+      ...fixture.project,
+      characters: fixture.project.characters.map((character) => character.id !== fixture.characterId ? character : {
+        ...character,
+        actions: [{
+          id: bakedActionId,
+          name: '整图挥手',
+          animationId: fixture.project.animations[0]!.id,
+          placement: { offsetX: 0, offsetY: 0, scale: 1 },
+        }],
+      }),
+    });
+    const withEvent = upsertCharacterActionEvent(bakedProject, IDS.shot, fixture.layerId, {
+      actionId: bakedActionId, startMs: 0, endMs: 500,
+    }, () => '71000000-0000-4000-8000-000000000142');
+    const raw = JSON.parse(JSON.stringify(withEvent)) as {
+      shots: { timelineEvents: Record<string, unknown>[] }[];
+    };
+    raw.shots[0]!.timelineEvents[0]!.playbackRate = 2;
+    expect(() => ProjectSchema.parse(raw)).toThrow(/Baked character actions do not support/);
+  });
+});

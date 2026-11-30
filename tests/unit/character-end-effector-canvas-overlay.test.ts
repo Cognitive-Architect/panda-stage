@@ -1,0 +1,630 @@
+// @vitest-environment happy-dom
+import { act, createElement, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  PROJECT_HEIGHT,
+  PROJECT_WIDTH,
+  CharacterEndEffectorLockService,
+  characterEndEffectorLayerStageMatrix,
+  evaluateShotAtTime,
+  type AdaptivePartsCharacter,
+  type CameraView,
+  type EvaluatedLayer,
+  type Project,
+} from '../../src/domain';
+import {
+  resolveCharacterBoneCameraDisplayMatrix,
+} from '../../src/renderer/features/canvas/characterBoneCanvasOverlay';
+import { CharacterBonePoseOverlay } from '../../src/renderer/features/canvas/CharacterBonePoseOverlay';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import {
+  LEG_PAIR_BONE_IDS,
+  buildLegPairFixture,
+  type LegPairFixture,
+} from '../helpers/boneTreeFixtures';
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+const { pelvis, leftFoot, rightFoot, leftThigh, leftShin } = LEG_PAIR_BONE_IDS;
+
+function lockService(): CharacterEndEffectorLockService {
+  let seed = 0;
+  return new CharacterEndEffectorLockService({
+    createId: () => `90000000-0000-4000-8000-${String(++seed).padStart(12, '0')}`,
+  });
+}
+
+function applyPoint(
+  matrix: { a: number; b: number; c: number; d: number; tx: number; ty: number },
+  point: { x: number; y: number },
+) {
+  return {
+    x: matrix.a * point.x + matrix.c * point.y + matrix.tx,
+    y: matrix.b * point.x + matrix.d * point.y + matrix.ty,
+  };
+}
+
+function stagePoint(project: Project, fixture: LegPairFixture, boneId: string) {
+  const evaluated = evaluateShotAtTime(
+    project.shots.find(({ id }) => id === fixture.shotId)!,
+    0,
+    project,
+  ).layers.find(({ id }) => id === fixture.layerId)!;
+  const pose = evaluated.characterBonePose!.find(({ boneId: id }) => id === boneId)!;
+  return applyPoint(
+    characterEndEffectorLayerStageMatrix(evaluated, fixture.clipCenter),
+    { x: pose.world.tx, y: pose.world.ty },
+  );
+}
+
+interface LockedCanvasFixture extends LegPairFixture {
+  readonly character: AdaptivePartsCharacter;
+  readonly snapshot: ReturnType<typeof editorProjectStore.getSnapshot> & object;
+}
+
+function canvasFixture(options: {
+  readonly space?: 'stage' | 'character';
+  readonly unreachable?: boolean;
+  readonly noLocks?: boolean;
+} = {}): LockedCanvasFixture {
+  const fixture = buildLegPairFixture();
+  const service = lockService();
+  let project = fixture.project;
+  if (!options.noLocks) {
+    for (const boneId of [leftFoot, rightFoot]) {
+      const target = options.space === 'character'
+        ? (() => {
+            const evaluated = evaluateShotAtTime(project.shots[0]!, 0, project)
+              .layers.find(({ id }) => id === fixture.layerId)!;
+            const pose = evaluated.characterBonePose!.find(({ boneId: id }) => id === boneId)!;
+            return { x: pose.world.tx, y: pose.world.ty };
+          })()
+        : stagePoint(project, fixture, boneId);
+      if (options.unreachable) {
+        project = service.addLock(project, { shotId: fixture.shotId, layerId: fixture.layerId }, {
+          boneId,
+          space: 'stage',
+          target: { x: target.x + 900, y: target.y },
+        });
+        continue;
+      }
+      project = service.pinFromCurrentPose(project, {
+        shotId: fixture.shotId,
+        layerId: fixture.layerId,
+        timeMs: 0,
+      }, {
+        boneId,
+        space: options.space ?? 'stage',
+      }).project;
+    }
+  }
+  editorProjectStore.open('D:/test-end-effector-canvas', project);
+  shotStore.select(fixture.shotId);
+  selectionStore.select(fixture.layerId);
+  timelineUiStore.seek(0, 3000);
+  const character = project.characters.find(({ id }) => id === fixture.characterId);
+  if (character?.mode !== 'adaptive-parts') throw new Error('Expected adaptive-parts Character');
+  return {
+    ...fixture,
+    project,
+    character,
+    snapshot: editorProjectStore.getSnapshot()!,
+  };
+}
+
+function evaluatedLayer(project: Project, fixture: LegPairFixture, timeMs = 0): EvaluatedLayer {
+  return evaluateShotAtTime(
+    project.shots.find(({ id }) => id === fixture.shotId)!,
+    timeMs,
+    project,
+  ).layers.find(({ id }) => id === fixture.layerId)!;
+}
+
+function stageRect(): DOMRect {
+  return {
+    x: 0,
+    y: 0,
+    top: 0,
+    left: 0,
+    right: PROJECT_WIDTH,
+    bottom: PROJECT_HEIGHT,
+    width: PROJECT_WIDTH,
+    height: PROJECT_HEIGHT,
+    toJSON: () => ({}),
+  } as DOMRect;
+}
+
+function pointerEvent(
+  type: string,
+  point: { x: number; y: number },
+  pointerId = 7,
+): Event {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperties(event, {
+    pointerType: { configurable: true, value: 'mouse' },
+    pointerId: { configurable: true, value: pointerId },
+    isPrimary: { configurable: true, value: true },
+    button: { configurable: true, value: 0 },
+    clientX: { configurable: true, value: point.x },
+    clientY: { configurable: true, value: point.y },
+  });
+  return event;
+}
+
+function overlayElement(
+  fixture: LockedCanvasFixture,
+  options: {
+    selectedBoneId?: string;
+    camera?: CameraView;
+    evaluated?: EvaluatedLayer;
+    onPreviewProject?: (project: Project | null) => void;
+    onStatus?: (message: string) => void;
+    onError?: (message: string) => void;
+    timeMs?: number;
+  } = {},
+): React.ReactElement {
+  const shot = fixture.project.shots[0]!;
+  const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
+  return createElement(
+    'div',
+    { 'data-testid': 'project-canvas-stage' },
+    createElement(CharacterBonePoseOverlay, {
+      snapshot: fixture.snapshot,
+      shot,
+      layer,
+      character: fixture.character,
+      evaluated: options.evaluated ?? evaluatedLayer(fixture.project, fixture),
+      camera: options.camera,
+      scale: 1,
+      selectedBoneId: options.selectedBoneId ?? pelvis,
+      timeMs: options.timeMs ?? 0,
+      onSelectBone: () => undefined,
+      onPreviewProject: options.onPreviewProject ?? (() => undefined),
+      onStatus: options.onStatus ?? (() => undefined),
+      onError: options.onError ?? (() => undefined),
+    }),
+  );
+}
+
+function markerCircle(host: HTMLElement, testId: string, lockId: string): SVGCircleElement {
+  const group = host.querySelector<SVGGElement>(
+    `[data-testid="${testId}"][data-lock-id="${lockId}"]`,
+  );
+  if (!group) throw new Error(`Missing ${testId} for ${lockId}`);
+  return group as unknown as SVGCircleElement;
+}
+
+function targetGroup(host: HTMLElement, lockId: string): SVGGElement {
+  const group = host.querySelector<SVGGElement>(
+    `[data-testid="character-end-effector-target"][data-lock-id="${lockId}"]`,
+  );
+  if (!group) throw new Error(`Missing target marker for ${lockId}`);
+  return group;
+}
+
+describe('Canvas end-effector feedback under pelvis posing (#1491)', () => {
+  afterEach(() => {
+    selectionStore.clear();
+    editorProjectStore.clear();
+    timelineUiStore.seek(0, 3000);
+    document.body.innerHTML = '';
+  });
+
+  it('renders the Stage target and achieved foot position of every active lock', async () => {
+    const fixture = canvasFixture();
+    const layer = fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
+    const locks = layer.endEffectorLocks!;
+    expect(locks).toHaveLength(2);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(overlayElement(fixture)));
+      expect(host.querySelector('[data-testid="character-bone-pose"]')
+        ?.getAttribute('data-end-effector-lock-count')).toBe('2');
+      for (const lock of locks) {
+        const group = targetGroup(host, lock.id);
+        expect(group.getAttribute('data-space')).toBe('stage');
+        expect(Number(group.getAttribute('data-distance'))).toBeLessThanOrEqual(0.75);
+        expect(group.getAttribute('data-reason')).toBeNull();
+        const ring = group.querySelector('circle')!;
+        expect(Number(ring.getAttribute('cx'))).toBeCloseTo(lock.target.x, 3);
+        expect(Number(ring.getAttribute('cy'))).toBeCloseTo(lock.target.y, 3);
+        const actual = markerCircle(host, 'character-end-effector-actual', lock.id);
+        expect(Number(actual.getAttribute('cx'))).toBeCloseTo(lock.target.x, 1);
+        expect(Number(actual.getAttribute('cy'))).toBeCloseTo(lock.target.y, 1);
+      }
+      // No residual label on a reached lock: success is already visible.
+      expect(host.querySelector('[data-testid^="character-end-effector-residual-"]')).toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('moves only the displayed marker when the Camera pans/zooms and never rewrites the target', async () => {
+    const fixture = canvasFixture();
+    const layer = fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
+    const lock = layer.endEffectorLocks![0]!;
+    const camera: CameraView = {
+      centerX: 300,
+      centerY: 200,
+      zoom: 2,
+      rotationDeg: 15,
+    };
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    try {
+      await act(async () => root.render(overlayElement(fixture, { camera })));
+      const expected = applyPoint(
+        resolveCharacterBoneCameraDisplayMatrix({
+          camera,
+          projectWidth: PROJECT_WIDTH,
+          projectHeight: PROJECT_HEIGHT,
+        }),
+        lock.target,
+      );
+      const group = targetGroup(host, lock.id);
+      const ring = group.querySelector('circle')!;
+      expect(Number(ring.getAttribute('cx'))).toBeCloseTo(expected.x, 2);
+      expect(Number(ring.getAttribute('cy'))).toBeCloseTo(expected.y, 2);
+      // The Camera only changes the display projection; the authored target stays.
+      const stored = editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+        .find(({ id }) => id === fixture.layerId)!.endEffectorLocks![0]!;
+      expect(stored.target).toEqual(lock.target);
+      expect(evaluateShotAtTime(
+        editorProjectStore.getSnapshot()!.project.shots[0]!,
+        0,
+        editorProjectStore.getSnapshot()!.project,
+      ).layers.find(({ id }) => id === fixture.layerId)!.characterBonePose)
+        .toEqual(evaluatedLayer(fixture.project, fixture).characterBonePose);
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('projects a character-space target onto the moved Layer instance', async () => {
+    const fixture = canvasFixture({ space: 'character' });
+    const layer = fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
+    const lock = layer.endEffectorLocks![0]!;
+    expect(lock.space).toBe('character');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(overlayElement(fixture)));
+      const before = Number(
+        targetGroup(host, lock.id).querySelector('circle')!.getAttribute('cx'),
+      );
+      // Re-render the same overlay after moving the Layer: the character target follows.
+      const moved = {
+        ...fixture,
+        project: {
+          ...fixture.project,
+          shots: fixture.project.shots.map((shot) => ({
+            ...shot,
+            layers: shot.layers.map((candidate) => candidate.id === fixture.layerId
+              ? { ...candidate, x: candidate.x + 200 }
+              : candidate),
+          })),
+        },
+      };
+      editorProjectStore.updateProject(moved.project, '移动实例');
+      await act(async () => root.render(overlayElement({
+        ...moved,
+        snapshot: editorProjectStore.getSnapshot()!,
+      })));
+      const after = Number(
+        targetGroup(host, lock.id).querySelector('circle')!.getAttribute('cx'),
+      );
+      expect(after - before).toBeCloseTo(200, 0);
+      expect(lock.target).toEqual(
+        editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+          .find(({ id }) => id === fixture.layerId)!.endEffectorLocks![0]!.target,
+      );
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('shows an honest residual and a visible gap when a foot is unreachable', async () => {
+    const fixture = canvasFixture({ unreachable: true });
+    const layer = fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
+    const lock = layer.endEffectorLocks![0]!;
+    const evaluated = evaluatedLayer(fixture.project, fixture);
+    expect(evaluated.endEffectorResiduals?.length).toBeGreaterThan(0);
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(overlayElement(fixture, { evaluated })));
+      const group = targetGroup(host, lock.id);
+      expect(group.getAttribute('data-reason')).toBe('unreachable');
+      expect(Number(group.getAttribute('data-distance'))).toBeGreaterThan(0.75);
+      expect(host.querySelector('[data-testid="character-end-effector-gap"]')).not.toBeNull();
+      const label = host.querySelector(
+        `[data-testid="character-end-effector-residual-${lock.id}"]`,
+      );
+      expect(label?.textContent).toContain('残差');
+      expect(label?.getAttribute('data-reason')).toBe('unreachable');
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+
+  it('previews and commits one pelvis drag with both feet locked as a single Undo', async () => {
+    const fixture = canvasFixture();
+    const layer = fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
+    const locks = layer.endEffectorLocks!;
+    const previews: (Project | null)[] = [];
+    const statuses: string[] = [];
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    const revisionBefore = editorProjectStore.getSnapshot()!.revision;
+    try {
+      await act(async () => root.render(overlayElement(fixture, {
+        onPreviewProject: (project) => previews.push(project),
+        onStatus: (message) => statuses.push(message),
+      })));
+      const handle = host.querySelector<HTMLElement>(
+        `[data-testid="character-bone-translate-${pelvis}"]`,
+      )!;
+      const start = {
+        x: Number.parseFloat(handle.style.left),
+        y: Number.parseFloat(handle.style.top),
+      };
+      await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', start)));
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointermove', { x: start.x, y: start.y + 40 }),
+      ));
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      const candidate = previews.at(-1)!;
+      expect(candidate).not.toBeNull();
+      // The live preview already contains the formal solved leg keys and locked feet.
+      for (const lock of locks) {
+        const stage = stagePoint(candidate, fixture, lock.boneId);
+        expect(stage.x).toBeCloseTo(lock.target.x, 1);
+        expect(stage.y).toBeCloseTo(lock.target.y, 1);
+      }
+      const candidateClip = candidate.shots[0]!.layers
+        .find(({ id }) => id === fixture.layerId)!.animationClip!;
+      expect(candidateClip.version).toBe(1);
+      if (candidateClip.version !== 1) throw new Error('Expected Clip v1');
+      for (const boneId of [leftThigh, leftShin]) {
+        expect(candidateClip.tracks.some((track) =>
+          track.target.kind === 'character-bone' &&
+          track.target.boneId === boneId &&
+          track.property === 'transform.rotationDeg' &&
+          track.keys.some(({ timeMs }) => timeMs === 0))).toBe(true);
+      }
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointerup', { x: start.x, y: start.y + 40 }),
+      ));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(statuses.at(-1)).toBe('骨骼姿态已记录。');
+      const committed = editorProjectStore.getSnapshot()!.project;
+      for (const lock of locks) {
+        const stage = stagePoint(committed, fixture, lock.boneId);
+        expect(stage.x).toBeCloseTo(lock.target.x, 1);
+        expect(stage.y).toBeCloseTo(lock.target.y, 1);
+      }
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('cancels a locked pelvis drag with Escape and never writes a key', async () => {
+    const fixture = canvasFixture();
+    const previews: (Project | null)[] = [];
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    const revisionBefore = editorProjectStore.getSnapshot()!.revision;
+    try {
+      await act(async () => root.render(overlayElement(fixture, {
+        onPreviewProject: (project) => previews.push(project),
+      })));
+      const handle = host.querySelector<HTMLElement>(
+        `[data-testid="character-bone-translate-${pelvis}"]`,
+      )!;
+      const start = {
+        x: Number.parseFloat(handle.style.left),
+        y: Number.parseFloat(handle.style.top),
+      };
+      await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', start)));
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointermove', { x: start.x, y: start.y + 40 }),
+      ));
+      expect(previews.at(-1)).not.toBeNull();
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      // A late pointer-up after the cancel must not commit anything.
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointerup', { x: start.x, y: start.y + 40 }),
+      ));
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
+      expect(editorProjectStore.getSnapshot()!.dirty).toBe(false);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(previews.at(-1)).toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('pins and releases a foot lock directly on the Canvas as one Undo each', async () => {
+    const fixture = canvasFixture({ noLocks: true });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    const lockedFootStage = stagePoint(fixture.project, fixture, leftFoot);
+    try {
+      await act(async () => root.render(overlayElement(fixture, { selectedBoneId: leftFoot })));
+      const toggle = () => host.querySelector<HTMLButtonElement>(
+        `[data-testid="character-bone-lock-${leftFoot}"]`,
+      )!;
+      expect(toggle().getAttribute('data-locked')).toBe('false');
+      await act(async () => toggle().click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      const stored = editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+        .find(({ id }) => id === fixture.layerId)!.endEffectorLocks!;
+      expect(stored).toHaveLength(1);
+      expect(stored[0]!.space).toBe('stage');
+      expect(stored[0]!.boneId).toBe(leftFoot);
+      expect(stored[0]!.target.x).toBeCloseTo(lockedFootStage.x, 1);
+      expect(stored[0]!.target.y).toBeCloseTo(lockedFootStage.y, 1);
+      // Re-render from the new Project: the same control is now latched.
+      await act(async () => root.render(overlayElement({
+        ...fixture,
+        project: editorProjectStore.getSnapshot()!.project,
+        snapshot: editorProjectStore.getSnapshot()!,
+      }, { selectedBoneId: leftFoot })));
+      expect(toggle().getAttribute('data-locked')).toBe('true');
+      expect(toggle().getAttribute('aria-pressed')).toBe('true');
+      await act(async () => toggle().click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+        .find(({ id }) => id === fixture.layerId)!.endEffectorLocks).toBeUndefined();
+      // The root pelvis is never itself a lock target.
+      await act(async () => root.render(overlayElement({
+        ...fixture,
+        project: editorProjectStore.getSnapshot()!.project,
+        snapshot: editorProjectStore.getSnapshot()!,
+      }, { selectedBoneId: pelvis })));
+      expect(host.querySelector(`[data-testid="character-bone-lock-${pelvis}"]`)).toBeNull();
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('cancels a locked drag when the frame changes and never writes a key', async () => {
+    const fixture = canvasFixture();
+    const previews: (Project | null)[] = [];
+    function FrameSwitchHarness(): React.ReactElement {
+      const [timeMs, setTimeMs] = useState(0);
+      const shot = fixture.project.shots[0]!;
+      const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
+      return createElement(
+        'div',
+        { 'data-testid': 'project-canvas-stage' },
+        createElement(CharacterBonePoseOverlay, {
+          snapshot: fixture.snapshot,
+          shot,
+          layer,
+          character: fixture.character,
+          evaluated: evaluatedLayer(fixture.project, fixture),
+          scale: 1,
+          selectedBoneId: pelvis,
+          timeMs,
+          onSelectBone: () => undefined,
+          onPreviewProject: (project) => previews.push(project),
+          onStatus: () => undefined,
+          onError: () => undefined,
+        }),
+        createElement(
+          'button',
+          { 'data-testid': 'switch-frame', onClick: () => setTimeMs(1000) },
+          'switch',
+        ),
+      );
+    }
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    const revisionBefore = editorProjectStore.getSnapshot()!.revision;
+    try {
+      await act(async () => root.render(createElement(FrameSwitchHarness)));
+      const handle = host.querySelector<HTMLElement>(
+        `[data-testid="character-bone-translate-${pelvis}"]`,
+      )!;
+      const start = {
+        x: Number.parseFloat(handle.style.left),
+        y: Number.parseFloat(handle.style.top),
+      };
+      await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', start)));
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointermove', { x: start.x, y: start.y + 40 }),
+      ));
+      expect(previews.at(-1)).not.toBeNull();
+      await act(async () => host.querySelector<HTMLButtonElement>(
+        '[data-testid="switch-frame"]',
+      )!.click());
+      expect(previews.at(-1)).toBeNull();
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('never reports a plain success when the committed pose cannot reach a foot lock', async () => {
+    const fixture = canvasFixture({ unreachable: true });
+    const statuses: string[] = [];
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const rect = vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(stageRect());
+    try {
+      await act(async () => root.render(overlayElement(fixture, {
+        evaluated: evaluatedLayer(fixture.project, fixture),
+        onStatus: (message) => statuses.push(message),
+      })));
+      const handle = host.querySelector<HTMLElement>(
+        `[data-testid="character-bone-translate-${pelvis}"]`,
+      )!;
+      const start = {
+        x: Number.parseFloat(handle.style.left),
+        y: Number.parseFloat(handle.style.top),
+      };
+      await act(async () => handle.dispatchEvent(pointerEvent('pointerdown', start)));
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointermove', { x: start.x, y: start.y + 20 }),
+      ));
+      await act(async () => handle.dispatchEvent(
+        pointerEvent('pointerup', { x: start.x, y: start.y + 20 }),
+      ));
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(statuses.at(-1)).toContain('残差');
+      expect(statuses.at(-1)).not.toBe('骨骼姿态已记录。');
+      await act(async () => root.unmount());
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it('renders no end-effector chrome for a Layer without locks', async () => {
+    const fixture = canvasFixture({ noLocks: true });
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(overlayElement(fixture, { selectedBoneId: leftFoot })));
+      expect(host.querySelector('[data-testid="character-end-effector-target"]')).toBeNull();
+      expect(host.querySelector('[data-testid="character-end-effector-actual"]')).toBeNull();
+      expect(host.querySelector('[data-testid="character-bone-pose"]')
+        ?.getAttribute('data-end-effector-lock-count')).toBe('0');
+      await act(async () => root.unmount());
+    } finally {
+      document.body.innerHTML = '';
+    }
+  });
+});

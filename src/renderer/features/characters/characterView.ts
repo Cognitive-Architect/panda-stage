@@ -1,5 +1,7 @@
 import {
   characterNodeTransformCapabilities,
+  resolveCharacterBoneTree,
+  type CharacterBone,
   type CharacterNodeTransformCapabilities,
   type Layer,
   type LayerVisualPart,
@@ -121,6 +123,32 @@ export function resolveCharacterView(
       break;
   }
   return { characterId, layerId: layer.id, nodes, visual };
+}
+
+/** Parent-first Bones of the selected Adaptive Parts Character, or `[]`. */
+export function resolveCharacterBoneList(
+  project: Project,
+  layer: Layer | undefined,
+): readonly CharacterBone[] {
+  if (layer?.source.kind !== 'character') return [];
+  const characterId = layer.source.characterId;
+  const character = project.characters.find(
+    (entry) => entry.id === characterId,
+  );
+  if (character?.mode !== 'adaptive-parts') return [];
+  const tree = resolveCharacterBoneTree(character);
+  if (!tree.ok) return [];
+  return tree.order.flatMap((boneId) => {
+    const bone = tree.byId.get(boneId);
+    return bone ? [bone] : [];
+  });
+}
+
+export function characterBoneDisplayName(
+  bone: CharacterBone,
+  index: number,
+): string {
+  return bone.name?.trim() || `骨骼 ${index + 1}`;
 }
 
 /** Relates a rendered slot/variant to its semantic node without using its drawable ID. */

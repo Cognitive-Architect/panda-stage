@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -6,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronLeft, ChevronRight, MoreHorizontal, Trash2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Lock, MoreHorizontal, Trash2 } from 'lucide-react';
 import {
   frameTimeMs,
   isValidFrameTime,
@@ -34,6 +35,86 @@ export interface MotionKeyDragPreview {
   readonly rowId: string;
   readonly anchorTimeMs: number;
   readonly previewTimesByOrigin: ReadonlyMap<number, number>;
+  /**
+   * #1506 F7: when the row displays projected SOURCE keys, the preview carries
+   * the exact source-frame delta and source identities; the Shot times above are
+   * display projections only.
+   */
+  readonly sourceDeltaFrames?: number;
+  readonly sourceAnchorFrameTimeMs?: number;
+  /** Origin Shot projection -> exact SOURCE frame time for each dragged key. */
+  readonly sourceFrameTimesByOrigin?: ReadonlyMap<number, number>;
+}
+
+/** #1506 F7: replaces the Shot-frame drag math for a projected source-key row. */
+export interface MotionKeyDragStrategy {
+  preview(input: {
+    fromTimesMs: readonly number[];
+    anchorTimeMs: number;
+    unselectedTimesMs: readonly number[];
+    deltaPx: number;
+    pixelsPerMs: number;
+    durationMs: number;
+  }): {
+    deltaFrames: number;
+    anchorPreviewTimeMs: number;
+    previewTimesByOrigin: ReadonlyMap<number, number>;
+    sourceDeltaFrames?: number;
+    sourceAnchorFrameTimeMs?: number;
+  };
+  /**
+   * #1507 G1: the full source identity behind the projected markers. It is
+   * captured once when the gesture starts so a re-render (or a project change)
+   * can never re-claim the gesture for a different copy/event.
+   */
+  captureIdentity?(input: {
+    fromTimesMs: readonly number[];
+    anchorTimeMs: number;
+    unselectedTimesMs: readonly number[];
+  }): MotionKeyDragSourceIdentity | null;
+}
+
+/** #1507 G1: complete, persisted source identity behind a projected drag. */
+export interface MotionKeyDragSourceIdentity {
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly partId: string;
+  readonly eventId: string;
+  readonly eventStartMs: number;
+  readonly eventEndMs: number;
+  readonly actionId: string;
+  readonly loopIndex: number;
+  /**
+   * #1508 H1: the effective source mapping frozen at pointer-down together with
+   * the event's Shot range. Changes to either can invalidate the captured
+   * source-key gesture.
+   */
+  readonly mapping: {
+    readonly sourceStartMs: number;
+    readonly sourceEndMs: number;
+    readonly playbackRate: number;
+    readonly loop: boolean;
+  };
+  /** Origin Shot projection -> exact persisted source frame time. */
+  readonly sourceFrameTimesByOrigin: ReadonlyMap<number, number>;
+}
+
+export interface MotionKeyRetimeDetail {
+  readonly sourceDeltaFrames?: number;
+  readonly anchorSourceFrameTimeMs?: number;
+  /** #1507 G1: identity captured when the gesture started. */
+  readonly sourceIdentity?: MotionKeyDragSourceIdentity;
+}
+
+/**
+ * #1491: light lock coverage bar on a Bone track row. The interval is the exact
+ * Shot-time range in which the formal end-effector solver rotates that Bone;
+ * rows/keys outside it must never be marked as locked.
+ */
+export interface MotionKeyLockSegment {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly label: string;
 }
 
 interface KeyDragSession {
@@ -47,6 +128,11 @@ interface KeyDragSession {
   anchorPreviewTimeMs: number;
   previewTimesByOrigin: Map<number, number>;
   moved: boolean;
+  /** #1506 F7: exact source-frame delta for projected source-key rows. */
+  sourceDeltaFrames?: number;
+  sourceAnchorFrameTimeMs?: number;
+  /** #1507 G1: exact source identity captured at pointer-down. */
+  sourceIdentity?: MotionKeyDragSourceIdentity;
 }
 
 type TouchKeySession =
@@ -106,8 +192,15 @@ export interface MotionKeyTrackStripProps {
   editable: boolean;
   protectedCue: boolean;
   dragPreview: MotionKeyDragPreview | null;
+  /** Optional formal-solve lock coverage bars (#1491); display-only. */
+  lockSegments?: readonly MotionKeyLockSegment[];
   staleErrorMessage?: string;
-  isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
+  isContextCurrent: (
+    requiredTimesMs: readonly number[],
+    sourceIdentity?: MotionKeyDragSourceIdentity,
+  ) => boolean;
+  /** #1506 F7: source-aware drag math when markers are Shot projections. */
+  dragStrategy?: MotionKeyDragStrategy;
   markerAriaLabel?: (timeMs: number) => string;
   markerDataAttributes?: (timeMs: number) => Record<string, string | undefined>;
   onPointerDownKeyArea?: () => void;
@@ -118,6 +211,7 @@ export interface MotionKeyTrackStripProps {
     fromTimesMs: readonly number[],
     deltaFrames: number,
     anchorTimeMs: number,
+    detail?: MotionKeyRetimeDetail,
   ) => void;
   onError: (message: string) => void;
 }
@@ -164,7 +258,11 @@ function prepareKeyDragSession(input: {
   anchorTimeMs: number;
   selectedTimes: readonly number[];
   allTimesMs: readonly number[];
-  isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
+  isContextCurrent: (
+    requiredTimesMs: readonly number[],
+    sourceIdentity?: MotionKeyDragSourceIdentity,
+  ) => boolean;
+  dragStrategy?: MotionKeyDragStrategy;
 }):
   | { kind: 'blocked-base'; pointerId: number; startX: number; ownerTimeMs: number }
   | { kind: 'drag'; session: KeyDragSession }
@@ -184,9 +282,18 @@ function prepareKeyDragSession(input: {
   if (input.anchorTimeMs === 0) {
     return { kind: 'ignore' };
   }
+  const unselectedTimesMs = input.allTimesMs.filter(
+    (candidate) => !dragGroup.includes(candidate),
+  );
+  // #1507 G1: freeze the real source identity before the gesture starts.
+  const sourceIdentity = input.dragStrategy?.captureIdentity?.({
+    fromTimesMs: dragGroup,
+    anchorTimeMs: input.anchorTimeMs,
+    unselectedTimesMs,
+  }) ?? undefined;
   if (
     !dragGroup.every((timeMs) => input.allTimesMs.includes(timeMs)) ||
-    !input.isContextCurrent(dragGroup)
+    !input.isContextCurrent(dragGroup, sourceIdentity)
   ) {
     return { kind: 'stale' };
   }
@@ -197,9 +304,7 @@ function prepareKeyDragSession(input: {
       startX: input.startX,
       rowId: input.rowId,
       fromTimesMs: dragGroup,
-      unselectedTimesMs: input.allTimesMs.filter(
-        (candidate) => !dragGroup.includes(candidate),
-      ),
+      unselectedTimesMs,
       anchorTimeMs: input.anchorTimeMs,
       deltaFrames: 0,
       anchorPreviewTimeMs: input.anchorTimeMs,
@@ -207,6 +312,7 @@ function prepareKeyDragSession(input: {
         dragGroup.map((candidate) => [candidate, candidate]),
       ),
       moved: false,
+      ...(sourceIdentity ? { sourceIdentity } : {}),
     },
   };
 }
@@ -216,25 +322,43 @@ function stepKeyDragSession(
   clientX: number,
   pixelsPerMs: number,
   durationMs: number,
+  dragStrategy?: MotionKeyDragStrategy,
 ): MotionKeyDragPreview | null {
   const deltaPx = clientX - drag.startX;
   if (!drag.moved && Math.abs(deltaPx) < 3) return null;
   drag.moved = true;
-  const preview = previewCharacterMotionKeyGroupShift({
-    fromTimesMs: drag.fromTimesMs,
-    anchorTimeMs: drag.anchorTimeMs,
-    unselectedTimesMs: drag.unselectedTimesMs,
-    deltaPx,
-    pixelsPerMs,
-    durationMs,
-  });
+  const preview = dragStrategy
+    ? dragStrategy.preview({
+        fromTimesMs: drag.fromTimesMs,
+        anchorTimeMs: drag.anchorTimeMs,
+        unselectedTimesMs: drag.unselectedTimesMs,
+        deltaPx,
+        pixelsPerMs,
+        durationMs,
+      })
+    : previewCharacterMotionKeyGroupShift({
+        fromTimesMs: drag.fromTimesMs,
+        anchorTimeMs: drag.anchorTimeMs,
+        unselectedTimesMs: drag.unselectedTimesMs,
+        deltaPx,
+        pixelsPerMs,
+        durationMs,
+      });
   drag.deltaFrames = preview.deltaFrames;
   drag.anchorPreviewTimeMs = preview.anchorPreviewTimeMs;
   drag.previewTimesByOrigin = new Map(preview.previewTimesByOrigin);
+  drag.sourceDeltaFrames = preview.sourceDeltaFrames;
+  drag.sourceAnchorFrameTimeMs = preview.sourceAnchorFrameTimeMs;
   return {
     rowId: drag.rowId,
     anchorTimeMs: drag.anchorTimeMs,
     previewTimesByOrigin: preview.previewTimesByOrigin,
+    ...(preview.sourceDeltaFrames !== undefined
+      ? {
+          sourceDeltaFrames: preview.sourceDeltaFrames,
+          sourceAnchorFrameTimeMs: preview.sourceAnchorFrameTimeMs,
+        }
+      : {}),
   };
 }
 
@@ -254,7 +378,11 @@ interface MotionKeyMarkerProps {
   showDragBubble: boolean;
   staleErrorMessage: string;
   timeMs: number;
-  isContextCurrent: (requiredTimesMs: readonly number[]) => boolean;
+  isContextCurrent: (
+    requiredTimesMs: readonly number[],
+    sourceIdentity?: MotionKeyDragSourceIdentity,
+  ) => boolean;
+  dragStrategy?: MotionKeyDragStrategy;
   onPointerDownKeyArea?: () => void;
   onActivate: (timeMs: number, shiftKey: boolean) => void;
   onBlockedBaseDrag: () => void;
@@ -280,6 +408,7 @@ function MotionKeyMarker({
   staleErrorMessage,
   timeMs,
   isContextCurrent,
+  dragStrategy,
   onPointerDownKeyArea,
   onActivate,
   onBlockedBaseDrag,
@@ -291,6 +420,12 @@ function MotionKeyMarker({
   const blockedBaseRef = useRef<{ pointerId: number; startX: number } | null>(null);
   const dragListenersRef = useRef<AbortController | null>(null);
   const suppressClickRef = useRef(false);
+  /**
+   * #1507 G1: pointer id whose gesture was cancelled because its source context
+   * changed. A late pointer-up from that gesture must never be re-claimed by the
+   * new render (no commit, no activation click).
+   */
+  const canceledDragPointerRef = useRef<number | null>(null);
   const displayTime = dragPreviewTimeMs ?? timeMs;
 
   const stopListening = (): void => {
@@ -298,10 +433,11 @@ function MotionKeyMarker({
     dragListenersRef.current = null;
   };
 
-  const cancelDrag = (): void => {
+  const cancelDrag = (source: 'user' | 'stale-context' = 'user'): void => {
     stopListening();
     blockedBaseRef.current = null;
     if (!dragRef.current) return;
+    if (source === 'stale-context') canceledDragPointerRef.current = dragRef.current.pointerId;
     dragRef.current = null;
     onDragPreview(null);
   };
@@ -309,7 +445,7 @@ function MotionKeyMarker({
   const listenWhileDragging = (): void => {
     const controller = new AbortController();
     dragListenersRef.current = controller;
-    window.addEventListener('blur', cancelDrag, { signal: controller.signal });
+    window.addEventListener('blur', () => cancelDrag(), { signal: controller.signal });
     window.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') cancelDrag();
     }, { signal: controller.signal });
@@ -319,14 +455,16 @@ function MotionKeyMarker({
 
   useEffect(() => {
     const drag = dragRef.current;
-    if (!editable || (drag && !isContextCurrent(drag.fromTimesMs))) {
-      cancelDrag();
+    if (!editable || (drag && !isContextCurrent(drag.fromTimesMs, drag.sourceIdentity))) {
+      cancelDrag(drag ? 'stale-context' : 'user');
     }
   }, [allTimesMs, editable, isContextCurrent, rowId]);
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
     if (event.button !== 0 || event.pointerType === 'touch' || dragRef.current || blockedBaseRef.current) return;
+    // A fresh press supersedes any cancelled gesture that shared this pointer id.
+    canceledDragPointerRef.current = null;
     onPointerDownKeyArea?.();
     if (event.shiftKey || !editable) return;
     const prepared = prepareKeyDragSession({
@@ -337,6 +475,7 @@ function MotionKeyMarker({
       selectedTimes: selected ? selectedTimesMs : [],
       allTimesMs,
       isContextCurrent,
+      ...(dragStrategy ? { dragStrategy } : {}),
     });
     if (prepared.kind === 'stale') {
       onError(staleErrorMessage);
@@ -371,12 +510,28 @@ function MotionKeyMarker({
       event.clientX,
       pixelsPerMs,
       durationMs,
+      dragStrategy,
     );
     if (nextPreview) onDragPreview(nextPreview);
   };
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
+    // A gesture whose source context changed was already cancelled; its late
+    // pointer-up (and the click it would synthesize) belongs to that old gesture,
+    // never to the newly rendered markers.
+    if (canceledDragPointerRef.current === event.pointerId) {
+      canceledDragPointerRef.current = null;
+      stopListening();
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+      return;
+    }
     const blocked = blockedBaseRef.current;
     if (blocked && blocked.pointerId === event.pointerId) {
       blockedBaseRef.current = null;
@@ -413,6 +568,7 @@ function MotionKeyMarker({
 
   const handleCancel = (event: ReactPointerEvent<HTMLButtonElement>): void => {
     event.stopPropagation();
+    canceledDragPointerRef.current = null;
     if (suppressClickRef.current) {
       window.setTimeout(() => {
         suppressClickRef.current = false;
@@ -693,8 +849,10 @@ export function MotionKeyTrackStrip({
   editable,
   protectedCue,
   dragPreview,
+  lockSegments,
   staleErrorMessage = '动作关键帧或工程状态已变化，请重新选择后再操作。',
   isContextCurrent,
+  dragStrategy,
   markerAriaLabel,
   markerDataAttributes,
   onPointerDownKeyArea,
@@ -713,21 +871,39 @@ export function MotionKeyTrackStrip({
   }, [rowId]);
 
   const commitDrag = (drag: KeyDragSession): void => {
-    if (!isContextCurrent(drag.fromTimesMs)) {
+    if (!isContextCurrent(drag.fromTimesMs, drag.sourceIdentity)) {
       onError(staleErrorMessage);
       return;
     }
     if (drag.deltaFrames === 0) return;
-    const anchorNext = Math.max(
-      0,
-      Math.min(
-        durationMs,
-        frameTimeMs(
-          Math.round((drag.anchorTimeMs * TIMELINE_FPS) / 1_000) + drag.deltaFrames,
+    const anchorNext = drag.sourceAnchorFrameTimeMs
+      ?? Math.max(
+        0,
+        Math.min(
+          durationMs,
+          frameTimeMs(
+            Math.round((drag.anchorTimeMs * TIMELINE_FPS) / 1_000) + drag.deltaFrames,
+          ),
         ),
-      ),
+      );
+    onCommitRetime(
+      drag.fromTimesMs,
+      drag.deltaFrames,
+      anchorNext,
+      drag.sourceDeltaFrames !== undefined || drag.sourceIdentity !== undefined
+        ? {
+            ...(drag.sourceDeltaFrames !== undefined
+              ? { sourceDeltaFrames: drag.sourceDeltaFrames }
+              : {}),
+            ...(drag.sourceAnchorFrameTimeMs !== undefined
+              ? { anchorSourceFrameTimeMs: drag.sourceAnchorFrameTimeMs }
+              : {}),
+            ...(drag.sourceIdentity !== undefined
+              ? { sourceIdentity: drag.sourceIdentity }
+              : {}),
+          }
+        : undefined,
     );
-    onCommitRetime(drag.fromTimesMs, drag.deltaFrames, anchorNext);
   };
 
   const spanStart = timesMs.length >= 2 ? timesMs[0]! : null;
@@ -771,6 +947,7 @@ export function MotionKeyTrackStrip({
             : [],
           allTimesMs: timesMs,
           isContextCurrent,
+          ...(dragStrategy ? { dragStrategy } : {}),
         });
         if (prepared.kind === 'stale') {
           onError(staleErrorMessage);
@@ -819,7 +996,7 @@ export function MotionKeyTrackStrip({
           }
           return;
         }
-        if (!editable || !isContextCurrent(session.drag.fromTimesMs)) {
+        if (!editable || !isContextCurrent(session.drag.fromTimesMs, session.drag.sourceIdentity)) {
           touchKeySessionRef.current = null;
           onDragPreview(null);
           return;
@@ -829,6 +1006,7 @@ export function MotionKeyTrackStrip({
           event.clientX,
           pixelsPerMs,
           durationMs,
+          dragStrategy,
         );
         if (nextPreview) onDragPreview(nextPreview);
       }}
@@ -909,6 +1087,33 @@ export function MotionKeyTrackStrip({
           }}
         />
       ) : null}
+      {lockSegments?.map((segment, index) => {
+        const left = Math.max(0, segment.startMs * pixelsPerMs);
+        const width = Math.max(0, (segment.endMs - segment.startMs) * pixelsPerMs);
+        if (width <= 0) return null;
+        return (
+          <Fragment key={`lock:${segment.startMs}:${segment.endMs}:${index}`}>
+            <span
+              aria-hidden="true"
+              className="character-motion-lock-segment"
+              data-testid="motion-key-lock-segment"
+              data-start-ms={segment.startMs}
+              data-end-ms={segment.endMs}
+              title={segment.label}
+              style={{ left, width }}
+            />
+            {width >= 14 ? (
+              <Lock
+                aria-hidden="true"
+                className="character-motion-lock-icon"
+                data-testid="motion-key-lock-icon"
+                size={10}
+                style={{ left: left + 2 }}
+              />
+            ) : null}
+          </Fragment>
+        );
+      })}
       {timesMs.map((timeMs) => (
         <MotionKeyMarker
           key={timeMs}
@@ -923,6 +1128,7 @@ export function MotionKeyTrackStrip({
           durationMs={durationMs}
           editable={editable}
           isContextCurrent={isContextCurrent}
+          {...(dragStrategy ? { dragStrategy } : {})}
           pixelsPerMs={pixelsPerMs}
           protectedCue={timeMs === 0 && protectedCue}
           selected={selectedTimesMs.includes(timeMs)}

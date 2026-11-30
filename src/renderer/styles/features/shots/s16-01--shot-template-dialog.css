@@ -1,0 +1,162 @@
+/* Named Shot templates: compact two-mode dialog (save / instantiate). */
+.shot-template-dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: grid;
+  padding: var(--ui-space-5);
+  background: rgb(4 8 6 / 68%);
+  place-items: center;
+}
+
+.shot-template-dialog {
+  display: grid;
+  width: min(100%, 520px);
+  max-height: 100%;
+  padding: var(--ui-space-5);
+  overflow-y: auto;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-large);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-overlay);
+  box-shadow: 0 24px 60px rgb(0 0 0 / 45%);
+  gap: var(--ui-space-3);
+}
+
+.shot-template-dialog-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-3);
+}
+
+.shot-template-dialog-heading h3 {
+  margin: 0;
+  font: var(--ui-font-section-heading);
+}
+
+.shot-template-dialog-hint,
+.shot-template-dialog-empty {
+  margin: 0;
+  color: var(--ui-color-text-secondary);
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog-error {
+  margin: 0;
+  color: #f3b6ac;
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog-checkbox {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  color: var(--ui-color-text-secondary);
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog input:not([type='checkbox']) {
+  padding: 8px 10px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-medium);
+  color: inherit;
+  background: var(--ui-color-surface-work);
+  font: inherit;
+}
+
+.shot-template-dialog input:focus-visible {
+  outline: 3px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}
+
+.shot-template-list {
+  display: grid;
+  max-height: 240px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+  gap: var(--ui-space-1);
+}
+
+.shot-template-list-item {
+  display: flex;
+  align-items: center;
+  border-radius: var(--ui-radius-medium);
+  gap: var(--ui-space-1);
+}
+
+.shot-template-list-item[data-selected='true'] {
+  background: var(--ui-color-selected-surface);
+}
+
+.shot-template-list-select {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: auto 1fr;
+  min-width: 0;
+  padding: var(--ui-space-2);
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-medium);
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  gap: 0 var(--ui-space-2);
+}
+
+.shot-template-list-select:hover {
+  border-color: var(--ui-color-separator);
+}
+
+.shot-template-list-select:focus-visible {
+  outline: 3px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}
+
+.shot-template-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--ui-font-body);
+}
+
+.shot-template-list-summary {
+  grid-column: 2;
+  color: var(--ui-color-text-muted);
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-delete {
+  flex: 0 0 auto;
+  color: var(--ui-color-text-muted);
+}
+
+.shot-template-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ui-space-2);
+}
+
+.shot-template-dialog-cross-project {
+  justify-self: start;
+  padding: 6px 10px;
+  border: 1px solid var(--ui-color-separator);
+  border-radius: var(--ui-radius-medium);
+  color: var(--ui-color-text-secondary);
+  background: transparent;
+  cursor: pointer;
+  font: var(--ui-font-secondary);
+}
+
+.shot-template-dialog-cross-project:hover {
+  border-color: var(--ui-color-border);
+  color: var(--ui-color-text-primary);
+}
+
+.shot-template-dialog-cross-project:focus-visible {
+  outline: 3px solid var(--ui-color-focus-ring);
+  outline-offset: 1px;
+}

@@ -1,0 +1,2229 @@
+import {
+  isFlaGraphicDefinition,
+  ProjectSchema,
+  resolveCharacterPartVisualSource,
+  type AnimationDefinition,
+  type Asset,
+  type Character,
+  type CharacterAction,
+  type CharacterBodyPose,
+  type CharacterExpression,
+  type CharacterMotionMapping,
+  type FlaGraphicDefinition,
+  type FlaGraphicStructure,
+  type FlaGraphicStructureNode,
+  type ImageAsset,
+  type MouthPose,
+  type MouthPoseSet,
+  type Project,
+  type ProjectAnimationDefinition,
+  type Shot,
+  type SubtitleStyle,
+  type VoiceProfile,
+} from '../models';
+import {
+  analyzeProjectResourceReuse,
+  resolveDefinitionReusePlan,
+  resolveSharedActionForImport,
+  dedupeImportedMotionMappings,
+  type ImportedMotionMappingCandidate,
+  type ProjectResourceReusableDefinition,
+  type ProjectResourceReuseDiagnostic,
+  type ProjectResourceReuseSelection,
+} from './ProjectResourceImportReuse';
+import { buildShotFromTemplateSnapshot, rebindShotContentCharacterActions } from './ShotService';
+
+export type ProjectResourceImportItemKind =
+  | 'character'
+  | 'animation'
+  | 'image'
+  | 'shot-template';
+
+export interface ProjectResourceImportSelection {
+  kind: ProjectResourceImportItemKind;
+  id: string;
+}
+
+export interface ProjectResourceImportCatalogItem {
+  id: string;
+  kind: ProjectResourceImportItemKind;
+  name: string;
+  mode?: Character['mode'];
+  animationKind?: 'fla-graphic' | 'frame-sequence';
+  usage?: ImageAsset['usage'];
+  dependencyAssetCount: number;
+  dependencyAnimationCount: number;
+  hasNameConflict: boolean;
+  supported: boolean;
+  reason?: string;
+  /** Present for `shot-template` options: the snapshot's shot duration. */
+  durationMs?: number;
+  /** Present for `shot-template` options: retained structure layer count. */
+  layerCount?: number;
+  /** Present for `shot-template` options: retained audio clip count. */
+  audioClipCount?: number;
+}
+
+export interface ProjectResourceImportClosure {
+  characters: Character[];
+  animations: ProjectAnimationDefinition[];
+  assets: Asset[];
+  voiceProfiles: VoiceProfile[];
+  subtitleStyles: SubtitleStyle[];
+  /** Source template IDs whose structure will be instantiated as new Shots. */
+  shotTemplateIds: string[];
+  /**
+   * Source character IDs directly referenced by selected templates. These
+   * characters are copied (never reused) because template clips and attachments
+   * reference their internal expression/action/part identities.
+   */
+  templateCharacterIds: string[];
+  /** Asset IDs that exist in the source project and are required by the closure. */
+  assetIds: string[];
+  animationIds: string[];
+  characterIds: string[];
+  voiceProfileIds: string[];
+  subtitleStyleIds: string[];
+  issues: string[];
+}
+
+export interface ProjectResourceImportPreviewPlan {
+  selectedCount: number;
+  characterCount: number;
+  animationCount: number;
+  assetCount: number;
+  templateCount: number;
+  subtitleStyleCount: number;
+  reusableAssetCount: number;
+  newFileCount: number;
+  reusedCharacterCount: number;
+  reusedAnimationCount: number;
+  reusableDefinitions: Array<{
+    kind: 'character' | 'animation';
+    sourceId: string;
+    sourceName: string;
+    targetId: string;
+    targetName: string;
+  }>;
+  /** Definitions that survived dependency-closure checks and will actually be reused. */
+  effectiveReusedDefinitions: Array<{
+    kind: 'character' | 'animation';
+    sourceId: string;
+    sourceName: string;
+    targetId: string;
+    targetName: string;
+  }>;
+  reuseDiagnostics: ProjectResourceReuseDiagnostic[];
+  nameConflicts: Array<{
+    kind: 'character' | 'animation';
+    sourceName: string;
+    resolvedName: string;
+  }>;
+  issues: string[];
+}
+
+export interface PlannedAssetTransfer {
+  sourceAsset: Asset;
+  targetId: string;
+  reused: boolean;
+  /** Target relativePath (e.g. `assets/foo.png`) when copied, or existing asset's relativePath when reused. */
+  targetRelativePath: string;
+  sha256?: string;
+}
+
+export interface BuiltProjectResourceImportCandidate {
+  project: Project;
+  importedAssets: Asset[];
+  reusedAssetIds: string[];
+  importedAnimations: ProjectAnimationDefinition[];
+  reusedAnimationIds: string[];
+  importedCharacters: Character[];
+  reusedCharacterIds: string[];
+  importedVoiceProfiles: VoiceProfile[];
+  importedSubtitleStyles: SubtitleStyle[];
+  createdShotIds: string[];
+  assetIdMap: Map<string, string>;
+  animationIdMap: Map<string, string>;
+  characterIdMap: Map<string, string>;
+  nameConflicts: Array<{
+    kind: 'character' | 'animation';
+    sourceName: string;
+    resolvedName: string;
+  }>;
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/svg+xml',
+]);
+
+const SUPPORTED_AUDIO_MIMES = new Set([
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+]);
+
+export function normalizeResourceName(name: string): string {
+  return name.trim().toLocaleLowerCase('en-US');
+}
+
+export function allocateUniqueResourceName(
+  rawName: string,
+  occupiedNames: Set<string>,
+): { name: string; conflicted: boolean } {
+  const trimmed = rawName.trim();
+  const baseKey = normalizeResourceName(trimmed);
+  if (!occupiedNames.has(baseKey)) {
+    occupiedNames.add(baseKey);
+    return { name: trimmed, conflicted: false };
+  }
+  for (let suffix = 2; suffix <= 10_000; suffix += 1) {
+    const marker = ` (${suffix})`;
+    const candidate = `${Array.from(trimmed)
+      .slice(0, 200 - marker.length)
+      .join('')
+      .trimEnd()}${marker}`;
+    const key = normalizeResourceName(candidate);
+    if (occupiedNames.has(key)) continue;
+    occupiedNames.add(key);
+    return { name: candidate, conflicted: true };
+  }
+  throw new Error(`Could not allocate a unique name for ${trimmed}.`);
+}
+
+export function isAssetSupportedForCrossProjectImport(asset: Asset): string | null {
+  if (asset.kind === 'image') {
+    const mime = asset.mimeType.trim().toLowerCase();
+    if (!SUPPORTED_IMAGE_MIMES.has(mime)) {
+      return `不支持的图片格式（${asset.mimeType}）`;
+    }
+    return null;
+  }
+  if (asset.kind === 'audio') {
+    const mime = asset.mimeType.trim().toLowerCase();
+    if (!SUPPORTED_AUDIO_MIMES.has(mime)) {
+      return `不支持的音频格式（${asset.mimeType}）`;
+    }
+    return null;
+  }
+  return '当前首版暂不支持跨项目导入视频素材';
+}
+
+/**
+ * Finds all JSON-level compatible target asset candidates for a source asset.
+ * Never matches by name or UUID alone; requires matching content hash, kind,
+ * MIME type, and image dimensions, and excludes internal FLA Graphic frames.
+ * Main process must still verify the candidate's actual on-disk file & hash
+ * before committing reuse.
+ */
+export function findProvablyReusableTargetAssets(
+  targetProject: Project,
+  sourceAsset: Asset,
+  verifiedSourceSha256?: string,
+): Asset[] {
+  const sourceHash = verifiedSourceSha256 ?? sourceAsset.sha256;
+  if (!sourceHash) return [];
+  if (sourceAsset.kind === 'image' && sourceAsset.flaGraphicFrame) {
+    return [];
+  }
+  const matches: Asset[] = [];
+  for (const candidate of targetProject.assets) {
+    if (candidate.kind !== sourceAsset.kind) continue;
+    if (!candidate.sha256 || candidate.sha256 !== sourceHash) continue;
+    if (
+      candidate.mimeType.trim().toLowerCase() !==
+      sourceAsset.mimeType.trim().toLowerCase()
+    ) {
+      continue;
+    }
+    if (candidate.kind === 'image' && sourceAsset.kind === 'image') {
+      if (candidate.flaGraphicFrame) continue;
+      if (
+        candidate.width !== sourceAsset.width ||
+        candidate.height !== sourceAsset.height
+      ) {
+        continue;
+      }
+      matches.push(candidate);
+      continue;
+    }
+    if (candidate.kind === 'audio' && sourceAsset.kind === 'audio') {
+      matches.push(candidate);
+    }
+  }
+  return matches;
+}
+
+/**
+ * Finds the first JSON-level compatible existing asset in the target project.
+ */
+export function findProvablyReusableTargetAsset(
+  targetProject: Project,
+  sourceAsset: Asset,
+  verifiedSourceSha256?: string,
+): Asset | null {
+  return (
+    findProvablyReusableTargetAssets(
+      targetProject,
+      sourceAsset,
+      verifiedSourceSha256,
+    )[0] ?? null
+  );
+}
+
+/**
+ * Forward dependency closure collector using a visited set + type/source-ID maps.
+ * Guarantees each shared dependency is collected once even across cycles or
+ * multiple selected items sharing animations/assets.
+ */
+export function collectProjectResourceClosure(
+  sourceProject: Project,
+  selections: readonly ProjectResourceImportSelection[],
+): ProjectResourceImportClosure {
+  const assetsById = new Map(sourceProject.assets.map((asset) => [asset.id, asset]));
+  const animationsById = new Map(
+    sourceProject.animations.map((animation) => [animation.id, animation]),
+  );
+  const charactersById = new Map(
+    sourceProject.characters.map((character) => [character.id, character]),
+  );
+  const voiceProfilesById = new Map(
+    sourceProject.voiceProfiles.map((profile) => [profile.id, profile]),
+  );
+  const subtitleStylesById = new Map(
+    sourceProject.subtitleStyles.map((style) => [style.id, style]),
+  );
+  const shotTemplatesById = new Map(
+    (sourceProject.shotTemplates ?? []).map((template) => [template.id, template]),
+  );
+
+  const visited = new Set<string>();
+  const collectedCharacters = new Map<string, Character>();
+  const collectedAnimations = new Map<string, ProjectAnimationDefinition>();
+  const collectedAssets = new Map<string, Asset>();
+  const collectedVoiceProfiles = new Map<string, VoiceProfile>();
+  const collectedSubtitleStyles = new Map<string, SubtitleStyle>();
+  const collectedShotTemplateIds: string[] = [];
+  const collectedTemplateCharacterIds = new Set<string>();
+  const issues: string[] = [];
+
+  const collectAsset = (
+    assetId: string,
+    expectedKind: 'image' | 'audio' | 'video' | 'any',
+    ownerLabel: string,
+  ): void => {
+    const key = `asset:${assetId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const asset = assetsById.get(assetId);
+    if (!asset) {
+      issues.push(`${ownerLabel}引用的素材不存在`);
+      return;
+    }
+    if (expectedKind !== 'any' && asset.kind !== expectedKind) {
+      issues.push(`${ownerLabel}引用的素材“${asset.name}”类型不匹配`);
+      return;
+    }
+    const unsupported = isAssetSupportedForCrossProjectImport(asset);
+    if (unsupported) {
+      issues.push(`${ownerLabel}依赖的“${asset.name}”：${unsupported}`);
+      return;
+    }
+    collectedAssets.set(asset.id, asset);
+  };
+
+  const walkStructureNodes = (
+    nodes: readonly FlaGraphicStructureNode[],
+    structure: FlaGraphicStructure,
+    visitedDefs: Set<string>,
+    ownerLabel: string,
+  ): void => {
+    for (const node of nodes) {
+      if (node.type === 'bitmap' && node.assetId) {
+        collectAsset(node.assetId, 'image', ownerLabel);
+      } else if (
+        node.type === 'opaque' &&
+        node.fallbackAssetId &&
+        node.fallbackScope &&
+        node.fallbackViewBox
+      ) {
+        collectAsset(node.fallbackAssetId, 'image', ownerLabel);
+      } else if (node.type === 'group') {
+        walkStructureNodes(node.children, structure, visitedDefs, ownerLabel);
+      } else if (node.type === 'symbol') {
+        if (node.nestedDefinitionId) {
+          if (!visitedDefs.has(node.nestedDefinitionId)) {
+            visitedDefs.add(node.nestedDefinitionId);
+            const nested = structure.symbolDefinitions?.[node.nestedDefinitionId];
+            if (nested) {
+              walkStructureNodes(nested.children, structure, visitedDefs, ownerLabel);
+            }
+          }
+        } else if (node.children) {
+          walkStructureNodes(node.children, structure, visitedDefs, ownerLabel);
+        }
+      }
+    }
+  };
+
+  const collectAnimation = (animationId: string, ownerLabel: string): void => {
+    const key = `animation:${animationId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const animation = animationsById.get(animationId);
+    if (!animation) {
+      issues.push(`${ownerLabel}引用的 Graphic 或动画不存在`);
+      return;
+    }
+    collectedAnimations.set(animation.id, animation);
+    const animLabel = `Graphic/动画“${animation.name}”`;
+
+    const isFlaGraphic = isFlaGraphicDefinition(animation);
+    const structure = isFlaGraphic ? animation.structure : undefined;
+    const visitedDefs = new Set<string>();
+
+    if (structure) {
+      // Walk all structure frames and shared symbolDefinitions so non-current frames are never missed.
+      for (const frame of structure.frames) {
+        for (const layer of frame.layers) {
+          walkStructureNodes(layer.nodes, structure, visitedDefs, animLabel);
+        }
+      }
+      for (const [defId, def] of Object.entries(structure.symbolDefinitions ?? {})) {
+        if (!visitedDefs.has(defId)) {
+          visitedDefs.add(defId);
+          walkStructureNodes(def.children, structure, visitedDefs, animLabel);
+        }
+      }
+    }
+
+    for (const frame of animation.frames) {
+      const hasStructureFrame = Boolean(
+        structure?.frames.some((candidate) => candidate.ordinal === frame.ordinal),
+      );
+      if (hasStructureFrame) {
+        // Optional display/fallback SVG frame asset if present in source project.
+        if (frame.assetId && assetsById.has(frame.assetId)) {
+          collectAsset(frame.assetId, 'image', animLabel);
+        }
+      } else if (frame.assetId) {
+        collectAsset(frame.assetId, 'image', animLabel);
+      }
+    }
+  };
+
+  const collectCharacter = (characterId: string): void => {
+    const key = `character:${characterId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const character = charactersById.get(characterId);
+    if (!character) {
+      issues.push('所选角色在来源项目中不存在');
+      return;
+    }
+    const charLabel = `角色“${character.name}”`;
+    const voiceProfile = voiceProfilesById.get(character.defaultVoiceProfileId);
+    if (!voiceProfile || voiceProfile.characterId !== character.id) {
+      issues.push(`${charLabel}缺少有效的默认配音档案`);
+      return;
+    }
+    collectedCharacters.set(character.id, character);
+    if (!visited.has(`voiceProfile:${voiceProfile.id}`)) {
+      visited.add(`voiceProfile:${voiceProfile.id}`);
+      collectedVoiceProfiles.set(voiceProfile.id, voiceProfile);
+    }
+
+    if (character.talkingAnimationId) {
+      collectAnimation(character.talkingAnimationId, charLabel);
+    }
+    for (const source of Object.values(character.expressionTalkingSources ?? {})) {
+      collectAnimation(source.animationId, charLabel);
+    }
+    for (const pose of character.mouthPoseSet?.poses ?? []) {
+      if (pose.source.kind === 'image') {
+        collectAsset(pose.source.assetId, 'image', charLabel);
+      } else {
+        collectAnimation(pose.source.animationId, charLabel);
+      }
+    }
+    for (const action of character.actions ?? []) {
+      if (!('kind' in action)) {
+        collectAnimation(action.animationId, charLabel);
+      }
+    }
+
+    if (character.mode === 'adaptive-parts') {
+      for (const part of character.parts) {
+        const visualSource = resolveCharacterPartVisualSource(part);
+        if (visualSource.kind === 'image') {
+          collectAsset(visualSource.assetId, 'image', charLabel);
+        } else {
+          collectAnimation(visualSource.animationId, charLabel);
+        }
+      }
+      for (const expression of character.expressions ?? []) {
+        if (expression.visualSource) {
+          collectAnimation(expression.visualSource.animationId, charLabel);
+        } else if (expression.assetId) {
+          collectAsset(expression.assetId, 'image', charLabel);
+        }
+      }
+      if (character.mouthOpenAssetId) {
+        collectAsset(character.mouthOpenAssetId, 'image', charLabel);
+      }
+      if (character.mouthOpenVisualSource) {
+        collectAnimation(character.mouthOpenVisualSource.animationId, charLabel);
+      }
+    } else {
+      if (character.baseAssetId) {
+        collectAsset(character.baseAssetId, 'image', charLabel);
+      }
+      if (character.mode === 'composite') {
+        collectAsset(character.bodyAssetId, 'image', charLabel);
+        if (character.head) {
+          collectAsset(character.head.assetId, 'image', charLabel);
+        }
+      }
+      for (const expression of character.expressions) {
+        if (expression.visualSource) {
+          collectAnimation(expression.visualSource.animationId, charLabel);
+        } else if (expression.assetId) {
+          collectAsset(expression.assetId, 'image', charLabel);
+        }
+      }
+      if (character.mouthOpenAssetId) {
+        collectAsset(character.mouthOpenAssetId, 'image', charLabel);
+      }
+      if (character.mouthOpenVisualSource) {
+        collectAnimation(character.mouthOpenVisualSource.animationId, charLabel);
+      }
+    }
+  };
+
+  const collectShotTemplate = (templateId: string): void => {
+    const key = `shot-template:${templateId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+
+    const template = shotTemplatesById.get(templateId);
+    if (!template) {
+      issues.push('所选镜头模板在来源项目中不存在');
+      return;
+    }
+    const templateLabel = `镜头模板“${template.name}”`;
+    collectedShotTemplateIds.push(template.id);
+    const { snapshot } = template;
+    for (const layer of snapshot.layers) {
+      const source = layer.source;
+      if (source.kind === 'asset') {
+        collectAsset(source.assetId, 'image', templateLabel);
+      } else if (source.kind === 'video') {
+        collectAsset(source.assetId, 'video', templateLabel);
+        if (source.audioAssetId) {
+          collectAsset(source.audioAssetId, 'audio', templateLabel);
+        }
+      } else if (source.kind === 'animation') {
+        collectAnimation(source.animationId, templateLabel);
+      } else if (source.kind === 'character') {
+        collectedTemplateCharacterIds.add(source.characterId);
+        collectCharacter(source.characterId);
+      }
+      // Frozen Clip v1 visual sources may reference assets/animations that the
+      // current Character definition no longer uses; they are still real
+      // template dependencies and must be imported.
+      if (layer.animationClip?.version === 1) {
+        for (const basis of layer.animationClip.targetBases) {
+          if (basis.visualSource.kind === 'image') {
+            collectAsset(basis.visualSource.assetId, 'image', templateLabel);
+          } else {
+            collectAnimation(basis.visualSource.animationId, templateLabel);
+          }
+        }
+      } else if (layer.animationClip?.version === 2) {
+        for (const basis of layer.animationClip.targetBases) {
+          collectAnimation(basis.animationId, templateLabel);
+        }
+      }
+    }
+    for (const event of snapshot.timelineEvents) {
+      if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
+        collectAnimation(event.animationId, templateLabel);
+      }
+    }
+    for (const clip of snapshot.audioClips) {
+      collectAsset(clip.assetId, 'audio', templateLabel);
+    }
+    collectSubtitleStyle(snapshot.defaultSubtitleStyleId, templateLabel);
+  };
+
+  const collectSubtitleStyle = (styleId: string, ownerLabel: string): void => {
+    const key = `subtitle-style:${styleId}`;
+    if (visited.has(key)) return;
+    visited.add(key);
+    const style = subtitleStylesById.get(styleId);
+    if (!style) {
+      issues.push(`${ownerLabel}引用的字幕样式不存在`);
+      return;
+    }
+    collectedSubtitleStyles.set(style.id, style);
+  };
+
+  for (const selection of selections) {
+    if (selection.kind === 'character') {
+      collectCharacter(selection.id);
+    } else if (selection.kind === 'animation') {
+      collectAnimation(selection.id, '所选素材');
+    } else if (selection.kind === 'image') {
+      collectAsset(selection.id, 'image', '所选图片');
+    } else if (selection.kind === 'shot-template') {
+      collectShotTemplate(selection.id);
+    }
+  }
+
+  return {
+    characters: [...collectedCharacters.values()],
+    animations: [...collectedAnimations.values()],
+    assets: [...collectedAssets.values()],
+    voiceProfiles: [...collectedVoiceProfiles.values()],
+    subtitleStyles: [...collectedSubtitleStyles.values()],
+    shotTemplateIds: collectedShotTemplateIds,
+    templateCharacterIds: [...collectedTemplateCharacterIds],
+    assetIds: [...collectedAssets.keys()],
+    animationIds: [...collectedAnimations.keys()],
+    characterIds: [...collectedCharacters.keys()],
+    voiceProfileIds: [...collectedVoiceProfiles.keys()],
+    subtitleStyleIds: [...collectedSubtitleStyles.keys()],
+    issues,
+  };
+}
+
+/**
+ * Builds the selectable catalog from a read-only source project, evaluating each
+ * item independently so partial unsupported items are reported without blocking
+ * valid selectable items.
+ */
+export function buildProjectResourceImportCatalog(
+  sourceProject: Project,
+  targetProject: Project,
+): ProjectResourceImportCatalogItem[] {
+  const targetCharacterNames = new Set(
+    targetProject.characters.map((character) =>
+      normalizeResourceName(character.name),
+    ),
+  );
+  const targetAnimationNames = new Set(
+    targetProject.animations.map((animation) =>
+      normalizeResourceName(animation.name),
+    ),
+  );
+  const targetShotNames = new Set(
+    targetProject.shots.map((shot) => normalizeResourceName(shot.name)),
+  );
+
+  const items: ProjectResourceImportCatalogItem[] = [];
+
+  for (const character of sourceProject.characters) {
+    const closure = collectProjectResourceClosure(sourceProject, [
+      { kind: 'character', id: character.id },
+    ]);
+    const reason = closure.issues[0];
+    items.push({
+      id: character.id,
+      kind: 'character',
+      name: character.name,
+      mode: character.mode,
+      dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: closure.animations.length,
+      hasNameConflict: targetCharacterNames.has(
+        normalizeResourceName(character.name),
+      ),
+      supported: reason === undefined,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  for (const animation of sourceProject.animations) {
+    const closure = collectProjectResourceClosure(sourceProject, [
+      { kind: 'animation', id: animation.id },
+    ]);
+    const reason = closure.issues[0];
+    items.push({
+      id: animation.id,
+      kind: 'animation',
+      name: animation.name,
+      animationKind: isFlaGraphicDefinition(animation)
+        ? 'fla-graphic'
+        : 'frame-sequence',
+      dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: Math.max(0, closure.animations.length - 1),
+      hasNameConflict: targetAnimationNames.has(
+        normalizeResourceName(animation.name),
+      ),
+      supported: reason === undefined,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  for (const asset of sourceProject.assets) {
+    if (asset.kind !== 'image') continue;
+    // Internal FLA Graphic frame SVGs belong to their FlaGraphicDefinition, not standalone selection.
+    if (asset.flaGraphicFrame) continue;
+    if (asset.usage !== 'background' && asset.usage !== 'prop') continue;
+    const unsupported = isAssetSupportedForCrossProjectImport(asset);
+    items.push({
+      id: asset.id,
+      kind: 'image',
+      name: asset.name,
+      usage: asset.usage,
+      dependencyAssetCount: 1,
+      dependencyAnimationCount: 0,
+      hasNameConflict: false,
+      supported: unsupported === null,
+      ...(unsupported ? { reason: unsupported } : {}),
+    });
+  }
+
+  for (const template of sourceProject.shotTemplates ?? []) {
+    const closure = collectProjectResourceClosure(sourceProject, [
+      { kind: 'shot-template', id: template.id },
+    ]);
+    const reason = closure.issues[0];
+    items.push({
+      id: template.id,
+      kind: 'shot-template',
+      name: template.name,
+      dependencyAssetCount: closure.assets.length,
+      dependencyAnimationCount: closure.animations.length,
+      hasNameConflict: targetShotNames.has(
+        normalizeResourceName(`${template.name} 镜头`),
+      ),
+      supported: reason === undefined,
+      ...(reason ? { reason } : {}),
+      durationMs: template.snapshot.durationMs,
+      layerCount: template.snapshot.layers.length,
+      audioClipCount: template.snapshot.audioClips.length,
+    });
+  }
+
+  return items;
+}
+
+export interface EffectiveImportScope {
+  readonly charactersToCreate: Character[];
+  readonly animationsToCreate: ProjectAnimationDefinition[];
+  readonly assetsToTransfer: Asset[];
+  readonly voiceProfilesToCreate: VoiceProfile[];
+  readonly subtitleStylesToCreate: SubtitleStyle[];
+}
+
+function collectCharacterDirectAssetIds(
+  character: Character,
+  out: Set<string>,
+): void {
+  for (const pose of character.mouthPoseSet?.poses ?? []) {
+    if (pose.source.kind === 'image') out.add(pose.source.assetId);
+  }
+  if (character.mode === 'adaptive-parts') {
+    for (const part of character.parts) {
+      const vs = resolveCharacterPartVisualSource(part);
+      if (vs.kind === 'image') out.add(vs.assetId);
+    }
+    for (const expression of character.expressions ?? []) {
+      if (!expression.visualSource && expression.assetId) {
+        out.add(expression.assetId);
+      }
+    }
+    if (character.mouthOpenAssetId) out.add(character.mouthOpenAssetId);
+  } else {
+    if (character.baseAssetId) out.add(character.baseAssetId);
+    if (character.mode === 'composite') {
+      out.add(character.bodyAssetId);
+      if (character.head) out.add(character.head.assetId);
+    }
+    for (const expression of character.expressions) {
+      if (!expression.visualSource && expression.assetId) {
+        out.add(expression.assetId);
+      }
+    }
+    if (character.mouthOpenAssetId) out.add(character.mouthOpenAssetId);
+  }
+}
+
+function collectCharacterDirectAnimationIds(
+  character: Character,
+  out: Set<string>,
+): void {
+  if (character.talkingAnimationId) out.add(character.talkingAnimationId);
+  for (const source of Object.values(character.expressionTalkingSources ?? {})) {
+    out.add(source.animationId);
+  }
+  for (const pose of character.mouthPoseSet?.poses ?? []) {
+    if (pose.source.kind !== 'image') out.add(pose.source.animationId);
+  }
+  for (const action of character.actions ?? []) {
+    if (!('kind' in action)) out.add(action.animationId);
+  }
+  if (character.mode === 'adaptive-parts') {
+    for (const part of character.parts) {
+      const vs = resolveCharacterPartVisualSource(part);
+      if (vs.kind !== 'image') out.add(vs.animationId);
+    }
+    for (const expression of character.expressions ?? []) {
+      if (expression.visualSource) out.add(expression.visualSource.animationId);
+    }
+    if (character.mouthOpenVisualSource) {
+      out.add(character.mouthOpenVisualSource.animationId);
+    }
+  } else {
+    for (const expression of character.expressions) {
+      if (expression.visualSource) out.add(expression.visualSource.animationId);
+    }
+    if (character.mouthOpenVisualSource) {
+      out.add(character.mouthOpenVisualSource.animationId);
+    }
+  }
+}
+
+interface TemplateDirectDependencyIds {
+  readonly assetIds: Set<string>;
+  readonly animationIds: Set<string>;
+  readonly subtitleStyleIds: Set<string>;
+}
+
+/**
+ * Collects only the ids a selected template snapshot directly references,
+ * including frozen Clip v1 visual sources. Transitive Graphic-frame assets are
+ * expanded later through the regular animation closure.
+ */
+function collectTemplateDirectDependencyIds(
+  sourceProject: Project,
+  templateIds: readonly string[],
+): TemplateDirectDependencyIds {
+  const templatesById = new Map(
+    (sourceProject.shotTemplates ?? []).map((template) => [template.id, template]),
+  );
+  const assetIds = new Set<string>();
+  const animationIds = new Set<string>();
+  const subtitleStyleIds = new Set<string>();
+  for (const templateId of templateIds) {
+    const template = templatesById.get(templateId);
+    if (!template) continue;
+    for (const layer of template.snapshot.layers) {
+      const source = layer.source;
+      if (source.kind === 'asset') {
+        assetIds.add(source.assetId);
+      } else if (source.kind === 'video') {
+        assetIds.add(source.assetId);
+        if (source.audioAssetId) assetIds.add(source.audioAssetId);
+      } else if (source.kind === 'animation') {
+        animationIds.add(source.animationId);
+      }
+      if (layer.animationClip?.version === 1) {
+        for (const basis of layer.animationClip.targetBases) {
+          if (basis.visualSource.kind === 'image') {
+            assetIds.add(basis.visualSource.assetId);
+          } else {
+            animationIds.add(basis.visualSource.animationId);
+          }
+        }
+      }
+    }
+    for (const clip of template.snapshot.audioClips) {
+      assetIds.add(clip.assetId);
+    }
+    subtitleStyleIds.add(template.snapshot.defaultSubtitleStyleId);
+  }
+  return { assetIds, animationIds, subtitleStyleIds };
+}
+
+/**
+ * Computes the exact subset of closure definitions and assets that still need
+ * to be newly created/transferred once explicit definition reuse choices are applied.
+ */
+export function collectEffectiveImportScope(
+  sourceProject: Project,
+  selections: readonly ProjectResourceImportSelection[],
+  closure: ProjectResourceImportClosure,
+  reusedAnimations: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
+  reusedCharacters: ReadonlyMap<string, ProjectResourceReusableDefinition> = new Map(),
+): EffectiveImportScope {
+  const templateIds = selections.flatMap((selection) =>
+    selection.kind === 'shot-template' ? [selection.id] : [],
+  );
+  const templateDependencies = collectTemplateDirectDependencyIds(
+    sourceProject,
+    templateIds,
+  );
+  // Only characters directly referenced by a template must be copied; an
+  // unrelated explicitly reused character in the same batch keeps its reuse.
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReusedCharacters = new Map(
+    [...reusedCharacters].filter(
+      ([sourceId]) => !templateCharacterIds.has(sourceId),
+    ),
+  );
+  const charactersToCreate = closure.characters.filter(
+    (character) => !effectiveReusedCharacters.has(character.id),
+  );
+  const neededAnimIds = new Set<string>();
+  for (const selection of selections) {
+    if (selection.kind === 'animation' && !reusedAnimations.has(selection.id)) {
+      neededAnimIds.add(selection.id);
+    }
+  }
+  for (const animationId of templateDependencies.animationIds) {
+    if (!reusedAnimations.has(animationId)) {
+      neededAnimIds.add(animationId);
+    }
+  }
+  for (const character of charactersToCreate) {
+    const directAnimIds = new Set<string>();
+    collectCharacterDirectAnimationIds(character, directAnimIds);
+    for (const animId of directAnimIds) {
+      if (!reusedAnimations.has(animId)) {
+        neededAnimIds.add(animId);
+      }
+    }
+  }
+  const animationsToCreate = closure.animations.filter((animation) =>
+    neededAnimIds.has(animation.id),
+  );
+
+  const neededAssetIds = new Set<string>();
+  for (const selection of selections) {
+    if (selection.kind === 'image') {
+      neededAssetIds.add(selection.id);
+    }
+  }
+  for (const character of charactersToCreate) {
+    collectCharacterDirectAssetIds(character, neededAssetIds);
+  }
+  if (animationsToCreate.length > 0) {
+    const animClosure = collectProjectResourceClosure(
+      sourceProject,
+      animationsToCreate.map((animation) => ({
+        kind: 'animation' as const,
+        id: animation.id,
+      })),
+    );
+    for (const assetId of animClosure.assetIds) {
+      neededAssetIds.add(assetId);
+    }
+  }
+  for (const assetId of templateDependencies.assetIds) {
+    neededAssetIds.add(assetId);
+  }
+  const assetsToTransfer = closure.assets.filter((asset) =>
+    neededAssetIds.has(asset.id),
+  );
+  const createdCharIds = new Set(charactersToCreate.map((c) => c.id));
+  const voiceProfilesToCreate = closure.voiceProfiles.filter((profile) =>
+    createdCharIds.has(profile.characterId),
+  );
+
+  return {
+    charactersToCreate,
+    animationsToCreate,
+    assetsToTransfer,
+    voiceProfilesToCreate,
+    subtitleStylesToCreate: closure.subtitleStyles.filter((style) =>
+      templateDependencies.subtitleStyleIds.has(style.id),
+    ),
+  };
+}
+
+/**
+ * Pure preview calculation with zero disk writes.
+ */
+export function buildProjectResourceImportPreview(
+  sourceProject: Project,
+  targetProject: Project,
+  selections: readonly ProjectResourceImportSelection[],
+  reuseIdenticalAssets = false,
+  reuseDefinitions: readonly ProjectResourceReuseSelection[] = [],
+): ProjectResourceImportPreviewPlan {
+  const closure = collectProjectResourceClosure(sourceProject, selections);
+  const reuseAnalysis = analyzeProjectResourceReuse({
+    sourceProject,
+    targetProject,
+    closure,
+  });
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReuseDefinitions = reuseDefinitions.filter(
+    (choice) =>
+      !(choice.kind === 'character' && templateCharacterIds.has(choice.sourceId)),
+  );
+  const reusePlan = resolveDefinitionReusePlan(reuseAnalysis, effectiveReuseDefinitions, closure, targetProject);
+  const effectiveScope = collectEffectiveImportScope(
+    sourceProject,
+    selections,
+    closure,
+    reusePlan.reusedAnimations,
+    reusePlan.reusedCharacters,
+  );
+
+  const occupiedCharacterNames = new Set(
+    targetProject.characters.map((character) =>
+      normalizeResourceName(character.name),
+    ),
+  );
+  const occupiedAnimationNames = new Set(
+    targetProject.animations.map((animation) =>
+      normalizeResourceName(animation.name),
+    ),
+  );
+  const nameConflicts: ProjectResourceImportPreviewPlan['nameConflicts'] = [];
+
+  for (const character of effectiveScope.charactersToCreate) {
+    const allocated = allocateUniqueResourceName(
+      character.name,
+      occupiedCharacterNames,
+    );
+    if (allocated.conflicted) {
+      nameConflicts.push({
+        kind: 'character',
+        sourceName: character.name,
+        resolvedName: allocated.name,
+      });
+    }
+  }
+  for (const animation of effectiveScope.animationsToCreate) {
+    const allocated = allocateUniqueResourceName(
+      animation.name,
+      occupiedAnimationNames,
+    );
+    if (allocated.conflicted) {
+      nameConflicts.push({
+        kind: 'animation',
+        sourceName: animation.name,
+        resolvedName: allocated.name,
+      });
+    }
+  }
+
+  let reusableAssetCount = 0;
+  for (const asset of effectiveScope.assetsToTransfer) {
+    if (findProvablyReusableTargetAsset(targetProject, asset)) {
+      reusableAssetCount += 1;
+    }
+  }
+
+  const newFileCount = reuseIdenticalAssets
+    ? effectiveScope.assetsToTransfer.length - reusableAssetCount
+    : effectiveScope.assetsToTransfer.length;
+
+  // Distinguish user intent (reusableDefinitions) from the actual effective
+  // result (effectiveReusedDefinitions after dependency-closure checks).
+  const effectiveReusedDefinitions = [
+    ...reusePlan.reusedAnimations.values(),
+    ...reusePlan.reusedCharacters.values(),
+  ].map((candidate) => ({
+    kind: candidate.kind,
+    sourceId: candidate.sourceId,
+    sourceName: candidate.sourceName,
+    targetId: candidate.targetId,
+    targetName: candidate.targetName,
+  }));
+
+  // Add degradation diagnostics for rejected choices (dependency-closure or
+  // identity mismatches) so the UI can explain why a candidate is not reused.
+  const extraDiagnostics = [...reuseAnalysis.diagnostics];
+  for (const rejected of reusePlan.rejectedChoices) {
+    const candidate = reuseAnalysis.reusableCharacterBySourceId.get(
+      rejected.sourceId,
+    );
+    if (candidate) {
+      extraDiagnostics.push({
+        kind: 'character',
+        sourceId: rejected.sourceId,
+        sourceName: candidate.sourceName,
+        targetId: rejected.targetId,
+        targetName: candidate.targetName,
+        code: 'SOURCE_OR_DEPENDENCY_CHANGED',
+        reason:
+          '依赖角色被复制或目标引用不匹配，已降级为独立定义以保证引用正确。',
+      });
+    }
+  }
+
+  return {
+    selectedCount: selections.length,
+    characterCount: effectiveScope.charactersToCreate.length,
+    animationCount: effectiveScope.animationsToCreate.length,
+    assetCount: effectiveScope.assetsToTransfer.length,
+    templateCount: closure.shotTemplateIds.length,
+    subtitleStyleCount: effectiveScope.subtitleStylesToCreate.length,
+    reusableAssetCount,
+    newFileCount,
+    reusedCharacterCount: reusePlan.reusedCharacters.size,
+    reusedAnimationCount: reusePlan.reusedAnimations.size,
+    reusableDefinitions: reuseAnalysis.reusableDefinitions
+      .filter(
+        (candidate) =>
+          candidate.kind === 'animation' ||
+          !templateCharacterIds.has(candidate.sourceId),
+      )
+      .map((candidate) => ({
+        kind: candidate.kind,
+        sourceId: candidate.sourceId,
+        sourceName: candidate.sourceName,
+        targetId: candidate.targetId,
+        targetName: candidate.targetName,
+      })),
+    effectiveReusedDefinitions,
+    reuseDiagnostics: extraDiagnostics.filter(
+      (diagnostic) =>
+        diagnostic.kind === 'animation' ||
+        !templateCharacterIds.has(diagnostic.sourceId),
+    ),
+    nameConflicts,
+    issues: closure.issues,
+  };
+}
+
+export function collectProjectUuidValues(project: Project): Set<string> {
+  const ids = new Set<string>();
+  const visit = (value: unknown): void => {
+    if (typeof value === 'string') {
+      if (UUID_PATTERN.test(value)) ids.add(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      Object.values(value as Record<string, unknown>).forEach(visit);
+    }
+  };
+  visit(project);
+  return ids;
+}
+
+function createUniqueUuidAllocator(
+  usedIds: Set<string>,
+  createId: () => string,
+): () => string {
+  return () => {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      const id = createId();
+      if (!UUID_PATTERN.test(id) || usedIds.has(id)) continue;
+      usedIds.add(id);
+      return id;
+    }
+    throw new Error('Could not allocate a unique Project resource identity.');
+  };
+}
+
+function remapStructureNodes(
+  nodes: readonly FlaGraphicStructureNode[],
+  remapAssetOptional: (sourceId: string) => string,
+): FlaGraphicStructureNode[] {
+  return nodes.map((node) => {
+    if (node.type === 'bitmap') {
+      return {
+        ...node,
+        ...(node.assetId ? { assetId: remapAssetOptional(node.assetId) } : {}),
+      };
+    }
+    if (node.type === 'opaque') {
+      return {
+        ...node,
+        ...(node.fallbackAssetId
+          ? { fallbackAssetId: remapAssetOptional(node.fallbackAssetId) }
+          : {}),
+      };
+    }
+    if (node.type === 'group') {
+      return {
+        ...node,
+        children: remapStructureNodes(node.children, remapAssetOptional),
+      };
+    }
+    return {
+      ...node,
+      ...(node.children
+        ? { children: remapStructureNodes(node.children, remapAssetOptional) }
+        : {}),
+    };
+  });
+}
+
+function remapFlaGraphicStructure(
+  structure: FlaGraphicStructure,
+  remapAssetOptional: (sourceId: string) => string,
+): FlaGraphicStructure {
+  return {
+    ...structure,
+    ...(structure.symbolDefinitions
+      ? {
+          symbolDefinitions: Object.fromEntries(
+            Object.entries(structure.symbolDefinitions).map(([defId, def]) => [
+              defId,
+              {
+                ...def,
+                children: remapStructureNodes(def.children, remapAssetOptional),
+              },
+            ]),
+          ),
+        }
+      : {}),
+    frames: structure.frames.map((frame) => ({
+      ...frame,
+      layers: frame.layers.map((layer) => ({
+        ...layer,
+        nodes: remapStructureNodes(layer.nodes, remapAssetOptional),
+      })),
+    })),
+  };
+}
+
+function remapCharacterActions(
+  actions: readonly CharacterAction[] | undefined,
+  remapAnimation: (sourceId: string) => string,
+  remapPartId: (sourceId: string) => string,
+  allocateId: () => string,
+  preallocatedActionIdMap?: ReadonlyMap<string, string>,
+): { actions?: CharacterAction[]; actionIdMap: Map<string, string> } {
+  // The preallocated map covers every imported shared action, plus every
+  // importable private copy as an alias of its imported shared origin.
+  const actionIdMap = new Map<string, string>(preallocatedActionIdMap ?? []);
+  if (!actions) return { actionIdMap };
+  const mapped: CharacterAction[] = [];
+  for (const action of actions) {
+    // #1469 F2: instance isolation is the default. A private modified copy is
+    // never silently promoted into the target project's shared action library:
+    // it is excluded here, while references to it resolve to the imported
+    // shared origin through `actionIdMap` (or degrade when that origin is
+    // missing). The copy's private owner Layer lives in the source project and
+    // cannot be re-created by a resource import.
+    if ('kind' in action && action.instanceScope) continue;
+    const nextId = actionIdMap.get(action.id) ?? allocateId();
+    actionIdMap.set(action.id, nextId);
+    if ('kind' in action) {
+      mapped.push({
+        id: nextId,
+        name: action.name,
+        kind: 'layered',
+        tracks: action.tracks.map((track) => ({
+          ...track,
+          partId: remapPartId(track.partId),
+          keys: track.keys.map((key) => ({ ...key })),
+        })),
+        ...(action.headAnchorPartId
+          ? { headAnchorPartId: remapPartId(action.headAnchorPartId) }
+          : {}),
+        ...(action.partPivotOffsets
+          ? {
+              partPivotOffsets: action.partPivotOffsets.map((entry) => ({
+                ...entry,
+                partId: remapPartId(entry.partId),
+                offset: { ...entry.offset },
+              })),
+            }
+          : {}),
+      });
+      continue;
+    }
+    mapped.push({
+      ...action,
+      id: nextId,
+      animationId: remapAnimation(action.animationId),
+      placement: { ...action.placement },
+    });
+  }
+  return {
+    ...(mapped.length > 0 ? { actions: mapped } : {}),
+    actionIdMap,
+  };
+}
+
+function remapMouthPoseSet(
+  mouthPoseSet: MouthPoseSet | undefined,
+  remapAsset: (sourceId: string) => string,
+  remapAnimation: (sourceId: string) => string,
+  remapPartId: (sourceId: string) => string,
+  allocateId: () => string,
+): { mouthPoseSet: MouthPoseSet | undefined; poseIdMap: Map<string, string> } {
+  if (!mouthPoseSet) return { mouthPoseSet: undefined, poseIdMap: new Map() };
+  const poseIdMap = new Map<string, string>();
+  const poses: MouthPose[] = mouthPoseSet.poses.map((pose) => {
+    const nextId = allocateId();
+    poseIdMap.set(pose.id, nextId);
+    return {
+      ...pose,
+      id: nextId,
+      source:
+        pose.source.kind === 'image'
+          ? { ...pose.source, assetId: remapAsset(pose.source.assetId) }
+          : { ...pose.source, animationId: remapAnimation(pose.source.animationId) },
+      target:
+        pose.target.kind === 'mouth'
+          ? { kind: 'mouth', partId: remapPartId(pose.target.partId) }
+          : { kind: 'face' },
+    };
+  });
+  const remapPoseId = (id: string): string => {
+    const mapped = poseIdMap.get(id);
+    if (!mapped) throw new Error(`Missing remapped mouth pose ID for ${id}`);
+    return mapped;
+  };
+  return {
+    mouthPoseSet: {
+      ...mouthPoseSet,
+      poses,
+      restPoseId: remapPoseId(mouthPoseSet.restPoseId),
+      analyzerMapping: {
+        rest: remapPoseId(mouthPoseSet.analyzerMapping.rest),
+        open: remapPoseId(mouthPoseSet.analyzerMapping.open),
+        wide: remapPoseId(mouthPoseSet.analyzerMapping.wide),
+        round: remapPoseId(mouthPoseSet.analyzerMapping.round),
+        closed: remapPoseId(mouthPoseSet.analyzerMapping.closed),
+      },
+    },
+    poseIdMap,
+  };
+}
+
+function remapExpressions(
+  expressions: readonly CharacterExpression[] | undefined,
+  remapAsset: (sourceId: string) => string,
+  remapAnimation: (sourceId: string) => string,
+  allocateId: () => string,
+): { expressions?: CharacterExpression[]; expressionIdMap: Map<string, string> } {
+  const expressionIdMap = new Map<string, string>();
+  if (!expressions) return { expressionIdMap };
+  const mapped: CharacterExpression[] = expressions.map((expression) => {
+    const nextId = allocateId();
+    expressionIdMap.set(expression.id, nextId);
+    return {
+      ...expression,
+      id: nextId,
+      ...(expression.assetId
+        ? { assetId: remapAsset(expression.assetId) }
+        : {}),
+      ...(expression.visualSource
+        ? {
+            visualSource: {
+              ...expression.visualSource,
+              animationId: remapAnimation(expression.visualSource.animationId),
+            },
+          }
+        : {}),
+    };
+  });
+  return { expressions: mapped, expressionIdMap };
+}
+
+function remapExpressionTalkingSources(
+  sources: Character['expressionTalkingSources'],
+  expressionIdMap: ReadonlyMap<string, string>,
+  remapAnimation: (sourceId: string) => string,
+): Character['expressionTalkingSources'] {
+  if (!sources) return undefined;
+  return Object.fromEntries(
+    Object.entries(sources).map(([sourceExprId, entry]) => {
+      const targetExprId = expressionIdMap.get(sourceExprId);
+      if (!targetExprId) {
+        throw new Error(`Missing remapped expression ID for ${sourceExprId}`);
+      }
+      return [
+        targetExprId,
+        {
+          ...entry,
+          animationId: remapAnimation(entry.animationId),
+          playback: { ...entry.playback },
+        },
+      ];
+    }),
+  );
+}
+
+/**
+ * Two-phase project-level ID remapper & candidate Project builder:
+ * Phase 1: Allocate all target project-level IDs (assets, animations, characters, voice profiles) and conflict-safe names.
+ * Phase 2: Rewrite all formal references while preserving definition-local / source identities.
+ * Validates the resulting candidate Project with `ProjectSchema.parse`.
+ */
+export function buildImportedProjectCandidate(options: {
+  targetProject: Project;
+  sourceProject: Project;
+  closure: ProjectResourceImportClosure;
+  plannedAssets: readonly PlannedAssetTransfer[];
+  createId: () => string;
+  updatedAtIso: string;
+  reusedAnimations?: ReadonlyMap<string, ProjectResourceReusableDefinition>;
+  reusedCharacters?: ReadonlyMap<string, ProjectResourceReusableDefinition>;
+  /** Optional explicit selection list used to avoid creating orphan animations only owned by reused characters. */
+  selections?: readonly ProjectResourceImportSelection[];
+}): BuiltProjectResourceImportCandidate {
+  const {
+    targetProject,
+    sourceProject,
+    closure,
+    plannedAssets,
+    createId,
+    updatedAtIso,
+    reusedAnimations = new Map(),
+    reusedCharacters = new Map(),
+    selections,
+  } = options;
+
+  // Template clips/attachments reference their character's internal part,
+  // expression, and action identities, so only those characters are copied;
+  // unrelated character reuse choices in the same batch stay valid.
+  const templateCharacterIds = new Set(closure.templateCharacterIds);
+  const effectiveReusedCharacters = new Map(
+    [...reusedCharacters].filter(
+      ([sourceId]) => !templateCharacterIds.has(sourceId),
+    ),
+  );
+
+  const effectiveScope = selections
+    ? collectEffectiveImportScope(
+        sourceProject,
+        selections,
+        closure,
+        reusedAnimations,
+        effectiveReusedCharacters,
+      )
+    : {
+        charactersToCreate: closure.characters.filter(
+          (character) => !effectiveReusedCharacters.has(character.id),
+        ),
+        animationsToCreate: closure.animations.filter(
+          (animation) => !reusedAnimations.has(animation.id),
+        ),
+        assetsToTransfer: closure.assets,
+        voiceProfilesToCreate: closure.voiceProfiles.filter(
+          (profile) => !effectiveReusedCharacters.has(profile.characterId),
+        ),
+        subtitleStylesToCreate: [],
+      };
+  const animationsToCreateIds = new Set(
+    effectiveScope.animationsToCreate.map((animation) => animation.id),
+  );
+  const charactersToCreateIds = new Set(
+    effectiveScope.charactersToCreate.map((character) => character.id),
+  );
+
+  const usedIds = new Set([
+    ...collectProjectUuidValues(targetProject),
+    ...collectProjectUuidValues(sourceProject),
+    ...plannedAssets.map((item) => item.targetId),
+  ]);
+  const allocateId = createUniqueUuidAllocator(usedIds, createId);
+
+  // Phase 1: Allocate project-level IDs & conflict-safe names, or bind
+  // verified reused target definitions (including internal part & action IDs).
+  const assetIdMap = new Map<string, string>();
+  const reusedAssetIds: string[] = [];
+  for (const planned of plannedAssets) {
+    assetIdMap.set(planned.sourceAsset.id, planned.targetId);
+    if (planned.reused) {
+      reusedAssetIds.push(planned.targetId);
+    }
+  }
+
+  const animationIdMap = new Map<string, string>();
+  const animationNameMap = new Map<string, string>();
+  const reusedAnimationIds: string[] = [];
+  const occupiedAnimationNames = new Set(
+    targetProject.animations.map((animation) =>
+      normalizeResourceName(animation.name),
+    ),
+  );
+  const nameConflicts: BuiltProjectResourceImportCandidate['nameConflicts'] = [];
+  for (const animation of closure.animations) {
+    const reused = reusedAnimations.get(animation.id);
+    if (reused) {
+      animationIdMap.set(animation.id, reused.targetId);
+      reusedAnimationIds.push(reused.targetId);
+      continue;
+    }
+    if (!animationsToCreateIds.has(animation.id)) {
+      continue;
+    }
+    animationIdMap.set(animation.id, allocateId());
+    const allocated = allocateUniqueResourceName(
+      animation.name,
+      occupiedAnimationNames,
+    );
+    animationNameMap.set(animation.id, allocated.name);
+    if (allocated.conflicted) {
+      nameConflicts.push({
+        kind: 'animation',
+        sourceName: animation.name,
+        resolvedName: allocated.name,
+      });
+    }
+  }
+
+  const characterIdMap = new Map<string, string>();
+  const characterNameMap = new Map<string, string>();
+  const characterPartIdMaps = new Map<string, Map<string, string>>();
+  const characterActionIdMaps = new Map<string, Map<string, string>>();
+  /**
+   * Source action ids that are shared (not instance-private) per Character. A
+   * `motionMapping` that already referenced a shared origin must win the #1470
+   * dedupe over one that only referenced a private copy.
+   */
+  const characterSharedActionIds = new Map<string, Set<string>>();
+  const voiceProfileIdMap = new Map<string, string>();
+  const reusedCharacterIds: string[] = [];
+  const occupiedCharacterNames = new Set(
+    targetProject.characters.map((character) =>
+      normalizeResourceName(character.name),
+    ),
+  );
+  for (const character of closure.characters) {
+    const reused = effectiveReusedCharacters.get(character.id);
+    if (reused) {
+      characterIdMap.set(character.id, reused.targetId);
+      reusedCharacterIds.push(reused.targetId);
+      if (reused.voiceProfileId) {
+        voiceProfileIdMap.set(
+          character.defaultVoiceProfileId,
+          reused.voiceProfileId,
+        );
+      }
+      if (reused.partIdMap) {
+        characterPartIdMaps.set(
+          character.id,
+          new Map(Object.entries(reused.partIdMap)),
+        );
+      }
+      const sharedIds = new Set(Object.keys(reused.actionIdMap ?? {}));
+      const actionsById = new Map(character.actions?.map((action) => [action.id, action]));
+      const referenceIds = new Map<string, string>(reused.actionIdMap ? Object.entries(reused.actionIdMap) : []);
+      for (const action of actionsById.values()) {
+        const shared = resolveSharedActionForImport(action, actionsById);
+        const targetId = shared && referenceIds.get(shared.id);
+        if (targetId) referenceIds.set(action.id, targetId);
+      }
+      characterActionIdMaps.set(character.id, referenceIds);
+      characterSharedActionIds.set(character.id, sharedIds);
+      continue;
+    }
+    if (!charactersToCreateIds.has(character.id)) {
+      continue;
+    }
+    characterIdMap.set(character.id, allocateId());
+    const allocated = allocateUniqueResourceName(
+      character.name,
+      occupiedCharacterNames,
+    );
+    characterNameMap.set(character.id, allocated.name);
+    if (allocated.conflicted) {
+      nameConflicts.push({
+        kind: 'character',
+        sourceName: character.name,
+        resolvedName: allocated.name,
+      });
+    }
+    // Pre-allocate part and action IDs for every imported character in Phase 1
+    // so cross-character `motionMappings` can remap sourceCharacterId,
+    // sourceActionId, rules.sourcePartId, generatedActionId, and targetPartId
+    // deterministically regardless of character order in the batch.
+    if (character.mode === 'adaptive-parts') {
+      const partIdMap = new Map<string, string>();
+      for (const part of character.parts) {
+        partIdMap.set(part.partId, allocateId());
+      }
+      characterPartIdMaps.set(character.id, partIdMap);
+    }
+    if (character.actions && character.actions.length > 0) {
+      const actionsById = new Map(
+        character.actions.map((action) => [action.id, action]),
+      );
+      const actionIdMap = new Map<string, string>();
+      const sharedActionIds = new Set<string>();
+      // #1469 F2: allocate one target id per imported shared action and alias
+      // every importable private copy to it, so `motionMappings` and any other
+      // formal reference remap deterministically regardless of authored order.
+      for (const action of character.actions) {
+        const sharedAction = resolveSharedActionForImport(action, actionsById);
+        if (!sharedAction) continue;
+        const targetId = actionIdMap.get(sharedAction.id) ?? allocateId();
+        actionIdMap.set(sharedAction.id, targetId);
+        actionIdMap.set(action.id, targetId);
+        // #1470: remember which source ids are real shared actions so a
+        // collapsed alias group can prefer the mapping that was authored
+        // against the shared origin.
+        if (sharedAction.id === action.id) sharedActionIds.add(action.id);
+      }
+      characterActionIdMaps.set(character.id, actionIdMap);
+      if (sharedActionIds.size > 0) {
+        characterSharedActionIds.set(character.id, sharedActionIds);
+      }
+    }
+  }
+  for (const voiceProfile of effectiveScope.voiceProfilesToCreate) {
+    if (!voiceProfileIdMap.has(voiceProfile.id)) {
+      voiceProfileIdMap.set(voiceProfile.id, allocateId());
+    }
+  }
+
+  const subtitleStyleIdMap = new Map<string, string>();
+  const subtitleStyleNameMap = new Map<string, string>();
+  const occupiedSubtitleStyleNames = new Set(
+    targetProject.subtitleStyles.map((style) =>
+      normalizeResourceName(style.name),
+    ),
+  );
+  for (const style of effectiveScope.subtitleStylesToCreate) {
+    subtitleStyleIdMap.set(style.id, allocateId());
+    const allocated = allocateUniqueResourceName(
+      style.name,
+      occupiedSubtitleStyleNames,
+    );
+    subtitleStyleNameMap.set(style.id, allocated.name);
+  }
+  const characterExpressionIdMaps = new Map<string, Map<string, string>>();
+  const characterMouthPoseIdMaps = new Map<string, Map<string, string>>();
+
+  const remapAsset = (sourceId: string): string => {
+    const targetId = assetIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped asset ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  const remapAssetOptional = (sourceId: string): string =>
+    assetIdMap.get(sourceId) ?? sourceId;
+  const remapAnimation = (sourceId: string): string => {
+    const targetId = animationIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped animation ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  // #1449: an instance-scoped action copy is private to the Character Layer
+  // instance that owns it in the source project. Cross-project import never
+  // brings that Shot/Layer, so no target-project Layer id can re-establish the
+  // private owner (#1469 F2).
+
+  // Phase 2: Rewrite all formal references.
+  const importedAssets: Asset[] = [];
+  for (const planned of plannedAssets) {
+    if (planned.reused) continue;
+    const sourceAsset = planned.sourceAsset;
+    if (sourceAsset.kind === 'image') {
+      importedAssets.push({
+        ...sourceAsset,
+        id: planned.targetId,
+        relativePath: planned.targetRelativePath,
+        ...(planned.sha256 ? { sha256: planned.sha256 } : {}),
+        ...(sourceAsset.flaGraphicFrame
+          ? {
+              flaGraphicFrame: {
+                ...sourceAsset.flaGraphicFrame,
+                definitionId: remapAnimation(
+                  sourceAsset.flaGraphicFrame.definitionId,
+                ),
+              },
+            }
+          : {}),
+      });
+    } else {
+      importedAssets.push({
+        ...sourceAsset,
+        id: planned.targetId,
+        relativePath: planned.targetRelativePath,
+        ...(planned.sha256 ? { sha256: planned.sha256 } : {}),
+      });
+    }
+  }
+
+  const importedAnimations: ProjectAnimationDefinition[] =
+    effectiveScope.animationsToCreate.map((animation) => {
+      const targetId = remapAnimation(animation.id);
+      const targetName = animationNameMap.get(animation.id)!;
+      const importProvenance = {
+        sourceProjectId: sourceProject.id,
+        sourceDefinitionId: animation.id,
+        importedName: targetName,
+      };
+      if (isFlaGraphicDefinition(animation)) {
+        const frames: FlaGraphicDefinition['frames'] = animation.frames.map((frame) => ({
+          ...frame,
+          ...(frame.assetId ? { assetId: remapAssetOptional(frame.assetId) } : {}),
+        }));
+        return {
+          ...animation,
+          id: targetId,
+          name: targetName,
+          frames,
+          ...(animation.structure
+            ? {
+                structure: remapFlaGraphicStructure(
+                  animation.structure,
+                  remapAssetOptional,
+                ),
+              }
+            : {}),
+          importProvenance,
+        };
+      }
+      const plainFrames: AnimationDefinition['frames'] = animation.frames.map((frame) => ({
+        ...frame,
+        assetId: remapAssetOptional(frame.assetId),
+      }));
+      return {
+        ...animation,
+        id: targetId,
+        name: targetName,
+        frames: plainFrames,
+        importProvenance,
+      };
+    });
+
+  const importedCharacters: Character[] =
+    effectiveScope.charactersToCreate.map((character) => {
+    const targetCharacterId = characterIdMap.get(character.id)!;
+    const targetVoiceProfileId = voiceProfileIdMap.get(
+      character.defaultVoiceProfileId,
+    )!;
+    const targetName = characterNameMap.get(character.id)!;
+
+    if (character.mode === 'adaptive-parts') {
+      const partIdMap =
+        characterPartIdMaps.get(character.id) ?? new Map<string, string>();
+      const parts = character.parts.map((part) => {
+        const nextPartId = partIdMap.get(part.partId) ?? allocateId();
+        partIdMap.set(part.partId, nextPartId);
+        const visualSource = part.visualSource
+          ? part.visualSource.kind === 'image'
+            ? {
+                ...part.visualSource,
+                assetId: remapAsset(part.visualSource.assetId),
+              }
+            : {
+                ...part.visualSource,
+                animationId: remapAnimation(part.visualSource.animationId),
+              }
+          : undefined;
+        return {
+          ...part,
+          partId: nextPartId,
+          ...(part.assetId ? { assetId: remapAsset(part.assetId) } : {}),
+          ...(visualSource ? { visualSource } : {}),
+        };
+      });
+      const remapPartId = (sourcePartId: string): string => {
+        const mapped = partIdMap.get(sourcePartId);
+        if (!mapped) {
+          throw new Error(`Missing remapped part ID for ${sourcePartId}.`);
+        }
+        return mapped;
+      };
+
+      const { expressions, expressionIdMap } = remapExpressions(
+        character.expressions,
+        remapAsset,
+        remapAnimation,
+        allocateId,
+      );
+      const defaultExpressionId = character.defaultExpressionId
+        ? expressionIdMap.get(character.defaultExpressionId)
+        : undefined;
+      characterExpressionIdMaps.set(character.id, expressionIdMap);
+      const expressionTalkingSources = remapExpressionTalkingSources(
+        character.expressionTalkingSources,
+        expressionIdMap,
+        remapAnimation,
+      );
+      const { mouthPoseSet, poseIdMap: mouthPoseIdMap } = remapMouthPoseSet(
+        character.mouthPoseSet,
+        remapAsset,
+        remapAnimation,
+        remapPartId,
+        allocateId,
+      );
+      characterMouthPoseIdMaps.set(character.id, mouthPoseIdMap);
+      const { actions, actionIdMap } = remapCharacterActions(
+        character.actions,
+        remapAnimation,
+        remapPartId,
+        allocateId,
+        characterActionIdMaps.get(character.id),
+      );
+      const bodyPoses: CharacterBodyPose[] | undefined = character.bodyPoses?.map(
+        (pose) => ({
+          ...pose,
+          id: allocateId(),
+          parts: pose.parts.map((entry) => ({
+            ...entry,
+            partId: remapPartId(entry.partId),
+            properties: { ...entry.properties },
+            ...(entry.referencePivot
+              ? { referencePivot: { ...entry.referencePivot } }
+              : {}),
+          })),
+        }),
+      );
+      const armChain = character.armChain
+        ? {
+            ...character.armChain,
+            segments: character.armChain.segments.map((segment) => ({
+              ...segment,
+              partId: remapPartId(segment.partId),
+              joint: { ...segment.joint },
+            })),
+            tip: { ...character.armChain.tip },
+          }
+        : undefined;
+      const armChains = character.armChains?.map((entry) => ({
+        ...entry,
+        chain: {
+          ...entry.chain,
+          segments: entry.chain.segments.map((segment) => ({
+            ...segment,
+            partId: remapPartId(segment.partId),
+            joint: { ...segment.joint },
+          })),
+          tip: { ...entry.chain.tip },
+        },
+      }));
+      // #1455: a Bone `partId` references the Character's own Part identity,
+      // so it must reuse the same Part remap as the Parts/arm chains.
+      // `parentBoneId` is Character-local and stays intact, keeping the tree
+      // shape unchanged.
+      const bones = character.bones?.map((bone) => ({
+        ...bone,
+        ...(bone.partId ? { partId: remapPartId(bone.partId) } : {}),
+      }));
+      // #1459: a vector skin's Bone ids are Character-local like `parentBoneId`,
+      // while its Part identity must reuse the same Part remap as the Parts.
+      const vectorSkins = character.vectorSkins?.map((skin) => ({
+        ...skin,
+        partId: remapPartId(skin.partId),
+      }));
+      // Preserve motionMappings only when the referenced source character, its
+      // source action, every rule's sourcePartId, the generatedActionId, and
+      // every defined targetPartId are all completely remapped in this batch.
+      // When the source character is not imported, drop the dangling mapping
+      // while keeping the target character's independent generatedAction usable.
+      const mappingCandidates: ImportedMotionMappingCandidate[] =
+        character.motionMappings?.flatMap((mapping): ImportedMotionMappingCandidate[] => {
+          const mappedSourceCharacterId = characterIdMap.get(
+            mapping.sourceCharacterId,
+          );
+          if (
+            !mappedSourceCharacterId ||
+            mappedSourceCharacterId === targetCharacterId
+          ) {
+            return [];
+          }
+          const mappedSourceActionId = characterActionIdMaps
+            .get(mapping.sourceCharacterId)
+            ?.get(mapping.sourceActionId);
+          const sourcePartIdMap = characterPartIdMaps.get(
+            mapping.sourceCharacterId,
+          );
+          const mappedGeneratedActionId = actionIdMap.get(
+            mapping.generatedActionId,
+          );
+          if (
+            !mappedSourceActionId ||
+            !sourcePartIdMap ||
+            !mappedGeneratedActionId
+          ) {
+            return [];
+          }
+          const remappedRules: CharacterMotionMapping['rules'] = [];
+          for (const rule of mapping.rules) {
+            const mappedSourcePartId = sourcePartIdMap.get(rule.sourcePartId);
+            if (!mappedSourcePartId) {
+              return [];
+            }
+            const mappedTargetPartId = rule.targetPartId
+              ? partIdMap.get(rule.targetPartId)
+              : undefined;
+            if (rule.targetPartId && !mappedTargetPartId) {
+              return [];
+            }
+            remappedRules.push({
+              ...rule,
+              sourcePartId: mappedSourcePartId,
+              ...(mappedTargetPartId
+                ? { targetPartId: mappedTargetPartId }
+                : { targetPartId: undefined }),
+              pivotOffset: { ...rule.pivotOffset },
+              properties: [...rule.properties],
+            });
+          }
+          return [
+            {
+              mapping: {
+                ...mapping,
+                sourceCharacterId: mappedSourceCharacterId,
+                sourceActionId: mappedSourceActionId,
+                generatedActionId: mappedGeneratedActionId,
+                rules: remappedRules,
+              },
+              preferShared:
+                characterSharedActionIds
+                  .get(mapping.sourceCharacterId)
+                  ?.has(mapping.sourceActionId) ?? false,
+              sourceActionId: mapping.sourceActionId,
+              generatedActionId: mapping.generatedActionId,
+            },
+          ];
+        }) ?? [];
+      const motionMappings = dedupeImportedMotionMappings(mappingCandidates);
+
+      return {
+        ...character,
+        id: targetCharacterId,
+        name: targetName,
+        defaultVoiceProfileId: targetVoiceProfileId,
+        parts,
+        ...(character.faceBinding
+          ? {
+              faceBinding: {
+                ...character.faceBinding,
+                targetPartId: remapPartId(character.faceBinding.targetPartId),
+                replacePartIds:
+                  character.faceBinding.replacePartIds.map(remapPartId),
+              },
+            }
+          : {}),
+        ...(expressions ? { expressions } : {}),
+        ...(defaultExpressionId ? { defaultExpressionId } : {}),
+        ...(character.mouthOpenAssetId
+          ? { mouthOpenAssetId: remapAsset(character.mouthOpenAssetId) }
+          : {}),
+        ...(character.mouthOpenVisualSource
+          ? {
+              mouthOpenVisualSource: {
+                ...character.mouthOpenVisualSource,
+                animationId: remapAnimation(
+                  character.mouthOpenVisualSource.animationId,
+                ),
+              },
+            }
+          : {}),
+        ...(character.headMotionBinding
+          ? {
+              headMotionBinding: {
+                partIds: character.headMotionBinding.partIds.map(remapPartId),
+              },
+            }
+          : {}),
+        ...(character.talkingAnimationId
+          ? { talkingAnimationId: remapAnimation(character.talkingAnimationId) }
+          : {}),
+        ...(mouthPoseSet ? { mouthPoseSet } : {}),
+        ...(expressionTalkingSources ? { expressionTalkingSources } : {}),
+        // #1469 F2: clearing this explicitly prevents the source Character's
+        // promoted private actions from leaking through `...character`.
+        ...(actions ? { actions } : { actions: undefined }),
+        ...(bodyPoses ? { bodyPoses } : {}),
+        ...(armChain ? { armChain } : {}),
+        ...(armChains ? { armChains } : {}),
+        ...(bones ? { bones } : {}),
+        ...(vectorSkins ? { vectorSkins } : {}),
+        ...(motionMappings && motionMappings.length > 0
+          ? { motionMappings }
+          : { motionMappings: undefined }),
+        importProvenance: {
+          sourceProjectId: sourceProject.id,
+          sourceDefinitionId: character.id,
+          importedName: targetName,
+          ...(partIdMap.size > 0
+            ? { partIdMap: Object.fromEntries(partIdMap.entries()) }
+            : {}),
+          ...(actionIdMap.size > 0
+            ? { actionIdMap: Object.fromEntries([...actionIdMap].filter(([id]) =>
+                characterSharedActionIds.get(character.id)?.has(id))) }
+            : {}),
+        },
+      };
+    }
+
+    const unusedPartRemapper = (id: string): string => id;
+    const { expressions, expressionIdMap } = remapExpressions(
+      character.expressions,
+      remapAsset,
+      remapAnimation,
+      allocateId,
+    );
+    const defaultExpressionId = expressionIdMap.get(character.defaultExpressionId);
+    if (!defaultExpressionId || !expressions) {
+      throw new Error('The source Character has no default expression.');
+    }
+    characterExpressionIdMaps.set(character.id, expressionIdMap);
+    const expressionTalkingSources = remapExpressionTalkingSources(
+      character.expressionTalkingSources,
+      expressionIdMap,
+      remapAnimation,
+    );
+    const { mouthPoseSet, poseIdMap: mouthPoseIdMap } = remapMouthPoseSet(
+      character.mouthPoseSet,
+      remapAsset,
+      remapAnimation,
+      unusedPartRemapper,
+      allocateId,
+    );
+    characterMouthPoseIdMaps.set(character.id, mouthPoseIdMap);
+    const { actions, actionIdMap: nonAdaptiveActionIdMap } =
+      remapCharacterActions(
+        character.actions,
+        remapAnimation,
+        unusedPartRemapper,
+        allocateId,
+        characterActionIdMaps.get(character.id),
+      );
+
+    const common = {
+      id: targetCharacterId,
+      name: targetName,
+      defaultVoiceProfileId: targetVoiceProfileId,
+      ...(character.baseAssetId
+        ? { baseAssetId: remapAsset(character.baseAssetId) }
+        : {}),
+      expressions,
+      defaultExpressionId,
+      ...(character.mouthOpenAssetId
+        ? { mouthOpenAssetId: remapAsset(character.mouthOpenAssetId) }
+        : {}),
+      ...(character.mouthOpenVisualSource
+        ? {
+            mouthOpenVisualSource: {
+              ...character.mouthOpenVisualSource,
+              animationId: remapAnimation(
+                character.mouthOpenVisualSource.animationId,
+              ),
+            },
+          }
+        : {}),
+      ...(character.talkingAnimationId
+        ? { talkingAnimationId: remapAnimation(character.talkingAnimationId) }
+        : {}),
+      ...(mouthPoseSet ? { mouthPoseSet } : {}),
+      ...(expressionTalkingSources ? { expressionTalkingSources } : {}),
+      // #1469 F2: clearing this explicitly prevents the source Character's
+      // promoted private actions from leaking through `...character`.
+      ...(actions ? { actions } : { actions: undefined }),
+      importProvenance: {
+        sourceProjectId: sourceProject.id,
+        sourceDefinitionId: character.id,
+        importedName: targetName,
+        ...(nonAdaptiveActionIdMap.size > 0
+          ? {
+              actionIdMap: Object.fromEntries([...nonAdaptiveActionIdMap].filter(([id]) =>
+                characterSharedActionIds.get(character.id)?.has(id))),
+            }
+          : {}),
+      },
+    };
+
+    if (character.mode === 'composite') {
+      return {
+        ...character,
+        ...common,
+        bodyAssetId: remapAsset(character.bodyAssetId),
+        ...(character.head
+          ? {
+              head: {
+                ...character.head,
+                assetId: remapAsset(character.head.assetId),
+              },
+            }
+          : {}),
+      };
+    }
+
+    return {
+      ...character,
+      ...common,
+    };
+  });
+
+  const importedVoiceProfiles: VoiceProfile[] =
+    effectiveScope.voiceProfilesToCreate.map((profile) => ({
+      ...profile,
+      id: voiceProfileIdMap.get(profile.id)!,
+      characterId: characterIdMap.get(profile.characterId)!,
+    }));
+
+  const importedSubtitleStyles: SubtitleStyle[] =
+    effectiveScope.subtitleStylesToCreate.map((style) => ({
+      ...style,
+      id: subtitleStyleIdMap.get(style.id)!,
+      name: subtitleStyleNameMap.get(style.id)!,
+    }));
+
+  const createdShots: Shot[] = [];
+  const occupiedShotNames = new Set(
+    targetProject.shots.map((shot) => normalizeResourceName(shot.name)),
+  );
+  const remapCharacter = (sourceId: string): string => {
+    const targetId = characterIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped character ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  const remapExpression = (
+    characterSourceId: string,
+    expressionSourceId: string,
+  ): string => {
+    const targetId = characterExpressionIdMaps
+      .get(characterSourceId)
+      ?.get(expressionSourceId);
+    if (!targetId) {
+      throw new Error(
+        `Missing remapped expression ID for ${expressionSourceId}.`,
+      );
+    }
+    return targetId;
+  };
+  const remapAction = (
+    characterSourceId: string,
+    actionSourceId: string,
+  ): string => {
+    const targetId = characterActionIdMaps
+      .get(characterSourceId)
+      ?.get(actionSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped action ID for ${actionSourceId}.`);
+    }
+    return targetId;
+  };
+  const remapSubtitleStyle = (sourceId: string): string => {
+    const targetId = subtitleStyleIdMap.get(sourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped subtitle style ID for ${sourceId}.`);
+    }
+    return targetId;
+  };
+  const remapPart = (
+    characterSourceId: string,
+    partSourceId: string,
+  ): string => {
+    const targetId = characterPartIdMaps
+      .get(characterSourceId)
+      ?.get(partSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped part ID for ${partSourceId}.`);
+    }
+    return targetId;
+  };
+  const remapMouthPose = (
+    characterSourceId: string,
+    poseSourceId: string,
+  ): string => {
+    const targetId = characterMouthPoseIdMaps
+      .get(characterSourceId)
+      ?.get(poseSourceId);
+    if (!targetId) {
+      throw new Error(`Missing remapped mouth pose ID for ${poseSourceId}.`);
+    }
+    return targetId;
+  };
+  for (const templateId of closure.shotTemplateIds) {
+    const template = (sourceProject.shotTemplates ?? []).find(
+      (candidate) => candidate.id === templateId,
+    );
+    if (!template) {
+      throw new Error(`Missing source Shot template ${templateId}.`);
+    }
+    const allocatedName = allocateUniqueResourceName(
+      `${template.name} 镜头`.slice(0, 200),
+      occupiedShotNames,
+    );
+    createdShots.push(
+      buildShotFromTemplateSnapshot(rebindShotContentCharacterActions(sourceProject, template.snapshot), {
+        allocateId,
+        name: allocatedName.name,
+        remap: {
+          assetId: remapAsset,
+          animationId: remapAnimation,
+          characterId: remapCharacter,
+          expressionId: remapExpression,
+          actionId: remapAction,
+          partId: remapPart,
+          poseId: remapMouthPose,
+          subtitleStyleId: remapSubtitleStyle,
+        },
+      }),
+    );
+  }
+
+  // Strip undefined optional fields cleanly before strict Zod parse.
+  const cleanedCharacters = importedCharacters.map((character) => {
+    if (
+      character.mode === 'adaptive-parts' &&
+      character.motionMappings === undefined
+    ) {
+      const rest = { ...character };
+      delete rest.motionMappings;
+      // #1469 F2: a source Character whose whole action library was private
+      // must not keep its promoted copies through the spread above.
+      if (character.actions === undefined) delete rest.actions;
+      return rest;
+    }
+    if (character.actions === undefined) {
+      const rest = { ...character };
+      delete rest.actions;
+      return rest;
+    }
+    return character;
+  });
+
+  const hasChanges =
+    importedAssets.length > 0 ||
+    importedAnimations.length > 0 ||
+    cleanedCharacters.length > 0 ||
+    importedVoiceProfiles.length > 0 ||
+    importedSubtitleStyles.length > 0 ||
+    createdShots.length > 0;
+
+  const candidate = hasChanges
+    ? ProjectSchema.parse({
+        ...targetProject,
+        assets: [...targetProject.assets, ...importedAssets],
+        animations: [...targetProject.animations, ...importedAnimations],
+        characters: [...targetProject.characters, ...cleanedCharacters],
+        voiceProfiles: [
+          ...targetProject.voiceProfiles,
+          ...importedVoiceProfiles,
+        ],
+        subtitleStyles: [
+          ...targetProject.subtitleStyles,
+          ...importedSubtitleStyles,
+        ],
+        shots: [...targetProject.shots, ...createdShots],
+        updatedAt: updatedAtIso,
+      })
+    : targetProject;
+
+  return {
+    project: candidate,
+    importedAssets,
+    reusedAssetIds,
+    importedAnimations,
+    reusedAnimationIds,
+    importedCharacters: cleanedCharacters,
+    reusedCharacterIds,
+    importedVoiceProfiles,
+    importedSubtitleStyles,
+    createdShotIds: createdShots.map((shot) => shot.id),
+    assetIdMap,
+    animationIdMap,
+    characterIdMap,
+    nameConflicts,
+  };
+}

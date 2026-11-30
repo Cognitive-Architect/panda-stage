@@ -81,14 +81,17 @@ export function resolveFlaGraphicInternalTimelineContext(
   if (!flaGraphicScopeHoldsTarget(scope, target)) return null;
   if (!flaGraphicNodePathResolves(target, scope.path)) return null;
   const sameTarget = isSameFlaGraphicInternalTimelineTarget(existingContext, {
+    sessionKey: target.sessionKey,
     layerId: target.layerId,
     animationId: target.animation.id,
     frameOrdinal: target.frameOrdinal,
   });
   return {
+    sessionKey: target.sessionKey,
     layerId: target.layerId,
     animationId: target.animation.id,
     frameOrdinal: target.frameOrdinal,
+    exposureFrameOrdinal: target.exposureFrameOrdinal,
     selectedNodePath: resolveSelectedNodePath(
       target,
       input.selectedNodePath,

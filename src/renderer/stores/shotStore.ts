@@ -1,6 +1,7 @@
 import {
   ShotService,
   type CreateShotInput,
+  type DuplicateShotOptions,
   type Project,
   type Shot,
   type ShotCameraOverride,
@@ -97,13 +98,17 @@ export class ShotStore {
     return project;
   }
 
-  duplicate(shotId: string): Project {
+  duplicate(shotId: string, options?: DuplicateShotOptions): Project {
     const sourceIndex = this.project().shots.findIndex(
       (shot) => shot.id === shotId,
     );
+    const label =
+      options?.mode === 'structure-only'
+        ? 'Duplicate shot structure'
+        : 'Duplicate shot';
     const project = this.apply(
-      (current) => this.service.duplicate(current, shotId),
-      'Duplicate shot',
+      (current) => this.service.duplicate(current, shotId, options),
+      label,
     );
     this.setCurrentShotId(project.shots[sourceIndex + 1]!.id);
     return project;
@@ -113,6 +118,45 @@ export class ShotStore {
     return this.apply(
       (project) => this.service.rename(project, shotId, name),
       'Rename shot',
+    );
+  }
+
+  saveShotTemplate(
+    shotId: string,
+    name: string,
+    includeNonDialogueAudio = false,
+  ): Project {
+    return this.apply(
+      (project) =>
+        this.service.saveShotTemplate(project, shotId, {
+          name,
+          includeNonDialogueAudio,
+        }),
+      'Save shot template',
+    );
+  }
+
+  createFromTemplate(templateId: string, name?: string): Project {
+    const project = this.apply(
+      (current) =>
+        this.service.createShotFromTemplate(current, templateId, { name }),
+      'Create shot from template',
+    );
+    this.setCurrentShotId(project.shots.at(-1)!.id);
+    return project;
+  }
+
+  renameShotTemplate(templateId: string, name: string): Project {
+    return this.apply(
+      (project) => this.service.renameShotTemplate(project, templateId, name),
+      'Rename shot template',
+    );
+  }
+
+  deleteShotTemplate(templateId: string): Project {
+    return this.apply(
+      (project) => this.service.deleteShotTemplate(project, templateId),
+      'Delete shot template',
     );
   }
 

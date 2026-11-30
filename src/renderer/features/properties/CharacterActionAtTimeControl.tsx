@@ -1,7 +1,12 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  characterActionInstancePivotTargets,
+  characterActionSourceExtentMs,
+  isCharacterActionCopySharedByOtherEvents,
   resolveTimelineFrameTime,
+  type CharacterAction,
   type CharacterActionEvent,
+  type CharacterActionPivotTarget,
   type Layer,
   type Project,
   type Shot,
@@ -38,11 +43,29 @@ export function CharacterActionAtTimeControl({
   const { currentTimeMs } = useTimelineUi();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const character = characterId ? project.characters.find((candidate) => candidate.id === characterId) : null;
-  const actions = character?.actions ?? [];
+  const allActions: readonly CharacterAction[] = character?.actions ?? [];
+  // #1449: another layer's instance-scoped copy is private to that layer and
+  // must never be offered here; same-layer copies stay selectable.
+  const actions = allActions.filter((action) =>
+    !('instanceScope' in action) || action.instanceScope?.layerId === layer.id);
   const [selectedActionId, setSelectedActionId] = useState(actions[0]?.id ?? '');
   const [editing, setEditing] = useState<{ id: string; actionId: string } | null>(null);
   const [manualRange, setManualRange] = useState<{ startMs: number; endMs: number } | null>(null);
   const [adjusting, setAdjusting] = useState(false);
+  const [pivotDraft, setPivotDraft] = useState<{
+    eventId: string;
+    partId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [cloneConfirmEventId, setCloneConfirmEventId] = useState<string | null>(null);
+  const [sourceDraft, setSourceDraft] = useState<{
+    eventId: string;
+    sourceStartMs: number;
+    sourceEndMs: number;
+    playbackRate: number;
+    loop: boolean;
+  } | null>(null);
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
   const section = useRef<HTMLDetailsElement>(null);
@@ -107,6 +130,106 @@ export function CharacterActionAtTimeControl({
     setError(result.ok ? '' : result.error ?? '无法删除角色动作段。');
     if (result.ok && editing?.id === eventId) resetRange();
   };
+  const copyForInstance = (eventId: string): void => {
+    const result = characterActionAuthoringStore.copyForInstance(eventId);
+    setError(result.ok ? '' : result.error ?? '无法复制角色动作副本。');
+  };
+  const revertFromInstance = (eventId: string): void => {
+    const result = characterActionAuthoringStore.revertFromInstance(eventId);
+    setError(result.ok ? '' : result.error ?? '无法恢复共享角色动作。');
+  };
+  // #1492: source window / rate / loop draft. Nothing is written until "应用";
+  // one confirmation is one History entry, "取消" leaves the project untouched.
+  const layeredActionForEvent = (event: CharacterActionEvent) => {
+    const action = allActions.find((candidate) => candidate.id === event.actionId);
+    return action && 'kind' in action ? action : undefined;
+  };
+  const sourceDraftForEvent = (event: CharacterActionEvent) => {
+    const action = layeredActionForEvent(event);
+    if (!action) return null;
+    const extent = Math.max(1, characterActionSourceExtentMs(action));
+    const eventDuration = Math.max(1, event.endMs - event.startMs);
+    const authored = event.sourceStartMs !== undefined || event.sourceEndMs !== undefined;
+    return {
+      eventId: event.id,
+      sourceStartMs: event.sourceStartMs ?? 0,
+      sourceEndMs: event.sourceEndMs ?? (authored ? extent : Math.min(extent, eventDuration)),
+      playbackRate: event.playbackRate ?? 1,
+      loop: event.loop === true,
+    };
+  };
+  const applySourceDraft = (): void => {
+    if (!sourceDraft) return;
+    const result = characterActionAuthoringStore.applySourceMapping(sourceDraft.eventId, {
+      sourceStartMs: sourceDraft.sourceStartMs,
+      sourceEndMs: sourceDraft.sourceEndMs,
+      playbackRate: sourceDraft.playbackRate,
+      loop: sourceDraft.loop,
+    });
+    if (result.ok) setSourceDraft(null);
+    setError(result.ok ? '' : result.error ?? '无法调整动作源时间段。');
+  };
+  const resetSourceDraft = (): void => {
+    if (!sourceDraft) return;
+    const result = characterActionAuthoringStore.resetSourceMapping(sourceDraft.eventId);
+    if (result.ok) setSourceDraft(null);
+    setError(result.ok ? '' : result.error ?? '无法恢复动作源时间。');
+  };
+  // #1492/1506: direct pivot calibration on the private action copy. A draft is
+  // edit-only; "应用" writes partPivotOffsets once (one Undo), "取消" writes nothing.
+  const pivotTargetsForEvent = (event: CharacterActionEvent): CharacterActionPivotTarget[] => {
+    try {
+      return characterActionInstancePivotTargets(project, {
+        shotId: shot.id,
+        layerId: layer.id,
+        eventId: event.id,
+      });
+    } catch {
+      return [];
+    }
+  };
+  const openPivotDraft = (event: CharacterActionEvent): void => {
+    const action = layeredActionForEvent(event);
+    const targets = pivotTargetsForEvent(event);
+    if (!action || targets.length === 0) {
+      setError('该动作没有可校准枢轴的可编辑部件。');
+      return;
+    }
+    const partId = targets.some((target) => target.partId === pivotDraft?.partId)
+      ? pivotDraft!.partId
+      : targets[0]!.partId;
+    const offset = action.partPivotOffsets?.find((entry) => entry.partId === partId)?.offset
+      ?? { x: 0, y: 0 };
+    setSourceDraft(null);
+    setCloneConfirmEventId(null);
+    setError('');
+    setPivotDraft({ eventId: event.id, partId, x: offset.x, y: offset.y });
+  };
+  const applyPivotDraft = (): void => {
+    if (!pivotDraft) return;
+    const result = characterActionAuthoringStore.calibratePivot(
+      pivotDraft.eventId,
+      pivotDraft.partId,
+      { x: pivotDraft.x, y: pivotDraft.y },
+    );
+    setError(result.ok ? '' : result.error ?? '无法校准动作副本枢轴。');
+    if (result.ok) setPivotDraft(null);
+  };
+  const sharedCopyForEvent = (event: CharacterActionEvent): boolean => {
+    try {
+      return isCharacterActionCopySharedByOtherEvents(project, {
+        shotId: shot.id,
+        layerId: layer.id,
+        eventId: event.id,
+      });
+    } catch {
+      return false;
+    }
+  };
+  const confirmSegmentClone = (eventId: string): void => {
+    copyForInstance(eventId);
+    setCloneConfirmEventId(null);
+  };
 
   return (
     <details ref={section} className="right-inspector-section" data-testid="character-action-at-time">
@@ -137,11 +260,25 @@ export function CharacterActionAtTimeControl({
             ? <Button variant="secondary" onClick={resetRange}>取消</Button>
             : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
         </div>
-        {events.length > 0 ? <div className="expression-at-time-events">
-          <ul aria-label="角色动作段">
-            {events.map((event) => {
-              const name = actions.find((action) => action.id === event.actionId)?.name ?? '未知动作';
-              return <li key={event.id}>
+      {events.length > 0 ? <div className="expression-at-time-events">
+        <ul aria-label="角色动作段">
+          {events.map((event) => {
+            const eventAction = allActions.find((action) => action.id === event.actionId);
+            // A reference to another layer's private copy degrades to the
+            // shared origin action for display and playback alike.
+            const displayAction = eventAction && 'kind' in eventAction && eventAction.instanceScope &&
+                eventAction.instanceScope.layerId !== layer.id
+              ? allActions.find((action) => action.id === eventAction.originActionId)
+              : eventAction;
+            const name = displayAction?.name ?? '未知动作';
+            const baked = eventAction !== undefined && !('kind' in eventAction);
+            const instanceCopy = eventAction !== undefined && 'kind' in eventAction &&
+              'instanceScope' in eventAction && Boolean(eventAction.instanceScope);
+            const pivotTargets = instanceCopy ? pivotTargetsForEvent(event) : [];
+            const copyShared = instanceCopy && sharedCopyForEvent(event);
+            const pivotAction = instanceCopy ? layeredActionForEvent(event) : undefined;
+            return <li key={event.id}>
+              <div className="character-action-event-row">
                 <button className="expression-at-time-seek" type="button" onClick={() => timelineUiStore.seek(event.startMs, shot.durationMs)}>
                   <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
                 </button>
@@ -157,11 +294,114 @@ export function CharacterActionAtTimeControl({
                   }}>编辑</button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
                   aria-label={`删除动作段 ${name}`} onClick={() => remove(event.id)}>删除</button>
-              </li>;
-            })}
-          </ul>
-        </div> : null}
-        {error ? <p className="expression-at-time-error" role="alert">{error}</p> : null}
+              </div>
+              <div className="character-action-instance-row">
+                {baked
+                  ? <span className="character-action-instance-note">整图动作不支持局部修改</span>
+                  : <>
+                      {instanceCopy ? <>
+                        {copyShared ? (cloneConfirmEventId === event.id
+                          ? <>
+                              <span className="character-action-instance-note">仅本段？</span>
+                              <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                                onClick={() => confirmSegmentClone(event.id)}>确认</button>
+                              <button className="character-action-instance-toggle" type="button"
+                                onClick={() => setCloneConfirmEventId(null)}>取消</button>
+                            </>
+                          : <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                              aria-label={`仅此段使用独立动作副本 ${name}`}
+                              onClick={() => {
+                                setSourceDraft(null);
+                                setPivotDraft(null);
+                                setError('');
+                                setCloneConfirmEventId(event.id);
+                              }}>仅此段独立副本</button>) : null}
+                        <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                          onClick={() => revertFromInstance(event.id)}>恢复共享动作</button>
+                      </> : null}
+                      {!instanceCopy
+                        ? <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                            onClick={() => copyForInstance(event.id)}>复制为可编辑副本</button>
+                        : null}
+                      <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                        aria-label={`调整源时间段 ${name}`}
+                        onClick={() => {
+                          setPivotDraft(null);
+                          setCloneConfirmEventId(null);
+                          setSourceDraft(sourceDraftForEvent(event));
+                          setError('');
+                        }}>
+                        裁剪/变速
+                      </button>
+                      {instanceCopy && pivotTargets.length > 0
+                        ? <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                            aria-label={`校准动作副本枢轴 ${name}`}
+                            onClick={() => openPivotDraft(event)}>枢轴校准</button>
+                        : null}
+                    </>}
+              </div>
+              {!baked && pivotDraft?.eventId === event.id && pivotAction
+                ? <div className="character-action-range-fields" data-testid="character-action-pivot-fields">
+                    <p className="character-action-pivot-note">影响此副本的全部时刻与循环。</p>
+                    <select aria-label="枢轴校准部件" disabled={layer.locked} value={pivotDraft.partId}
+                      onChange={(change) => {
+                        const partId = change.target.value;
+                        const offset = pivotAction.partPivotOffsets
+                          ?.find((entry) => entry.partId === partId)?.offset ?? { x: 0, y: 0 };
+                        setPivotDraft((current) => current
+                          ? { ...current, partId, x: offset.x, y: offset.y }
+                          : current);
+                      }}>
+                      {pivotTargets.map((target) => (
+                        <option key={target.partId} value={target.partId}>{target.name}</option>
+                      ))}
+                    </select>
+                    <label>水平偏移 <input aria-label="枢轴水平偏移" type="number" step={1}
+                      disabled={layer.locked} value={pivotDraft.x}
+                      onChange={(change) => setPivotDraft((current) => current
+                        ? { ...current, x: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>垂直偏移 <input aria-label="枢轴垂直偏移" type="number" step={1}
+                      disabled={layer.locked} value={pivotDraft.y}
+                      onChange={(change) => setPivotDraft((current) => current
+                        ? { ...current, y: Number(change.target.value) }
+                        : current)} /></label>
+                    <Button disabled={layer.locked} onClick={applyPivotDraft}>应用</Button>
+                    <Button variant="secondary" onClick={() => setPivotDraft(null)}>取消</Button>
+                  </div>
+                : null}
+              {!baked && sourceDraft?.eventId === event.id
+                ? <div className="character-action-range-fields" data-testid="character-action-source-fields">
+                    <label>源起点（毫秒） <input aria-label="源起点时间" type="number" min={0} step={1}
+                      disabled={layer.locked} value={sourceDraft.sourceStartMs}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, sourceStartMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>源终点（毫秒） <input aria-label="源终点时间" type="number" min={1} step={1}
+                      disabled={layer.locked} value={sourceDraft.sourceEndMs}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, sourceEndMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>播放速率 <input aria-label="动作播放速率" type="number" min={0.05} max={8} step={0.25}
+                      disabled={layer.locked} value={sourceDraft.playbackRate}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, playbackRate: Number(change.target.value) }
+                        : current)} /></label>
+                    <label><input aria-label="循环播放源片段" type="checkbox" disabled={layer.locked}
+                      checked={sourceDraft.loop}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, loop: change.target.checked }
+                        : current)} />循环</label>
+                    <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
+                    <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
+                    <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>
+                  </div>
+                : null}
+            </li>;
+          })}
+        </ul>
+      </div> : null}
+      {error ? <p className="expression-at-time-error" role="alert">{error}</p> : null}
       </div>
     </details>
   );

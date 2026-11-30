@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  CHARACTER_ACTION_SOURCE_MAX_RATE,
+  CHARACTER_ACTION_SOURCE_MIN_RATE,
+} from '../constants';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
 import { AnimationPlaybackSchema } from './layer';
@@ -198,9 +202,34 @@ export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
   type: z.literal('character-action'),
   actionId: IdSchema,
+  /**
+   * #1492 additive, optional source-time window inside the referenced layered
+   * action. Absent fields keep the historical behaviour where the Shot-relative
+   * `shotTimeMs - startMs` clock is the action-local clock.
+   */
+  sourceStartMs: MillisecondsSchema.optional(),
+  /** Exclusive source window end; defaults to the referenced action extent. */
+  sourceEndMs: MillisecondsSchema.optional(),
+  /** Positive source-to-Shot playback rate (2 = twice as fast). */
+  playbackRate: FiniteNumberSchema
+    .min(CHARACTER_ACTION_SOURCE_MIN_RATE)
+    .max(CHARACTER_ACTION_SOURCE_MAX_RATE)
+    .optional(),
+  /** Half-open loop over the source window while the event is on screen. */
+  loop: z.boolean().optional(),
 }).strict().superRefine((event, context) => {
   if (event.endMs <= event.startMs) {
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character action ranges must have positive duration.' });
+  }
+  if (event.sourceEndMs !== undefined) {
+    const sourceStartMs = event.sourceStartMs ?? 0;
+    if (event.sourceEndMs <= sourceStartMs) {
+      context.addIssue({
+        code: 'custom',
+        path: ['sourceEndMs'],
+        message: 'Character action source ranges must have positive duration.',
+      });
+    }
   }
 });
 

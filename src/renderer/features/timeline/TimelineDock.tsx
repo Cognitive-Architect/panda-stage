@@ -27,6 +27,7 @@ import {
   Spline,
   Search,
   SkipBack,
+  SlidersHorizontal,
   Volume2,
   ZoomIn,
   ZoomOut,
@@ -67,6 +68,7 @@ import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
+import { BatchTimeEditPanel } from './BatchTimeEditPanel';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
@@ -151,6 +153,10 @@ export function TimelineDock({
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueId,
   );
+  const selectedDialogueIds = useSyncExternalStore(
+    dialogueSelectionStore.subscribe,
+    dialogueSelectionStore.getSelectedDialogueIds,
+  );
 
   const durationMs = currentShotId
     ? snapshot?.project.shots.find((shot) => shot.id === currentShotId)
@@ -204,7 +210,9 @@ export function TimelineDock({
   const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
+  const [batchTimeOpen, setBatchTimeOpen] = useState(false);
   const findButton = useRef<HTMLButtonElement>(null);
+  const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
     drag: pendingDrag,
     registerDropTarget,
@@ -595,6 +603,24 @@ export function TimelineDock({
           disabled={!hasShot || productPreviewOpen} onClick={() => setFindOpen(!findOpen)}>
           <Search aria-hidden="true" focusable="false" size={16} />
         </button>
+        <button
+          type="button"
+          className="timeline-batch-time-toggle"
+          data-testid="timeline-batch-time-toggle"
+          ref={batchTimeButton}
+          aria-label="批量时间编辑"
+          title="批量时间编辑"
+          aria-expanded={batchTimeOpen && !productPreviewOpen}
+          disabled={!hasShot || productPreviewOpen}
+          onClick={() => setBatchTimeOpen((open) => !open)}
+        >
+          <SlidersHorizontal aria-hidden="true" focusable="false" size={16} />
+          {selectedDialogueIds.length > 1 ? (
+            <span className="timeline-batch-time-count">
+              {selectedDialogueIds.length}
+            </span>
+          ) : null}
+        </button>
         {hasCurveTracks && !productPreviewOpen && onOpenCurve ? (
           <button type="button" className="animation-curve-toggle" aria-label="属性曲线" title="属性曲线"
             onClick={onOpenCurve}>
@@ -665,6 +691,17 @@ export function TimelineDock({
             setFindOpen(false);
             findButton.current?.focus();
           }} />
+      ) : null}
+      {batchTimeOpen && !productPreviewOpen && snapshot && shot ? (
+        <BatchTimeEditPanel
+          key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
+          project={snapshot.project}
+          shot={shot}
+          onClose={() => {
+            setBatchTimeOpen(false);
+            batchTimeButton.current?.focus();
+          }}
+        />
       ) : null}
       {ui.expanded ? (
         hasShot ? (
@@ -783,7 +820,10 @@ export function TimelineDock({
                             key={dialogue.id}
                             pixelsPerMs={pixelsPerMs}
                             projectRoot={snapshot?.projectRoot ?? ''}
-                            selected={dialogue.id === selectedDialogueId}
+                            selected={
+                              dialogue.id === selectedDialogueId ||
+                              selectedDialogueIds.includes(dialogue.id)
+                            }
                             shotId={shot.id}
                           />
                           ))}
@@ -887,7 +927,11 @@ export function TimelineDock({
                             maximumEndMs={legalRange?.maximumEndMs ?? null}
                             pixelsPerMs={pixelsPerMs}
                             projectRoot={snapshot?.projectRoot ?? ''}
-                            selected={dialogue?.id === selectedDialogueId}
+                            selected={
+                              Boolean(dialogue) &&
+                              (dialogue!.id === selectedDialogueId ||
+                                selectedDialogueIds.includes(dialogue!.id))
+                            }
                             shotId={shot!.id}
                             waveform={waveformFor(clip)}
                           />

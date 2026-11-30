@@ -17,7 +17,8 @@ import type Konva from 'konva';
 import type { DialogueSilence } from '../../../shared/dialogue-silence';
 import { CharacterMotionGesture } from './characterMotionGesture';
 import { CharacterArmAssemblyOverlay, characterArmAssemblyPrompt } from './CharacterArmAssemblyOverlay';
-import { updateArmAssemblyPart, useCharacterArmAssembly, useCharacterArmTool } from './CharacterArmTool';
+import { CharacterBonePoseOverlay } from './CharacterBonePoseOverlay';
+import { characterArmChainLabels, updateArmAssemblyPart, useCharacterArmAssembly, useCharacterArmTool } from './CharacterArmTool';
 import { CharacterArmHandle } from './CharacterArmHandle';
 import type { AnimationCurveDraft } from '../timeline/AnimationCurveDraft';
 import type { CharacterMotionCanvas } from './CharacterMotionPart';
@@ -33,16 +34,25 @@ import {
   characterNodeMotionScaleBounds,
   composeAnimatedCharacterPartTransform,
   compareCameraDrawingLayers,
+  characterBonePartDeltas,
+  characterBoneProtectedPartIds,
   resolveLayerCameraTransform,
   createCharacterPartAnimationClip,
   evaluateAnimationClipAtTime,
   evaluateCompositeFacePoseAtTime,
   evaluateManualCamera,
   prepareShotCamera,
+  findFlaShapeTweenTrackForTarget,
+  resolveFlaShapeTweenPoseEdit,
+  resolveFlaGraphicTimelineTarget,
   validLayerParentTargets,
   isValidFrameTime,
+  type FlaEditableShapeRegion,
+  type FlaShapeTweenHintLocation,
+  type FlaShapeTweenTrack,
   type FlaShapeVertexTarget,
   type Layer,
+  type Project,
 } from '../../../domain';
 import {
   Group,
@@ -62,13 +72,18 @@ import {
   resolveImageAsset,
   resolveRuntimeImageAsset,
   resolveCharacterArmAssemblyParts,
+  resolveCharacterArmChains,
+  resolvePinWarpAuthoringTimeMs,
   resolveTimelineFrameTime,
   resolveCharacterActionRootPatch,
+  buildCoverageMaskClips,
+  type CharacterArmChainEntry,
+  type CoverageMaskClipMap,
   type ImageAsset,
   type Shot,
   type ViewportTransform,
 } from '../../../domain';
-import type { AffineMatrix2D } from '../../../shared/affine-matrix';
+import { multiplyAffineMatrices, type AffineMatrix2D } from '../../../shared/affine-matrix';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
@@ -77,6 +92,8 @@ import {
 import { layerStore } from '../../stores/layerStore';
 import { useOpacityPreview } from '../../stores/opacityPreviewStore';
 import { useDepthPreview } from '../../stores/depthPreviewStore';
+import { useLayoutPreview } from '../../stores/layoutPreviewStore';
+import { useScenePreview } from '../../stores/scenePreviewStore';
 import {
   usePositionAuthoringSession,
   positionAuthoringSessionStore,
@@ -103,9 +120,14 @@ import { CanvasObjectToolbar } from './CanvasObjectToolbar';
 import { useCanvasSelectionGeometry } from './useCanvasSelectionGeometry';
 import type { VisualLocalRect } from '../../../domain';
 import { InteractiveSelectableLayer } from './SelectableLayer';
+import { type SelectableLayerPinWarp, type SelectableLayerPinWarpEditing } from './SelectableLayer';
+import { commitPinWarpEditorSession } from './pinWarpEditSession';
+import { resolvePinWarpMesh } from '../../stage/pinWarpCanvas';
 import { StageLayerSpace } from '../../stage/StageLayerSpace';
+import { CoverageMaskClipGroup } from '../../stage/coverageMaskClip';
 import { SubtitleRenderer } from '../subtitles/SubtitleRenderer';
 import {
+  flaGraphicExposureSelectionFromContext,
   timelineUiStore,
   useTimelineUi,
 } from '../timeline/timelineUiStore';
@@ -146,21 +168,45 @@ import {
   type EditorTemporalContinuityMode,
 } from './editorTemporalCanvasContinuity';
 import {
+  abortFlaStructureNodeTransformGesture,
+  disposeFlaStructureNodeTransformGesture,
+} from './FlaGraphicStructureProjection';
+import {
   collectFlaGraphicStructureAssetIds,
   clearFlaGraphicEditDraft,
   clearFlaGraphicEditTargetDrafts,
+  createFlaGraphicEditGestureSession,
   flaGraphicNodeCanTransform,
   flaGraphicNodeHasReadyVisual,
   flaGraphicNodePathKey,
   getFlaGraphicNodeAtPath,
+  isFlaGraphicGestureEventOwner,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
   resolveFlaGraphicEditActive,
+  recoverFlaGraphicEditScope,
+  revalidateFlaGraphicNodePathWithParentFallback,
   resolveFlaGraphicExitScopeTransition,
+  resolveFlaGraphicGestureCommit,
+  resolveFlaGraphicGestureOwnership,
   retainValidFlaGraphicEditDrafts,
   resolveFlaGraphicEditTarget,
+  type FlaGraphicEditGestureSession,
 } from './flaGraphicEditScope';
 import { resolveFlaGraphicInternalTimelineContext } from './flaGraphicInternalTimelineScope';
+import {
+  resolveFlaShapeTweenHintDraftPair,
+  withFlaShapeTweenHintDraftPick,
+  type FlaShapeTweenHintDraft,
+  type FlaShapeTweenHintSide,
+} from './flaShapeTweenHintAuthoring';
+import {
+  commitFlaShapeTweenHintDrag,
+  createFlaShapeTweenHintDragSession,
+  flaShapeTweenHintGestureIdentity,
+  type FlaShapeTweenHintDragSession,
+  type FlaShapeTweenHintDragSource,
+} from './flaShapeTweenHintDragSession';
 
 // Keep the editor backing store sharp on Windows 125%/150% scaling without
 // allowing an unbounded DPR to multiply canvas memory.
@@ -169,6 +215,27 @@ const editorDevicePixelRatio =
 const editorCanvasPixelRatio = resolveEditorCanvasPixelRatio(
   editorDevicePixelRatio,
 );
+
+/**
+ * Active direct Shape Tween hint authoring target (#1489): one tween region at
+ * one directly editable endpoint pose. Pure session state; the draft never
+ * enters Project or History until a completed gesture commits one track edit.
+ */
+interface FlaShapeTweenHintAuthoring {
+  readonly targetKey: string;
+  readonly layerId: string;
+  readonly tweenId: string;
+  readonly track: FlaShapeTweenTrack;
+  readonly pose: FlaShapeTweenHintSide;
+  readonly region: FlaEditableShapeRegion;
+  readonly nodePath: readonly string[];
+}
+
+interface FlaShapeTweenHintDraftState {
+  readonly targetKey: string;
+  readonly tweenId: string;
+  readonly draft: FlaShapeTweenHintDraft;
+}
 
 function CanvasEmptyState(): React.JSX.Element {
   return (
@@ -348,7 +415,7 @@ export function CanvasStage({
     );
   const [dropPreview, setDropPreview] =
     useState<CanvasDropPreview | null>(null);
-  const flaGraphicEditScope = useSyncExternalStore(
+  const storedFlaGraphicEditScope = useSyncExternalStore(
     selectionStore.subscribe, selectionStore.getStructuredEditScope,
   );
   const selectedFlaGraphicNodePath = useSyncExternalStore(
@@ -363,13 +430,25 @@ export function CanvasStage({
   const selectedFlaShapeVertex = useSyncExternalStore(
     selectionStore.subscribe, selectionStore.getSelectedFlaShapeVertex,
   );
+  const flaShapeTweenHintEditActive = useSyncExternalStore(
+    selectionStore.subscribe, selectionStore.isFlaShapeTweenHintEditActive,
+  );
+  const [flaShapeTweenHintDraftState, setFlaShapeTweenHintDraftState] =
+    useState<FlaShapeTweenHintDraftState | null>(null);
   const setFlaGraphicEditScope = selectionStore.setStructuredEditScope;
   const setSelectedFlaGraphicNodePath = selectionStore.setSelectedStructuredNodePath;
   const [flaGraphicEditDrafts, setFlaGraphicEditDrafts] = useState<
     Readonly<Record<string, Readonly<Record<string, AffineMatrix2D>>>>
   >({});
+  const flaGraphicGestureSessionRef = useRef<FlaGraphicEditGestureSession | null>(null);
+  const flaGraphicGestureIdRef = useRef(0);
+  const flaShapeTweenHintGestureRef = useRef<FlaShapeTweenHintDragSession | null>(null);
+  const flaShapeTweenHintGestureIdRef = useRef(0);
   const flaGraphicEditParentNodeRef = useRef<Konva.Group | null>(null);
   const flaGraphicEditSelectedNodeRef = useRef<Konva.Group | null>(null);
+  const flaGraphicEditTransformerRef = useRef<Konva.Transformer | null>(null);
+  /** Stable key for the projection's live transform-gesture cancellation state. */
+  const flaGraphicGestureStateKeyRef = useRef<object>({});
   const canvasStageElementRef = useRef<HTMLDivElement>(null);
   const [interactionStatus, setInteractionStatus] = useState(
     '从素材库拖入图片或动画，或点击普通图层进行选择。',
@@ -379,15 +458,16 @@ export function CanvasStage({
     selectionStore.getSelectedLayerId,
   );
   const armDraft = useCharacterArmAssembly();
-  const { setAssembly, readAssemblyParts } = useCharacterArmTool({
+  const { setAssembly, readAssemblyParts, chainId: armChainId } = useCharacterArmTool({
     projectInstanceId, shotId: currentShotId ?? '', layerId: selectedLayerId ?? '',
   });
   const armShot = armDraft && snapshot?.project.shots.find(({ id }) => id === currentShotId);
   const armAssembly = armDraft && armDraft.target.projectInstanceId === projectInstanceId &&
     armDraft.target.shotId === currentShotId && armDraft.target.layerId === selectedLayerId &&
+    armDraft.target.chainId === armChainId &&
     armDraft.revision === snapshot?.revision && armShot &&
     armDraft.timeMs === resolveTimelineFrameTime(timelineUi.currentTimeMs, armShot.durationMs) &&
-    !positionAuthoringSession && !flaGraphicEditScope ? armDraft : undefined;
+    !positionAuthoringSession && !storedFlaGraphicEditScope ? armDraft : undefined;
   useLayoutEffect(() => {
     if (armDraft && !armAssembly) setAssembly?.(current => current === armDraft ? undefined : current);
   }, [armAssembly, armDraft, setAssembly]);
@@ -412,12 +492,15 @@ export function CanvasStage({
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
   const depthPreview = useDepthPreview();
   const propertyPreview = useContext(CanvasPropertyPreviewContext);
+  const layoutPreview = useLayoutPreview();
+  const scenePreview = useScenePreview();
   const layerNodeRefs = useRef(
     new Map<string, React.RefObject<Konva.Group | null>>(),
   );
@@ -437,6 +520,18 @@ export function CanvasStage({
   const [showCameraView, setShowCameraView] = useState(true);
   const [cameraToolShotId, setCameraToolShotId] = useState<string | null>(null);
   const [cameraCurveDraft, setCameraCurveDraft] = useState<ShotCameraCurveDraft | null>(null);
+  // #1490: a direct Bone gesture previews a formal evaluation candidate without
+  // creating a revision, dirty state or History entry. Identity guards below
+  // drop the draft on any context change.
+  const [characterBonePreview, setCharacterBonePreview] = useState<{
+    readonly project: Project;
+    readonly projectInstanceId: number;
+    readonly projectId: string;
+    readonly projectRoot: string;
+    readonly revision: number;
+    readonly shotId: string;
+    readonly layerId: string;
+  } | null>(null);
   const validCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
     projectInstanceId,
     revision: snapshot?.revision,
@@ -465,10 +560,46 @@ export function CanvasStage({
     propertyPreview.instance === projectInstanceId && propertyPreview.revision === snapshot?.revision &&
     propertyPreview.shotId === currentShotId && propertyPreview.layerId === selectedLayerId &&
     propertyPreview.timeMs === timelineUi.currentTimeMs ? propertyPreview.project : null;
+  const activeLayoutPreview = !playbackActive && !armAssembly && layoutPreview &&
+    layoutPreview.projectInstanceId === projectInstanceId &&
+    layoutPreview.projectId === snapshot?.project.id &&
+    layoutPreview.projectRoot === snapshot?.projectRoot &&
+    layoutPreview.revision === snapshot?.revision &&
+    layoutPreview.shotId === currentShotId &&
+    layoutPreview.timeMs === timelineUi.currentTimeMs
+    ? layoutPreview
+    : null;
+  const activeScenePreview = !playbackActive && !armAssembly && scenePreview &&
+    scenePreview.projectInstanceId === projectInstanceId &&
+    scenePreview.projectId === snapshot?.project.id &&
+    scenePreview.projectRoot === snapshot?.projectRoot &&
+    scenePreview.revision === snapshot?.revision
+    ? scenePreview
+    : null;
+  const activeCharacterBonePreview =
+    !playbackActive &&
+    !armAssembly &&
+    characterBonePreview &&
+    projectInstanceId !== null &&
+    snapshot !== null &&
+    characterBonePreview.projectInstanceId === projectInstanceId &&
+    characterBonePreview.projectId === snapshot.project.id &&
+    characterBonePreview.projectRoot === snapshot.projectRoot &&
+    characterBonePreview.revision === snapshot.revision &&
+    characterBonePreview.shotId === currentShotId &&
+    characterBonePreview.layerId === selectedLayerId
+      ? characterBonePreview.project
+      : null;
+  useLayoutEffect(() => {
+    if (characterBonePreview && !activeCharacterBonePreview) {
+      setCharacterBonePreview(null);
+    }
+  }, [activeCharacterBonePreview, characterBonePreview]);
   const effectiveCameraProject =
     activeCameraCurveDraft?.project ??
     activeDepthPreview?.previewProject ??
     activePropertyPreview ??
+    activeLayoutPreview?.previewProject ??
     snapshot?.project ??
     null;
   const effectiveCameraShot =
@@ -503,22 +634,61 @@ export function CanvasStage({
   const activeCurveDraft = !playbackActive && !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
-  const effectivePreviewTimeMs =
-    activeCurveDraft?.timeMs ??
-    activeCameraCurveDraft?.timeMs ??
-    timelineUi.currentTimeMs;
+  const effectivePreviewTimeMs = activeScenePreview
+    ? 0
+    : activeCurveDraft?.timeMs ??
+      activeCameraCurveDraft?.timeMs ??
+      timelineUi.currentTimeMs;
   const effectivePreviewProject =
+    activeScenePreview?.previewProject ??
+    activeLayoutPreview?.previewProject ??
     activeDepthPreview?.previewProject ??
+    activeCharacterBonePreview ??
     activeCameraCurveDraft?.project ??
     activeCurveDraft?.project ??
     activePropertyPreview ??
     snapshot?.project ??
     null;
-  const effectivePreviewShot =
-    effectivePreviewProject?.shots.find(({ id }) => id === currentShotId) ?? shot;
+  const effectivePreviewShot = activeScenePreview
+    ? activeScenePreview.previewProject.shots.find(
+        ({ id }) => id === activeScenePreview.previewShotId,
+      ) ?? shot
+    : effectivePreviewProject?.shots.find(({ id }) => id === currentShotId) ??
+      shot;
+  const effectiveImageSnapshot = useMemo(
+    () =>
+      snapshot && activeScenePreview
+        ? { ...snapshot, project: activeScenePreview.previewProject }
+        : snapshot,
+    [activeScenePreview, snapshot],
+  );
   const editContextKey = snapshot && shot && projectInstanceId !== null
     ? JSON.stringify([projectInstanceId, snapshot.project.id, snapshot.projectRoot, shot.id])
     : null;
+  // The played/exposure cell comes from the shared internal-timeline session.
+  // Searching the internal clock never retargets editing; only the played cell
+  // (and the layer/animation identity) can.
+  const flaGraphicInternalContextLayerId =
+    timelineUi.flaGraphicInternalContext?.layerId;
+  const flaGraphicInternalContextAnimationId =
+    timelineUi.flaGraphicInternalContext?.animationId;
+  const flaGraphicInternalExposureOrdinal =
+    timelineUi.flaGraphicInternalContext?.exposureFrameOrdinal;
+  const flaGraphicExposureSelection = useMemo(
+    () =>
+      flaGraphicExposureSelectionFromContext(
+        timelineUi.flaGraphicInternalContext,
+        selectedLayerId,
+      ),
+    // The internal millisecond clock and authoring toggle are intentionally not
+    // dependencies: they render poses, they do not select another exposure.
+    [
+      flaGraphicInternalContextLayerId,
+      flaGraphicInternalContextAnimationId,
+      flaGraphicInternalExposureOrdinal,
+      selectedLayerId,
+    ],
+  );
   const selectedFlaGraphicTarget = useMemo(
     () => resolveFlaGraphicEditTarget({
       project: snapshot?.project ?? null,
@@ -526,8 +696,16 @@ export function CanvasStage({
       projectInstanceId,
       shot,
       layerId: selectedLayerId,
+      exposure: flaGraphicExposureSelection,
     }),
-    [projectInstanceId, selectedLayerId, shot, snapshot?.project, snapshot?.projectRoot],
+    [
+      flaGraphicExposureSelection,
+      projectInstanceId,
+      selectedLayerId,
+      shot,
+      snapshot?.project,
+      snapshot?.projectRoot,
+    ],
   );
   const validFlaGraphicTargetKeys = useMemo(() => {
     if (!snapshot || !shot) return new Set<string>();
@@ -542,6 +720,30 @@ export function CanvasStage({
       return target ? [target.key] : [];
     }));
   }, [projectInstanceId, shot, snapshot]);
+  /**
+   * Live edit scope (#1507 G2). A Definition-content operation (copy frame,
+   * blank keyframe, exposure extend/shorten) changes the transient `targetKey`
+   * built from the mutable Structure but keeps the stable `sessionKey`. Rebind
+   * the scope synchronously here so the render that follows the operation still
+   * sees an active internal edit; the reconciliation effect below writes the
+   * rebinding back into the one existing selectionStore scope. This does not add
+   * a second state owner.
+   */
+  const flaGraphicEditScope = useMemo(() => {
+    if (!storedFlaGraphicEditScope) return null;
+    if (validFlaGraphicTargetKeys.has(storedFlaGraphicEditScope.targetKey)) {
+      return storedFlaGraphicEditScope;
+    }
+    return recoverFlaGraphicEditScope({
+      scope: storedFlaGraphicEditScope,
+      target: selectedFlaGraphicTarget,
+      validTargetKeys: validFlaGraphicTargetKeys,
+    }).scope;
+  }, [
+    selectedFlaGraphicTarget,
+    storedFlaGraphicEditScope,
+    validFlaGraphicTargetKeys,
+  ]);
   const flaGraphicEditActive = resolveFlaGraphicEditActive({
     cameraViewActive,
     cameraTool,
@@ -566,6 +768,9 @@ export function CanvasStage({
   const flaGraphicEditPath = flaGraphicEditActive
     ? flaGraphicEditScope?.path ?? []
     : [];
+  // Stable value form of the path so effects do not depend on array identity
+  // (#1508 H3).
+  const flaGraphicEditPathKey = flaGraphicNodePathKey(flaGraphicEditPath);
   const selectedFlaGraphicNodePathKey = selectedFlaGraphicNodePath
     ? flaGraphicNodePathKey(selectedFlaGraphicNodePath)
     : null;
@@ -585,6 +790,139 @@ export function CanvasStage({
         },
       )
     : null;
+  /**
+   * Direct Shape Tween hint authoring is available only inside a shared
+   * definition at an authored endpoint pose of the selected region's tween. A
+   * mid-tween internal time resolves to null so an intermediate frame can never
+   * rewrite an endpoint.
+   */
+  const flaShapeTweenHintAuthoring = useMemo<FlaShapeTweenHintAuthoring | null>(() => {
+    if (
+      !flaGraphicEditActive ||
+      flaGraphicEditMode !== 'definition' ||
+      !flaShapeTweenHintEditActive ||
+      !selectedFlaGraphicTarget ||
+      !selectedFlaGraphicNodePath ||
+      selectedFlaGraphicNodePath.length === 0 ||
+      sharedInternalTimeMs === undefined
+    ) {
+      return null;
+    }
+    const structure = selectedFlaGraphicTarget.animation.structure;
+    const tracks = structure?.shapeTweenTracks;
+    if (!structure || !tracks || tracks.length === 0) return null;
+    const timelineTarget = resolveFlaGraphicTimelineTarget(
+      structure,
+      selectedFlaGraphicTarget.frameOrdinal,
+      selectedFlaGraphicNodePath,
+    );
+    if (!timelineTarget?.trackId) return null;
+    const track = selectedFlaGraphicRegionRef
+      ? findFlaShapeTweenTrackForTarget(tracks, {
+          nodeTrackId: timelineTarget.trackId,
+          ownerKind: timelineTarget.ownerKind,
+          ...(timelineTarget.ownerSymbolDefId
+            ? { ownerSymbolDefId: timelineTarget.ownerSymbolDefId }
+            : {}),
+          regionRef: selectedFlaGraphicRegionRef,
+          sourceFrameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+          sourceNodePath: [...selectedFlaGraphicNodePath],
+        })
+      : (() => {
+          const candidates = tracks.filter(
+            (candidate) =>
+              candidate.target.nodeTrackId === timelineTarget.trackId &&
+              candidate.target.ownerKind === timelineTarget.ownerKind &&
+              (candidate.target.ownerSymbolDefId ?? null) ===
+                (timelineTarget.ownerSymbolDefId ?? null),
+          );
+          return candidates.length === 1 ? candidates[0]! : null;
+        })();
+    if (!track) return null;
+    const pose = resolveFlaShapeTweenPoseEdit(track, sharedInternalTimeMs);
+    if (pose === 'interpolated') return null;
+    return {
+      targetKey: selectedFlaGraphicTarget.key,
+      layerId: selectedFlaGraphicTarget.layerId,
+      tweenId: track.tweenId,
+      track,
+      pose,
+      region: track[pose],
+      nodePath: [...selectedFlaGraphicNodePath],
+    };
+  }, [
+    flaGraphicEditActive,
+    flaGraphicEditMode,
+    flaShapeTweenHintEditActive,
+    selectedFlaGraphicNodePath,
+    selectedFlaGraphicRegionRef,
+    selectedFlaGraphicTarget,
+    sharedInternalTimeMs,
+  ]);
+  useEffect(() => {
+    if (!flaShapeTweenHintEditActive) return;
+    if (!flaGraphicEditActive || flaGraphicEditMode !== 'definition') return;
+    const tracks = selectedFlaGraphicTarget?.animation.structure?.shapeTweenTracks;
+    if (tracks && tracks.length > 0) return;
+    // The last tween disappeared (deleted / definition changed): drop the
+    // transient authoring mode instead of resurrecting it for a later tween.
+    selectionStore.setFlaShapeTweenHintEditActive(false);
+  }, [
+    flaGraphicEditActive,
+    flaGraphicEditMode,
+    flaShapeTweenHintEditActive,
+    selectedFlaGraphicTarget,
+  ]);
+  const flaShapeTweenHintDraft =
+    flaShapeTweenHintDraftState &&
+    flaShapeTweenHintAuthoring &&
+    flaShapeTweenHintDraftState.targetKey === flaShapeTweenHintAuthoring.targetKey &&
+    flaShapeTweenHintDraftState.tweenId === flaShapeTweenHintAuthoring.tweenId
+      ? flaShapeTweenHintDraftState.draft
+      : null;
+  useEffect(() => {
+    if (!flaShapeTweenHintDraftState) return;
+    if (
+      flaShapeTweenHintAuthoring &&
+      flaShapeTweenHintDraftState.targetKey === flaShapeTweenHintAuthoring.targetKey &&
+      flaShapeTweenHintDraftState.tweenId === flaShapeTweenHintAuthoring.tweenId
+    ) {
+      return;
+    }
+    // Frame / object / tween switch: drop the uncommitted draft; nothing was
+    // written, so the project stays exactly at its last legal state.
+    setFlaShapeTweenHintDraftState(null);
+  }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
+  /**
+   * The live hint-drag ownership source: tween, endpoint pose, authored frame,
+   * internal Graphic time and stable node identity of the current candidate.
+   * Marker drags pin this at real `dragStart`; a switch restores the marker and
+   * never writes (#1506 F4).
+   */
+  const flaShapeTweenHintDragSource = useMemo<FlaShapeTweenHintDragSource | null>(() => {
+    if (!flaShapeTweenHintAuthoring || sharedInternalTimeMs === undefined) return null;
+    const frameOrdinal =
+      selectedFlaGraphicTarget?.frameOrdinal ??
+      flaShapeTweenHintAuthoring.track.target.sourceFrameOrdinal;
+    return {
+      targetKey: flaShapeTweenHintAuthoring.targetKey,
+      layerId: flaShapeTweenHintAuthoring.layerId,
+      tweenId: flaShapeTweenHintAuthoring.tweenId,
+      pose: flaShapeTweenHintAuthoring.pose,
+      frameOrdinal,
+      internalTimeMs: sharedInternalTimeMs,
+      nodePathKey: flaGraphicNodePathKey(flaShapeTweenHintAuthoring.nodePath),
+    };
+  }, [flaShapeTweenHintAuthoring, selectedFlaGraphicTarget, sharedInternalTimeMs]);
+  const flaShapeTweenHintGestureKey = useMemo(
+    () => flaShapeTweenHintGestureIdentity(flaShapeTweenHintDragSource),
+    [flaShapeTweenHintDragSource],
+  );
+  useEffect(() => {
+    // Leaving the endpoint / switching tween / frame invalidates the gesture
+    // immediately, before a late `dragEnd` from the old marker can arrive.
+    flaShapeTweenHintGestureRef.current = null;
+  }, [flaShapeTweenHintGestureKey]);
   const activeFlaGraphicEditDraftMatrices = selectedFlaGraphicTarget
     ? flaGraphicEditDrafts[selectedFlaGraphicTarget.key] ?? {}
     : {};
@@ -627,62 +965,179 @@ export function CanvasStage({
     setSelectedFlaGraphicNodePath(null);
     setFlaGraphicEditDrafts({});
   }, [editContextKey]);
+  /**
+   * Single scope/context reconciliation (#1507 G2). The live `flaGraphicEditScope`
+   * above already re-keyed a Definition-content change to the stable session, so
+   * this effect only writes that rebinding into the existing selectionStore
+   * scope (or ends a real project/shot/instance/Definition switch). It runs
+   * before the internal-timeline context effect, so a legal in-flight internal
+   * edit is never observed as "ended" and its internal time is never dropped.
+   */
   useEffect(() => {
-    if (flaGraphicEditScope && !validFlaGraphicTargetKeys.has(flaGraphicEditScope.targetKey)) {
-      if (
-        flaGraphicEditScope.editMode === 'definition' &&
-        selectedFlaGraphicTarget &&
-        flaGraphicEditScope.sessionKey === selectedFlaGraphicTarget.sessionKey
-      ) {
-        const scopeStillValid =
-          flaGraphicEditScope.path.length === 0 ||
-          Boolean(
-            getFlaGraphicNodeAtPath(
-              selectedFlaGraphicTarget.frame,
-              flaGraphicEditScope.path,
-              selectedFlaGraphicTarget.animation.structure,
-            ),
-          );
-        if (scopeStillValid) {
-          setFlaGraphicEditScope({
-            ...flaGraphicEditScope,
-            targetKey: selectedFlaGraphicTarget.key,
-          });
-          setFlaGraphicEditDrafts((current) =>
-            retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
-          );
-          return;
-        }
-      }
+    if (!storedFlaGraphicEditScope) {
+      setFlaGraphicEditDrafts((current) =>
+        retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
+      );
+      return;
+    }
+    const sessionContinues = Boolean(
+      selectedFlaGraphicTarget &&
+        (storedFlaGraphicEditScope.targetKey === selectedFlaGraphicTarget.key ||
+          storedFlaGraphicEditScope.sessionKey ===
+            selectedFlaGraphicTarget.sessionKey),
+    );
+    if (!sessionContinues) {
+      // A real project / shot / instance / Definition / layer switch ends the
+      // session; only the transient draft of the old target is dropped.
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(
+          current,
+          storedFlaGraphicEditScope.targetKey,
+        ),
+      );
       setFlaGraphicEditScope(null);
       setSelectedFlaGraphicNodePath(null);
+      return;
+    }
+    if (flaGraphicEditScope && flaGraphicEditScope !== storedFlaGraphicEditScope) {
+      setFlaGraphicEditScope(flaGraphicEditScope);
     }
     setFlaGraphicEditDrafts((current) =>
       retainValidFlaGraphicEditDrafts(current, validFlaGraphicTargetKeys),
     );
-  }, [flaGraphicEditScope, selectedFlaGraphicTarget, validFlaGraphicTargetKeys]);
+  }, [
+    flaGraphicEditScope,
+    selectedFlaGraphicTarget,
+    setFlaGraphicEditScope,
+    setSelectedFlaGraphicNodePath,
+    storedFlaGraphicEditScope,
+    validFlaGraphicTargetKeys,
+  ]);
+  // Switching the played/exposure cell changes the authoritative authored frame
+  // (or its exposure segment). Re-validate the scope and selected node by their
+  // persisted identity/path, drop in-flight gesture drafts, and reject a late
+  // pointer-up that still belongs to the previous frame.
+  const flaGraphicTargetKey = selectedFlaGraphicTarget?.key ?? null;
+  const flaGraphicAuthoredFrameOrdinal = selectedFlaGraphicTarget?.frameOrdinal ?? null;
+  const flaGraphicExposureFrameOrdinal = selectedFlaGraphicTarget?.exposureFrameOrdinal ?? null;
   useEffect(() => {
-    if (flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget?.key) return;
-    if (
-      flaGraphicEditScope?.editMode === 'definition' &&
-      selectedFlaGraphicTarget &&
-      flaGraphicEditScope.sessionKey === selectedFlaGraphicTarget.sessionKey
-    ) {
-      return;
+    flaGraphicGestureSessionRef.current = null;
+    if (!selectedFlaGraphicTarget) return;
+    setFlaGraphicEditDrafts((current) =>
+      clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+    );
+    const structure = selectedFlaGraphicTarget.animation.structure;
+    const shapeOverrides = {
+      shared: selectedFlaGraphicTarget.animation.flaGraphicSharedShapeOverrides,
+      instance:
+        flaGraphicEditMode === 'definition'
+          ? undefined
+          : selectedFlaGraphicTarget.layer.flaGraphicInstanceShapeOverrides,
+    };
+    const currentScope = selectionStore.getStructuredEditScope();
+    if (currentScope) {
+      // Keep the persisted scope path when it still resolves; only a node that
+      // no longer exists in the new authored frame falls back to its nearest
+      // valid parent (the root for a lost first segment).
+      const revalidatedPath =
+        revalidateFlaGraphicNodePathWithParentFallback(
+          selectedFlaGraphicTarget.frame,
+          currentScope.path,
+          structure,
+        ).path ?? [];
+      const nextScope = {
+        ...currentScope,
+        targetKey: selectedFlaGraphicTarget.key,
+        frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+        path: revalidatedPath,
+      };
+      const unchanged =
+        currentScope.targetKey === nextScope.targetKey &&
+        currentScope.frameOrdinal === nextScope.frameOrdinal &&
+        JSON.stringify(currentScope.path) === JSON.stringify(nextScope.path);
+      if (!unchanged) selectionStore.setStructuredEditScope(nextScope);
     }
-    if (flaGraphicEditScope) {
-      setFlaGraphicEditDrafts((current) =>
-        clearFlaGraphicEditTargetDrafts(current, flaGraphicEditScope.targetKey),
-      );
+    const currentSelection = selectionStore.getSelectedStructuredNodePath();
+    if (currentSelection) {
+      const revalidatedSelection = revalidateFlaGraphicNodePathWithParentFallback(
+        selectedFlaGraphicTarget.frame,
+        currentSelection,
+        structure,
+        shapeOverrides,
+      ).path;
+      if (
+        !revalidatedSelection ||
+        JSON.stringify(revalidatedSelection) !== JSON.stringify(currentSelection)
+      ) {
+        setSelectedFlaGraphicNodePath(revalidatedSelection);
+      }
     }
-    if (flaGraphicEditScope) setFlaGraphicEditScope(null);
-    if (selectedFlaGraphicNodePath) setSelectedFlaGraphicNodePath(null);
-  }, [flaGraphicEditScope, selectedFlaGraphicNodePath, selectedFlaGraphicTarget]);
+    // Only the frame identity (played cell or authored frame) retargets here.
+  }, [
+    flaGraphicAuthoredFrameOrdinal,
+    flaGraphicExposureFrameOrdinal,
+    flaGraphicEditMode,
+    flaGraphicTargetKey,
+    selectedFlaGraphicTarget,
+  ]);
+  /**
+   * The live gesture ownership axes that a transform gesture pins at
+   * `dragStart`/`transformStart` and the commit must still match: edit mode,
+   * internal Graphic time, and the Project snapshot identity. A frame, scope,
+   * internal-time or snapshot change invalidates the gesture instead of
+   * retargeting its late preview/commit (#1506 F2).
+   */
+  const currentFlaGraphicGestureState = useCallback(
+    () => ({
+      editMode: flaGraphicEditMode,
+      internalTimeMs: sharedInternalTimeMs ?? null,
+      snapshotKey: String(editorProjectStore.getSnapshot()?.revision ?? 0),
+    }),
+    [flaGraphicEditMode, sharedInternalTimeMs],
+  );
+  const beginFlaGraphicChildTransformGesture = useCallback((
+    nodePath: readonly string[],
+  ): number | null => {
+    if (!selectedFlaGraphicTarget) return null;
+    // Pin the authoritative target/frame/node/mode/internal time/snapshot at
+    // the real gesture start. Previews never create ownership afterwards, so a
+    // late preview from an already-cancelled gesture cannot reclaim it.
+    flaGraphicGestureIdRef.current += 1;
+    const gestureId = flaGraphicGestureIdRef.current;
+    flaGraphicGestureSessionRef.current = createFlaGraphicEditGestureSession(
+      selectedFlaGraphicTarget,
+      nodePath,
+      currentFlaGraphicGestureState(),
+      gestureId,
+    );
+    setFlaGraphicEditDrafts((current) =>
+      clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+    );
+    return gestureId;
+  }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
   const updateFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
+    gestureId?: number,
   ) => {
     if (!selectedFlaGraphicTarget) return;
+    const ownership = resolveFlaGraphicGestureOwnership({
+      session: flaGraphicGestureSessionRef.current,
+      target: selectedFlaGraphicTarget,
+      nodePath,
+      state: currentFlaGraphicGestureState(),
+      ...(gestureId === undefined ? {} : { gestureId }),
+    });
+    // No pinned session -> a cancelled/never-started gesture: drop the preview
+    // instead of silently claiming the current target.
+    if (ownership === 'ignore') return;
+    if (ownership === 'cancel') {
+      flaGraphicGestureSessionRef.current = null;
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+      return;
+    }
     setFlaGraphicEditDrafts((current) =>
       recordFlaGraphicEditDraft(
         current,
@@ -691,7 +1146,119 @@ export function CanvasStage({
         matrix,
       ),
     );
+  }, [currentFlaGraphicGestureState, selectedFlaGraphicTarget]);
+  /**
+   * Cancellation owned by the Canvas (#1507 G4). The projection calls this at
+   * the real start of its cancel path (native `pointercancel`/`touchcancel`, a
+   * live context switch, or unmount). Ownership is cleared FIRST: the
+   * subsequent `stopTransform()`/`stopDrag()` synchronously fire
+   * `transformend`/`dragend`, and those late ends must never commit. Only then
+   * is the attached Transformer stopped; the projection stops the node drag and
+   * restores the authored matrix immediately after this call returns.
+   */
+  const cancelFlaGraphicChildTransformGesture = useCallback((
+    _path: readonly string[],
+    gestureId?: number,
+  ) => {
+    const session = flaGraphicGestureSessionRef.current;
+    if (!session) return;
+    if (!isFlaGraphicGestureEventOwner(session, gestureId)) return;
+    flaGraphicGestureSessionRef.current = null;
+    if (selectedFlaGraphicTarget) {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+    }
+    try {
+      flaGraphicEditTransformerRef.current?.stopTransform();
+    } catch {
+      // A detached transformer has nothing left to stop.
+    }
   }, [selectedFlaGraphicTarget]);
+  /**
+   * Live axes a transform gesture pinned at start plus the transient target key.
+   * When any of them changes the real Konva drag/transform is stopped before a
+   * late move/end can be mistaken for the new context.
+   */
+  const flaGraphicTransformGestureIdentity = useMemo(
+    () =>
+      selectedFlaGraphicTarget
+        ? JSON.stringify([
+            selectedFlaGraphicTarget.key,
+            selectedFlaGraphicTarget.frameOrdinal,
+            flaGraphicEditMode,
+            // Leaving edit or relocating the nested scope keeps the target
+            // key/frame/mode/internal time/revision above unchanged, yet a
+            // gesture pinned in the old edit window is already invalid and must
+            // run the same full cancel chain (#1508 H3).
+            flaGraphicEditActive,
+            // The serialized key keeps the dependency stable: `flaGraphicEditPath`
+            // is `[]` while edit is inactive, so depending on the array itself
+            // would re-run the cancel effect on every render.
+            flaGraphicEditPathKey,
+            sharedInternalTimeMs ?? null,
+            snapshot?.revision ?? 0,
+          ])
+        : null,
+    [
+      flaGraphicEditActive,
+      flaGraphicEditMode,
+      flaGraphicEditPathKey,
+      selectedFlaGraphicTarget,
+      sharedInternalTimeMs,
+      snapshot?.revision,
+    ],
+  );
+  useEffect(() => {
+    // A live gesture only exists for one pinned context. On any change: clear
+    // Canvas ownership FIRST (#1507 G4), then stop the real Konva gesture and
+    // restore the authored matrix. The synchronous dragend/transformend fired
+    // by the stop can therefore never commit.
+    const session = flaGraphicGestureSessionRef.current;
+    if (session) {
+      flaGraphicGestureSessionRef.current = null;
+      if (selectedFlaGraphicTarget) {
+        setFlaGraphicEditDrafts((current) =>
+          clearFlaGraphicEditTargetDrafts(
+            current,
+            selectedFlaGraphicTarget.key,
+          ),
+        );
+      }
+    }
+    abortFlaStructureNodeTransformGesture(
+      flaGraphicGestureStateKeyRef.current,
+      () => {
+        flaGraphicEditTransformerRef.current?.stopTransform();
+      },
+    );
+    flaGraphicGestureSessionRef.current = null;
+    setFlaGraphicEditDrafts((current) => {
+      const retained = retainValidFlaGraphicEditDrafts(
+        current,
+        validFlaGraphicTargetKeys,
+      );
+      return selectedFlaGraphicTarget
+        ? clearFlaGraphicEditTargetDrafts(
+            retained,
+            selectedFlaGraphicTarget.key,
+          )
+        : retained;
+    });
+  }, [
+    flaGraphicTransformGestureIdentity,
+    selectedFlaGraphicTarget,
+    validFlaGraphicTargetKeys,
+  ]);
+  useEffect(
+    () => () => {
+      // Unmount: remove any live native cancel listeners without committing.
+      disposeFlaStructureNodeTransformGesture(
+        flaGraphicGestureStateKeyRef.current,
+      );
+    },
+    [],
+  );
   useEffect(() => {
     // Playback only suspends the interactive internal-timeline view: the
     // resolved context keeps its internal time / authoring state while the
@@ -719,15 +1286,49 @@ export function CanvasStage({
   const commitFlaGraphicChildTransform = useCallback((
     nodePath: readonly string[],
     matrix: AffineMatrix2D,
+    gestureId?: number,
   ) => {
     if (!selectedFlaGraphicTarget) return;
+    const pinnedSession = flaGraphicGestureSessionRef.current;
+    // A late end from an older/cancelled gesture never touches the current
+    // session or its transient preview; the current gesture still owns it.
+    if (!isFlaGraphicGestureEventOwner(pinnedSession, gestureId)) return;
+    const decision = resolveFlaGraphicGestureCommit({
+      session: pinnedSession,
+      target: selectedFlaGraphicTarget,
+      nodePath,
+      state: currentFlaGraphicGestureState(),
+    });
+    const gestureSession = pinnedSession;
+    flaGraphicGestureSessionRef.current = null;
+    // A cancelled gesture or a late pointer-up after a frame/scope/internal-time
+    // switch must not write into the new authoritative target. Revert the
+    // transient preview and write nothing (no revision/dirty/History change).
+    if (decision.status === 'missing-session') {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+      return;
+    }
+    if (decision.status === 'stale') {
+      setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
+      );
+      setInteractionStatus('帧或作用域已切换，本次操作未写入。');
+      return;
+    }
+    const commitTarget = decision.target;
+    // Write with the axes pinned at gesture start, never with whatever the
+    // canvas happens to show at pointer-up time.
+    const gestureMode = gestureSession?.editMode ?? flaGraphicEditMode;
+    const gestureInternalTimeMs = gestureSession?.internalTimeMs ?? null;
     try {
-      if (flaGraphicEditScope?.editMode === 'definition') {
-        if (sharedTimelineAuthoringActive) {
-          const internalTime = sharedInternalTimeMs ?? 0;
+      if (gestureMode === 'definition') {
+        if (gestureInternalTimeMs !== null) {
+          const internalTime = gestureInternalTimeMs;
           const authoringState = resolveFlaGraphicInternalAuthoringState({
-            structure: selectedFlaGraphicTarget.animation.structure,
-            frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
+            structure: commitTarget.animation.structure,
+            frameOrdinal: commitTarget.frameOrdinal,
             nodePath,
             internalTimeMs: internalTime,
             timelineAuthoringActive: true,
@@ -735,30 +1336,34 @@ export function CanvasStage({
           if (!authoringState.canEditTransform) {
             setInteractionStatus(
               authoringState.reason === 'trs-unsafe-readonly'
-                ? '当前节点包含倾斜变换，内部时间轴暂不支持编辑。'
-                : '当前时间点没有关键帧，请先添加关键帧后再编辑。',
+                ? '当前节点变换含退化或无法无损分解的分量，内部时间轴暂不支持编辑。'
+                : authoringState.reason === 'affine-unsafe-readonly'
+                  ? '相邻关键帧缩放方向相反，补间会经过退化帧，暂不支持编辑。'
+                  : authoringState.reason === 'identity-readonly'
+                    ? '当前节点无稳定身份，请先在元件内部时间轴建立节点关联。'
+                    : '当前时间点没有关键帧，请先添加关键帧后再编辑。',
             );
             return;
           }
           layerStore.updateFlaGraphicTimelineKeyframeTransform(
-            selectedFlaGraphicTarget.layerId,
-            selectedFlaGraphicTarget.frameOrdinal,
+            commitTarget.layerId,
+            commitTarget.frameOrdinal,
             nodePath,
             internalTime,
             matrix,
           );
         } else {
           layerStore.updateFlaGraphicSharedDefinitionTransform(
-            selectedFlaGraphicTarget.layerId,
-            selectedFlaGraphicTarget.frameOrdinal,
+            commitTarget.layerId,
+            commitTarget.frameOrdinal,
             nodePath,
             matrix,
           );
         }
       } else {
         layerStore.updateFlaGraphicInstanceTransform(
-          selectedFlaGraphicTarget.layerId,
-          selectedFlaGraphicTarget.frameOrdinal,
+          commitTarget.layerId,
+          commitTarget.frameOrdinal,
           nodePath,
           matrix,
         );
@@ -777,13 +1382,13 @@ export function CanvasStage({
       );
     }
   }, [
-    flaGraphicEditScope?.editMode,
+    currentFlaGraphicGestureState,
+    flaGraphicEditMode,
     selectedFlaGraphicTarget,
-    sharedInternalTimeMs,
-    sharedTimelineAuthoringActive,
   ]);
   const exitOrPopFlaGraphicScope = useCallback(() => {
     if (!selectedFlaGraphicTarget || !flaGraphicEditActive || !flaGraphicEditScope) return;
+    flaGraphicGestureSessionRef.current = null;
     setFlaGraphicEditDrafts((current) =>
       clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
     );
@@ -811,6 +1416,7 @@ export function CanvasStage({
   }, [flaGraphicEditActive, flaGraphicEditScope, selectedFlaGraphicTarget]);
   const enterFlaGraphicScope = useCallback((path: readonly string[]) => {
     if (!selectedFlaGraphicTarget || !flaGraphicEditActive) return;
+    flaGraphicGestureSessionRef.current = null;
     setFlaGraphicEditScope({
       targetKey: selectedFlaGraphicTarget.key,
       sessionKey: flaGraphicEditScope?.sessionKey ?? selectedFlaGraphicTarget.sessionKey,
@@ -860,8 +1466,24 @@ export function CanvasStage({
     if (event.key !== 'Escape' || !flaGraphicEditActive) return;
     event.preventDefault();
     event.stopPropagation();
+    // Cancel the uncommitted hint draft first, then leave hint mode; exiting the
+    // definition scope only happens once there is nothing transient left.
+    if (flaShapeTweenHintDraftState) {
+      setFlaShapeTweenHintDraftState(null);
+      setInteractionStatus('已取消提示点草稿。');
+      return;
+    }
+    if (flaShapeTweenHintEditActive) {
+      selectionStore.setFlaShapeTweenHintEditActive(false);
+      return;
+    }
     exitOrPopFlaGraphicScope();
-  }, [exitOrPopFlaGraphicScope, flaGraphicEditActive]);
+  }, [
+    exitOrPopFlaGraphicScope,
+    flaGraphicEditActive,
+    flaShapeTweenHintDraftState,
+    flaShapeTweenHintEditActive,
+  ]);
   const activeOpacityPreview =
     !playbackActive && !armAssembly && opacityPreview &&
     snapshot &&
@@ -910,7 +1532,12 @@ export function CanvasStage({
     }
     return [...assets.values()];
   }, [previousTemporalVisuals, structuredEditAssets]);
-  const imageState = useCanvasImages(snapshot, shot, retainedAssets, effectivePreviewTimeMs);
+  const imageState = useCanvasImages(
+    effectiveImageSnapshot,
+    activeScenePreview ? effectivePreviewShot : shot,
+    retainedAssets,
+    effectivePreviewTimeMs,
+  );
   const handleMoveFlaShapeVertex = useCallback((
     nodePath: readonly string[],
     regionRef: string,
@@ -947,6 +1574,7 @@ export function CanvasStage({
         x,
         y,
         svgText,
+        ...(sharedInternalTimeMs !== undefined ? { internalTimeMs: sharedInternalTimeMs } : {}),
       });
     } catch (error) {
       setInteractionStatus(
@@ -954,6 +1582,109 @@ export function CanvasStage({
       );
     }
   }, [flaGraphicEditScope?.editMode, imageState.svgTexts, selectedFlaGraphicTarget]);
+  /**
+   * One completed canvas gesture = one formal write. A draft that only has one
+   * side stays in renderer session state; the pair commits through the existing
+   * single hint service, which validates crossing / out-of-range pairs before
+   * touching the Project.
+   */
+  const handlePickFlaShapeTweenHint = useCallback((
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+  ) => {
+    const authoring = flaShapeTweenHintAuthoring;
+    if (!authoring) return;
+    const currentDraft =
+      flaShapeTweenHintDraftState &&
+      flaShapeTweenHintDraftState.targetKey === authoring.targetKey &&
+      flaShapeTweenHintDraftState.tweenId === authoring.tweenId
+        ? flaShapeTweenHintDraftState.draft
+        : null;
+    const nextDraft = withFlaShapeTweenHintDraftPick(currentDraft, pose, location);
+    const pair = resolveFlaShapeTweenHintDraftPair(nextDraft);
+    if (!pair) {
+      setFlaShapeTweenHintDraftState({
+        targetKey: authoring.targetKey,
+        tweenId: authoring.tweenId,
+        draft: nextDraft,
+      });
+      setInteractionStatus('提示点已选一端，请切到补间另一端点再点选对应顶点。');
+      return;
+    }
+    try {
+      layerStore.addFlaGraphicShapeTweenHint({
+        layerId: authoring.layerId,
+        tweenId: authoring.tweenId,
+        from: pair.from,
+        to: pair.to,
+      });
+      setFlaShapeTweenHintDraftState(null);
+      setInteractionStatus('提示点已添加。');
+    } catch (error) {
+      // Keep the draft and the last legal persisted track: an invalid pair must
+      // never replace the previously valid hint set.
+      setInteractionStatus(
+        error instanceof Error ? error.message : '提示点添加失败。',
+      );
+    }
+  }, [flaShapeTweenHintAuthoring, flaShapeTweenHintDraftState]);
+
+  /**
+   * Shape Tween hint marker drag (#1506 F4): the real `dragStart` owns the
+   * gesture, a real cancel drops it, and only the still-current gesture may
+   * commit one formal track edit. A late end from a cancelled/older gesture
+   * writes nothing and keeps the previously valid track.
+   */
+  const handleStartFlaShapeTweenHintGesture = useCallback((
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+  ): number | null => {
+    const source = flaShapeTweenHintDragSource;
+    if (!source || source.pose !== pose) return null;
+    flaShapeTweenHintGestureIdRef.current += 1;
+    const session = createFlaShapeTweenHintDragSession({
+      gestureId: flaShapeTweenHintGestureIdRef.current,
+      source,
+      hintId,
+    });
+    flaShapeTweenHintGestureRef.current = session;
+    return session?.gestureId ?? null;
+  }, [flaShapeTweenHintDragSource]);
+  const handleCancelFlaShapeTweenHintGesture = useCallback((gestureId?: number): void => {
+    const session = flaShapeTweenHintGestureRef.current;
+    if (!session) return;
+    if (gestureId !== undefined && session.gestureId !== gestureId) return;
+    flaShapeTweenHintGestureRef.current = null;
+  }, []);
+  const handleMoveFlaShapeTweenHint = useCallback((
+    hintId: string,
+    pose: FlaShapeTweenHintSide,
+    location: FlaShapeTweenHintLocation,
+    gestureId?: number,
+  ): boolean => {
+    const outcome = commitFlaShapeTweenHintDrag({
+      session: flaShapeTweenHintGestureRef.current,
+      source: flaShapeTweenHintDragSource,
+      hintId,
+      pose,
+      location,
+      ...(gestureId === undefined ? {} : { gestureId }),
+    });
+    if (outcome.status === 'stale') {
+      flaShapeTweenHintGestureRef.current = null;
+      setInteractionStatus('提示点或作者帧已切换，本次移动未写入。');
+      return false;
+    }
+    flaShapeTweenHintGestureRef.current = null;
+    if (outcome.status === 'failed') {
+      setInteractionStatus(
+        outcome.error instanceof Error ? outcome.error.message : '提示点移动失败。',
+      );
+      return false;
+    }
+    setInteractionStatus('提示点已移动。');
+    return true;
+  }, [flaShapeTweenHintDragSource]);
   useLayoutEffect(() => {
     if (!readAssemblyParts || !snapshot || !shot || positionAuthoringSession || flaGraphicEditScope) return;
     readAssemblyParts.current = (sourceSnapshot, address) => {
@@ -1022,6 +1753,25 @@ export function CanvasStage({
     );
   }, [continuityMode, temporalCanvasModel, temporalContextKey]);
   const stageModel = temporalCanvasModel?.stageModel ?? null;
+  // #1479 G2: a pin drag is bound to this frame's authoring time, normalised
+  // with the same rule the Layer service applies on commit.
+  const pinWarpEditingTimeMs = shot
+    ? resolvePinWarpAuthoringTimeMs(timelineUi.currentTimeMs, shot.durationMs)
+    : null;
+  // Author-level coverage masks are resolved once per frame; the same geometry
+  // clips every target Layer and mirrors Preview/Export (#1454).
+  const coverageMaskClips = useMemo<CoverageMaskClipMap>(() => {
+    if (!stageModel) {
+      return { clips: new Map(), unresolvedMaskLayerIds: new Set<string>(), emptyMaskLayerIds: new Set<string>(), issues: [] };
+    }
+    const imageSizes = new Map<string, { width: number; height: number }>();
+    for (const [assetId, asset] of projectImageDimensions) {
+      if (typeof asset.width === 'number' && typeof asset.height === 'number') {
+        imageSizes.set(assetId, { width: asset.width, height: asset.height });
+      }
+    }
+    return buildCoverageMaskClips(stageModel, displayCamera, imageSizes);
+  }, [displayCamera, projectImageDimensions, stageModel]);
   const armVisualStatus = armAssembly && temporalCanvasModel?.visualStatusByLayer.get(armAssembly.target.layerId);
   // Continuity may display the previous pose while this frame's art loads.
   const waitingForArmVisual = armVisualStatus === 'previous-complete' || armVisualStatus === 'pending';
@@ -1092,7 +1842,7 @@ export function CanvasStage({
     stageLayer: NonNullable<typeof stageModel>['layers'][number],
   ): boolean => {
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    if (cameraTool || pickingParent || stageLayer.evaluated.parentSpaceUnavailable) return false;
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || cameraTool || pickingParent || stageLayer.evaluated.parentSpaceUnavailable) return false;
     const current = editorProjectStore.getSnapshot();
     if (!snapshot || !shot || !current || current.revision !== snapshot.revision ||
       editorProjectStore.getProjectInstanceId() !== projectInstanceId || shotStore.getCurrentShotId() !== shot.id ||
@@ -1138,7 +1888,7 @@ export function CanvasStage({
   const directEditingEnabledForStageLayer = (
     stageLayer: NonNullable<typeof stageModel>['layers'][number],
   ): boolean => {
-    if (stageLayer.evaluated.parentSpaceUnavailable) return false;
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || stageLayer.evaluated.parentSpaceUnavailable) return false;
     if (stageLayer.layer.source.kind !== 'animation' && !isSupportedLayerMotionLayer(snapshot?.project, shot, stageLayer.layer)) {
       if (!cameraViewActive) return directEditingEnabled;
       return timelineUi.currentTimeMs === 0 && !stageLayer.layer.locked &&
@@ -1290,6 +2040,24 @@ export function CanvasStage({
     stageModel?.layers.find(
       ({ layer }) => layer.id === selectedLayerId,
     ) ?? null;
+  const selectedArmLayerSource = selectedStageLayer?.layer.source;
+  const selectedBoneCharacter =
+    snapshot && selectedArmLayerSource?.kind === 'character'
+      ? snapshot.project.characters.find(
+          (candidate) => candidate.id === selectedArmLayerSource.characterId,
+        )
+      : undefined;
+  const editableBoneCharacter =
+    selectedBoneCharacter?.mode === 'adaptive-parts'
+      ? selectedBoneCharacter
+      : undefined;
+  let selectedArmChain: CharacterArmChainEntry | undefined;
+  if (snapshot && selectedArmLayerSource?.kind === 'character') {
+    const character = snapshot.project.characters.find(({ id }) => id === selectedArmLayerSource.characterId);
+    if (character?.mode === 'adaptive-parts') {
+      selectedArmChain = resolveCharacterArmChains(character).find(({ id }) => id === armChainId);
+    }
+  }
   const selectedLayerProjection = selectedStageLayer
     ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
     : null;
@@ -1298,7 +2066,7 @@ export function CanvasStage({
     !flaGraphicEditActive && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
   const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
   const motionCanvasForLayer = (motionLayer: Layer, view: CharacterView | null): CharacterMotionCanvas | undefined => {
-    if (!snapshot || !shot || !view?.nodes.some(isCharacterNodeMotionEditable) || positionAuthoringSession) {
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || !snapshot || !shot || !view?.nodes.some(isCharacterNodeMotionEditable) || positionAuthoringSession) {
       return undefined;
     }
     const selectedOnLayer = selectedLayerId === motionLayer.id;
@@ -1351,11 +2119,27 @@ export function CanvasStage({
         const clip = createCharacterPartAnimationClip(snapshot.project, shot.id, motionLayer.id);
         const basis = clip.targetBases.find((b) => b.target.partId === targetId)!;
         if (!basis) return { x: 0, y: 0 };
-        const matrix = composeAnimatedCharacterPartTransform(
+        const values = evaluateAnimationClipAtTime(clip, timelineUi.currentTimeMs);
+        const characterId = motionLayer.source.kind === 'character' ? motionLayer.source.characterId : undefined;
+        const character = characterId
+          ? snapshot.project.characters.find((candidate) => candidate.id === characterId)
+          : undefined;
+        // Bone-bound Parts rotate around the final (post-FK) pivot.
+        const boneDelta = character?.mode === 'adaptive-parts' && (character.bones?.length ?? 0) > 0
+          ? characterBonePartDeltas({
+              character,
+              values,
+              layerId: motionLayer.id,
+              fixedCharacterCenter: clip.fixedCharacterCenter,
+              protectedPartIds: characterBoneProtectedPartIds(character),
+            }).get(targetId)
+          : undefined;
+        const posed = composeAnimatedCharacterPartTransform(
           basis,
           clip.fixedCharacterCenter,
-          evaluateAnimationClipAtTime(clip, timelineUi.currentTimeMs),
+          values,
         );
+        const matrix = boneDelta ? multiplyAffineMatrices(boneDelta, posed) : posed;
         return {
           x: matrix.a * basis.pivot.x + matrix.c * basis.pivot.y + matrix.tx,
           y: matrix.b * basis.pivot.x + matrix.d * basis.pivot.y + matrix.ty,
@@ -1452,7 +2236,8 @@ export function CanvasStage({
   const structuredTransformerVisible = Boolean(
     flaGraphicEditActive &&
       selectedStructuredNodeCanTransform &&
-      !flaShapeVertexEditActive,
+      !flaShapeVertexEditActive &&
+      !flaShapeTweenHintEditActive,
   );
   const layerTransformerVisible = !characterNodeSelected && !flaGraphicEditActive && isTransformerOverlayVisible({
     selected: Boolean(
@@ -1466,14 +2251,79 @@ export function CanvasStage({
       ? isStageLayerVisualReady(selectedStageLayer)
       : false,
   });
-  const transformerVisible = !armAssembly && !activeCurveMotion && (structuredTransformerVisible || layerTransformerVisible);
+  const transformerVisible = !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
   const selectionGeometryTarget = !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
+    !playbackActive && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
     !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
-  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, snapshot?.revision, timelineUi.currentTimeMs, cameraTool, cameraViewActive, pickingParent, armAssembly !== null]);
+  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
   const selectionGeometry = useCanvasSelectionGeometry(selectionGeometryTarget,
     selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
+  // #1490: direct Bone posing is an editor-only overlay; it never enters the
+  // Stage render model, Preview/Export, effects caches or the output path.
+  const characterBonePoseVisible = Boolean(
+    !playbackActive &&
+    snapshot &&
+      shot &&
+      selectedLayerId &&
+      selectedBoneId &&
+      editableBoneCharacter &&
+      selectedStageLayer &&
+      selectedStageLayer.layer.source.kind === 'character' &&
+      !selectedStageLayer.layer.locked &&
+      !armAssembly &&
+      !cameraTool &&
+      !pickingParent &&
+      !activeScenePreview &&
+      !activeLayoutPreview &&
+      !activeDepthPreview &&
+      !activeCameraCurveDraft &&
+      !activeCurveDraft &&
+      !activeEffects &&
+      !activeCurveMotion &&
+      !flaGraphicEditActive &&
+      (editableBoneCharacter.bones?.length ?? 0) > 0 &&
+      (!selectedStageLayer.layer.animationClip ||
+        Boolean(selectedStageLayer.evaluated.characterBonePose?.length)),
+  );
+  const setCharacterBonePreviewProject = (project: Project | null): void => {
+    if (
+      !project ||
+      projectInstanceId === null ||
+      !snapshot ||
+      !shot ||
+      !selectedLayerId
+    ) {
+      setCharacterBonePreview(null);
+      return;
+    }
+    setCharacterBonePreview({
+      project,
+      projectInstanceId,
+      projectId: snapshot.project.id,
+      projectRoot: snapshot.projectRoot,
+      revision: snapshot.revision,
+      shotId: shot.id,
+      layerId: selectedLayerId,
+    });
+  };
+  // A preview must never outlive the overlay that owns it (for example when
+  // the selection or the active tool changes mid-gesture).
+  useLayoutEffect(() => {
+    if (!characterBonePoseVisible && characterBonePreview) {
+      setCharacterBonePreview(null);
+    }
+  }, [characterBonePoseVisible, characterBonePreview]);
+  const selectBoneForPose = (boneId: string): void => {
+    try {
+      selectionStore.selectBone(boneId);
+    } catch (error) {
+      setInteractionStatus(
+        error instanceof Error ? error.message : '无法选择骨骼。',
+      );
+    }
+  };
   const backgroundSelected =
     Boolean(backgroundLayer && selectedLayerId === backgroundLayer.render.id);
   const backgroundListening =
@@ -1560,7 +2410,30 @@ export function CanvasStage({
           </>
         ) : null}
         viewportChrome={(
-          showToolbar || shot || selectedFlaGraphicTarget ? (
+          <>
+            {activeScenePreview ? (
+              <div
+                className="canvas-scene-preview-badge"
+                data-testid="canvas-scene-preview-badge"
+                style={{
+                  position: 'absolute',
+                  top: 12,
+                  left: 12,
+                  zIndex: 12,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  background: 'rgba(18, 22, 30, 0.84)',
+                  color: '#f5f7fa',
+                  fontSize: 12,
+                  lineHeight: 1.4,
+                  pointerEvents: 'none',
+                }}
+              >
+                自动布景只读预览 · {activeScenePreview.previewShotName}（
+                {activeScenePreview.shotIndex + 1}/{activeScenePreview.shotCount}）
+              </div>
+            ) : null}
+            {showToolbar || shot || selectedFlaGraphicTarget ? (
             <CanvasToolbar
               parentControl={canPickParent && shot && selectedLayerId ? (
                 <button type="button" data-ui-button data-ui-variant="secondary" data-canvas-interactive-chrome="true"
@@ -1618,7 +2491,8 @@ export function CanvasStage({
               transform={toolbarTransform}
               onControlBoundsChange={setFixedControls}
             />
-          ) : null
+          ) : null}
+          </>
         )}
       >
         {(transform) => (
@@ -1650,8 +2524,34 @@ export function CanvasStage({
               data-current-time-ms={timelineUi.currentTimeMs}
               data-active-subtitle-id={activeCue?.id ?? ''}
               data-temporal-inspection={String(temporalInspection)}
-              data-direct-canvas-editing={String(directEditingEnabled)}
+              data-direct-canvas-editing={String(directEditingEnabled && !activeScenePreview)}
+              data-scene-preview-active={String(Boolean(activeScenePreview))}
+              data-scene-preview-shot-id={activeScenePreview?.previewShotId ?? ''}
               data-layer-json={JSON.stringify(shot?.layers ?? [])}
+              data-coverage-mask-layer-ids={JSON.stringify(
+                (stageModel?.layers ?? [])
+                  .filter((stageLayer) => stageLayer.evaluated.coverageMask?.role === 'mask-layer')
+                  .map((stageLayer) => stageLayer.layer.id),
+              )}
+              data-coverage-mask-target-json={JSON.stringify(
+                [...coverageMaskClips.clips].map(([targetLayerId, clip]) => ({
+                  targetLayerId,
+                  maskLayerId: clip.maskLayerId,
+                })),
+              )}
+              data-pin-warp-layer-ids={JSON.stringify(
+                (stageModel?.layers ?? [])
+                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'valid')
+                  .map((stageLayer) => stageLayer.layer.id),
+              )}
+              data-pin-warp-invalid-layer-ids={JSON.stringify(
+                (stageModel?.layers ?? [])
+                  .filter((stageLayer) => stageLayer.evaluated.pinWarp?.status === 'invalid')
+                  .map((stageLayer) => stageLayer.layer.id),
+              )}
+              data-coverage-mask-unresolved-layer-ids={JSON.stringify([
+                ...coverageMaskClips.unresolvedMaskLayerIds,
+              ])}
               data-evaluated-layer-json={JSON.stringify(
                 temporalCanvasModel?.evaluatedShot.layers ?? [],
               )}
@@ -1716,16 +2616,91 @@ export function CanvasStage({
                     onTap={() => { if (!armAssembly) selectionStore.clear(); }}
                     width={PROJECT_WIDTH}
                   />
-                  <Group listening={!cameraTool}>
+                  <Group listening={!cameraTool && !activeScenePreview}>
                   {stageModel
                     ? [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated)).map((stageLayer) => {
                         const { layer, render, visual } = stageLayer;
                         const projection = resolveLayerCameraTransform(stageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT);
                         if (!projection) return null;
+                        const coverageClip = coverageMaskClips.clips.get(layer.id) ?? null;
+                        const maskLayerEditing =
+                          stageLayer.evaluated.coverageMask?.role === 'mask-layer';
                         const characterView = snapshot && !positionAuthoringSession && !render.isBackground
                           ? resolveCharacterView(snapshot.project, layer, visual)
                           : null;
                         const image = imageForStageLayer(stageLayer);
+                        // #1460: one shared decision + evaluated mesh for the
+                        // bitmap pin-warp path, matching Stage/Preview/Export.
+                        // #1471 R1: authoring uses the mesh directly (the pin
+                        // handles must stay visible) while `resolvePinWarpDrawPlan`
+                        // routes a strict rest mesh to the plain bitmap path.
+                        const pinWarpMesh = resolvePinWarpMesh(
+                          stageLayer.evaluated,
+                          visual,
+                          { isBackground: render.isBackground },
+                        );
+                        const evaluatedPinWarp = stageLayer.evaluated.pinWarp;
+                        const pinWarp: SelectableLayerPinWarp | null =
+                          pinWarpMesh &&
+                          layer.pinWarp &&
+                          evaluatedPinWarp?.status === 'valid'
+                            ? {
+                                mesh: layer.pinWarp.mesh,
+                                restPins: layer.pinWarp.restPins,
+                                pins: evaluatedPinWarp.pins,
+                                rect: pinWarpMesh.rect,
+                                committed: pinWarpMesh,
+                              }
+                            : null;
+                        const pinWarpEditing: SelectableLayerPinWarpEditing | null =
+                          pinWarp && selectedLayerId === layer.id &&
+                          !displayCamera && !cameraTool && !pickingParent &&
+                          shot && pinWarpEditingTimeMs !== null
+                            ? {
+                                enabled:
+                                  !playbackActive &&
+                                  !activeLayoutPreview &&
+                                  !selectedBoneId &&
+                                  !layer.locked &&
+                                  !activeScenePreview &&
+                                  !render.isBackground &&
+                                  !armAssembly,
+                                pinRadius: Math.max(
+                                  6,
+                                  Math.min(
+                                    48,
+                                    16 /
+                                      Math.max(
+                                        0.1,
+                                        transform.scale *
+                                          Math.abs(stageLayer.render.scaleX),
+                                      ),
+                                  ),
+                                ),
+                                shotId: shot.id,
+                                timeMs: pinWarpEditingTimeMs,
+                                // One owned gesture = at most one write: the
+                                // session descriptor captured at drag start must
+                                // still match the live shot/layer/frame (#1479 G2).
+                                onCommitPin: (pinIndex, point, session) => {
+                                  const outcome = commitPinWarpEditorSession({
+                                    session,
+                                    pinIndex,
+                                    point,
+                                  });
+                                  if (outcome.status === 'stale') return;
+                                  if (outcome.status === 'failed') {
+                                    setInteractionStatus(
+                                      outcome.error instanceof Error
+                                        ? outcome.error.message
+                                        : '无法记录控制点姿态。',
+                                    );
+                                    return;
+                                  }
+                                  setInteractionStatus('控制点姿态已记录。');
+                                },
+                              }
+                            : null;
                         const editProjection =
                           flaGraphicEditActive &&
                           flaGraphicEditScope &&
@@ -1762,13 +2737,23 @@ export function CanvasStage({
                                 onSelectRegion: selectionStore.setSelectedStructuredNodeSelection,
                                 onSelectVertex: selectionStore.setSelectedFlaShapeVertex,
                                 onMoveVertex: handleMoveFlaShapeVertex,
+                                shapeTweenHintEdit: flaShapeTweenHintAuthoring,
+                                shapeTweenHintDraft: flaShapeTweenHintDraft,
+                                shapeTweenHintGestureIdentity: flaShapeTweenHintGestureKey,
+                                onPickShapeTweenHint: handlePickFlaShapeTweenHint,
+                                onStartShapeTweenHintGesture: handleStartFlaShapeTweenHintGesture,
+                                onCancelShapeTweenHintGesture: handleCancelFlaShapeTweenHintGesture,
+                                onMoveShapeTweenHint: handleMoveFlaShapeTweenHint,
                                 onEnter: enterFlaGraphicScope,
+                                onTransformStart: beginFlaGraphicChildTransformGesture,
                                 onTransformPreview: updateFlaGraphicChildTransform,
                                 onCommitTransform: commitFlaGraphicChildTransform,
+                                onCancelTransform: cancelFlaGraphicChildTransformGesture,
+                                gestureStateKey: flaGraphicGestureStateKeyRef.current,
                                 onError: setInteractionStatus,
                               }
                             : undefined;
-                        return (
+                        const content = (
                           <StageLayerSpace key={render.id} space={stageLayer.evaluated.parentSpace} projection={displayCamera ? projection : undefined}>
                           <InteractiveSelectableLayer
                             characterMotion={displayCamera || cameraTool || pickingParent ? undefined : motionCanvasForLayer(layer, characterView)}
@@ -2022,6 +3007,8 @@ export function CanvasStage({
                                  : null
                              }
                             effects={activeEffects?.layerId === layer.id ? activeEffects.effects : layer.visualEffects}
+                            pinWarp={pinWarp}
+                            pinWarpEditing={pinWarpEditing}
                             selected={selectedLayerId === layer.id}
                             visualSourceKeys={
                               temporalCanvasModel?.visualSourceKeysByLayer.get(
@@ -2031,6 +3018,20 @@ export function CanvasStage({
                             visual={visual}
                           />
                           </StageLayerSpace>
+                        );
+                        if (maskLayerEditing) {
+                          // The mask Layer is authoring-only output, but stays
+                          // selectable/editable on the Canvas as a dimmed aid.
+                          return (
+                            <Group key={render.id} opacity={0.35}>
+                              {content}
+                            </Group>
+                          );
+                        }
+                        return (
+                          <CoverageMaskClipGroup clip={coverageClip} key={render.id}>
+                            {content}
+                          </CoverageMaskClipGroup>
                         );
                       })
                     : null}
@@ -2051,7 +3052,7 @@ export function CanvasStage({
                         (displayCamera && selectedLayerProjection ? Math.abs(selectedLayerProjection.scaleX) : 1)} />
                     </StageLayerSpace>
                   ) : null}
-                  {!cameraTool && !pickingParent && transformerVisible && selectedStageLayer && selectedLayerProjection ? (
+                  {!activeScenePreview && !cameraTool && !pickingParent && transformerVisible && selectedStageLayer && selectedLayerProjection ? (
                     selectedStageLayer.evaluated.parentSpace && !structuredTransformerVisible ? (
                       <StageLayerSpace space={selectedStageLayer.evaluated.parentSpace} projection={displayCamera ? selectedLayerProjection : undefined}>
                         <ParentLayerTransformer
@@ -2088,6 +3089,9 @@ export function CanvasStage({
                       nodeRef={structuredTransformerVisible
                         ? flaGraphicEditSelectedNodeRef
                         : getLayerNodeRef(selectedStageLayer.layer.id)}
+                      transformerRef={structuredTransformerVisible
+                        ? flaGraphicEditTransformerRef
+                        : undefined}
                       scale={structuredTransformerVisible
                         ? selectedStructuredNodeScales?.scaleX ?? selectedStageLayer.render.scaleX
                         : selectedStageLayer.render.scaleX}
@@ -2117,9 +3121,30 @@ export function CanvasStage({
               </Stage>
               {armAssembly && !waitingForArmVisual && !armVisualUnavailable ? <CharacterArmAssemblyOverlay assembly={armAssembly} scale={transform.scale}
                 update={next => setAssembly?.(current => current === armAssembly ? next : current)} /> : null}
-              {snapshot && shot && selectedLayerId && !armAssembly && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
-                key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, timelineUi.currentTimeMs, snapshot.revision])}
+              {characterBonePoseVisible && snapshot && shot && selectedStageLayer && editableBoneCharacter && selectedBoneId ? (
+                <CharacterBonePoseOverlay
+                  key={JSON.stringify([projectInstanceId, shot.id, selectedStageLayer.layer.id])}
+                  camera={displayCamera}
+                  character={editableBoneCharacter}
+                  disabled={selectedStageLayer.layer.locked}
+                  evaluated={selectedStageLayer.evaluated}
+                  layer={selectedStageLayer.layer}
+                  scale={transform.scale}
+                  selectedBoneId={selectedBoneId}
+                  shot={shot}
+                  snapshot={snapshot}
+                  timeMs={resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs)}
+                  onError={setInteractionStatus}
+                  onPreviewProject={setCharacterBonePreviewProject}
+                  onSelectBone={selectBoneForPose}
+                  onStatus={setInteractionStatus}
+                />
+              ) : null}
+              {snapshot && shot && selectedLayerId && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
+                key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, armChainId, timelineUi.currentTimeMs, snapshot.revision])}
                 snapshot={snapshot}
+                chainId={armChainId}
+                tipLabel={characterArmChainLabels(selectedArmChain?.kind).handle}
                 address={{ shotId: shot.id, layerId: selectedLayerId,
                   timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs) }}
               /> : null}

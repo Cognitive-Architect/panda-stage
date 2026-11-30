@@ -19,6 +19,7 @@ import {
   GitBranch,
   Link2,
   Lock,
+  Scan,
   Unlink2,
 } from 'lucide-react';
 import { evaluateAnimationTrackAtTime, findLayerMotionGraphic, resolveLayerDepthSource, validBatchLayerParentTargets } from '../../../domain';
@@ -389,7 +390,7 @@ export function ShotLayerListPanel({
               depthLabel = Number(depth.toFixed(2));
             }
             return <div key={layer.id} className="workbench-layer-row"
-              data-layer-id={layer.id} data-layer-kind={type} data-selected={row.isSelected} data-hidden={row.isHidden}
+              data-layer-id={layer.id} data-layer-kind={type} data-selected={row.isSelected} data-hidden={row.isHidden} data-selected-chain={row.inSelectedChain}
               data-testid={"layer-list-row-" + layer.id} title={row.tooltip}
               onContextMenu={event => { event.preventDefault(); setMenuLayerId(layer.id); }}
               onDragOver={event => {
@@ -423,6 +424,7 @@ export function ShotLayerListPanel({
                 <DecorativeIcon icon={icon} size={14} /> <span>{layer.name}</span>
               </button>}
               {parentChainVisible && <span className="workbench-layer-depth" title={row.activeParentName || "无父级"}>{depthLabel}</span>}
+              {layer.maskTargets !== undefined ? <Scan size={12} aria-label="遮罩图层" /> : null}
               {row.isDynamicBinding && <Clock size={12} aria-label="动态交接" />}
               {row.parentMissing && <AlertTriangle size={12} aria-label="父级缺失" />}
               <IconButton variant="secondary" aria-label={row.isHidden ? "显示图层" : "隐藏图层"} title={row.isHidden ? "显示图层" : "隐藏图层"}

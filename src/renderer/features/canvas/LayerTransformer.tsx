@@ -1,5 +1,5 @@
 import { readCanvasControlColor } from './canvasControlColors';
-import { useLayoutEffect, useRef } from 'react';
+import { useCallback, useLayoutEffect, useRef } from 'react';
 import Konva from 'konva';
 import { Transformer } from 'react-konva';
 import {
@@ -80,6 +80,12 @@ export interface LayerTransformerProps {
   scale: number;
   scaleY?: number;
   viewportScale?: number;
+  /**
+   * Optional owner-provided handle (#1507 G4). The Canvas needs the live
+   * transformer to stop a real transform gesture when its pinned context is
+   * invalidated, before the late `transformend` can commit.
+   */
+  transformerRef?: React.RefObject<Konva.Transformer | null>;
 }
 
 export function LayerTransformer({
@@ -90,11 +96,16 @@ export function LayerTransformer({
   scale,
   scaleY = scale,
   viewportScale = 1,
+  transformerRef,
 }: LayerTransformerProps): React.JSX.Element | null {
-  const transformerRef = useRef<Konva.Transformer>(null);
+  const localTransformerRef = useRef<Konva.Transformer>(null);
+  const attachTransformer = useCallback((node: Konva.Transformer | null): void => {
+    localTransformerRef.current = node;
+    if (transformerRef) transformerRef.current = node;
+  }, [transformerRef]);
 
   useLayoutEffect(() => {
-    const transformer = transformerRef.current;
+    const transformer = localTransformerRef.current;
     const node = nodeRef.current;
     if (!transformer) return;
     transformer.nodes(selected && !locked && node ? [node] : []);
@@ -127,7 +138,7 @@ export function LayerTransformer({
       ignoreStroke
       keepRatio
       name="layer-transformer"
-      ref={transformerRef}
+      ref={attachTransformer}
       rotateAnchorOffset={22 * pixel}
       rotateEnabled
     />

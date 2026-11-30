@@ -7,7 +7,9 @@ import {
 import { ShotThumbnail } from './ShotThumbnailView';
 import {
   Copy,
+  FilePlus2,
   Layers3,
+  LayoutTemplate,
   MessageSquareText,
   Music2,
   Trash2,
@@ -40,8 +42,11 @@ export interface ShotEditorProps {
   projectRoot?: string;
   shot: Shot | null;
   onDuplicate: () => void;
+  onDuplicateStructure?: (includeNonDialogueAudio?: boolean) => void;
   onRemove: () => void;
   onRename: (name: string) => void;
+  onSaveTemplate?: () => void;
+  onCreateFromTemplate?: () => void;
   onSetDuration: (durationMs: number) => void;
 }
 
@@ -52,8 +57,11 @@ export function ShotEditor({
   projectRoot,
   shot,
   onDuplicate,
+  onDuplicateStructure,
   onRemove,
   onRename,
+  onSaveTemplate,
+  onCreateFromTemplate,
   onSetDuration,
 }: ShotEditorProps): React.JSX.Element {
   const [name, setName] = useState(shot?.name ?? '');
@@ -124,6 +132,56 @@ export function ShotEditor({
             <Copy aria-hidden="true" className="ui-icon" focusable="false" size={18} />
             <span>复制镜头</span>
           </button>
+          {onDuplicateStructure ? (
+            <>
+              <button
+                className="shot-duplicate-button"
+                data-testid="shot-duplicate-structure-button"
+                disabled={disabled}
+                onClick={() => onDuplicateStructure(false)}
+                type="button"
+              >
+                <Layers3 aria-hidden="true" className="ui-icon" focusable="false" size={18} />
+                <span>仅复制布景与动作</span>
+              </button>
+              {shot.audioClips.some((clip) => clip.role !== 'dialogue') ? (
+                <button
+                  className="shot-duplicate-button"
+                  data-testid="shot-duplicate-structure-with-audio-button"
+                  disabled={disabled}
+                  onClick={() => onDuplicateStructure(true)}
+                  type="button"
+                >
+                  <Music2 aria-hidden="true" className="ui-icon" focusable="false" size={18} />
+                  <span>复制结构并保留 BGM/音效</span>
+                </button>
+              ) : null}
+            </>
+          ) : null}
+          {onSaveTemplate ? (
+            <button
+              className="shot-duplicate-button"
+              data-testid="shot-save-template-button"
+              disabled={disabled}
+              onClick={onSaveTemplate}
+              type="button"
+            >
+              <LayoutTemplate aria-hidden="true" className="ui-icon" focusable="false" size={18} />
+              <span>存为模板</span>
+            </button>
+          ) : null}
+          {onCreateFromTemplate ? (
+            <button
+              className="shot-duplicate-button"
+              data-testid="shot-create-from-template-button"
+              disabled={disabled}
+              onClick={onCreateFromTemplate}
+              type="button"
+            >
+              <FilePlus2 aria-hidden="true" className="ui-icon" focusable="false" size={18} />
+              <span>从模板新建</span>
+            </button>
+          ) : null}
           <button
             className="shot-delete-button"
             disabled={disabled}
