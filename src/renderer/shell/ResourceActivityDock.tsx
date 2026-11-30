@@ -64,7 +64,7 @@ export type ResourceActivity = 'shots' | 'assets' | 'characters';
 export type ResourceActivityPresentation = 'default' | 'landscape';
 
 export interface ResourceCommands {
-  importAssets(kind: 'files' | 'fla'): void;
+  importAssets(kind: 'files' | 'fla' | 'project'): void;
 }
 
 export interface ResourceActivityDockProps {
@@ -641,6 +641,9 @@ export function ResourceActivityDock({
             </button>
             <button type="button" aria-label="导入 FLA" title="导入 FLA" data-testid="resource-asset-import-fla" onClick={() => startImport('fla')}>
               <DecorativeIcon icon={FileArchive} size={15} />
+            </button>
+            <button type="button" aria-label="从其他工程导入" title="从其他工程导入" data-testid="resource-asset-import-project" onClick={() => startImport('project')}>
+              <DecorativeIcon icon={FolderInput} size={15} />
             </button>
           </div>
         ) : !collapseLandscapeCharacterDetailHeader ? (

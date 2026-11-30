@@ -30,7 +30,7 @@ interface WorkbenchCommandBarProps {
   onClose(): void;
   onProjectCenter(): void;
   onFolder(): void;
-  onImport(kind: 'files' | 'fla'): void;
+  onImport(kind: 'files' | 'fla' | 'project'): void;
   onPreview(): void;
   playbackStatus?: 'idle' | 'preparing' | 'playing';
   playbackAvailable?: boolean;
@@ -131,6 +131,7 @@ export function WorkbenchCommandBar({
         <Menu.Separator />
         <Menu.Item disabled={navigationDisabled} onSelect={() => onImport('files')}>导入素材…</Menu.Item>
         <Menu.Item disabled={navigationDisabled} onSelect={() => onImport('fla')}>导入 FLA / XFL…</Menu.Item>
+        <Menu.Item disabled={navigationDisabled} onSelect={() => onImport('project')} data-testid="quick-action-import-project">从其他工程导入…</Menu.Item>
         <Menu.Separator />
         <Menu.Item disabled={settingsDisabled} onSelect={onExportSettings} data-testid="quick-action-export-settings">导出设置… <kbd>Ctrl+M</kbd></Menu.Item>
         <Menu.Item disabled={navigationDisabled} onSelect={onProjectCenter} data-testid="quick-action-home" data-task4-core="project-center">项目中心</Menu.Item>
