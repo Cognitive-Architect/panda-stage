@@ -337,6 +337,21 @@ export function resolveCharacterActionInstanceEdit(
 /**
  * Prefers an explicitly threaded editing context while still validating it
  * against the current project data and event ownership.
+ *
+ * Event resolution is segment-exact:
+ * - An explicit `actionEdit.eventId` wins and is the only event consulted. It
+ *   must be a `character-action` event on this layer that is active at
+ *   `timeMs`; a stale, foreign, inactive or unknown id resolves to `undefined`
+ *   and never falls back to another segment.
+ * - Without an event id, an explicit `actionEdit.actionId` selects the first
+ *   active event on this layer (timeline order) that references that copy; no
+ *   matching active event also resolves to `undefined`.
+ * - With no explicit edit context the historical compatible default is kept:
+ *   the first active `character-action` event on this layer in
+ *   `shot.timelineEvents` order.
+ *
+ * After resolution the action must still be an instance copy owned by this
+ * layer, and the requested source time / mapping validation is unchanged.
  */
 export function resolveCharacterActionInstanceEditForInput(
   project: Project,
@@ -355,13 +370,19 @@ export function resolveCharacterActionInstanceEditForInput(
     (candidate) => candidate.id === characterId,
   );
   if (character?.mode !== 'adaptive-parts') return undefined;
-  const event = shot.timelineEvents.find(
+  const activeEvents = shot.timelineEvents.filter(
     (candidate): candidate is CharacterActionEvent =>
       candidate.type === 'character-action' &&
       candidate.layerId === layer.id &&
       candidate.startMs <= input.timeMs &&
       input.timeMs < candidate.endMs,
   );
+  const actionEdit = input.actionEdit;
+  const event = actionEdit?.eventId !== undefined
+    ? activeEvents.find((candidate) => candidate.id === actionEdit.eventId)
+    : actionEdit?.actionId !== undefined
+      ? activeEvents.find((candidate) => candidate.actionId === actionEdit.actionId)
+      : activeEvents[0];
   if (!event) return undefined;
   const action = character.actions?.find((candidate) => candidate.id === event.actionId);
   if (!isCharacterActionInstanceCopyForLayer(action, layer.id)) return undefined;

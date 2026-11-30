@@ -3,6 +3,7 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  applyCharacterActionEventSourceMapping,
   evaluateShotAtTime,
   mixCharacterActionValues,
   resolveLayerVisualParts,
@@ -306,5 +307,185 @@ describe('character action NLA mix (#1522)', () => {
     expect(actionEvent(moved, EVENT_SHAKE)).toMatchObject({
       startMs: 200, endMs: 900, priority: 2, blendMode: 'additive',
     });
+  });
+});
+
+describe('character action NLA blend clearing (#1528 R04)', () => {
+  it('removes null-cleared optional properties and preserves every other field', () => {
+    const rig = nlaRig();
+    let project = upsertCharacterActionEvent(rig.project, IDS.shot, rig.layerId, {
+      actionId: ACTION_WALK, startMs: 0, endMs: 1000,
+    }, () => EVENT_WALK);
+    project = applyCharacterActionEventSourceMapping(project, {
+      shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_WALK,
+    }, { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2, loop: true });
+    const seeded = setCharacterActionEventBlend(project, IDS.shot, rig.layerId, EVENT_WALK, {
+      weight: 0.5,
+      blendMode: 'additive',
+      priority: 3,
+      mask: { partIds: [rig.walkPartId], properties: ['transform.rotationDeg'] },
+      fadeInMs: 100,
+      fadeOutMs: 100,
+      reverse: true,
+    });
+    const before = actionEvent(seeded, EVENT_WALK);
+    expect(before).toMatchObject({
+      weight: 0.5,
+      blendMode: 'additive',
+      priority: 3,
+      mask: { partIds: [rig.walkPartId], properties: ['transform.rotationDeg'] },
+      fadeInMs: 100,
+      fadeOutMs: 100,
+      reverse: true,
+      sourceStartMs: 0,
+      sourceEndMs: 1000,
+      playbackRate: 2,
+      loop: true,
+    });
+
+    const cleared = setCharacterActionEventBlend(seeded, IDS.shot, rig.layerId, EVENT_WALK, {
+      mask: null,
+      fadeInMs: null,
+      fadeOutMs: null,
+      reverse: null,
+    });
+    const after = actionEvent(cleared, EVENT_WALK);
+    // The properties are actually removed, not persisted as present-with-undefined.
+    expect(after).not.toHaveProperty('mask');
+    expect(after).not.toHaveProperty('fadeInMs');
+    expect(after).not.toHaveProperty('fadeOutMs');
+    expect(after).not.toHaveProperty('reverse');
+    // Untouched blend fields and the source window / reference stay identical.
+    const retainedKeys = (Object.keys(before) as (keyof CharacterActionEvent)[])
+      .filter((key) => key !== 'mask' && key !== 'fadeInMs' && key !== 'fadeOutMs' && key !== 'reverse')
+      .sort();
+    expect(Object.keys(after).sort()).toEqual(retainedKeys);
+    expect(after).toMatchObject({
+      weight: 0.5,
+      blendMode: 'additive',
+      priority: 3,
+      sourceStartMs: 0,
+      sourceEndMs: 1000,
+      playbackRate: 2,
+      loop: true,
+      id: EVENT_WALK,
+      layerId: rig.layerId,
+      actionId: ACTION_WALK,
+      startMs: 0,
+      endMs: 1000,
+    });
+    // Undefined input means "keep the persisted value", not "clear it".
+    const preserved = setCharacterActionEventBlend(cleared, IDS.shot, rig.layerId, EVENT_WALK, {
+      mask: undefined,
+      fadeInMs: undefined,
+      fadeOutMs: undefined,
+      reverse: undefined,
+    });
+    expect(preserved).toBe(cleared);
+    expect(actionEvent(preserved, EVENT_WALK)).toEqual(after);
+    // A null clear for an already-absent property is a no-op too, never a write.
+    expect(setCharacterActionEventBlend(cleared, IDS.shot, rig.layerId, EVENT_WALK, {
+      mask: null,
+      fadeInMs: null,
+      fadeOutMs: null,
+      reverse: null,
+    })).toBe(cleared);
+    // `null` removes the three purely numeric / enum blend fields too.
+    const bare = actionEvent(setCharacterActionEventBlend(cleared, IDS.shot, rig.layerId, EVENT_WALK, {
+      weight: null,
+      blendMode: null,
+      priority: null,
+    }), EVENT_WALK);
+    for (const key of ['weight', 'blendMode', 'priority', 'mask', 'fadeInMs', 'fadeOutMs', 'reverse'] as const) {
+      expect(bare).not.toHaveProperty(key);
+    }
+    expect(bare).toMatchObject({
+      sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2, loop: true,
+      id: EVENT_WALK, layerId: rig.layerId, actionId: ACTION_WALK, startMs: 0, endMs: 1000,
+    });
+    // Re-setting the cleared fields produces exactly the first authored state.
+    const reset = setCharacterActionEventBlend(cleared, IDS.shot, rig.layerId, EVENT_WALK, {
+      mask: { partIds: [rig.walkPartId], properties: ['transform.rotationDeg'] },
+      fadeInMs: 100,
+      fadeOutMs: 100,
+      reverse: true,
+    });
+    expect(actionEvent(reset, EVENT_WALK)).toEqual(before);
+    // Save / reopen keeps the cleared state absent from the persisted JSON.
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(cleared)));
+    expect(actionEvent(reopened, EVENT_WALK)).toEqual(after);
+    expect(actionEvent(reopened, EVENT_WALK)).not.toHaveProperty('mask');
+  });
+
+  it('restores the no-parameter evaluation after clearing mask, fades and reverse', () => {
+    const rig = nlaRig();
+    let project = upsertCharacterActionEvent(rig.project, IDS.shot, rig.layerId, {
+      actionId: ACTION_WALK, startMs: 0, endMs: 1000,
+    }, () => EVENT_WALK);
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      actionId: ACTION_WAVE, startMs: 0, endMs: 1000, priority: 1,
+      mask: { partIds: [rig.walkPartId] },
+    }, () => EVENT_WAVE);
+    const rotate = (candidate: Project, timeMs: number) =>
+      partRotation(candidate, rig.layerId, rig.wavePartId, timeMs);
+    // The mask excludes the wave Part while the segment overlaps the walk Part.
+    expect(rotate(project, 500)).toBeCloseTo(0, 6);
+    const timed = setCharacterActionEventBlend(project, IDS.shot, rig.layerId, EVENT_WAVE, {
+      fadeInMs: 500,
+      fadeOutMs: 500,
+      reverse: true,
+    });
+    // Fades and reverse do not apply to a masked-out channel yet.
+    expect(rotate(timed, 250)).toBeCloseTo(0, 6);
+    const unmasked = setCharacterActionEventBlend(timed, IDS.shot, rig.layerId, EVENT_WAVE, {
+      mask: null,
+    });
+    // Reverse at 250ms shows source 750ms (67.5) scaled by the 0.5 fade.
+    expect(rotate(unmasked, 250)).toBeCloseTo(33.75, 6);
+    const forward = setCharacterActionEventBlend(unmasked, IDS.shot, rig.layerId, EVENT_WAVE, {
+      fadeInMs: null,
+      fadeOutMs: null,
+    });
+    expect(rotate(forward, 250)).toBeCloseTo(67.5, 6);
+    const plain = setCharacterActionEventBlend(forward, IDS.shot, rig.layerId, EVENT_WAVE, {
+      reverse: null,
+    });
+    // Back to the plain forward segment: 90 * (250 / 1000).
+    expect(rotate(plain, 250)).toBeCloseTo(22.5, 6);
+    expect(actionEvent(plain, EVENT_WAVE)).not.toHaveProperty('mask');
+    expect(actionEvent(plain, EVENT_WAVE)).not.toHaveProperty('fadeInMs');
+    expect(actionEvent(plain, EVENT_WAVE)).not.toHaveProperty('fadeOutMs');
+    expect(actionEvent(plain, EVENT_WAVE)).not.toHaveProperty('reverse');
+    expect(actionEvent(plain, EVENT_WAVE)).toMatchObject({ priority: 1, startMs: 0, endMs: 1000 });
+    // Re-authoring the same parameters behaves exactly like the first time.
+    const reauthored = setCharacterActionEventBlend(plain, IDS.shot, rig.layerId, EVENT_WAVE, {
+      mask: { partIds: [rig.walkPartId] },
+      fadeInMs: 500,
+      fadeOutMs: 500,
+      reverse: true,
+    });
+    expect(actionEvent(reauthored, EVENT_WAVE)).toEqual(actionEvent(timed, EVENT_WAVE));
+    expect(rotate(reauthored, 250)).toBeCloseTo(0, 6);
+  });
+
+  it('rejects clearing a mask that creates an ambiguous same-priority overlap without a partial write', () => {
+    const rig = nlaRig();
+    let project = upsertCharacterActionEvent(rig.project, IDS.shot, rig.layerId, {
+      actionId: ACTION_WALK, startMs: 0, endMs: 1000,
+    }, () => EVENT_WALK);
+    // Shake tracks the walking Part but starts masked to a disjoint Part, so the
+    // same-priority overlap is legal until the mask is removed.
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      actionId: ACTION_SHAKE, startMs: 0, endMs: 1000,
+      mask: { partIds: [rig.wavePartId] },
+    }, () => EVENT_SHAKE);
+    const before = JSON.stringify(project);
+    expect(actionEvent(project, EVENT_SHAKE)).toMatchObject({ mask: { partIds: [rig.wavePartId] } });
+    expect(() => setCharacterActionEventBlend(project, IDS.shot, rig.layerId, EVENT_SHAKE, {
+      mask: null,
+    })).toThrow(/优先级/);
+    // The rejected edit wrote nothing: the input project and its event are intact.
+    expect(JSON.stringify(project)).toBe(before);
+    expect(actionEvent(project, EVENT_SHAKE)).toMatchObject({ mask: { partIds: [rig.wavePartId] } });
   });
 });

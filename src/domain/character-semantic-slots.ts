@@ -66,32 +66,30 @@ function sideSuffix(side: Side): '' | '.L' | '.R' {
   return side === 'L' ? '.L' : side === 'R' ? '.R' : '';
 }
 
+type PairedSlotBase = 'upperArm' | 'lowerArm' | 'hand' | 'upperLeg' | 'lowerLeg' | 'foot';
+
+/**
+ * Paired limb slots only exist with a side in the schema (`upperArm.L`/`.R`, …),
+ * so a name without a left/right marker maps to no slot at all instead of an
+ * out-of-vocabulary `upperArm`. Only `accessory` has a legitimate side-less
+ * variant.
+ */
 function slotFromName(normalized: string): CharacterSemanticSlot | null {
   if (!normalized) return null;
   const side = sideOf(normalized);
+  const paired = (base: PairedSlotBase): CharacterSemanticSlot | null =>
+    side ? (`${base}.${side}` as CharacterSemanticSlot) : null;
   const containsAny = (...needles: string[]) => needles.some((needle) => normalized.includes(needle));
   if (containsAny('head', '头')) return 'head';
   if (containsAny('neck', '脖子', '颈')) return 'neck';
   if (containsAny('hip', 'pelvis', 'waist', '胯', '腰')) return 'hips';
   if (containsAny('torso', 'body', 'chest', 'spine', '躯干', '身体', '胸')) return 'torso';
-  if (containsAny('upper arm', 'upperarm', 'shoulder', '大臂', '上臂', '肩')) {
-    return `upperArm${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
-  if (containsAny('lower arm', 'lowerarm', 'forearm', 'elbow', '小臂', '前臂', '肘')) {
-    return `lowerArm${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
-  if (containsAny('hand', 'wrist', 'palm', '手', '腕')) {
-    return `hand${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
-  if (containsAny('upper leg', 'upperleg', 'thigh', '大腿')) {
-    return `upperLeg${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
-  if (containsAny('lower leg', 'lowerleg', 'shin', 'calf', '小腿')) {
-    return `lowerLeg${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
-  if (containsAny('foot', 'feet', 'ankle', '脚')) {
-    return `foot${sideSuffix(side)}` as CharacterSemanticSlot;
-  }
+  if (containsAny('upper arm', 'upperarm', 'shoulder', '大臂', '上臂', '肩')) return paired('upperArm');
+  if (containsAny('lower arm', 'lowerarm', 'forearm', 'elbow', '小臂', '前臂', '肘')) return paired('lowerArm');
+  if (containsAny('hand', 'wrist', 'palm', '手', '腕')) return paired('hand');
+  if (containsAny('upper leg', 'upperleg', 'thigh', '大腿')) return paired('upperLeg');
+  if (containsAny('lower leg', 'lowerleg', 'shin', 'calf', '小腿')) return paired('lowerLeg');
+  if (containsAny('foot', 'feet', 'ankle', '脚')) return paired('foot');
   if (containsAny('accessory', 'prop', '附件', '配件')) {
     return `accessory${sideSuffix(side)}` as CharacterSemanticSlot;
   }
@@ -106,13 +104,34 @@ export function mirrorSemanticSlot(slot: CharacterSemanticSlot): CharacterSemant
 }
 
 /**
- * Resolve every Part that maps to a semantic slot. Precedence is Bone name
+ * Restrict slot inference to a subset of Parts, for example only the visible,
+ * non-protected Parts a retarget may actually use.
+ */
+export interface CharacterSemanticSlotScope {
+  readonly partIds?: ReadonlySet<string>;
+}
+
+/** A slot inferred by more than one Part; the author must confirm the pairing. */
+export interface CharacterSemanticSlotAmbiguity {
+  readonly slot: CharacterSemanticSlot;
+  readonly partIds: readonly string[];
+}
+
+/**
+ * Resolve the semantic slot of every Part that has one. Precedence is Bone name
  * first (a rig-aware Part wins over a decorative name), then the Part display
- * name. Duplicate slots keep the first Part in Part order so the result is
- * stable and never depends on Map insertion by the caller.
+ * name.
+ *
+ * The result is a per-Part lookup: labels, mirroring and proportions read it by
+ * `partId`, so every Part that has a slot is returned even when two Parts infer
+ * the same one. Callers that need exactly one Part per slot must use
+ * `characterSemanticSlotIndex`, which refuses ambiguous slots instead of
+ * choosing by Part array order, and `characterSemanticSlotAmbiguities` to report
+ * them.
  */
 export function resolveCharacterSemanticPartSlots(
   character: AdaptivePartsCharacter,
+  scope?: CharacterSemanticSlotScope,
 ): ReadonlyMap<string, CharacterSemanticPartSlot> {
   const bonesByPartId = new Map<string, NonNullable<AdaptivePartsCharacter['bones']>[number][]>();
   for (const bone of character.bones ?? []) {
@@ -122,12 +141,11 @@ export function resolveCharacterSemanticPartSlots(
     bonesByPartId.set(bone.partId, list);
   }
   const byPartId = new Map<string, CharacterSemanticPartSlot>();
-  const claimed = new Set<CharacterSemanticSlot>();
   for (const part of character.parts) {
+    if (scope?.partIds && !scope.partIds.has(part.partId)) continue;
     const bone = bonesByPartId.get(part.partId)?.[0];
     const slot = slotFromName(normalizeName(bone?.name)) ?? slotFromName(normalizeName(part.displayName));
-    if (!slot || claimed.has(slot)) continue;
-    claimed.add(slot);
+    if (!slot) continue;
     byPartId.set(part.partId, {
       partId: part.partId,
       slot,
@@ -138,13 +156,43 @@ export function resolveCharacterSemanticPartSlots(
   return byPartId;
 }
 
-/** index of a Character's Parts by semantic slot. */
+/**
+ * Slots inferred by two or more Parts, sorted by the canonical slot order with
+ * the Part ids sorted so the report does not depend on Part array order. The
+ * mapping suggestion refuses to pick a Part for these slots.
+ */
+export function characterSemanticSlotAmbiguities(
+  character: AdaptivePartsCharacter,
+  scope?: CharacterSemanticSlotScope,
+): CharacterSemanticSlotAmbiguity[] {
+  const bySlot = new Map<CharacterSemanticSlot, string[]>();
+  for (const entry of resolveCharacterSemanticPartSlots(character, scope).values()) {
+    const partIds = bySlot.get(entry.slot) ?? [];
+    partIds.push(entry.partId);
+    bySlot.set(entry.slot, partIds);
+  }
+  return [...bySlot.entries()]
+    .flatMap(([slot, partIds]) => partIds.length > 1 ? [{ slot, partIds: [...partIds].sort() }] : [])
+    .sort((left, right) =>
+      CHARACTER_SEMANTIC_SLOTS.indexOf(left.slot) - CHARACTER_SEMANTIC_SLOTS.indexOf(right.slot));
+}
+
+/**
+ * Index of a Character's Parts by semantic slot. Ambiguous slots are omitted so
+ * no caller silently pairs by Part array order; an author's explicit
+ * `targetPartId` is still honoured (and checked for usability) against the Part
+ * itself, and `characterMotionMappingWarnings` reports the ambiguity separately.
+ */
 export function characterSemanticSlotIndex(
   character: AdaptivePartsCharacter,
+  scope?: CharacterSemanticSlotScope,
 ): ReadonlyMap<CharacterSemanticSlot, CharacterSemanticPartSlot> {
+  const ambiguous = new Set<CharacterSemanticSlot>(
+    characterSemanticSlotAmbiguities(character, scope).map(({ slot }) => slot));
   const index = new Map<CharacterSemanticSlot, CharacterSemanticPartSlot>();
-  for (const entry of resolveCharacterSemanticPartSlots(character).values()) {
-    if (!index.has(entry.slot)) index.set(entry.slot, entry);
+  for (const entry of resolveCharacterSemanticPartSlots(character, scope).values()) {
+    if (ambiguous.has(entry.slot)) continue;
+    index.set(entry.slot, entry);
   }
   return index;
 }

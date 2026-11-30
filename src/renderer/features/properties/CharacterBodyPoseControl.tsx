@@ -43,6 +43,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const [scopeToSelection, setScopeToSelection] = useState(false);
   const [renameDraft, setRenameDraft] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
+    /** The exact scope and mirror the plan was made with (#1528 R07). */
+    scopePartIds: readonly string[] | null;
+    mirror: boolean;
     plan: ReturnType<typeof planCharacterBodyPose> }>();
   const instance = editorProjectStore.getProjectInstanceId();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
@@ -53,7 +56,14 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
     (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(({ target, visible }) => visible && target.partId === partId)));
   const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
-    preview.timeMs === timeMs && preview.poseId === pose?.id ? preview : undefined;
+    preview.timeMs === timeMs && preview.poseId === pose?.id &&
+    preview.mirror === mirrorPreview &&
+    (preview.scopePartIds === null
+      ? !(scopeToSelection && selectedParts.length > 0)
+      : scopeToSelection && selectedParts.length > 0 &&
+        preview.scopePartIds.length === selectedParts.length &&
+        preview.scopePartIds.every((partId) => selectedParts.includes(partId)))
+    ? preview : undefined;
 
   useLayoutEffect(() => {
     setPreview(undefined);
@@ -93,12 +103,18 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
     }
   }
 
-  function previewPose(selected: CharacterBodyPose, mirror = mirrorPreview): void {
+  function previewPose(
+    selected: CharacterBodyPose,
+    mirror = mirrorPreview,
+    scope = scopeToSelection,
+  ): void {
     if (assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
     cancelPreview();
     setActivePoseId(selected.id);
     try {
-      const partIds = scopeToSelection && selectedParts.length ? selectedParts : undefined;
+      // #1528 R07: an enabled local scope with no selected Part is an explicit
+      // empty scope; the domain service rejects it instead of planning a full body.
+      const partIds = scope ? selectedParts : undefined;
       const plan = planCharacterBodyPose(snapshot.project, address, selected.id,
         { ...(mirror ? { mirror: true } : {}), ...(partIds ? { partIds } : {}) });
       const list = (ids: readonly string[]) => ids.map(id => selected.parts.find(part => part.partId === id)?.partName ?? id).join('、');
@@ -108,7 +124,11 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         draftActive.current = true;
         onDraft({ project: plan.project, projectInstanceId: instance, revision: snapshot.revision,
           shotId: shot.id, layerId: layer.id, timeMs });
-        setPreview({ poseId: selected.id, timeMs, revision: snapshot.revision, instance, plan });
+        setPreview({
+          poseId: selected.id, timeMs, revision: snapshot.revision, instance, plan,
+          scopePartIds: partIds ? [...partIds] : null,
+          mirror,
+        });
       } else if (!feedback.length) {
         feedback.push('当前姿势已一致。');
       }
@@ -185,13 +205,15 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
           checked={mirrorPreview} onChange={(event) => {
             const next = event.target.checked;
             setMirrorPreview(next);
-            if (pose) previewPose(pose, next);
+            if (pose) previewPose(pose, next, scopeToSelection);
           }} />镜像</label>
         <label><input type="checkbox" aria-label="仅作用于已选部件" disabled={layer.locked || !selectedParts.length}
           checked={scopeToSelection && Boolean(selectedParts.length)}
           onChange={(event) => {
-            setScopeToSelection(event.target.checked);
-            if (pose) previewPose(pose, mirrorPreview);
+            // #1528 R07: replan with THIS operation's scope, never the stale render value.
+            const next = event.target.checked;
+            setScopeToSelection(next);
+            if (pose) previewPose(pose, mirrorPreview, next);
           }} />仅所选部件</label>
       </div>
       <div className="animation-curve-fields">
@@ -217,7 +239,12 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         {bodyParts.map(({ partId, displayName }, index) => <label key={partId}>
           <input type="checkbox" disabled={layer.locked} checked={selectedParts.includes(partId)} onChange={event => {
             const checked = event.target.checked;
-            setSelectedParts(values => checked ? [...values, partId] : values.filter(id => id !== partId));
+            const nextSelection = checked ? [...selectedParts, partId] : selectedParts.filter(id => id !== partId);
+            setSelectedParts(nextSelection);
+            // #1528 R07: changing the selection invalidates a scope preview made
+            // from the old selection; never commit a stale local plan.
+            if (preview) cancelPreview();
+            if (!nextSelection.length) setScopeToSelection(false);
           }} />{displayName ?? `部件 ${index + 1}`}
         </label>)}
       </div>

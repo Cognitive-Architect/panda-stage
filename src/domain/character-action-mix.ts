@@ -191,6 +191,79 @@ function channelKey(partId: string, property: AnimationProperty): string {
   return `${partId}\u0000${property}`;
 }
 
+/** Ascending `(priority, startMs, eventId)` NLA order, the single mix order. */
+export function compareCharacterActionMixSegments(
+  left: CharacterActionMixSegment,
+  right: CharacterActionMixSegment,
+): number {
+  return left.priority - right.priority ||
+    left.eventStartMs - right.eventStartMs ||
+    left.eventId.localeCompare(right.eventId);
+}
+
+function segmentWeight(segment: Pick<CharacterActionMixSegment, 'weight'>): number {
+  return Math.min(1, Math.max(0, segment.weight));
+}
+
+/**
+ * The single "does this segment really write this Part channel" predicate shared
+ * by the mixer and the ownership reader. Ordering and the mixer's finite-value
+ * guard stay with their callers.
+ */
+function segmentWritesChannel(
+  segment: CharacterActionMixSegment,
+  maskedPartIds: ReadonlySet<string> | null,
+  track: LayeredCharacterAction['tracks'][number],
+  protectedPartIds: ReadonlySet<string>,
+  excludedPartIds: ReadonlySet<string> | undefined,
+): boolean {
+  if (segmentWeight(segment) === 0) return false;
+  if (protectedPartIds.has(track.partId)) return false;
+  if (excludedPartIds?.has(track.partId)) return false;
+  return characterActionChannelSelected(segment.mask, maskedPartIds, track.partId, track.property);
+}
+
+/** One Part channel a mix really writes, with its writers in NLA order. */
+export interface CharacterActionEffectiveChannel {
+  readonly partId: string;
+  readonly property: AnimationProperty;
+  /** Segments that write this channel, ascending `(priority, startMs, eventId)`. */
+  readonly segments: readonly CharacterActionMixSegment[];
+}
+
+/**
+ * #1528: the Part channels the active segments really write at this instant.
+ *
+ * Ownership must follow the actual blend, not the raw `tracks` of whichever
+ * segment happens to sort first: a zero-weight (or faded-to-zero) segment, a
+ * channel its mask excludes, and a protected/skin-excluded Part all write
+ * nothing. The result is ordered by first write in the same ascending
+ * `(priority, startMs, eventId)` order the mixer applies, and `segments` lists
+ * every writer in that order, so a caller takes the LAST writer as the owner.
+ */
+export function characterActionEffectiveChannels(input: {
+  readonly segments: readonly CharacterActionMixSegment[];
+  readonly character: AdaptivePartsCharacter;
+  readonly protectedPartIds: ReadonlySet<string>;
+  /** Parts that must not receive an action channel (skin bindings own them). */
+  readonly excludedPartIds?: ReadonlySet<string>;
+}): CharacterActionEffectiveChannel[] {
+  const { segments, character, protectedPartIds, excludedPartIds } = input;
+  const ordered = [...segments].sort(compareCharacterActionMixSegments);
+  const channels = new Map<string, { partId: string; property: AnimationProperty; segments: CharacterActionMixSegment[] }>();
+  for (const segment of ordered) {
+    const maskedPartIds = characterActionMaskPartIds(segment.mask, character);
+    for (const track of segment.action.tracks) {
+      if (!segmentWritesChannel(segment, maskedPartIds, track, protectedPartIds, excludedPartIds)) continue;
+      const key = channelKey(track.partId, track.property);
+      const entry = channels.get(key) ?? { partId: track.partId, property: track.property, segments: [] };
+      entry.segments.push(segment);
+      channels.set(key, entry);
+    }
+  }
+  return [...channels.values()];
+}
+
 /**
  * Mix every active layered segment onto the Layer Clip pose. `baseValues` is
  * the unauthored pose of the same instant, so an unmasked channel keeps exactly
@@ -211,21 +284,16 @@ export function mixCharacterActionValues(input: {
     if (value.target.kind !== 'character-part') continue;
     baseByChannel.set(channelKey(value.target.partId, value.property), value.value);
   }
-  const ordered = [...segments].sort((left, right) =>
-    left.priority - right.priority ||
-    left.eventStartMs - right.eventStartMs ||
-    left.eventId.localeCompare(right.eventId));
+  const ordered = [...segments].sort(compareCharacterActionMixSegments);
   const state = new Map<string, { partId: string; property: AnimationProperty; value: number }>();
   const touches = new Map<string, Set<string>>();
   for (const segment of ordered) {
     const maskedPartIds = characterActionMaskPartIds(segment.mask, character);
-    const weight = Math.min(1, Math.max(0, segment.weight));
+    const weight = segmentWeight(segment);
     if (weight === 0) continue;
     for (const track of segment.action.tracks) {
       const { partId, property } = track;
-      if (protectedPartIds.has(partId)) continue;
-      if (input.excludedPartIds?.has(partId)) continue;
-      if (!characterActionChannelSelected(segment.mask, maskedPartIds, partId, property)) continue;
+      if (!segmentWritesChannel(segment, maskedPartIds, track, protectedPartIds, input.excludedPartIds)) continue;
       const key = channelKey(partId, property);
       const current = state.get(key)?.value ?? baseByChannel.get(key) ?? neutralValue(property);
       const sampled = evaluateAnimationTrackAtTime(track, Math.max(0, Math.round(segment.localTimeMs)));

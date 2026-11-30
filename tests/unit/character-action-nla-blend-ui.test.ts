@@ -8,6 +8,7 @@ import {
   ProjectSchema,
   evaluateShotAtTime,
   resolveLayerVisualParts,
+  setCharacterActionEventBlend,
   upsertCharacterActionEvent,
   type CharacterActionEvent,
   type Project,
@@ -165,6 +166,65 @@ it('edits one segment NLA blend from the inspector with one Undo and a cancel pa
     expect(partRotation(saved, rig.layerId, rig.wavePartId, 500)).toBeCloseTo(22.5, 6);
     // The walking segment keeps its own channel untouched.
     expect(partRotation(saved, rig.layerId, rig.walkPartId, 500)).toBeCloseTo(10, 6);
+  } finally {
+    await ui.cleanup();
+  }
+});
+
+it('clears mask and fades through the real inspector as one Undo entry', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = blendUiRig();
+  const seeded = setCharacterActionEventBlend(rig.project, IDS.shot, rig.layerId, EVENT_WAVE, {
+    mask: { partIds: [rig.wavePartId] },
+    fadeInMs: 100,
+    fadeOutMs: 100,
+  });
+  editorProjectStore.open('D:/nla-blend-clear-ui-test', seeded);
+  shotStore.select(IDS.shot);
+  selectionStore.select(rig.layerId);
+  timelineUiStore.seek(500, 3000);
+  const ui = mountControl();
+  try {
+    await act(async () => ui.draw());
+    await act(async () => ui.buttons('分层混合')[1]!.click());
+    const fields = ui.element.querySelector('[data-testid="character-action-blend-fields"]')!;
+    const partSelect = fields.querySelector<HTMLSelectElement>('select[aria-label="动作作用部件"]')!;
+    // happy-dom caches `selectedOptions` and never invalidates it when an
+    // option's selectedness changes, so expose the live set for this select.
+    Object.defineProperty(partSelect, 'selectedOptions', {
+      configurable: true,
+      get(this: HTMLSelectElement) {
+        return Array.from(this.options).filter((option) => option.selected);
+      },
+    });
+    expect([...partSelect.selectedOptions].map((option) => option.value)).toEqual([rig.wavePartId]);
+    expect(ui.inputByLabel('动作渐入时长').value).toBe('100');
+    expect(ui.inputByLabel('动作渐出时长').value).toBe('100');
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    // Clear both mask lists (deselect every Part) and both fade numbers.
+    await act(async () => {
+      for (const option of Array.from(partSelect.options)) option.selected = false;
+      partSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await act(async () => setInputValue(ui.inputByLabel('动作渐入时长'), ''));
+    await act(async () => setInputValue(ui.inputByLabel('动作渐出时长'), ''));
+    await act(async () => ui.buttons('应用')[0]!.click());
+    const saved = editorProjectStore.getSnapshot()!.project;
+    const clearedEvent = eventOf(saved, EVENT_WAVE);
+    expect(clearedEvent).not.toHaveProperty('mask');
+    expect(clearedEvent).not.toHaveProperty('fadeInMs');
+    expect(clearedEvent).not.toHaveProperty('fadeOutMs');
+    expect(clearedEvent).toMatchObject({ weight: 1, priority: 1, blendMode: 'override', actionId: ACTION_WAVE });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+    // Without the fades the wave Part follows the plain 90deg over 1000ms ramp.
+    expect(partRotation(saved, rig.layerId, rig.wavePartId, 250)).toBeCloseTo(22.5, 6);
+    // Undo restores the masked/faded event exactly; redo re-applies the removal.
+    await act(async () => { editorProjectStore.undo(); });
+    expect(eventOf(editorProjectStore.getSnapshot()!.project, EVENT_WAVE))
+      .toEqual(eventOf(seeded, EVENT_WAVE));
+    await act(async () => { editorProjectStore.redo(); });
+    expect(eventOf(editorProjectStore.getSnapshot()!.project, EVENT_WAVE))
+      .toEqual(clearedEvent);
   } finally {
     await ui.cleanup();
   }

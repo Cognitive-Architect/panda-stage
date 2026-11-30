@@ -174,15 +174,27 @@ export function upsertCharacterActionEvent(
 
 /** The blend fields a prospective segment would carry after this edit. */
 export interface CharacterActionEventBlendInput {
-  weight?: number;
-  blendMode?: CharacterActionEvent['blendMode'];
-  priority?: number;
+  /** `null` removes the authored weight and restores the default full strength. */
+  weight?: number | null;
+  blendMode?: CharacterActionEvent['blendMode'] | null;
+  priority?: number | null;
   /** `null` clears the mask and restores the full channel ownership. */
   mask?: CharacterActionEvent['mask'] | null;
   fadeInMs?: number | null;
   fadeOutMs?: number | null;
   reverse?: boolean | null;
 }
+
+/** The seven optional blend/composition fields `setCharacterActionEventBlend` owns. */
+const CHARACTER_ACTION_BLEND_KEYS = [
+  'weight',
+  'blendMode',
+  'priority',
+  'mask',
+  'fadeInMs',
+  'fadeOutMs',
+  'reverse',
+] as const;
 
 /**
  * #1522/#1523: rewrite the NLA stacking of one existing segment. The action
@@ -202,18 +214,17 @@ export function setCharacterActionEventBlend(
   if (!existing) throw new Error('该角色动作段已不存在。');
   const character = project.characters.find((candidate) => candidate.id === characterId);
   const adaptive = character?.mode === 'adaptive-parts' ? character : undefined;
-  const derived = (key: 'weight' | 'blendMode' | 'priority' | 'mask' | 'fadeInMs' | 'fadeOutMs' | 'reverse') =>
-    input[key] === undefined ? existing[key] : input[key] === null ? undefined : input[key];
-  const next = TimelineEventSchema.parse({
-    ...existing,
-    ...(derived('weight') !== undefined ? { weight: derived('weight') } : {}),
-    ...(derived('blendMode') !== undefined ? { blendMode: derived('blendMode') } : {}),
-    ...(derived('priority') !== undefined ? { priority: derived('priority') } : {}),
-    ...(derived('mask') !== undefined ? { mask: derived('mask') } : {}),
-    ...(derived('fadeInMs') !== undefined ? { fadeInMs: derived('fadeInMs') } : {}),
-    ...(derived('fadeOutMs') !== undefined ? { fadeOutMs: derived('fadeOutMs') } : {}),
-    ...(derived('reverse') !== undefined ? { reverse: derived('reverse') } : {}),
-  }) as CharacterActionEvent;
+  // `undefined` keeps the persisted value, `null` really removes the optional
+  // property, and any other value sets it. Deleting instead of writing
+  // `undefined` keeps the persisted event byte-identical to one authored
+  // without that parameter.
+  const nextEvent: Record<string, unknown> = { ...existing };
+  for (const key of CHARACTER_ACTION_BLEND_KEYS) {
+    const value = input[key] === undefined ? existing[key] : input[key];
+    if (value === undefined || value === null) delete nextEvent[key];
+    else nextEvent[key] = value;
+  }
+  const next = TimelineEventSchema.parse(nextEvent) as CharacterActionEvent;
   if (JSON.stringify(next) === JSON.stringify(existing)) return project;
   const action = adaptive?.actions?.find((entry) => entry.id === next.actionId);
   if (adaptive && action && 'kind' in action) {

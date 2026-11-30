@@ -41,6 +41,7 @@ function laneRig(options: {
     sourceEndMs?: number;
     playbackRate?: number;
     loop?: boolean;
+    reverse?: boolean;
   };
 }): LaneRig {
   const parts = adaptivePartsFixture(IDS.assetChar).slice(0, 2).map((part, index) => ({
@@ -452,6 +453,91 @@ it('edits one source key for every loop cycle through the projected marker ident
     timelineUiStore.seek(2000, 3000);
     await act(async () => lane.draw());
     expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2084]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it('drags a projected source key rightwards under a reversed 2x mapping', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = laneRig({
+    keys: [{ timeMs: 0, value: 0 }, { timeMs: 42, value: 10 }, { timeMs: 250, value: 18 }, { timeMs: 1000, value: 20 }],
+    source: { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2, reverse: true },
+  });
+  editorProjectStore.open('D:/source-key-lane-reverse-drag', rig.project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(rig.layerId);
+  selectionStore.selectCharacterPart(rig.armId);
+  timelineUiStore.seek(2375, 3000);
+  const lane = await renderLane(rig);
+  try {
+    // Reversed 2x projections: source 1000/250/42/0 -> Shot 2000/2375/2479/2500.
+    expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2375, 2479, 2500]);
+    const from = lane.marker(2375)!;
+    expect(from.dataset.sourceFrameTimeMs).toBe('250');
+    const pixelsPerMs = 0.2;
+    // A rightward Shot drag consumes the reversed source clock leftwards.
+    await act(async () => lane.dispatchPointer(from, 'pointerdown', 2375 * pixelsPerMs));
+    await act(async () => lane.dispatchPointer(from, 'pointermove', (2375 + 21) * pixelsPerMs));
+    await act(async () => lane.dispatchPointer(from, 'pointerup', (2375 + 21) * pixelsPerMs));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const project = editorProjectStore.getSnapshot()!.project;
+    // Source 250ms (frame 6) moves one frame LEFT to 208ms (frame 5).
+    expect(rotationTrack(project, rig.characterId, rig.armId).keys.map((key) => key.timeMs))
+      .toEqual([0, 42, 208, 1000]);
+    await act(async () => lane.draw());
+    // The relocated occurrence sits further right: 2375 -> 2396ms.
+    expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2396, 2479, 2500]);
+    const selected = lane.element.querySelector<HTMLButtonElement>(
+      '.character-motion-keys button[data-selected="true"]',
+    );
+    expect(selected?.dataset.timeMs).toBe('2396');
+    expect(selected?.dataset.sourceFrameTimeMs).toBe('208');
+    await act(async () => editorProjectStore.undo());
+    await act(async () => lane.draw());
+    expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2375, 2479, 2500]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it('does not commit a projected source drag after the direction is toggled late', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = laneRig({
+    keys: [{ timeMs: 0, value: 0 }, { timeMs: 42, value: 10 }, { timeMs: 250, value: 18 }, { timeMs: 500, value: 20 }],
+    source: { sourceStartMs: 0, sourceEndMs: 500, playbackRate: 1, reverse: true },
+  });
+  editorProjectStore.open('D:/source-key-lane-reverse-stale', rig.project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(rig.layerId);
+  selectionStore.selectCharacterPart(rig.armId);
+  // Source 250ms is the midpoint, so Shot 2250 projects the same key forwards
+  // and backwards and the marker survives the direction toggle.
+  timelineUiStore.seek(2250, 3000);
+  const lane = await renderLane(rig);
+  try {
+    expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2250, 2458, 2500]);
+    const from = lane.marker(2250)!;
+    const pixelsPerMs = 0.2;
+    await act(async () => lane.dispatchPointer(from, 'pointerdown', 2250 * pixelsPerMs));
+    await act(async () => lane.dispatchPointer(from, 'pointermove', (2250 + 21) * pixelsPerMs));
+    // The reversed source delta previewed above (-1) must not be committed after
+    // the live mapping turns forward.
+    const changed = applyCharacterActionEventSourceMapping(editorProjectStore.getSnapshot()!.project, {
+      shotId: IDS.shot,
+      layerId: rig.layerId,
+      eventId: EVENT_ID,
+    }, { reverse: false });
+    await act(async () => editorProjectStore.updateProject(changed, '切换动作方向'));
+    // The lane paints from its project prop, so re-render it with the toggled
+    // mapping before the late pointer-up.
+    await act(async () => lane.draw());
+    expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2042, 2250, 2500]);
+    const undoAfterChange = editorProjectStore.history.getSnapshot().undoCount;
+    await act(async () => lane.dispatchPointer(from, 'pointerup', (2250 + 21) * pixelsPerMs));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoAfterChange);
+    expect(rotationTrack(editorProjectStore.getSnapshot()!.project, rig.characterId, rig.armId)
+      .keys.map((key) => key.timeMs)).toEqual([0, 42, 250, 500]);
   } finally {
     await lane.cleanup();
   }

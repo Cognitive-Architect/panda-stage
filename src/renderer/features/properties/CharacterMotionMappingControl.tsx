@@ -1,8 +1,11 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import {
-  MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveCharacterSemanticPartSlots,
-  resolveTimelineFrameTime, suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule,
-  type CharacterSemanticSlot, type Layer, type LayeredCharacterAction, type Shot,
+  CHARACTER_MOTION_AMBIGUITY_REASON, CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON, MOTION_PROPERTY_LABELS,
+  characterFaceAndMouthPartIds, characterMotionMappingAmbiguities,
+  characterMotionMappingRuleAmbiguityReason, planMappedCharacterMotion,
+  resolveCharacterSemanticPartSlots, resolveTimelineFrameTime, suggestCharacterMotionMapping,
+  type AdaptivePartsCharacter, type CharacterMotionMappingRule, type CharacterSemanticSlot, type Layer,
+  type LayeredCharacterAction, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
@@ -79,6 +82,8 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
   const sourceSlots = resolveCharacterSemanticPartSlots(source.character);
+  // One shared derivation for both sides' ambiguity (#1528 R06).
+  const ambiguities = characterMotionMappingAmbiguities(source.character, target);
 
   useEffect(() => () => {
     if (activeDraft.current) {
@@ -105,6 +110,12 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
     return slot ? SEMANTIC_SLOT_LABELS[slot] : null;
   }
 
+  /** A rule that needs the author to confirm the target Part before pairing. */
+  function ruleAmbiguityReason(rule: CharacterMotionMappingRule): string | undefined {
+    if (rule.targetPartId) return undefined;
+    return characterMotionMappingRuleAmbiguityReason(sourceSlots, ambiguities, rule);
+  }
+
   function partLabel(id: string): string {
     return source.character.parts.find(({ partId }) => partId === id)?.displayName ?? id;
   }
@@ -125,7 +136,12 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
         ...(mapped.missingSourcePartIds.length
           ? [`保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}`]
           : []),
-        ...mapped.warnings.map((warning) => `${partLabel(warning.sourcePartId)}：${warning.reason}`),
+        // The permanent per-rule ambiguity line already owns that fact, so the
+        // transient summary never repeats it (#1528 R06, one fact one owner).
+        ...mapped.warnings
+          .filter((warning) => warning.reason !== CHARACTER_MOTION_AMBIGUITY_REASON &&
+            warning.reason !== CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON)
+          .map((warning) => `${partLabel(warning.sourcePartId)}：${warning.reason}`),
       ];
       setNotice([...new Set(notes)].join(' '));
       setError('');
@@ -153,6 +169,9 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
           {displayName ?? `部件 ${index + 1}`}
         </option>)}
       </select></label>
+      {ruleAmbiguityReason(rule) ? <p role="status" data-testid="character-motion-mapping-ambiguity">
+        {ruleAmbiguityReason(rule)}
+      </p> : null}
       {rule.targetPartId ? <details className="animation-key-selection">
         <summary>校准</summary>
         <label><input type="checkbox" checked={rule.mirror} onChange={event => editRule({ ...rule, mirror: event.target.checked })} />镜像方向</label>

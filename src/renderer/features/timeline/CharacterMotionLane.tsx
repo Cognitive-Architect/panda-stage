@@ -1417,6 +1417,7 @@ export function CharacterMotionLane({
             sourceEndMs: mapping.sourceEndMs,
             playbackRate: mapping.playbackRate,
             loop: mapping.loop,
+            reverse: mapping.reverse,
           },
           sourceFrameTimesByOrigin: frames,
         } satisfies MotionKeyDragSourceIdentity;
@@ -1495,7 +1496,8 @@ export function CharacterMotionLane({
               sourceIdentity.mapping.sourceStartMs !== mapping.sourceStartMs ||
               sourceIdentity.mapping.sourceEndMs !== mapping.sourceEndMs ||
               sourceIdentity.mapping.playbackRate !== mapping.playbackRate ||
-              sourceIdentity.mapping.loop !== mapping.loop) {
+              sourceIdentity.mapping.loop !== mapping.loop ||
+              (sourceIdentity.mapping.reverse ?? false) !== mapping.reverse) {
             return false;
           }
           const currentFrames = new Set(

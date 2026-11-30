@@ -1,9 +1,11 @@
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
   characterPartProportionRatio,
+  characterSemanticSlotAmbiguities,
   characterSemanticSlotIndex,
   mirrorSemanticSlot,
   resolveCharacterSemanticPartSlots,
+  type CharacterSemanticPartSlot,
   type CharacterSemanticSlot,
 } from '../character-semantic-slots';
 import { AnimationPropertySchema } from '../models/animationKeys';
@@ -26,6 +28,78 @@ function usableParts(character: AdaptivePartsCharacter) {
   return character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId));
 }
 
+function usablePartIds(character: AdaptivePartsCharacter): Set<string> {
+  return new Set(usableParts(character).map(({ partId }) => partId));
+}
+
+/**
+ * Local ambiguity note (#1528 R06/A03): the target rig exposes more than one
+ * Part for the same semantic slot, so the author must confirm the target Part
+ * for the affected source Part instead of the service silently picking one.
+ */
+export const CHARACTER_MOTION_AMBIGUITY_REASON =
+  '目标角色有多个部件对应同一语义部位，请为该部件手动选择目标部件。';
+
+/**
+ * Source-side variant: two source Parts infer the same slot, so no pairing may
+ * pick one by track/array order; the author chooses the target explicitly.
+ */
+export const CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON =
+  '源角色有多个部件对应同一语义部位，请为该部件手动选择目标部件。';
+
+/**
+ * Target-side slot a rule asks for: a saved/generated `semanticRole` already
+ * names the matched target slot, otherwise fall back to the source slot (flipped
+ * when the rule mirrors the motion). The mapping service and the Inspector both
+ * read the ambiguity from this single derivation.
+ */
+export function wantedCharacterMotionTargetSlot(
+  sourceSlots: ReadonlyMap<string, CharacterSemanticPartSlot>,
+  rule: Pick<CharacterMotionMappingRule, 'sourcePartId' | 'semanticRole' | 'mirror'>,
+): CharacterSemanticSlot | undefined {
+  if (rule.semanticRole) return rule.semanticRole;
+  const slot = sourceSlots.get(rule.sourcePartId)?.slot;
+  return slot ? (rule.mirror ? mirrorSemanticSlot(slot) : slot) : undefined;
+}
+
+/** Slots inferred by more than one usable Part, per rig side. */
+export interface CharacterMotionMappingAmbiguities {
+  readonly sourceSlots: ReadonlySet<CharacterSemanticSlot>;
+  readonly targetSlots: ReadonlySet<CharacterSemanticSlot>;
+}
+
+/**
+ * #1528 R06/A03: the local ambiguities a retarget must leave to the author.
+ * Only usable Parts (visible, not face/mouth-protected) count, and the mapping
+ * suggestion, its warnings and the Inspector all read this one derivation.
+ */
+export function characterMotionMappingAmbiguities(
+  source: AdaptivePartsCharacter,
+  target: AdaptivePartsCharacter,
+): CharacterMotionMappingAmbiguities {
+  const ambiguityReasons = (character: AdaptivePartsCharacter) => new Set<CharacterSemanticSlot>(
+    characterSemanticSlotAmbiguities(character, { partIds: usablePartIds(character) })
+      .map(({ slot }) => slot));
+  return { sourceSlots: ambiguityReasons(source), targetSlots: ambiguityReasons(target) };
+}
+
+/**
+ * The ambiguity a rule must let the author confirm before it can pair, or
+ * `undefined` when the rule either already has a target or is unambiguous.
+ */
+export function characterMotionMappingRuleAmbiguityReason(
+  sourceSlots: ReadonlyMap<string, CharacterSemanticPartSlot>,
+  ambiguities: CharacterMotionMappingAmbiguities,
+  rule: Pick<CharacterMotionMappingRule, 'sourcePartId' | 'semanticRole' | 'mirror'>,
+): string | undefined {
+  const sourceSlot = sourceSlots.get(rule.sourcePartId)?.slot;
+  if (sourceSlot && ambiguities.sourceSlots.has(sourceSlot)) return CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON;
+  const wantedSlot = wantedCharacterMotionTargetSlot(sourceSlots, rule);
+  return wantedSlot && ambiguities.targetSlots.has(wantedSlot)
+    ? CHARACTER_MOTION_AMBIGUITY_REASON
+    : undefined;
+}
+
 function normalizePartName(name: string | undefined) {
   return name?.trim().normalize('NFKC').toLocaleLowerCase();
 }
@@ -40,13 +114,16 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
   const targets = usableParts(target);
   const sources = usableParts(source);
   const sourceSlots = resolveCharacterSemanticPartSlots(source);
-  const targetSlots = characterSemanticSlotIndex(target);
+  // An ambiguous slot on either rig refuses every automatic pairing: no Part may
+  // win by Part/track array order (#1528 R06).
+  const ambiguities = characterMotionMappingAmbiguities(source, target);
+  const targetSlots = characterSemanticSlotIndex(target, { partIds: usablePartIds(target) });
   const mirror = options?.mirror === true;
   const ids = [...new Set(action.tracks.map(track => track.partId))];
   const selected = new Set<string>();
   return ids.map(sourcePartId => {
     const sourceSlot = sourceSlots.get(sourcePartId);
-    const wantedSlot: CharacterSemanticSlot | undefined = sourceSlot
+    const wantedSlot: CharacterSemanticSlot | undefined = sourceSlot && !ambiguities.sourceSlots.has(sourceSlot.slot)
       ? (mirror ? mirrorSemanticSlot(sourceSlot.slot) : sourceSlot.slot)
       : undefined;
     const slotCandidate = wantedSlot ? targetSlots.get(wantedSlot) : undefined;
@@ -72,7 +149,7 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
     const targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
     if (targetPartId) selected.add(targetPartId);
     return { sourcePartId, targetPartId, mirror, translationScale: 1, pivotOffset: { x: 0, y: 0 },
-      ...(sourceSlot ? { semanticRole: sourceSlot.slot } : {}),
+      ...(wantedSlot ? { semanticRole: wantedSlot } : {}),
       properties: [...AnimationPropertySchema.options] };
   });
 }
@@ -104,7 +181,8 @@ export function characterMotionMappingWarnings(
   rules: readonly CharacterMotionMappingRule[],
 ): { sourcePartId: string; reason: string }[] {
   const sourceSlots = resolveCharacterSemanticPartSlots(source);
-  const targetSlots = characterSemanticSlotIndex(target);
+  const ambiguities = characterMotionMappingAmbiguities(source, target);
+  const targetSlots = characterSemanticSlotIndex(target, { partIds: usablePartIds(target) });
   const parentSlotOf = (character: AdaptivePartsCharacter, partId: string) => {
     const part = character.parts.find((entry) => entry.partId === partId);
     if (!part) return undefined;
@@ -117,7 +195,9 @@ export function characterMotionMappingWarnings(
   const warnings: { sourcePartId: string; reason: string }[] = [];
   for (const rule of rules) {
     if (!rule.targetPartId) {
-      warnings.push({ sourcePartId: rule.sourcePartId, reason: '目标角色没有匹配的部件，该部件动作会局部跳过。' });
+      warnings.push({ sourcePartId: rule.sourcePartId,
+        reason: characterMotionMappingRuleAmbiguityReason(sourceSlots, ambiguities, rule)
+          ?? '目标角色没有匹配的部件，该部件动作会局部跳过。' });
       continue;
     }
     const targetSlot = rule.semanticRole ? targetSlots.get(rule.semanticRole) : undefined;
@@ -155,8 +235,8 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
   if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
   const rules = checked.data.rules;
-  const targetPartIds = new Set(usableParts(target).map(({ partId }) => partId));
-  const sourcePartIds = new Set(usableParts(source).map(({ partId }) => partId));
+  const targetPartIds = usablePartIds(target);
+  const sourcePartIds = usablePartIds(source);
   if (layer.animationClip?.version === 1) {
     const bases = new Set(layer.animationClip.targetBases.filter(basis => basis.visible).map(({ target }) => target.partId));
     for (const id of targetPartIds) if (!bases.has(id)) targetPartIds.delete(id);

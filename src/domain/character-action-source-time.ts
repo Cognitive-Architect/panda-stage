@@ -307,7 +307,26 @@ export function resolveCharacterActionSourceSample(
   };
 }
 
-/** Source -> Shot inverse for display markers and cross-cycle diagnostics. */
+/**
+ * Source -> Shot inverse for display markers and cross-cycle diagnostics.
+ *
+ * Forward loops stay half-open `[sourceStartMs, sourceEndMs)`: the source start
+ * projects onto the cycle start and the exclusive end has no occurrence.
+ *
+ * A REVERSED loop pass samples the source clock inside `(sourceStartMs,
+ * sourceEndMs]`: it starts just inside the exclusive end and reaches the window
+ * start only at the pass boundary, which the NEXT cycle owns (and which samples
+ * the END). The inverse therefore maps the reversed window start onto the last
+ * integer Shot millisecond of the pass that still samples the start frame
+ * instead of onto the opposite-end boundary instant.
+ *
+ * Editable source frames are the persisted 24 fps indexes in the window; the
+ * continuous sample a frame projects onto may sit up to one frame away from the
+ * exact frame time. A projection is therefore only an addressable occurrence of
+ * the authored source key, never a re-quantization of its time. When the event
+ * end truncates the final pass before that in-pass instant, the projection is
+ * null: the source start really is not sampled there.
+ */
 export function resolveShotTimeForCharacterActionSource(
   event: Pick<CharacterActionEvent, 'startMs' | 'endMs'>,
   mapping: CharacterActionSourceMapping,
@@ -321,13 +340,20 @@ export function resolveShotTimeForCharacterActionSource(
   if (mapping.loop ? sourceTimeMs >= mapping.sourceEndMs : sourceTimeMs > mapping.sourceEndMs) {
     return null;
   }
-  const shotTimeMs = Math.round(
+  let shotTimeMs = Math.round(
     event.startMs +
       (mapping.reverse
         ? (mapping.sourceEndMs - sourceTimeMs) / mapping.playbackRate
         : (sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate) +
       loopIndex * mapping.passDurationMs,
   );
+  if (mapping.reverse && mapping.loop) {
+    // Rounding can also cross the boundary for a source time within half a Shot
+    // millisecond of the window start; pull it back inside the pass so it never
+    // becomes the instant that samples the opposite end.
+    const passEndMs = event.startMs + (loopIndex + 1) * mapping.passDurationMs;
+    if (shotTimeMs >= passEndMs) shotTimeMs = Math.ceil(passEndMs) - 1;
+  }
   if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) return null;
   return { shotTimeMs, loopIndex };
 }
@@ -395,6 +421,12 @@ export interface CharacterActionSourceKeyGroupShiftPreview {
  * frames through the playback rate, clamped against unselected source keys and
  * the editable source window, then projected back onto Shot times for display.
  * No display-time snapping touches the authored source frame.
+ *
+ * #1528 R05: a reversed mapping consumes the source clock opposite to the Shot
+ * clock, so the requested source delta is negated (a rightward Shot drag moves
+ * the source frame left) before the same clamp is applied. The fallback Shot
+ * delta used when a target frame has no projection mirrors the source delta
+ * through the rate in both directions.
  */
 export function previewCharacterActionSourceKeyGroupShift(input: {
   readonly event: Pick<CharacterActionEvent, 'startMs' | 'endMs'>;
@@ -485,13 +517,19 @@ export function previewCharacterActionSourceKeyGroupShift(input: {
       previewShotTimesByOrigin: noopShot,
     };
   }
+  // A reversed pass consumes the source clock opposite to the Shot clock: a
+  // rightward Shot drag moves the SOURCE frame left, so the requested delta is
+  // negated before the source-frame clamp (#1528 R05). Forward is unchanged.
   const requestedSourceDeltaFrames = Math.round(
-    (deltaPx / pixelsPerMs) * mapping.playbackRate * TIMELINE_FPS / 1_000,
+    (deltaPx / pixelsPerMs) * mapping.playbackRate * TIMELINE_FPS / 1_000 *
+      (mapping.reverse ? -1 : 1),
   );
   const sourceDeltaFrames = Math.max(
     minDeltaFrames,
     Math.min(maxDeltaFrames, requestedSourceDeltaFrames),
   );
+  const shotDeltaMs = (sourceDeltaFrames * (1_000 / TIMELINE_FPS)) / mapping.playbackRate;
+  const previewShotDeltaMs = mapping.reverse ? -shotDeltaMs : shotDeltaMs;
   const previewSource = new Map<number, number>();
   const previewShot = new Map<number, number>();
   fromShotTimesMs.forEach((shotTimeMs, index) => {
@@ -501,9 +539,7 @@ export function previewCharacterActionSourceKeyGroupShift(input: {
     const projected = characterActionSourceFrameShotTime(event, mapping, currentFrame + sourceDeltaFrames, loopIndex);
     previewShot.set(
       shotTimeMs,
-      projected ?? Math.round(
-        shotTimeMs + (sourceDeltaFrames * (1_000 / TIMELINE_FPS)) / mapping.playbackRate,
-      ),
+      projected ?? Math.round(shotTimeMs + previewShotDeltaMs),
     );
   });
   return {

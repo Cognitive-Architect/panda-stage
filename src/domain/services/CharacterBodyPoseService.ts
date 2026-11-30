@@ -1,17 +1,18 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { characterActionEffectiveChannels } from '../character-action-mix';
 import {
   characterFaceAndMouthPartIds, characterPartPivotInClip, composeAnimatedCharacterPartTransform,
   createCharacterPartAnimationClip, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import {
-  mirrorSemanticSlot,
-  resolveCharacterSemanticPartSlots,
+  characterSemanticSlotAmbiguities, characterSemanticSlotIndex,
+  mirrorSemanticSlot, resolveCharacterSemanticPartSlots,
   type CharacterSemanticSlot,
 } from '../character-semantic-slots';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { CharacterBodyPoseSchema, type AdaptivePartsCharacter, type CharacterBodyPose } from '../models/character';
-import type { AnimationClipV0 } from '../models/animationCore';
+import type { AnimationClipV0, AnimationProperty } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
@@ -35,7 +36,31 @@ function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress) {
   const availableParts = new Set(character.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId) &&
     (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(basis => basis.visible && basis.target.partId === partId)))
     .map(({ partId }) => partId));
-  return { character, layer, overlays, availableParts };
+  return { character, layer, overlays, availableParts, protectedIds };
+}
+
+/**
+ * #1528 R08: the Part channels the active action segments really drive at this
+ * instant. A pose apply must not read the raw `tracks` of the highest-priority
+ * segment: that segment may be weight zero or mask a Part out while a lower
+ * priority segment really writes it, and the reverse. The single-segment path
+ * keeps its historical raw-track contract byte-identically.
+ */
+function occupiedActionChannels(
+  overlays: ReturnType<typeof resolveBodyPoseTarget>['overlays'],
+  character: AdaptivePartsCharacter,
+  protectedPartIds: ReadonlySet<string>,
+): readonly { partId: string; property: AnimationProperty }[] {
+  const layered = overlays?.layeredCharacterAction;
+  if (!layered) return [];
+  if (!layered.contributions?.length) {
+    return layered.action.tracks.map(({ partId, property }) => ({ partId, property }));
+  }
+  return characterActionEffectiveChannels({
+    segments: layered.contributions,
+    character,
+    protectedPartIds,
+  }).map(({ partId, property }) => ({ partId, property }));
 }
 
 export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress, nameInput: string, partIds: readonly string[],
@@ -89,7 +114,9 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
  * #1525: mirror one stored pose. `swapSides` (the default) moves each Part to
  * its opposite-side counterpart when the rig exposes one through semantic
  * slots, so a raised right arm becomes a raised left arm; without a counterpart
- * the Part is mirrored in place. Either way the horizontal offset and the
+ * the Part is mirrored in place. A counterpart slot inferred by two or more
+ * Parts is ambiguous and never wins by Part array order, so those Parts are also
+ * mirrored in place. Either way the horizontal offset and the
  * rotation flip sign, which is exactly what a mirror about the vertical axis
  * does to a pivot-relative Part pose.
  */
@@ -100,14 +127,18 @@ export function mirrorCharacterBodyPose(
 ): CharacterBodyPose {
   const swapSides = options?.swapSides !== false;
   const slots = resolveCharacterSemanticPartSlots(character);
-  const bySlot = new Map<CharacterSemanticSlot, string>();
-  for (const entry of slots.values()) {
-    if (!bySlot.has(entry.slot)) bySlot.set(entry.slot, entry.partId);
-  }
+  // A slot inferred by two Parts cannot name a unique counterpart, so the shared
+  // index omits it and those Parts are mirrored in place instead of taking the
+  // first Part in array order.
+  const slotIndex = characterSemanticSlotIndex(character);
+  const ambiguousSlots = new Set<CharacterSemanticSlot>(
+    characterSemanticSlotAmbiguities(character).map(({ slot }) => slot));
   const claimed = new Set<string>();
   const parts = pose.parts.flatMap((part) => {
     const slot = slots.get(part.partId)?.slot;
-    const counterpart = swapSides && slot ? bySlot.get(mirrorSemanticSlot(slot)) : undefined;
+    const counterpart = swapSides && slot && !ambiguousSlots.has(slot)
+      ? slotIndex.get(mirrorSemanticSlot(slot))?.partId
+      : undefined;
     const targetPartId = counterpart ?? part.partId;
     if (claimed.has(targetPartId)) return [];
     claimed.add(targetPartId);
@@ -195,16 +226,22 @@ export function planCharacterBodyPose(
   missingPartIds: string[];
   actionPartIds: string[];
 } {
-  const { character, overlays, availableParts } = resolveBodyPoseTarget(project, address);
+  const { character, overlays, availableParts, protectedIds } = resolveBodyPoseTarget(project, address);
   const stored = character.bodyPoses?.find(({ id }) => id === poseId);
   if (!stored) throw new Error('该身体姿势不属于当前角色。');
   if (overlays?.characterAction) throw new Error('请在整人动作段外应用身体姿势。');
   // #1525: mirroring and a local Part scope are resolved before any write, so a
   // preview shows exactly what "应用" would commit.
   const pose = options?.mirror ? mirrorCharacterBodyPose(character, stored) : stored;
-  const scope = options?.partIds?.length ? new Set(options.partIds) : undefined;
+  // #1528 R07: an explicitly empty Part scope is not "all Parts". Silently
+  // widening it would write a full-body pose the author never asked to apply.
+  if (options?.partIds && options.partIds.length === 0) {
+    throw new Error('请先选择要应用的部件。');
+  }
+  const scope = options?.partIds ? new Set(options.partIds) : undefined;
   const missingPartIds: string[] = [];
   const actionPartIds: string[] = [];
+  const occupiedChannels = occupiedActionChannels(overlays, character, protectedIds);
   const service = new CharacterMotionService();
   const clip = pose.parts.some(({ referencePivot }) => referencePivot)
     ? createCharacterPartAnimationClip(project, address.shotId, address.layerId) : undefined;
@@ -217,8 +254,8 @@ export function planCharacterBodyPose(
       continue;
     }
     const writable = resolveBodyPosePartProperties(part, clip);
-    for (const track of overlays?.layeredCharacterAction?.action.tracks ?? []) {
-      if (track.partId === partId) delete writable[track.property];
+    for (const channel of occupiedChannels) {
+      if (channel.partId === partId) delete writable[channel.property];
     }
     if (Object.keys(writable).length !== Object.keys(properties).length) actionPartIds.push(partId);
     next = service.apply(next, { ...address, partId, autoKey: true }, writable);
