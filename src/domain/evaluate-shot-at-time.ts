@@ -1064,6 +1064,13 @@ export function evaluateShotAtTime(
       const primarySegment = layeredSegments.length > 0
         ? layeredSegments.slice().sort(compareCharacterActionSegments).at(-1)
         : undefined;
+      // A single segment takes the historical path byte-identically unless it
+      // actually authors a blend intent (#1522 weight/mode/mask or a #1523 fade
+      // ramp, which folds into the effective weight).
+      const needsMix = layeredSegments.length > 1 || layeredSegments.some((segment) =>
+        segment.contribution.weight !== 1 ||
+        segment.contribution.blendMode !== 'override' ||
+        segment.contribution.mask !== undefined);
       const layeredCharacterAction = primarySegment
         ? {
             action: primarySegment.action,
@@ -1072,7 +1079,7 @@ export function evaluateShotAtTime(
             loopIndex: primarySegment.resolved.loopIndex,
             holding: primarySegment.resolved.holding,
             mapping: primarySegment.resolved.mapping,
-            ...(layeredSegments.length > 1
+            ...(needsMix
               ? { contributions: layeredSegments.map((segment) => segment.contribution) }
               : {}),
           }

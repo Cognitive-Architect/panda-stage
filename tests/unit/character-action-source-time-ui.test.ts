@@ -100,7 +100,8 @@ it('confirms a trim/rate/loop draft in one Undo entry and cancels without writin
     await act(async () => draw());
     expect(button('裁剪/变速')).toBeDefined();
     await act(async () => button('裁剪/变速').click());
-    expect(fields().map((field) => field.value)).toEqual(['0', '1000', '1', 'on']);
+    // Source start, source end, rate, loop and the #1523 direction flag.
+    expect(fields().map((field) => field.value)).toEqual(['0', '1000', '1', 'on', 'on']);
     const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
     // Cancel leaves the project and History untouched.
     await act(async () => {

@@ -86,7 +86,6 @@ export function CharacterActionAtTimeControl({
     properties: AnimationProperty[];
     fadeInMs: number;
     fadeOutMs: number;
-    reverse: boolean;
   } | null>(null);
   const [error, setError] = useState('');
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
@@ -241,7 +240,6 @@ export function CharacterActionAtTimeControl({
     properties: event.mask?.properties ?? [],
     fadeInMs: event.fadeInMs ?? 0,
     fadeOutMs: event.fadeOutMs ?? 0,
-    reverse: event.reverse === true,
   });
   const applyBlendDraft = (): void => {
     if (!blendDraft) return;
@@ -258,7 +256,6 @@ export function CharacterActionAtTimeControl({
       mask,
       fadeInMs: blendDraft.fadeInMs || null,
       fadeOutMs: blendDraft.fadeOutMs || null,
-      reverse: blendDraft.reverse,
     });
     if (result.ok) setBlendDraft(null);
     setError(result.ok ? '' : result.error ?? '无法调整动作分层混合。');
@@ -431,6 +428,11 @@ export function CharacterActionAtTimeControl({
                       onChange={(change) => setSourceDraft((current) => current
                         ? { ...current, loop: change.target.checked }
                         : current)} />循环</label>
+                    <label><input aria-label="倒放源片段" type="checkbox" disabled={layer.locked}
+                      checked={sourceDraft.reverse}
+                      onChange={(change) => setSourceDraft((current) => current
+                        ? { ...current, reverse: change.target.checked }
+                        : current)} />倒放</label>
                     <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
                     <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
                     <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>
@@ -468,11 +470,6 @@ export function CharacterActionAtTimeControl({
                       onChange={(change) => setBlendDraft((current) => current
                         ? { ...current, fadeOutMs: Number(change.target.value) }
                         : current)} /></label>
-                    <label><input aria-label="动作倒放" type="checkbox" disabled={layer.locked}
-                      checked={blendDraft.reverse}
-                      onChange={(change) => setBlendDraft((current) => current
-                        ? { ...current, reverse: change.target.checked }
-                        : current)} />倒放</label>
                     <label>作用部件
                       <select multiple size={4} aria-label="动作作用部件" disabled={layer.locked || blendPartOptions.length === 0}
                         value={blendDraft.partIds}

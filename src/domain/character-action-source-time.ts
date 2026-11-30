@@ -268,7 +268,9 @@ export function resolveCharacterActionSourceSample(
     ? (mapping.reverse ? mapping.sourceStartMs : mapping.sourceEndMs)
     : mapping.loop
       ? mapping.reverse
-        ? mapping.sourceEndMs - Math.min(spanMs - 1e-6, Math.max(0, travelledMs))
+        // A reversed half-open pass starts just inside the exclusive end, so the
+        // terminal frame is never revisited at the cycle boundary.
+        ? mapping.sourceEndMs - Math.max(1e-6, Math.min(spanMs - 1e-6, Math.max(0, travelledMs)))
         : mapping.sourceStartMs + Math.min(spanMs - 1e-6, Math.max(0, travelledMs))
       : mapping.reverse
         ? mapping.sourceEndMs - travelledMs
