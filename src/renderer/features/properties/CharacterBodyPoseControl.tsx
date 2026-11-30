@@ -1,6 +1,7 @@
 import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
-  characterFaceAndMouthPartIds, deleteCharacterBodyPose, planCharacterBodyPose, resolveTimelineFrameTime, saveCharacterBodyPose,
+  characterFaceAndMouthPartIds, deleteCharacterBodyPose, duplicateCharacterBodyPoseMirrored, planCharacterBodyPose,
+  renameCharacterBodyPose, resolveTimelineFrameTime, saveCharacterBodyPose,
   type AdaptivePartsCharacter, type CharacterBodyPose, type Layer, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -36,6 +37,11 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const [selectedParts, setSelectedParts] = useState<readonly string[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  // #1525 pose library state: mirror preview/save, rename draft and an optional
+  // Part scope that keeps a local pose from touching other channels.
+  const [mirrorPreview, setMirrorPreview] = useState(false);
+  const [scopeToSelection, setScopeToSelection] = useState(false);
+  const [renameDraft, setRenameDraft] = useState<string | null>(null);
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
     plan: ReturnType<typeof planCharacterBodyPose> }>();
   const instance = editorProjectStore.getProjectInstanceId();
@@ -87,12 +93,14 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
     }
   }
 
-  function previewPose(selected: CharacterBodyPose): void {
+  function previewPose(selected: CharacterBodyPose, mirror = mirrorPreview): void {
     if (assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
     cancelPreview();
     setActivePoseId(selected.id);
     try {
-      const plan = planCharacterBodyPose(snapshot.project, address, selected.id);
+      const partIds = scopeToSelection && selectedParts.length ? selectedParts : undefined;
+      const plan = planCharacterBodyPose(snapshot.project, address, selected.id,
+        { ...(mirror ? { mirror: true } : {}), ...(partIds ? { partIds } : {}) });
       const list = (ids: readonly string[]) => ids.map(id => selected.parts.find(part => part.partId === id)?.partName ?? id).join('、');
       const feedback = [plan.missingPartIds.length ? `缺少部件：${list(plan.missingPartIds)}` : '',
         plan.actionPartIds.length ? `当前动作占用：${list(plan.actionPartIds)}` : ''].filter(Boolean);
@@ -116,6 +124,36 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== currentPreview.timeMs) return;
     editorProjectStore.updateProject(currentPreview.plan.project, '应用身体姿势');
     cancelPreview();
+  }
+
+  function saveMirroredCopy(): void {
+    if (!pose) return;
+    cancelPreview();
+    try {
+      const state = editorProjectStore.getSnapshot();
+      if (!state) return;
+      const result = duplicateCharacterBodyPoseMirrored(state.project, address, pose.id, `${pose.name} 镜像`);
+      editorProjectStore.updateProject(result.project, '保存镜像身体姿势');
+      setActivePoseId(result.poseId);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法保存镜像姿势。');
+    }
+  }
+
+  function commitRename(): void {
+    if (!pose || renameDraft === null) return;
+    cancelPreview();
+    try {
+      const state = editorProjectStore.getSnapshot();
+      if (!state) return;
+      const project = renameCharacterBodyPose(state.project, address, pose.id, renameDraft);
+      if (project !== state.project) editorProjectStore.updateProject(project, '重命名身体姿势');
+      setRenameDraft(null);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法重命名身体姿势。');
+    }
   }
 
   function remove(): void {
@@ -143,11 +181,35 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
         layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !onDraft || assemblingArm} onSelect={previewPose} />
       <div className="animation-curve-fields">
+        <label><input type="checkbox" aria-label="镜像预览姿势" disabled={layer.locked}
+          checked={mirrorPreview} onChange={(event) => {
+            const next = event.target.checked;
+            setMirrorPreview(next);
+            if (pose) previewPose(pose, next);
+          }} />镜像</label>
+        <label><input type="checkbox" aria-label="仅作用于已选部件" disabled={layer.locked || !selectedParts.length}
+          checked={scopeToSelection && Boolean(selectedParts.length)}
+          onChange={(event) => {
+            setScopeToSelection(event.target.checked);
+            if (pose) previewPose(pose, mirrorPreview);
+          }} />仅所选部件</label>
+      </div>
+      <div className="animation-curve-fields">
       {currentPreview ? <>
         <Button onClick={apply} disabled={layer.locked}>应用并落键</Button>
         <Button onClick={cancelPreview} variant="secondary">取消预览</Button>
-      </> : <Button onClick={remove} disabled={layer.locked} variant="secondary">删除姿势</Button>}
+      </> : <>
+        <Button onClick={remove} disabled={layer.locked} variant="secondary">删除姿势</Button>
+        <Button onClick={saveMirroredCopy} disabled={layer.locked} variant="secondary">另存镜像</Button>
+        <Button onClick={() => setRenameDraft(pose.name)} disabled={layer.locked} variant="secondary">重命名</Button>
+      </>}
       </div>
+      {renameDraft !== null ? <div className="animation-curve-fields">
+        <label>新名称<input maxLength={64} aria-label="姿势新名称" disabled={layer.locked} value={renameDraft}
+          onChange={(event) => setRenameDraft(event.target.value)} /></label>
+        <Button disabled={layer.locked || !renameDraft.trim()} onClick={commitRename}>确定</Button>
+        <Button variant="secondary" onClick={() => setRenameDraft(null)}>取消</Button>
+      </div> : null}
     </> : null}
     {bodyParts.length ? <details className="animation-key-selection">
       <summary>保存当前姿势</summary>

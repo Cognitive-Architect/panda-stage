@@ -4,8 +4,13 @@ import {
   createCharacterPartAnimationClip, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
+import {
+  mirrorSemanticSlot,
+  resolveCharacterSemanticPartSlots,
+  type CharacterSemanticSlot,
+} from '../character-semantic-slots';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { CharacterBodyPoseSchema, type CharacterBodyPose } from '../models/character';
+import { CharacterBodyPoseSchema, type AdaptivePartsCharacter, type CharacterBodyPose } from '../models/character';
 import type { AnimationClipV0 } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
@@ -80,15 +85,124 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
     ? { ...character, bodyPoses: [...saved, pose] } : entry) });
 }
 
-export function planCharacterBodyPose(project: Project, address: BodyPoseAddress, poseId: string): {
+/**
+ * #1525: mirror one stored pose. `swapSides` (the default) moves each Part to
+ * its opposite-side counterpart when the rig exposes one through semantic
+ * slots, so a raised right arm becomes a raised left arm; without a counterpart
+ * the Part is mirrored in place. Either way the horizontal offset and the
+ * rotation flip sign, which is exactly what a mirror about the vertical axis
+ * does to a pivot-relative Part pose.
+ */
+export function mirrorCharacterBodyPose(
+  character: AdaptivePartsCharacter,
+  pose: CharacterBodyPose,
+  options?: { swapSides?: boolean },
+): CharacterBodyPose {
+  const swapSides = options?.swapSides !== false;
+  const slots = resolveCharacterSemanticPartSlots(character);
+  const bySlot = new Map<CharacterSemanticSlot, string>();
+  for (const entry of slots.values()) {
+    if (!bySlot.has(entry.slot)) bySlot.set(entry.slot, entry.partId);
+  }
+  const claimed = new Set<string>();
+  const parts = pose.parts.flatMap((part) => {
+    const slot = slots.get(part.partId)?.slot;
+    const counterpart = swapSides && slot ? bySlot.get(mirrorSemanticSlot(slot)) : undefined;
+    const targetPartId = counterpart ?? part.partId;
+    if (claimed.has(targetPartId)) return [];
+    claimed.add(targetPartId);
+    const properties = { ...part.properties };
+    if (properties['transform.offsetX'] !== undefined) properties['transform.offsetX'] = -properties['transform.offsetX'];
+    if (properties['transform.rotationDeg'] !== undefined) properties['transform.rotationDeg'] = -properties['transform.rotationDeg'];
+    const swapped = targetPartId !== part.partId;
+    const partName = swapped
+      ? character.parts.find((entry) => entry.partId === targetPartId)?.displayName
+      : part.partName;
+    return [{
+      partId: targetPartId,
+      ...(partName ? { partName } : {}),
+      properties,
+      // A pivot is Part-local: a swapped Part must not inherit the source pivot.
+      ...(!swapped && part.referencePivot ? { referencePivot: part.referencePivot } : {}),
+    }];
+  });
+  return CharacterBodyPoseSchema.parse({ id: pose.id, name: pose.name, parts });
+}
+
+/** Store a mirrored copy of one pose under its own name. */
+export function duplicateCharacterBodyPoseMirrored(
+  project: Project,
+  address: BodyPoseAddress,
+  poseId: string,
+  nameInput: string,
+  createId: () => string = () => crypto.randomUUID(),
+): { project: Project; poseId: string } {
+  const { character } = resolveBodyPoseTarget(project, address);
+  const pose = character.bodyPoses?.find(({ id }) => id === poseId);
+  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const saved = character.bodyPoses ?? [];
+  if (saved.length >= 64) throw new Error('一个角色最多可保存 64 个身体姿势。');
+  const name = nameInput.trim() || `${pose.name} 镜像`;
+  if (!name || name.length > 64 || saved.some((entry) => entry.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
+  }
+  const mirrored = mirrorCharacterBodyPose(character, pose);
+  const id = createId();
+  const next = CharacterBodyPoseSchema.parse({ ...mirrored, id, name });
+  return {
+    poseId: id,
+    project: ProjectSchema.parse({
+      ...project,
+      characters: project.characters.map((entry) => entry === character
+        ? { ...character, bodyPoses: [...saved, next] }
+        : entry),
+    }),
+  };
+}
+
+/** Rename one stored pose; the pose content and its identity stay untouched. */
+export function renameCharacterBodyPose(
+  project: Project,
+  address: BodyPoseAddress,
+  poseId: string,
+  nameInput: string,
+): Project {
+  const { character } = resolveBodyPoseTarget(project, address);
+  const saved = character.bodyPoses ?? [];
+  const pose = saved.find(({ id }) => id === poseId);
+  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const name = nameInput.trim();
+  if (!name || name.length > 64 ||
+      saved.some((entry) => entry.id !== poseId && entry.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
+  }
+  if (pose.name === name) return project;
+  return ProjectSchema.parse({
+    ...project,
+    characters: project.characters.map((entry) => entry === character
+      ? { ...character, bodyPoses: saved.map((candidate) => candidate.id === poseId ? { ...candidate, name } : candidate) }
+      : entry),
+  });
+}
+
+export function planCharacterBodyPose(
+  project: Project,
+  address: BodyPoseAddress,
+  poseId: string,
+  options?: { mirror?: boolean; partIds?: readonly string[] },
+): {
   project: Project;
   missingPartIds: string[];
   actionPartIds: string[];
 } {
   const { character, overlays, availableParts } = resolveBodyPoseTarget(project, address);
-  const pose = character.bodyPoses?.find(({ id }) => id === poseId);
-  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const stored = character.bodyPoses?.find(({ id }) => id === poseId);
+  if (!stored) throw new Error('该身体姿势不属于当前角色。');
   if (overlays?.characterAction) throw new Error('请在整人动作段外应用身体姿势。');
+  // #1525: mirroring and a local Part scope are resolved before any write, so a
+  // preview shows exactly what "应用" would commit.
+  const pose = options?.mirror ? mirrorCharacterBodyPose(character, stored) : stored;
+  const scope = options?.partIds?.length ? new Set(options.partIds) : undefined;
   const missingPartIds: string[] = [];
   const actionPartIds: string[] = [];
   const service = new CharacterMotionService();
@@ -97,6 +211,7 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
   let next = project;
   for (const part of pose.parts) {
     const { partId, properties } = part;
+    if (scope && !scope.has(partId)) continue;
     if (!availableParts.has(partId)) {
       missingPartIds.push(partId);
       continue;
