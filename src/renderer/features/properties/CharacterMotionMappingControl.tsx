@@ -1,8 +1,8 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import {
-  MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
-  suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule, type Layer,
-  type LayeredCharacterAction, type Shot,
+  MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveCharacterSemanticPartSlots,
+  resolveTimelineFrameTime, suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule,
+  type CharacterSemanticSlot, type Layer, type LayeredCharacterAction, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
@@ -14,6 +14,29 @@ interface CharacterMotionMappingControlProps {
   shot: Shot;
   layer: Layer;
 }
+
+/** Short product names for the shared semantic body slots (#1524). */
+const SEMANTIC_SLOT_LABELS: Readonly<Record<CharacterSemanticSlot, string>> = {
+  head: '头部',
+  neck: '颈部',
+  torso: '躯干',
+  hips: '胯部',
+  'upperArm.L': '左大臂',
+  'lowerArm.L': '左小臂',
+  'hand.L': '左手',
+  'upperArm.R': '右大臂',
+  'lowerArm.R': '右小臂',
+  'hand.R': '右手',
+  'upperLeg.L': '左大腿',
+  'lowerLeg.L': '左小腿',
+  'foot.L': '左脚',
+  'upperLeg.R': '右大腿',
+  'lowerLeg.R': '右小腿',
+  'foot.R': '右脚',
+  'accessory.L': '左配件',
+  'accessory.R': '右配件',
+  accessory: '配件',
+};
 
 type Source = { character: AdaptivePartsCharacter; action: LayeredCharacterAction };
 const sourceKey = ({ character, action }: Source) => `${character.id}:${action.id}`;
@@ -55,6 +78,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const preview = pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
+  const sourceSlots = resolveCharacterSemanticPartSlots(source.character);
 
   useEffect(() => () => {
     if (activeDraft.current) {
@@ -76,6 +100,11 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
     setRules(values => values.map(entry => entry.sourcePartId === rule.sourcePartId ? rule : entry));
   }
 
+  function slotLabel(rule: CharacterMotionMappingRule): string | null {
+    const slot = rule.semanticRole ?? sourceSlots.get(rule.sourcePartId)?.slot;
+    return slot ? SEMANTIC_SLOT_LABELS[slot] : null;
+  }
+
   function partLabel(id: string): string {
     return source.character.parts.find(({ partId }) => partId === id)?.displayName ?? id;
   }
@@ -92,7 +121,13 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
       setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance });
-      setNotice(mapped.missingSourcePartIds.length ? `保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}` : '');
+      const notes = [
+        ...(mapped.missingSourcePartIds.length
+          ? [`保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}`]
+          : []),
+        ...mapped.warnings.map((warning) => `${partLabel(warning.sourcePartId)}：${warning.reason}`),
+      ];
+      setNotice([...new Set(notes)].join(' '));
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法预览动作映射。');
@@ -107,7 +142,9 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
 
   return <div>
     {rules.map(rule => <fieldset className="animation-curve-fields" key={rule.sourcePartId}>
-      <legend>{partLabel(rule.sourcePartId)}</legend>
+      <legend>{partLabel(rule.sourcePartId)}
+        {slotLabel(rule) ? ` · ${slotLabel(rule)}` : ''}
+      </legend>
       <label>目标部件<select value={parts.some(({ partId }) => partId === rule.targetPartId) ? rule.targetPartId : ''}
         disabled={layer.locked} onChange={event => editRule({ ...rule, targetPartId: event.target.value || undefined })}>
         <option value="">保留目标现状</option>
@@ -119,7 +156,12 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
       {rule.targetPartId ? <details className="animation-key-selection">
         <summary>校准</summary>
         <label><input type="checkbox" checked={rule.mirror} onChange={event => editRule({ ...rule, mirror: event.target.checked })} />镜像方向</label>
+        <label><input type="checkbox" aria-label="按骨骼比例适配位移"
+          checked={rule.translationScaleMode === 'auto-proportion'}
+          onChange={event => editRule({ ...rule,
+            translationScaleMode: event.target.checked ? 'auto-proportion' : 'explicit' })} />按骨骼比例适配</label>
         <label>位移比例<input type="number" min={0.01} max={100} step={0.01} value={rule.translationScale}
+          disabled={rule.translationScaleMode === 'auto-proportion'}
           onChange={event => editRule({ ...rule, translationScale: Number(event.target.value) })} /></label>
         <label>支点偏移 X<input type="number" value={rule.pivotOffset.x}
           onChange={event => editRule({ ...rule, pivotOffset: { ...rule.pivotOffset, x: Number(event.target.value) } })} /></label>
@@ -136,7 +178,14 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
     {preview ? <>
       <Button disabled={layer.locked} onClick={apply}>应用到当前实例</Button>
       <Button variant="secondary" onClick={cancel}>取消预览</Button>
-    </> : <Button disabled={layer.locked || !dispatch || !rules.some(rule => rule.targetPartId)} onClick={beginPreview}>预览映射</Button>}
+    </> : <>
+      <Button disabled={layer.locked || !dispatch || !rules.some(rule => rule.targetPartId)} onClick={beginPreview}>预览映射</Button>
+      <Button variant="secondary" disabled={layer.locked}
+        onClick={() => {
+          cancel();
+          setRules(structuredClone(suggestCharacterMotionMapping(source.character, source.action, target, { mirror: true })));
+        }}>左右镜像建议</Button>
+    </>}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
   </div>;

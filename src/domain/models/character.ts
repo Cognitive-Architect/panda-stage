@@ -12,6 +12,7 @@ import {
 import { FlaGraphicInstanceTransformOverridesV22Schema, type FlaGraphicInstanceTransformOverrides } from './flaGraphicInstanceOverrides';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
+import { CHARACTER_SEMANTIC_SLOTS } from '../character-semantic-slots';
 
 export const CharacterExpressionV19Schema = z
   .object({
@@ -1250,11 +1251,24 @@ function validateCharacterVectorSkins(
   });
 }
 
+export const CHARACTER_MOTION_TRANSLATION_SCALE_MODES = ['explicit', 'auto-proportion'] as const;
+
 export const CharacterMotionMappingRuleSchema = z.object({
   sourcePartId: IdSchema,
   targetPartId: IdSchema.optional(),
   mirror: z.boolean(),
   translationScale: FiniteNumberSchema.min(0.01).max(100),
+  /**
+   * #1524 stable semantic slot this rule matched ("left upper arm"). Kept so a
+   * re-opened mapping reports why two differently named Parts are paired and so
+   * a later re-suggestion does not have to guess names again.
+   */
+  semanticRole: z.enum(CHARACTER_SEMANTIC_SLOTS).optional(),
+  /**
+   * #1524 `auto-proportion` recomputes the translation multiplier from the
+   * rest Bone length ratio at apply time; `explicit` keeps `translationScale`.
+   */
+  translationScaleMode: z.enum(CHARACTER_MOTION_TRANSLATION_SCALE_MODES).optional(),
   pivotOffset: ArmPointSchema,
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
 }).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');

@@ -1,0 +1,174 @@
+import type { AdaptivePartsCharacter } from './models/character';
+
+/**
+ * #1524: the small, shared vocabulary used to match body Parts across two
+ * Characters whose Part names, array order and skeleton topology differ.
+ *
+ * A semantic slot is a stable product concept ("left upper arm"), not a Bone id
+ * and not a display name. Slots are derived from the Bone that drives a Part
+ * when the rig has one (the `#1447` Bone contract binds a Bone to at most one
+ * Part), and from the Part display name otherwise. Matching by slot is what
+ * lets a long-armed Character reuse a short-armed Character's action without
+ * falling back to name guessing or array position.
+ */
+export const CHARACTER_SEMANTIC_SLOTS = [
+  'head',
+  'neck',
+  'torso',
+  'hips',
+  'upperArm.L',
+  'lowerArm.L',
+  'hand.L',
+  'upperArm.R',
+  'lowerArm.R',
+  'hand.R',
+  'upperLeg.L',
+  'lowerLeg.L',
+  'foot.L',
+  'upperLeg.R',
+  'lowerLeg.R',
+  'foot.R',
+  'accessory.L',
+  'accessory.R',
+  'accessory',
+] as const;
+
+export type CharacterSemanticSlot = (typeof CHARACTER_SEMANTIC_SLOTS)[number];
+
+export interface CharacterSemanticPartSlot {
+  readonly partId: string;
+  readonly slot: CharacterSemanticSlot;
+  /** Bone that drives the Part, when the rig binds one. */
+  readonly boneId?: string;
+  /** Bone rest length in Character units; the proportion basis for retargeting. */
+  readonly boneLength?: number;
+}
+
+type Side = 'L' | 'R' | null;
+
+function normalizeName(value: string | undefined): string {
+  return (value ?? '')
+    .normalize('NFKC')
+    .toLocaleLowerCase()
+    .replaceAll(/[\s_\-.]/gu, ' ')
+    .trim();
+}
+
+function sideOf(normalized: string): Side {
+  const tokens = normalized.split(' ');
+  const has = (...candidates: string[]) => tokens.some((token) => candidates.includes(token));
+  if (has('l', 'left') || normalized.includes('左')) return 'L';
+  if (has('r', 'right') || normalized.includes('右')) return 'R';
+  return null;
+}
+
+function sideSuffix(side: Side): '' | '.L' | '.R' {
+  return side === 'L' ? '.L' : side === 'R' ? '.R' : '';
+}
+
+function slotFromName(normalized: string): CharacterSemanticSlot | null {
+  if (!normalized) return null;
+  const side = sideOf(normalized);
+  const containsAny = (...needles: string[]) => needles.some((needle) => normalized.includes(needle));
+  if (containsAny('head', '头')) return 'head';
+  if (containsAny('neck', '脖子', '颈')) return 'neck';
+  if (containsAny('hip', 'pelvis', 'waist', '胯', '腰')) return 'hips';
+  if (containsAny('torso', 'body', 'chest', 'spine', '躯干', '身体', '胸')) return 'torso';
+  if (containsAny('upper arm', 'upperarm', 'shoulder', '大臂', '上臂', '肩')) {
+    return `upperArm${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('lower arm', 'lowerarm', 'forearm', 'elbow', '小臂', '前臂', '肘')) {
+    return `lowerArm${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('hand', 'wrist', 'palm', '手', '腕')) {
+    return `hand${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('upper leg', 'upperleg', 'thigh', '大腿')) {
+    return `upperLeg${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('lower leg', 'lowerleg', 'shin', 'calf', '小腿')) {
+    return `lowerLeg${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('foot', 'feet', 'ankle', '脚')) {
+    return `foot${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  if (containsAny('accessory', 'prop', '附件', '配件')) {
+    return `accessory${sideSuffix(side)}` as CharacterSemanticSlot;
+  }
+  return null;
+}
+
+/** Opposite side of a paired slot; a side-less slot mirrors onto itself. */
+export function mirrorSemanticSlot(slot: CharacterSemanticSlot): CharacterSemanticSlot {
+  if (slot.endsWith('.L')) return `${slot.slice(0, -2)}.R` as CharacterSemanticSlot;
+  if (slot.endsWith('.R')) return `${slot.slice(0, -2)}.L` as CharacterSemanticSlot;
+  return slot;
+}
+
+/**
+ * Resolve every Part that maps to a semantic slot. Precedence is Bone name
+ * first (a rig-aware Part wins over a decorative name), then the Part display
+ * name. Duplicate slots keep the first Part in Part order so the result is
+ * stable and never depends on Map insertion by the caller.
+ */
+export function resolveCharacterSemanticPartSlots(
+  character: AdaptivePartsCharacter,
+): ReadonlyMap<string, CharacterSemanticPartSlot> {
+  const bonesByPartId = new Map<string, NonNullable<AdaptivePartsCharacter['bones']>[number][]>();
+  for (const bone of character.bones ?? []) {
+    if (!bone.partId) continue;
+    const list = bonesByPartId.get(bone.partId) ?? [];
+    list.push(bone);
+    bonesByPartId.set(bone.partId, list);
+  }
+  const byPartId = new Map<string, CharacterSemanticPartSlot>();
+  const claimed = new Set<CharacterSemanticSlot>();
+  for (const part of character.parts) {
+    const bone = bonesByPartId.get(part.partId)?.[0];
+    const slot = slotFromName(normalizeName(bone?.name)) ?? slotFromName(normalizeName(part.displayName));
+    if (!slot || claimed.has(slot)) continue;
+    claimed.add(slot);
+    byPartId.set(part.partId, {
+      partId: part.partId,
+      slot,
+      ...(bone ? { boneId: bone.id } : {}),
+      ...(bone?.length !== undefined ? { boneLength: bone.length } : {}),
+    });
+  }
+  return byPartId;
+}
+
+/** index of a Character's Parts by semantic slot. */
+export function characterSemanticSlotIndex(
+  character: AdaptivePartsCharacter,
+): ReadonlyMap<CharacterSemanticSlot, CharacterSemanticPartSlot> {
+  const index = new Map<CharacterSemanticSlot, CharacterSemanticPartSlot>();
+  for (const entry of resolveCharacterSemanticPartSlots(character).values()) {
+    if (!index.has(entry.slot)) index.set(entry.slot, entry);
+  }
+  return index;
+}
+
+/**
+ * Proportional translation/bone-length ratio of one target Part against its
+ * source counterpart. A missing, zero or non-finite basis returns `null` so the
+ * caller keeps its explicit authored scale instead of dividing by zero.
+ */
+export function characterPartProportionRatio(
+  source: CharacterSemanticPartSlot | undefined,
+  target: CharacterSemanticPartSlot | undefined,
+): number | null {
+  const sourceLength = source?.boneLength;
+  const targetLength = target?.boneLength;
+  if (
+    sourceLength === undefined ||
+    targetLength === undefined ||
+    !(sourceLength > 0) ||
+    !(targetLength > 0) ||
+    !Number.isFinite(sourceLength) ||
+    !Number.isFinite(targetLength)
+  ) {
+    return null;
+  }
+  return targetLength / sourceLength;
+}

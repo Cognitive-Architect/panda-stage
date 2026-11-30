@@ -1,4 +1,11 @@
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
+import {
+  characterPartProportionRatio,
+  characterSemanticSlotIndex,
+  mirrorSemanticSlot,
+  resolveCharacterSemanticPartSlots,
+  type CharacterSemanticSlot,
+} from '../character-semantic-slots';
 import { AnimationPropertySchema } from '../models/animationKeys';
 import {
   CharacterMotionMappingSchema, LayeredCharacterActionSchema,
@@ -19,22 +26,115 @@ function usableParts(character: AdaptivePartsCharacter) {
   return character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId));
 }
 
+function normalizePartName(name: string | undefined) {
+  return name?.trim().normalize('NFKC').toLocaleLowerCase();
+}
+
+/**
+ * Suggest one rule per action Part. Semantic slots win over display names, so
+ * two rigs that call the same limb differently still pair correctly (#1524);
+ * the historical unique-display-name match stays as the fallback.
+ */
 export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, action: LayeredCharacterAction,
-  target: AdaptivePartsCharacter): CharacterMotionMappingRule[] {
+  target: AdaptivePartsCharacter, options?: { mirror?: boolean }): CharacterMotionMappingRule[] {
   const targets = usableParts(target);
   const sources = usableParts(source);
+  const sourceSlots = resolveCharacterSemanticPartSlots(source);
+  const targetSlots = characterSemanticSlotIndex(target);
+  const mirror = options?.mirror === true;
   const ids = [...new Set(action.tracks.map(track => track.partId))];
   const selected = new Set<string>();
-  const normalize = (name: string | undefined) => name?.trim().normalize('NFKC').toLocaleLowerCase();
   return ids.map(sourcePartId => {
-    const name = normalize(sources.find(({ partId }) => partId === sourcePartId)?.displayName);
-    const candidates = name ? targets.filter(part => normalize(part.displayName) === name) : [];
+    const sourceSlot = sourceSlots.get(sourcePartId);
+    const wantedSlot: CharacterSemanticSlot | undefined = sourceSlot
+      ? (mirror ? mirrorSemanticSlot(sourceSlot.slot) : sourceSlot.slot)
+      : undefined;
+    const slotCandidate = wantedSlot ? targetSlots.get(wantedSlot) : undefined;
+    if (slotCandidate && !selected.has(slotCandidate.partId)) {
+      selected.add(slotCandidate.partId);
+      const ratio = characterPartProportionRatio(sourceSlot, slotCandidate);
+      return {
+        sourcePartId,
+        targetPartId: slotCandidate.partId,
+        mirror,
+        // `translationScale` stays the author's extra multiplier; the rest
+        // proportion is applied at plan time when both sides expose a Bone.
+        translationScale: 1,
+        semanticRole: wantedSlot,
+        translationScaleMode: ratio === null ? 'explicit' as const : 'auto-proportion' as const,
+        pivotOffset: { x: 0, y: 0 },
+        properties: [...AnimationPropertySchema.options],
+      };
+    }
+    const name = normalizePartName(sources.find(({ partId }) => partId === sourcePartId)?.displayName);
+    const candidates = name ? targets.filter(part => normalizePartName(part.displayName) === name) : [];
     const candidateId = candidates.length === 1 ? candidates[0]?.partId : undefined;
     const targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
     if (targetPartId) selected.add(targetPartId);
-    return { sourcePartId, targetPartId, mirror: false, translationScale: 1, pivotOffset: { x: 0, y: 0 },
+    return { sourcePartId, targetPartId, mirror, translationScale: 1, pivotOffset: { x: 0, y: 0 },
+      ...(sourceSlot ? { semanticRole: sourceSlot.slot } : {}),
       properties: [...AnimationPropertySchema.options] };
   });
+}
+
+/** Proportional basis of one mapped pair: the rest Bone length ratio. */
+function mappedTranslationScale(
+  rule: CharacterMotionMappingRule,
+  sourceSlots: ReturnType<typeof resolveCharacterSemanticPartSlots>,
+  targetPartSlots: ReturnType<typeof resolveCharacterSemanticPartSlots>,
+): number {
+  if (rule.translationScaleMode !== 'auto-proportion' || !rule.targetPartId) return rule.translationScale;
+  const ratio = characterPartProportionRatio(
+    sourceSlots.get(rule.sourcePartId),
+    targetPartSlots.get(rule.targetPartId),
+  );
+  return ratio === null
+    ? rule.translationScale
+    : Math.min(100, Math.max(0.01, ratio * rule.translationScale));
+}
+
+/**
+ * Per-Part retarget notes that must not block the whole mapping: a Part with no
+ * target on the other rig, or a pair whose Bone parent chain disagrees so the
+ * local rotation transfers without the same hierarchy.
+ */
+export function characterMotionMappingWarnings(
+  source: AdaptivePartsCharacter,
+  target: AdaptivePartsCharacter,
+  rules: readonly CharacterMotionMappingRule[],
+): { sourcePartId: string; reason: string }[] {
+  const sourceSlots = resolveCharacterSemanticPartSlots(source);
+  const targetSlots = characterSemanticSlotIndex(target);
+  const parentSlotOf = (character: AdaptivePartsCharacter, partId: string) => {
+    const part = character.parts.find((entry) => entry.partId === partId);
+    if (!part) return undefined;
+    const bone = (character.bones ?? []).find((entry) => entry.partId === partId);
+    const parentBoneId = bone?.parentBoneId ?? null;
+    if (!parentBoneId) return undefined;
+    const parentBone = (character.bones ?? []).find((entry) => entry.id === parentBoneId);
+    return parentBone?.partId ? resolveCharacterSemanticPartSlots(character).get(parentBone.partId)?.slot : undefined;
+  };
+  const warnings: { sourcePartId: string; reason: string }[] = [];
+  for (const rule of rules) {
+    if (!rule.targetPartId) {
+      warnings.push({ sourcePartId: rule.sourcePartId, reason: '目标角色没有匹配的部件，该部件动作会局部跳过。' });
+      continue;
+    }
+    const targetSlot = rule.semanticRole ? targetSlots.get(rule.semanticRole) : undefined;
+    if (targetSlot && targetSlot.partId !== rule.targetPartId) {
+      warnings.push({ sourcePartId: rule.sourcePartId, reason: '语义部位映射与所选目标部件不一致，请重新选择。' });
+      continue;
+    }
+    const sourceParent = parentSlotOf(source, rule.sourcePartId);
+    const targetParent = parentSlotOf(target, rule.targetPartId);
+    if (sourceParent && targetParent && sourceParent !== targetParent) {
+      warnings.push({ sourcePartId: rule.sourcePartId, reason: '两端父链语义不同，仅迁移局部姿态，不重排骨架。' });
+    }
+    if (!sourceSlots.has(rule.sourcePartId)) {
+      warnings.push({ sourcePartId: rule.sourcePartId, reason: '源部件没有语义部位，按名称映射，比例需手工校准。' });
+    }
+  }
+  return warnings;
 }
 
 /** Prepare the target occurrence and the saved mapping together so confirmation is one History entry. */
@@ -62,6 +162,11 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     for (const id of targetPartIds) if (!bases.has(id)) targetPartIds.delete(id);
   }
   const bySource = new Map(rules.map(rule => [rule.sourcePartId, rule]));
+  // #1524: proportion-aware retarget. A rule authored as `auto-proportion`
+  // derives its multiplier from the two rest Bone lengths, so a long-armed
+  // Character receives the same travel distance in its own units.
+  const sourceSlots = resolveCharacterSemanticPartSlots(source);
+  const targetPartSlots = resolveCharacterSemanticPartSlots(target);
   const missingSourcePartIds = new Set<string>();
   const tracks: LayeredCharacterAction['tracks'] = [];
   for (const track of sourceAction.tracks) {
@@ -73,7 +178,8 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     if (!rule.properties.includes(track.property)) continue;
     const translation = track.property === 'transform.offsetX' || track.property === 'transform.offsetY';
     const flip = rule.mirror && (track.property === 'transform.offsetX' || track.property === 'transform.rotationDeg');
-    const multiplier = (translation ? rule.translationScale : 1) * (flip ? -1 : 1);
+    const translationScale = mappedTranslationScale(rule, sourceSlots, targetPartSlots);
+    const multiplier = (translation ? translationScale : 1) * (flip ? -1 : 1);
     tracks.push({ ...track, partId: rule.targetPartId, keys: track.keys.map(key => ({ ...key, value: key.value * multiplier })) });
   }
   if (!tracks.length) throw new Error('没有可应用的身体部件属性。');
@@ -103,5 +209,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const durationMs = Math.max(...sourceAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs));
   const endMs = Math.min(shot.durationMs, startMs + durationMs);
   return { project: upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, createId),
-    missingSourcePartIds: [...missingSourcePartIds], startMs, endMs };
+    missingSourcePartIds: [...missingSourcePartIds],
+    warnings: characterMotionMappingWarnings(source, target, rules),
+    startMs, endMs };
 }
