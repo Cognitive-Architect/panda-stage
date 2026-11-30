@@ -22,22 +22,32 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 
 const root = path.resolve(__dirname, '..');
-const acceptance = path.resolve(
-  process.env.PANDA_R07B_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r07b-fla-character-recovery',
-);
-const ACCEPTANCE_BASE = path.resolve('D:/PandaStage-Acceptance');
+const {
+  assertRunDirectory,
+  assertRunId,
+  createRunDirectory,
+} = require('./lib/r07b-acceptance-dir.cjs');
+const RUN_BASE = path.resolve(process.env.PANDA_R07B_ACCEPTANCE_BASE ?? 'D:/PandaStage-Acceptance');
+const RUN_ID = process.env.PANDA_R07B_RUN_ID?.trim() ?? '';
+assertRunId(RUN_ID);
+const phase = (process.argv.find(arg => arg.startsWith('--phase=')) ?? '--phase=break').slice('--phase='.length);
+if (phase !== 'break' && phase !== 'followup' && phase !== 'resolve') {
+  throw new Error('--phase must be break, followup or resolve');
+}
+// A run owns a brand-new directory created by the break phase. The verifier
+// never recursively deletes an existing path: resolve/followup only accept the
+// directory whose owner marker matches this run id.
+const acceptance = phase === 'break'
+  ? createRunDirectory(RUN_BASE, RUN_ID)
+  : assertRunDirectory(RUN_BASE, RUN_ID);
 const projectRoot = path.join(acceptance, 'recovery.pandastage');
-const profile = path.join(acceptance, 'profile');
+const profile = path.join(acceptance, phase === 'followup' ? 'profile-followup' : 'profile');
 const sourceCopyPath = path.join(acceptance, 'source.fla');
 const SAMPLE_SOURCE = 'D:\\PandaStage-Acceptance\\issue-893-r1c-20261030-0d4aecbc\\source-readonly.fla';
 const EXPECTED_SOURCE_SHA = '0d4aecbc159990ce54b9d0d8c31ea0f3354cd7ed86df77bac19a562dfc761fa2';
 const DEFAULT_SOURCE = path.join(root, 'tests/fixtures/fla-dynamic-mask/MASK.fla');
 const SOURCE_OVERRIDE = process.env.PANDA_R07B_FLA_SOURCE?.trim();
 const FLA_SOURCE = SOURCE_OVERRIDE ? path.resolve(SOURCE_OVERRIDE) : DEFAULT_SOURCE;
-const phase = (process.argv.find(arg => arg.startsWith('--phase=')) ?? '--phase=break').slice('--phase='.length);
-if (phase !== 'break' && phase !== 'resolve') {
-  throw new Error('--phase must be break or resolve');
-}
 
 const CREATE_CHANNEL = 'fla:character-create';
 const STATUS_CHANNEL = 'fla:character-create-status';
@@ -45,13 +55,6 @@ const STORAGE_KEY = 'panda-stage:fla-character-create:pending:v1';
 
 function sha256(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
-}
-
-function assertAcceptanceRoot(target) {
-  const resolved = path.resolve(target);
-  if (resolved === ACCEPTANCE_BASE || !resolved.startsWith(ACCEPTANCE_BASE + path.sep)) {
-    throw new Error('The R07-B acceptance directory must be a child of ' + ACCEPTANCE_BASE + ': ' + resolved);
-  }
 }
 
 function prepareAcceptance() {
@@ -62,9 +65,6 @@ function prepareAcceptance() {
   if (FLA_SOURCE === SAMPLE_SOURCE) {
     assert.equal(sha256(sourceBytes), EXPECTED_SOURCE_SHA, 'Sample A no longer matches the authorized SHA-256');
   }
-  assertAcceptanceRoot(acceptance);
-  fs.rmSync(acceptance, { recursive: true, force: true });
-  fs.mkdirSync(acceptance, { recursive: true });
   fs.writeFileSync(sourceCopyPath, sourceBytes);
   fs.mkdirSync(profile, { recursive: true });
   fs.mkdirSync(projectRoot, { recursive: true });
@@ -81,11 +81,18 @@ function prepareAcceptance() {
 
 if (phase === 'break') {
   prepareAcceptance();
-} else if (!fs.existsSync(path.join(acceptance, 'phase1.json'))) {
-  throw new Error('The resolve phase requires phase1.json from the break phase.');
+} else {
+  if (!fs.existsSync(sourceCopyPath) || !fs.existsSync(projectRoot)) {
+    throw new Error('The followup/resolve phase requires the break phase artifacts.');
+  }
+  if (phase === 'resolve' && !fs.existsSync(path.join(acceptance, 'phase1.json'))) {
+    throw new Error('The resolve phase requires phase1.json from the break phase.');
+  }
+  fs.mkdirSync(profile, { recursive: true });
 }
 process.env.VITE_DEV_SERVER_URL = '';
-process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourceCopyPath;app.setPath('userData', profile);
+process.env.PANDA_STAGE_FLA_ACCEPTANCE_SOURCE = sourceCopyPath;
+app.setPath('userData', profile);
 
 const originalShowMessageBox = dialog.showMessageBox;
 const originalShowOpenDialog = dialog.showOpenDialog;
@@ -116,7 +123,7 @@ ipcMain.handle = (channel, listener) => {
     return realHandle(channel, async (event, raw) => {
       const response = await listener(event, raw);
       fault.createResponses.push(response?.ok
-        ? { ok: true, status: response.status }
+        ? { ok: true, status: response.status, hasProject: Object.prototype.hasOwnProperty.call(response.result ?? {}, 'project') }
         : { ok: false, status: response?.status, error: response?.error });
       if (response?.ok) fault.commits += 1;
       if (fault.armed && response?.ok) {
@@ -137,7 +144,7 @@ ipcMain.handle = (channel, listener) => {
       }
       const response = await listener(event, raw);
       fault.statusResponses.push(response?.ok
-        ? { ok: true, status: response.status }
+        ? { ok: true, status: response.status, hasProject: Object.prototype.hasOwnProperty.call(response.result ?? {}, 'project') }
         : { ok: false, status: response?.status, error: response?.error });
       return response;
     });
@@ -238,6 +245,9 @@ async function run() {
   win.show();
   win.focus();
   await delay(2600);
+  if (phase === 'followup') {
+    return runFollowup();
+  }
   if (phase === 'resolve') {
     return runResolve();
   }
@@ -351,6 +361,38 @@ async function run() {
   app.quit();
 }
 
+async function runFollowup() {
+  await win.loadFile(path.join(root, 'dist/renderer/index.html'), {
+    query: { flaF103Acceptance: '1' },
+  });
+  await waitFor(() => Boolean(window.__pandaStageFlaF103Acceptance), 'acceptance bridge');
+  const before = diskState();
+  await js(rootPath =>
+    window.__pandaStageFlaF103Acceptance.openProject(rootPath), projectRoot);
+  await waitFor(() => Boolean(document.querySelector('[data-testid="project-canvas-stage"]')), 'follow-up editor');
+  const edited = await js(() => window.__pandaStageFlaF103Acceptance.editUnsavedFixture());
+  assert.equal(edited.dirty, true, 'the follow-up edit is unsaved');
+  await js(() => window.__pandaStageFlaF103Acceptance.save());
+  await waitFor(() => {
+    const state = window.__pandaStageFlaF103Acceptance.inspect();
+    return state && state.dirty === false;
+  }, 'follow-up save persisted', 200);
+  const after = diskState();
+  assert.notEqual(
+    after.characterNames[0],
+    before.characterNames[0],
+    'a real subsequent save changed the persisted Project',
+  );
+  assert.equal(after.characters, before.characters, 'the follow-up save did not change the Character count');
+  fs.writeFileSync(
+    path.join(acceptance, 'followup.json'),
+    JSON.stringify({ before, after }, null, 2),
+    'utf8',
+  );
+  console.log('R07-B follow-up phase: a real subsequent save changed the Project after the commit');
+  app.quit();
+}
+
 async function runResolve() {
   const phase1 = JSON.parse(fs.readFileSync(path.join(acceptance, 'phase1.json'), 'utf8'));
   const pending = phase1.pending;
@@ -369,10 +411,25 @@ async function runResolve() {
   await waitFor(() => Boolean(document.querySelector('[data-testid="project-canvas-stage"]')), 'recovery reopens the Project', 300);
   await delay(600);
   const statusQuery = fault.statusRequests[requestsBeforeQuery];
+  const statusResponse = fault.statusResponses[requestsBeforeQuery];
   assert(statusQuery, 'the recovery panel queried the real status route');
   assert.equal(statusQuery.operationId, pending.operationId, 'the recovery query uses the persisted operationId');
   assert.equal(statusQuery.projectRoot, pending.projectRoot);
   assert.equal(statusQuery.projectId, pending.projectId);
+  assert(statusResponse, 'the real status route returned a response');
+  assert.equal(
+    statusResponse.hasProject,
+    false,
+    'Main returned an identity-only COMMITTED receipt after the legal follow-up save',
+  );
+  const followup = JSON.parse(
+    fs.readFileSync(path.join(acceptance, 'followup.json'), 'utf8'),
+  );
+  assert.equal(
+    followup.after.characterNames[0] !== followup.before.characterNames[0],
+    true,
+    'the follow-up save really changed the Project before recovery',
+  );
   const cleared = await js(() => window.localStorage.getItem('panda-stage:fla-character-create:pending:v1'));
   assert.equal(cleared, null, 'a verified COMMITTED result clears the pending credential: ' + JSON.stringify(await js(() => ({
     revision: document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision ?? null,
@@ -399,6 +456,11 @@ async function runResolve() {
   );
   assert(afterRecovery.assets >= baseline.assets, 'the created Character only adds its own part assets');
   assert.equal(afterRecovery.shots, 1, 'recovery did not change the Project Shots');
+  assert.equal(
+    afterRecovery.characterNames[0],
+    followup.after.characterNames[0],
+    'recovery preserves the legal follow-up edit instead of restoring the commit snapshot',
+  );
 
   const idempotent = await js(async (operationId, rootPath, projectId) => window.pandaStage.fla.getCharacterCreateStatus({
     format: 'panda-fla-character-create-status',
@@ -465,7 +527,6 @@ run().then(() => {
     // best effort evidence only
   }
   console.error(error);
-  process.exitCode = 1;
   win?.destroy();
-  app.quit();
+  app.exit(1);
 });

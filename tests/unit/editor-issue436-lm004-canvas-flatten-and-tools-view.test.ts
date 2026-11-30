@@ -1,10 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
-import {
-  TIMELINE_EXPANDED_MAX_HEIGHT,
-  TIMELINE_EXPANDED_MIN_HEIGHT,
-} from '../../src/renderer/features/timeline/timelineUiStore';
 import { canvasViewportStore } from '../../src/renderer/stores/canvasViewportStore';
 
 function source(path: string): string {
@@ -70,22 +66,9 @@ describe('Issue #436 LM-004 — Canvas visual flattening + viewport mode relocat
   });
   it('preserves the R1-R3 contracts (no Timeline geometry change, single right rail)', () => {
     const styles = readOrderedStylesheetSource();
-    const timeline = source(
-      'src/renderer/features/timeline/timelineUiStore.ts',
-    );
     const right = source('src/renderer/shell/RightWorkspace.tsx');
 
-    // R3 Timeline geometry: MIN/MAX (162/324) untouched.
-    expect(TIMELINE_EXPANDED_MIN_HEIGHT).toBe(162);
-    expect(TIMELINE_EXPANDED_MAX_HEIGHT).toBe(324);
-    // The source still derives MAX as 2×MIN, so the relationship stays
-    // auditable.
-    expect(timeline).toMatch(
-      /TIMELINE_EXPANDED_MAX_HEIGHT\s*=\s*TIMELINE_EXPANDED_MIN_HEIGHT\s*\*\s*2\b/u,
-    );
-    // The R3 hard cap on the live resize path must still be wired.
-    expect(styles).toContain('Issue #432 R3');
-
+    expect(styles).not.toContain('.bottom-workspace');
     // R1-R3 right rail: only 字幕 / 属性 / 工具 activities.
     expect(right).toContain("{ id: 'subtitles', label: '字幕'");
     expect(right).toContain("{ id: 'properties', label: '属性'");

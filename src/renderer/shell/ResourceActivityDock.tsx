@@ -7,7 +7,6 @@ import {
   useState,
 } from 'react';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import type { Project } from '../../domain';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
 import { AssetLibrary } from '../features/assets/AssetLibrary';
 import type { AssetWorkspaceView } from '../features/assets/AssetLibrary';
@@ -29,7 +28,10 @@ import type {
   PendingFlaCharacterCreateCredential,
   PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
-import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
+import type {
+  FlaCharacterCreateOutcome,
+  FlaCharacterCreateStatusResponse,
+} from '../../shared/fla-character-create-api';
 import type {
   AdaptivePartsAssemblyActionsRef,
   CharacterWorkspaceView,
@@ -91,7 +93,7 @@ export interface ResourceActivityDockProps {
   onResolvePendingFlaCharacterRecovery?(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
-    committedProject?: Project,
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange?(
     credential: PendingFlaCharacterCreateCredential | null,

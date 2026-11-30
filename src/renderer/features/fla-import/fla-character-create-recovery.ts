@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { Project } from '../../../domain';
 import type {
   FlaCharacterCreateErrorCode,
   FlaCharacterCreateOutcome,
@@ -370,6 +371,62 @@ export function matchesPendingFlaCharacterCreateOutcome(
     result.savedRevision === credential.baseRevision + 1 &&
     result.identity.planId === credential.planId &&
     result.identity.poseIdentity === credential.poseIdentity;
+}
+
+export type FlaCharacterCommittedArtifacts = 'complete' | 'partial' | 'absent';
+
+/**
+ * Verifies a COMMITTED result against the Project that is currently persisted.
+ * This mirrors the Main journal's artifact check: a subsequent legal save may
+ * make the whole Project differ from the commit snapshot (identity-only reply),
+ * but the created Character, its default VoiceProfile, its image Assets and
+ * Part links must still match before the pending credential may be cleared.
+ * Missing or modified artifacts are reported as `partial`/`absent`; the caller
+ * must keep the credential and the existing safe handling instead of creating,
+ * rolling back or overwriting the user's Project.
+ */
+export function verifyCommittedFlaCharacterArtifacts(
+  result: FlaCharacterCreateOutcome,
+  project: Project,
+): FlaCharacterCommittedArtifacts {
+  const character = project.characters.find(
+    candidate => candidate.id === result.characterId,
+  );
+  const voice = project.voiceProfiles.find(
+    candidate => candidate.id === result.voiceProfileId,
+  );
+  const expectedAssetIds = new Set(result.assets.map(entry => entry.assetId));
+  const hasAnyExpectedAsset = project.assets.some(asset =>
+    expectedAssetIds.has(asset.id),
+  );
+  if (!character && !voice && !hasAnyExpectedAsset) return 'absent';
+  if (
+    !character ||
+    character.mode !== 'adaptive-parts' ||
+    character.defaultVoiceProfileId !== result.voiceProfileId
+  ) {
+    return 'partial';
+  }
+  if (!voice || voice.characterId !== result.characterId) return 'partial';
+  for (const entry of result.assets) {
+    const asset = project.assets.find(candidate => candidate.id === entry.assetId);
+    if (
+      !asset ||
+      asset.kind !== 'image' ||
+      asset.relativePath !== entry.relativePath ||
+      asset.sha256 !== entry.sha256
+    ) {
+      return 'partial';
+    }
+    if (
+      !character.parts.some(
+        part => part.partId === entry.partId && part.assetId === entry.assetId,
+      )
+    ) {
+      return 'partial';
+    }
+  }
+  return 'complete';
 }
 
 export async function queryPendingFlaCharacterCreateStatus(

@@ -16,15 +16,9 @@ describe('Issue 220 Dialogue Sheet bottom-layout contract', () => {
   const timelineRule = cssRule(styles, '.timeline-dock');
   const headerRule = cssRule(styles, '.timeline-header');
   const dialogueRule = cssRule(styles, '.dialogue-sheet');
-  const historyRule = cssRule(
-    styles,
-    '.bottom-workspace > .history-controls',
-  );
 
-  it('keeps the fixed BottomWorkspace boundary and scrolls Timeline content inside it', () => {
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*\{[\s\S]*?min-height:\s*132px;[\s\S]*?max-height:\s*168px;[\s\S]*?overflow:\s*hidden;/u,
-    );
+  it('retires the fixed BottomWorkspace shell and keeps Timeline content scrolling inside Dockview', () => {
+    expect(styles).not.toContain('.bottom-workspace');
     expect(timelineRule).toContain('flex: 1 1 auto;');
     expect(timelineRule).toContain('min-height: 0;');
     expect(timelineRule).toContain('overflow-x: hidden;');
@@ -38,7 +32,6 @@ describe('Issue 220 Dialogue Sheet bottom-layout contract', () => {
     expect(styles).toMatch(
       /\.timeline-ruler-scroll\s*\{[\s\S]*?flex:\s*0 0 64px;[\s\S]*?height:\s*64px;/u,
     );
-    expect(historyRule).toContain('flex: 0 0 auto;');
   });
 
   it('keeps Dialogue authoring content as scrollable content instead of a clipped flex item', () => {

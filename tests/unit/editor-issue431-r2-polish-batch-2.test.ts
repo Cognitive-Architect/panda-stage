@@ -1,11 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
-import {
-  TIMELINE_BOTTOM_WORKSPACE_BORDER_HEIGHT,
-  TIMELINE_EXPANDED_CORE_MIN_HEIGHT,
-  TIMELINE_EXPANDED_MIN_HEIGHT,
-} from '../../src/renderer/features/timeline/timelineUiStore';
 
 function source(path: string): string {
   if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
@@ -13,36 +8,6 @@ function source(path: string): string {
 }
 
 describe('Issue #431 R2 Subtitle Workspace polish P-04 / P-05 / P-06', () => {
-  it('P-04: removes the obsolete bottom Task Tray presentation reservation only', () => {
-    const timeline = source('src/renderer/features/timeline/TimelineDock.tsx');
-    const timelineUi = source(
-      'src/renderer/features/timeline/timelineUiStore.ts',
-    );
-    const styles = source('src/renderer/styles.css');
-    const issue431Start = styles.indexOf('/* Issue #431 P-04:');
-    const issue431 = styles.slice(issue431Start);
-
-    expect(timeline).not.toContain('timeline-task-tray');
-    expect(issue431Start).toBeGreaterThanOrEqual(0);
-    expect(issue431).not.toContain('.timeline-task-tray');
-    expect(timelineUi).toContain(
-      'expandedHeightPx: TIMELINE_EXPANDED_MIN_HEIGHT',
-    );
-    expect(timelineUi).not.toContain('TIMELINE_TASK_TRAY_');
-    expect(TIMELINE_EXPANDED_MIN_HEIGHT).toBe(
-      TIMELINE_EXPANDED_CORE_MIN_HEIGHT +
-        TIMELINE_BOTTOM_WORKSPACE_BORDER_HEIGHT,
-    );
-    expect(TIMELINE_EXPANDED_MIN_HEIGHT).toBe(162);
-
-    // P-04 must not move or reshape the Timeline's real core.
-    expect(timeline).toContain('data-timeline-layer="toolbar"');
-    expect(timeline).toContain('data-timeline-layer="ruler"');
-    expect(timeline).toContain('data-track-kind="subtitle"');
-    expect(timeline).toContain('data-track-kind="audio"');
-    expect(timeline).toContain('data-testid="timeline-collapse"');
-  });
-
   it('P-05: gives AUTHORING one stable scroll body and one shared content gutter', () => {
     const sheet = source('src/renderer/features/dialogue/DialogueSheet.tsx');
     const styles = source('src/renderer/styles.css');

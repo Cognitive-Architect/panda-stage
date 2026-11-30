@@ -181,24 +181,3 @@
   overflow: visible;
 }
 
-.editor-layout[data-shell-mode='portrait']
-  > .bottom-workspace[data-presentation='portrait'] {
-  height: auto;
-  min-height: 0;
-  max-height: none;
-  overflow-x: hidden;
-  overflow-y: auto;
-  border-radius: 14px;
-}
-
-.editor-layout[data-shell-mode='portrait']
-  > .bottom-workspace[data-presentation='portrait']
-  .timeline-dock {
-  overflow: visible;
-}
-
-.editor-layout[data-shell-mode='portrait']
-  > .bottom-workspace[data-presentation='portrait'][hidden] {
-  display: none !important;
-}
-

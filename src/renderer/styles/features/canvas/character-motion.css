@@ -420,13 +420,8 @@
   flex: 0 0 48px;
   min-height: 48px;
   height: 48px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .bottom-workspace[data-resizable='true']
-  .timeline-dock .timeline-media-lanes .character-motion-overview-lane .timeline-lane-label,
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .timeline-dock .timeline-media-lanes .character-motion-overview-lane .timeline-lane-label {
+}.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
+  .timeline-dock .timeline-media-lanes .character-motion-overview-lane .timeline-lane-label{
   padding-inline: 2px 4px;
   font-size: 11px;
 }

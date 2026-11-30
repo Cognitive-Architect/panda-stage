@@ -128,7 +128,7 @@ function project(relocation: Relocation) {
   };
 }
 
-const retiredDrawerStyles = new Set(['G005', 'G009', 'G011', 'G077', 'G092', 'G121']);
+const retiredDrawerStyles = new Set(['G005', 'G009', 'G011', 'G013', 'G046', 'G065', 'G077', 'G092', 'G121']);
 
 describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
   it('registers the seven P2-19 and five P2-21 segments with exact ownership', () => {
@@ -193,7 +193,6 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
 
   it('preserves Quick/History and Tools producers, hosts, states, and geometry owners', () => {
     const compact = readFileSync(resolve(root, 'src/renderer/shell/WorkbenchCommandBar.tsx'), 'utf8');
-    const history = readFileSync(resolve(root, 'src/renderer/features/editor/HistoryControls.tsx'), 'utf8');
     const shortcuts = readFileSync(resolve(root, 'src/renderer/features/editor/useHistoryShortcuts.ts'), 'utf8');
     const tools = readFileSync(resolve(root, 'src/renderer/shell/ProjectToolsDrawer.tsx'), 'utf8');
     const right = readFileSync(resolve(root, 'src/renderer/shell/RightWorkspace.tsx'), 'utf8');
@@ -204,8 +203,7 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
     expect(compact).toContain('useHistoryCommands(blocked)');
     expect(compact).toContain('data-save-state={saveState}');
     expect(compact).toContain('testId="workbench-file-menu"');
-    expect(history).toContain('useHistoryShortcuts(undo, redo)');
-    expect(history).toContain('data-history-presentation={presentation}');
+    expect(compact).toContain('data-testid="history-controls"');
     expect(shortcuts).toContain("key === 'z'");
     expect(shortcuts).toContain("key === 'y'");
 
@@ -222,7 +220,7 @@ describe('Issue #552 B13 P2-19 quick/history and P2-21 tools contract', () => {
     expect(editorShell).toContain('data-testid="editor-body"');
     // The retired BottomWorkspace no longer hosts Timeline/History; the
     // Dockview timeline panel remains the single production owner.
-    expect(timelineUi).toContain('setHeightMax(');
+    expect(timelineUi).toContain('setExpanded(');
     expect(editorShell).toContain('timeline: <div className="workbench-timeline"');
     expect(editorShell.match(/<TimelineDock\b/gu)).toHaveLength(1);
     // #653 adds a session-only Camera mode to this shell. Keep the historical

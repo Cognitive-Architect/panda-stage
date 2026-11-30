@@ -41,12 +41,12 @@
       "script": "verify:issue663-dialogue-voice",
       "suite": "editor",
       "subsystem": "dialogue",
-      "status": "active",
+      "status": "manual",
       "platform": "windows",
-      "runIn": "local",
+      "runIn": "manual",
       "owner": "dialogue",
       "supersedes": null,
-      "notes": "Real sandboxed landscape Cloud Touch chooser integration: touch/mouse Ready selection, immediate bound UI, one-command History, change/remove, unavailable assets and BGM/SFX isolation. Human hardware/listening acceptance remains separate."
+      "notes": "RETIRED from the active R07 gate set (#1517): the harness registers a historical IPC subset and no longer matches the desktop workbench's audio-preview routes. The Cloud Touch/landscape root assertion was migrated to the fixed desktop root, but the script still needs a separate harness repair before it can run. Dialogue audio binding, unavailable assets and one-command History remain covered by focused unit tests (`dialogue-audio-trim`, `dialogue-silence-export-capture`); real listening remains OWNER UAT."
     },
     {
       "id": "issue659-preview-mixer",
@@ -989,12 +989,12 @@
       "script": "verify:issue609-character-assembly",
       "suite": "character",
       "subsystem": "character",
-      "status": "active",
+      "status": "manual",
       "platform": "windows",
-      "runIn": "local",
+      "runIn": "manual",
       "owner": "character",
       "supersedes": null,
-      "notes": "Bounded Issue #609 real Electron production-UI proof for composite Character creation/edit, Body-only raw placement, and one-layer Shot placement; synthetic fixture input and screenshot evidence are not human acceptance."
+      "notes": "RETIRED from the active R07 gate set (#1517): the fixture schema drifted (missing `keywords`) before any UI step, and its BottomWorkspace resize/timeline-handle modes no longer exist in the Dockview shell. The still-valid assembly creation/single-revision behavior is covered by `r06-assembly`; composite Character editing remains OWNER UAT until the historical harness is repaired in a scoped follow-up."
     },
     {
       "id": "issue816-dl01",
@@ -1330,7 +1330,7 @@
       "runIn": "local",
       "owner": "reshell",
       "supersedes": null,
-      "notes": "R07-B bounded Electron proof on the real Main journal using the dynamic-mask fixture: a FLA Character commit whose IPC reply is lost persists a complete pending credential, stays locked, and after an application restart resolves COMMITTED through the Project Center recovery panel, reopens the Project with exactly one new revision and Character, preserves existing content, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. Synthetic fault injection is not OWNER human acceptance."
+      "notes": "R07-FIX bounded Electron proof on the real Main journal using a fresh owned per-run acceptance directory: a FLA Character commit whose IPC reply is lost persists a complete pending credential and stays locked; a real subsequent save then makes Main return an identity-only COMMITTED receipt; after an application restart the Project Center panel verifies the created Character/VoiceProfile/Assets/Part links, preserves the follow-up edit, reopens the Project, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. The verifier never recursively deletes an existing directory. Synthetic fault injection is not OWNER human acceptance."
     },
     {
       "id": "r06-product-preview",

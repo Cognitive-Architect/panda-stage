@@ -135,7 +135,7 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(queryBody).not.toContain("status.status === 'RECOVERY_REQUIRED') {\n        setSafeExitAvailable(true)");
   });
 
-  it('verifies the reopened persisted Project instead of a fresh revision counter', () => {
+  it('verifies the committed transaction artifacts instead of a fresh revision counter', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const recovery = source('src/renderer/features/fla-import/FlaCharacterCreateRecoveryPanel.tsx');
     const recoveryBlock = shell.slice(
@@ -143,23 +143,22 @@ describe('F1-04 import transaction UI safeguards', () => {
       shell.indexOf('const openProjectCenter'),
     );
 
-    // A fresh open restarts the session revision at 0, so the reentry branch
-    // must compare the committed Project content, not require revision >= base+1.
-    expect(recovery).toContain("const committedProject = 'project' in status.result");
+    // A fresh open restarts the session revision at 0, and any later save makes
+    // Main return an identity-only COMMITTED receipt. The panel must hand the
+    // whole trusted outcome to the shell, which verifies the created artifacts.
     expect(recovery).toContain(
-      "await onResolved(credential, 'committed', committedProject)",
+      "await onResolved(credential, 'committed', status.result)",
     );
-    expect(recoveryBlock).toContain('committedProject?: Project');
-    expect(recoveryBlock).toContain('const contentMatches');
-    expect(recoveryBlock).toContain(
-      'reopened.project.characters.map(character => character.id)',
-    );
-    expect(recoveryBlock).toContain('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+    expect(recoveryBlock).toContain('committedOutcome?: FlaCharacterCreateOutcome');
+    expect(recoveryBlock).toContain('verifyCommittedFlaCharacterArtifacts(');
+    expect(recoveryBlock).toContain('artifacts !== \'complete\'');
+    expect(recoveryBlock).toContain('没有找到本次创建的角色、默认语音或资源');
+    expect(recoveryBlock).toContain('无法完整核对。核对记录已保留');
     expect(recoveryBlock).toContain(
       'reopened.revision < credential.baseRevision + 1',
     );
     expect(
-      recoveryBlock.indexOf('const contentMatches'),
+      recoveryBlock.indexOf('verifyCommittedFlaCharacterArtifacts('),
     ).toBeLessThan(
       recoveryBlock.indexOf('reopened.revision < credential.baseRevision + 1'),
     );

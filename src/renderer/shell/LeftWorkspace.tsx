@@ -1,5 +1,4 @@
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import type { Project } from '../../domain';
 import { ResourceActivityDock } from './ResourceActivityDock';
 import type { Ref } from 'react';
 import type { ResourceActivity, ResourceCommands } from './ResourceActivityDock';
@@ -14,7 +13,10 @@ import type {
   PendingFlaCharacterCreateCredential,
   PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
-import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
+import type {
+  FlaCharacterCreateOutcome,
+  FlaCharacterCreateStatusResponse,
+} from '../../shared/fla-character-create-api';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
 import type { EditorShellLayoutMode } from './shellMode';
 
@@ -40,7 +42,7 @@ export interface LeftWorkspaceProps {
   onResolvePendingFlaCharacterRecovery(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
-    committedProject?: Project,
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange(
     credential: PendingFlaCharacterCreateCredential | null,

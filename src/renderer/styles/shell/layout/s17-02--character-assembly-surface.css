@@ -32,16 +32,9 @@
 
 .character-assembly-canvas-owner[hidden] {
   display: none !important;
-}
-
-.editor-workspace-slot-properties.is-character-assembly-inactive,
-.bottom-workspace.is-character-assembly-inactive {
+}.editor-workspace-slot-properties.is-character-assembly-inactive{
   opacity: 0.38;
   filter: saturate(0.55);
   pointer-events: none;
   user-select: none;
-}
-
-.bottom-workspace.is-character-assembly-inactive {
-  transition: opacity 120ms ease;
 }

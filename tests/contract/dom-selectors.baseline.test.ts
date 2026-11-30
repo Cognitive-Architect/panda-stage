@@ -235,21 +235,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(styles).toMatch(
       /\.canvas-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
     );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*\{[\s\S]*?min-height:\s*132px;[\s\S]*?max-height:\s*168px;[\s\S]*?overflow:\s*hidden;/u,
-    );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*>\s*\.history-controls\s*\.history-actions\s*\{[\s\S]*?flex-wrap:\s*nowrap;/u,
-    );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*>\s*\.history-controls\s*\{[\s\S]*?border:\s*0;[\s\S]*?background:\s*transparent;/u,
-    );
-    expect(styles).toMatch(
-      /@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?grid-template-areas:[\s\S]*?"heading actions"[\s\S]*?"status status";/u,
-    );
-    expect(styles).not.toMatch(
-      /\.bottom-workspace\s*\{[^}]*overflow-y:\s*auto;/u,
-    );
+    expect(styles).not.toMatch(/\.bottom-workspace/u);
     expect(styles).toMatch(
       /html,[\s\S]*?#root\s*\{[\s\S]*?overflow:\s*hidden;/u,
     );
@@ -315,10 +301,11 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(banner).not.toContain('className="recovery-status-row"');
   });
 
-  it('locks history-controls selectors into HistoryControls', () => {
-    const code = readSource('renderer/features/editor/HistoryControls.tsx');
-    expect(code).toContain('className="history-controls"');
+  it('locks history-controls selectors into the workbench command bar', () => {
+    const code = readSource('renderer/shell/WorkbenchCommandBar.tsx');
     expect(code).toContain('data-testid="history-controls"');
+    expect(code).toContain('data-undo-count={history.undoCount}');
+    expect(code).toContain('data-redo-count={history.redoCount}');
   });
 
   it('locks canvas-stage selectors into CanvasStage', () => {

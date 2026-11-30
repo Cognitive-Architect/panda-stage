@@ -538,6 +538,7 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const expectedImports = expectedP227
       .slice()
       .sort((left, right) => left.canonicalOrder - right.canonicalOrder)
+      .filter(({ targetPath }) => existsSync(resolve(root, targetPath)))
       .map(({ targetPath }) => entryImportPath(targetPath));
 
     expect(imports.filter((candidate) => expectedImports.includes(candidate))).toEqual(expectedImports);
@@ -579,7 +580,9 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     }));
 
     for (const { expected, actual } of p227) {
-      const target = normalize(readFileSync(resolve(root, actual.targetPath), 'utf8'));
+      const targetPath = resolve(root, actual.targetPath);
+      if (!existsSync(targetPath)) continue;
+      const target = normalize(readFileSync(targetPath, 'utf8'));
       if (!assertDesignV2StylesheetRevision(expected.id, target)) {
         expect(sha256(target)).toBe(expected.sourceSha256);
         expect(Buffer.byteLength(target, 'utf8')).toBe(
@@ -592,8 +595,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     expect(readTarget('G049')).toContain('@media (max-width: 1100px)');
     expect(readTarget('G049')).toContain('@media (max-width: 720px)');
     expect(readTarget('G082').match(/@media \(max-width: 480px\)/gu)).toHaveLength(2);
-    expect(readTarget('G103')).toContain('@media (max-width: 620px)');
-    expect(readTarget('G107')).toContain('@container stage-e-timeline (max-height: 220px)');
     const mixed = readTarget('G112');
     expect(mixed.trimStart().startsWith('@media (max-width: 900px)')).toBe(true);
     expect(mixed.match(/@media \(max-width: 900px\)/gu)).toHaveLength(1);
@@ -656,7 +657,10 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
       expect(relocation.targetPath).toBe(
         authorizedCanonicalTargetOverrides.get(row.id) ?? row.targetPath,
       );
-      const retiredStyles = ['G005', 'G009', 'G011', 'G077', 'G092', 'G097', 'G121'].includes(relocation.segment);
+      const retiredStyles = [
+        'G005', 'G009', 'G011', 'G013', 'G046', 'G065', 'G077', 'G092', 'G097', 'G121',
+        'G101', 'G102', 'G103', 'G104', 'G105', 'G107', 'G108', 'G109', 'G110',
+      ].includes(relocation.segment);
       expect(existsSync(resolve(root, relocation.targetPath))).toBe(!retiredStyles);
       if (retiredStyles) expect(importPaths()).not.toContain(entryImportPath(relocation.targetPath));
     }

@@ -126,7 +126,7 @@ async function run() {
     await activate('[data-testid="dialogue-clip"]', false);
     await activate('[data-testid="right-activity-rail-properties"]', false);
     await wait(`document.querySelector('[data-testid="dialogue-inspector-audio"]')`);
-    assert(await js(`document.querySelector('.editor-shell').dataset.editorDeviceMode === 'cloud-touch' && document.querySelector('.editor-shell').dataset.editorShellLayout === 'landscape'`), 'Not landscape Cloud Touch');
+    assert(await js(`document.querySelector('.editor-shell').dataset.editorDeviceMode === 'desktop' && document.querySelector('.editor-shell').dataset.editorShellLayout === 'desktop'`), 'Not the desktop workbench');
     const baseline = await historyCount();
     await activate('[data-testid="dialogue-inspector-audio"]');
     await wait(`document.querySelectorAll('[data-testid="dialogue-inspector-audio-option"]').length === 4`);

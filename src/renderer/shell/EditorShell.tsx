@@ -68,9 +68,11 @@ import {
   isFlaCharacterOperationLocked,
   queryPendingFlaCharacterCreateStatus,
   readPendingFlaCharacterCreateRecord,
+  verifyCommittedFlaCharacterArtifacts,
   type PendingFlaCharacterCreateCredential,
   type PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
+import type { FlaCharacterCreateOutcome } from '../../shared/fla-character-create-api';
 import type {
   CreateFlaCharacter,
   FlaCharacterCreateOperationState,
@@ -1678,7 +1680,7 @@ export function EditorShell({
   const resolvePendingFlaCharacterRecovery = async (
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
-    committedProject?: Project,
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): Promise<boolean> => {
     if (result === 'not-committed') {
       if (!clearPendingFlaCharacterCreateCredential(credential)) {
@@ -1728,38 +1730,19 @@ export function EditorShell({
         setStatus('重新打开的项目与本次已确认保存记录不匹配。保留核对信息并继续核查。');
         return false;
       }
-      if (committedProject) {
-        // A freshly opened Project always starts from the persisted snapshot,
-        // not from an in-memory revision counter. Verify the committed
-        // identities, not raw JSON key order or schema defaults.
-        const sameIds = (
-          current: readonly string[],
-          committed: readonly string[],
-        ): boolean => {
-          if (current.length !== committed.length) return false;
-          const currentSorted = [...current].sort();
-          const committedSorted = [...committed].sort();
-          return currentSorted.every((id, index) => id === committedSorted[index]);
-        };
-        const contentMatches =
-          sameIds(
-            reopened.project.characters.map(character => character.id),
-            committedProject.characters.map(character => character.id),
-          ) &&
-          sameIds(
-            reopened.project.voiceProfiles.map(profile => profile.id),
-            committedProject.voiceProfiles.map(profile => profile.id),
-          ) &&
-          sameIds(
-            reopened.project.assets.map(asset => asset.id),
-            committedProject.assets.map(asset => asset.id),
-          ) &&
-          sameIds(
-            reopened.project.shots.map(shot => shot.id),
-            committedProject.shots.map(shot => shot.id),
-          );
-        if (!contentMatches) {
-          setStatus('重新打开的项目内容与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+      if (committedOutcome) {
+        // A fresh open always starts its revision counter at 0, and Main
+        // legitimately returns an identity-only COMMITTED receipt once any
+        // later save changed the Project. Verify the created Character, its
+        // default VoiceProfile, its Assets and Part links instead.
+        const artifacts = verifyCommittedFlaCharacterArtifacts(
+          committedOutcome,
+          reopened.project,
+        );
+        if (artifacts !== 'complete') {
+          setStatus(artifacts === 'absent'
+            ? '保存已确认，但重新打开的项目中没有找到本次创建的角色、默认语音或资源。核对记录已保留；请复制编号后联系维护者核查，不要重新创建。'
+            : '保存已确认，但本次创建的角色、语音、资源或部件关联已被修改，无法完整核对。核对记录已保留；请复制编号后联系维护者核查，不要重新创建。');
           return false;
         }
       } else if (reopened.revision < credential.baseRevision + 1) {

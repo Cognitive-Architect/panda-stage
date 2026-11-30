@@ -247,46 +247,25 @@ describe('Issue #541 P2-01 semantic stylesheet continuation', () => {
     const layerPropertiesIndex = imports.indexOf(
       './styles/features/properties/s11-05--landscape-layer-controls.css',
     );
-    const resizeBoundaryIndex = imports.indexOf(
-      './styles/shell/timeline-boundary/s11-08--resize-boundary.css',
-    );
-    const trackFoundationIndex = imports.indexOf(
-      './styles/features/timeline/s11-09--landscape-track-foundation.css',
-    );
-    const legacyIndex = imports.indexOf(
-      './styles/compat/retained-task-surfaces/s11-10--landscape-tray-host-original.css',
-    );
     expect(semanticIndex).toBe(-1);
     expect(actionPresetHostIndex).toBeGreaterThan(-1);
     expect(rightWorkspaceHostIndex).toBe(actionPresetHostIndex + 1);
     expect(layerPropertiesIndex).toBe(rightWorkspaceHostIndex + 1);
-    expect(resizeBoundaryIndex).toBe(layerPropertiesIndex + 1);
-    expect(trackFoundationIndex).toBe(resizeBoundaryIndex + 1);
-    expect(legacyIndex).toBe(trackFoundationIndex + 1);
   });
 
   it('retains the action-preset section and removes the retired live view-mode stylesheet', () => {
     const relocation = manifest.semanticRelocations.find(({ id }) => id === 'S11-01')!;
     expect(existsSync(resolve(root, relocation.targetPath))).toBe(false);
-    const legacy = normalize(
-      readFileSync(
-        resolve(
-          root,
-          'src/renderer/styles/compat/retained-task-surfaces/s11-10--landscape-tray-host-original.css',
-        ),
-        'utf8',
-      ),
-    );
     const actionPresetRemainder = normalize(
       readFileSync(
         resolve(
           root,
-          'src/renderer/styles/legacy-slices/11-tools-inspector-timeline-start--before-landscape-layer-controls.css',
+          'src/renderer/styles/shell/tools/s11-02--action-preset-host.css',
         ),
         'utf8',
       ),
     );
-    expect(legacy).not.toContain('.project-tools-view-mode-card');
+    expect(actionPresetRemainder).not.toContain('.project-tools-view-mode-card');
     expect(actionPresetRemainder.startsWith('.project-tools-action-presets-view {')).toBe(true);
   });
 });

@@ -1,11 +1,8 @@
 /* N2-PREVIEW-SER — compact range and project-position adaptation. */
 .product-preview-overlay[data-preview-surface='active'] {
   background: var(--ui-color-surface-app);
-}
-
-.editor-layout[data-preview-surface-active='true'] > .editor-top-region,
-.editor-layout[data-preview-surface-active='true'] > .editor-body,
-.editor-layout[data-preview-surface-active='true'] > .bottom-workspace {
+}.editor-layout[data-preview-surface-active='true'] > .editor-top-region,
+.editor-layout[data-preview-surface-active='true'] > .editor-body{
   visibility: hidden;
 }
 

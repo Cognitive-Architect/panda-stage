@@ -5,10 +5,16 @@ import { expect } from 'vitest';
 // The split manifest and its historical receipts retain their original hashes.
 const designV2Revisions: Record<string, { sha: string; length: number }> = {
   // Issues #1432–#1434 retire the replaced drawer and layout selectors.
-  G049: { sha: '8209abc1be91eaece924cf0a8fd4af542a5e53e7361e228d8735cb2e6c2c4aed', length: 6882 },
+  G049: { sha: '8779cc0e3c4fa0750935bca33da52fa2333ee794837de7c28b9df4ecf09293b3', length: 5944 },
+  // R07-FIX (#1517) retires the BottomWorkspace-only height/resize rules.
+  G012: { sha: 'a4bde6bc0b0e98b3cc869cf3a2d5ff16b8c6b55f47c6805c9eb07ce752a49bf4', length: 7077 },
+  G063: { sha: 'daed43db2ccc479cfe94c96698c13352b0424533dca2afa3a35dc8a26af5a339', length: 2935 },
+  // R07-FIX (#1517) retires the historical 03-terminal slice copy; the
+  // reviewed G026 runtime bytes are pinned here instead.
+  G026: { sha: '41e8ca8620a26cb14aaf74f3e4cc5f834a07ac05d848ff8119bd167f59f3bcb3', length: 5883 },
   // Issue #1513 retires the legacy compatibility auxiliary and wrapper rules.
   G008: { sha: '674541ab67a79290193a002c76d364b923ea96d96c6a1f248fbb963a12656524', length: 5334 },
-  G056: { sha: 'f75c4a9143a0baf88faa18a94002ca9a75e97a23ad1007e9457f0dd8fcfe8b14', length: 5347 },
+  G056: { sha: '67af1ec4b205a310d4cec78a5611a39a4775ffa231f573ab9994fc945c8ada13', length: 4855 },
   G098: { sha: '9a6ede26e4f84dbff112812ad7ffa7dda16cd4e03d3c677efd3b6fc070ce96a2', length: 256 },
   G122: { sha: '850d61a12fd8ba9fbb7b7b9b05c74594692712ab5cf7574f57e5c1e44056720a', length: 1148 },
   // Issues #1466 and #1468 add viewport and object controls to the canvas.

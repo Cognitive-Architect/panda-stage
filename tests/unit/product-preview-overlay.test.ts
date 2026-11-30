@@ -759,7 +759,7 @@ describe('product preview overlay contract', () => {
       /\.product-preview-overlay\[data-preview-surface='active'\]\s*\{\s*background:\s*var\(--ui-color-surface-app\);\s*\}/u,
     );
     expect(surfaceStyles).toMatch(
-      /\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-top-region,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-body,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.bottom-workspace\s*\{\s*visibility:\s*hidden;/u,
+      /\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-top-region,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-body\s*\{\s*visibility:\s*hidden;/u,
     );
     expect(surfaceStyles).not.toMatch(
       /\.editor-layout\[data-preview-surface-active='true'\]\s*\{\s*visibility:\s*hidden/u,

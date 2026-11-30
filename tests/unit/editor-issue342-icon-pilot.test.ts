@@ -23,20 +23,12 @@ const shot = project.shots[0]!;
 describe('Issue #342 Lucide icon pilot', () => {
   it('keeps readable labels while adding decorative Lucide icons to shared chrome', () => {
     const bar = source('src/renderer/shell/WorkbenchCommandBar.tsx');
-    const history = source('src/renderer/features/editor/HistoryControls.tsx');
 
     for (const name of ['Play', 'Save', 'Download']) {
       expect(bar).toContain(name);
     }
     expect(bar).not.toContain('MoreHorizontal');
-    for (const name of ['Undo2', 'Redo2']) {
-      expect(history).toContain(name);
-    }
     expect(bar).toContain('<DecorativeIcon');
-    for (const component of [history]) {
-      expect(component).toContain('aria-hidden="true"');
-      expect(component).toContain('className="ui-icon');
-    }
     expect(bar).not.toContain('⋯');
   });
 

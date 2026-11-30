@@ -160,6 +160,6 @@ describe('Issue #552 B12 P2-18 editor shell layout contract', () => {
     ]));
 
     const timelineUiStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    expect(timelineUiStore).toContain('setHeightMax');
+    expect(timelineUiStore).toContain('setExpanded(');
   });
 });

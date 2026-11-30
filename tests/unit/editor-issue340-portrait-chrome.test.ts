@@ -48,22 +48,18 @@ describe('Issue #340 Cloud Touch portrait chrome', () => {
     expect(shell).toContain('canvasViewportStore.setMode(mode)');
   });
 
-  it('renders one HistoryControls presentation per layout and preserves shortcuts', () => {
+  it('keeps the workbench History owner and preserves shortcuts', () => {
     const bar = source('src/renderer/shell/WorkbenchCommandBar.tsx');
-    const history = source('src/renderer/features/editor/HistoryControls.tsx');
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const shortcuts = source(
       'src/renderer/features/editor/useHistoryShortcuts.ts',
     );
 
     expect(bar).toContain('useHistoryCommands(blocked)');
+    expect(bar).toContain('data-testid="history-controls"');
+    expect(bar).toContain('data-undo-count={history.undoCount}');
     expect(shell).toContain('<WorkbenchCommandBar');
     expect(shell).not.toContain('<BottomWorkspace');
-    expect(history).toContain('presentation?: HistoryControlsPresentation');
-    expect(history).toContain('useHistoryShortcuts(undo, redo)');
-    expect(history).toContain('data-history-presentation={presentation}');
-    expect(history).toContain('aria-label="撤销"');
-    expect(history).toContain('aria-label="重做"');
     expect(shortcuts).toContain("key === 'z'");
     expect(shortcuts).toContain("key === 'y'");
   });
