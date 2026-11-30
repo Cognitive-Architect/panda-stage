@@ -79,6 +79,11 @@ export function CharacterMotionPart({
     setDraft({ dx: 0, dy: 0, rotation: 0, factor: 1 });
   };
   useEffect(() => {
+    // A changed edit context (including the selected action segment) cancels
+    // the old local preview as well as its write transaction.
+    pointerDown.current = null;
+    setDraft(current => current.dx === 0 && current.dy === 0 && current.rotation === 0 && current.factor === 1
+      ? current : { dx: 0, dy: 0, rotation: 0, factor: 1 });
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape' && gesture.current) { event.preventDefault(); cancel(); } };
     window.addEventListener('keydown', escape);
     return () => { window.removeEventListener('keydown', escape); const g = gesture.current; gesture.current = null; if (g) { g.node.stopDrag(); g.node.position(g.start); } };

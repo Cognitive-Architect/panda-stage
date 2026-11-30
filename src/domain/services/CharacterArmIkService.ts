@@ -348,25 +348,32 @@ function assertChainNotOwnedBySharedAction(
 }
 
 /**
- * The write target of ONE chain Part. Returns the exact editable private copy,
- * or `null` when that Part's channel is genuinely free and belongs to the
- * ordinary Layer Clip. A channel that cannot be written back unambiguously
- * (shared owner, blended/partial weight, several writers) reports a Part-local
- * error instead of silently editing another action (#1530 F02).
+ * #1530 F02: resolve each written property, not the whole Part. A
+ * rotation-only mask must never receive the IK's free offset keys.
+ * Preserve the historical ability of a single unambiguously owned Part to
+ * author additional properties in its private copy when there is no property
+ * mask. With an explicit property mask, only effective owned channels target
+ * that copy; free channels belong to the Layer Clip.
  */
-function resolveChainPartWriteTarget(
-  address: CharacterArmIkAddress,
+function resolveChainChannelWriteTarget(
   instance: ReturnType<typeof resolveArmInstance>,
-  partId: string,
+  channels: ReturnType<typeof effectiveChainChannels>,
+  property: AnimationProperty,
 ): CharacterActionInstanceEdit | null {
-  const channels = effectiveChainChannels(address, instance, new Set([partId]));
-  if (!channels.length) return null;
-  const writers = [...new Set(channels.flatMap(({ segments }) => segments))];
-  const owner = writers.at(-1)!;
+  const channel = channels.find(candidate => candidate.property === property);
+  if (!channel) {
+    const partWriters = [...new Set(channels.flatMap(({ segments }) => segments))];
+    const owner = partWriters.length === 1 ? partWriters[0] : undefined;
+    if (!owner || owner.mask?.properties?.length ||
+        !isCharacterActionInstanceCopyForLayer(owner.action, instance.layer.id) ||
+        owner.weight !== 1 || owner.blendMode !== 'override') return null;
+    return { actionId: owner.action.id, eventId: owner.eventId };
+  }
+  const owner = channel.segments.at(-1)!;
   if (!isCharacterActionInstanceCopyForLayer(owner.action, instance.layer.id)) {
     throw new Error('当前动作段控制该骨链，请在段外摆姿势。');
   }
-  if (writers.length > 1 || owner.weight !== 1 || owner.blendMode !== 'override') {
+  if (channel.segments.length > 1 || owner.weight !== 1 || owner.blendMode !== 'override') {
     // A stacked or partial-weight channel keeps blending the lower pose, so a
     // single source-key write cannot guarantee the planned display value.
     throw new Error('当前骨链的通道由混合动作共同写入，无法保证写回结果；请在段外摆姿势。');
@@ -403,16 +410,32 @@ export function planCharacterArmIk(
     ]);
     const originalJoint = transformPoint(rotated, segment.joint);
     const plannedJoint = solved.joints[index]!;
-    // #1530 F02: each Part writes to ITS exact effective owner, or to the
-    // ordinary Layer Clip when that Part's channel is genuinely free. A chain
-    // can therefore mix an owned Part and a free Part without leaking the free
-    // Part's keys into an unrelated private action.
-    const writeTarget = resolveChainPartWriteTarget(address, instance, segment.partId);
-    next = service.apply(next, motionInput(address, segment.partId, writeTarget), {
+    // Group the three writes by their actual channel owner. The returned
+    // Project remains one atomic IK plan even if it edits both a private
+    // action and its base Clip; a rejected channel publishes no partial plan.
+    const channels = effectiveChainChannels(address, instance, new Set([segment.partId]));
+    const changes = {
       'transform.rotationDeg': rotation,
       'transform.offsetX': plannedJoint.x - originalJoint.x,
       'transform.offsetY': plannedJoint.y - originalJoint.y,
-    });
+    };
+    const writes = new Map<string | null, {
+      actionEdit: CharacterActionInstanceEdit | null;
+      changes: Partial<CharacterMotionValues>;
+    }>();
+    for (const [property, value] of Object.entries(changes) as [AnimationProperty, number][]) {
+      const actionEdit = resolveChainChannelWriteTarget(instance, channels, property);
+      const key = actionEdit?.eventId ?? null;
+      let write = writes.get(key);
+      if (!write) {
+        write = { actionEdit, changes: {} };
+        writes.set(key, write);
+      }
+      write.changes[property] = value;
+    }
+    for (const write of writes.values()) {
+      next = service.apply(next, motionInput(address, segment.partId, write.actionEdit), write.changes);
+    }
   });
   return { project: next, tip: transformPoint(instance.localToStage, solved.joints.at(-1)!), jointAnglesDeg: solved.jointAnglesDeg };
 }

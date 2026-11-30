@@ -830,7 +830,12 @@ export function RightInspector({
           <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
             <summary>变换</summary>
             <CharacterPartTransformPanel
-              key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey])}
+              key={JSON.stringify([
+                editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey,
+                motionUi.currentTimeMs, motionUi.characterMotionAutoKey,
+                motionNode.motion === 'character-clip-v1' && motionUi.characterActionSegment?.layerId === selection.layer.id
+                  ? motionUi.characterActionSegment : null,
+              ])}
               revision={snapshot.revision}
               input={motionPanelInput}
               capabilities={motionNode.capabilities}

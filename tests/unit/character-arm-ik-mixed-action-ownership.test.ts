@@ -378,6 +378,35 @@ describe('arm IK consumes the formal mixed pose (#1530 F02)', () => {
       'planned tip distance to the drag target').toBeLessThan(0.5);
   });
 
+  it('writes a rotation-only private action and its free IK offsets to different owners', () => {
+    const fixtures = rig({ overlap: 'masked' });
+    const project = setCharacterActionEventBlend(fixtures.project, IDS.shot, fixtures.layerA, EVENT_ARM, {
+      mask: { partIds: [fixtures.forePartId], properties: ['transform.rotationDeg'] },
+    });
+    const unrelatedBefore = actionOf(project, fixtures, COPY_UNRELATED);
+    const sharedBefore = actionOf(project, fixtures, ACTION_ARM);
+    const otherInstanceBefore = layerBParts(project, fixtures);
+    const { goalClip, goalStage } = goalFor(fixtures, project);
+    const plan = planCharacterArmIk(project, fixtures.address, goalStage);
+
+    const privateCopy = actionOf(plan.project, fixtures, COPY_ARM);
+    expect(privateCopy).not.toEqual(actionOf(project, fixtures, COPY_ARM));
+    expect(privateCopy.tracks.every(track =>
+      track.partId === fixtures.forePartId && track.property === 'transform.rotationDeg')).toBe(true);
+    const clip = layerClip(plan.project, fixtures.layerA);
+    if (clip?.version !== 1) throw new Error('Expected a Layer Clip for the free IK offsets.');
+    const foreTracks = clip.tracks.filter(track =>
+      track.target.kind === 'character-part' && track.target.partId === fixtures.forePartId);
+    expect(foreTracks.some(track =>
+      track.property === 'transform.offsetX' || track.property === 'transform.offsetY')).toBe(true);
+    expect(foreTracks.some(track => track.property === 'transform.rotationDeg')).toBe(false);
+    expect(actionOf(plan.project, fixtures, COPY_UNRELATED)).toEqual(unrelatedBefore);
+    expect(actionOf(plan.project, fixtures, ACTION_ARM)).toEqual(sharedBefore);
+    expect(layerBParts(plan.project, fixtures)).toEqual(otherInstanceBefore);
+    const actual = displayTip(plan.project, fixtures);
+    expect(Math.hypot(actual.x - goalClip.x, actual.y - goalClip.y)).toBeLessThan(0.5);
+  });
+
   it('writes the base Layer Clip when no active action segment really owns the chain', () => {
     const fixtures = rig({ overlap: 'none', legOnly: true });
     const copyBefore = actionOf(fixtures.project, fixtures, COPY_LEG);

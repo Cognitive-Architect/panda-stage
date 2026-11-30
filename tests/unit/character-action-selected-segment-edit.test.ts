@@ -14,6 +14,9 @@ import {
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { CharacterMotionGesture } from '../../src/renderer/features/canvas/characterMotionGesture';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { IDS, buildProject } from './domain/testProject';
 
@@ -190,6 +193,39 @@ describe('explicit segment selection in the edit call chain (#1530 F01)', () => 
         shotId: IDS.shot, layerId: rig.layerId, timeMs: 750,
         actionEdit: { eventId: EVENT_B, actionId: COPY_B },
       })?.localTimeMs).toBe(250);
+  });
+
+  it('uses the selected copy in a Part gesture and cancels a gesture when the segment changes', () => {
+    const rig = segmentRig();
+    const editor = new EditorProjectStore();
+    editor.open('D:/test-selected-part-gesture', rig.project);
+    const before = editor.getSnapshot()!.project;
+    const input = { shotId: IDS.shot, layerId: rig.layerId, partId: rig.armId, timeMs: 750, autoKey: true };
+    timelineUiStore.selectCharacterActionSegment({ layerId: rig.layerId, eventId: EVENT_B, actionId: COPY_B });
+    try {
+      const gesture = new CharacterMotionGesture(editor, input, () => true);
+      expect(gesture.values['transform.rotationDeg']).toBeCloseTo(30, 6);
+      gesture.commit({ 'transform.rotationDeg': 55 });
+      expect(editor.history.getSnapshot().undoCount).toBe(1);
+      const next = editor.getSnapshot()!.project;
+      expect(rotationKeyTimes(next, rig.characterId, COPY_B, rig.armId)).toContain(250);
+      expect(layeredAction(next, rig.characterId, COPY_A)).toEqual(layeredAction(before, rig.characterId, COPY_A));
+      expect(layeredAction(next, rig.characterId, ACTION_B)).toEqual(layeredAction(before, rig.characterId, ACTION_B));
+      expect(next.shots).toEqual(before.shots);
+      expect(armRotation(next, rig.layerId, rig.armId, 750)).toBeCloseTo(55, 6);
+      editor.undo();
+      expect(editor.getSnapshot()!.project).toEqual(before);
+
+      expect(() => new CharacterMotionGesture(editor, { ...input, timeMs: 250 }, () => true))
+        .toThrow(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+      const stale = new CharacterMotionGesture(editor, input, () => true);
+      timelineUiStore.selectCharacterActionSegment({ layerId: rig.layerId, eventId: EVENT_A, actionId: COPY_A });
+      expect(() => stale.commit({ 'transform.rotationDeg': 70 })).toThrow(/变化/);
+      expect(editor.getSnapshot()!.project).toEqual(before);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+    } finally {
+      timelineUiStore.selectCharacterActionSegment(null);
+    }
   });
 
   it('keeps the historical playhead-first default when no segment is selected', () => {
