@@ -7,7 +7,7 @@ const designV2Revisions: Record<string, { sha: string; length: number }> = {
   // Issues #1432–#1434 retire the replaced drawer and layout selectors.
   G049: { sha: '8779cc0e3c4fa0750935bca33da52fa2333ee794837de7c28b9df4ecf09293b3', length: 5944 },
   // R07-FIX (#1517) retires the BottomWorkspace-only height/resize rules.
-  G012: { sha: 'a4bde6bc0b0e98b3cc869cf3a2d5ff16b8c6b55f47c6805c9eb07ce752a49bf4', length: 7077 },
+  G012: { sha: 'de937da9d8bfef32e05d60d5a1eef26d6d7cb04a9b12b8b88f515e0eb762af23', length: 6727 },
   G063: { sha: 'daed43db2ccc479cfe94c96698c13352b0424533dca2afa3a35dc8a26af5a339', length: 2935 },
   // R07-FIX (#1517) retires the historical 03-terminal slice copy; the
   // reviewed G026 runtime bytes are pinned here instead.

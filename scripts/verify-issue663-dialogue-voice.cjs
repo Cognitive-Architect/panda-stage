@@ -76,6 +76,13 @@ register('ASSET_PREVIEW_AUDIO_READ', (_e, r) => {
   const bytes = waves.get(r.assetId);
   return { ok: true, status: 'ready', assetId: r.assetId, mimeType: 'audio/wav', byteLength: bytes.length, bytes: new Uint8Array(bytes) };
 });
+register('ASSET_PREVIEW_AUDIO_INFO', (_e, r) => {
+  const bytes = waves.get(r.assetId);
+  if (!bytes) {
+    return { ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED', message: 'The sandboxed audio preview is unavailable.', assetId: String(r.assetId ?? '') } };
+  }
+  return { ok: true, status: 'ready', assetId: r.assetId, mimeType: 'audio/wav', byteLength: bytes.length };
+});
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const assert = (value, message) => { if (!value) throw new Error(message); };
 let win;

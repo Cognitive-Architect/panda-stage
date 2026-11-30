@@ -507,6 +507,9 @@ function canonicalRows() {
 }
 
 describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
+  // R07-FIX (#1517) retires these BottomWorkspace/task-tray-only slices.
+  const retiredP227 = new Set(['G103', 'G105', 'G107', 'G109']);
+
   it('registers all B14 P2-27 sections and segments with exact boundaries', () => {
     const actual = manifest.semanticRelocations
       .filter(({ id }) => expectedP227.some((expected) => expected.id === id))
@@ -538,7 +541,7 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const expectedImports = expectedP227
       .slice()
       .sort((left, right) => left.canonicalOrder - right.canonicalOrder)
-      .filter(({ targetPath }) => existsSync(resolve(root, targetPath)))
+      .filter(({ id }) => !retiredP227.has(id))
       .map(({ targetPath }) => entryImportPath(targetPath));
 
     expect(imports.filter((candidate) => expectedImports.includes(candidate))).toEqual(expectedImports);
@@ -580,9 +583,8 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     }));
 
     for (const { expected, actual } of p227) {
-      const targetPath = resolve(root, actual.targetPath);
-      if (!existsSync(targetPath)) continue;
-      const target = normalize(readFileSync(targetPath, 'utf8'));
+      if (retiredP227.has(expected.id)) continue;
+      const target = normalize(readFileSync(resolve(root, actual.targetPath), 'utf8'));
       if (!assertDesignV2StylesheetRevision(expected.id, target)) {
         expect(sha256(target)).toBe(expected.sourceSha256);
         expect(Buffer.byteLength(target, 'utf8')).toBe(

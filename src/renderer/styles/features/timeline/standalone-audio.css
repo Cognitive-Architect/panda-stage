@@ -105,10 +105,3 @@
 .standalone-audio-controls [data-ui-size='icon'] { flex: 0 0 var(--ui-touch-icon); }
 .timeline-toolbar .standalone-audio-controls + .timeline-zoom { flex: 0 0 auto; margin-left: 0; }
 .standalone-audio-drop-error { position: sticky; left: 90px; color: var(--ui-color-text-primary); font-size: 12px; }
-/* Override the earlier two-media-lane flexible split. */
-.timeline-dock .timeline-media-lanes {
-  display: flex;
-  flex: 1 1 0;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}

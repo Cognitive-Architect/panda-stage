@@ -1698,7 +1698,21 @@ export function EditorShell({
       current?.projectRoot === credential.projectRoot &&
       current.project.id === credential.projectId
     ) {
-      if (current.revision < credential.baseRevision + 1) {
+      if (committedOutcome) {
+        // The Project may already be open in this new session (revision 0).
+        // Content, not the old session's revision counter, proves the commit.
+        const artifacts = verifyCommittedFlaCharacterArtifacts(
+          committedOutcome,
+          current.project,
+        );
+        if (artifacts !== 'complete') {
+          setFlaCharacterOperationState('safe-to-close');
+          setStatus(artifacts === 'absent'
+            ? '保存已确认，但当前编辑器中没有找到本次创建的角色、默认语音或资源。核对记录已保留；请稍后重新打开项目核对。'
+            : '保存已确认，但本次创建的角色、语音、资源或部件关联已被修改，无法完整核对。核对记录已保留；请重新打开项目核对。');
+          return false;
+        }
+      } else if (current.revision < credential.baseRevision + 1) {
         setFlaCharacterOperationState('safe-to-close');
         setStatus('Main 已确认角色保存，但当前编辑器快照仍旧。核对记录已保留；请稍后重新打开项目以载入已保存结果。');
         return false;

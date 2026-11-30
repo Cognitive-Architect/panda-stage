@@ -4,8 +4,11 @@
 // then resolves through the Project Center recovery panel after a renderer
 // restart without creating a second Character.
 //
-// Run after `pnpm build`:
-//   electron scripts/verify-r07b-fla-character-recovery.cjs
+// Run through the phase runner (build once first):
+//   pnpm build
+//   node scripts/run-r07b-fla-character-recovery.cjs
+// The runner creates one fresh owned acceptance directory and runs the
+// break, followup and resolve phases with a shared run id.
 //
 // The harness runs the real Main application. It wraps `ipcMain.handle` before
 // loading `dist-electron/main/index.js`, so the only fault is injected at the
@@ -22,6 +25,11 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, ipcMain } = require('electron');
 
 const root = path.resolve(__dirname, '..');
+
+process.on('uncaughtException', error => {
+  console.error(error);
+  app.exit(1);
+});
 const {
   assertRunDirectory,
   assertRunId,
