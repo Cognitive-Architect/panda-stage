@@ -611,8 +611,10 @@ export function TimelineDock({
           aria-label="批量时间编辑"
           title="批量时间编辑"
           aria-expanded={batchTimeOpen && !productPreviewOpen}
-          disabled={!hasShot || productPreviewOpen}
-          onClick={() => setBatchTimeOpen((open) => !open)}
+          disabled={!hasShot || productPreviewOpen || playbackActive}
+          onClick={() => {
+            if (!playbackActive) setBatchTimeOpen((open) => !open);
+          }}
         >
           <SlidersHorizontal aria-hidden="true" focusable="false" size={16} />
           {selectedDialogueIds.length > 1 ? (
@@ -697,6 +699,7 @@ export function TimelineDock({
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
+          suspended={playbackActive}
           onClose={() => {
             setBatchTimeOpen(false);
             batchTimeButton.current?.focus();

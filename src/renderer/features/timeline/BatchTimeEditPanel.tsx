@@ -28,6 +28,7 @@ import { useTimelineUi } from './timelineUiStore';
 export interface BatchTimeEditPanelProps {
   project: Project;
   shot: Shot;
+  suspended?: boolean;
   onClose: () => void;
 }
 
@@ -227,6 +228,7 @@ function listActionCandidates(shot: Shot): ActionCandidate[] {
 export function BatchTimeEditPanel({
   project,
   shot,
+  suspended = false,
   onClose,
 }: BatchTimeEditPanelProps): React.JSX.Element {
   const selectedDialogueIds = useSyncExternalStore(
@@ -595,12 +597,13 @@ export function BatchTimeEditPanel({
     }
   }, [confirmedGapExtensionToMs, previewGapExtensionToMs]);
   const canApply =
+    !suspended &&
     Boolean(preview?.ok) &&
     previewChangedCount > 0 &&
     (mode !== 'insert-gap' || gapExtensionConfirmed);
 
   const handleApply = (): void => {
-    if (!preview || !preview.ok || previewChangedCount === 0) return;
+    if (suspended || !preview || !preview.ok || previewChangedCount === 0) return;
     setCommitError(null);
     const snapshotBefore = editorProjectStore.getSnapshot();
     if (!snapshotBefore || snapshotBefore.project.id !== project.id) return;
@@ -697,6 +700,8 @@ export function BatchTimeEditPanel({
       aria-label="批量时间编辑"
       className="batch-time-edit-panel"
       data-testid="batch-time-edit-panel"
+      inert={suspended || undefined}
+      aria-disabled={suspended || undefined}
     >
       <header className="batch-time-edit-header">
         <h3>批量时间编辑</h3>
