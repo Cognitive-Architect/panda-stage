@@ -159,9 +159,20 @@ describe('SYNC-03 workbench entries', () => {
       subtitles!.click();
     });
     await flush();
+    const closedSurface = container.querySelector(
+      '[data-testid="right-workspace-surface"]',
+    );
+    expect(closedSurface?.hasAttribute('hidden')).toBe(true);
+    expect(closedSurface?.getAttribute('data-active-activity')).toBe('none');
+    // The subtitle task surface stays mounted while hidden so an uncommitted
+    // draft or a partially committed batch task is not discarded by navigation.
     expect(
-      container.querySelector('[data-testid="right-workspace-surface"]'),
-    ).toBeNull();
+      container.querySelector('[data-testid="right-workspace-subtitles-host"]')
+        ?.hasAttribute('hidden'),
+    ).toBe(true);
+    expect(
+      container.querySelector('[data-testid="dialogue-sheet"]'),
+    ).not.toBeNull();
 
     const tools = container.querySelector<HTMLButtonElement>(
       '[data-testid="right-activity-rail-tools"]',

@@ -70,6 +70,10 @@ export function RightWorkspace({
   const { cancelDrag } = pendingPlacement;
   const [activeActivity, setActiveActivity] =
     useState<RightActivity | null>(null);
+  // The subtitle task surface owns an uncommitted draft and a partially
+  // committed batch task. Once opened it stays mounted (hidden) while another
+  // activity shows, so switching to 工具/属性 and back never discards it.
+  const [subtitlesMounted, setSubtitlesMounted] = useState(false);
   const triggerRefs = useRef<Partial<Record<RightActivity, HTMLButtonElement>>>({});
   const surfaceRef = useRef<HTMLDivElement>(null);
   const previousActivityRef = useRef<RightActivity | null>(null);
@@ -115,6 +119,7 @@ export function RightWorkspace({
 
   const selectActivity = (activity: RightActivity): void => {
     cancelDrag(false);
+    if (activity === 'subtitles') setSubtitlesMounted(true);
     setActiveActivity((current) => getNextRightActivity(current, activity));
   };
 
@@ -126,42 +131,49 @@ export function RightWorkspace({
       data-surface-open={String(activeActivity !== null)}
       data-testid="right-workspace"
     >
-      {activeActivity ? (
-        <div
-          ref={surfaceRef}
-          aria-label={`${RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
-          className="right-workspace-surface"
-          data-active-activity={activeActivity}
-          data-testid="right-workspace-surface"
-          id="right-workspace-surface"
-          tabIndex={-1}
-        >
-          {activeActivity === 'subtitles' ? (
+      <div
+        ref={surfaceRef}
+        aria-label={`${RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
+        className="right-workspace-surface"
+        data-active-activity={activeActivity ?? 'none'}
+        data-testid="right-workspace-surface"
+        hidden={activeActivity === null}
+        id="right-workspace-surface"
+        tabIndex={-1}
+      >
+        {subtitlesMounted ? (
+          <div
+            className="right-workspace-subtitles-host"
+            data-testid="right-workspace-subtitles-host"
+            hidden={activeActivity !== 'subtitles'}
+          >
             <DialogueSheet
               onClose={closeSurface}
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}
               presentation="right-workspace"
+              suspended={activeActivity !== 'subtitles'}
               unifiedTaskTray
             />
-          ) : activeActivity === 'properties' ? (
-            <RightInspector
-              drawerOpen
-              embedded
-              onDrawerOpenChange={(open) => {
-                if (!open) closeSurface();
-              }}
-              shellMode="landscape"
-            />
-          ) : (
-            <ProjectToolsDrawer
-              onClose={closeSurface}
-              onPreview={onPreviewDraft}
-              onCurveMotionDraft={onCurveMotionDraft}
-            />
-          )}
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+        {activeActivity === 'properties' ? (
+          <RightInspector
+            drawerOpen
+            embedded
+            onDrawerOpenChange={(open) => {
+              if (!open) closeSurface();
+            }}
+            shellMode="landscape"
+          />
+        ) : activeActivity === 'tools' ? (
+          <ProjectToolsDrawer
+            onClose={closeSurface}
+            onPreview={onPreviewDraft}
+            onCurveMotionDraft={onCurveMotionDraft}
+          />
+        ) : null}
+      </div>
       <div className="right-rail-stack">
         <nav
           aria-label="右侧活动"
@@ -182,6 +194,7 @@ export function RightWorkspace({
                 className={active ? 'right-activity-rail-active' : ''}
                 data-activity={activity.id}
                 data-testid={`right-activity-rail-${activity.id}`}
+                key={activity.id}
                 onClick={() => selectActivity(activity.id)}
                 type="button"
               >

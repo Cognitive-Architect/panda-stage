@@ -274,13 +274,29 @@ describe('WF-01 DialogueBatchPaste R1 & R2 UI regressions', () => {
     // Must NOT inherit deleted line 3's manual/confirmed binding!
     expect(selectByTestId('dialogue-batch-audio-3').value).toBe('');
 
-    // Manually bind line 3 again, then switch to shot 2 -> stale override must not carry over!
+    // Manually bind line 3 again, then switch to shot 2 -> the other Shot must
+    // not show or inherit this Shot's rows/overrides at all.
     await changeSelect('dialogue-batch-audio-3', audioCustom.id);
     expect(selectByTestId('dialogue-batch-audio-3').value).toBe(audioCustom.id);
     await act(async () => {
       shotStore.select(shot2Id);
+      draft.bindIdentity({ projectRoot: 'D:/wf01-r1.pandastage', shotId: shot2Id });
     });
-    expect(selectByTestId('dialogue-batch-audio-3').value).toBe('');
+    expect(
+      container.querySelector('[data-testid="dialogue-batch-audio-3"]'),
+    ).toBeNull();
+    expect(draft.getSnapshot().batchRaw).toBe('');
+
+    // Returning to Shot 1 restores its task text, stable row identity and the
+    // manually chosen audio binding instead of dropping the remaining work.
+    await act(async () => {
+      shotStore.select(shot1Id);
+      draft.bindIdentity({ projectRoot: 'D:/wf01-r1.pandastage', shotId: shot1Id });
+    });
+    expect(draft.getSnapshot().batchRaw).toBe('熊猫：第一句\n老虎：第二句\n熊猫：全新第三句');
+    expect(selectByTestId('dialogue-batch-audio-1').value).toBe(audio1.id);
+    expect(selectByTestId('dialogue-batch-audio-2').value).toBe(audio2.id);
+    expect(selectByTestId('dialogue-batch-audio-3').value).toBe(audioCustom.id);
   });
 
   it('R2: preserves original logical ordinals when line 1 is unknown, and keeps post-partial-commit remaining draft lines from matching already-committed audio', async () => {

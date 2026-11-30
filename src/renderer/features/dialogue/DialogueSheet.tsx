@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -25,6 +26,8 @@ import { dialogueStore } from '../../stores/dialogueStore';
 import {
   DIALOGUE_AUTHORING_TEXT_MAX_LENGTH,
   DialogueAuthoringDraft,
+  dialogueDraftIdentityKey,
+  useDialogueAuthoringDraft,
   validateSingleDialogueDraft,
 } from './dialogueAuthoringDraft';
 import { DialogueBatchPaste } from './DialogueBatchPaste';
@@ -68,6 +71,12 @@ export interface DialogueSheetProps {
   pendingDragDialogueId?: string | null;
   presentation?: 'timeline' | 'right-workspace';
   unifiedTaskTray?: boolean;
+  /**
+   * The right workspace keeps the subtitle surface mounted while another
+   * activity is showing so its draft and batch task survive the switch. A
+   * suspended sheet must not react to global keys or steal focus.
+   */
+  suspended?: boolean;
 }
 
 /**
@@ -252,6 +261,7 @@ export function DialogueSheet({
   pendingDragDialogueId = null,
   presentation = 'timeline',
   unifiedTaskTray = false,
+  suspended = false,
 }: DialogueSheetProps = {}): React.JSX.Element {
   const rightWorkspace = presentation === 'right-workspace';
   const snapshot = useSyncExternalStore(
@@ -270,7 +280,16 @@ export function DialogueSheet({
   const [draft] = useState(() => new DialogueAuthoringDraft());
   const [authoringMode, setAuthoringMode] =
     useState<DialogueAuthoringMode>('none');
-  const draftState = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  const projectRoot = snapshot?.projectRoot ?? '';
+  const shotId = currentShotId ?? null;
+  const draftIdentityKey = dialogueDraftIdentityKey({ projectRoot, shotId });
+  const draftState = useDialogueAuthoringDraft(draft, draftIdentityKey);
+  const authoringModeRef = useRef<DialogueAuthoringMode>(authoringMode);
+  authoringModeRef.current = authoringMode;
+  const authoringModeByKeyRef = useRef(
+    new Map<string, DialogueAuthoringMode>(),
+  );
+  const lastDraftIdentityKeyRef = useRef(draftIdentityKey);
   const [singleTouched, setSingleTouched] = useState({
     speaker: false,
     text: false,
@@ -308,14 +327,19 @@ export function DialogueSheet({
     }, TASK_TRAY_FOCUS_DELAY_MS);
   }, []);
 
-  const projectRoot = snapshot?.projectRoot ?? '';
-  const shotId = currentShotId ?? null;
-  useEffect(() => {
-    draft.bindIdentity({ projectRoot, shotId });
-    setAuthoringMode('none');
+  useLayoutEffect(() => {
+    const previousKey = lastDraftIdentityKeyRef.current;
+    if (previousKey !== draftIdentityKey) {
+      authoringModeByKeyRef.current.set(previousKey, authoringModeRef.current);
+      lastDraftIdentityKeyRef.current = draftIdentityKey;
+    }
+    if (!draft.bindIdentity({ projectRoot, shotId })) return;
+    // Re-entering a Shot restores its suspended authoring task instead of
+    // forcing the user to reopen the batch tray and re-paste the draft.
+    setAuthoringMode(authoringModeByKeyRef.current.get(draftIdentityKey) ?? 'none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
-  }, [draft, projectRoot, shotId]);
+  }, [draft, draftIdentityKey, projectRoot, shotId]);
 
   useEffect(() => {
     if (selectedDialogueId === null) return;
@@ -326,7 +350,7 @@ export function DialogueSheet({
   }, [authoringMode, draft, selectedDialogueId]);
 
   useEffect(() => {
-    if (authoringMode === 'none') return undefined;
+    if (authoringMode === 'none' || suspended) return undefined;
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
@@ -339,7 +363,7 @@ export function DialogueSheet({
     };
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
-  }, [authoringMode, draft, focusDefaultTaskControl]);
+  }, [authoringMode, draft, focusDefaultTaskControl, suspended]);
 
   useEffect(() => {
     setQueueError(null);

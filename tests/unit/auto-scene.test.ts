@@ -15,6 +15,7 @@ import {
   planAutoScenes,
   planStandingPlacement,
   ProjectSchema,
+  ShotService,
   type AdaptivePartsCharacter,
   type FlaGraphicDefinition,
   type Project,
@@ -390,6 +391,92 @@ describe('WF-03 Auto Scene parser, resolver, and shared planner', () => {
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
       expect(editorProjectStore.getSnapshot()!.project.shots.slice(-2).map((shot) => shot.name))
         .toEqual(['手选', '插入']);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      editorProjectStore.clear();
+      delete actEnvironment.IS_REACT_ACT_ENVIRONMENT;
+    }
+  });
+
+  it('U3 suspends the read-only preview and blocks confirm while hidden, off-activity or playing, and never commits a stale plan', async () => {
+    const project = makeRichProject();
+    editorProjectStore.open('D:/wf03-u3.pandastage', project);
+    editorProjectStore.history.clear();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const actEnvironment = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
+    const find = <T extends HTMLElement>(id: string): T | null =>
+      container.querySelector<T>(`[data-testid="${id}"]`);
+    const render = async (props: {
+      active?: boolean;
+      panelVisible?: boolean;
+      playbackActive?: boolean;
+    }) => {
+      await act(async () => {
+        root.render(createElement(AutoScenePanel, {
+          snapshot: editorProjectStore.getSnapshot(),
+          onBack: () => {},
+          ...props,
+        }));
+      });
+    };
+    const input = async (value: string) => {
+      const textarea = find<HTMLTextAreaElement>('auto-scene-input')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, value);
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    };
+    try {
+      await render({});
+      await input('镜头：生命周期镜头\n背景：背景\n出场：熊猫1');
+      expect(scenePreviewStore.getSnapshot()).not.toBeNull();
+      expect(find<HTMLButtonElement>('auto-scene-confirm')!.disabled).toBe(false);
+
+      // Playback owns the canvas: the preview yields without losing the draft.
+      await render({ playbackActive: true });
+      expect(scenePreviewStore.getSnapshot()).toBeNull();
+      expect(find('auto-scene-suspend-note')?.textContent).toContain('播放中');
+      expect(find<HTMLButtonElement>('auto-scene-confirm')!.disabled).toBe(true);
+      const revisionBefore = editorProjectStore.getSnapshot()!.revision;
+      await act(async () => find<HTMLButtonElement>('auto-scene-confirm')!.click());
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(find<HTMLTextAreaElement>('auto-scene-input')!.value).toContain('生命周期镜头');
+
+      // Paused: the same legal draft restores its preview and confirm.
+      await render({ playbackActive: false });
+      expect(scenePreviewStore.getSnapshot()).not.toBeNull();
+      expect(find<HTMLButtonElement>('auto-scene-confirm')!.disabled).toBe(false);
+
+      // Panel closed/folded or another resource activity: same suspension.
+      await render({ panelVisible: false });
+      expect(scenePreviewStore.getSnapshot()).toBeNull();
+      expect(find<HTMLButtonElement>('auto-scene-confirm')!.disabled).toBe(true);
+      await render({ active: false });
+      expect(scenePreviewStore.getSnapshot()).toBeNull();
+      await render({});
+      expect(scenePreviewStore.getSnapshot()).not.toBeNull();
+
+      // Externally changed project: the restored plan is stale, not submittable.
+      const before = editorProjectStore.getSnapshot()!;
+      editorProjectStore.updateProject(
+        new ShotService().create(before.project, {
+          name: '生命周期镜头',
+          durationMs: 5_000,
+        }),
+        'test: introduce a same-name shot',
+      );
+      const staleRevision = editorProjectStore.getSnapshot()!.revision;
+      await render({});
+      expect(find('auto-scene-stale-banner')).not.toBeNull();
+      expect(scenePreviewStore.getSnapshot()).toBeNull();
+      expect(find<HTMLButtonElement>('auto-scene-confirm')!.disabled).toBe(true);
+      await act(async () => find<HTMLButtonElement>('auto-scene-confirm')!.click());
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(staleRevision);
     } finally {
       await act(async () => root.unmount());
       container.remove();

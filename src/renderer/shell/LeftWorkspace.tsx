@@ -27,6 +27,10 @@ export interface LeftWorkspaceProps {
   shellMode?: EditorShellLayoutMode;
   drawerOpen?: boolean;
   docked?: boolean;
+  /** Workbench panel visibility; false means the dock is closed or folded. */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
   onDrawerOpenChange?(open: boolean): void;
   activeActivity?: ResourceActivity;
   onActiveActivityChange?(activity: ResourceActivity): void;
@@ -64,6 +68,8 @@ export function LeftWorkspace({
   shellMode,
   drawerOpen,
   docked,
+  panelVisible = true,
+  playbackActive = false,
   onDrawerOpenChange,
   activeActivity,
   onActiveActivityChange,
@@ -103,6 +109,8 @@ export function LeftWorkspace({
         key={`resource:${projectSnapshot.projectRoot}`}
         onActiveActivityChange={onActiveActivityChange}
         onDrawerOpenChange={onDrawerOpenChange}
+        panelVisible={panelVisible}
+        playbackActive={playbackActive}
         onCreateFlaCharacter={onCreateFlaCharacter}
         onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
         onImportGraphicInstance={onImportGraphicInstance}

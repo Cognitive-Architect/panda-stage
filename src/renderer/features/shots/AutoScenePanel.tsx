@@ -34,6 +34,12 @@ import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLi
 export interface AutoScenePanelProps {
   snapshot: EditorProjectSnapshot | null;
   onBack: () => void;
+  /** The Shot activity is the visible resource activity. */
+  active?: boolean;
+  /** The hosting resource panel is visible (not closed or folded). */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
 }
 
 function uniqueSceneIndices(blocks: readonly SceneDraftBlock[]): Map<string, number | null> {
@@ -153,6 +159,9 @@ function decodePropRef(value: string): ScenePropRef | 'skip' {
 export function AutoScenePanel({
   snapshot,
   onBack,
+  active = true,
+  panelVisible = true,
+  playbackActive = false,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
   const [rawInput, setRawInput] = useState('');
@@ -284,6 +293,14 @@ export function AutoScenePanel({
     return isScriptPerformancePlanStale(project, activePlan);
   }, [activePlan, project]);
 
+  // Hidden/folded panel, another resource activity or playback suspends the
+  // read-only canvas preview. The script, configuration and selected preview
+  // shot stay as a legal draft and are re-validated when the workspace returns.
+  const workspaceSuspended = !active || !panelVisible || playbackActive;
+  const suspendReason = playbackActive
+    ? '播放中暂不能生成，暂停后会恢复预览。'
+    : '资源面板未显示，展开后会自动恢复预览。';
+
   const handleInputChange = (nextText: string): void => {
     if (
       project && activePlan && nextText !== rawInput &&
@@ -408,6 +425,7 @@ export function AutoScenePanel({
   // Sync read-only preview to the main canvas without mutating EditorProjectStore.
   useEffect(() => {
     if (
+      workspaceSuspended ||
       !activePlan ||
       !activePlan.candidateProject ||
       !effectivePreviewBlock?.scene.createdShotId ||
@@ -426,7 +444,13 @@ export function AutoScenePanel({
       shotIndex: Math.max(0, shotIndex),
       shotCount: applicableBlocks.length,
     });
-  }, [activePlan, applicableBlocks, effectivePreviewBlock, staleCheck.stale]);
+  }, [
+    activePlan,
+    applicableBlocks,
+    effectivePreviewBlock,
+    staleCheck.stale,
+    workspaceSuspended,
+  ]);
 
   // Always clear preview on unmount.
   useEffect(() => {
@@ -443,6 +467,17 @@ export function AutoScenePanel({
   const handleConfirm = (): void => {
     const currentSnapshot = editorProjectStore.getSnapshot();
     if (!currentSnapshot || !activePlan) return;
+    // The button is disabled in these states; the handler repeats the check so
+    // a queued click or a programmatic invocation can never write while the
+    // workspace is hidden or playback owns the canvas.
+    if (workspaceSuspended) {
+      setErrorMessage(suspendReason);
+      return;
+    }
+    if (staleCheck.stale) {
+      setErrorMessage('工程内容已变更，请重新解析后再生成。');
+      return;
+    }
     const result = applyScriptPerformancePlan(currentSnapshot.project, activePlan, {
       allowPartialConfirm: true,
     });
@@ -483,7 +518,8 @@ export function AutoScenePanel({
     snapshot &&
       activePlan &&
       activePlan.applicableBlockCount > 0 &&
-      !staleCheck.stale,
+      !staleCheck.stale &&
+      !workspaceSuspended,
   );
 
   return (
@@ -926,6 +962,16 @@ export function AutoScenePanel({
       {errorMessage ? (
         <p className="auto-scene-error" role="alert">
           {errorMessage}
+        </p>
+      ) : null}
+
+      {workspaceSuspended && activePlan ? (
+        <p
+          className="auto-scene-suspend-note"
+          data-testid="auto-scene-suspend-note"
+          role="status"
+        >
+          {suspendReason}
         </p>
       ) : null}
 

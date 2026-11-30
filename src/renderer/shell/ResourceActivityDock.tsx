@@ -82,6 +82,10 @@ export interface ResourceActivityDockProps {
   /** Optional portrait workspace request; the resource owner remains single. */
   activeActivity?: ResourceActivity;
   onActiveActivityChange?(activity: ResourceActivity): void;
+  /** The workbench panel hosting this dock is visible (not closed/folded). */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   onCreateFlaCharacter?: CreateFlaCharacter;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
@@ -170,6 +174,8 @@ export function ResourceActivityDock({
   onDrawerOpenChange,
   activeActivity: requestedActivity,
   onActiveActivityChange,
+  panelVisible = true,
+  playbackActive = false,
   adaptivePartsActionsRef,
   onCreateFlaCharacter,
   onCreateCharacterFromGraphic,
@@ -194,6 +200,15 @@ export function ResourceActivityDock({
   const previousActivity = useRef(activeActivity);
   const approvedPendingExit = useRef(false);
   const [shotView, setShotView] = useState<ShotWorkspaceView>('list');
+  // The Shot workspace is mounted on first visit and then kept alive (hidden)
+  // while another activity shows, so the auto-scene script/config/preview-shot
+  // draft survives an activity switch. Return/取消 still unmounts it.
+  const [shotsMounted, setShotsMounted] = useState(
+    activeActivity === 'shots',
+  );
+  useEffect(() => {
+    if (activeActivity === 'shots') setShotsMounted(true);
+  }, [activeActivity]);
   const [assetView, setAssetView] =
     useState<AssetWorkspaceView>('browser');
   const [characterView, setCharacterView] =
@@ -893,18 +908,28 @@ export function ResourceActivityDock({
               />
               </div>
             )}
-            {activeActivity === 'shots' ? (
-              <ShotManager
-                hideHeading={hideLocalActivityTabs}
-                onViewChange={setShotView}
-                presentation={
-                  landscapePresentation ? 'landscape' : 'default'
-                }
-                shotEditorPresentation={shotEditorPresentation}
-                snapshot={snapshot}
-                view={shotView}
-              />
-            ) : activeActivity === 'characters' ? (
+            {shotsMounted ? (
+              <div
+                className="resource-shots-host"
+                data-testid="resource-shots-host"
+                hidden={activeActivity !== 'shots'}
+              >
+                <ShotManager
+                  active={activeActivity === 'shots'}
+                  hideHeading={hideLocalActivityTabs}
+                  onViewChange={setShotView}
+                  panelVisible={panelVisible}
+                  playbackActive={playbackActive}
+                  presentation={
+                    landscapePresentation ? 'landscape' : 'default'
+                  }
+                  shotEditorPresentation={shotEditorPresentation}
+                  snapshot={snapshot}
+                  view={shotView}
+                />
+              </div>
+            ) : null}
+            {activeActivity === 'characters' ? (
               <CharacterManager
                 floatEnabled={drawerOpen}
                 adaptivePartsActionsRef={adaptivePartsActionsRef}

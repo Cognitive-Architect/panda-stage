@@ -3028,6 +3028,8 @@ export function EditorShell({
                           onPreviewDraft={openDraftPreview}
                           docked
                           drawerOpen
+                          panelVisible={panelVisibility.assets !== false}
+                          playbackActive={editorPlaybackActive}
                           onDrawerOpenChange={(open) => { if (!open) workbench.current?.close('assets'); }}
                           adaptivePartsActionsRef={adaptivePartsActionsRef}
                           onCreateFlaCharacter={createFlaCharacter}
