@@ -847,6 +847,24 @@ export const ProjectV47Schema = ProjectV47DataSchema.superRefine(validateProject
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
+/**
+ * Frozen v48 envelope before NLA blend fields on Character action events
+ * (#1522). The added event fields are optional, so a v48 project reads through
+ * this envelope unchanged; the bump only tells an older build to refuse rather
+ * than fail a strict event parse.
+ */
+const ProjectV48DataSchema = ProjectV47DataSchema.extend({
+  schemaVersion: z.literal(48),
+  shotTemplates: z.array(ShotTemplateSchema).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Shot template IDs must be unique.',
+  ).optional(),
+});
+
+export const ProjectV48Schema = ProjectV48DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),
   shots: z.array(ShotV46Schema),

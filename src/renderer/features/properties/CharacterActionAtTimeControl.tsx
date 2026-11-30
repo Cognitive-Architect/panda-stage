@@ -2,8 +2,10 @@ import { useState } from 'react';
 import {
   characterActionInstancePivotTargets,
   characterActionSourceExtentMs,
+  characterFaceAndMouthPartIds,
   isCharacterActionCopySharedByOtherEvents,
   resolveTimelineFrameTime,
+  type AnimationProperty,
   type CharacterAction,
   type CharacterActionEvent,
   type CharacterActionPivotTarget,
@@ -23,6 +25,15 @@ interface CharacterActionAtTimeControlProps {
   shot: Shot;
   layer: Layer;
 }
+
+/** The five animatable Part channels, labelled for the channel mask picker. */
+const ACTION_PROPERTY_OPTIONS: readonly { property: AnimationProperty; label: string }[] = [
+  { property: 'transform.offsetX', label: '水平位移' },
+  { property: 'transform.offsetY', label: '垂直位移' },
+  { property: 'transform.rotationDeg', label: '旋转' },
+  { property: 'transform.scaleX', label: '水平缩放' },
+  { property: 'transform.scaleY', label: '垂直缩放' },
+];
 
 function defaultActionEnd(startMs: number, shotDuration: number, animation?: ProjectAnimationDefinition, layeredDuration?: number): number {
   let duration = layeredDuration ?? animation?.durationMs ?? 1_000;
@@ -64,12 +75,32 @@ export function CharacterActionAtTimeControl({
     sourceEndMs: number;
     playbackRate: number;
     loop: boolean;
+    reverse: boolean;
+  } | null>(null);
+  const [blendDraft, setBlendDraft] = useState<{
+    eventId: string;
+    blendMode: CharacterActionEvent['blendMode'];
+    weight: number;
+    priority: number;
+    partIds: string[];
+    properties: AnimationProperty[];
+    fadeInMs: number;
+    fadeOutMs: number;
+    reverse: boolean;
   } | null>(null);
   const [error, setError] = useState('');
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
   const events = shot.timelineEvents
     .filter((event): event is CharacterActionEvent => event.type === 'character-action' && event.layerId === layer.id)
     .sort((left, right) => left.startMs - right.startMs || left.id.localeCompare(right.id));
+  // Only body Parts can carry an action channel; face/mouth Parts keep their own
+  // ownership and are therefore not offered as a mask target.
+  const protectedPartIds = character.mode === 'adaptive-parts' ? characterFaceAndMouthPartIds(character) : new Set<string>();
+  const blendPartOptions = character.mode === 'adaptive-parts'
+    ? character.parts
+        .filter((part) => part.visible && !protectedPartIds.has(part.partId))
+        .map((part) => ({ id: part.partId, name: part.displayName ?? part.partId }))
+    : [];
   const selectedAction = actions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ?? actions[0]!;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
   const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
@@ -122,6 +153,7 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: event.sourceEndMs ?? (authored ? extent : Math.min(extent, eventDuration)),
       playbackRate: event.playbackRate ?? 1,
       loop: event.loop === true,
+      reverse: event.reverse === true,
     };
   };
   const applySourceDraft = (): void => {
@@ -131,6 +163,7 @@ export function CharacterActionAtTimeControl({
       sourceEndMs: sourceDraft.sourceEndMs,
       playbackRate: sourceDraft.playbackRate,
       loop: sourceDraft.loop,
+      reverse: sourceDraft.reverse,
     });
     if (result.ok) setSourceDraft(null);
     setError(result.ok ? '' : result.error ?? '无法调整动作源时间段。');
@@ -195,6 +228,40 @@ export function CharacterActionAtTimeControl({
   const confirmSegmentClone = (eventId: string): void => {
     copyForInstance(eventId);
     setCloneConfirmEventId(null);
+  };
+  // #1522/#1523: NLA stacking draft. Mode / weight / priority / channel scope /
+  // fades / direction are one logical edit: "应用" writes them together and
+  // "取消" leaves the project untouched.
+  const blendDraftForEvent = (event: CharacterActionEvent): typeof blendDraft => ({
+    eventId: event.id,
+    blendMode: event.blendMode ?? 'override',
+    weight: event.weight ?? 1,
+    priority: event.priority ?? 0,
+    partIds: event.mask?.partIds ?? [],
+    properties: event.mask?.properties ?? [],
+    fadeInMs: event.fadeInMs ?? 0,
+    fadeOutMs: event.fadeOutMs ?? 0,
+    reverse: event.reverse === true,
+  });
+  const applyBlendDraft = (): void => {
+    if (!blendDraft) return;
+    const mask = blendDraft.partIds.length || blendDraft.properties.length
+      ? {
+          ...(blendDraft.partIds.length ? { partIds: blendDraft.partIds } : {}),
+          ...(blendDraft.properties.length ? { properties: blendDraft.properties } : {}),
+        }
+      : null;
+    const result = characterActionAuthoringStore.applyBlend(blendDraft.eventId, {
+      blendMode: blendDraft.blendMode,
+      weight: blendDraft.weight,
+      priority: blendDraft.priority,
+      mask,
+      fadeInMs: blendDraft.fadeInMs || null,
+      fadeOutMs: blendDraft.fadeOutMs || null,
+      reverse: blendDraft.reverse,
+    });
+    if (result.ok) setBlendDraft(null);
+    setError(result.ok ? '' : result.error ?? '无法调整动作分层混合。');
   };
 
   return (
@@ -288,10 +355,22 @@ export function CharacterActionAtTimeControl({
                         onClick={() => {
                           setPivotDraft(null);
                           setCloneConfirmEventId(null);
+                          setBlendDraft(null);
                           setSourceDraft(sourceDraftForEvent(event));
                           setError('');
                         }}>
                         裁剪/变速
+                      </button>
+                      <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
+                        aria-label={`调整动作分层混合 ${name}`}
+                        onClick={() => {
+                          setPivotDraft(null);
+                          setCloneConfirmEventId(null);
+                          setSourceDraft(null);
+                          setBlendDraft(blendDraftForEvent(event));
+                          setError('');
+                        }}>
+                        分层混合
                       </button>
                       {instanceCopy && pivotTargets.length > 0
                         ? <button className="character-action-instance-toggle" type="button" disabled={layer.locked}
@@ -355,6 +434,67 @@ export function CharacterActionAtTimeControl({
                     <Button disabled={layer.locked} onClick={applySourceDraft}>应用</Button>
                     <Button variant="secondary" onClick={() => setSourceDraft(null)}>取消</Button>
                     <Button variant="secondary" disabled={layer.locked} onClick={resetSourceDraft}>恢复默认</Button>
+                  </div>
+                : null}
+              {!baked && blendDraft?.eventId === event.id
+                ? <div className="character-action-range-fields" data-testid="character-action-blend-fields">
+                    <label>混合
+                      <select aria-label="动作混合模式" disabled={layer.locked}
+                        value={blendDraft.blendMode ?? 'override'}
+                        onChange={(change) => setBlendDraft((current) => current
+                          ? { ...current, blendMode: change.target.value as 'override' | 'additive' }
+                          : current)}>
+                        <option value="override">覆盖</option>
+                        <option value="additive">附加</option>
+                      </select>
+                    </label>
+                    <label>权重 <input aria-label="动作权重" type="number" min={0} max={1} step={0.05}
+                      disabled={layer.locked} value={blendDraft.weight}
+                      onChange={(change) => setBlendDraft((current) => current
+                        ? { ...current, weight: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>优先级 <input aria-label="动作优先级" type="number" min={-32} max={32} step={1}
+                      disabled={layer.locked} value={blendDraft.priority}
+                      onChange={(change) => setBlendDraft((current) => current
+                        ? { ...current, priority: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>渐入（毫秒） <input aria-label="动作渐入时长" type="number" min={0} step={1}
+                      disabled={layer.locked} value={blendDraft.fadeInMs}
+                      onChange={(change) => setBlendDraft((current) => current
+                        ? { ...current, fadeInMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label>渐出（毫秒） <input aria-label="动作渐出时长" type="number" min={0} step={1}
+                      disabled={layer.locked} value={blendDraft.fadeOutMs}
+                      onChange={(change) => setBlendDraft((current) => current
+                        ? { ...current, fadeOutMs: Number(change.target.value) }
+                        : current)} /></label>
+                    <label><input aria-label="动作倒放" type="checkbox" disabled={layer.locked}
+                      checked={blendDraft.reverse}
+                      onChange={(change) => setBlendDraft((current) => current
+                        ? { ...current, reverse: change.target.checked }
+                        : current)} />倒放</label>
+                    <label>作用部件
+                      <select multiple size={4} aria-label="动作作用部件" disabled={layer.locked || blendPartOptions.length === 0}
+                        value={blendDraft.partIds}
+                        onChange={(change) => setBlendDraft((current) => current
+                          ? { ...current, partIds: [...change.target.selectedOptions].map((option) => option.value) }
+                          : current)}>
+                        {blendPartOptions.map((part) => <option key={part.id} value={part.id}>{part.name}</option>)}
+                      </select>
+                    </label>
+                    <label>作用属性
+                      <select multiple size={4} aria-label="动作作用属性" disabled={layer.locked}
+                        value={blendDraft.properties}
+                        onChange={(change) => setBlendDraft((current) => current
+                          ? { ...current, properties: [...change.target.selectedOptions].map((option) => option.value as AnimationProperty) }
+                          : current)}>
+                        {ACTION_PROPERTY_OPTIONS.map((entry) => (
+                          <option key={entry.property} value={entry.property}>{entry.label}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <Button disabled={layer.locked} onClick={applyBlendDraft}>应用</Button>
+                    <Button variant="secondary" onClick={() => setBlendDraft(null)}>取消</Button>
                   </div>
                 : null}
             </li>;

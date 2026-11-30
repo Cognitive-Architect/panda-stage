@@ -1,4 +1,5 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../shared/affine-matrix';
+import { mixCharacterActionValues, type CharacterActionMixSegment } from './character-action-mix';
 import { characterPartSourceBounds } from './geometry/characterPartLayout';
 import {
   AnimationClipV0Schema, TargetLocalPivotSchema, sameAnimationTarget,
@@ -124,23 +125,56 @@ export function resolveCharacterActionPartBasis(
     : basis;
 }
 
+/**
+ * One resolved layered overlay for a Character Layer instance. `contributions`
+ * is present only when more than one action segment is active at this instant
+ * (#1522); the mixer then owns every Part channel and `action` stays the
+ * highest-priority segment for head anchor / pivot ownership decisions.
+ */
+export interface LayeredCharacterActionOverlay {
+  readonly action: LayeredCharacterAction;
+  readonly localTimeMs: number;
+  readonly contributions?: readonly CharacterActionMixSegment[];
+}
+
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
   clip: AnimationClipV0,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
-  layered: { action: LayeredCharacterAction; localTimeMs: number },
+  layered: LayeredCharacterActionOverlay,
 ): ReadonlyMap<string, CharacterPartTransform> {
   const layerId = clip.targetBases[0]?.target.layerId;
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
-  const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
-    .filter(({ partId }) => !protectedParts.has(partId))
-    .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
-      property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
+  const contributions = layered.contributions;
+  const actionValues: EvaluatedAnimationValue[] = contributions?.length
+    ? mixCharacterActionValues({
+        layerId,
+        baseValues,
+        segments: contributions,
+        character,
+        protectedPartIds: protectedParts,
+      }).values
+    : layered.action.tracks
+        .filter(({ partId }) => !protectedParts.has(partId))
+        .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
+          property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
+  // A mix may calibrate different Parts from different segments; the highest
+  // priority segment that authored an offset for a Part owns that Part's pivot.
+  const pivotOffsets = contributions?.length
+    ? contributions
+        .slice()
+        .sort((left, right) => left.priority - right.priority || left.eventStartMs - right.eventStartMs)
+        .reduce<NonNullable<LayeredCharacterAction['partPivotOffsets']>>(
+          (offsets, segment) => [...offsets, ...(segment.action.partPivotOffsets ?? [])],
+          [],
+        )
+    : layered.action.partPivotOffsets;
+  const pivotOwner = { partPivotOffsets: pivotOffsets };
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
+    return resolveCharacterActionPartBasis(basis, pivotOwner, protectedParts);
   }
   const anchor = clip.targetBases.find(({ target }) => target.partId === layered.action.headAnchorPartId);
   let headDelta: CharacterPartTransform | undefined;

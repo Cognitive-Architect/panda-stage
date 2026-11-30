@@ -674,7 +674,8 @@ function sourceEditContext(
 function replaceCharacterActionEvent(
   project: Project,
   context: CharacterActionSourceEditContext,
-  patch: Partial<Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'>>,
+  patch: Partial<Pick<CharacterActionEvent,
+    'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse'>>,
 ): Project {
   const nextEvent: Record<string, unknown> = { ...context.event };
   for (const [key, value] of Object.entries(patch)) {
@@ -780,7 +781,8 @@ export function resetCharacterActionEventSourceMapping(
   if (context.event.sourceStartMs === undefined &&
       context.event.sourceEndMs === undefined &&
       context.event.playbackRate === undefined &&
-      context.event.loop === undefined) {
+      context.event.loop === undefined &&
+      context.event.reverse === undefined) {
     return project;
   }
   return replaceCharacterActionEvent(project, context, {
@@ -788,6 +790,7 @@ export function resetCharacterActionEventSourceMapping(
     sourceEndMs: undefined,
     playbackRate: undefined,
     loop: undefined,
+    reverse: undefined,
   });
 }
 
@@ -1392,6 +1395,8 @@ export interface CharacterActionEventSourceMappingInput {
   sourceEndMs?: number;
   playbackRate?: number;
   loop?: boolean;
+  /** #1523 sample direction; independent from the positive playback rate. */
+  reverse?: boolean;
 }
 
 /**
@@ -1416,5 +1421,23 @@ export function applyCharacterActionEventSourceMapping(
   if (input.loop !== undefined) {
     next = setCharacterActionEventLoop(next, address, input.loop);
   }
+  if (input.reverse !== undefined) {
+    next = setCharacterActionEventReverse(next, address, input.reverse);
+  }
   return next;
+}
+
+/** #1523 direction flag; the positive playback rate keeps its own contract. */
+export function setCharacterActionEventReverse(
+  project: Project,
+  address: CharacterActionSourceEditAddress,
+  reverse: boolean,
+): Project {
+  const context = sourceEditContext(project, address);
+  if (!reverse) {
+    if (context.event.reverse === undefined) return project;
+    return replaceCharacterActionEvent(project, context, { reverse: undefined });
+  }
+  if (context.event.reverse === true) return project;
+  return replaceCharacterActionEvent(project, context, { reverse: true });
 }

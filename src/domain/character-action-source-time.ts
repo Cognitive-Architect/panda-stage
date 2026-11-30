@@ -22,8 +22,10 @@ import {
  * - source -> Shot: {@link resolveShotTimeForCharacterActionSource}
  *
  * Guarantees:
- * - Only positive playback rates are accepted; there is no reverse playback.
- * - Loop ranges are half-open `[sourceStartMs, sourceEndMs)`.
+ * - Only positive playback rates are accepted; direction is a separate
+ *   `reverse` flag (#1523) so a rate and a direction can never contradict.
+ * - Loop ranges are half-open `[sourceStartMs, sourceEndMs)`. A reversed pass
+ *   starts on the last editable source frame and walks back to the window start.
  * - A non-looping event holds the terminal source pose once the window ends.
  * - Source frames are quantized by frame INDEX (`Math.round(index)`), so the
  *   24 fps grid never accumulates the rounded 42 ms frame gap.
@@ -39,6 +41,8 @@ export interface CharacterActionSourceMapping {
   readonly sourceEndMs: number;
   readonly playbackRate: number;
   readonly loop: boolean;
+  /** Sample the source window from its end towards its start (#1523). */
+  readonly reverse: boolean;
   /** Shot milliseconds one full source pass covers. */
   readonly passDurationMs: number;
   readonly lineage: CharacterActionSourceLineage;
@@ -106,13 +110,14 @@ export function characterActionSourceExtentMs(action: LayeredCharacterAction): n
 }
 
 function eventHasAuthoredSource(
-  event: Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'>,
+  event: Pick<CharacterActionEvent, 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse'>,
 ): boolean {
   return (
     event.sourceStartMs !== undefined ||
     event.sourceEndMs !== undefined ||
     event.playbackRate !== undefined ||
-    event.loop !== undefined
+    event.loop !== undefined ||
+    event.reverse === true
   );
 }
 
@@ -167,7 +172,7 @@ function withFrameBoundaries(
 export function resolveCharacterActionSourceMapping(
   event: Pick<
     CharacterActionEvent,
-    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'
+    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse'
   >,
   action: LayeredCharacterAction,
 ): CharacterActionSourceMappingResult {
@@ -177,6 +182,7 @@ export function resolveCharacterActionSourceMapping(
   const sourceStartMs = event.sourceStartMs ?? 0;
   const playbackRate = event.playbackRate ?? 1;
   const loop = event.loop === true;
+  const reverse = event.reverse === true;
   if (!authored) {
     if (!(eventDurationMs > 0)) {
       return { supported: false, reason: '动作段时长无效。' };
@@ -188,6 +194,7 @@ export function resolveCharacterActionSourceMapping(
         sourceEndMs: eventDurationMs,
         playbackRate: 1,
         loop: false,
+        reverse: false,
         passDurationMs: eventDurationMs,
         lineage: 'legacy',
         usesAuthoredSource: false,
@@ -221,6 +228,7 @@ export function resolveCharacterActionSourceMapping(
       sourceEndMs,
       playbackRate,
       loop,
+      reverse,
       passDurationMs,
       lineage: 'authored',
       usesAuthoredSource: true,
@@ -236,7 +244,7 @@ export function resolveCharacterActionSourceMapping(
 export function resolveCharacterActionSourceSample(
   event: Pick<
     CharacterActionEvent,
-    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop'
+    'startMs' | 'endMs' | 'sourceStartMs' | 'sourceEndMs' | 'playbackRate' | 'loop' | 'reverse'
   >,
   action: LayeredCharacterAction,
   shotTimeMs: number,
@@ -254,17 +262,24 @@ export function resolveCharacterActionSourceSample(
     : Math.min(elapsedMs, passDurationMs);
   const holding = !mapping.loop && elapsedMs >= passDurationMs;
   const spanMs = mapping.sourceEndMs - mapping.sourceStartMs;
-  const continuousSourceTimeMs = mapping.loop
-    ? mapping.sourceStartMs + Math.min(spanMs - 1e-6, Math.max(0, passElapsedMs * mapping.playbackRate))
-    : holding
-      ? mapping.sourceEndMs
-      : mapping.sourceStartMs + passElapsedMs * mapping.playbackRate;
+  const travelledMs = passElapsedMs * mapping.playbackRate;
+  const continuousSourceTimeMs = holding
+    // A reversed pass holds the window start; a forward pass holds its end.
+    ? (mapping.reverse ? mapping.sourceStartMs : mapping.sourceEndMs)
+    : mapping.loop
+      ? mapping.reverse
+        ? mapping.sourceEndMs - Math.min(spanMs - 1e-6, Math.max(0, travelledMs))
+        : mapping.sourceStartMs + Math.min(spanMs - 1e-6, Math.max(0, travelledMs))
+      : mapping.reverse
+        ? mapping.sourceEndMs - travelledMs
+        : mapping.sourceStartMs + travelledMs;
   const startFrame = mapping.sourceStartFrameIndex;
   let sourceFrameIndex: number;
   if (holding) {
-    // The held pose is the value at the exclusive end, so the persisted terminal
-    // frame (`sourceEndFrameIndex`, e.g. frame 2 = 83ms) is the editable frame.
-    sourceFrameIndex = mapping.sourceEndFrameIndex;
+    // The held pose is the terminal pose of the pass, so the persisted terminal
+    // frame (`sourceEndFrameIndex`, e.g. frame 2 = 83ms) stays editable forward,
+    // and the window start frame stays editable in reverse.
+    sourceFrameIndex = mapping.reverse ? startFrame : mapping.sourceEndFrameIndex;
   } else if (mapping.loop) {
     // Half-open loop: the persisted terminal frame is never authored; clamp to
     // the last frame strictly before the boundary (frame 0 for a 42ms end).
@@ -306,7 +321,9 @@ export function resolveShotTimeForCharacterActionSource(
   }
   const shotTimeMs = Math.round(
     event.startMs +
-      (sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate +
+      (mapping.reverse
+        ? (mapping.sourceEndMs - sourceTimeMs) / mapping.playbackRate
+        : (sourceTimeMs - mapping.sourceStartMs) / mapping.playbackRate) +
       loopIndex * mapping.passDurationMs,
   );
   if (shotTimeMs < event.startMs || shotTimeMs >= event.endMs) return null;

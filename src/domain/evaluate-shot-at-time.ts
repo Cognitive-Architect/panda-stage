@@ -18,7 +18,7 @@ import type {
   TimelineEvent,
   GraphicPlaybackEvent,
 } from './models';
-import type { MouthCueEvent, MouthCueState } from './models/timeline-event';
+import type { MouthCueEvent, MouthCueState, CharacterActionEvent } from './models/timeline-event';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
@@ -60,6 +60,10 @@ import {
   type LayerBasePose,
 } from './layer-animation';
 import { resolveCharacterActionForLayer } from './character-part-animation';
+import {
+  characterActionEventEffectiveWeight,
+  type CharacterActionMixSegment,
+} from './character-action-mix';
 import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceMapping,
@@ -126,7 +130,8 @@ export interface EvaluatedLayer {
   /**
    * Transient layered Character action with the resolved source clock. Editing
    * (`sourceFrameTime`) and playback (`localTimeMs`) both come from the single
-   * #1492 source-time resolver.
+   * #1492 source-time resolver. `action` is the highest-priority active segment;
+   * `contributions` carries every segment when more than one is active (#1522).
    */
   layeredCharacterAction?: {
     action: LayeredCharacterAction;
@@ -135,6 +140,17 @@ export interface EvaluatedLayer {
     loopIndex: number;
     holding: boolean;
     mapping: CharacterActionSourceMapping;
+    /** Every active segment in ascending NLA order; absent for one segment. */
+    contributions?: readonly CharacterActionMixSegment[];
+  };
+  /**
+   * #1522 mix diagnostics. `degradedSegmentIds` lists active whole-image (baked)
+   * actions that cannot join a partial mix; they are reported instead of being
+   * silently blended or silently dropped.
+   */
+  characterActionMix?: {
+    readonly segmentCount: number;
+    readonly degradedSegmentIds: readonly string[];
   };
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
@@ -890,6 +906,66 @@ function resolveAuthoredMouthOpenOverride(
 }
 
 /**
+ * #1492: every layered segment samples the single pure source-time resolver.
+ * An unsupported authored window degrades to the legacy
+ * `shotTimeMs - event.startMs` clock rather than guessing a window.
+ */
+function resolveLayeredSegmentClock(
+  event: CharacterActionEvent,
+  action: LayeredCharacterAction,
+  timeMs: number,
+): {
+  localTimeMs: number;
+  sourceFrameTimeMs: number;
+  loopIndex: number;
+  holding: boolean;
+  mapping: CharacterActionSourceMapping;
+} {
+  const sample = resolveCharacterActionSourceSample(event, action, timeMs);
+  if (sample) {
+    return {
+      localTimeMs: sample.continuousSourceTimeMs,
+      sourceFrameTimeMs: sample.sourceFrameTimeMs,
+      loopIndex: sample.loopIndex,
+      holding: sample.holding,
+      mapping: sample.mapping,
+    };
+  }
+  const legacyDurationMs = event.endMs - event.startMs;
+  const legacyLocalTimeMs = timeMs - event.startMs;
+  const legacyFrameIndex = Math.max(0, Math.round((legacyDurationMs * TIMELINE_FPS) / 1_000));
+  return {
+    localTimeMs: legacyLocalTimeMs,
+    sourceFrameTimeMs: frameTimeMs(Math.round((legacyLocalTimeMs * TIMELINE_FPS) / 1_000)),
+    loopIndex: 0,
+    holding: false,
+    mapping: {
+      sourceStartMs: 0,
+      sourceEndMs: legacyDurationMs,
+      playbackRate: 1,
+      loop: false,
+      reverse: false,
+      passDurationMs: legacyDurationMs,
+      lineage: 'legacy',
+      sourceStartFrameIndex: 0,
+      sourceEndFrameIndex: legacyFrameIndex,
+      lastEditableFrameIndex: legacyFrameIndex,
+      usesAuthoredSource: false,
+    },
+  };
+}
+
+/** Ascending NLA order shared by the mixer and the primary-segment choice. */
+function compareCharacterActionSegments(
+  left: { contribution: CharacterActionMixSegment },
+  right: { contribution: CharacterActionMixSegment },
+): number {
+  return left.contribution.priority - right.contribution.priority ||
+    left.contribution.eventStartMs - right.contribution.eventStartMs ||
+    left.contribution.eventId.localeCompare(right.contribution.eventId);
+}
+
+/**
  * Evaluates a validated shot into a deterministic, serializable snapshot at
  * one exact moment. Time is clamped to `[0, shot.durationMs]`. Supports all
  * seven timeline event kinds; character expression events resolve the active
@@ -919,13 +995,19 @@ export function evaluateShotAtTime(
   const layers = [...shot.layers]
     .sort((left, right) => left.zIndex - right.zIndex)
     .map((layer): EvaluatedLayer => {
-      const actionEvent = layer.source.kind === 'character'
-        ? (eventsByLayer.get(layer.id) ?? []).find((event) =>
-            event.type === 'character-action' &&
-            event.startMs <= timeMs &&
-            timeMs < event.endMs,
+      // #1522: every active segment of this Character Layer participates in the
+      // NLA mix. With exactly one active segment the historical single-action
+      // path is taken unchanged; a Layer that never authors a blend keeps
+      // byte-identical pre-#1522 evaluation.
+      const activeActionEvents = layer.source.kind === 'character'
+        ? (eventsByLayer.get(layer.id) ?? []).filter(
+            (event): event is CharacterActionEvent =>
+              event.type === 'character-action' &&
+              event.startMs <= timeMs &&
+              timeMs < event.endMs,
           )
-        : undefined;
+        : [];
+      const actionEvent = activeActionEvents[0];
       const characterId = layer.source.kind === 'character'
         ? layer.source.characterId
         : undefined;
@@ -938,7 +1020,12 @@ export function evaluateShotAtTime(
       const characterAction = actionEvent?.type === 'character-action'
         ? resolveCharacterActionForLayer(character, actionEvent.actionId, layer.id)
         : undefined;
-      const bakedAction = characterAction && 'animationId' in characterAction ? characterAction : undefined;
+      // A baked whole-image action carries a single source frame sequence, so it
+      // cannot participate in a partial mix. It keeps its historical behaviour
+      // as the only active segment and is reported as degraded otherwise.
+      const bakedAction = activeActionEvents.length === 1 && characterAction && 'animationId' in characterAction
+        ? characterAction
+        : undefined;
       const actionAnimation = bakedAction
         ? project.animations.find((candidate) => candidate.id === bakedAction.animationId)
         : undefined;
@@ -954,49 +1041,48 @@ export function evaluateShotAtTime(
       const activeCharacterAction = bakedAction && actionAnimation && actionFrame
         ? bakedAction
         : undefined;
-      // #1492: the layered action always samples the single pure source-time
-      // resolver. Unsupported authored windows degrade to the legacy
-      // `shotTimeMs - event.startMs` clock rather than guessing a window.
-      const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
-        ? (() => {
-            const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
-            if (!sample) {
-              return {
-                action: characterAction,
-                localTimeMs: timeMs - actionEvent.startMs,
-                sourceFrameTimeMs: frameTimeMs(Math.round(((timeMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                loopIndex: 0,
-                holding: false,
-                mapping: {
-                  sourceStartMs: 0,
-                  sourceEndMs: actionEvent.endMs - actionEvent.startMs,
-                  playbackRate: 1,
-                  loop: false,
-                  passDurationMs: actionEvent.endMs - actionEvent.startMs,
-                  lineage: 'legacy',
-                  sourceStartFrameIndex: 0,
-                  sourceEndFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  lastEditableFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  usesAuthoredSource: false,
-                } as CharacterActionSourceMapping,
-              };
-            }
-            return {
-              action: characterAction,
-              localTimeMs: sample.continuousSourceTimeMs,
-              sourceFrameTimeMs: sample.sourceFrameTimeMs,
-              loopIndex: sample.loopIndex,
-              holding: sample.holding,
-              mapping: sample.mapping,
-            };
-          })()
+      const layeredSegments = activeActionEvents.flatMap((event) => {
+        const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+        if (!action || !('kind' in action)) return [];
+        const resolved = resolveLayeredSegmentClock(event, action, timeMs);
+        return [{
+          event,
+          action,
+          resolved,
+          contribution: {
+            eventId: event.id,
+            eventStartMs: event.startMs,
+            priority: event.priority ?? 0,
+            weight: characterActionEventEffectiveWeight(event, timeMs),
+            blendMode: event.blendMode ?? 'override',
+            ...(event.mask ? { mask: event.mask } : {}),
+            action,
+            localTimeMs: resolved.localTimeMs,
+          } satisfies CharacterActionMixSegment,
+        }];
+      });
+      const primarySegment = layeredSegments.length > 0
+        ? layeredSegments.slice().sort(compareCharacterActionSegments).at(-1)
         : undefined;
+      const layeredCharacterAction = primarySegment
+        ? {
+            action: primarySegment.action,
+            localTimeMs: primarySegment.resolved.localTimeMs,
+            sourceFrameTimeMs: primarySegment.resolved.sourceFrameTimeMs,
+            loopIndex: primarySegment.resolved.loopIndex,
+            holding: primarySegment.resolved.holding,
+            mapping: primarySegment.resolved.mapping,
+            ...(layeredSegments.length > 1
+              ? { contributions: layeredSegments.map((segment) => segment.contribution) }
+              : {}),
+          }
+        : undefined;
+      const degradedMixSegmentIds = activeActionEvents
+        .filter((event) => {
+          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+          return action !== undefined && !('kind' in action);
+        })
+        .map((event) => event.id);
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
@@ -1096,6 +1182,9 @@ export function evaluateShotAtTime(
         currentExpressionId: preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
         ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+        ...(activeActionEvents.length > 1
+          ? { characterActionMix: { segmentCount: layeredSegments.length, degradedSegmentIds: degradedMixSegmentIds } }
+          : {}),
         mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
         ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
         ...(actionFrame && actionAnimation

@@ -5,7 +5,9 @@ import {
   duplicateCharacterActionForInstance,
   resetCharacterActionEventSourceMapping,
   revertCharacterActionForInstance,
+  setCharacterActionEventBlend,
   upsertCharacterActionEvent,
+  type CharacterActionEventBlendInput,
   type CharacterActionEventSourceMappingInput,
 } from '../../domain';
 import { editorProjectStore } from './EditorProjectStore';
@@ -141,9 +143,26 @@ export class CharacterActionAuthoringStore {
     }
   }
 
-  /** Restore the historical Shot-local mapping for one action event. */
-  resetSourceMapping(eventId: string): CharacterActionAuthoringResult {
+  /**
+   * #1522/#1523: rewrite one segment's NLA stacking (mode, weight, priority,
+   * channel mask, fades, direction). One confirmed draft is one History entry
+   * and never touches the referenced action definition.
+   */
+  applyBlend(eventId: string, input: CharacterActionEventBlendInput): CharacterActionAuthoringResult {
     const context = this.context();
+    if (!context) return { ok: false, changed: false, error: '请选择镜头中的角色图层。' };
+    try {
+      const next = setCharacterActionEventBlend(context.project, context.shotId, context.layerId, eventId, input);
+      if (next === context.project) return { ok: true, changed: false };
+      editorProjectStore.updateProject(next, '调整动作混合');
+      return { ok: true, changed: true };
+    } catch (error) {
+      return { ok: false, changed: false, error: error instanceof Error ? error.message : '无法调整动作混合。' };
+    }
+  }
+
+  /** Restore the historical Shot-local mapping for one action event. */
+  resetSourceMapping(eventId: string): CharacterActionAuthoringResult {    const context = this.context();
     if (!context) return { ok: false, changed: false, error: '请选择镜头中的角色图层。' };
     try {
       const next = resetCharacterActionEventSourceMapping(context.project, {

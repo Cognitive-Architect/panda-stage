@@ -1,6 +1,7 @@
 import { ProjectSchema, type Project, type Shot } from '../models';
 import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeline-event';
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
+import { characterActionSegmentsCompete } from '../character-action-mix';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { captureMotionTrackRange } from '../user-motion-presets';
 import { frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
@@ -67,7 +68,14 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string },
+  values: {
+    actionId: string; startMs: number; endMs: number; eventId?: string;
+    /** #1522 optional blend fields applied on the same edit. */
+    weight?: number;
+    blendMode?: CharacterActionEvent['blendMode'];
+    priority?: number;
+    mask?: CharacterActionEvent['mask'];
+  },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -94,11 +102,42 @@ export function upsertCharacterActionEvent(
       )
     : undefined;
   if (values.eventId && !existing) throw new Error('该角色动作段已不存在。');
-  const conflict = shot.timelineEvents.find((event) =>
-    event.type === 'character-action' && event.layerId === layerId && event.id !== existing?.id &&
-    event.startMs < values.endMs && values.startMs < event.endMs,
-  );
-  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠。');
+  // #1522: overlapping segments are legal once the stacking order and the
+  // channel scope make the result deterministic. Only two same-priority
+  // `override` segments that really share a Part channel stay rejected, which
+  // keeps the historical single-action contract for unchanged projects.
+  const candidatePriority = values.priority ?? existing?.priority ?? 0;
+  const candidateBlendMode = values.blendMode ?? existing?.blendMode ?? 'override';
+  const candidateMask = values.mask === undefined ? existing?.mask : (values.mask ?? undefined);
+  const conflict = shot.timelineEvents.find((candidate) => {
+    if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === existing?.id) {
+      return false;
+    }
+    const event = candidate as CharacterActionEvent;
+    if (!(event.startMs < values.endMs && values.startMs < event.endMs)) return false;
+    const otherAction: CharacterAction | undefined = character?.actions?.find(
+      (entry) => entry.id === event.actionId,
+    );
+    // A whole-image action holds a single frame sequence: any overlap with it
+    // stays an authored conflict instead of a silent partial mix.
+    if (character?.mode !== 'adaptive-parts' || !otherAction || !('kind' in otherAction) || !('kind' in action)) {
+      return true;
+    }
+    return characterActionSegmentsCompete({
+      action,
+      priority: candidatePriority,
+      blendMode: candidateBlendMode,
+      weight: values.weight ?? existing?.weight ?? 1,
+      ...(candidateMask ? { mask: candidateMask } : {}),
+    }, {
+      action: otherAction,
+      priority: event.priority ?? 0,
+      blendMode: event.blendMode ?? 'override',
+      weight: event.weight ?? 1,
+      ...(event.mask ? { mask: event.mask } : {}),
+    }, character);
+  });
+  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠；请设置不同的优先级、附加混合或不重叠的作用部件。');
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs) return project;
 
@@ -110,16 +149,102 @@ export function upsertCharacterActionEvent(
     endMs: values.endMs,
     actionId: values.actionId,
     // Whole-segment moves must not silently drop the optional #1492 source
-    // window / rate / loop fields.
+    // window / rate / loop fields or the #1522/#1523 blend fields.
     ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),
     ...(existing?.sourceEndMs !== undefined ? { sourceEndMs: existing.sourceEndMs } : {}),
     ...(existing?.playbackRate !== undefined ? { playbackRate: existing.playbackRate } : {}),
     ...(existing?.loop !== undefined ? { loop: existing.loop } : {}),
+    ...(existing?.weight !== undefined ? { weight: existing.weight } : {}),
+    ...(existing?.blendMode !== undefined ? { blendMode: existing.blendMode } : {}),
+    ...(existing?.priority !== undefined ? { priority: existing.priority } : {}),
+    ...(existing?.mask !== undefined ? { mask: existing.mask } : {}),
+    ...(existing?.fadeInMs !== undefined ? { fadeInMs: existing.fadeInMs } : {}),
+    ...(existing?.fadeOutMs !== undefined ? { fadeOutMs: existing.fadeOutMs } : {}),
+    ...(existing?.reverse !== undefined ? { reverse: existing.reverse } : {}),
+    ...(values.weight !== undefined ? { weight: values.weight } : {}),
+    ...(values.blendMode !== undefined ? { blendMode: values.blendMode } : {}),
+    ...(values.priority !== undefined ? { priority: values.priority } : {}),
+    ...(values.mask !== undefined ? { mask: values.mask } : {}),
   });
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)
     : [...shot.timelineEvents, event];
   return replaceShot(project, { ...shot, timelineEvents });
+}
+
+/** The blend fields a prospective segment would carry after this edit. */
+export interface CharacterActionEventBlendInput {
+  weight?: number;
+  blendMode?: CharacterActionEvent['blendMode'];
+  priority?: number;
+  /** `null` clears the mask and restores the full channel ownership. */
+  mask?: CharacterActionEvent['mask'] | null;
+  fadeInMs?: number | null;
+  fadeOutMs?: number | null;
+  reverse?: boolean | null;
+}
+
+/**
+ * #1522/#1523: rewrite the NLA stacking of one existing segment. The action
+ * definition, its instance scope and every other field are preserved, so a
+ * blend edit can never leak into the shared or private action source.
+ */
+export function setCharacterActionEventBlend(
+  project: Project,
+  shotId: string,
+  layerId: string,
+  eventId: string,
+  input: CharacterActionEventBlendInput,
+): Project {
+  const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
+  const existing = shot.timelineEvents.find((event): event is CharacterActionEvent =>
+    event.id === eventId && event.type === 'character-action' && event.layerId === layerId);
+  if (!existing) throw new Error('该角色动作段已不存在。');
+  const character = project.characters.find((candidate) => candidate.id === characterId);
+  const adaptive = character?.mode === 'adaptive-parts' ? character : undefined;
+  const derived = (key: 'weight' | 'blendMode' | 'priority' | 'mask' | 'fadeInMs' | 'fadeOutMs' | 'reverse') =>
+    input[key] === undefined ? existing[key] : input[key] === null ? undefined : input[key];
+  const next = TimelineEventSchema.parse({
+    ...existing,
+    ...(derived('weight') !== undefined ? { weight: derived('weight') } : {}),
+    ...(derived('blendMode') !== undefined ? { blendMode: derived('blendMode') } : {}),
+    ...(derived('priority') !== undefined ? { priority: derived('priority') } : {}),
+    ...(derived('mask') !== undefined ? { mask: derived('mask') } : {}),
+    ...(derived('fadeInMs') !== undefined ? { fadeInMs: derived('fadeInMs') } : {}),
+    ...(derived('fadeOutMs') !== undefined ? { fadeOutMs: derived('fadeOutMs') } : {}),
+    ...(derived('reverse') !== undefined ? { reverse: derived('reverse') } : {}),
+  }) as CharacterActionEvent;
+  if (JSON.stringify(next) === JSON.stringify(existing)) return project;
+  const action = adaptive?.actions?.find((entry) => entry.id === next.actionId);
+  if (adaptive && action && 'kind' in action) {
+    const conflict = shot.timelineEvents.find((candidate) => {
+      if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === eventId) {
+        return false;
+      }
+      const event = candidate as CharacterActionEvent;
+      if (!(event.startMs < next.endMs && next.startMs < event.endMs)) return false;
+      const otherAction = adaptive.actions?.find((entry) => entry.id === event.actionId);
+      if (!otherAction || !('kind' in otherAction)) return true;
+      return characterActionSegmentsCompete({
+        action,
+        priority: next.priority ?? 0,
+        blendMode: next.blendMode ?? 'override',
+        weight: next.weight ?? 1,
+        ...(next.mask ? { mask: next.mask } : {}),
+      }, {
+        action: otherAction,
+        priority: event.priority ?? 0,
+        blendMode: event.blendMode ?? 'override',
+        weight: event.weight ?? 1,
+        ...(event.mask ? { mask: event.mask } : {}),
+      }, adaptive);
+    });
+    if (conflict) throw new Error('同一优先级的两段覆盖动作不能作用在同一部件上，请调整优先级或作用部件。');
+  }
+  return replaceShot(project, {
+    ...shot,
+    timelineEvents: shot.timelineEvents.map((event) => event.id === eventId ? next : event),
+  });
 }
 
 /** Delete one action interval from its owning Character Layer. */
