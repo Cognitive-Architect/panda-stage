@@ -71,6 +71,18 @@
   background: var(--ui-color-selected-surface);
 }
 
+/*
+ * #1530 F01: the action segment the Timeline motion lane is editing. The row
+ * is a location, not a toggle, so the selected state is expressed with
+ * `aria-current` and the shared selected surface/border (DESIGN §3), never with
+ * a duplicated "selected" label.
+ */
+.expression-at-time-seek[aria-current='true'] {
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-selected-surface);
+  box-shadow: inset 0 0 0 1px var(--ui-color-selected-border);
+}
+
 .expression-at-time-choice:disabled,
 .expression-at-time-delete:disabled {
   opacity: 0.55;

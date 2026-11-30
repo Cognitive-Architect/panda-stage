@@ -258,7 +258,11 @@ export function planCharacterBodyPose(
       if (channel.partId === partId) delete writable[channel.property];
     }
     if (Object.keys(writable).length !== Object.keys(properties).length) actionPartIds.push(partId);
-    next = service.apply(next, { ...address, partId, autoKey: true }, writable);
+    // #1530 F04: a free Part channel belongs to the base Layer Clip. `null`
+    // forbids the motion service's automatic instance routing, so a pose apply
+    // never creates keys inside an unrelated private action that happens to be
+    // active at the playhead. Occupied channels were already removed above.
+    next = service.apply(next, { ...address, partId, autoKey: true, actionEdit: null }, writable);
   }
   return { project: next, missingPartIds, actionPartIds };
 }

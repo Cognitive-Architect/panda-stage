@@ -6,6 +6,7 @@ import {
   ProjectSchema,
   composeAnimatedCharacterPartTransform,
   createCharacterPartAnimationClip,
+  duplicateCharacterActionForInstance,
   evaluateShotAtTime,
   mixCharacterActionValues,
   planCharacterBodyPose,
@@ -31,6 +32,8 @@ const EVENT_WAVE = '76000000-0000-4000-8000-000000000012';
 const EVENT_LEG = '76000000-0000-4000-8000-000000000013';
 const EVENT_HEAD = '76000000-0000-4000-8000-000000000014';
 const POSE_ID = '76000000-0000-4000-8000-000000000099';
+/** Private copy of ACTION_WALK used by the #1530 F04 pose write test. */
+const COPY_WALK = '76000000-0000-4000-8000-000000000021';
 
 interface OwnershipRig {
   project: Project;
@@ -484,5 +487,84 @@ describe('pose apply consumes the real mixed ownership (#1528 R08)', () => {
     const address = { shotId: IDS.shot, layerId: rig.layerId, timeMs: 875 };
     const plan = planCharacterBodyPose(single, address, poseId);
     expect(plan.actionPartIds).toEqual([rig.armPartId]);
+  });
+});
+
+describe('pose apply writes free channels to the base Layer Clip (#1530 F04)', () => {
+  function poseWithPrivateArmCopy() {
+    const rig = ownershipRig();
+    const captureAddress = { shotId: IDS.shot, layerId: rig.layerId, timeMs: 500 };
+    const motion = new CharacterMotionService();
+    let posed = motion.apply(rig.project, { ...captureAddress, partId: rig.legPartId, autoKey: true },
+      { 'transform.offsetX': 25 });
+    posed = motion.apply(posed, { ...captureAddress, timeMs: 1000, partId: rig.legPartId, autoKey: true },
+      { 'transform.offsetX': 0 });
+    const withPose = saveCharacterBodyPose(posed, captureAddress, '腿部姿态',
+      [rig.legPartId], () => POSE_ID);
+    // One private copy drives only the arm (walk's arm/head tracks) and is active
+    // at the pose apply time; it is the "first active segment" the motion service
+    // would otherwise auto-route the free leg write into.
+    let layered = upsertCharacterActionEvent(withPose, IDS.shot, rig.layerId, {
+      actionId: ACTION_WALK, startMs: 0, endMs: 1000,
+    }, () => EVENT_WALK);
+    layered = duplicateCharacterActionForInstance(layered, {
+      shotId: IDS.shot,
+      layerId: rig.layerId,
+      eventId: EVENT_WALK,
+    }, () => COPY_WALK).project;
+    const posedCharacter = layered.characters.find((candidate) => candidate.id === rig.characterId);
+    const poseId = posedCharacter?.mode === 'adaptive-parts'
+      ? posedCharacter.bodyPoses?.at(-1)?.id
+      : undefined;
+    if (!poseId) throw new Error('Missing saved body pose.');
+    return { project: layered, rig, poseId };
+  }
+
+  function copyAction(project: Project, rig: OwnershipRig): LayeredCharacterAction {
+    const character = project.characters.find((candidate) => candidate.id === rig.characterId);
+    const action = character && character.mode === 'adaptive-parts'
+      ? (character.actions ?? []).find((candidate) => candidate.id === COPY_WALK)
+      : undefined;
+    if (!action || !('kind' in action)) throw new Error('Missing private copy.');
+    return action;
+  }
+
+  function baseClip(project: Project, layerId: string) {
+    const clip = project.shots[0]!.layers.find((layer) => layer.id === layerId)?.animationClip;
+    return clip?.version === 1 ? clip : undefined;
+  }
+
+  function offsetAt(project: Project, rig: OwnershipRig, partId: string, timeMs: number): number {
+    return partTransform(project, rig.layerId, partId, timeMs).tx;
+  }
+
+  it('keeps the private copy untouched and edits the base Layer Clip', () => {
+    const { project, rig, poseId } = poseWithPrivateArmCopy();
+    const copyBefore = copyAction(project, rig);
+    const sharedBefore = layeredActionOf(project, rig.characterId, ACTION_WALK);
+    const address = { shotId: IDS.shot, layerId: rig.layerId, timeMs: 875 };
+    const plan = planCharacterBodyPose(project, address, poseId);
+    // Only the free leg channel is written; the arm channel is not in this pose.
+    expect(plan.actionPartIds).toEqual([]);
+    expect(plan.project).not.toBe(project);
+    // The write landed on the authoritative base Layer Clip...
+    const clip = baseClip(plan.project, rig.layerId)!;
+    expect(clip.tracks.some((track) => track.target.kind === 'character-part' &&
+      track.target.partId === rig.legPartId && track.property === 'transform.offsetX')).toBe(true);
+    expect(clip.tracks.flatMap((track) => track.keys.map((key) => key.timeMs))).toContain(875);
+    // ...never inside the unrelated private copy or its shared origin.
+    expect(copyAction(plan.project, rig)).toEqual(copyBefore);
+    expect(layeredActionOf(plan.project, rig.characterId, ACTION_WALK)).toEqual(sharedBefore);
+    // The formal evaluation now shows the pose on the free leg channel, and the
+    // arm still comes from the private action.
+    const legBefore = offsetAt(project, rig, rig.legPartId, 875);
+    const armBefore = offsetAt(project, rig, rig.armPartId, 875);
+    expect(offsetAt(plan.project, rig, rig.legPartId, 875)).not.toBeCloseTo(legBefore, 6);
+    expect(offsetAt(plan.project, rig, rig.legPartId, 875) - legBefore).toBeCloseTo(25 - 6.25, 6);
+    expect(offsetAt(plan.project, rig, rig.armPartId, 875)).toBeCloseTo(armBefore, 6);
+    // Save/reopen keeps the base-clip write and the private copy byte-identical.
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.project)));
+    expect(baseClip(reopened, rig.layerId)).toEqual(baseClip(plan.project, rig.layerId));
+    expect(copyAction(reopened, rig)).toEqual(copyBefore);
   });
 });

@@ -208,15 +208,30 @@ function resolveMixedHeadAnchorPartId(
   return anchorPartId;
 }
 
-/** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
-export function resolveLayeredCharacterPartTransforms(
+/**
+ * #1528 F02: one overlay's Part-level contribution, resolved exactly as the
+ * formal display consumes it. The arm IK reads the same action values and the
+ * same pivot ownership, so its current tip / solve calibration / write-back
+ * basis can never disagree with the rendered Part.
+ */
+export interface LayeredCharacterActionPartSource {
+  /** Effective action-channel values in Clip target space (overlay on the base pose). */
+  readonly actionValues: readonly EvaluatedAnimationValue[];
+  /** Pivot calibration a really-contributing segment owns per Part. */
+  readonly pivotOffsets: NonNullable<LayeredCharacterAction['partPivotOffsets']> | undefined;
+  /** The Part whose effective head contribution owns the followers. */
+  readonly headAnchorPartId: string | undefined;
+}
+
+/** Resolve the mixed values and per-Part ownership one overlay really contributes. */
+export function resolveLayeredCharacterActionPartSource(
   clip: AnimationClipV0,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
   layered: LayeredCharacterActionOverlay,
-): ReadonlyMap<string, CharacterPartTransform> {
+): LayeredCharacterActionPartSource {
   const layerId = clip.targetBases[0]?.target.layerId;
-  if (!layerId) return new Map();
+  if (!layerId) return { actionValues: [], pivotOffsets: undefined, headAnchorPartId: undefined };
   const protectedParts = characterFaceAndMouthPartIds(character);
   const contributions = layered.contributions;
   const effectiveChannels = contributions?.length
@@ -238,19 +253,37 @@ export function resolveLayeredCharacterPartTransforms(
         .filter(({ partId }) => !protectedParts.has(partId))
         .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
           property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
-  const values = [...baseValues, ...actionValues];
   // A mix may calibrate different Parts from different segments; only the
   // segment that really drives that Part's rotation/scale owns its pivot.
-  const pivotOffsets = contributions?.length
-    ? resolveMixedPartPivotOffsets(contributions, effectiveChannels)
-    : layered.action.partPivotOffsets;
+  return {
+    actionValues,
+    pivotOffsets: contributions?.length
+      ? resolveMixedPartPivotOffsets(contributions, effectiveChannels)
+      : layered.action.partPivotOffsets,
+    headAnchorPartId: contributions?.length
+      ? resolveMixedHeadAnchorPartId(contributions, effectiveChannels)
+      : layered.action.headAnchorPartId,
+  };
+}
+
+/** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
+export function resolveLayeredCharacterPartTransforms(
+  clip: AnimationClipV0,
+  character: AdaptivePartsCharacter,
+  baseValues: readonly EvaluatedAnimationValue[],
+  layered: LayeredCharacterActionOverlay,
+): ReadonlyMap<string, CharacterPartTransform> {
+  const layerId = clip.targetBases[0]?.target.layerId;
+  if (!layerId) return new Map();
+  const protectedParts = characterFaceAndMouthPartIds(character);
+  const { actionValues, pivotOffsets, headAnchorPartId } = resolveLayeredCharacterActionPartSource(
+    clip, character, baseValues, layered,
+  );
+  const values = [...baseValues, ...actionValues];
   const pivotOwner = { partPivotOffsets: pivotOffsets };
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
     return resolveCharacterActionPartBasis(basis, pivotOwner, protectedParts);
   }
-  const headAnchorPartId = contributions?.length
-    ? resolveMixedHeadAnchorPartId(contributions, effectiveChannels)
-    : layered.action.headAnchorPartId;
   const anchor = clip.targetBases.find(({ target }) => target.partId === headAnchorPartId);
   let headDelta: CharacterPartTransform | undefined;
   if (anchor && !protectedParts.has(anchor.target.partId)) {

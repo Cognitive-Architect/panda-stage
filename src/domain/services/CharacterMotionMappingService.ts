@@ -123,10 +123,16 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
   const selected = new Set<string>();
   return ids.map(sourcePartId => {
     const sourceSlot = sourceSlots.get(sourcePartId);
-    const wantedSlot: CharacterSemanticSlot | undefined = sourceSlot && !ambiguities.sourceSlots.has(sourceSlot.slot)
+    const sourceAmbiguous = sourceSlot !== undefined && ambiguities.sourceSlots.has(sourceSlot.slot);
+    const wantedSlot: CharacterSemanticSlot | undefined = sourceSlot && !sourceAmbiguous
       ? (mirror ? mirrorSemanticSlot(sourceSlot.slot) : sourceSlot.slot)
       : undefined;
-    const slotCandidate = wantedSlot ? targetSlots.get(wantedSlot) : undefined;
+    // #1530 F03: an ambiguous slot (2+ usable Parts on either rig) is not a
+    // "no semantic match". It must stay unpaired for the author to confirm and
+    // must never fall through to the unique-display-name fallback.
+    const targetAmbiguous = wantedSlot !== undefined && ambiguities.targetSlots.has(wantedSlot);
+    const ambiguous = sourceAmbiguous || targetAmbiguous;
+    const slotCandidate = ambiguous || !wantedSlot ? undefined : targetSlots.get(wantedSlot);
     if (slotCandidate && !selected.has(slotCandidate.partId)) {
       selected.add(slotCandidate.partId);
       const ratio = characterPartProportionRatio(sourceSlot, slotCandidate);
@@ -143,10 +149,16 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
         properties: [...AnimationPropertySchema.options],
       };
     }
-    const name = normalizePartName(sources.find(({ partId }) => partId === sourcePartId)?.displayName);
-    const candidates = name ? targets.filter(part => normalizePartName(part.displayName) === name) : [];
-    const candidateId = candidates.length === 1 ? candidates[0]?.partId : undefined;
-    const targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
+    // #1530 F03: ambiguity and "no semantic match" are different. An ambiguous
+    // slot stays unpaired for the author to confirm and never reaches the
+    // unique-display-name fallback; only a genuine miss uses that fallback.
+    let targetPartId: string | undefined;
+    if (!ambiguous) {
+      const name = normalizePartName(sources.find(({ partId }) => partId === sourcePartId)?.displayName);
+      const candidates = name ? targets.filter(part => normalizePartName(part.displayName) === name) : [];
+      const candidateId = candidates.length === 1 ? candidates[0]?.partId : undefined;
+      targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
+    }
     if (targetPartId) selected.add(targetPartId);
     return { sourcePartId, targetPartId, mirror, translationScale: 1, pivotOffset: { x: 0, y: 0 },
       ...(wantedSlot ? { semanticRole: wantedSlot } : {}),

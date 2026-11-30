@@ -77,14 +77,20 @@ export interface CharacterActionInstanceEdit {
    * Historically `shotTimeMs - event.startMs`, matching the evaluated
    * layered-action time. Since #1492 this is the action SOURCE clock; the
    * explicit `sourceTimeMs` field is preferred when provided.
+   *
+   * #1530 F01: omitted for a display/selection context that names the segment
+   * but not a source time; the resolver then samples that segment's source
+   * clock at the requested Shot time instead of forcing one.
    */
-  localTimeMs: number;
+  localTimeMs?: number;
   /** Explicit source-local time for a non-Shot sampling context. */
   sourceTimeMs?: number;
 }
 
 export interface ResolvedCharacterActionInstanceEdit
   extends CharacterActionInstanceEdit {
+  /** Always resolved: the segment's source clock at the requested Shot time. */
+  localTimeMs: number;
   event: CharacterActionEvent;
   action: LayeredCharacterAction;
   layerId: string;
@@ -351,7 +357,9 @@ export function resolveCharacterActionInstanceEdit(
  *   `shot.timelineEvents` order.
  *
  * After resolution the action must still be an instance copy owned by this
- * layer, and the requested source time / mapping validation is unchanged.
+ * layer. An explicit `sourceTimeMs` (or `localTimeMs`) forces that source time;
+ * an explicit identity WITHOUT a source time samples the selected segment's
+ * source clock at `timeMs`, which is the display/selection context (#1530 F01).
  */
 export function resolveCharacterActionInstanceEditForInput(
   project: Project,
@@ -392,24 +400,28 @@ export function resolveCharacterActionInstanceEditForInput(
       return undefined;
     }
     const requestedSourceTimeMs = input.actionEdit.sourceTimeMs ?? input.actionEdit.localTimeMs;
-    if (!Number.isFinite(requestedSourceTimeMs) || requestedSourceTimeMs < 0) return undefined;
-    const mappingResult = resolveCharacterActionSourceMapping(event, action);
-    const sourceFrameIndex = Math.max(0, Math.round((requestedSourceTimeMs * TIMELINE_FPS) / 1_000));
-    return {
-      actionId: action.id,
-      localTimeMs: requestedSourceTimeMs,
-      sourceTimeMs: requestedSourceTimeMs,
-      sourceFrameIndex,
-      sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
-      loopIndex: 0,
-      holding: false,
-      ...(mappingResult.supported
-        ? { mapping: mappingResult.mapping }
-        : { sourceMappingError: mappingResult.reason }),
-      event,
-      action,
-      layerId: layer.id,
-    };
+    // #1530 F01: a named segment without a source time is a display/selection
+    // context; sample this segment below instead of forcing another time.
+    if (requestedSourceTimeMs !== undefined) {
+      if (!Number.isFinite(requestedSourceTimeMs) || requestedSourceTimeMs < 0) return undefined;
+      const mappingResult = resolveCharacterActionSourceMapping(event, action);
+      const sourceFrameIndex = Math.max(0, Math.round((requestedSourceTimeMs * TIMELINE_FPS) / 1_000));
+      return {
+        actionId: action.id,
+        localTimeMs: requestedSourceTimeMs,
+        sourceTimeMs: requestedSourceTimeMs,
+        sourceFrameIndex,
+        sourceFrameTimeMs: frameTimeMs(sourceFrameIndex),
+        loopIndex: 0,
+        holding: false,
+        ...(mappingResult.supported
+          ? { mapping: mappingResult.mapping }
+          : { sourceMappingError: mappingResult.reason }),
+        event,
+        action,
+        layerId: layer.id,
+      };
+    }
   }
   const sample = resolveCharacterActionSourceSample(event, action, input.timeMs);
   if (!sample) {

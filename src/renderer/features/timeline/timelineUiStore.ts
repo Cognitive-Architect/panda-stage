@@ -156,8 +156,17 @@ function normalizeExposureFrameOrdinal(ordinal: number): number {
   return Number.isFinite(ordinal) ? Math.max(0, Math.trunc(ordinal)) : 0;
 }
 
+/** Explicitly selected Character action segment (session-only, #1530 F01). */
+export interface CharacterActionSegmentSelection {
+  readonly layerId: string;
+  readonly eventId: string;
+  readonly actionId: string;
+}
+
 export interface TimelineUiState {
   characterMotionAutoKey: boolean;
+  /** Segment the author explicitly selected for source-key editing, if any. */
+  characterActionSegment: CharacterActionSegmentSelection | null;
   /** Transient reveal signal for focusing the current Part lane on Canvas re-click. */
   characterMotionRevealNonce: number;
   layerMotionAutoKey: boolean;
@@ -180,6 +189,7 @@ export interface TimelineUiState {
 }
 
 const INITIAL_STATE: TimelineUiState = {
+  characterActionSegment: null,
   characterMotionAutoKey: false,
   characterMotionRevealNonce: 0,
   layerMotionAutoKey: false,
@@ -203,6 +213,27 @@ const INITIAL_STATE: TimelineUiState = {
  */
 export class TimelineUiStore {
   setCharacterMotionAutoKey(enabled: boolean): void { this.patch({ characterMotionAutoKey: enabled }); }
+  /**
+   * #1530 F01: select the Character action segment the author is editing. This is
+   * session state only; it never writes the project, dirty flag or History. A
+   * stale selection (layer/shot changed, segment deleted, re-pointed, reverted to
+   * a shared action, or the playhead left its range) is never silently replaced:
+   * the Timeline lane shows no private source keys and cancels writes with a
+   * notice until the author re-selects or returns into the segment.
+   */
+  selectCharacterActionSegment(selection: CharacterActionSegmentSelection | null): void {
+    const current = this.state.characterActionSegment;
+    if (
+      current === selection ||
+      (current !== null && selection !== null &&
+        current.layerId === selection.layerId &&
+        current.eventId === selection.eventId &&
+        current.actionId === selection.actionId)
+    ) {
+      return;
+    }
+    this.patch({ characterActionSegment: selection });
+  }
   revealCharacterMotionPart(): void { this.patch({ characterMotionRevealNonce: this.state.characterMotionRevealNonce + 1 }); }
   setLayerMotionAutoKey(enabled: boolean): void {
     if (enabled === this.state.layerMotionAutoKey) return;
@@ -472,7 +503,8 @@ export class TimelineUiStore {
     if (
       this.state.currentTimeMs === 0 &&
       this.state.scrollPx === 0 &&
-      this.state.flaGraphicInternalContext === null
+      this.state.flaGraphicInternalContext === null &&
+      this.state.characterActionSegment === null
     ) {
       return;
     }
@@ -480,6 +512,8 @@ export class TimelineUiStore {
       currentTimeMs: 0,
       scrollPx: 0,
       flaGraphicInternalContext: null,
+      // A segment selection belongs to the previous Shot's timeline events.
+      characterActionSegment: null,
     });
   }
 

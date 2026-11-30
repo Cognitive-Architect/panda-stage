@@ -18,6 +18,7 @@ import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/anim
 import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
 
 interface CharacterActionAtTimeControlProps {
@@ -50,7 +51,7 @@ export function CharacterActionAtTimeControl({
   shot,
   layer,
 }: CharacterActionAtTimeControlProps): React.JSX.Element | null {
-  const { currentTimeMs } = useTimelineUi();
+  const { currentTimeMs, characterActionSegment: selectedSegment } = useTimelineUi();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const character = characterId ? project.characters.find((candidate) => candidate.id === characterId) : null;
   const allActions: readonly CharacterAction[] = character?.actions ?? [];
@@ -125,14 +126,61 @@ export function CharacterActionAtTimeControl({
     const result = characterActionAuthoringStore.delete(eventId);
     setError(result.ok ? '' : result.error ?? '无法删除角色动作段。');
     if (result.ok && editing?.id === eventId) resetRange();
+    // #1530 F01: a deleted segment must not leave a stale explicit edit target.
+    if (result.ok && timelineUiStore.getSnapshot().characterActionSegment?.eventId === eventId) {
+      timelineUiStore.selectCharacterActionSegment(null);
+    }
+  };
+  /**
+   * #1530 F01: the inspectable "source key edit target" is always an editable
+   * private copy of this layer. A shared segment has no private source keys, so
+   * selecting it clears the explicit target instead of leaving a segment id the
+   * Timeline lane could silently retarget.
+   */
+  const selectSegment = (event: CharacterActionEvent): void => {
+    const action = allActions.find((candidate) => candidate.id === event.actionId);
+    const editablePrivateCopy = Boolean(action && 'kind' in action && action.instanceScope?.layerId === layer.id);
+    timelineUiStore.selectCharacterActionSegment(editablePrivateCopy
+      ? { layerId: layer.id, eventId: event.id, actionId: event.actionId }
+      : null);
+    timelineUiStore.seek(event.startMs, shot.durationMs);
+  };
+  /**
+   * #1530 F01: copying/reverting changes which action this segment references, so
+   * a segment selection pointing at it must follow the new identity — or clear
+   * when the segment is no longer a private copy.
+   */
+  const refreshSelectedSegment = (eventId: string): void => {
+    const selected = timelineUiStore.getSnapshot().characterActionSegment;
+    if (!selected || selected.eventId !== eventId || selected.layerId !== layer.id) return;
+    const event = editorProjectStore.getSnapshot()?.project.shots
+      .flatMap((candidate) => candidate.timelineEvents)
+      .find((candidate): candidate is CharacterActionEvent =>
+        candidate.type === 'character-action' && candidate.id === eventId);
+    const character = editorProjectStore.getSnapshot()?.project.characters.find((candidate) =>
+      candidate.id === (layer.source.kind === 'character' ? layer.source.characterId : ''));
+    const action = character?.mode === 'adaptive-parts' && event
+      ? (character.actions ?? []).find((candidate) => candidate.id === event.actionId)
+      : undefined;
+    if (!event || !action || !('kind' in action) || action.instanceScope?.layerId !== layer.id) {
+      timelineUiStore.selectCharacterActionSegment(null);
+      return;
+    }
+    timelineUiStore.selectCharacterActionSegment({
+      layerId: layer.id,
+      eventId: event.id,
+      actionId: event.actionId,
+    });
   };
   const copyForInstance = (eventId: string): void => {
     const result = characterActionAuthoringStore.copyForInstance(eventId);
     setError(result.ok ? '' : result.error ?? '无法复制角色动作副本。');
+    if (result.ok) refreshSelectedSegment(eventId);
   };
   const revertFromInstance = (eventId: string): void => {
     const result = characterActionAuthoringStore.revertFromInstance(eventId);
     setError(result.ok ? '' : result.error ?? '无法恢复共享角色动作。');
+    if (result.ok) refreshSelectedSegment(eventId);
   };
   // #1492: source window / rate / loop draft. Nothing is written until "应用";
   // one confirmation is one History entry, "取消" leaves the project untouched.
@@ -306,9 +354,23 @@ export function CharacterActionAtTimeControl({
             const pivotTargets = instanceCopy ? pivotTargetsForEvent(event) : [];
             const copyShared = instanceCopy && sharedCopyForEvent(event);
             const pivotAction = instanceCopy ? layeredActionForEvent(event) : undefined;
+            // #1530 F01: the explicit target stays visible even when the
+            // playhead has left its range; the lane then cancels writes with a
+            // notice instead of editing another segment.
+            const selectedHere = Boolean(selectedSegment &&
+              selectedSegment.eventId === event.id &&
+              selectedSegment.actionId === event.actionId);
             return <li key={event.id}>
               <div className="character-action-event-row">
-                <button className="expression-at-time-seek" type="button" onClick={() => timelineUiStore.seek(event.startMs, shot.durationMs)}>
+                <button className="expression-at-time-seek" type="button"
+                  aria-current={selectedHere ? 'true' : undefined}
+                  aria-label={`选择动作段 ${name} ${formatTimecode(event.startMs)}–${formatTimecode(event.endMs)}`}
+                  onClick={() => {
+                    // #1530 F01: this row is the real segment-selection entry; the
+                    // Timeline motion lane then edits this exact segment's source
+                    // keys, or clears the target for a non-private segment.
+                    selectSegment(event);
+                  }}>
                   <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
                 </button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}

@@ -43,6 +43,7 @@ import {
   TIMELINE_FPS,
   type AnimationInterpolation,
   type CharacterActionEvent,
+  type CharacterActionInstanceEdit,
   type CharacterActionInstanceKeyRef,
   type CharacterBone,
   type CharacterMotionValues,
@@ -78,7 +79,7 @@ import {
   type MotionKeyRetimeDetail,
 } from './MotionKeyLaneControl';
 import { PositionLaneErrorNotice } from './PositionLane';
-import { timelineUiStore } from './timelineUiStore';
+import { timelineUiStore, type TimelineUiState } from './timelineUiStore';
 
 export interface CharacterMotionLaneProps {
   project: Project;
@@ -95,6 +96,44 @@ interface PoseClipboard {
   scope: string;
   sourceTimeMs: number;
   pose: CharacterMotionValues;
+}
+
+/**
+ * #1530 F01: what the explicitly selected action segment means for this lane.
+ * A selection is only ever an editable private copy of this layer; anything that
+ * no longer resolves (`invalid`/`inactive`, including a segment reverted to a
+ * shared action) cancels writes instead of letting the lane fall back to another
+ * segment, the base Layer Clip, or another action. Only the absence of a
+ * selection (`none`) keeps the historical playhead-first default.
+ */
+type LaneSelectionState = 'none' | 'active' | 'inactive' | 'invalid';
+
+function resolveLaneSelectionState(
+  project: Project,
+  shot: Shot,
+  layerId: string | undefined,
+  selection: TimelineUiState['characterActionSegment'],
+  timeMs: number,
+): LaneSelectionState {
+  if (!selection || !layerId || selection.layerId !== layerId) return 'none';
+  const layer = shot.layers.find((candidate) => candidate.id === layerId);
+  const characterId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+  const character = project.characters.find((candidate) => candidate.id === characterId);
+  const event = shot.timelineEvents.find((candidate): candidate is CharacterActionEvent =>
+    candidate.type === 'character-action' &&
+    candidate.id === selection.eventId &&
+    candidate.layerId === layerId);
+  // A missing segment, or the same segment re-pointed to another copy, no
+  // longer names an editable private target.
+  if (!event || event.actionId !== selection.actionId) return 'invalid';
+  const action = character?.mode === 'adaptive-parts'
+    ? (character.actions ?? []).find((candidate) => candidate.id === event.actionId)
+    : undefined;
+  const isPrivateCopy = Boolean(action && 'kind' in action && action.instanceScope?.layerId === layerId);
+  // Reverted to a shared action: there are no private source keys to edit, so
+  // the stored explicit target is stale and must cancel rather than fall back.
+  if (!isPrivateCopy) return 'invalid';
+  return event.startMs <= timeMs && timeMs < event.endMs ? 'active' : 'inactive';
 }
 
 /**
@@ -147,12 +186,16 @@ interface MotionTargetAdapter {
   keyTimes(layer: Layer, targetId: string): number[];
   hasOutgoingInterval(layer: Layer, targetId: string, timeMs: number): boolean;
   easing(layer: Layer, targetId: string, timeMs: number): AnimationInterpolation | null;
-  readPose(project: Project, shotId: string, layerId: string, targetId: string, timeMs: number): CharacterMotionValues;
-  deleteKey(project: Project, input: { shotId: string; layerId: string; targetId: string; timeMs: number }): Project;
-  retimeKey(project: Project, input: { shotId: string; layerId: string; targetId: string; fromTimeMs: number; toTimeMs: number }): Project;
-  retimeKeys(project: Project, input: { shotId: string; layerId: string; targetId: string; fromTimesMs: readonly number[]; deltaFrames: number }): Project;
-  pastePose(project: Project, input: { shotId: string; layerId: string; targetId: string; targetTimeMs: number; pose: CharacterMotionValues }): Project;
-  setEasing(project: Project, input: { shotId: string; layerId: string; targetId: string; timeMs: number; interpolationToNext: AnimationInterpolation }): Project;
+  /**
+   * `actionEdit` only applies to `v1` (layered Part actions); the `v3`/bone
+   * adapters accept and ignore it because those lanes have no instance copies.
+   */
+  readPose(project: Project, shotId: string, layerId: string, targetId: string, timeMs: number, actionEdit?: CharacterActionInstanceEdit): CharacterMotionValues;
+  deleteKey(project: Project, input: { shotId: string; layerId: string; targetId: string; timeMs: number; actionEdit?: CharacterActionInstanceEdit }): Project;
+  retimeKey(project: Project, input: { shotId: string; layerId: string; targetId: string; fromTimeMs: number; toTimeMs: number; actionEdit?: CharacterActionInstanceEdit }): Project;
+  retimeKeys(project: Project, input: { shotId: string; layerId: string; targetId: string; fromTimesMs: readonly number[]; deltaFrames: number; actionEdit?: CharacterActionInstanceEdit }): Project;
+  pastePose(project: Project, input: { shotId: string; layerId: string; targetId: string; targetTimeMs: number; pose: CharacterMotionValues; actionEdit?: CharacterActionInstanceEdit }): Project;
+  setEasing(project: Project, input: { shotId: string; layerId: string; targetId: string; timeMs: number; interpolationToNext: AnimationInterpolation; actionEdit?: CharacterActionInstanceEdit }): Project;
   hasTarget(project: Project, layer: Layer, targetId: string): boolean;
   isSelected(targetId: string): boolean;
   select(targetId: string): void;
@@ -218,47 +261,55 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
       hasCompositeKeyOutgoingInterval(layer, targetId, timeMs),
     easing: (layer, targetId, timeMs) =>
       characterCompositeKeyEasing(layer, targetId, timeMs),
-    readPose: (project, shotId, layerId, targetId, timeMs) =>
+    readPose: (project, shotId, layerId, targetId, timeMs, actionEdit) =>
       characterMotionValues(project, {
         shotId,
         layerId,
         partId: targetId,
         timeMs,
         autoKey: true,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    deleteKey: (project, { shotId, layerId, targetId, timeMs }) =>
-      motionService.deleteCompositeKey(project, { shotId, layerId, partId: targetId, timeMs }),
-    retimeKey: (project, { shotId, layerId, targetId, fromTimeMs, toTimeMs }) =>
+    deleteKey: (project, { shotId, layerId, targetId, timeMs, actionEdit }) =>
+      motionService.deleteCompositeKey(project, {
+        shotId, layerId, partId: targetId, timeMs,
+        ...(actionEdit ? { actionEdit } : {}),
+      }),
+    retimeKey: (project, { shotId, layerId, targetId, fromTimeMs, toTimeMs, actionEdit }) =>
       motionService.retimeCompositeKey(project, {
         shotId,
         layerId,
         partId: targetId,
         fromTimeMs,
         toTimeMs,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    retimeKeys: (project, { shotId, layerId, targetId, fromTimesMs, deltaFrames }) =>
+    retimeKeys: (project, { shotId, layerId, targetId, fromTimesMs, deltaFrames, actionEdit }) =>
       motionService.retimeCompositeKeys(project, {
         shotId,
         layerId,
         partId: targetId,
         fromTimesMs,
         deltaFrames,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    pastePose: (project, { shotId, layerId, targetId, targetTimeMs, pose }) =>
+    pastePose: (project, { shotId, layerId, targetId, targetTimeMs, pose, actionEdit }) =>
       motionService.pasteCompositePose(project, {
         shotId,
         layerId,
         partId: targetId,
         targetTimeMs,
         pose,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    setEasing: (project, { shotId, layerId, targetId, timeMs, interpolationToNext }) =>
+    setEasing: (project, { shotId, layerId, targetId, timeMs, interpolationToNext, actionEdit }) =>
       motionService.setCompositeKeyEasing(project, {
         shotId,
         layerId,
         partId: targetId,
         timeMs,
         interpolationToNext,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
     hasTarget: (project, layer, targetId) =>
       characterMotionParts(project, layer).some((part) => part.partId === targetId),
@@ -563,13 +614,49 @@ export function CharacterMotionLane({
    * gestures store their own captured identity and are only valid while this
    * still resolves to the very same event/action/layer.
    */
-  const instanceEdit = layer && laneMode === 'v1'
+  const selectedActionSegment = useSyncExternalStore(
+    timelineUiStore.subscribe,
+    () => timelineUiStore.getSnapshot().characterActionSegment,
+  );
+  /**
+   * #1530 F01: what the explicit segment selection currently means.
+   * - `none`/`shared`: no private source-key target, so the historical
+   *   playhead-first default keeps working,
+   * - `active`: the selected private segment contains the playhead; it is the
+   *   only edit target,
+   * - `inactive`/`invalid`: the explicit target cannot resolve right now. The
+   *   lane then shows no instance keys and every write cancels with a message
+   *   instead of silently retargeting another segment or the base Layer Clip.
+   */
+  const selectionState = resolveLaneSelectionState(project, shot, layer?.id, selectedActionSegment, currentTimeMs);
+  const selectionWriteError = selectionState === 'inactive'
+    ? '所选动作段不在当前播放头范围内，请在该段内编辑或重新选择动作段。'
+    : selectionState === 'invalid'
+      ? '所选动作段已变化，请重新选择后再操作。'
+      : undefined;
+  const selectedActionIdentity = selectionState === 'active' && selectedActionSegment
+    ? { eventId: selectedActionSegment.eventId, actionId: selectedActionSegment.actionId }
+    : undefined;
+  const instanceEdit = layer && laneMode === 'v1' && selectionWriteError === undefined
     ? resolveCharacterActionInstanceEditForInput(project, {
         shotId: shot.id,
         layerId: layer.id,
         timeMs: currentTimeMs,
+        // #1530 F01: an explicitly selected segment wins over the historical
+        // playhead-first default so overlapping copies can be edited by identity.
+        ...(selectedActionIdentity ? { actionEdit: selectedActionIdentity } : {}),
       })
     : undefined;
+  /** #1530 F01: every lane write addresses the displayed segment by identity. */
+  const displayedActionIdentity = instanceEdit
+    ? { eventId: instanceEdit.event.id, actionId: instanceEdit.actionId }
+    : undefined;
+  /** Cancel a write while an explicit segment selection cannot resolve. */
+  const blockWriteForSelection = (): boolean => {
+    if (!selectionWriteError) return false;
+    setError(selectionWriteError);
+    return true;
+  };
   /** #1507 G1: track the displayed copy (and its loop cycle) or clear the selection. */
   useEffect(() => {
     setSelectedKey((current) => {
@@ -1145,6 +1232,7 @@ export function CharacterMotionLane({
   };
 
   const copySelectedPose = (): void => {
+    if (blockWriteForSelection()) return;
     if (!activeTarget || singleSelectedKeyTime === null) return;
     try {
       setError(null);
@@ -1154,6 +1242,7 @@ export function CharacterMotionLane({
         layer.id,
         activeTarget,
         singleSelectedKeyTime,
+        displayedActionIdentity,
       );
       setClipboard({ scope: scopeKey, sourceTimeMs: singleSelectedKeyTime, pose });
     } catch (operationError) {
@@ -1162,6 +1251,7 @@ export function CharacterMotionLane({
   };
 
   const pasteAtPlayhead = (): void => {
+    if (blockWriteForSelection()) return;
     if (!activeTarget || !clipboardMatches || !clipboard) return;
     if (!validPasteTime) {
       setError('请先将播放头移到镜头内的有效帧。');
@@ -1189,16 +1279,18 @@ export function CharacterMotionLane({
         targetId: activeTarget,
         targetTimeMs: currentTimeMs,
         pose: clipboard.pose,
+        ...(displayedActionIdentity ? { actionEdit: displayedActionIdentity } : {}),
       });
       if (next !== snapshot.project) {
         editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.paste);
       }
       // #1506 F7 / #1507 G1: keep the selection identity-based inside an instance copy.
-      const pastedEdit = instanceEdit
+      const pastedEdit = instanceEdit && displayedActionIdentity
         ? resolveCharacterActionInstanceEditForInput(next, {
             shotId: shot.id,
             layerId: layer.id,
             timeMs: currentTimeMs,
+            actionEdit: displayedActionIdentity,
           })
         : undefined;
       setSelectedKey(pastedEdit
@@ -1261,6 +1353,7 @@ export function CharacterMotionLane({
   };
 
   const deleteSelectedKey = (): void => {
+    if (blockWriteForSelection()) return;
     if (!activeTarget || !canDeleteSelectedKey) return;
     if (
       !snapshot ||
@@ -1305,6 +1398,7 @@ export function CharacterMotionLane({
         layerId: layer.id,
         targetId: activeTarget,
         timeMs: singleSelectedKeyTime,
+        ...(displayedActionIdentity ? { actionEdit: displayedActionIdentity } : {}),
       });
       editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.delete);
       setSelectedKey(null);
@@ -1314,6 +1408,7 @@ export function CharacterMotionLane({
   };
 
   const setEasing = (interpolationToNext: AnimationInterpolation): void => {
+    if (blockWriteForSelection()) return;
     if (!activeTarget || singleSelectedKeyTime === null || !hasOutgoingInterval) return;
     if (
       !snapshot ||
@@ -1356,6 +1451,7 @@ export function CharacterMotionLane({
         targetId: activeTarget,
         timeMs: singleSelectedKeyTime,
         interpolationToNext,
+        ...(displayedActionIdentity ? { actionEdit: displayedActionIdentity } : {}),
       });
       if (next !== snapshot.project) {
         editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.easing);
@@ -1528,6 +1624,7 @@ export function CharacterMotionLane({
           setProtectedCueTargetId(targetKey);
         }}
         onCommitRetime={(fromTimesMs, deltaFrames, anchorNext, detail?: MotionKeyRetimeDetail) => {
+          if (blockWriteForSelection()) return;
           if (!snapshot) {
             reportStale();
             return;
@@ -1642,6 +1739,7 @@ export function CharacterMotionLane({
                 targetId: targetKey,
                 fromTimeMs: fromTimesMs[0]!,
                 toTimeMs: anchorNext,
+                ...(displayedActionIdentity ? { actionEdit: displayedActionIdentity } : {}),
               });
               if (next !== snapshot.project) {
                 editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeSingle);
@@ -1656,6 +1754,7 @@ export function CharacterMotionLane({
               targetId: targetKey,
               fromTimesMs,
               deltaFrames,
+              ...(displayedActionIdentity ? { actionEdit: displayedActionIdentity } : {}),
             });
             if (next !== snapshot.project) {
               editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeBatch);

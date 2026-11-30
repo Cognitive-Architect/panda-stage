@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CHARACTER_MOTION_AMBIGUITY_REASON,
+  CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON,
   CHARACTER_SEMANTIC_SLOTS,
   CharacterMotionMappingSchema,
   characterMotionMappingWarnings,
@@ -356,5 +358,250 @@ describe('semantic slot legality and duplicate inference (#1528 R06/A03)', () =>
       { partId: leftArm!, properties: { 'transform.offsetX': -10, 'transform.rotationDeg': -30 } },
       { partId: rightFoot!, partName: 'Right foot', properties: { 'transform.rotationDeg': 15 } },
     ]);
+  });
+
+  // #1530 F03: "no semantic match" and "ambiguous semantic slot" are different
+  // facts. Only the former keeps the historical unique-display-name fallback.
+  it('never pairs a same-named target Part out of an ambiguous target slot (#1530 F03)', () => {
+    const rig = buildSemanticRig({
+      source: [
+        { displayName: 'Left arm', boneName: 'upper arm L', boneLength: 100 },
+        { displayName: 'Left hand', boneName: 'hand L', boneLength: 40 },
+      ],
+      target: [
+        // The target exposes `upperArm.L` twice, and one of those Parts happens
+        // to carry the source display name: a name match must not break the tie.
+        { displayName: 'Left arm', boneName: 'upper arm L', boneLength: 200 },
+        { displayName: 'Spare arm', boneName: 'upper arm L', boneLength: 210 },
+        { displayName: 'Left hand', boneName: 'hand L', boneLength: 80 },
+      ],
+    });
+    const [armId, handId] = rig.sourcePartIds as [string, string];
+    const [sameNamedArm, spareArm, targetHand] = rig.targetPartIds as [string, string, string];
+    const source = adaptiveCharacter(rig.project, rig.sourceId);
+    const target = adaptiveCharacter(rig.project, rig.targetId);
+    expect(characterSemanticSlotAmbiguities(target)).toEqual([
+      { slot: 'upperArm.L', partIds: [sameNamedArm, spareArm].sort() },
+    ]);
+
+    const suggested = suggestCharacterMotionMapping(source, rig.action, target);
+    expect(suggestionFor(suggested, armId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(suggested, armId)?.targetPartId).not.toBe(sameNamedArm);
+    expect(suggestionFor(suggested, handId)).toMatchObject({ targetPartId: targetHand });
+    // The permanent per-rule ambiguity note owns the fact that pairing is pending.
+    expect(characterMotionMappingWarnings(source, target, suggested)).toEqual([
+      { sourcePartId: armId, reason: CHARACTER_MOTION_AMBIGUITY_REASON },
+    ]);
+
+    // The author's explicit choice is still allowed and plans/applies.
+    const rules = suggested.map((rule) =>
+      rule.sourcePartId === armId ? { ...rule, targetPartId: spareArm } : rule);
+    const planned = planMappedCharacterMotion(rig.project, IDS.shot, rig.layerId, 0, {
+      sourceCharacterId: rig.sourceId,
+      sourceActionId: SEMANTIC_ACTION_ID,
+      rules,
+    });
+    expect(planned.missingSourcePartIds).toEqual([]);
+    expect(planned.warnings).toEqual([]);
+    const plannedAction = adaptiveCharacter(planned.project, rig.targetId).actions!.find(
+      (entry) => 'kind' in entry && entry.id !== SEMANTIC_ACTION_ID)!;
+    expect(plannedAction && 'kind' in plannedAction
+      && plannedAction.tracks.map(({ partId }) => partId)).toEqual([spareArm, targetHand]);
+    const reopened = migrateProject(JSON.parse(JSON.stringify(planned.project)));
+    expect(reopened).toEqual(planned.project);
+    expect(adaptiveCharacter(reopened, rig.targetId).motionMappings![0]?.rules
+      .find((rule) => rule.sourcePartId === armId)?.targetPartId).toBe(spareArm);
+  });
+
+  it('keeps the unique display-name fallback for a genuine semantic miss (#1530 F03)', () => {
+    const rig = buildSemanticRig({
+      source: [
+        { displayName: 'Cape' },
+        { displayName: 'Foot_A', boneName: 'foot L', boneLength: 100 },
+      ],
+      target: [
+        { displayName: 'Cape' },
+        { displayName: 'Foot_A' },
+      ],
+    });
+    const [capeId, footId] = rig.sourcePartIds as [string, string];
+    const [targetCape, targetFoot] = rig.targetPartIds as [string, string];
+    const source = adaptiveCharacter(rig.project, rig.sourceId);
+    const target = adaptiveCharacter(rig.project, rig.targetId);
+    // Neither side is ambiguous: the source Part has no slot and the target rig
+    // simply exposes no `foot.L` Part.
+    expect(resolveCharacterSemanticPartSlots(source).has(capeId)).toBe(false);
+    expect(resolveCharacterSemanticPartSlots(source).get(footId)?.slot).toBe('foot.L');
+    expect(characterSemanticSlotIndex(target).has('foot.L')).toBe(false);
+    expect(characterSemanticSlotAmbiguities(target)).toEqual([]);
+
+    const suggested = suggestCharacterMotionMapping(source, rig.action, target);
+    expect(suggestionFor(suggested, capeId)).toMatchObject({ targetPartId: targetCape });
+    expect(suggestionFor(suggested, footId)).toMatchObject({ targetPartId: targetFoot });
+
+    // A mirrored request whose mirrored slot is equally absent falls back too.
+    const mirrored = suggestCharacterMotionMapping(source, rig.action, target, { mirror: true });
+    expect(suggestionFor(mirrored, capeId)).toMatchObject({ targetPartId: targetCape });
+    expect(suggestionFor(mirrored, footId)).toMatchObject({ targetPartId: targetFoot });
+
+    const planned = planMappedCharacterMotion(rig.project, IDS.shot, rig.layerId, 0, {
+      sourceCharacterId: rig.sourceId,
+      sourceActionId: SEMANTIC_ACTION_ID,
+      rules: suggested,
+    });
+    expect(planned.missingSourcePartIds).toEqual([]);
+    expect(planned.warnings).toEqual([
+      { sourcePartId: capeId, reason: expect.stringContaining('按名称映射') },
+    ]);
+    const plannedAction = adaptiveCharacter(planned.project, rig.targetId).actions!.find(
+      (entry) => 'kind' in entry && entry.id !== SEMANTIC_ACTION_ID)!;
+    expect(plannedAction && 'kind' in plannedAction
+      && plannedAction.tracks.map(({ partId }) => partId)).toEqual([targetCape, targetFoot]);
+  });
+
+  it('never pairs a same-named target when the source slot itself is ambiguous (#1530 F03)', () => {
+    const rig = buildSemanticRig({
+      source: [
+        { displayName: 'Left arm', boneName: 'upper arm L' },
+        { displayName: 'Spare arm', boneName: 'upper arm L' },
+        { displayName: 'Left hand', boneName: 'hand L' },
+      ],
+      target: [
+        // One usable `upperArm.L` Part, named exactly like the first source Part.
+        { displayName: 'Left arm', boneName: 'upper arm L' },
+        { displayName: 'Left hand', boneName: 'hand L' },
+      ],
+    });
+    const [firstArm, secondArm, handId] = rig.sourcePartIds as [string, string, string];
+    const [targetArm, targetHand] = rig.targetPartIds as [string, string];
+    const source = adaptiveCharacter(rig.project, rig.sourceId);
+    const target = adaptiveCharacter(rig.project, rig.targetId);
+    expect(characterSemanticSlotAmbiguities(source)).toEqual([
+      { slot: 'upperArm.L', partIds: [firstArm, secondArm].sort() },
+    ]);
+    expect(characterSemanticSlotAmbiguities(target)).toEqual([]);
+
+    const suggested = suggestCharacterMotionMapping(source, rig.action, target);
+    expect(suggestionFor(suggested, firstArm)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(suggested, firstArm)?.targetPartId).not.toBe(targetArm);
+    expect(suggestionFor(suggested, secondArm)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(suggested, handId)).toMatchObject({ targetPartId: targetHand });
+    expect(characterMotionMappingWarnings(source, target, suggested)).toEqual([
+      { sourcePartId: firstArm, reason: CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON },
+      { sourcePartId: secondArm, reason: CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON },
+    ]);
+  });
+
+  it('refuses a same-named mirror target and still applies the author confirmation (#1530 F03)', () => {
+    const rig = buildSemanticRig({
+      source: [
+        { displayName: 'Left arm', boneName: 'upper arm L' },
+        { displayName: 'Left hand', boneName: 'hand L' },
+      ],
+      target: [
+        // Same display name as the source arm, but the mirrored slot is doubled.
+        { displayName: 'Left arm', boneName: 'upper arm R' },
+        { displayName: 'Spare right arm', boneName: 'upper arm R' },
+        { displayName: 'Right hand', boneName: 'hand R' },
+      ],
+    });
+    const [armId, handId] = rig.sourcePartIds as [string, string];
+    const [sameNamedRightArm, spareRightArm, rightHand] =
+      rig.targetPartIds as [string, string, string];
+    const source = adaptiveCharacter(rig.project, rig.sourceId);
+    const target = adaptiveCharacter(rig.project, rig.targetId);
+    expect(characterSemanticSlotAmbiguities(target)).toEqual([
+      { slot: 'upperArm.R', partIds: [sameNamedRightArm, spareRightArm].sort() },
+    ]);
+
+    const mirrored = suggestCharacterMotionMapping(source, rig.action, target, { mirror: true });
+    expect(suggestionFor(mirrored, armId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(mirrored, armId)?.semanticRole).toBe('upperArm.R');
+    expect(suggestionFor(mirrored, armId)?.targetPartId).not.toBe(sameNamedRightArm);
+    // The unambiguous mirrored hand keeps its own automatic pairing.
+    expect(suggestionFor(mirrored, handId)).toMatchObject({ targetPartId: rightHand, mirror: true });
+    expect(characterMotionMappingWarnings(source, target, mirrored)).toEqual([
+      { sourcePartId: armId, reason: CHARACTER_MOTION_AMBIGUITY_REASON },
+    ]);
+
+    const rules = mirrored.map((rule) =>
+      rule.sourcePartId === armId ? { ...rule, targetPartId: spareRightArm } : rule);
+    const planned = planMappedCharacterMotion(rig.project, IDS.shot, rig.layerId, 0, {
+      sourceCharacterId: rig.sourceId,
+      sourceActionId: SEMANTIC_ACTION_ID,
+      rules,
+    });
+    expect(planned.missingSourcePartIds).toEqual([]);
+    const plannedAction = adaptiveCharacter(planned.project, rig.targetId).actions!.find(
+      (entry) => 'kind' in entry && entry.id !== SEMANTIC_ACTION_ID)!;
+    expect(plannedAction && 'kind' in plannedAction
+      && plannedAction.tracks.map(({ partId }) => partId)).toEqual([spareRightArm, rightHand]);
+    // Mirroring turns a transferred `0` into `-0`; persist the serialized form so
+    // the save/reopen assertion compares against what actually reaches disk.
+    const serialized = JSON.parse(JSON.stringify(planned.project));
+    const reopened = migrateProject(serialized);
+    expect(reopened).toEqual(serialized);
+    expect(adaptiveCharacter(reopened, rig.targetId).motionMappings![0]?.rules
+      .find((rule) => rule.sourcePartId === armId)?.targetPartId).toBe(spareRightArm);
+  });
+
+  it('keeps the ambiguity refusal stable across Part/track order and usable filtering (#1530 F03)', () => {
+    const rig = buildSemanticRig({
+      source: [
+        { displayName: 'Left arm', boneName: 'upper arm L' },
+        { displayName: 'Hair' },
+        { displayName: 'Left hand', boneName: 'hand L' },
+      ],
+      target: [
+        { displayName: 'Left arm', boneName: 'upper arm L' },
+        { displayName: 'Spare arm', boneName: 'upper arm L' },
+        // The only same-named Hair Part is hidden, so it must stay filtered out.
+        { displayName: 'Hair', visible: false },
+        { displayName: 'Left hand', boneName: 'hand L' },
+      ],
+    });
+    const [armId, hairId, handId] = rig.sourcePartIds as [string, string, string];
+    const [, spareArm, , targetHand] = rig.targetPartIds as [string, string, string, string];
+    const source = adaptiveCharacter(rig.project, rig.sourceId);
+    const target = adaptiveCharacter(rig.project, rig.targetId);
+
+    const suggested = suggestCharacterMotionMapping(source, rig.action, target);
+    expect(suggestionFor(suggested, armId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(suggested, hairId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(suggested, handId)).toMatchObject({ targetPartId: targetHand });
+
+    // Reversing the target Part array and the action track order changes neither
+    // the ambiguity refusal nor any unambiguous pairing.
+    const reorderedTarget: AdaptivePartsCharacter = {
+      ...target,
+      parts: [...target.parts].reverse().map((part, index) => ({ ...part, drawOrder: index })),
+    };
+    const reorderedProject = {
+      ...rig.project,
+      characters: rig.project.characters.map((character) =>
+        character.id === rig.targetId ? reorderedTarget : character),
+    };
+    const reorderedSuggested = suggestCharacterMotionMapping(source, {
+      ...rig.action,
+      tracks: [...rig.action.tracks].reverse(),
+    }, reorderedTarget);
+    expect(suggestionFor(reorderedSuggested, armId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(reorderedSuggested, hairId)).toMatchObject({ targetPartId: undefined });
+    expect(suggestionFor(reorderedSuggested, handId)).toMatchObject({ targetPartId: targetHand });
+
+    const explicit = reorderedSuggested.map((rule) =>
+      rule.sourcePartId === armId ? { ...rule, targetPartId: spareArm } : rule);
+    const planned = planMappedCharacterMotion(reorderedProject, IDS.shot, rig.layerId, 0, {
+      sourceCharacterId: rig.sourceId,
+      sourceActionId: SEMANTIC_ACTION_ID,
+      rules: explicit,
+    });
+    expect(planned.missingSourcePartIds).toEqual([hairId]);
+    const plannedAction = adaptiveCharacter(planned.project, rig.targetId).actions!.find(
+      (entry) => 'kind' in entry && entry.id !== SEMANTIC_ACTION_ID)!;
+    expect(plannedAction && 'kind' in plannedAction
+      && plannedAction.tracks.map(({ partId }) => partId)).toEqual([spareArm, targetHand]);
+    const reopened = migrateProject(JSON.parse(JSON.stringify(planned.project)));
+    expect(reopened).toEqual(planned.project);
   });
 });
