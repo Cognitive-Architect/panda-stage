@@ -734,14 +734,22 @@ export function CanvasStage({
    */
   const flaGraphicEditScope = useMemo(() => {
     if (!storedFlaGraphicEditScope) return null;
-    if (validFlaGraphicTargetKeys.has(storedFlaGraphicEditScope.targetKey)) {
-      return storedFlaGraphicEditScope;
-    }
-    return recoverFlaGraphicEditScope({
+    // Exposure changes can invalidate a nested path without changing targetKey.
+    // Normalize before any consumer effect can publish a null timeline context.
+    const recoveredScope = recoverFlaGraphicEditScope({
       scope: storedFlaGraphicEditScope,
       target: selectedFlaGraphicTarget,
       validTargetKeys: validFlaGraphicTargetKeys,
     }).scope;
+    // Recovery returns a fresh value for a continuing session. Keep the stored
+    // reference when unchanged so reconciliation does not republish it forever.
+    return recoveredScope &&
+      recoveredScope.targetKey === storedFlaGraphicEditScope.targetKey &&
+      recoveredScope.frameOrdinal === storedFlaGraphicEditScope.frameOrdinal &&
+      flaGraphicNodePathKey(recoveredScope.path) ===
+        flaGraphicNodePathKey(storedFlaGraphicEditScope.path)
+      ? storedFlaGraphicEditScope
+      : recoveredScope;
   }, [
     selectedFlaGraphicTarget,
     storedFlaGraphicEditScope,

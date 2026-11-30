@@ -29,6 +29,7 @@ import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import {
   PROJECT_ROOT,
+  buildHeldNativeProject,
   buildThreeFrameNativeProject,
   definitionOf,
   identity,
@@ -613,6 +614,74 @@ afterEach(() => {
 /* ------------------------------------------------------------------------- *
  * G2 — stable session + internal timeline production linkage.
  * ------------------------------------------------------------------------- */
+
+describe('issue #1527 nested scope exposure continuity in real CanvasStage', () => {
+  it.each([true, false])('falls back locally on held exposure without clearing 500ms (authoring=%s)', (authoring) => {
+    const fixture = buildHeldNativeProject();
+    const definition = definitionOf(fixture.project, fixture.animationId);
+    const frames = definition.structure!.frames;
+    const group = (id: string, children: typeof frames[number]['layers'][number]['nodes']) => ({
+      type: 'group' as const, id, groupId: id, drawOrder: 0,
+      localTransform: identity(), children,
+    });
+    // Distinct authored-frame node IDs are required by the formal schema.
+    // The missing nested group must therefore fall back to the instance root.
+    const project = ProjectSchema.parse({
+      ...fixture.project,
+      animations: [{ ...definition, structure: { ...definition.structure,
+        frames: frames.map((frame) => frame.ordinal === 0
+          ? { ...frame, layers: [{ ...frame.layers[0], nodes: [group('outer', [
+              group('inner', frame.layers[0]!.nodes),
+            ])] }] }
+          : frame),
+      } }],
+    });
+    const harness = mountCanvasStage({ ...fixture, project });
+    activateDefinitionSession(harness, 0, 500, ['outer', 'inner', 'frame-0-node'], authoring);
+    act(() => selectionStore.setStructuredEditScope({
+      ...selectionStore.getStructuredEditScope()!, path: ['outer', 'inner'],
+    }));
+    const oldNodeName = 'fla-structure-node-frame-0-node';
+    const oldGesture = !authoring ? konvaElement(harness.container, oldNodeName) : null;
+    if (oldGesture) {
+      startDrag(harness, oldNodeName);
+      moveDrag(harness, oldNodeName, oldGesture.node, 15, 8);
+    }
+    const before = editorProjectStore.getSnapshot();
+    const counts = snapshotCounts();
+    const observations: (FlaGraphicInternalTimelineContext | null)[] = [];
+    const unsubscribe = timelineUiStore.subscribe(() => {
+      observations.push(timelineUiStore.getSnapshot().flaGraphicInternalContext);
+    });
+    try {
+      act(() => timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(2));
+      expect(observations.length).toBeGreaterThan(0);
+      expect(observations.every((context) => context !== null && context.internalTimeMs === 500)).toBe(true);
+      expect(selectionStore.getStructuredEditScope()!.path).toEqual([]);
+      expect(selectionStore.getSelectedStructuredNodePath()).toBeNull();
+      expect(currentContext()).toMatchObject({ exposureFrameOrdinal: 2, frameOrdinal: 1,
+        internalTimeMs: 500, timelineAuthoringActive: authoring, suspended: false });
+      if (oldGesture) {
+        act(() => {
+          oldGesture.node.setAttrs({ x: 90, y: 45 });
+          (oldGesture.props.onDragMove as (event: unknown) => void)(eventFor(oldGesture.node));
+          (oldGesture.props.onDragEnd as (event: unknown) => void)(eventFor(oldGesture.node));
+        });
+      }
+      for (const playbackActive of [true, false]) {
+        act(() => harness.root.render(createElement(CanvasStage as ComponentType<CanvasStageProps>, {
+          showHeading: false, showToolbar: false, playbackActive,
+        })));
+        expect(currentContext()).toMatchObject({ exposureFrameOrdinal: 2, frameOrdinal: 1,
+          internalTimeMs: 500, timelineAuthoringActive: authoring, suspended: playbackActive });
+      }
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(snapshotCounts()).toEqual(counts);
+    } finally {
+      unsubscribe();
+    }
+  });
+});
 
 describe('issue #1507 G2 production CanvasStage internal session', () => {
   it('rebinds the edit session across a copied frame and keeps editing the new frame', () => {
