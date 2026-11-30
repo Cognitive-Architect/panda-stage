@@ -806,20 +806,6 @@ export function RightInspector({
       )}
       {!characterSelected && batchLayerControls}
       {!compactPresentation ? effectsControl : null}
-      {currentShot && selection.layer ? (
-        <LayerCoverageMaskControl
-          key={`mask:${currentShot.id}:${selection.layer.id}`}
-          layer={selection.layer}
-          shot={currentShot}
-        />
-      ) : null}
-      {currentShot && selection.layer ? (
-        <PinWarpControl
-          key={`pin-warp:${currentShot.id}:${selection.layer.id}`}
-          layer={selection.layer}
-          shot={currentShot}
-        />
-      ) : null}
       {landscapeEmptyState ? null : (
         showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
           <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
@@ -885,6 +871,20 @@ export function RightInspector({
         </>
         )
       )}
+      {!showMotionInspector && currentShot && selection.layer ? (
+        <>
+          <LayerCoverageMaskControl
+            key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+            layer={selection.layer}
+            shot={currentShot}
+          />
+          <PinWarpControl
+            key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+            layer={selection.layer}
+            shot={currentShot}
+          />
+        </>
+      ) : null}
       {characterSelected && motionSection}
       {snapshot &&
       currentShot &&

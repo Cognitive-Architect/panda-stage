@@ -27,6 +27,9 @@ export class LayerSelectionStore {
       event.type === 'character-action' && event.id === eventId && event.layerId === this.selectedLayerId) ? eventId : null;
     if (next === this.selectedCharacterActionId) return;
     this.selectedCharacterActionId = next;
+    if (next && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+      this.selectedCharacterNodeId = null;
+    }
     for (const listener of this.listeners) listener();
   };
 
@@ -50,6 +53,11 @@ export class LayerSelectionStore {
       throw new Error('找不到当前角色骨骼。');
     }
     this.selectedBoneId = boneId;
+    // A Part/Face is an actual edit target; the character root and a valid
+    // action segment are context that can coexist with direct Bone posing.
+    if (boneId !== null && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+      this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
+    }
     for (const listener of this.listeners) listener();
   };
   readonly getSelectedCharacterPartId = (): string | null =>
