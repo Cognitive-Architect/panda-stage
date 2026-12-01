@@ -97,6 +97,7 @@ export class DialogueAuthoringDraft {
     { identity: DialogueDraftIdentity; snapshot: DialogueAuthoringDraftSnapshot }
   >();
   private readonly batchSessions = new Map<string, unknown>();
+  private readonly batchGenerations = new Map<string, number>();
   private readonly listeners = new Set<Listener>();
 
   readonly getSnapshot = (): DialogueAuthoringDraftSnapshot => this.snapshot;
@@ -142,6 +143,7 @@ export class DialogueAuthoringDraft {
       if (entry.identity.projectRoot !== next.projectRoot) {
         this.snapshots.delete(key);
         this.batchSessions.delete(key);
+        this.batchGenerations.delete(key);
       }
     }
     this.identity = next;
@@ -155,6 +157,10 @@ export class DialogueAuthoringDraft {
    */
   stashBatchSession(key: string, session: unknown): void {
     this.batchSessions.set(key, session);
+  }
+
+  getBatchGeneration(key: string): number {
+    return this.batchGenerations.get(key) ?? 0;
   }
 
   getBatchSession<T>(key: string): T | undefined {
@@ -195,6 +201,7 @@ export class DialogueAuthoringDraft {
       const key = dialogueDraftIdentityKey(this.identity);
       this.snapshots.delete(key);
       this.batchSessions.delete(key);
+      this.batchGenerations.set(key, this.getBatchGeneration(key) + 1);
     }
     this.snapshot = { ...EMPTY_DRAFT };
     this.emit();

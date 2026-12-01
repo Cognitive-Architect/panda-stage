@@ -3094,6 +3094,7 @@ export function EditorShell({
                       <RightWorkspace ref={rightWorkspace} docked autoCameraEnabled={autoCameraEnabled}
                         key={projectSnapshot.projectRoot}
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
+                        panelVisible={panelVisibility.props !== false}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
                         <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />

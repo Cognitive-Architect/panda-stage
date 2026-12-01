@@ -52,6 +52,7 @@ export interface RightWorkspaceProps {
   children?: ReactNode;
   autoCameraEnabled: boolean;
   docked?: boolean;
+  panelVisible?: boolean;
   /** Clears the suspended subtitle draft when the open project instance changes. */
   projectInstanceId?: number | null;
   onAutoCameraChange(enabled: boolean): void;
@@ -64,6 +65,7 @@ export function RightWorkspace({
   children,
   autoCameraEnabled,
   docked = false,
+  panelVisible = true,
   projectInstanceId = null,
   onAutoCameraChange,
   onPreviewDraft,
@@ -97,6 +99,7 @@ export function RightWorkspace({
   }), [activeActivity, closeSurface]);
 
   useEffect(() => {
+    if (!panelVisible) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (
         event.key === 'Escape' &&
@@ -107,18 +110,17 @@ export function RightWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeActivity, closeSurface]);
+  }, [activeActivity, closeSurface, panelVisible]);
 
   useEffect(() => {
     const previousActivity = previousActivityRef.current;
-    if (activeActivity) {
-      surfaceRef.current?.focus();
-    } else if (previousActivity && !skipTriggerFocus.current) {
-      triggerRefs.current[previousActivity]?.focus();
+    if (panelVisible && previousActivity !== activeActivity) {
+      if (activeActivity) surfaceRef.current?.focus();
+      else if (previousActivity && !skipTriggerFocus.current) triggerRefs.current[previousActivity]?.focus();
     }
     skipTriggerFocus.current = false;
     previousActivityRef.current = activeActivity;
-  }, [activeActivity]);
+  }, [activeActivity, panelVisible]);
 
   const selectActivity = (activity: RightActivity): void => {
     cancelDrag(false);
@@ -156,7 +158,7 @@ export function RightWorkspace({
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}
               presentation="right-workspace"
-              suspended={activeActivity !== 'subtitles'}
+              suspended={!panelVisible || activeActivity !== 'subtitles'}
               unifiedTaskTray
             />
           </div>

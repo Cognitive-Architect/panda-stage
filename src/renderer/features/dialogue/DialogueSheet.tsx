@@ -362,7 +362,7 @@ export function DialogueSheet({
     setSingleSubmitError(null);
   }, [authoringMode, draft, selectedDialogueId, suspended]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (authoringMode === 'none' || suspended) return undefined;
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
@@ -525,11 +525,10 @@ export function DialogueSheet({
     const nextMode = authoringMode === 'single' ? 'batch' : 'single';
     handleOpenAuthoring(nextMode);
     requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLButtonElement>(
-          `[data-testid="dialogue-authoring-tab-${nextMode}"]`,
-        )
-        ?.focus();
+      const tab = taskSheetRef.current?.querySelector<HTMLButtonElement>(
+        `[data-testid="dialogue-authoring-tab-${nextMode}"]`,
+      );
+      if (tab?.getClientRects().length) tab.focus();
     });
   };
 
@@ -1090,6 +1089,10 @@ export function DialogueSheet({
             <DialogueBatchPaste
               draft={draft}
               onSuccess={handleCloseAuthoring}
+              onPartialSuccess={() => {
+                // The batch commit selects its first result. Keep the remaining task open.
+                lastVisibleSelectionRef.current = dialogueSelectionStore.getSelectedDialogueId();
+              }}
               showDefaultExpression={!rightWorkspace}
             />
           )}
