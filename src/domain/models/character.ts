@@ -1375,15 +1375,38 @@ export const CharacterMotionMappingRuleSchema = z.object({
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
 }).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
 
+/**
+ * #1535 one Bone-to-Bone retarget rule. The address is a stable Bone id on each
+ * side; the semantic slot is what the suggestion matched and what a reopened
+ * mapping reports, never the matching key itself.
+ */
+export const CharacterBoneMotionMappingRuleSchema = z.object({
+  sourceBoneId: IdSchema,
+  targetBoneId: IdSchema.optional(),
+  mirror: z.boolean(),
+  translationScale: FiniteNumberSchema.min(0.01).max(100),
+  translationScaleMode: z.enum(CHARACTER_MOTION_TRANSLATION_SCALE_MODES).optional(),
+  semanticRole: z.enum(CHARACTER_SEMANTIC_SLOTS).optional(),
+  properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
+}).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
+
+export type CharacterBoneMotionMappingRule = z.infer<typeof CharacterBoneMotionMappingRuleSchema>;
+
 export const CharacterMotionMappingSchema = z.object({
   sourceCharacterId: IdSchema,
   sourceActionId: IdSchema,
   generatedActionId: IdSchema,
   rules: z.array(CharacterMotionMappingRuleSchema).min(1),
+  /** #1535 Bone-to-Bone rules of the same saved mapping; absent on part-only ones. */
+  boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional(),
 }).strict().refine(({ rules }) => {
   const targets = rules.flatMap(({ targetPartId }) => targetPartId ? [targetPartId] : []);
   return new Set(rules.map(({ sourcePartId }) => sourcePartId)).size === rules.length && new Set(targets).size === targets.length;
-}, 'Each mapped source and selected target part must be unique.');
+}, 'Each mapped source and selected target part must be unique.').refine(({ boneRules }) => {
+  const targets = (boneRules ?? []).flatMap(({ targetBoneId }) => targetBoneId ? [targetBoneId] : []);
+  return new Set((boneRules ?? []).map(({ sourceBoneId }) => sourceBoneId)).size === (boneRules?.length ?? 0) &&
+    new Set(targets).size === targets.length;
+}, 'Each mapped source and selected target Bone must be unique.');
 
 const CharacterActionsShape = {
   actions: z.array(BakedCharacterActionSchema).max(64).optional(),

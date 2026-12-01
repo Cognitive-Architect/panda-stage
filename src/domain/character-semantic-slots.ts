@@ -220,3 +220,60 @@ export function characterPartProportionRatio(
   }
   return targetLength / sourceLength;
 }
+
+/** #1535 semantic slot of one Bone, derived from its own name. */
+export interface CharacterSemanticBoneSlot {
+  readonly boneId: string;
+  readonly slot: CharacterSemanticSlot;
+  readonly boneLength?: number;
+  readonly parentBoneId: string | null;
+}
+
+/**
+ * #1535 the same vocabulary applied to Bones directly, so a Bone can be matched
+ * across two rigs even when it drives no Part. Bone id, array order and parent
+ * index are never the matching key; a duplicated slot keeps the first Bone in
+ * authored order so the result is stable.
+ */
+export function resolveCharacterSemanticBoneSlots(
+  character: AdaptivePartsCharacter,
+): ReadonlyMap<string, CharacterSemanticBoneSlot> {
+  const byBoneId = new Map<string, CharacterSemanticBoneSlot>();
+  for (const bone of character.bones ?? []) {
+    const slot = slotFromName(normalizeName(bone.name));
+    if (!slot) continue;
+    byBoneId.set(bone.id, {
+      boneId: bone.id,
+      slot,
+      parentBoneId: bone.parentBoneId,
+      ...(bone.length !== undefined ? { boneLength: bone.length } : {}),
+    });
+  }
+  return byBoneId;
+}
+
+/** One Bone per slot; a duplicated slot keeps the first authored Bone. */
+export function characterSemanticBoneSlotIndex(
+  character: AdaptivePartsCharacter,
+): ReadonlyMap<CharacterSemanticSlot, CharacterSemanticBoneSlot> {
+  const index = new Map<CharacterSemanticSlot, CharacterSemanticBoneSlot>();
+  for (const entry of resolveCharacterSemanticBoneSlots(character).values()) {
+    if (!index.has(entry.slot)) index.set(entry.slot, entry);
+  }
+  return index;
+}
+
+/** Bones that infer the same slot; the suggestion leaves these unpaired. */
+export function characterSemanticBoneSlotAmbiguities(
+  character: AdaptivePartsCharacter,
+): CharacterSemanticSlotAmbiguity[] {
+  const bySlot = new Map<CharacterSemanticSlot, string[]>();
+  for (const entry of resolveCharacterSemanticBoneSlots(character).values()) {
+    const boneIds = bySlot.get(entry.slot) ?? [];
+    boneIds.push(entry.boneId);
+    bySlot.set(entry.slot, boneIds);
+  }
+  return [...bySlot.entries()]
+    .filter(([, boneIds]) => boneIds.length > 1)
+    .map(([slot, boneIds]) => ({ slot, partIds: [...boneIds].sort() }));
+}
