@@ -135,6 +135,39 @@ if (phase === 'r02-regression') {
 
 let syncGraphicLayerId;
 const syncGraphicId = '91000000-0000-4000-8000-000000001537';
+// Compile only reusable test fixtures on the Node side. Their formal domain
+// imports resolve to the built production services; no renderer store injection.
+const sync05Modules = new Map();
+function sync05Fixture(relative) {
+  const filename = path.resolve(root, relative);
+  if (sync05Modules.has(filename)) return sync05Modules.get(filename).exports;
+  const module = { exports: {} };
+  sync05Modules.set(filename, module);
+  const source = require('typescript').transpileModule(fs.readFileSync(filename, 'utf8'), {
+    compilerOptions: { module: require('typescript').ModuleKind.CommonJS },
+  }).outputText;
+  const fixtureRequire = specifier => {
+    const resolved = path.resolve(path.dirname(filename), specifier);
+    if (resolved === path.join(root, 'src/domain')) return require(path.join(root, 'dist-electron/domain/index.js'));
+    assert(resolved.startsWith(path.join(root, 'tests') + path.sep), 'fixture dependencies stay under tests');
+    return sync05Fixture(resolved + '.ts');
+  };
+  new Function('require', 'module', 'exports', source)(fixtureRequire, module, module.exports);
+  return module.exports;
+}
+let sync05Rig;
+if (phase === 'sync05-bones') {
+  sync05Rig = sync05Fixture('tests/helpers/boneTreeFixtures.ts').buildLegPairFixture();
+  const art = project.assets.filter(asset => asset.kind === 'image');
+  const fixture = sync05Rig.project;
+  project = ProjectSchema.parse({
+    ...fixture,
+    assets: fixture.assets.map((asset, index) => ({ ...art[index], id: asset.id })),
+    shots: fixture.shots.map(shot => ({ ...shot, layers: shot.layers.map(layer =>
+      layer.id === shot.backgroundLayerId || layer.id === sync05Rig.layerId
+        ? layer : { ...layer, visible: false }) })),
+  });
+}
 if (phase === 'sync04-native') {
   const durationMs = 1000 / 24;
   const frameSize = { width: 360, height: 240 };
@@ -417,7 +450,7 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
-  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native'].includes(phase)) {
+  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones'].includes(phase)) {
     win.webContents.setBackgroundThrottling(false);
   }
   if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
@@ -456,6 +489,95 @@ async function run() {
   assert.equal(original, 'ready', 'production canvas preload reads the real background');
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
+
+  if (phase === 'sync05-bones') {
+    const ids = sync05Fixture('tests/helpers/boneTreeFixtures.ts').LEG_PAIR_BONE_IDS;
+    const id = name => '[data-testid="' + name + '"]';
+    const bone = id('character-bone');
+    const state = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const transact = async action => {
+      const before = await state();
+      await action();
+      const after = await state();
+      assert.equal(Number(after.revision), Number(before.revision) + 1);
+      assert.equal(Number(after.undo), Number(before.undo) + 1);
+    };
+    const selectBone = value => js((selector, next) => {
+      const el = document.querySelector(selector);
+      el.value = next;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, bone + ' select', value);
+    await click(id('layer-list-row-' + sync05Rig.layerId) + ' > button');
+    await visibleTab('属性检查器');
+    await click(bone + ' > summary');
+    await clickText(bone + ' button', '在画布摆骨骼');
+    await waitFor(sel => document.querySelector(sel)?.dataset.boneCount === '7', id('character-bone-pose'));
+    await selectBone(ids.leftFoot);
+    await click(id('character-end-effector-lock') + ' > summary');
+    await transact(() => clickText(bone + ' button', '固定当前骨骼（角色坐标）'));
+    await selectBone(ids.rightFoot);
+    await transact(() => clickText(bone + ' button', '固定当前骨骼（舞台坐标）'));
+    await selectBone(ids.pelvis);
+    const handle = id('character-bone-translate-' + ids.pelvis);
+    const start = await pointInside(handle);
+    await transact(() => drag(start.x, start.y, start.x, start.y + 18));
+    assert.equal(await js(sel => document.querySelector(sel)?.dataset.endEffectorLockCount, id('character-bone-pose')), '2');
+    assert(await js(() => document.querySelectorAll('[data-testid="character-bone-lane"]').length >= 7));
+    await click('[aria-label="撤销"]');
+    await click('[aria-label="重做"]');
+    for (const cancellation of ['escape', 'hide', 'play']) {
+      const before = await state();
+      const point = await pointInside(handle);
+      await drag(point.x, point.y, point.x + 15, point.y + 12, async () => {
+        assert.deepEqual(await state(), before, 'draft is read-only');
+        if (cancellation === 'escape') await pressKey('Escape');
+        if (cancellation === 'hide') {
+          await js(sel => document.querySelector(sel).click(), menu);
+          await js(sel => document.querySelector(sel).click(), pref('props'));
+        }
+        if (cancellation === 'play') await js(sel => document.querySelector(sel).click(), id('quick-action-play'));
+      });
+      if (cancellation === 'hide') {
+        assert.equal(await js(sel => Boolean(document.querySelector(sel)), handle), false);
+        await click(menu);
+        await click(pref('props'));
+      }
+      if (cancellation === 'play') {
+        assert.equal(await js(sel => Boolean(document.querySelector(sel)), handle), false);
+        await click(id('quick-action-play'));
+        await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', id('quick-action-play'));
+      }
+      assert.deepEqual(await state(), before, cancellation + ' rejects late release');
+    }
+    await click(id('quick-action-save'));
+    await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+    const persisted = ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    const shot = persisted.shots[0];
+    const layer = shot.layers.find(layer => layer.id === sync05Rig.layerId);
+    assert.equal(layer.endEffectorLocks.length, 2);
+    assert.equal(layer.animationClip.version, 1);
+    for (const time of [0, 500, 1250, 2500]) {
+      const evaluated = evaluateShotAtTime(shot, time, persisted).layers.find(layer => layer.id === sync05Rig.layerId);
+      assert.equal(evaluated.characterBonePose.length, 7);
+      assert(evaluated.characterBonePose.every(pose => Object.values(pose.world).every(Number.isFinite)));
+    }
+    await click(id('workbench-file-menu'));
+    await click(id('quick-action-close'));
+    await waitFor(() => document.querySelector('[data-testid="open-project"]'));
+    await click(id('open-project'));
+    await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
+    await click(id('layer-list-row-' + sync05Rig.layerId) + ' > button');
+    await visibleTab('属性检查器');
+    await click(bone + ' > summary');
+    await clickText(bone + ' button', '在画布摆骨骼');
+    assert.equal(await js(sel => document.querySelector(sel)?.dataset.endEffectorLockCount, id('character-bone-pose')), '2');
+    assert.equal((await state()).undo, '0');
+    console.log('SYNC-05 A: real bone selection, dual-space foot locks, pelvis gesture, tracks, Undo/Redo, cancellation on Esc/dock hide/play, and save/reopen passed');
+    return;
+  }
 
   if (phase === 'r05-joint') {
     const play = '[data-testid="quick-action-play"]';

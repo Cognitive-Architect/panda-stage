@@ -3078,6 +3078,7 @@ export function EditorShell({
                           objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
                           playbackActive={editorPlaybackActive}
                           autoCameraEnabled={autoCameraEnabled}
+                          rigToolsSuspended={panelVisibility.stage === false || panelVisibility.props === false || productPreviewOpen || assemblyActive || Boolean(characterFloatMode)}
                           onCharacterPartSelected={() => workbench.current?.show('props')}
                           curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
                           curveMotionDraft={!editorPlaybackActive && panelVisibility.props ? curveMotionStageDraft : null} />

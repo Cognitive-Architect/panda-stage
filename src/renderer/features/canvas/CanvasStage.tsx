@@ -365,6 +365,8 @@ function isCurrentCanvasAssetReady(
 
 export interface CanvasStageProps {
   objectToolbarSuspended?: boolean;
+  /** Suspend only Rig/deformation tools when their workbench surfaces are hidden. */
+  rigToolsSuspended?: boolean;
   playbackActive?: boolean;
   autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
@@ -377,6 +379,7 @@ export interface CanvasStageProps {
 
 export function CanvasStage({
   objectToolbarSuspended = false,
+  rigToolsSuspended = false,
   playbackActive = false,
   autoCameraEnabled = false,
   curveDraft,
@@ -2275,6 +2278,7 @@ export function CanvasStage({
   // Stage render model, Preview/Export, effects caches or the output path.
   const characterBonePoseVisible = Boolean(
     !playbackActive &&
+    !rigToolsSuspended &&
     snapshot &&
       shot &&
       selectedLayerId &&
@@ -3151,7 +3155,7 @@ export function CanvasStage({
                   onStatus={setInteractionStatus}
                 />
               ) : null}
-              {snapshot && shot && selectedLayerId && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
+              {snapshot && shot && selectedLayerId && !playbackActive && !rigToolsSuspended && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
                 key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, armChainId, timelineUi.currentTimeMs, snapshot.revision])}
                 snapshot={snapshot}
                 chainId={armChainId}

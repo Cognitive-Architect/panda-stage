@@ -5,6 +5,7 @@ import type { AnimationCurveDraft } from '../features/timeline/AnimationCurveDra
 
 export interface CanvasWorkspaceProps {
   objectToolbarSuspended?: boolean;
+  rigToolsSuspended?: boolean;
   playbackActive?: boolean;
   autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
@@ -28,6 +29,7 @@ export function CanvasWorkspace({
   dialogueSilence,
   showHeading = true,
   objectToolbarSuspended,
+  rigToolsSuspended,
   playbackActive,
   autoCameraEnabled,
   showToolbar = true,
@@ -45,6 +47,7 @@ export function CanvasWorkspace({
         dialogueSilence={dialogueSilence}
         showHeading={showHeading}
         objectToolbarSuspended={objectToolbarSuspended}
+        rigToolsSuspended={rigToolsSuspended}
         playbackActive={playbackActive}
         autoCameraEnabled={autoCameraEnabled}
         showToolbar={showToolbar}
