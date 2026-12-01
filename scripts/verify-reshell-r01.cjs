@@ -144,7 +144,7 @@ function sync05Fixture(relative) {
   const module = { exports: {} };
   sync05Modules.set(filename, module);
   const source = require('typescript').transpileModule(fs.readFileSync(filename, 'utf8'), {
-    compilerOptions: { module: require('typescript').ModuleKind.CommonJS },
+    compilerOptions: { module: require('typescript').ModuleKind.CommonJS, target: require('typescript').ScriptTarget.ES2022 },
   }).outputText;
   const fixtureRequire = specifier => {
     const resolved = path.resolve(path.dirname(filename), specifier);
@@ -169,7 +169,7 @@ if (phase === 'sync05-deform') {
       { ...shot.layers[1], id: sync05Rig.bitmapLayerId, name: 'SYNC-05 bitmap',
         source: { kind: 'asset', assetId: fixture.assets[1].id }, x: 1300, y: 540,
         scaleX: 0.6, scaleY: 0.6, zIndex: 10,
-        effects: { blend: 'normal', blur: 3, glow: { radius: 6, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } },
+        visualEffects: { blend: 'normal', blur: 3, glow: { radius: 6, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } },
     ] })),
   });
 }
@@ -334,6 +334,14 @@ async function click(selector) {
     const b = el.getBoundingClientRect();
     return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) };
   }, selector);
+  if (phase.startsWith('sync05-')) {
+    const hit = await js((sel, point) => {
+      const el = [...document.querySelectorAll(sel)].find(node => node.getBoundingClientRect().height);
+      const hit = document.elementFromPoint(point.x, point.y);
+      return { correct: Boolean(el && hit && el.contains(hit)), hit: hit?.outerHTML.slice(0, 350) };
+    }, selector, point);
+    assert(hit.correct, 'native click must hit ' + selector + ', got ' + hit.hit);
+  }
   for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) {
     win.webContents.sendInputEvent({ type, ...point, button: 'left', clickCount: 1 });
   }
@@ -452,6 +460,7 @@ async function clickText(selector, text) {
   const point = await waitFor((sel, value) => {
     const el = [...document.querySelectorAll(sel)].find(node => node.textContent.trim() === value && node.getClientRects().length);
     if (!el) return false;
+    el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const rect = el.getBoundingClientRect();
     return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
   }, selector, text);
@@ -494,7 +503,7 @@ async function run() {
   if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions', 'sync05-deform'].includes(phase)) {
     win.webContents.setBackgroundThrottling(false);
   }
-  if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
+  if (phase.startsWith('r03-') || phase.startsWith('sync05-')) win.webContents.on('console-message', details => {
     if (details.level === 'error') console.error(details.message);
   });
   win.setSize(...(phase === 'storage-unavailable' ? [1280, 768] : [1440, 900]));
@@ -578,7 +587,7 @@ async function run() {
       return { x: bounds.left + point.x * bounds.width / stage.width(),
         y: bounds.top + point.y * bounds.height / stage.height() };
     });
-    const first = await pinPoint();
+    await pinPoint();
     assert.equal(await js(() => document.querySelector('[data-testid="project-canvas-stage"]').dataset.transformerVisible), 'false');
     for (const cancellation of ['escape', 'hide', 'play']) {
       const before = await state();
@@ -587,18 +596,19 @@ async function run() {
         assert.deepEqual(await state(), before);
         if (cancellation === 'escape') await pressKey('Escape');
         if (cancellation === 'hide') {
-          await js(sel => document.querySelector(sel).click(), menu);
-          await js(sel => document.querySelector(sel).click(), pref('props'));
+          await js(() => document.querySelector('[aria-label="折叠属性检查器"]').click());
         }
         if (cancellation === 'play') await js(sel => document.querySelector(sel).click(), id('quick-action-play'));
       });
-      if (cancellation === 'hide') { await click(menu); await click(pref('props')); }
+      if (cancellation === 'hide') await click('[aria-label="展开属性检查器"]');
       if (cancellation === 'play') {
         await click(id('quick-action-play'));
         await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', id('quick-action-play'));
       }
       assert.deepEqual(await state(), before, cancellation + ' cancels Pin Warp');
     }
+    await seek(0);
+    const first = await pinPoint();
     await transact(() => drag(first.x, first.y, first.x + 18, first.y + 14));
     await seek(1000);
     const second = await pinPoint();
@@ -650,7 +660,7 @@ async function run() {
     await waitFor(sel => document.querySelector(sel)?.dataset.timeMs === '2021', marker);
     await click(marker);
     const beforeDelete = await state();
-    await click(id('character-motion-key-actions'));
+    await click(id('character-motion-key-actions') + ' > summary');
     await click(id('character-motion-delete-key'));
     assert.equal(Number((await state()).revision), Number(beforeDelete.revision) + 1);
     assert.equal(await js(sel => Boolean(document.querySelector(sel)), marker), false);
@@ -663,20 +673,15 @@ async function run() {
     const point = await pointInside(marker);
     const scale = await js(() => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs));
     await drag(point.x, point.y, point.x + scale * 125, point.y, async () => {
-      await js(sel => document.querySelector(sel).click(), menu);
-      await js(sel => document.querySelector(sel).click(), pref('timeline'));
+      await js(() => document.querySelector('[aria-label="折叠时间轴"]').click());
     });
-    await click(menu);
-    await click(pref('timeline'));
+    await click('[aria-label="展开时间轴"]');
     assert.deepEqual(await state(), beforeHide, 'hidden action-source lane rejects late gesture');
     assert.equal(await js(sel => document.querySelector(sel)?.dataset.timeMs, marker), '2021');
     await clickText(action + ' button', '枢轴校准');
     const pivot = id('character-action-pivot-fields');
-    await js(sel => {
-      const input = document.querySelector(sel);
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '12');
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-    }, pivot + ' input[aria-label="枢轴水平偏移"]');
+    await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, pivot + ' input[aria-label="枢轴水平偏移"]');
+    await win.webContents.insertText('12');
     const beforePivot = await state();
     await clickText(pivot + ' button', '应用');
     assert.equal(Number((await state()).revision), Number(beforePivot.revision) + 1);
@@ -762,15 +767,13 @@ async function run() {
         assert.deepEqual(await state(), before, 'draft is read-only');
         if (cancellation === 'escape') await pressKey('Escape');
         if (cancellation === 'hide') {
-          await js(sel => document.querySelector(sel).click(), menu);
-          await js(sel => document.querySelector(sel).click(), pref('props'));
+          await js(() => document.querySelector('[aria-label="折叠属性检查器"]').click());
         }
         if (cancellation === 'play') await js(sel => document.querySelector(sel).click(), id('quick-action-play'));
       });
       if (cancellation === 'hide') {
         assert.equal(await js(sel => Boolean(document.querySelector(sel)), handle), false);
-        await click(menu);
-        await click(pref('props'));
+        await click('[aria-label="展开属性检查器"]');
       }
       if (cancellation === 'play') {
         assert.equal(await js(sel => Boolean(document.querySelector(sel)), handle), false);
@@ -2975,4 +2978,15 @@ async function run() {
   console.log('real panels and curves, sash resize, split/group, fold/reopen/reset, unchanged editing state, and undo passed');
 }
 
-run().then(() => app.exit(0)).catch(error => { console.error(error); app.exit(1); });
+run().then(() => app.exit(0)).catch(async error => {
+  console.error(error);
+  if (phase.startsWith('sync05-') && win && !win.isDestroyed()) {
+    console.error('SYNC-05 failure context:', await js(() => ({
+      buttons: [...document.querySelectorAll('[data-testid="character-bone"] button')].map(button => [button.textContent, button.disabled]),
+      body: document.body.innerText.slice(-2500),
+      stage: document.querySelector('[data-testid="project-canvas-stage"]')?.dataset,
+      layout: localStorage.getItem('panda-stage:editor-workbench:v1'),
+    })).catch(() => null));
+  }
+  app.exit(1);
+});
