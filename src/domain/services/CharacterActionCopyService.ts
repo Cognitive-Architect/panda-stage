@@ -1870,6 +1870,69 @@ export function planCharacterActionInstanceSourceBoneKeysRetime(
   );
 }
 
+/**
+ * #1539 R03: move one Bone source composite key by a Shot-time drag, mapped
+ * through the segment's rate. The Part path has the same entry, so a Bone row
+ * inside a copy never falls back to the base Layer Clip.
+ */
+export function retimeCharacterActionInstanceBoneKey(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  fromShotTimeMs: number,
+  toShotTimeMs: number,
+): Project {
+  requireSupportedMapping(edit);
+  const from = sourceFrameAtShotTimeMs(edit, fromShotTimeMs);
+  const to = sourceFrameAtShotTimeMs(edit, toShotTimeMs);
+  return retimeCharacterActionInstanceSourceBoneKeys(
+    project,
+    edit,
+    boneId,
+    [from.sourceFrameTimeMs],
+    to.sourceFrameIndex - from.sourceFrameIndex,
+  );
+}
+
+/** Move a batch of Bone source keys by a Shot-time drag. */
+export function retimeCharacterActionInstanceBoneKeys(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  fromShotTimesMs: readonly number[],
+  deltaFrames: number,
+  sourceDeltaFrames?: number,
+): Project {
+  const mapping = requireSupportedMapping(edit);
+  const fromTimesMs = fromShotTimesMs.map(
+    (timeMs) => sourceFrameAtShotTimeMs(edit, timeMs).sourceFrameTimeMs,
+  );
+  const resolvedSourceDelta = sourceDeltaFrames ?? Math.round(deltaFrames * mapping.playbackRate);
+  return retimeCharacterActionInstanceSourceBoneKeys(
+    project,
+    edit,
+    boneId,
+    fromTimesMs,
+    resolvedSourceDelta,
+  );
+}
+
+/** Set the outgoing easing of the Bone key resolved on the edit. */
+export function setCharacterActionInstanceBoneKeyEasing(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  interpolationToNext: AnimationKey['interpolationToNext'],
+): Project {
+  return setCharacterActionInstanceBoneKeyEasingAtSourceFrame(
+    project,
+    edit,
+    boneId,
+    edit.sourceFrameTimeMs,
+    interpolationToNext,
+  );
+}
+
 /** Set the outgoing easing of one Bone source composite key. */
 export function setCharacterActionInstanceBoneKeyEasingAtSourceFrame(
   project: Project,

@@ -1,5 +1,6 @@
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import {
   applyTargetKeyMoves,
   compositeKeyTimesForTarget,
@@ -17,6 +18,7 @@ import {
   type TargetRetimePolicy,
 } from '../animation-track-ops';
 import {
+  characterBoneAllowsPoseTranslation,
   characterBoneProtectedPartIds,
   characterBoneTargetRef,
   characterBoneWorldRestTransforms,
@@ -44,7 +46,11 @@ import {
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
 import {
+  deleteCharacterActionInstanceBoneKey,
   resolveCharacterActionInstanceEditForInput,
+  retimeCharacterActionInstanceBoneKey,
+  retimeCharacterActionInstanceBoneKeys,
+  setCharacterActionInstanceBoneKeyEasing,
   writeCharacterActionInstanceBoneValues,
   type CharacterActionInstanceEdit,
 } from './CharacterActionCopyService';
@@ -306,6 +312,28 @@ function instanceBoneEditFor(
     throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
   }
   return resolved;
+}
+
+/**
+ * #1539 R03: the effective Bone pose values of one Bone, resolved exactly like
+ * the Part path: the base Layer Clip values at the Shot time, overridden by the
+ * displayed copy's own source keys at the quantized source frame. The three
+ * states of `actionEdit` stay explicit — `null` targets the base Clip only,
+ * `undefined` resolves the copy at that time when one is displayed, and an
+ * explicit identity that no longer resolves is refused.
+ */
+export function characterBoneMotionValues(
+  project: Project,
+  input: CharacterBonePoseInput,
+): AnimationMotionValues {
+  const values = characterBonePoseValues(project, input);
+  const edit = instanceBoneEditFor(project, input);
+  if (!edit) return values;
+  for (const track of edit.action.boneTracks ?? []) {
+    if (track.boneId !== input.boneId) continue;
+    values[track.property] = evaluateAnimationTrackAtTime(track, edit.sourceFrameTimeMs);
+  }
+  return values;
 }
 
 /** Reads the five transform values of one Bone pose target at Shot time. */
@@ -599,6 +627,12 @@ export class CharacterBoneService {
     input: CharacterBonePoseInput,
   ): Project {
     const { layer } = requireEditableBonePoseContext(project, input);
+    // #1539 R03: inside a displayed copy the copy's source keys are the only
+    // formal playback data, so a delete targets them instead of the base Clip.
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return deleteCharacterActionInstanceBoneKey(project, instanceEdit, input.boneId);
+    }
     if (input.timeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     if (!clip) throw new Error('找不到要删除的骨骼关键帧。');
@@ -619,6 +653,16 @@ export class CharacterBoneService {
       boneId: input.boneId,
       timeMs: input.fromTimeMs,
     });
+    const instanceEdit = instanceBoneEditFor(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      timeMs: input.fromTimeMs,
+    });
+    if (instanceEdit) {
+      return retimeCharacterActionInstanceBoneKey(
+        project, instanceEdit, input.boneId, input.fromTimeMs, input.toTimeMs,
+      );
+    }
     if (!isValidFrameTime(input.fromTimeMs)) throw new Error('源关键帧时间必须在项目帧网格上。');
     if (!isValidFrameTime(input.toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
     if (input.fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
@@ -648,6 +692,16 @@ export class CharacterBoneService {
       boneId: input.boneId,
       timeMs: 0,
     });
+    const instanceEdit = instanceBoneEditFor(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      timeMs: input.fromTimesMs[0] ?? 0,
+    });
+    if (instanceEdit) {
+      return retimeCharacterActionInstanceBoneKeys(
+        project, instanceEdit, input.boneId, input.fromTimesMs, input.deltaFrames,
+      );
+    }
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     const target = characterBoneTargetRef(layer.id, input.boneId);
     const plan = planTargetKeysRetime(
@@ -678,11 +732,19 @@ export class CharacterBoneService {
     // #1534: pasting inside an instance copy writes that copy's source key.
     const instanceEdit = instanceBoneEditFor(project, { ...input, timeMs: input.targetTimeMs });
     if (instanceEdit) {
+      // #1539 R03: a copied pose carries all five channels, but a Bone that only
+      // expresses rotation/scale must not add translation keys. Dropping them is
+      // exactly what the base-Clip path stores (neutral 0), so no value is lost.
+      const changes: Partial<Record<AnimationProperty, number>> = { ...input.pose };
+      if (!characterBoneAllowsPoseTranslation(requireBone(character, input.boneId))) {
+        delete changes['transform.offsetX'];
+        delete changes['transform.offsetY'];
+      }
       return writeCharacterActionInstanceBoneValues(
         project,
         instanceEdit,
         input.boneId,
-        input.pose as Partial<Record<AnimationProperty, number>>,
+        changes,
       );
     }
     // #1490: a copied pose must obey the *current* authored FK limit of the
@@ -717,6 +779,13 @@ export class CharacterBoneService {
   /** Sets outgoing interpolation only on Pose Property Keys that have a next key. */
   setBoneKeyEasing(project: Project, input: CharacterBoneEasingInput): Project {
     const { layer } = requireEditableBonePoseContext(project, input);
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return setCharacterActionInstanceBoneKeyEasing(
+        project, instanceEdit, input.boneId,
+        AnimationInterpolationSchema.parse(input.interpolationToNext),
+      );
+    }
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     const easing = AnimationInterpolationSchema.parse(input.interpolationToNext);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;

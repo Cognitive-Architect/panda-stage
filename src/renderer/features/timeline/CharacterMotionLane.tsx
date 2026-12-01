@@ -26,7 +26,7 @@ import {
   characterBoneCompositeKeyEasing,
   characterBoneCompositeKeyTimes,
   characterBoneProtectedPartIds,
-  characterBonePoseValues,
+  characterBoneMotionValues,
   characterCompositeKeyEasing,
   characterCompositeKeyTimes,
   CharacterBoneService,
@@ -193,8 +193,9 @@ interface MotionTargetAdapter {
   hasOutgoingInterval(layer: Layer, targetId: string, timeMs: number): boolean;
   easing(layer: Layer, targetId: string, timeMs: number): AnimationInterpolation | null;
   /**
-   * `actionEdit` only applies to `v1` (layered Part actions); the `v3`/bone
-   * adapters accept and ignore it because those lanes have no instance copies.
+   * `actionEdit` applies to the `v1` Part lane and to the Bone lane, because both
+   * can be displayed inside an instance copy (#1539 R03); the `v3` adapter
+   * accepts and ignores it because a semantic Clip has no instance copies.
    */
   readPose(project: Project, shotId: string, layerId: string, targetId: string, timeMs: number, actionEdit?: CharacterActionInstanceEdit): CharacterMotionValues;
   deleteKey(project: Project, input: { shotId: string; layerId: string; targetId: string; timeMs: number; actionEdit?: CharacterActionInstanceEdit }): Project;
@@ -478,51 +479,60 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
       setCharacterActionInstanceBoneKeyEasingAtSourceFrame(
         instanceProject, edit, boneIdFromTargetKey(targetId), sourceFrameTimeMs, interpolationToNext,
       ),
-    readPose: (project, shotId, layerId, targetId, timeMs) =>
-      characterBonePoseValues(project, {
+    // #1539 R03: the copy identity reaches the Bone readers/writers too, so a
+    // Bone row inside a displayed copy reads and writes that copy's source keys
+    // instead of the base Layer Clip.
+    readPose: (project, shotId, layerId, targetId, timeMs, actionEdit) =>
+      characterBoneMotionValues(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         timeMs,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    deleteKey: (project, { shotId, layerId, targetId, timeMs }) =>
+    deleteKey: (project, { shotId, layerId, targetId, timeMs, actionEdit }) =>
       boneService.deleteBoneKey(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         timeMs,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    retimeKey: (project, { shotId, layerId, targetId, fromTimeMs, toTimeMs }) =>
+    retimeKey: (project, { shotId, layerId, targetId, fromTimeMs, toTimeMs, actionEdit }) =>
       boneService.retimeBoneKey(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         fromTimeMs,
         toTimeMs,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    retimeKeys: (project, { shotId, layerId, targetId, fromTimesMs, deltaFrames }) =>
+    retimeKeys: (project, { shotId, layerId, targetId, fromTimesMs, deltaFrames, actionEdit }) =>
       boneService.retimeBoneKeys(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         fromTimesMs,
         deltaFrames,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    pastePose: (project, { shotId, layerId, targetId, targetTimeMs, pose }) =>
+    pastePose: (project, { shotId, layerId, targetId, targetTimeMs, pose, actionEdit }) =>
       boneService.pasteBonePose(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         targetTimeMs,
         pose,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
-    setEasing: (project, { shotId, layerId, targetId, timeMs, interpolationToNext }) =>
+    setEasing: (project, { shotId, layerId, targetId, timeMs, interpolationToNext, actionEdit }) =>
       boneService.setBoneKeyEasing(project, {
         shotId,
         layerId,
         boneId: boneIdFromTargetKey(targetId),
         timeMs,
         interpolationToNext,
+        ...(actionEdit ? { actionEdit } : {}),
       }),
     hasTarget: (boneProject, boneLayer, targetId) =>
       resolveCharacterBoneList(boneProject, boneLayer).some(
@@ -957,12 +967,24 @@ export function CharacterMotionLane({
    * #1506 F7: the lane marker identity. Shot times are only the display
    * projection of an event/action/source-frame (+ displayed loop cycle).
    */
-  const instanceKeyRefsFor = (targetId: string): CharacterActionInstanceKeyMarker[] | null =>
-    instanceEdit && adapter.instanceKeyRefs
-      ? adapter.instanceKeyRefs(instanceEdit, targetId)
+  /**
+   * #1539 R03: instance capabilities belong to the row's OWN adapter. Comparing
+   * the row adapter against the lane adapter sent every Bone row down the
+   * base-Clip path, so a copy's Bone source keys were invisible and edits fell
+   * back to the Part adapter or the Layer Clip.
+   */
+  const instanceKeyRefsForTarget = (
+    targetId: string,
+    targetAdapter: MotionTargetAdapter,
+  ): CharacterActionInstanceKeyMarker[] | null =>
+    instanceEdit && targetAdapter.instanceKeyRefs
+      ? targetAdapter.instanceKeyRefs(instanceEdit, targetId)
       : null;
-  const instanceKeyTimesFor = (targetId: string): number[] | null => {
-    const refs = instanceKeyRefsFor(targetId);
+  const instanceKeyTimesFor = (
+    targetId: string,
+    targetAdapter: MotionTargetAdapter = adapter,
+  ): number[] | null => {
+    const refs = instanceKeyRefsForTarget(targetId, targetAdapter);
     return refs
       ? [...new Set(refs.map((ref) => ref.shotTimeMs))].sort((left, right) => left - right)
       : null;
@@ -970,8 +992,11 @@ export function CharacterMotionLane({
   const instanceRefsAtShotTime = (
     targetId: string,
     shotTimeMs: number,
+    targetAdapter: MotionTargetAdapter = adapter,
   ): CharacterActionInstanceKeyMarker[] =>
-    (instanceKeyRefsFor(targetId) ?? []).filter((ref) => ref.shotTimeMs === shotTimeMs);
+    (instanceKeyRefsForTarget(targetId, targetAdapter) ?? []).filter(
+      (ref) => ref.shotTimeMs === shotTimeMs,
+    );
   /**
    * Projection collisions are not expected under the supported rate/grid range,
    * but if two source keys ever share one Shot projection the display picks the
@@ -982,8 +1007,9 @@ export function CharacterMotionLane({
     targetId: string,
     shotTimeMs: number,
     sampleFrameIndex?: number,
+    targetAdapter: MotionTargetAdapter = adapter,
   ): CharacterActionInstanceKeyMarker | undefined => {
-    const refs = instanceRefsAtShotTime(targetId, shotTimeMs);
+    const refs = instanceRefsAtShotTime(targetId, shotTimeMs, targetAdapter);
     if (refs.length === 0) return undefined;
     const sample = sampleFrameIndex ?? instanceEdit?.sourceFrameIndex;
     if (sample === undefined) return refs[0];
@@ -1014,15 +1040,15 @@ export function CharacterMotionLane({
     targetId: string,
     targetAdapter: MotionTargetAdapter = adapter,
   ): number[] =>
-    (targetAdapter === adapter ? instanceKeyTimesFor(targetId) : null) ??
+    instanceKeyTimesFor(targetId, targetAdapter) ??
     targetAdapter.keyTimes(layer, targetId);
   const hasOutgoingIntervalFor = (
     targetId: string,
     shotTimeMs: number,
     targetAdapter: MotionTargetAdapter = adapter,
   ): boolean => {
-    if (targetAdapter === adapter && instanceEdit && adapter.instanceHasOutgoingInterval) {
-      return adapter.instanceHasOutgoingInterval(instanceEdit, targetId, shotTimeMs);
+    if (instanceEdit && targetAdapter.instanceHasOutgoingInterval) {
+      return targetAdapter.instanceHasOutgoingInterval(instanceEdit, targetId, shotTimeMs);
     }
     return targetAdapter.hasOutgoingInterval(layer, targetId, shotTimeMs);
   };
@@ -1031,8 +1057,8 @@ export function CharacterMotionLane({
     shotTimeMs: number,
     targetAdapter: MotionTargetAdapter = adapter,
   ): AnimationInterpolation | null => {
-    if (targetAdapter === adapter && instanceEdit && adapter.instanceEasing) {
-      return adapter.instanceEasing(instanceEdit, targetId, shotTimeMs);
+    if (instanceEdit && targetAdapter.instanceEasing) {
+      return targetAdapter.instanceEasing(instanceEdit, targetId, shotTimeMs);
     }
     return targetAdapter.easing(layer, targetId, shotTimeMs);
   };
@@ -1041,7 +1067,7 @@ export function CharacterMotionLane({
     targetId: string,
     targetAdapter: MotionTargetAdapter,
   ): readonly number[] | undefined =>
-    targetAdapter === adapter ? instanceKeyTimesFor(targetId) ?? undefined : undefined;
+    instanceKeyTimesFor(targetId, targetAdapter) ?? undefined;
   const authoredPartIds =
     laneMode === 'v1'
       ? new Set(
@@ -1066,7 +1092,11 @@ export function CharacterMotionLane({
     bones.length > 0 &&
     (selectedBoneId !== null ||
       lockedBoneIds.size > 0 ||
-      bones.some((bone) => hasAuthoredCharacterBoneMotion(layer, bone.id)));
+      bones.some((bone) => hasAuthoredCharacterBoneMotion(layer, bone.id)) ||
+      // #1539 R03: a copy's own Bone source keys make the row visible even when
+      // the base Layer Clip never authored that Bone.
+      bones.some((bone) =>
+        (instanceKeyRefsForTarget(boneTargetKey(bone.id), ADAPTERS.bone)?.length ?? 0) > 0));
   const boneRows = boneLaneVisible ? bones : [];
   const selectedBoneRowId =
     selectedBoneId && boneRows.some((bone) => bone.id === selectedBoneId)
@@ -1110,7 +1140,7 @@ export function CharacterMotionLane({
    * selected source key still exists on that copy's track.
    */
   const selectedInstanceSelection =
-    activeTarget && activeTargetAdapter === adapter && selectedKey?.targetId === activeTarget
+    activeTarget && selectedKey?.targetId === activeTarget
       ? selectedKey.instance
       : undefined;
   const selectionMatchesDisplayedInstance = Boolean(
@@ -1122,7 +1152,8 @@ export function CharacterMotionLane({
   );
   const currentInstanceSourceFrames = new Set(
     selectionMatchesDisplayedInstance && activeTarget
-      ? (instanceKeyRefsFor(activeTarget) ?? []).map((ref) => ref.sourceFrameTimeMs)
+      ? (instanceKeyRefsForTarget(activeTarget, activeTargetAdapter) ?? [])
+          .map((ref) => ref.sourceFrameTimeMs)
       : [],
   );
   const selectedInstanceSourceFrames = selectionMatchesDisplayedInstance && selectedInstanceSelection
@@ -1191,7 +1222,7 @@ export function CharacterMotionLane({
     setError(null);
     selectTarget(targetKey);
     // #1534 a Bone row selects the same source identity inside a copy.
-    const instanceRef = resolveInstanceRefAt(targetKey, timeMs);
+    const instanceRef = resolveInstanceRefAt(targetKey, timeMs, undefined, adapterForTarget(targetKey));
     if (instanceRef) {
       // #1507 G1: capture the complete source identity, not just a part + time.
       const identity = {
@@ -1509,12 +1540,12 @@ export function CharacterMotionLane({
     lockSegments?: readonly MotionKeyLockSegment[],
   ) => {
     const times = keyTimesFor(targetKey, targetAdapter).filter((time) => time <= shot.durationMs);
-    const instanceRefs = targetAdapter === adapter ? instanceKeyRefsFor(targetKey) : null;
+    const instanceRefs = instanceKeyRefsForTarget(targetKey, targetAdapter);
     const instanceRow = Boolean(instanceRefs?.length && instanceEdit?.mapping);
     const markerData = (timeMs: number): Record<string, string | undefined> => {
       const base = { 'data-part-id': targetKey, ...extraMarkerAttributes };
       if (!instanceRefs) return base;
-      const ref = resolveInstanceRefAt(targetKey, timeMs);
+      const ref = resolveInstanceRefAt(targetKey, timeMs, undefined, targetAdapter);
       if (!ref) return base;
       const collisions = instanceRefs.filter((candidate) => candidate.shotTimeMs === timeMs);
       return {
@@ -1534,7 +1565,7 @@ export function CharacterMotionLane({
         if (!instanceEdit || !mapping) return null;
         const frames = new Map<number, number>();
         for (const timeMs of fromTimesMs) {
-          const ref = resolveInstanceRefAt(targetKey, timeMs);
+          const ref = resolveInstanceRefAt(targetKey, timeMs, undefined, targetAdapter);
           if (!ref) return null;
           frames.set(timeMs, ref.sourceFrameTimeMs);
         }
@@ -1636,7 +1667,7 @@ export function CharacterMotionLane({
             return false;
           }
           const currentFrames = new Set(
-            (instanceKeyRefsFor(targetKey) ?? []).map((ref) => ref.sourceFrameTimeMs),
+            (instanceKeyRefsForTarget(targetKey, targetAdapter) ?? []).map((ref) => ref.sourceFrameTimeMs),
           );
           return [...sourceIdentity.sourceFrameTimesByOrigin.values()]
             .every((sourceFrameTimeMs) => currentFrames.has(sourceFrameTimeMs));
@@ -1644,7 +1675,7 @@ export function CharacterMotionLane({
         label={targetLabel}
         markerAriaLabel={(timeMs) => {
           if (!instanceRefs) return `${targetLabel} 动作关键帧 ${timeMs}ms`;
-          const ref = resolveInstanceRefAt(targetKey, timeMs);
+          const ref = resolveInstanceRefAt(targetKey, timeMs, undefined, targetAdapter);
           if (!ref) return `${targetLabel} 动作关键帧 ${timeMs}ms`;
           const cycle = instanceEdit?.mapping?.loop ? ` · 第 ${ref.loopIndex + 1} 圈` : '';
           return `${targetLabel} 源关键帧 ${ref.sourceFrameTimeMs}ms · 镜头 ${timeMs}ms${cycle}`;
@@ -1818,7 +1849,8 @@ export function CharacterMotionLane({
                 sourceFrameTimesByOrigin: new Map(
                   [...preview.previewTimesByOrigin.keys()].map((shotTimeMs) => [
                     shotTimeMs,
-                    resolveInstanceRefAt(targetKey, shotTimeMs)?.sourceFrameTimeMs ?? shotTimeMs,
+                    resolveInstanceRefAt(targetKey, shotTimeMs, undefined, targetAdapter)
+                      ?.sourceFrameTimeMs ?? shotTimeMs,
                   ]),
                 ),
               }
