@@ -1,10 +1,4 @@
-import { multiplyAffineMatrices, invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
-import {
-  characterBoneMirroredParentSpaceOffset,
-  characterBoneParentSpaceOffset,
-  characterBoneWorldRestTransforms,
-  resolveCharacterBoneTree,
-} from '../character-bone-pose';
+import { resolveCharacterBoneTree } from '../character-bone-pose';
 import { characterActionSourceExtentMs } from '../character-action-source-time';
 import {
   characterSemanticBoneSlotAmbiguities,
@@ -13,8 +7,6 @@ import {
   resolveCharacterSemanticBoneSlots,
   type CharacterSemanticSlot,
 } from '../character-semantic-slots';
-import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
-import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import { AnimationPropertySchema } from '../models/animationKeys';
 import type { AnimationProperty } from '../models/animationCore';
 import {
@@ -25,6 +17,7 @@ import { ProjectSchema, type Project } from '../models/project';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
 import { mapCharacterActionPartTracks } from './CharacterMotionMappingService';
 import { instanceCharacterActionCopyName } from './CharacterActionCopyService';
+import { mapCharacterActionBoneTracks } from './characterBoneMotionTracks';
 
 /**
  * #1535 cross-skeleton Bone retarget.
@@ -156,21 +149,6 @@ export function suggestCharacterBoneMotionMapping(
   return { rules, ambiguousSlots: [...ambiguousSlots] };
 }
 
-function rotationOf(matrix: AffineMatrix2D): number {
-  return Math.atan2(matrix.b, matrix.a);
-}
-
-function identityMatrix(): AffineMatrix2D {
-  return { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-}
-
-function restWorldOf(
-  worlds: ReadonlyMap<string, AffineMatrix2D> | null,
-  boneId: string | null,
-): AffineMatrix2D {
-  if (!boneId || !worlds) return identityMatrix();
-  return worlds.get(boneId) ?? identityMatrix();
-}
 
 /** Structural reasons a Bone pair cannot be transferred one-to-one. */
 export function characterBoneMotionMappingWarnings(
@@ -256,116 +234,8 @@ export function planMappedCharacterBoneMotion(
   if (!sourceAction || !('kind' in sourceAction)) throw new Error('源动作不是分件动作。');
   const rules = input.boneRules.map((rule) => CharacterBoneMotionMappingRuleSchema.parse(rule));
   if (!rules.some((rule) => rule.targetBoneId)) throw new Error('请先为至少一根骨骼选择目标骨骼。');
-  if ((target.actions?.length ?? 0) >= 64) throw new Error('一个角色最多可保存 64 个动作。');
 
-  const sourceWorlds = characterBoneWorldRestTransforms(source);
-  const targetWorlds = characterBoneWorldRestTransforms(target);
-  const sourceTree = resolveCharacterBoneTree(source);
-  const targetTree = resolveCharacterBoneTree(target);
-  if (!sourceTree.ok || !targetTree.ok) throw new Error('骨骼树无效，无法映射。');
-
-  const missingSourceBoneIds = new Set<string>();
-  const warnings: CharacterBoneMotionMappingWarning[] = [];
-  const boneTracks: NonNullable<LayeredCharacterAction['boneTracks']> = [];
-  const sourceBones = new Map((sourceAction.boneTracks ?? []).map((track) => [`${track.boneId}:${track.property}`, track]));
-  const sourceBoneIds = [...new Set((sourceAction.boneTracks ?? []).map((track) => track.boneId))];
-
-  for (const boneId of sourceBoneIds) {
-    const rule = rules.find((candidate) => candidate.sourceBoneId === boneId);
-    if (!rule?.targetBoneId || !targetTree.byId.has(rule.targetBoneId)) {
-      missingSourceBoneIds.add(boneId);
-      continue;
-    }
-    const sourceBone = sourceTree.byId.get(boneId)!;
-    const targetBone = targetTree.byId.get(rule.targetBoneId)!;
-    const sourceParentRest = restWorldOf(sourceWorlds, sourceBone.parentBoneId);
-    const targetParentRest = restWorldOf(targetWorlds, targetBone.parentBoneId);
-    const ratio = rule.translationScaleMode === 'auto-proportion'
-      ? proportionRatio(sourceBone.length, targetBone.length) ?? rule.translationScale
-      : rule.translationScale;
-    const mirror = rule.mirror;
-    const sourceOffsetX = sourceBones.get(`${boneId}:transform.offsetX`);
-    const sourceOffsetY = sourceBones.get(`${boneId}:transform.offsetY`);
-
-    for (const property of rule.properties) {
-      const track = sourceBones.get(`${boneId}:${property}`);
-      if (!track) continue;
-      if (property === 'transform.offsetX' || property === 'transform.offsetY') {
-        // The pair is converted as one 2D vector, so both channels are written
-        // at the union of their own key times (the minimum exact resampling).
-        if (property === 'transform.offsetY') continue;
-        const times = [...new Set([
-          ...(sourceOffsetX?.keys.map((key) => key.timeMs) ?? []),
-          ...(sourceOffsetY?.keys.map((key) => key.timeMs) ?? []),
-        ])].sort((left, right) => left - right);
-        const interpolationAt = (timeMs: number) =>
-          sourceOffsetX?.keys.find((key) => key.timeMs === timeMs)?.interpolationToNext ??
-          sourceOffsetY?.keys.find((key) => key.timeMs === timeMs)?.interpolationToNext ?? 'linear';
-        const curveAt = (timeMs: number) =>
-          sourceOffsetX?.keys.find((key) => key.timeMs === timeMs)?.curveToNext ??
-          sourceOffsetY?.keys.find((key) => key.timeMs === timeMs)?.curveToNext;
-        const converted = times.map((timeMs) => {
-          const x = sourceOffsetX ? evaluateAnimationTrackAtTime(sourceOffsetX, timeMs) : 0;
-          const y = sourceOffsetY ? evaluateAnimationTrackAtTime(sourceOffsetY, timeMs) : 0;
-          // The proportion is a length ratio, so it commutes with the rotation
-          // conversion; mirroring does not, and must happen in Character space.
-          const scaled = { x: x * ratio, y: y * ratio };
-          return mirror
-            ? characterBoneMirroredParentSpaceOffset(sourceParentRest, targetParentRest, scaled)
-            : characterBoneParentSpaceOffset(sourceParentRest, targetParentRest, scaled);
-        });
-        for (const channel of ['transform.offsetX', 'transform.offsetY'] as const) {
-          boneTracks.push({
-            boneId: rule.targetBoneId,
-            property: channel,
-            keys: times.map((timeMs, index) => {
-              const curve = curveAt(timeMs);
-              return {
-                timeMs,
-                value: channel === 'transform.offsetX' ? converted[index]!.x : converted[index]!.y,
-                interpolationToNext: interpolationAt(timeMs),
-                ...(curve ? { curveToNext: curve } : {}),
-              };
-            }),
-          });
-        }
-        continue;
-      }
-      if (property === 'transform.rotationDeg') {
-        const limited = targetBone.minDeg !== undefined && targetBone.maxDeg !== undefined;
-        const minDeg = Math.min(targetBone.minDeg ?? -Infinity, targetBone.maxDeg ?? Infinity);
-        const maxDeg = Math.max(targetBone.minDeg ?? -Infinity, targetBone.maxDeg ?? Infinity);
-        let clamped = false;
-        const keys = track.keys.map((key) => {
-          const value = mirror ? -key.value : key.value;
-          if (!limited) return { ...key, value };
-          const next = Math.min(maxDeg, Math.max(minDeg, value));
-          if (next !== value) clamped = true;
-          return { ...key, value: next };
-        });
-        if (clamped) {
-          warnings.push({ sourceBoneId: boneId, reason: '目标骨骼旋转限制已裁剪超出的关键帧。' });
-        }
-        boneTracks.push({ boneId: rule.targetBoneId, property, keys });
-        continue;
-      }
-      // Scale is unitless: the same value means the same stretch on both rigs.
-      const keys = track.keys.map((key) => ({
-        ...key,
-        value: Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, key.value)),
-      }));
-      boneTracks.push({ boneId: rule.targetBoneId, property, keys });
-    }
-    // A pair whose rest directions differ keeps its relative motion but not its
-    // absolute world direction; that is reported rather than silently baked.
-    const restDelta = rotationOf(multiplyAffineMatrices(
-      invertAffineMatrix(targetParentRest) ?? identityMatrix(),
-      sourceParentRest,
-    ));
-    if (Math.abs(restDelta) > 1e-6) {
-      warnings.push({ sourceBoneId: boneId, reason: '两侧父空间 rest 方向不同，位移已按父空间换算。' });
-    }
-  }
+  const { boneTracks, missingSourceBoneIds, warnings } = mapCharacterActionBoneTracks(source, target, sourceAction, rules);
   if (boneTracks.length === 0) throw new Error('所选骨骼没有可映射的骨骼轨道。');
 
   // #1539 R05: the saved mapping keeps REAL identities. A pure-Bone source has
@@ -384,7 +254,7 @@ export function planMappedCharacterBoneMotion(
   if (sourceAction.tracks.length > 0 && partRules.length === 0) {
     warnings.push({
       sourceBoneId: '*',
-      reason: '该动作还有部件轨道，请先在部件映射中确认目标部件后再保存骨骼映射。',
+      reason: '该动作还有部件轨道，可在部件映射中补选目标部件。',
     });
   }
 
@@ -399,7 +269,8 @@ export function planMappedCharacterBoneMotion(
   const matches = reusable !== undefined &&
     JSON.stringify(reusable.tracks) === JSON.stringify(partMapping.tracks) &&
     JSON.stringify(reusable.boneTracks ?? []) === JSON.stringify(boneTracks) &&
-    reusable.headAnchorPartId === partMapping.headAnchorPartId;
+    reusable.headAnchorPartId === partMapping.headAnchorPartId &&
+    JSON.stringify(reusable.partPivotOffsets ?? []) === JSON.stringify(partMapping.partPivotOffsets);
   if (!matches && actions.length >= 64) throw new Error('一个角色最多可保存 64 个动作。');
   // Action names are unique per Character, so re-using a saved mapping gets a
   // deterministic suffix instead of failing the whole transaction.

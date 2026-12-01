@@ -1,4 +1,5 @@
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
+import { characterActionSourceExtentMs } from '../character-action-source-time';
 import {
   characterPartProportionRatio,
   characterSemanticSlotAmbiguities,
@@ -16,6 +17,7 @@ import {
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
+import { mapCharacterActionBoneTracks } from './characterBoneMotionTracks';
 
 type MappingInput = {
   sourceCharacterId: string;
@@ -296,7 +298,11 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
   const records = target.motionMappings ?? [];
   const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
-  const checked = CharacterMotionMappingSchema.safeParse({ ...input, generatedActionId: previous?.generatedActionId ?? createId() });
+  const boneRules = previous?.boneRules?.filter(rule =>
+    source.bones?.some(bone => bone.id === rule.sourceBoneId) &&
+    (!rule.targetBoneId || target.bones?.some(bone => bone.id === rule.targetBoneId)));
+  const checked = CharacterMotionMappingSchema.safeParse({ ...input, boneRules,
+    generatedActionId: previous?.generatedActionId ?? createId() });
   if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
   if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
   const rules = checked.data.rules;
@@ -307,9 +313,12 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     layer.animationClip?.version === 1 ? layer.animationClip : undefined,
   );
   if (!tracks.length) throw new Error('没有可应用的身体部件属性。');
+  const { boneTracks } = boneRules?.length
+    ? mapCharacterActionBoneTracks(source, target, sourceAction, boneRules) : { boneTracks: [] };
   const actions = target.actions ?? [];
   const reusable = actions.find(action => action.id === previous?.generatedActionId && 'kind' in action);
   const matches = reusable && 'kind' in reusable && JSON.stringify(reusable.tracks) === JSON.stringify(tracks) &&
+    JSON.stringify(reusable.boneTracks ?? []) === JSON.stringify(boneTracks) &&
     reusable.headAnchorPartId === headAnchorPartId && JSON.stringify(reusable.partPivotOffsets ?? []) === JSON.stringify(partPivotOffsets);
   const actionId = matches ? reusable.id : previous ? createId() : checked.data.generatedActionId;
   const actionName = `${source.name} · ${sourceAction.name}`.slice(0, 64).trimEnd();
@@ -319,13 +328,14 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   }
   if (!matches && actions.length >= 64) throw new Error('目标角色的动作已满，请先删除未使用的动作。');
   const mapped = matches ? reusable : LayeredCharacterActionSchema.parse({ id: actionId, name, kind: 'layered', tracks,
+    ...(boneTracks.length ? { boneTracks } : {}),
     headAnchorPartId, partPivotOffsets: partPivotOffsets.length ? partPivotOffsets : undefined });
   const mapping = { ...checked.data, generatedActionId: actionId };
   const next = ProjectSchema.parse({ ...project, characters: project.characters.map(character => character !== target ? character : {
     ...target, actions: matches ? actions : [...actions, mapped],
     motionMappings: previous ? records.map(entry => entry === previous ? mapping : entry) : [...records, mapping],
   }) });
-  const durationMs = Math.max(...sourceAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs));
+  const durationMs = Math.max(1, characterActionSourceExtentMs(sourceAction));
   const endMs = Math.min(shot.durationMs, startMs + durationMs);
   return { project: upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, createId),
     missingSourcePartIds,

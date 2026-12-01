@@ -238,6 +238,15 @@ function translationOnly(matrix: AffineMatrix2D): AffineMatrix2D {
   return { a: 1, b: 0, c: 0, d: 1, tx: matrix.tx, ty: matrix.ty };
 }
 
+/** The current Bone decides which part of its parent's rest frame FK inherits. */
+export function characterBoneParentRestFrame(
+  worlds: ReadonlyMap<string, AffineMatrix2D> | null,
+  bone: Pick<CharacterBone, 'parentBoneId' | 'inheritRotation'>,
+): AffineMatrix2D {
+  const parent = worlds?.get(bone.parentBoneId ?? '') ?? IDENTITY_CHARACTER_BONE_MATRIX;
+  return bone.inheritRotation === false ? translationOnly(parent) : parent;
+}
+
 /** Rotation-only part of an affine matrix, applied to a parent-space offset. */
 export function characterBoneParentSpaceOffset(
   sourceParentRest: AffineMatrix2D,

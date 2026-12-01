@@ -4,11 +4,13 @@ import {
   ProjectSchema,
   characterBoneMotionMappingWarnings,
   evaluateShotAtTime,
+  evaluateCharacterBonePose,
   planMappedCharacterBoneMotion,
   planMappedCharacterMotion,
   suggestCharacterBoneMotionMapping,
   type CharacterBoneMotionMappingRule,
   type CharacterMotionMappingRule,
+  type AnimationProperty,
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
@@ -285,6 +287,80 @@ describe('formal Bone retarget transactions (#1539 R04–R07)', () => {
       }],
     };
   }
+
+  it.each(['part-first', 'bone-first'] as const)('preserves both halves through %s saves, updates and reopen (#1541 R02)', (order) => {
+    const { rig, partRules } = withMixedPartTrack(retargetRig());
+    const input = { sourceCharacterId: rig.sourceId, sourceActionId: ACTION };
+    const boneRules = [rule()];
+    const part = (project: Project, scale = 1) => planMappedCharacterMotion(project, IDS.shot, rig.targetLayerId, 0,
+      { ...input, rules: partRules.map(entry => ({ ...entry, translationScale: scale })) }).project;
+    const bone = (project: Project) => planMappedCharacterBoneMotion(project, IDS.shot, rig.targetLayerId, 0, 1,
+      { ...input, boneRules }).project;
+    let next = order === 'part-first' ? bone(part(rig.project)) : part(bone(rig.project));
+    for (const save of [part, bone, part, bone]) {
+      next = ProjectSchema.parse(JSON.parse(JSON.stringify(save(next))));
+      const target = adaptive(next, rig.targetId);
+      expect(target.motionMappings).toHaveLength(1);
+      const mapping = target.motionMappings![0]!;
+      expect(mapping.rules).toEqual(partRules);
+      expect(mapping.boneRules).toEqual(boneRules);
+      const generated = target.actions!.find(action => action.id === mapping.generatedActionId) as LayeredCharacterAction;
+      expect(generated.tracks).toHaveLength(1);
+      expect(generated.boneTracks).toHaveLength(3);
+      expect(new Set(generated.boneTracks!.map(track => `${track.boneId}:${track.property}`)).size).toBe(3);
+    }
+    const count = adaptive(next, rig.targetId).actions!.length;
+    expect(adaptive(part(next), rig.targetId).actions).toHaveLength(count);
+    expect(adaptive(bone(next), rig.targetId).actions).toHaveLength(count);
+    expect(adaptive(next, rig.sourceId)).toEqual(adaptive(rig.project, rig.sourceId));
+    // Updating Part motion preserves the Bone half while creating the revised action.
+    const changed = part(next, 2);
+    const target = adaptive(changed, rig.targetId);
+    const generated = target.actions!.find(action => action.id === target.motionMappings![0]!.generatedActionId) as LayeredCharacterAction;
+    expect(generated.boneTracks).toHaveLength(3);
+  });
+
+  it.each([[true, true], [false, false], [true, false], [false, true]])(
+    'uses FK parent frames and selected source components (source=%s, target=%s, #1541 R03/R07)', (sourceInherits, targetInherits) => {
+    const rig = retargetRig();
+    const sourceAction = { ...rig.sourceAction, boneTracks: rig.sourceAction.boneTracks!.map(track => ({
+      ...track, keys: track.keys.map(key => ({ ...key,
+        value: key.timeMs === 0 ? 0 : track.property === 'transform.offsetY' ? 7 : key.value,
+      })),
+    })) };
+    const project = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(character =>
+      character.mode !== 'adaptive-parts' ? character : { ...character,
+        ...(character.id === rig.sourceId ? { actions: [sourceAction] } : {}),
+        bones: character.bones?.map(bone => bone.id === SOURCE_ARM || bone.id === TARGET_ARM
+          ? { ...bone, inheritRotation: bone.id === SOURCE_ARM ? sourceInherits : targetInherits } : bone.id === TARGET_ROOT
+            ? { ...bone, restLocal: { ...bone.restLocal, rotationDeg: -30 } } : bone),
+      }) });
+    for (const properties of [ ['transform.offsetX'], ['transform.offsetY'], ['transform.offsetX', 'transform.offsetY'] ] as AnimationProperty[][]) {
+      for (const mirror of [false, true]) {
+        const mapped = planMappedCharacterBoneMotion(project, IDS.shot, rig.targetLayerId, 0, 1, {
+          sourceCharacterId: rig.sourceId, sourceActionId: ACTION,
+          boneRules: [rule({ properties, mirror, translationScaleMode: 'explicit', translationScale: 3 })],
+        });
+        const x = properties.includes('transform.offsetX') ? 5 : 0;
+        const y = properties.includes('transform.offsetY') ? 3.5 : 0;
+        const fk = (characterId: string, boneId: string, dx: number, dy: number) => {
+          const pose = evaluateCharacterBonePose({ character: adaptive(project, characterId), values: [
+            { target: { kind: 'character-bone', layerId: rig.targetLayerId, boneId }, property: 'transform.offsetX', value: dx },
+            { target: { kind: 'character-bone', layerId: rig.targetLayerId, boneId }, property: 'transform.offsetY', value: dy },
+          ] }).get(boneId)!;
+          return { x: pose.world.tx - pose.restWorld.tx, y: pose.world.ty - pose.restWorld.ty };
+        };
+        const expected = fk(rig.sourceId, SOURCE_ARM, x, y);
+        const offset = (property: string) => targetBoneTrack(mapped.project, rig.targetId, mapped.actionId, TARGET_ARM, property)!.keys.at(-1)!.value / 2;
+        const actual = fk(rig.targetId, TARGET_ARM, offset('transform.offsetX'), offset('transform.offsetY'));
+        expect(actual.x).toBeCloseTo(expected.x * 3 * (mirror ? -1 : 1), 6);
+        expect(actual.y).toBeCloseTo(expected.y * 3, 6);
+        // The generated action also evaluates in the formal Shot path.
+        const evaluated = evaluateShotAtTime(mapped.project.shots[0]!, 500, mapped.project).layers.find(layer => layer.id === rig.targetLayerId)!;
+        expect(evaluated.characterBonePose?.find(pose => pose.boneId === TARGET_ARM)).toBeDefined();
+      }
+    }
+  });
 
   it('sizes the formal event from the mapped content and clamps it to the Shot', () => {
     const rig = retargetRig();
