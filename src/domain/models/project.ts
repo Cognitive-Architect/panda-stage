@@ -879,6 +879,19 @@ export const ProjectV49Schema = ProjectV49DataSchema.superRefine(validateProject
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
+/**
+ * Frozen v50 envelope before stored body poses could carry Bone entries
+ * (#1536). `bones` is optional, so a v50 project reads through unchanged; the
+ * bump stops an older build from silently dropping authored Bone poses.
+ */
+const ProjectV50DataSchema = ProjectV49DataSchema.extend({
+  schemaVersion: z.literal(50),
+});
+
+export const ProjectV50Schema = ProjectV50DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),
   shots: z.array(ShotV46Schema),

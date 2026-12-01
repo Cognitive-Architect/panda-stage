@@ -183,7 +183,7 @@ describe('bone-track layered actions (#1532)', () => {
     expect(partRotation(project, rig.targetLayerId, rig.armPartId, 250)).toBeCloseTo(22.5, 4);
   });
 
-  it('reads a v49 project through the frozen envelope and lands on v50', () => {
+  it('reads a v49 project through the frozen envelope and lands on the current schema', () => {
     const rig = boneRig();
     const legacy = {
       ...rig.project,
@@ -206,8 +206,8 @@ describe('bone-track layered actions (#1532)', () => {
       })),
     };
     const migrated = ProjectSchema.parse(migrateProject(legacy));
-    expect(PROJECT_SCHEMA_VERSION).toBe(50);
-    expect(migrated.schemaVersion).toBe(50);
+    expect(PROJECT_SCHEMA_VERSION).toBe(51);
+    expect(migrated.schemaVersion).toBe(51);
     const action = boneAction(migrated, rig.characterId);
     expect(action.boneTracks).toBeUndefined();
     expect(action.tracks).toHaveLength(1);

@@ -1,5 +1,9 @@
 import { multiplyAffineMatrices, invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
-import { characterBoneWorldRestTransforms, resolveCharacterBoneTree } from '../character-bone-pose';
+import {
+  characterBoneParentSpaceOffset,
+  characterBoneWorldRestTransforms,
+  resolveCharacterBoneTree,
+} from '../character-bone-pose';
 import {
   characterSemanticBoneSlotAmbiguities,
   characterSemanticBoneSlotIndex,
@@ -117,24 +121,6 @@ export function suggestCharacterBoneMotionMapping(
 
 function rotationOf(matrix: AffineMatrix2D): number {
   return Math.atan2(matrix.b, matrix.a);
-}
-
-/** Rotation-only transform of a parent-space vector between two rest frames. */
-function parentSpaceVector(
-  vector: { x: number; y: number },
-  sourceParentRest: AffineMatrix2D,
-  targetParentRest: AffineMatrix2D,
-): { x: number; y: number } {
-  const world = {
-    x: sourceParentRest.a * vector.x + sourceParentRest.c * vector.y,
-    y: sourceParentRest.b * vector.x + sourceParentRest.d * vector.y,
-  };
-  const inverse = invertAffineMatrix(targetParentRest);
-  if (!inverse) return vector;
-  return {
-    x: inverse.a * world.x + inverse.c * world.y,
-    y: inverse.b * world.x + inverse.d * world.y,
-  };
 }
 
 function identityMatrix(): AffineMatrix2D {
@@ -284,7 +270,7 @@ export function planMappedCharacterBoneMotion(
         const converted = times.map((timeMs) => {
           const x = sourceOffsetX ? evaluateAnimationTrackAtTime(sourceOffsetX, timeMs) : 0;
           const y = sourceOffsetY ? evaluateAnimationTrackAtTime(sourceOffsetY, timeMs) : 0;
-          const local = parentSpaceVector({ x, y }, sourceParentRest, targetParentRest);
+          const local = characterBoneParentSpaceOffset(sourceParentRest, targetParentRest, { x, y });
           const scaled = { x: local.x * ratio, y: local.y * ratio };
           return mirror ? { x: -scaled.x, y: scaled.y } : scaled;
         });

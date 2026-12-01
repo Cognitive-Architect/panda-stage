@@ -1,10 +1,11 @@
-import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   characterFaceAndMouthPartIds, deleteCharacterBodyPose, duplicateCharacterBodyPoseMirrored, planCharacterBodyPose,
-  renameCharacterBodyPose, resolveTimelineFrameTime, saveCharacterBodyPose,
+  renameCharacterBodyPose, resolveTimelineFrameTime, saveBodyPoseAsAction, saveCharacterBodyPose,
   type AdaptivePartsCharacter, type CharacterBodyPose, type Layer, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui/Button';
 import { useCharacterArmTool } from '../canvas/CharacterArmTool';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
@@ -42,6 +43,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const [mirrorPreview, setMirrorPreview] = useState(false);
   const [scopeToSelection, setScopeToSelection] = useState(false);
   const [renameDraft, setRenameDraft] = useState<string | null>(null);
+  // #1536 Bone scope: capture/apply/convert a real Bone pose next to the
+  // existing Part pose, without a second library.
+  const [boneScope, setBoneScope] = useState(true);
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
     /** The exact scope and mirror the plan was made with (#1528 R07). */
     scopePartIds: readonly string[] | null;
@@ -53,6 +57,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const assemblingArm = Boolean(useCharacterArmTool({ ...address, projectInstanceId: instance }).assembly);
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
   const protectedParts = characterFaceAndMouthPartIds(character);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const captureBoneId = boneScope && selectedBoneId &&
+    (character.bones ?? []).some((bone) => bone.id === selectedBoneId) ? selectedBoneId : undefined;
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
     (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(({ target, visible }) => visible && target.partId === partId)));
   const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
@@ -87,12 +94,17 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
     try {
       const state = editorProjectStore.getSnapshot();
       if (!state) return;
-      const project = saveCharacterBodyPose(state.project, address, name, selectedParts);
+      const project = saveCharacterBodyPose(state.project, address, name, selectedParts, {
+        ...(captureBoneId ? { boneIds: [captureBoneId] } : {}),
+      });
       const updated = project.characters.find(({ id }) => id === character.id);
       const saved = updated?.mode === 'adaptive-parts' ? updated.bodyPoses?.at(-1) : undefined;
       const omitted = bodyParts.flatMap(({ partId, displayName }, index) =>
         selectedParts.includes(partId) && !saved?.parts.some(part => part.partId === partId)
           ? [displayName ?? `部件 ${index + 1}`] : []);
+      if (captureBoneId && !saved?.bones?.some((bone) => bone.boneId === captureBoneId)) {
+        omitted.push('所选骨骼');
+      }
       editorProjectStore.updateProject(project, '保存身体姿势');
       if (saved) setActivePoseId(saved.id);
       setName('');
@@ -118,8 +130,12 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
       const plan = planCharacterBodyPose(snapshot.project, address, selected.id,
         { ...(mirror ? { mirror: true } : {}), ...(partIds ? { partIds } : {}) });
       const list = (ids: readonly string[]) => ids.map(id => selected.parts.find(part => part.partId === id)?.partName ?? id).join('、');
+      const boneList = (ids: readonly string[]) => ids
+        .map((id) => (character.bones ?? []).find((bone) => bone.id === id)?.name ?? id).join('、');
       const feedback = [plan.missingPartIds.length ? `缺少部件：${list(plan.missingPartIds)}` : '',
-        plan.actionPartIds.length ? `当前动作占用：${list(plan.actionPartIds)}` : ''].filter(Boolean);
+        plan.actionPartIds.length ? `当前动作占用：${list(plan.actionPartIds)}` : '',
+        plan.missingBoneIds.length ? `缺少骨骼：${boneList(plan.missingBoneIds)}` : '',
+        plan.blockedBoneIds.length ? `骨骼通道由动作占用：${boneList(plan.blockedBoneIds)}` : ''].filter(Boolean);
       if (plan.project !== snapshot.project) {
         draftActive.current = true;
         onDraft({ project: plan.project, projectInstanceId: instance, revision: snapshot.revision,
@@ -144,6 +160,23 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== currentPreview.timeMs) return;
     editorProjectStore.updateProject(currentPreview.plan.project, '应用身体姿势');
     cancelPreview();
+  }
+
+  function saveAsAction(): void {
+    if (!pose) return;
+    cancelPreview();
+    try {
+      const state = editorProjectStore.getSnapshot();
+      if (!state) return;
+      const actionName = (name.trim() || name.trim() === '' ? `${pose.name} 动作` : `${pose.name} 动作`).slice(0, 64);
+      const result = saveBodyPoseAsAction(state.project, address, pose.id, actionName);
+      editorProjectStore.updateProject(result.project, '姿势转为动作');
+      setName('');
+      setError('');
+      setNotice('已保存为可播放动作。');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法把姿势保存为动作。');
+    }
   }
 
   function saveMirroredCopy(): void {
@@ -215,6 +248,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
             setScopeToSelection(next);
             if (pose) previewPose(pose, mirrorPreview, next);
           }} />仅所选部件</label>
+        <label><input type="checkbox" aria-label="姿态包含所选骨骼" disabled={layer.locked}
+          checked={boneScope}
+          onChange={(event) => setBoneScope(event.target.checked)} />包含所选骨骼</label>
       </div>
       <div className="animation-curve-fields">
       {currentPreview ? <>
@@ -224,6 +260,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         <Button onClick={remove} disabled={layer.locked} variant="secondary">删除姿势</Button>
         <Button onClick={saveMirroredCopy} disabled={layer.locked} variant="secondary">另存镜像</Button>
         <Button onClick={() => setRenameDraft(pose.name)} disabled={layer.locked} variant="secondary">重命名</Button>
+        <Button onClick={saveAsAction} disabled={layer.locked} variant="secondary">另存为动作</Button>
       </>}
       </div>
       {renameDraft !== null ? <div className="animation-curve-fields">

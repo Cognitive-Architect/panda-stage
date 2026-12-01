@@ -238,6 +238,24 @@ function translationOnly(matrix: AffineMatrix2D): AffineMatrix2D {
   return { a: 1, b: 0, c: 0, d: 1, tx: matrix.tx, ty: matrix.ty };
 }
 
+/** Rotation-only part of an affine matrix, applied to a parent-space offset. */
+export function characterBoneParentSpaceOffset(
+  sourceParentRest: AffineMatrix2D,
+  targetParentRest: AffineMatrix2D,
+  offset: { readonly x: number; readonly y: number },
+): { x: number; y: number } {
+  const world = {
+    x: sourceParentRest.a * offset.x + sourceParentRest.c * offset.y,
+    y: sourceParentRest.b * offset.x + sourceParentRest.d * offset.y,
+  };
+  const inverse = invertAffineMatrix(targetParentRest);
+  if (!inverse) return { x: offset.x, y: offset.y };
+  return {
+    x: inverse.a * world.x + inverse.c * world.y,
+    y: inverse.b * world.x + inverse.d * world.y,
+  };
+}
+
 /** Character-space rest world matrix of every Bone, or `null` for an invalid tree. */
 export function characterBoneWorldRestTransforms(
   character: CharacterBoneTreeSource,

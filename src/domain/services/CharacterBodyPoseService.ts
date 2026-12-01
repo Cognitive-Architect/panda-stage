@@ -1,5 +1,12 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
-import { characterActionEffectiveChannels } from '../character-action-mix';
+import { characterActionEffectiveBoneChannels, characterActionEffectiveChannels } from '../character-action-mix';
+import {
+  characterBoneParentSpaceOffset, characterBoneWorldRestTransforms, resolveCharacterBoneTree,
+} from '../character-bone-pose';
+import {
+  characterSemanticBoneSlotAmbiguities, characterSemanticBoneSlotIndex,
+  resolveCharacterSemanticBoneSlots,
+} from '../character-semantic-slots';
 import {
   characterFaceAndMouthPartIds, characterPartPivotInClip, composeAnimatedCharacterPartTransform,
   createCharacterPartAnimationClip, resolveLayeredCharacterPartTransforms,
@@ -11,12 +18,17 @@ import {
   type CharacterSemanticSlot,
 } from '../character-semantic-slots';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { CharacterBodyPoseSchema, type AdaptivePartsCharacter, type CharacterBodyPose } from '../models/character';
+import {
+  CharacterBodyPoseSchema, LayeredCharacterActionSchema,
+  type AdaptivePartsCharacter, type CharacterBodyPose, type LayeredCharacterAction,
+} from '../models/character';
 import type { AnimationClipV0, AnimationProperty } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
+import { CharacterBoneService } from './CharacterBoneService';
 import { CharacterMotionService, characterMotionValues } from './CharacterMotionService';
+import { frameTimeMs } from '../timeline/frame-grid';
 
 interface BodyPoseAddress {
   shotId: string;
@@ -63,8 +75,43 @@ function occupiedActionChannels(
   }).map(({ partId, property }) => ({ partId, property }));
 }
 
-export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress, nameInput: string, partIds: readonly string[],
-  createId: () => string = () => crypto.randomUUID()): Project {
+/**
+ * #1536 the Bone channels the active action segments really drive at this
+ * instant, using the same ownership reader the mixer uses. A pose apply must not
+ * overwrite a channel a private/overlapping action owns.
+ */
+function occupiedActionBoneChannels(
+  overlays: ReturnType<typeof resolveBodyPoseTarget>['overlays'],
+  character: AdaptivePartsCharacter,
+): readonly { boneId: string; property: AnimationProperty }[] {
+  const layered = overlays?.layeredCharacterAction;
+  if (!layered) return [];
+  if (!layered.contributions?.length) {
+    return (layered.action.boneTracks ?? []).map(({ boneId, property }) => ({ boneId, property }));
+  }
+  return characterActionEffectiveBoneChannels(layered.contributions, character)
+    .map(({ boneId, property }) => ({ boneId, property }));
+}
+
+export interface SaveBodyPoseOptions {
+  readonly createId?: () => string;
+  /** #1536 Bones captured into the same pose; empty/absent keeps parts only. */
+  readonly boneIds?: readonly string[];
+  /** Channels captured per Bone; absent means all five pose channels. */
+  readonly properties?: readonly AnimationProperty[];
+}
+
+export function saveCharacterBodyPose(
+  project: Project,
+  address: BodyPoseAddress,
+  nameInput: string,
+  partIds: readonly string[],
+  createOrOptions: (() => string) | SaveBodyPoseOptions = () => crypto.randomUUID(),
+): Project {
+  const options: SaveBodyPoseOptions = typeof createOrOptions === 'function'
+    ? { createId: createOrOptions }
+    : createOrOptions;
+  const createId = options.createId ?? (() => crypto.randomUUID());
   const { character, layer, overlays, availableParts } = resolveBodyPoseTarget(project, address);
   if (overlays?.characterAction) throw new Error('请在整人动作段外保存身体姿势。');
   const name = nameInput.trim();
@@ -78,7 +125,12 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
   const transforms = layered && clip?.version === 1
     ? resolveLayeredCharacterPartTransforms(clip, character, overlays.animationValues ?? [], layered) : undefined;
   const selected = [...new Set(partIds)].filter(id => availableParts.has(id));
-  if (!selected.length) throw new Error('请至少选择一个可用身体部件。');
+  // #1536 an explicitly empty selection is never widened to "the whole body";
+  // a pure Bone capture is a first-class pose.
+  const requestedBoneIds = [...new Set(options.boneIds ?? [])];
+  if (!selected.length && requestedBoneIds.length === 0) {
+    throw new Error('请至少选择一个可用身体部件或骨骼。');
+  }
   const parts = selected.flatMap(partId => {
     const partName = character.parts.find(part => part.partId === partId)?.displayName;
     if (!transforms || clip?.version !== 1) {
@@ -104,8 +156,35 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
       'transform.scaleY': Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, scaleY)),
     } }];
   });
-  if (!parts.length) throw new Error('所选部件的姿态超出可保存的变换范围。请改选一帧，或选择其他部件。');
-  const pose = CharacterBodyPoseSchema.parse({ id: createId(), name, parts });
+  const bones = requestedBoneIds.flatMap((boneId) => {
+    const bone = (character.bones ?? []).find((candidate) => candidate.id === boneId);
+    if (!bone) return [];
+    // Capture reads the formal evaluated pose VALUES (parent-space offsets after
+    // any authored constraint), never a world matrix, so applying the pose can
+    // never stack a solved transform a second time.
+    const evaluated = overlays?.characterBonePose?.find((entry) => entry.boneId === boneId);
+    const values = evaluated?.values ?? { offsetX: 0, offsetY: 0, rotationDeg: 0, scaleX: 1, scaleY: 1 };
+    const allowed = options.properties ? new Set(options.properties) : undefined;
+    const properties: Partial<Record<AnimationProperty, number>> = {};
+    for (const [property, value] of [
+      ['transform.offsetX', values.offsetX],
+      ['transform.offsetY', values.offsetY],
+      ['transform.rotationDeg', values.rotationDeg],
+      ['transform.scaleX', Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, values.scaleX))],
+      ['transform.scaleY', Math.min(CHARACTER_PART_MAX_SCALE, Math.max(CHARACTER_PART_MIN_SCALE, values.scaleY))],
+    ] as [AnimationProperty, number][]) {
+      if (allowed && !allowed.has(property)) continue;
+      properties[property] = value;
+    }
+    if (Object.keys(properties).length === 0) return [];
+    return [{ boneId, properties }];
+  });
+  if (!parts.length && !bones.length) {
+    throw new Error('所选部位与骨骼的姿态超出可保存的变换范围。请改选一帧，或选择其他目标。');
+  }
+  const pose = CharacterBodyPoseSchema.parse({
+    id: createId(), name, parts, ...(bones.length ? { bones } : {}),
+  });
   return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
     ? { ...character, bodyPoses: [...saved, pose] } : entry) });
 }
@@ -157,7 +236,70 @@ export function mirrorCharacterBodyPose(
       ...(!swapped && part.referencePivot ? { referencePivot: part.referencePivot } : {}),
     }];
   });
-  return CharacterBodyPoseSchema.parse({ id: pose.id, name: pose.name, parts });
+  const bones = mirrorBodyPoseBones(character, pose);
+  return CharacterBodyPoseSchema.parse({
+    id: pose.id,
+    name: pose.name,
+    parts,
+    ...(bones.length ? { bones } : {}),
+  });
+}
+
+/**
+ * #1536 mirror the Bone entries of one pose. The opposite-side Bone is resolved
+ * through the shared Bone slots; without a counterpart the Bone is mirrored in
+ * place. Either way the rotation and the world-space X offset flip sign, and the
+ * offset is converted through both parents' rest frames, because a swapped Bone
+ * lives in a different parent space.
+ */
+function mirrorBodyPoseBones(
+  character: AdaptivePartsCharacter,
+  pose: CharacterBodyPose,
+): NonNullable<CharacterBodyPose['bones']> {
+  const entries = pose.bones ?? [];
+  if (entries.length === 0) return [];
+  const slots = resolveCharacterSemanticBoneSlots(character);
+  const slotIndex = characterSemanticBoneSlotIndex(character);
+  const ambiguous = new Set(
+    characterSemanticBoneSlotAmbiguities(character).map(({ slot }) => slot),
+  );
+  const restWorlds = characterBoneWorldRestTransforms(character);
+  const tree = resolveCharacterBoneTree(character);
+  const claimed = new Set<string>();
+  return entries.flatMap((entry) => {
+    const slot = slots.get(entry.boneId)?.slot;
+    const counterpart = slot && !ambiguous.has(slot)
+      ? slotIndex.get(mirrorSemanticSlot(slot))?.boneId
+      : undefined;
+    const targetBoneId = counterpart ?? entry.boneId;
+    if (claimed.has(targetBoneId)) return [];
+    claimed.add(targetBoneId);
+    const properties = { ...entry.properties };
+    const rotation = properties['transform.rotationDeg'];
+    if (rotation !== undefined) properties['transform.rotationDeg'] = -rotation;
+    const offsetX = properties['transform.offsetX'];
+    const offsetY = properties['transform.offsetY'];
+    if (offsetX !== undefined && offsetY !== undefined) {
+      const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+      const sourceParent = tree.ok
+        ? restWorlds?.get(tree.byId.get(entry.boneId)?.parentBoneId ?? '') ?? identity
+        : identity;
+      const targetParent = tree.ok
+        ? restWorlds?.get(tree.byId.get(targetBoneId)?.parentBoneId ?? '') ?? identity
+        : identity;
+      // Mirror about the vertical axis in Character space, then express the
+      // result in the destination Bone's parent space.
+      const mirrored = characterBoneParentSpaceOffset(sourceParent, targetParent, {
+        x: -offsetX,
+        y: offsetY,
+      });
+      properties['transform.offsetX'] = mirrored.x;
+      properties['transform.offsetY'] = mirrored.y;
+    } else if (offsetX !== undefined) {
+      properties['transform.offsetX'] = -offsetX;
+    }
+    return [{ boneId: targetBoneId, properties }];
+  });
 }
 
 /** Store a mirrored copy of one pose under its own name. */
@@ -220,11 +362,15 @@ export function planCharacterBodyPose(
   project: Project,
   address: BodyPoseAddress,
   poseId: string,
-  options?: { mirror?: boolean; partIds?: readonly string[] },
+  options?: { mirror?: boolean; partIds?: readonly string[]; boneIds?: readonly string[] },
 ): {
   project: Project;
   missingPartIds: string[];
   actionPartIds: string[];
+  missingBoneIds: string[];
+  actionBoneIds: string[];
+  /** Bones whose channels an active action owns; they were left untouched. */
+  blockedBoneIds: string[];
 } {
   const { character, overlays, availableParts, protectedIds } = resolveBodyPoseTarget(project, address);
   const stored = character.bodyPoses?.find(({ id }) => id === poseId);
@@ -239,8 +385,16 @@ export function planCharacterBodyPose(
     throw new Error('请先选择要应用的部件。');
   }
   const scope = options?.partIds ? new Set(options.partIds) : undefined;
+  // #1536 the same rule for Bones: an empty Bone scope is a real empty scope.
+  if (options?.boneIds && options.boneIds.length === 0) {
+    throw new Error('请先选择要应用的骨骼。');
+  }
+  const boneScope = options?.boneIds ? new Set(options.boneIds) : undefined;
   const missingPartIds: string[] = [];
   const actionPartIds: string[] = [];
+  const missingBoneIds: string[] = [];
+  const actionBoneIds: string[] = [];
+  const blockedBoneIds: string[] = [];
   const occupiedChannels = occupiedActionChannels(overlays, character, protectedIds);
   const service = new CharacterMotionService();
   const clip = pose.parts.some(({ referencePivot }) => referencePivot)
@@ -264,7 +418,39 @@ export function planCharacterBodyPose(
     // active at the playhead. Occupied channels were already removed above.
     next = service.apply(next, { ...address, partId, autoKey: true, actionEdit: null }, writable);
   }
-  return { project: next, missingPartIds, actionPartIds };
+  // #1536 Bones: a free channel belongs to the base Layer Clip (`actionEdit:
+  // null`), while a channel an active action really owns is left alone and
+  // reported, so a leg pose never lands inside an unrelated private arm action.
+  const bones = pose.bones ?? [];
+  if (bones.length > 0) {
+    const occupied = occupiedActionBoneChannels(overlays, character);
+    const addressable = new Set((character.bones ?? []).map((bone) => bone.id));
+    const boneService = new CharacterBoneService();
+    for (const entry of bones) {
+      if (boneScope && !boneScope.has(entry.boneId)) continue;
+      if (!addressable.has(entry.boneId)) {
+        missingBoneIds.push(entry.boneId);
+        continue;
+      }
+      const writable = { ...entry.properties };
+      let blocked = false;
+      for (const channel of occupied) {
+        if (channel.boneId !== entry.boneId) continue;
+        if (writable[channel.property] === undefined) continue;
+        delete writable[channel.property];
+        blocked = true;
+      }
+      if (blocked) blockedBoneIds.push(entry.boneId);
+      if (Object.keys(writable).length !== Object.keys(entry.properties).length) {
+        actionBoneIds.push(entry.boneId);
+      }
+      if (Object.keys(writable).length === 0) continue;
+      next = boneService.applyBonePose(next, {
+        ...address, boneId: entry.boneId, actionEdit: null,
+      }, writable);
+    }
+  }
+  return { project: next, missingPartIds, actionPartIds, missingBoneIds, actionBoneIds, blockedBoneIds };
 }
 
 /** Express stored pose values around a destination part's pivot. */
@@ -289,4 +475,68 @@ export function deleteCharacterBodyPose(project: Project, address: BodyPoseAddre
   if (!character.bodyPoses?.some(({ id }) => id === poseId)) return project;
   return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry === character
     ? { ...character, bodyPoses: character.bodyPoses!.filter(({ id }) => id !== poseId) } : entry) });
+}
+
+/**
+ * #1536 convert one stored pose into a reusable layered action on the same
+ * Character definition. The result uses the same 0 ms reference + terminal key
+ * contract as a captured action, so the existing action clock (window, rate,
+ * loop, reverse) plays it unchanged; shared/private identity is untouched.
+ */
+export function saveBodyPoseAsAction(
+  project: Project,
+  address: BodyPoseAddress,
+  poseId: string,
+  nameInput: string,
+  createId: () => string = () => crypto.randomUUID(),
+): { project: Project; actionId: string } {
+  const { character } = resolveBodyPoseTarget(project, address);
+  const pose = character.bodyPoses?.find(({ id }) => id === poseId);
+  if (!pose) throw new Error('该身体姿势不属于当前角色。');
+  const saved = character.actions ?? [];
+  if (saved.length >= 64) throw new Error('一个角色最多可保存 64 个动作。');
+  const name = nameInput.trim();
+  if (!name || name.length > 64 ||
+      saved.some((action) => action.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+    throw new Error('请输入 1 到 64 个字符的未使用动作名称。');
+  }
+  const addressableParts = new Set(character.parts.map((part) => part.partId));
+  const addressableBones = new Set((character.bones ?? []).map((bone) => bone.id));
+  // A pose entry becomes a constant hold: the 0 ms reference and the terminal
+  // key share the posed value, so trimming/looping the segment stays meaningful.
+  const terminalMs = Math.max(frameTimeMs(1), 1_000);
+  // A pose entry becomes a constant hold: the 0 ms reference and the terminal
+  // key share the posed value, so trimming/looping the segment stays meaningful.
+  const constantKeys = (value: number) => [
+    { timeMs: 0, value, interpolationToNext: 'linear' as const },
+    { timeMs: terminalMs, value, interpolationToNext: 'linear' as const },
+  ];
+  const tracks: LayeredCharacterAction['tracks'] = [];
+  for (const part of pose.parts) {
+    if (!addressableParts.has(part.partId)) continue;
+    for (const [property, value] of Object.entries(part.properties) as [AnimationProperty, number][]) {
+      tracks.push({ partId: part.partId, property, keys: constantKeys(value) });
+    }
+  }
+  const boneTracks: NonNullable<LayeredCharacterAction['boneTracks']> = [];
+  for (const bone of pose.bones ?? []) {
+    if (!addressableBones.has(bone.boneId)) continue;
+    for (const [property, value] of Object.entries(bone.properties) as [AnimationProperty, number][]) {
+      boneTracks.push({ boneId: bone.boneId, property, keys: constantKeys(value) });
+    }
+  }
+  if (!tracks.length && !boneTracks.length) throw new Error('该姿势没有可转换为动作的目标。');
+  const action = LayeredCharacterActionSchema.parse({
+    id: createId(), name, kind: 'layered', tracks,
+    ...(boneTracks.length ? { boneTracks } : {}),
+  });
+  return {
+    actionId: action.id,
+    project: ProjectSchema.parse({
+      ...project,
+      characters: project.characters.map((entry) => entry === character
+        ? { ...character, actions: [...saved, action] }
+        : entry),
+    }),
+  };
 }

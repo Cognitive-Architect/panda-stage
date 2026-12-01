@@ -1065,7 +1065,49 @@ function bodyPoseSchema<Part extends typeof BodyPosePartV39Schema>(part: Part) {
 }
 
 const CharacterBodyPoseV39Schema = bodyPoseSchema(BodyPosePartV39Schema);
-export const CharacterBodyPoseSchema = bodyPoseSchema(BodyPosePartSchema);
+
+/**
+ * #1536 one Bone pose channel of a stored body pose. Values are the same
+ * parent-space pose offsets a Bone key authors, so a pose never stores a
+ * rest/world matrix and stays re-editable.
+ */
+const BodyPoseBoneSchema = z.strictObject({
+  boneId: IdSchema,
+  properties: z.partialRecord(AnimationPropertySchema, FiniteNumberSchema),
+});
+
+/** Frozen v50 pose: Part entries only, at least one entry. */
+export const CharacterBodyPoseV50Schema = bodyPoseSchema(BodyPosePartSchema);
+
+export const CharacterBodyPoseSchema = z.strictObject({
+  id: IdSchema,
+  name: NameSchema,
+  parts: z.array(BodyPosePartSchema),
+  /** #1536 Bone pose entries; absent on every pre-v51 pose. */
+  bones: z.array(BodyPoseBoneSchema).optional(),
+}).superRefine(({ parts, bones }, context) => {
+  const partIds = new Set<string>();
+  if (parts.length + (bones?.length ?? 0) === 0) {
+    context.addIssue({ code: 'custom', path: ['parts'], message: 'A body pose requires at least one Part or Bone entry.' });
+  }
+  parts.forEach(({ partId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (partIds.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
+    }
+    partIds.add(partId);
+  });
+  const boneIds = new Set<string>();
+  bones?.forEach(({ boneId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (boneIds.has(boneId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['bones', index], message: 'Invalid or duplicate body pose Bone target.' });
+    }
+    boneIds.add(boneId);
+  });
+});
 
 export const CharacterArmChainSchema = z.object({
   segments: z.array(z.object({
