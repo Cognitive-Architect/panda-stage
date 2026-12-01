@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   CHARACTER_MOTION_AMBIGUITY_REASON, CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON, MOTION_PROPERTY_LABELS,
   characterBoneMappingRuleAmbiguityReason,
@@ -16,7 +16,7 @@ import {
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui/Button';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterMotionMappingControlProps {
   snapshot: EditorProjectSnapshot;
@@ -66,7 +66,8 @@ export function CharacterMotionMappingControl(props: CharacterMotionMappingContr
       <option value="">选择动作</option>
       {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}</option>)}
     </select></label>
-    {source ? <MappingForm key={sourceKey(source)} {...props} source={source} target={target} /> : null}
+    {source ? <MappingForm key={`${editorProjectStore.getProjectInstanceId()}:${props.shot.id}:${props.layer.id}:${sourceKey(source)}`}
+      {...props} source={source} target={target} /> : null}
   </details>;
 }
 
@@ -79,7 +80,8 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const instance = editorProjectStore.getProjectInstanceId();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const saved = target.motionMappings?.find(entry => entry.sourceCharacterId === source.character.id && entry.sourceActionId === source.action.id);
-  const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
+  const [rules, setRules] = useState(() => structuredClone(saved?.rules.length
+    ? saved.rules : suggestCharacterMotionMapping(source.character, source.action, target)));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<{ plan: ReturnType<typeof planMappedCharacterMotion>; revision: number; timeMs: number; instance: number | null }>();
@@ -92,9 +94,12 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const [bonePending, setBonePending] = useState<{
     plan: ReturnType<typeof planMappedCharacterBoneMotion>; revision: number; instance: number | null;
     timeMs: number;
+    rules: string;
   }>();
   const activeDraft = useRef(false);
   const preview = pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
+  const bonePreview = bonePending?.revision === snapshot.revision && bonePending.timeMs === timeMs &&
+    bonePending.instance === instance && bonePending.rules === JSON.stringify(boneRules) ? bonePending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
   const sourceSlots = resolveCharacterSemanticPartSlots(source.character);
@@ -109,17 +114,22 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
     characterSemanticBoneSlotAmbiguities(target).map((entry) => entry.slot),
   );
 
-  useEffect(() => () => {
-    if (activeDraft.current) {
-      activeDraft.current = false;
-      dispatch?.(null);
-    }
+  useLayoutEffect(() => {
+    setPending(undefined);
+    setBonePending(undefined);
+    return () => {
+      if (activeDraft.current) {
+        activeDraft.current = false;
+        dispatch?.(null);
+      }
+    };
   }, [dispatch, instance, snapshot.revision, timeMs]);
 
   function cancel(): void {
     if (activeDraft.current) dispatch?.(null);
     activeDraft.current = false;
     setPending(undefined);
+    setBonePending(undefined);
     setNotice('');
   }
 
@@ -190,7 +200,8 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
       activeDraft.current = true;
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
-      setBonePending({ plan: mapped, revision: snapshot.revision, instance, timeMs: previewTime });
+      setBonePending({ plan: mapped, revision: snapshot.revision, instance, timeMs,
+        rules: JSON.stringify(boneRules) });
       setNotice([
         ...(mapped.missingSourceBoneIds.length ? [`保留目标现状：${mapped.missingSourceBoneIds.join('、')}`] : []),
         ...mapped.warnings.map((warning) => warning.reason),
@@ -202,10 +213,10 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   }
 
   function applyBone(): void {
-    if (!bonePending || editorProjectStore.getSnapshot() !== snapshot ||
-        editorProjectStore.getProjectInstanceId() !== instance) return;
-    editorProjectStore.updateProject(bonePending.plan.project, '映射骨骼动作');
-    setBonePending(undefined);
+    if (!activeDraft.current || !bonePreview || editorProjectStore.getSnapshot() !== snapshot ||
+        editorProjectStore.getProjectInstanceId() !== instance ||
+        resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== bonePreview.timeMs) return;
+    editorProjectStore.updateProject(bonePreview.plan.project, '映射骨骼动作');
     cancel();
   }
 
@@ -345,9 +356,9 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
           </details> : null}
         </div>;
       })}
-      {bonePending ? <>
+      {bonePreview ? <>
         <Button disabled={layer.locked} onClick={applyBone}>应用骨骼动作</Button>
-        <Button variant="secondary" onClick={() => { setBonePending(undefined); cancel(); }}>取消预览</Button>
+        <Button variant="secondary" onClick={cancel}>取消预览</Button>
       </> : <Button disabled={layer.locked || !dispatch || !boneRules.some((rule) => rule.targetBoneId)}
         onClick={beginBonePreview}>预览骨骼映射</Button>}
     </fieldset> : null}
