@@ -367,3 +367,105 @@ describe('bone-channel NLA mixing (#1533)', () => {
     expect(farLayer.characterBonePose?.length).toBeGreaterThan(0);
   });
 });
+
+/** Author a Bone pose key on the base Layer Clip (never inside the action). */
+function baseClipBoneRotation(rig: BoneMixedRig, boneId: string, rotationDeg: number): Project {
+  return new CharacterBoneService().applyBonePose(rig.project, {
+    shotId: IDS.shot, layerId: rig.layerId, boneId, timeMs: 0, actionEdit: null,
+  }, { 'transform.rotationDeg': rotationDeg });
+}
+
+function evaluatedBoneRotation(
+  project: Project,
+  layerId: string,
+  boneId: string,
+  timeMs: number,
+): number {
+  const evaluated = evaluateShotAtTime(project.shots[0]!, timeMs, project)
+    .layers.find((layer) => layer.id === layerId)!;
+  return evaluated.characterBonePose!.find((entry) => entry.boneId === boneId)!.values.rotationDeg;
+}
+
+describe('formal Bone mix base (#1539 R01/R02)', () => {
+  it('blends an overlay against this frame Clip Bone pose instead of the neutral pose', () => {
+    const rig = boneMixedRig();
+    let project = baseClipBoneRotation(rig, UPPER, 40);
+    project = withActions({ ...rig, project }, [{ id: ACTION_A, boneId: UPPER, endValue: 100 }]);
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      actionId: ACTION_A, startMs: 0, endMs: 2000, weight: 0.5,
+    }, () => EVENT_A);
+    // The overlay samples 100° at 1000 ms, so 40° Clip * 0.5 + 100° * 0.5; an
+    // empty base would yield 50°.
+    expect(evaluatedBoneRotation(project, rig.layerId, UPPER, 1000)).toBeCloseTo(70, 3);
+  });
+
+  it('starts an additive overlay from the real lower result', () => {
+    const rig = boneMixedRig();
+    let project = baseClipBoneRotation(rig, UPPER, 40);
+    project = withActions({ ...rig, project }, [{ id: ACTION_A, boneId: UPPER, endValue: 100 }]);
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      actionId: ACTION_A, startMs: 0, endMs: 2000, weight: 0.5, blendMode: 'additive',
+    }, () => EVENT_A);
+    // Sampled 100° against the action's own 0 ms reference (0°) is +100°, so the
+    // 40° Clip must carry it: 40 + (100 - 0) * 0.5. A neutral base would give 50.
+    expect(evaluatedBoneRotation(project, rig.layerId, UPPER, 1000)).toBeCloseTo(90, 3);
+  });
+
+  it('solves an end-effector lock from the mixed pose of a Layer that also has a Clip', () => {
+    const rig = boneMixedRig();
+    let project = baseClipBoneRotation(rig, UPPER, 40);
+    project = withActions({ ...rig, project }, [{ id: ACTION_A, boneId: UPPER, endValue: 100 }]);
+    project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
+      actionId: ACTION_A, startMs: 0, endMs: 2000, weight: 0.5,
+    }, () => EVENT_A);
+    const shot = project.shots[0]!;
+    const center = captureCharacterPartAnimationBasis(
+      project, character(project, rig.characterId), rig.layerId,
+    ).fixedCharacterCenter;
+    const withLock = (weight: number, target: { x: number; y: number }): Project => ProjectSchema.parse({
+      ...project,
+      shots: project.shots.map((entry) => entry.id !== shot.id ? entry : {
+        ...entry,
+        layers: entry.layers.map((item) => item.id !== rig.layerId ? item : {
+          ...item,
+          endEffectorLocks: [{
+            id: '77000000-0000-4000-8000-0000000000f2',
+            boneId: HAND,
+            space: 'stage' as const,
+            weight,
+            target,
+          }],
+        }),
+      }),
+    });
+    // The mixed frame pose is 70°; a half-weight lock aimed at the tip it
+    // already reaches must change nothing. A Clip-only basis (40°) would first
+    // rotate the chain 30° towards that tip and then keep half of it.
+    const mixedLayer = evaluateShotAtTime(shot, 1000, project)
+      .layers.find((entry) => entry.id === rig.layerId)!;
+    const tip = mixedLayer.characterBonePose!.find((entry) => entry.boneId === HAND)!.world;
+    const stage = characterEndEffectorLayerStageMatrix(mixedLayer, center);
+    const target = {
+      x: stage.a * tip.tx + stage.c * tip.ty + stage.tx,
+      y: stage.b * tip.tx + stage.d * tip.ty + stage.ty,
+    };
+    const locked = withLock(0.5, target);
+    expect(evaluatedBoneRotation(locked, rig.layerId, UPPER, 1000)).toBeCloseTo(70, 2);
+    // The same lock on a Layer whose only lower stack is the 40° Clip must
+    // move the chain: the two bases are genuinely different.
+    const clipOnly = withLock(0.5, target);
+    const clipOnlyProject = {
+      ...clipOnly,
+      shots: clipOnly.shots.map((entry) => ({
+        ...entry,
+        timelineEvents: entry.timelineEvents.filter((event) => event.id !== EVENT_A),
+      })),
+    };
+    expect(Math.abs(evaluatedBoneRotation(clipOnlyProject, rig.layerId, UPPER, 1000) - 70))
+      .toBeGreaterThan(1);
+    // Non-Bone animation values survive the lock write-back.
+    const lockedLayer = evaluateShotAtTime(locked.shots[0]!, 1000, locked)
+      .layers.find((entry) => entry.id === rig.layerId)!;
+    expect(lockedLayer.animationValues?.every((value) => value.target.kind === 'character-bone')).toBe(true);
+  });
+});

@@ -1105,6 +1105,21 @@ export function evaluateShotAtTime(
               : {}),
           }
         : undefined;
+      // #1539 R01: the base Clip is read before the Bone mix because the mix
+      // consumes this frame's Clip Bone channels as its lower stack. Passing an
+      // empty base made a half-weight overlay blend against the neutral pose
+      // instead of the value the author already sees (40° Clip + 100° overlay at
+      // 0.5 must be 70°, not 50°), and `additive` started from the wrong rest.
+      const clip = layer.animationClip;
+      const clipTimeMs =
+        clip?.version === 2 && options?.graphicFrameTimeMs !== undefined
+          ? options.graphicFrameTimeMs
+          : timeMs;
+      const animationValues = clip
+        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
+        : undefined;
+      const baseBoneValues = (animationValues ?? [])
+        .filter((value) => value.target.kind === 'character-bone');
       // #1532 Bone channels: the active segments author Bone pose values in the
       // same parent space the Layer Clip authors them, so one mix pass produces
       // them next to the Part channels and FK stays the only consumer.
@@ -1115,7 +1130,7 @@ export function evaluateShotAtTime(
         : needsMix
           ? mixCharacterActionValues({
               layerId: layer.id,
-              baseValues: [],
+              baseValues: baseBoneValues,
               segments,
               character: adaptiveCharacter,
               protectedPartIds: new Set<string>(),
@@ -1163,15 +1178,7 @@ export function evaluateShotAtTime(
             timeMs,
           })
         : undefined;
-      const clip = layer.animationClip;
-      const clipTimeMs =
-        clip?.version === 2 && options?.graphicFrameTimeMs !== undefined
-          ? options.graphicFrameTimeMs
-          : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const animationValues = clip
-        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
-        : undefined;
       const faceTransform =
         clip?.version === 3
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
@@ -1400,12 +1407,26 @@ function applyEndEffectorLocks(
     currentLayers = currentLayers.map((layer): EvaluatedLayer => {
       const candidate = candidates.get(layer.id);
       const baseLayer = baseLayersById.get(layer.id);
+      // #1539 R02: the unconstrained pose of THIS frame is the formal result of
+      // the Clip *and* the mixed action Bone channels. Reading the raw Clip
+      // values here silently discarded every NLA Bone contribution, so a locked
+      // arm jumped back to its Clip pose. `characterBonePose` is that merged
+      // pose (Clip values first, action channels last), so it replaces the Bone
+      // channels while every non-Bone channel stays untouched.
       // A Clip-less action Layer never carries `animationValues` (the shared
       // visual path owns that invariant), so its unconstrained pose is read
       // back from the evaluated FK result.
       const authoredValues = baseLayer?.animationValues;
-      const baseValues = authoredValues ??
-        boneValuesFromPose(baseLayer?.characterBonePose, layer.id);
+      const frameBoneValues = boneValuesFromPose(baseLayer?.characterBonePose, layer.id);
+      // Only an action-driven Layer needs the merged pose; a Clip-only Layer
+      // keeps its historical raw-Clip basis byte-identically.
+      const actionBoneDriven = (baseLayer?.characterBoneActionChannels?.length ?? 0) > 0;
+      const baseValues = actionBoneDriven
+        ? [
+            ...(authoredValues ?? []).filter((value) => value.target.kind !== 'character-bone'),
+            ...(frameBoneValues ?? []),
+          ]
+        : authoredValues ?? frameBoneValues;
       if (!candidate || !baseLayer || !baseValues) return layer;
       const localToStage = characterEndEffectorLayerStageMatrix(
         { ...layer, parentSpace: spacesById.get(layer.id) },
