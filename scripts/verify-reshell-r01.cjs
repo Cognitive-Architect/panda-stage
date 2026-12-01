@@ -12,6 +12,7 @@ const acceptance = path.resolve(process.env.PANDA_R01_ACCEPTANCE_ROOT ?? 'D:/Pan
 const projectRoot = path.join(acceptance, 'r01.pandastage');
 const profile = path.join(acceptance, 'profile');
 const phase = process.env.PANDA_R01_PHASE || 'layout';
+const sync06 = phase.startsWith('sync06-');
 const key = 'panda-stage:editor-workbench:v1';
 if (process.env.PANDA_R01_SOFTWARE_RENDERING === '1') app.disableHardwareAcceleration();
 fs.mkdirSync(projectRoot, { recursive: true });
@@ -209,6 +210,66 @@ if (['sync05-bones', 'sync05-actions'].includes(phase)) {
     }
   }
 }
+const sync06RootId = '60000000-0000-4000-8000-000000001542';
+const sync06LockedId = '60000000-0000-4000-8000-000000001543';
+let sync06Rig;
+if (sync06) {
+  const domain = require(path.join(root, 'dist-electron/domain/index.js'));
+  const poseId = '85000000-0000-4000-8000-000000001542';
+  const shot = project.shots[0];
+  const rootLayer = { ...shot.layers[0], id: sync06RootId, name: 'SYNC-06 roots',
+    source: { kind: 'asset', assetId: project.assets[1].id }, x: 1200, y: 540,
+    scaleX: 0.25, scaleY: 0.25, cameraSpace: 'screen', zIndex: 5,
+    pinWarp: domain.addPinWarpPoseAtTime(domain.createPinWarp(domain.pinWarpRectForImage(
+      project.assets[1].width, project.assets[1].height), 0), 1500) };
+  sync06Rig = sync05Fixture('tests/helpers/boneTreeFixtures.ts').buildLegPairFixture();
+  let rigProject = new domain.CharacterBoneService().applyBonePose(sync06Rig.project,
+    { shotId: sync06Rig.shotId, layerId: sync06Rig.layerId,
+      boneId: sync05Fixture('tests/helpers/boneTreeFixtures.ts').LEG_PAIR_BONE_IDS.pelvis, timeMs: 1500 },
+    { 'transform.rotationDeg': 10 });
+  const art = project.assets.filter(asset => asset.kind === 'image');
+  // Reuse actual demo media while preserving formal Bone/Part identities.
+  const assetIds = new Map(rigProject.assets.map((asset, index) => [asset.id, art[index % art.length].id]));
+  rigProject = JSON.parse(JSON.stringify(rigProject), (_key, value) => typeof value === 'string' ? assetIds.get(value) ?? value : value);
+  const rigCharacter = rigProject.characters.find(character => character.id === sync06Rig.characterId);
+  const rigLayer = rigProject.shots[0].layers.find(layer => layer.id === sync06Rig.layerId);
+  const tailDialogueId = '80000000-0000-4000-8000-000000001542';
+  const tailAudioId = '70000000-0000-4000-8000-000000001542';
+  project = ProjectSchema.parse({ ...project,
+    voiceProfiles: [...project.voiceProfiles, ...rigProject.voiceProfiles.filter(profile => profile.characterId === rigCharacter.id)],
+    characters: [...project.characters.map(character => ({ ...character, mouthPoseSet: {
+      poses: [{ id: poseId, name: '张口', source: { kind: 'image', assetId: art[2].id }, target: { kind: 'face' } }],
+      restPoseId: poseId, driveMode: 'mouth-poses',
+      analyzerMapping: { rest: poseId, open: poseId, wide: poseId, round: poseId, closed: poseId },
+    } })), rigCharacter],
+    shots: [{ ...shot, durationMs: 6000,
+      layers: [...shot.layers, rootLayer, { ...rigLayer, name: 'SYNC-06 bones', zIndex: 4 }],
+      dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: tailDialogueId,
+        startMs: 3500, endMs: 4500, audioClipId: tailAudioId, text: 'SYNC-06 downstream' }],
+      audioClips: [...shot.audioClips, { ...shot.audioClips[0], id: tailAudioId,
+        startMs: 3500, endMs: 4500, offsetMs: 200 }],
+      timelineEvents: [...shot.timelineEvents.map(event => event.type === 'visibility'
+        ? { ...event, layerId: pandaLayerId, endMs: event.startMs } : event),
+        { id: '83000000-0000-4000-8000-000000001542', type: 'mouth-pose', layerId: pandaLayerId,
+          poseId, dialogueId: tailDialogueId, origin: 'manual', startMs: 3600, endMs: 4000 }],
+    }],
+  });
+  const motion = new LayerMotionService();
+  for (const timeMs of [0, 500, 1000, 1500, 2000]) project = motion.applyKeys(project,
+    { shotId: shot.id, layerId: sync06RootId, timeMs }, { 'transform.offsetX': timeMs / 20 });
+  const keyed = project.shots[0].layers.find(layer => layer.id === sync06RootId);
+  project = ProjectSchema.parse({ ...project, shots: [{ ...project.shots[0], layers: [
+    ...project.shots[0].layers,
+    { ...keyed, ...domain.remapLayerMotionOwner(keyed, sync06LockedId),
+      id: sync06LockedId, name: 'SYNC-06 locked', locked: true, visible: false, zIndex: 6 },
+  ] }] });
+}
+if (phase === 'sync06-linked') {
+  const audio = project.assets.find(asset => asset.kind === 'audio');
+  project = ProjectSchema.parse({ ...project, assets: [...project.assets, ...[1, 2].map(ordinal => ({
+    ...audio, id: '50000000-0000-4000-8000-00000000154' + ordinal, name: ordinal + '_Panda',
+  }))] });
+}
 if (phase === 'sync04-native') {
   const durationMs = 1000 / 24;
   const frameSize = { width: 360, height: 240 };
@@ -334,7 +395,7 @@ async function click(selector) {
     const b = el.getBoundingClientRect();
     return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) };
   }, selector);
-  if (phase.startsWith('sync05-')) {
+  if (phase.startsWith('sync05-') || sync06) {
     const hit = await js((sel, point) => {
       const el = [...document.querySelectorAll(sel)].find(node => node.getBoundingClientRect().height);
       const hit = document.elementFromPoint(point.x, point.y);
@@ -500,14 +561,14 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
-  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions', 'sync05-deform'].includes(phase)) {
+  if (sync06 || ['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions', 'sync05-deform'].includes(phase)) {
     win.webContents.setBackgroundThrottling(false);
   }
   if (phase.startsWith('r03-') || phase.startsWith('sync05-')) win.webContents.on('console-message', details => {
     if (details.level === 'error') console.error(details.message);
   });
   win.setSize(...(phase === 'storage-unavailable' ? [1280, 768] : [1440, 900]));
-  if (regression) {
+  if (regression || sync06) {
     win.show();
     win.focus();
     await delay(250);
@@ -540,6 +601,200 @@ async function run() {
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
+  if (phase === 'sync06-time') {
+    const domain = require(path.join(root, 'dist-electron/domain/index.js'));
+    const id = name => '[data-testid="' + name + '"]';
+    const key = time => id('layer-motion-lane') + ' button[data-time-ms="' + time + '"]';
+    const layers = () => js(() => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson));
+    const rootTimes = async () => domain.layerCompositeKeyTimes((await layers()).find(layer => layer.id === sync06RootId));
+    const state = async () => { const { revision, dirty, undo, redo } = await editingState(); return { revision, dirty, undo, redo }; };
+    const write = async (selector, value) => {
+      await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, selector);
+      await win.webContents.insertText(String(value));
+      await pressKey('Enter');
+    };
+    const seek = time => write('[aria-label="定位时间（毫秒）"]', time);
+    const apply = async () => {
+      const before = await state();
+      await click(id('batch-time-apply'));
+      await waitFor(sel => !document.querySelector(sel), id('batch-time-edit-panel'));
+      const after = await state();
+      assert.equal(Number(after.revision), Number(before.revision) + 1, 'one effective command = one revision');
+      assert.equal(Number(after.undo), Number(before.undo) + 1, 'one effective command = one History');
+    };
+    const save = async () => {
+      await click(id('quick-action-save'));
+      await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+      return ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    };
+    const original = await state();
+    const initialLayers = await layers();
+    await click('[data-testid="timeline-layer-track"][data-layer-id="' + sync06RootId + '"] .timeline-layer-name');
+    await click(key(1000));
+    await click(id('timeline-batch-time-toggle'));
+    assert.equal(await js(() => document.querySelectorAll('[data-testid="batch-time-action-list"] input:checked').length), 1);
+    assert.deepEqual(await state(), original, 'real selection and draft are read-only');
+    await write(id('batch-time-delta-input'), 0.25);
+    await apply();
+    assert.deepEqual(await rootTimes(), [0, 500, 1250, 1500, 2000]);
+    await click('[aria-label="撤销"]');
+    assert.deepEqual(await rootTimes(), [0, 500, 1000, 1500, 2000]);
+    await click('[aria-label="重做"]');
+    assert.deepEqual(await rootTimes(), [0, 500, 1250, 1500, 2000]);
+    await click('[aria-label="撤销"]');
+    await click(key(500));
+    const second = await pointInside(key(1500));
+    for (const type of ['mouseMove', 'mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, ...second,
+      button: 'left', clickCount: 1, modifiers: ['shift'] });
+    await waitFor(() => document.querySelectorAll('[data-testid="layer-motion-lane"] button[data-selected="true"]').length === 2);
+    await click(id('timeline-batch-time-toggle'));
+    assert.equal(await js(() => document.querySelectorAll('[data-testid="batch-time-action-list"] input:checked').length), 2);
+    await write(id('batch-time-delta-input'), 0.25);
+    await apply();
+    assert.deepEqual(await rootTimes(), [0, 750, 1000, 1750, 2000], 'noncontiguous selection leaves middle key intact');
+    console.log('SYNC-06 precise native single/multi-key selection and Undo/Redo passed');
+    await click('[aria-label="撤销"]');
+    await click(id('timeline-batch-time-toggle'));
+    await write(id('batch-time-delta-input'), 0);
+    assert.equal(await js(sel => document.querySelector(sel).disabled, id('batch-time-apply')), true);
+    await click('[aria-label="关闭批量时间编辑"]');
+    await click(id('timeline-batch-time-toggle'));
+    if (await js(() => [...document.querySelectorAll('.batch-time-selection-toolbar button')].some(button => button.textContent === '清空选择')))
+      await clickText('.batch-time-selection-toolbar button', '清空选择');
+    const points = project.shots[0].timelineEvents.filter(event => ['expression', 'flip', 'visibility'].includes(event.type));
+    for (const event of points) await click('[data-batch-candidate="' + event.id + '"] input');
+    await click(id('batch-time-mode-unify'));
+    for (const event of points) assert.deepEqual(await js(eventId => {
+      const row = document.querySelector('[data-batch-candidate="' + eventId + '"]');
+      return { disabled: row.querySelector('input').disabled, shiftOnly: row.textContent.includes('仅支持平移') };
+    }, event.id), { disabled: true, shiftOnly: true });
+    await click(id('batch-time-mode-shift'));
+    for (const event of points) await click('[data-batch-candidate="' + event.id + '"] input');
+    await write(id('batch-time-delta-input'), 0.25);
+    await apply();
+    let persisted = await save();
+    for (const event of points) assert.deepEqual(persisted.shots[0].timelineEvents.find(item => item.id === event.id),
+      { ...event, startMs: event.startMs + 250, endMs: event.endMs + 250 });
+    assert.deepEqual(await rootTimes(), [0, 500, 1000, 1500, 2000]);
+    console.log('SYNC-06 points shift-only and unselected root preservation passed');
+    await click('[aria-label="撤销"]');
+    const tail = project.shots[0].dialogues[1];
+    await click('[data-dialogue-id="' + tail.id + '"]');
+    await click(id('timeline-batch-time-toggle'));
+    await write(id('batch-time-delta-input'), 0.25);
+    await apply();
+    persisted = await save();
+    assert.equal(persisted.shots[0].dialogues[1].startMs, tail.startMs + 250);
+    const audio = project.shots[0].audioClips[1];
+    assert.deepEqual(persisted.shots[0].audioClips[1], { ...audio, startMs: audio.startMs + 250, endMs: audio.endMs + 250 });
+    const mouth = project.shots[0].timelineEvents.at(-1);
+    assert.deepEqual(persisted.shots[0].timelineEvents.find(event => event.id === mouth.id),
+      { ...mouth, startMs: mouth.startMs + 250, endMs: mouth.endMs + 250 });
+    assert.deepEqual(persisted.shots[0].dialogues[0], project.shots[0].dialogues[0], 'unselected dialogue unchanged');
+    console.log('SYNC-06 explicit dialogue / real audio / mouth move passed');
+    await click('[aria-label="撤销"]');
+    await seek(1000);
+    await click(id('timeline-batch-time-toggle'));
+    await click(id('batch-time-mode-insert-gap'));
+    const diagnostics = await js(() => ['batch-time-gap-unsupported', 'batch-time-skipped']
+      .map(name => document.querySelector('[data-testid="' + name + '"]')?.textContent ?? '').join('\n'));
+    assert.match(diagnostics, /图钉变形姿态/u);
+    assert.match(diagnostics, /骨骼|部件/u);
+    assert.match(diagnostics, /跨越|跨过|跨/u);
+    await apply();
+    persisted = await save();
+    assert.deepEqual(await rootTimes(), [0, 500, 1500, 2000, 2500]);
+    for (const layerId of [sync06Rig.layerId, sync06LockedId]) assert.deepEqual(
+      persisted.shots[0].layers.find(layer => layer.id === layerId), initialLayers.find(layer => layer.id === layerId),
+      'unsupported bone and locked data untouched');
+    assert.deepEqual(persisted.shots[0].layers.find(layer => layer.id === sync06RootId).pinWarp,
+      initialLayers.find(layer => layer.id === sync06RootId).pinWarp, 'Pin Warp poses remain at original times');
+    assert.deepEqual(persisted.shots[0].dialogues[0], project.shots[0].dialogues[0], 'crossing dialogue stays');
+    assert.equal(persisted.shots[0].dialogues[1].startMs, tail.startMs + 500);
+    await click(id('workbench-file-menu'));
+    await click(id('quick-action-close'));
+    await waitFor(() => document.querySelector('[data-testid="open-project"]'));
+    await click(id('open-project'));
+    await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
+    await click('[data-testid="timeline-layer-track"][data-layer-id="' + sync06RootId + '"] .timeline-layer-name');
+    assert.deepEqual(await rootTimes(), [0, 500, 1500, 2000, 2500]);
+    assert.equal((await state()).undo, '0');
+    const beforeFold = await state();
+    const marker = await pointInside(key(1500));
+    const scale = await js(() => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs));
+    await drag(marker.x, marker.y, marker.x + scale * 125, marker.y, async () => {
+      await js(() => document.querySelector('[aria-label="折叠时间轴"]').click());
+    });
+    await click('[aria-label="展开时间轴"]');
+    assert.deepEqual(await state(), beforeFold, 'folded root lane rejects late gesture');
+    assert.deepEqual(await rootTimes(), [0, 500, 1500, 2000, 2500]);
+    await screenshot('sync06-time.png');
+    console.log('SYNC-06: native precise single/multi-root selection, zero draft, points shift-only, dialogue/real audio/mouth linkage, Spacer subset diagnostics, Bone/locked/Pin Warp preservation, Undo/Redo and save/reopen passed');
+    return;
+  }
+  if (phase === 'sync06-linked') {
+    const id = name => '[data-testid="' + name + '"]';
+    const write = async (selector, value) => {
+      await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, selector);
+      await win.webContents.insertText(String(value));
+      await pressKey('Enter');
+    };
+    const state = async () => { const { revision, dirty, undo, redo } = await editingState(); return { revision, dirty, undo, redo }; };
+    const save = async () => {
+      await click(id('quick-action-save'));
+      await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+      return ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    };
+    await click('.workbench-resource-views button[data-activity="shots"]');
+    await click(id('resource-shot-auto-scene'));
+    await write(id('auto-scene-input'), '镜头：SYNC-06 linked\n时长：10s\n背景：无\n出场：Panda\n对白：\nPanda：第一句\nPanda：第二句\n表演：\n1｜左入场\n2｜抖动');
+    for (const ordinal of [1, 2]) {
+      const selector = id('auto-scene-audio-select-' + ordinal);
+      assert.equal(await js(sel => document.querySelector(sel)?.value, selector),
+        '50000000-0000-4000-8000-00000000154' + ordinal, 'actual planner matches numbered real WAV assets');
+    }
+    await click(id('auto-scene-confirm'));
+    await waitFor(() => !document.querySelector('[data-testid="auto-scene-panel"]'));
+    const baseline = await save();
+    const shot = baseline.shots.find(item => item.name === 'SYNC-06 linked');
+    assert(shot && shot.dialogues.length === 2, 'real auto-scene created both voiced dialogues');
+    const target = shot.dialogues[1];
+    const generated = shot.timelineEvents.filter(event => event.startMs >= target.startMs && event.type !== 'mouth-pose');
+    assert(generated.length > 0, 'real script produced linked performance');
+    const before = await state();
+    await click('[data-dialogue-id="' + target.id + '"]');
+    await click(id('timeline-batch-time-toggle'));
+    const linked = id('batch-time-linked-performance') + ' input';
+    assert.equal(await js(sel => document.querySelector(sel)?.checked, linked), false, 'performance linkage is explicit opt-in');
+    await write(id('batch-time-delta-input'), 0.25);
+    await click(linked);
+    assert.equal(await js(sel => document.querySelector(sel).checked, linked), true);
+    assert.deepEqual(await state(), before, 'linkage selection and draft do not write Project');
+    await click(id('batch-time-apply'));
+    await waitFor(() => !document.querySelector('[data-testid="batch-time-edit-panel"]'));
+    const after = await state();
+    assert.equal(Number(after.revision), Number(before.revision) + 1);
+    assert.equal(Number(after.undo), Number(before.undo) + 1);
+    const moved = (await save()).shots.find(item => item.id === shot.id);
+    assert.deepEqual(moved.dialogues[0], shot.dialogues[0], 'other dialogue unchanged');
+    assert.equal(moved.dialogues[1].startMs, target.startMs + 250);
+    for (const event of shot.timelineEvents) assert.deepEqual(moved.timelineEvents.find(item => item.id === event.id),
+      generated.some(item => item.id === event.id) || event.dialogueId === target.id
+        ? { ...event, startMs: event.startMs + 250, endMs: event.endMs + 250 } : event,
+      'only explicitly linked performance moves');
+    for (const clip of shot.audioClips) assert.deepEqual(moved.audioClips.find(item => item.id === clip.id),
+      clip.id === target.audioClipId ? { ...clip, startMs: clip.startMs + 250, endMs: clip.endMs + 250 } : clip,
+      'only selected dialogue real audio moves');
+    await click('[aria-label="撤销"]');
+    const undone = (await save()).shots.find(item => item.id === shot.id);
+    assert.deepEqual(undone, shot, 'one Undo restores generated dialogue/audio/performance');
+    await click('[aria-label="重做"]');
+    const redone = (await save()).shots.find(item => item.id === shot.id);
+    assert.deepEqual(redone, moved);
+    await screenshot('sync06-linked.png');
+    console.log('SYNC-06: actual script generation and numbered real WAV matching, default-off explicit performance linkage, unrelated preservation, one History, Undo/Redo and disk save passed');
+    return;
+  }
   if (phase === 'sync05-deform') {
     const id = name => '[data-testid="' + name + '"]';
     const bone = id('character-bone');
@@ -3053,6 +3308,10 @@ async function run() {
 
 run().then(() => app.exit(0)).catch(async error => {
   console.error(error);
+  if (sync06 && win && !win.isDestroyed()) {
+    await screenshot('sync06-failure.png').catch(() => {});
+    console.error('SYNC-06 failure context:', await js(() => document.body.innerText.slice(-3500)).catch(() => null));
+  }
   if (phase.startsWith('sync05-') && win && !win.isDestroyed()) {
     console.error('SYNC-05 failure context:', await js(() => ({
       buttons: [...document.querySelectorAll('[data-testid="character-bone"] button')].map(button => [button.textContent, button.disabled]),
