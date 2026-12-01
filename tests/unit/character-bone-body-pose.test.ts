@@ -232,3 +232,30 @@ describe('Bone body-pose library (#1536)', () => {
     expect(poseOf(saved, rig.characterId, poseId).bones).toHaveLength(1);
   });
 });
+
+describe('bone-only pose scope (#1539 R08)', () => {
+  it('applies an explicit Bone scope with an explicitly empty Part scope', () => {
+    const rig = poseRig();
+    const saved = saveCharacterBodyPose(rig.project, {
+      shotId: IDS.shot, layerId: rig.layerId, timeMs: 500,
+    }, '抬手', [], { boneIds: [UPPER_L] });
+    const poseId = adaptive(saved, rig.characterId).bodyPoses!.at(-1)!.id;
+    const plan = planCharacterBodyPose(saved, {
+      shotId: IDS.shot, layerId: rig.otherLayerId, timeMs: 625,
+    }, poseId, { partIds: [], boneIds: [UPPER_L] });
+    expect(plan.missingBoneIds).toEqual([]);
+    expect(boneRotation(plan.project, rig.otherLayerId, UPPER_L, 625)).toBeCloseTo(40, 3);
+    expect(boneRotation(plan.project, rig.otherLayerId, UPPER_R, 625)).toBeCloseTo(0, 3);
+    // An explicit Part scope that is empty never widens to the whole body: no
+    // Part channel is written at that frame.
+    const layer = plan.project.shots[0]!.layers.find((entry) => entry.id === rig.otherLayerId)!;
+    const partKeys = (layer.animationClip?.version === 1 ? layer.animationClip.tracks : [])
+      .filter((track) => track.target.kind === 'character-part')
+      .flatMap((track) => track.keys.map((key) => key.timeMs));
+    expect(partKeys).not.toContain(625);
+    // Two empty scopes have no target at all and are refused.
+    expect(() => planCharacterBodyPose(saved, {
+      shotId: IDS.shot, layerId: rig.otherLayerId, timeMs: 625,
+    }, poseId, { partIds: [], boneIds: [] })).toThrow(/部件或骨骼/);
+  });
+});

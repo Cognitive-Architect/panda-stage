@@ -382,15 +382,21 @@ export function planCharacterBodyPose(
   const pose = options?.mirror ? mirrorCharacterBodyPose(character, stored) : stored;
   // #1528 R07: an explicitly empty Part scope is not "all Parts". Silently
   // widening it would write a full-body pose the author never asked to apply.
-  if (options?.partIds && options.partIds.length === 0) {
-    throw new Error('请先选择要应用的部件。');
+  const partScopeGiven = options?.partIds !== undefined;
+  const boneScopeGiven = options?.boneIds !== undefined;
+  const emptyPartScope = partScopeGiven && (options?.partIds?.length ?? 0) === 0;
+  const emptyBoneScope = boneScopeGiven && (options?.boneIds?.length ?? 0) === 0;
+  // #1539 R08: a valid pure-Bone scope may be combined with an empty Part scope
+  // — that is "apply only these Bones", not "apply the whole body". Only a scope
+  // request with no target at all is refused.
+  if (emptyPartScope && (emptyBoneScope || !boneScopeGiven)) {
+    throw new Error(boneScopeGiven ? '请先选择要应用的部件或骨骼。' : '请先选择要应用的部件。');
   }
-  const scope = options?.partIds ? new Set(options.partIds) : undefined;
-  // #1536 the same rule for Bones: an empty Bone scope is a real empty scope.
-  if (options?.boneIds && options.boneIds.length === 0) {
+  if (emptyBoneScope && !partScopeGiven) {
     throw new Error('请先选择要应用的骨骼。');
   }
-  const boneScope = options?.boneIds ? new Set(options.boneIds) : undefined;
+  const scope = partScopeGiven ? new Set(options!.partIds) : undefined;
+  const boneScope = boneScopeGiven ? new Set(options!.boneIds) : undefined;
   const missingPartIds: string[] = [];
   const actionPartIds: string[] = [];
   const missingBoneIds: string[] = [];
