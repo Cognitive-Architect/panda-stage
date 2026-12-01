@@ -28,6 +28,7 @@ export function currentPinWarpEditOwnership(): PinWarpEditOwnership {
     .getSnapshot()
     ?.project.shots.find((candidate) => candidate.id === shotId);
   return {
+    projectInstanceId: editorProjectStore.getProjectInstanceId(),
     shotId,
     layerId: selectionStore.getSelectedLayerId(),
     timeMs: shot
@@ -36,7 +37,7 @@ export function currentPinWarpEditOwnership(): PinWarpEditOwnership {
           shot.durationMs,
         )
       : null,
-    eligible: true,
+    eligible: selectionStore.isPinWarpEditActive(),
   };
 }
 

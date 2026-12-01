@@ -589,7 +589,7 @@ async function run() {
     });
     await pinPoint();
     assert.equal(await js(() => document.querySelector('[data-testid="project-canvas-stage"]').dataset.transformerVisible), 'false');
-    for (const cancellation of ['escape', 'hide', 'play']) {
+    for (const cancellation of ['escape', 'hide', 'play', ...(process.env.PANDA_R01_PIN_WARP_BASELINE === '1' ? [] : ['exit'])]) {
       const before = await state();
       const point = await pinPoint();
       await drag(point.x, point.y, point.x + 18, point.y + 14, async () => {
@@ -599,6 +599,12 @@ async function run() {
           await js(() => document.querySelector('[aria-label="折叠属性检查器"]').click());
         }
         if (cancellation === 'play') await js(sel => document.querySelector(sel).click(), id('quick-action-play'));
+        if (cancellation === 'exit') {
+          // A held native canvas drag owns mouse capture, just as in the fold
+          // case above. Invoke the real Inspector command before late release.
+          await js(sel => [...document.querySelectorAll(sel)].find(button => button.textContent.trim() === '退出控制点编辑').click(), warp + ' button');
+          await waitFor(sel => [...document.querySelectorAll(sel)].some(button => button.textContent.trim() === '编辑控制点'), warp + ' button');
+        }
       });
       if (cancellation === 'hide') await click('[aria-label="展开属性检查器"]');
       if (cancellation === 'play') {
@@ -606,10 +612,72 @@ async function run() {
         await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', id('quick-action-play'));
       }
       assert.deepEqual(await state(), before, cancellation + ' cancels Pin Warp');
+      if (cancellation === 'exit') {
+        assert.equal(await js(() => window.Konva.stages.flatMap(stage => stage.find('.pin-warp-pin')).length), 0);
+        await clickText(warp + ' button', '编辑控制点');
+        await pinPoint();
+        assert.deepEqual(await state(), before, 'tool restore does not revive drag');
+      }
     }
     await seek(0);
     const first = await pinPoint();
     await transact(() => drag(first.x, first.y, first.x + 18, first.y + 14));
+    if (process.env.PANDA_R01_PIN_WARP_BASELINE === '1') {
+      const observed = await js(() => {
+        const stage = window.Konva.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+        return {
+          pins: stage.find('.pin-warp-pin').length,
+          transformer: document.querySelector('[data-testid="project-canvas-stage"]').dataset.transformerVisible,
+          anchors: stage.find('Transformer').filter(node => node.isVisible()).flatMap(node => node.find('._anchor').filter(anchor => anchor.isVisible())).length,
+          toolbar: Boolean(document.querySelector('[data-testid="canvas-object-toolbar"]')),
+          actions: [...document.querySelectorAll('[data-testid="layer-pin-warp"] button')].map(node => node.textContent.trim()),
+        };
+      });
+      assert(observed.pins > 0);
+      assert.equal(observed.transformer, 'false');
+      assert.equal(observed.anchors, 0);
+      assert.equal(observed.toolbar, false);
+      assert(!observed.actions.some(text => /退出|编辑控制点/u.test(text)));
+      console.log('ISSUE1540 baseline: native deformed bitmap cannot return to object handles with Inspector visible:', JSON.stringify(observed));
+      return;
+    }
+    const bitmapData = () => js(layerId => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson).find(layer => layer.id === layerId), sync05Rig.bitmapLayerId);
+    const pixels = () => js(layerId => {
+      const stage = window.Konva.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+      return stage.findOne('#canvas-layer-' + layerId).findOne('.selectable-layer-effects').toDataURL();
+    }, sync05Rig.bitmapLayerId);
+    const deformed = await bitmapData();
+    const painted = await pixels();
+    const beforeToggle = await state();
+    await clickText(warp + ' button', '退出控制点编辑');
+    assert.deepEqual(await state(), beforeToggle, 'exit tool is zero-write');
+    assert.deepEqual(await bitmapData(), deformed, 'exit keeps all persisted deformation');
+    assert.equal(await pixels(), painted, 'exit keeps the deformed pixels, not the original image');
+    assert.equal(await js(() => window.Konva.stages.flatMap(stage => stage.find('.pin-warp-pin')).length), 0);
+    await waitFor(layerId => document.querySelector('[data-testid="canvas-object-toolbar"]')?.dataset.layerId === layerId, sync05Rig.bitmapLayerId);
+    const anchor = await waitFor(() => {
+      const stage = window.Konva.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+      const anchor = stage.find('Transformer').find(node => node.isVisible())?.findOne('.bottom-right');
+      if (!anchor?.isVisible()) return false;
+      const point = anchor.getAbsolutePosition();
+      if (stage.getIntersection(point) !== anchor) return false;
+      const bounds = stage.content.getBoundingClientRect();
+      return { x: bounds.left + point.x * bounds.width / stage.width(), y: bounds.top + point.y * bounds.height / stage.height() };
+    });
+    await transact(() => drag(anchor.x, anchor.y, anchor.x + 24, anchor.y + 18));
+    const scaled = await bitmapData();
+    assert.notEqual(scaled.scaleX, deformed.scaleX, 'real Transformer scales the entire bitmap');
+    assert.deepEqual(scaled.pinWarp, deformed.pinWarp, 'object transform preserves rest pins and poses');
+    await click('[aria-label="撤销"]');
+    assert.deepEqual(await bitmapData(), deformed);
+    await click('[aria-label="重做"]');
+    assert.deepEqual(await bitmapData(), scaled);
+    const beforeReenter = await state();
+    await clickText(warp + ' button', '编辑控制点');
+    await pinPoint();
+    assert.deepEqual(await state(), beforeReenter, 'reenter tool is zero-write');
+    assert.deepEqual(await bitmapData(), scaled);
+    assert.equal(await js(() => document.querySelector('[data-testid="project-canvas-stage"]').dataset.transformerVisible), 'false');
     await seek(1000);
     const second = await pinPoint();
     await transact(() => drag(second.x, second.y, second.x - 30, second.y + 20));
@@ -623,6 +691,7 @@ async function run() {
     const skin = sync05Fixture('tests/helpers/vectorSkinFixtures.ts').evaluateVectorSkinVisual(persisted, sync05Rig, 0);
     assert.equal(skin.part.vectorSkin.deformed, true);
     const bitmap = persisted.shots[0].layers.find(layer => layer.id === sync05Rig.bitmapLayerId);
+    assert.equal(bitmap.scaleX, scaled.scaleX);
     assert.deepEqual(bitmap.pinWarp.poses.map(pose => pose.timeMs), [0, 1000]);
     const evaluated = time => evaluateShotAtTime(persisted.shots[0], time, persisted).layers.find(layer => layer.id === bitmap.id).pinWarp;
     const middle = evaluated(500);
@@ -637,8 +706,12 @@ async function run() {
     await visibleTab('属性检查器');
     await click(warp + ' > summary');
     assert.match(await js(sel => document.querySelector(sel)?.textContent, id('layer-pin-warp-pose')), /2 个姿态/u);
+    assert.equal(await js(() => window.Konva.stages.flatMap(stage => stage.find('.pin-warp-pin')).length), 0, 'reopen starts in object mode');
+    await clickText(warp + ' button', '编辑控制点');
+    await pinPoint();
+    assert.deepEqual((await bitmapData()).pinWarp, bitmap.pinWarp);
     assert.equal((await state()).undo, '0');
-    console.log('SYNC-05 C: actual vector skin and FK deformation, native Pin Warp hit/drag under blur/glow, exclusive tools, Esc/hide/play cancellation, two poses/midpoint, Undo/Redo, and save/reopen passed');
+    console.log('SYNC-05 C / #1540 A: vector skin/FK, native Pin Warp under blur/glow, Esc/hide/play/exit cancellation, zero-write tool switch with identical deformation pixels, real Transformer scale, reenter/continue, two poses/midpoint, Undo/Redo and save/reopen passed');
     return;
   }
   if (phase === 'sync05-actions') {

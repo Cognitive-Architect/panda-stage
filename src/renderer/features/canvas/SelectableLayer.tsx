@@ -76,6 +76,7 @@ export interface SelectableLayerPinWarp {
 }
 
 export interface SelectableLayerPinWarpEditing {
+  readonly projectInstanceId?: number | null;
   readonly enabled: boolean;
   readonly pinRadius: number;
   /** Shot/time ownership a pin drag is bound to (#1479 G2). */

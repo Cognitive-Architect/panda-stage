@@ -32,6 +32,7 @@ export interface PinWarpEditorDraft {
  * while the live editing ownership still matches it.
  */
 export interface PinWarpEditSessionDescriptor {
+  readonly projectInstanceId?: number | null;
   readonly sessionId: number;
   readonly shotId: string;
   readonly layerId: string;
@@ -43,6 +44,7 @@ export interface PinWarpEditSessionDescriptor {
  * comparison keeps "same visual pose, different frame" from reusing a session.
  */
 export interface PinWarpEditOwnership {
+  readonly projectInstanceId?: number | null;
   readonly shotId: string | null;
   readonly layerId: string | null;
   /** Frame-normalised authoring time (`resolvePinWarpAuthoringTimeMs`). */
@@ -86,6 +88,7 @@ export function createPinWarpEditSession(
     return null;
   }
   return {
+    ...(ownership.projectInstanceId !== undefined ? { projectInstanceId: ownership.projectInstanceId } : {}),
     sessionId,
     shotId: ownership.shotId,
     layerId: ownership.layerId,
@@ -104,6 +107,7 @@ export function isPinWarpEditSessionCurrent(
 ): boolean {
   if (!session || !ownership || !ownership.eligible) return false;
   return (
+    session.projectInstanceId === ownership.projectInstanceId &&
     session.shotId === ownership.shotId &&
     session.layerId === ownership.layerId &&
     session.timeMs === ownership.timeMs

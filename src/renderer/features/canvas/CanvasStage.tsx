@@ -496,6 +496,7 @@ export function CanvasStage({
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const [motionError, setMotionError] = useState('');
@@ -2267,9 +2268,15 @@ export function CanvasStage({
   });
   // The generic Transformer sits above content. Its edge/corner anchors would
   // otherwise cover the bitmap's six Pin Warp handles at those same positions.
-  const pinWarpToolActive = Boolean(!playbackActive && !rigToolsSuspended &&
-    selectedStageLayer?.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
+  const pinWarpToolActive = Boolean(pinWarpEditActive && !playbackActive && !rigToolsSuspended &&
+    selectedStageLayer?.layer.source.kind === 'asset' && selectedStageLayer.render.visible &&
+    !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer) &&
+    imageForStageLayer(selectedStageLayer) &&
+    resolvePinWarpMesh(selectedStageLayer.evaluated, selectedStageLayer.visual, { isBackground: false }) &&
+    selectedStageLayer.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
     !displayCamera && !cameraTool && !pickingParent && !armAssembly && !selectedBoneId &&
+    !activeCurveMotion && !activeEffects && !activeDepthPreview && !activeCameraCurveDraft && !activeCurveDraft &&
+    !positionAuthoringSession && !flaGraphicEditActive &&
     !activeScenePreview && !activeLayoutPreview);
   const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
   const selectionGeometryTarget = !pinWarpToolActive && !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
@@ -2277,7 +2284,7 @@ export function CanvasStage({
     !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
-  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
+  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, pinWarpToolActive, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
   const selectionGeometry = useCanvasSelectionGeometry(selectionGeometryTarget,
     selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
   // #1490: direct Bone posing is an editor-only overlay; it never enters the
@@ -2674,19 +2681,10 @@ export function CanvasStage({
                               }
                             : null;
                         const pinWarpEditing: SelectableLayerPinWarpEditing | null =
-                          pinWarp && selectedLayerId === layer.id &&
-                          !displayCamera && !cameraTool && !pickingParent &&
+                          pinWarp && pinWarpToolActive && selectedLayerId === layer.id &&
                           shot && pinWarpEditingTimeMs !== null
                             ? {
-                                enabled:
-                                  !playbackActive &&
-                                  !rigToolsSuspended &&
-                                  !activeLayoutPreview &&
-                                  !selectedBoneId &&
-                                  !layer.locked &&
-                                  !activeScenePreview &&
-                                  !render.isBackground &&
-                                  !armAssembly,
+                                enabled: true,
                                 pinRadius: Math.max(
                                   6,
                                   Math.min(
@@ -2700,6 +2698,7 @@ export function CanvasStage({
                                   ),
                                 ),
                                 shotId: shot.id,
+                                projectInstanceId,
                                 timeMs: pinWarpEditingTimeMs,
                                 // One owned gesture = at most one write: the
                                 // session descriptor captured at drag start must
@@ -2784,7 +2783,7 @@ export function CanvasStage({
                             gestureContext={gestureContext}
                             viewportScale={transform.scale}
                             selectedCharacterNodeId={selectedLayerId === layer.id ? selectedCharacterNodeId : null}
-                            directEditingEnabled={!armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
+                            directEditingEnabled={!(pinWarpToolActive && selectedLayerId === layer.id) && !armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
                             inheritedSpace={Boolean(stageLayer.evaluated.parentSpace)}
                             image={image}
                             images={currentReadyImages}

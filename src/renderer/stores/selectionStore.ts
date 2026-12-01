@@ -38,6 +38,18 @@ export class LayerSelectionStore {
   private selectedBoneId: string | null = null;
   readonly getSelectedCharacterNodeId = (): CharacterNodeId | null => this.selectedCharacterNodeId;
   readonly getSelectedBoneId = (): string | null => this.selectedBoneId;
+  /** Direct bitmap-pin tool, scoped to the existing selection/session only. */
+  private pinWarpEditActive = false;
+  readonly isPinWarpEditActive = (): boolean => this.pinWarpEditActive;
+  readonly setPinWarpEditActive = (active: boolean): void => {
+    const shot = this.currentShotValue();
+    const layer = shot?.layers.find(({ id }) => id === this.selectedLayerId);
+    const next = active && Boolean(layer?.source.kind === 'asset' && layer.pinWarp &&
+      layer.id !== shot?.backgroundLayerId && !layer.locked && layer.visible);
+    if (next === this.pinWarpEditActive) return;
+    this.pinWarpEditActive = next;
+    for (const listener of this.listeners) listener();
+  };
   readonly selectCharacterNode = (nodeId: CharacterNodeId | null): void => {
     if (nodeId && !this.characterNodeExists(nodeId)) throw new Error('找不到当前角色部件。');
     if (nodeId === this.selectedCharacterNodeId && this.selectedBoneId === null) return;
@@ -314,6 +326,7 @@ export class LayerSelectionStore {
       this.selectedCharacterActionId = null;
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
       this.selectedBoneId = null;
+      this.pinWarpEditActive = false;
       this.selectedContext = context;
       this.structuredEditScope = null;
       this.selectedStructuredNodePath = null;
@@ -334,6 +347,9 @@ export class LayerSelectionStore {
       event.type === 'character-action' && event.id === this.selectedCharacterActionId && event.layerId === this.selectedLayerId)) {
       this.selectCharacterAction(null);
     }
+    // Removing/replacing the deformation leaves the tool, not a latent mode
+    // that could unexpectedly hide object handles after a later bind/Undo.
+    if (this.pinWarpEditActive) this.setPinWarpEditActive(true);
   }
 
   private setSelectedLayerId(
@@ -345,6 +361,7 @@ export class LayerSelectionStore {
     this.selectedCharacterActionId = null;
     this.selectedCharacterNodeId = layerId && this.characterNodeExists('root') ? 'root' : null;
     this.selectedBoneId = null;
+    this.pinWarpEditActive = false;
     this.selectedContext = context;
     this.structuredEditScope = null;
     this.selectedStructuredNodePath = null;
