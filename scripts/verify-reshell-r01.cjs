@@ -1,5 +1,5 @@
 // Run against pnpm build output. Use the same profile for layout, restore, and corrupt in that order.
-// Focused regressions use dialogue-drop, curve-visibility, tools-visibility, modal-draft, and inspector-focus.
+// Focused regressions use dialogue-drop, curve-visibility, tools-visibility, modal-draft, inspector-focus, sync03-lifecycle, and sync04-native.
 /* global document, window */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,14 +18,14 @@ fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
 process.env.VITE_DEV_SERVER_URL = '';
-const { addShotCameraOverride, LayerMotionService, LayerService, migrateProject, prepareShotCamera, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
+const { addShotCameraOverride, buildCoverageMaskClips, buildEditorStageRenderModel, evaluateFlaGraphicVisual, evaluateShotAtTime, LayerMotionService, LayerService, migrateProject, prepareShotCamera, ProjectSchema, ShotService, setShotCameraMode, setShotCameraKey, upsertCharacterActionEvent } = require(path.join(root, 'dist-electron/domain/index.js'));
 const example = migrateProject(require(path.join(root, 'demo-project/project-v1.example.json')));
-const regression = ['r05-joint', 'r05-followup', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'modal-draft', 'inspector-focus'].includes(phase);
+const regression = ['r05-joint', 'r05-followup', 'r05-viewport', 'r04-curve', 'r04-inspector', 'r04-camera-selection', 'r04-numeric', 'r03-toolbar-regression', 'r03-object-toolbar', 'r03-selection', 'r03-viewport', 'r02-regression', 'commands', 'dialogue-drop', 'curve-visibility', 'tools-visibility', 'modal-draft', 'inspector-focus', 'sync03-lifecycle', 'sync04-native'].includes(phase);
 const pandaLayerId = '60000000-0000-4000-8000-000000000002';
 const pendingId = '80000000-0000-4000-8000-000000000002';
 let project = ProjectSchema.parse({
   ...example,
-  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection', 'r05-viewport', 'r05-followup'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
+  shots: regression && !['commands', 'r02-regression', 'r03-viewport', 'r03-selection', 'r04-numeric', 'r04-inspector', 'r04-camera-selection', 'r05-viewport', 'r05-followup', 'sync04-native'].includes(phase) ? example.shots.map((shot, i) => i === 0 ? {
     ...shot,
     layers: [...shot.layers, { ...shot.layers.find(layer => layer.id === pandaLayerId), id: '60000000-0000-4000-8000-000000000003', name: 'Parent candidate', zIndex: 2 }],
     dialogues: [...shot.dialogues, { ...shot.dialogues[0], id: pendingId, startMs: 0, endMs: 0, audioClipId: undefined, text: 'R01 pending subtitle' }],
@@ -131,6 +131,80 @@ if (phase === 'r02-regression') {
       mimeType: 'image/png', ...image.getSize(), usage: index === 9 ? 'effect' : 'prop', keywords: [], sha256: createHash('sha256').update(bytes).digest('hex') };
   });
   project = ProjectSchema.parse({ ...project, assets: [...project.assets, ...assets] });
+}
+
+let syncGraphicLayerId;
+const syncGraphicId = '91000000-0000-4000-8000-000000001537';
+if (phase === 'sync04-native') {
+  const durationMs = 1000 / 24;
+  const frameSize = { width: 360, height: 240 };
+  const origin = { x: 0, y: 0 };
+  const matrix = (tx, ty) => ({ a: 1, b: 0, c: 0, d: 1, tx, ty });
+  const images = project.assets.filter(asset => asset.kind === 'image');
+  const bitmap = (id, asset, x) => ({
+    id, authored: 'native', type: 'bitmap', localTransform: { ...matrix(x, 55), c: 0.2 },
+    drawOrder: 0, bitmapRef: id + '.png', assetId: asset.id,
+  });
+  const shape = {
+    id: 'stable-shape', authored: 'native', type: 'opaque', opaqueKind: 'shape',
+    localTransform: matrix(40, 30), drawOrder: 1, fallbackScope: 'subtree',
+    fallbackViewBox: { ...origin, ...frameSize },
+  };
+  const region = (width, height) => ({
+    baseViewBox: { ...origin, ...frameSize },
+    regions: [{
+      regionRef: 'native-face',
+      fill: { kind: 'solid', color: '#4477cc', opacity: 1, fillRule: 'nonzero' },
+      bounds: { ...origin, width, height },
+      contours: [{ closed: true, commands: [
+        { type: 'M', x: 0, y: 0 }, { type: 'L', x: width, y: 0 },
+        { type: 'L', x: width, y: height }, { type: 'L', x: 0, y: height }, { type: 'Z' },
+      ] }],
+      strokes: [],
+    }],
+    excludedRegionRefs: [],
+    extractedRegions: [],
+  });
+  const nodeId = (name, ordinal) => ordinal === 0 ? name + '-zero' : name;
+  const frame = ordinal => ({
+    ordinal,
+    layers: [
+      { name: 'Target layer', nodes: [bitmap(nodeId('stable-media', ordinal), images[1], 10), { ...shape, id: nodeId(shape.id, ordinal) }] },
+      { name: 'Source layer', nodes: [bitmap(nodeId('replacement-media', ordinal), images[2], 100)] },
+    ],
+  });
+  project = ProjectSchema.parse({
+    ...project,
+    animations: [...project.animations, {
+      id: syncGraphicId, name: 'SYNC-04 Native', kind: 'fla-graphic', durationMs: 3 * durationMs,
+      source: {
+        origin: 'native', targetKind: 'graphic-symbol', targetName: 'SYNC-04 Native',
+        startFrameIndex: 0, endFrameIndex: 2, sourceFps: 24, canvas: frameSize, anchor: origin,
+        documentCanvas: { width: 1920, height: 1080 },
+      },
+      frames: [0, 1, 2].map(ordinal => ({
+        ordinal, sourceFrameIndex: ordinal, sourceViewport: { ...origin, ...frameSize },
+        offset: origin, startMs: ordinal * durationMs, durationMs, createdBySequenceImport: false,
+      })),
+      structure: {
+        version: 1,
+        frames: [frame(0), frame(1), { ordinal: 2, layers: [], holdFromOrdinal: 1 }],
+        nodeIdentityAliases: {
+          'frame:0': { 'stable-shape-zero': 'native-shape', 'stable-media-zero': 'native-media' },
+          'frame:1': { 'stable-shape': 'native-shape', 'stable-media': 'native-media' },
+        },
+      },
+      flaGraphicSharedShapeOverrides: {
+        0: { '["stable-shape-zero"]': region(100, 80) },
+        1: { '["stable-shape"]': region(160, 100) },
+      },
+    }],
+  });
+  const placed = new LayerService().createFromAnimation(project, project.shots[0].id, {
+    animationId: syncGraphicId, position: { x: 700, y: 420 }, startTimeMs: 0,
+  });
+  project = placed.project;
+  syncGraphicLayerId = placed.layer.id;
 }
 fs.writeFileSync(path.join(projectRoot, 'project.json'), JSON.stringify(project));
 fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
@@ -343,7 +417,9 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
-  if (phase === 'dialogue-drop') win.webContents.setBackgroundThrottling(false);
+  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native'].includes(phase)) {
+    win.webContents.setBackgroundThrottling(false);
+  }
   if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
     if (details.level === 'error') console.error(details.message);
   });
@@ -1973,6 +2049,310 @@ async function run() {
     await visibleTab('缓动曲线');
     assert.equal(await stageX(), laterFormal, 'a hidden draft invalidated by a project revision cannot resume');
     console.log('curve draft pauses on tab switch, fold and close, resumes through reset, and only Apply commits');
+    return;
+  }
+
+
+  if (phase === 'sync04-native') {
+    const id = name => '[data-testid="' + name + '"]';
+    const layerRow = layerId => id('layer-list-row-' + layerId) + ' > button';
+    const nativeRow = name => id('fla-structure-inspector') + ' [role="treeitem"][aria-label="' + name + '"]';
+    const stableMedia = nativeRow('stable-media.png');
+    const exposureControls = id('fla-internal-exposure-controls');
+    const state = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const transact = async action => {
+      const before = await state();
+      await action();
+      const after = await state();
+      const expected = Number(before.revision) + 1;
+      if (Number(after.revision) !== expected) {
+        const detail = await js(() => ({
+          state: document.querySelector('[data-testid="fla-internal-timecode"]')?.textContent,
+          key: document.querySelector('[data-testid="fla-internal-add-key"]')?.outerHTML,
+          alerts: [...document.querySelectorAll('[role=alert], [data-testid="fla-internal-timeline-status"]')].map(node => node.textContent),
+        }));
+        assert.fail('Expected one revision from ' + before.revision + ' to ' + expected + ', got ' + after.revision + ': ' + JSON.stringify(detail));
+      }
+      assert.equal(Number(after.undo), Number(before.undo) + 1);
+    };
+    const activate = async selector => {
+      assert(await js(sel => {
+        const button = document.querySelector(sel);
+        if (!button || button.disabled || !button.getClientRects().length) return false;
+        button.click();
+        return true;
+      }, selector), 'Unavailable control: ' + selector);
+    };
+    const select = (selector, value) => js((sel, next) => {
+      const el = document.querySelector(sel);
+      el.value = next;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, selector, value);
+    const editField = async (selector, value) => {
+      const result = await js((sel, next) => {
+        const input = document.querySelector(sel);
+        if (!input?.form) return { missing: sel, selected: document.querySelector('[role=treeitem][aria-selected=true]')?.textContent };
+        input.value = next;
+        input.form.requestSubmit();
+        return null;
+      }, selector, value);
+      assert.equal(result, null, JSON.stringify(result));
+    };
+    const exposure = () => js(sel => {
+      const element = document.querySelector(sel);
+      return element && [element.dataset.selectedExposureOrdinal, element.dataset.authoredFrameOrdinal];
+    }, exposureControls);
+    const selection = () => js(() => ({
+      label: document.querySelector('[data-testid="fla-structure-inspector"] [role="treeitem"][aria-selected="true"]')?.getAttribute('aria-label'),
+      time: document.querySelector('[data-testid="fla-internal-timecode"]')?.textContent,
+      skew: document.querySelector('[data-testid="fla-child-transform"] [name="skew"]')?.value,
+    }));
+    const nonwriting = await state();
+    await click(layerRow(syncGraphicLayerId));
+    await visibleTab('属性检查器');
+    await click(id('native-enter-shared-edit'));
+    await select(id('fla-internal-exposure-frame'), '2');
+    assert.deepEqual(await exposure(), ['2', '1'], 'held exposure resolves to its nonzero author frame');
+    await click(stableMedia);
+    await click(id('native-content-replace'));
+    await click(id('native-content-picker-cancel'));
+    assert.deepEqual(await state(), nonwriting);
+
+    await click(id('native-content-replace'));
+    assert.match(await js(sel => document.querySelector(sel)?.textContent, id('native-content-picker-target')), /作者帧 2/u);
+    await click(id('native-source-frame-1'));
+    await click(id('native-source-node') + '[title$="Panda happy"]');
+    await transact(() => click(id('native-content-picker-confirm')));
+    await click(id('native-content-add'));
+    await click(id('native-source-frame-1'));
+    await click(id('native-source-node') + '[title$="Panda happy"]');
+    await transact(() => click(id('native-content-picker-confirm')));
+    await click(id('fla-structure-inspector') + ' [role="treeitem"][aria-label="Panda happy"]');
+    const selectedReplacement = await selection();
+    assert(selectedReplacement.label, JSON.stringify(selectedReplacement));
+    const skew = id('fla-child-transform') + ' input[name="skew"]';
+    await transact(() => editField(skew, '18'));
+    const scrub = id('fla-internal-time-scrubber');
+    await click(scrub);
+    await pressKey('Home');
+    await pressKey('Right');
+    await transact(() => activate(id('fla-internal-add-key')));
+    const kept = await selection();
+    assert(kept.label);
+    assert.notEqual(kept.time, '00:00.000');
+    assert.equal(kept.skew, '18');
+    const beforePlayback = await state();
+    const play = id('quick-action-play');
+    await js((playSelector, timelineSelector, fieldSelector) => {
+      const button = document.querySelector(playSelector);
+      const observed = {};
+      window.sync04Playback = observed;
+      const observer = new window.MutationObserver(() => {
+        const status = button.dataset.playbackStatus;
+        const field = document.querySelector(fieldSelector);
+        observed[status] = !document.querySelector(timelineSelector) && (!field || Boolean(field.closest('[inert]')));
+        if (status === 'playing') observer.disconnect();
+      });
+      observer.observe(button, { attributes: true, attributeFilter: ['data-playback-status'] });
+    }, play, exposureControls, skew);
+    await click(play);
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'playing', play);
+    assert.deepEqual(await js(() => window.sync04Playback), { preparing: true, playing: true });
+    assert.equal(await exposure(), null);
+    assert.equal(await js(sel => {
+      const input = document.querySelector(sel);
+      if (!input) return true;
+      input.focus();
+      return Boolean(input.closest('[inert]')) && document.activeElement !== input;
+    }, skew), true);
+    await click(play);
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', play);
+    await waitFor(sel => document.querySelector(sel), exposureControls);
+    assert.deepEqual(await exposure(), ['2', '1']);
+    assert.deepEqual(await selection(), kept);
+    assert.deepEqual(await state(), beforePlayback);
+    await transact(() => editField(skew, '26'));
+    await click('[aria-label="撤销"]');
+    assert.equal((await selection()).skew, '18');
+    await click('[aria-label="重做"]');
+    assert.equal((await selection()).skew, '26');
+
+    await select(id('fla-internal-exposure-frame'), '0');
+    await click(nativeRow('形状'));
+    const shapeRegion = id('fla-shape-region-fill-color');
+    if (!(await js(sel => Boolean(document.querySelector(sel)), shapeRegion))) {
+      await click(nativeRow('形状') + ' [aria-label="展开形状"]');
+      await click(id('fla-structure-inspector') + ' [role="treeitem"][aria-label^="区域"]');
+    }
+    await click(scrub);
+    await pressKey('Home');
+    await transact(() => click(id('fla-shape-tween-create')));
+    await click(id('fla-shape-tween-hint-add'));
+    await transact(() => click(id('fla-shape-tween-hint-confirm')));
+    assert.match(await js(sel => document.querySelector(sel)?.textContent, id('fla-shape-tween-hint-count')), /1/u);
+
+    const maskControl = id('layer-coverage-mask');
+    await activate(maskControl + ' summary');
+    await transact(() => activate(maskControl + ' button'));
+    const pandaName = project.shots[0].layers.find(layer => layer.id === pandaLayerId).name;
+    await transact(() => activate(maskControl + ' [aria-label="被遮罩图层 ' + pandaName + '"]'));
+    const readMaskProjection = () => js(() => {
+      const stage = document.querySelector('[data-testid="project-canvas-stage"]');
+      return {
+        at: Number(stage.dataset.currentTimeMs),
+        targets: JSON.parse(stage.dataset.coverageMaskTargetJson),
+        unresolved: JSON.parse(stage.dataset.coverageMaskUnresolvedLayerIds),
+      };
+    });
+    const previewMask = await readMaskProjection();
+    assert.deepEqual(previewMask.unresolved, []);
+    assert.deepEqual(previewMask.targets, [{ targetLayerId: pandaLayerId, maskLayerId: syncGraphicLayerId }]);
+
+    await click(id('quick-action-save'));
+    await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+    const savedProject = ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    const savedGraphic = savedProject.animations.find(animation => animation.id === syncGraphicId);
+    const priorGraphic = project.animations.find(animation => animation.id === syncGraphicId);
+    const replaced = savedGraphic.structure.frames[1].layers[0].nodes[0];
+    assert.equal(replaced.id, 'stable-media');
+    assert.equal(replaced.assetId, priorGraphic.structure.frames[1].layers[1].nodes[0].assetId);
+    assert.equal(savedGraphic.structure.frames[1].layers[0].nodes.length, 3);
+    assert.deepEqual(savedGraphic.structure.frames[1].layers[1], priorGraphic.structure.frames[1].layers[1]);
+    assert.deepEqual(savedGraphic.structure.frames[0], priorGraphic.structure.frames[0]);
+    assert.deepEqual(savedGraphic.structure.frames[2], priorGraphic.structure.frames[2]);
+    assert.equal(savedGraphic.structure.shapeTweenTracks.length, 1);
+    assert.equal(savedGraphic.structure.shapeTweenTracks[0].hints.length, 1);
+
+    const savedShot = savedProject.shots[0];
+    const formal = evaluateShotAtTime(savedShot, previewMask.at, savedProject);
+    const model = buildEditorStageRenderModel(savedProject, savedShot, formal);
+    const renderedClip = buildCoverageMaskClips(model, undefined).clips.get(pandaLayerId);
+    assert.equal(renderedClip?.maskLayerId, syncGraphicLayerId);
+    assert(renderedClip.paths.length > 0);
+    const formalTarget = formal.layers.find(layer => layer.id === pandaLayerId);
+    assert.deepEqual(formalTarget.coverageMask, { role: 'masked-target', maskLayerId: previewMask.targets[0].maskLayerId });
+    const visualAt = timeMs => evaluateFlaGraphicVisual({
+      definition: savedGraphic, frameOrdinal: 0, mode: 'definition', internalTimeMs: timeMs,
+    });
+    const shapeAt = timeMs => visualAt(timeMs)?.layers?.flatMap(layer => layer.nodes)
+      .find(node => node.source.id === 'stable-shape-zero')?.vectorVisual;
+    const tween = savedGraphic.structure.shapeTweenTracks[0];
+    assert(shapeAt(tween.startTimeMs), 'the authored contour is in the formal projection');
+    await click(id('workbench-file-menu'));
+    await click(id('quick-action-close'));
+    await waitFor(() => document.querySelector('[data-testid="open-project"]'));
+    await click(id('open-project'));
+    await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
+    await click(layerRow(syncGraphicLayerId));
+    await visibleTab('属性检查器');
+    await click(id('native-enter-shared-edit'));
+    await select(id('fla-internal-exposure-frame'), '2');
+    assert.deepEqual(await exposure(), ['2', '1']);
+    await click(nativeRow(kept.label));
+    await click(scrub);
+    await pressKey('Home');
+    await pressKey('Right');
+    assert.equal((await selection()).skew, '26');
+    assert.equal((await state()).undo, '0');
+    console.log('SYNC-04 Native: real source replacement on held exposure, stable selection, skew, play/pause, Undo/Redo, tween contour hint, coverage projection, and save/reopen passed');
+    return;
+  }
+  if (phase === 'sync03-lifecycle') {
+    const id = name => '[data-testid="' + name + '"]';
+    const value = selector => js(sel => document.querySelector(sel)?.value, selector);
+    const write = (selector, text) => js((sel, next) => {
+      const el = document.querySelector(sel);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, next);
+      el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    }, selector, text);
+    const state = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const original = await state();
+    await visibleTab('属性检查器');
+    await click(id('right-activity-rail-subtitles'));
+    await click(id('dialogue-authoring-open') + ', ' + id('dialogue-pending-queue-create'));
+    const single = id('dialogue-add-text');
+    const batch = id('dialogue-batch-input');
+    const audio = id('dialogue-batch-audio-1');
+    const voice = project.assets.find(asset => asset.kind === 'audio').id;
+    await write(single, '保留单条字幕');
+    await click(id('dialogue-authoring-tab-batch'));
+    await write(batch, 'Panda：保留批量配音');
+    await write(audio, voice);
+    const batchDraft = await value(batch);
+    assert.equal(await value(audio), voice);
+    await click(id('dialogue-authoring-tab-single'));
+
+    await click('[aria-label="折叠属性检查器"]');
+    await click(id('dialogue-clip'));
+    await pressKey('Escape');
+    await click('[aria-label="展开属性检查器"]');
+    assert.equal(await value(single), '保留单条字幕');
+    await click(id('dialogue-authoring-tab-batch'));
+    assert.equal(await value(batch), batchDraft);
+    assert.equal(await value(audio), voice);
+
+    await click(menu);
+    await click(pref('props'));
+    assert.equal(await js(() => Boolean(document.querySelector('[data-workbench-panel="props"]')?.closest('[hidden]'))), true);
+    await click(id('dialogue-clip'));
+    await pressKey('Escape');
+    await click(menu);
+    await click(pref('props'));
+    await visibleTab('属性检查器');
+    assert.equal(await value(batch), batchDraft);
+    assert.equal(await value(audio), voice);
+    await click(id('right-activity-rail-tools'));
+    await pressKey('Escape');
+    await click(id('right-activity-rail-subtitles'));
+    assert.equal(await value(batch), batchDraft);
+    assert.equal(await value(audio), voice);
+    await pressKey('Escape');
+    assert.equal(await value(batch), undefined, 'Escape in the visible subtitle task discards it');
+    assert.deepEqual(await state(), original);
+    console.log('SYNC-03 subtitles: real Dockview fold, close, reopen, activity switch, audible binding, and active cancel passed');
+
+    const scene = id('auto-scene-input');
+    const confirm = id('auto-scene-confirm');
+    const play = id('quick-action-play');
+    const previewActive = active => waitFor(expected =>
+      document.querySelector('[data-testid="project-canvas-stage"]')?.dataset.scenePreviewActive === expected,
+    String(active));
+    await click('.workbench-resource-views button[data-activity="shots"]');
+    await click(id('resource-shot-auto-scene'));
+    const script = '镜头：预览接缝\n背景：无\n出场：Panda';
+    await write(scene, script);
+    assert.equal(await value(scene), script);
+    await click('[data-testid^="auto-scene-preview-"]');
+    await previewActive(true);
+    await click(menu);
+    await click(pref('assets'));
+    await previewActive(false);
+    await click(menu);
+    await click(pref('assets'));
+    await previewActive(true);
+    assert.equal(await value(scene), script);
+    const nearStart = await timelineRulerPoint(0.02);
+    await drag(nearStart.x, nearStart.y, nearStart.x, nearStart.y);
+    await click(play);
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'playing', play);
+    await previewActive(false);
+    assert.equal(await js(sel => document.querySelector(sel).disabled, confirm), true);
+    await js(sel => document.querySelector(sel).dispatchEvent(new window.MouseEvent('click', { bubbles: true })), confirm);
+    assert.deepEqual(await state(), original);
+    await click(play);
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', play);
+    await previewActive(true);
+    assert.equal(await value(scene), script);
+    await click(id('auto-scene-cancel'));
+    await previewActive(false);
+    assert.deepEqual(await state(), original);
+    console.log('SYNC-03 auto scene: real resource close, resume, playback confirm guard, pause, and cancel passed');
     return;
   }
   if (phase === 'tools-visibility') {
