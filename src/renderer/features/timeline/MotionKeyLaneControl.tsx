@@ -2,6 +2,7 @@ import {
   Fragment,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -235,6 +236,7 @@ export interface MotionKeyLaneControlProps {
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
   playbackActive?: boolean;
+  authoringSuspended?: boolean;
   hasClipboard: boolean;
   hasOutgoingInterval: (timeMs: number) => boolean;
   readEasing: (timeMs: number) => AnimationInterpolation | null;
@@ -1168,6 +1170,7 @@ export function MotionKeyLaneControl({
   toolbarHost = null,
   productPreviewOpen = false,
   playbackActive = false,
+  authoringSuspended = false,
   hasClipboard,
   hasOutgoingInterval,
   readEasing,
@@ -1210,7 +1213,13 @@ export function MotionKeyLaneControl({
     followingAnchor !== undefined
       ? timesMs.find((timeMs) => timeMs > followingAnchor)
       : timesMs.find((timeMs) => timeMs > currentTimeMs);
-  const canEditKeys = !layer.locked && !productPreviewOpen && !playbackActive;
+  const canEditKeys = !layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended;
+  const authoringContext = useMemo(() => ({ snapshot, scopeKey, canEditKeys }), [snapshot, scopeKey, canEditKeys]);
+  const liveAuthoringContext = useRef<typeof authoringContext | null>(authoringContext);
+  useLayoutEffect(() => {
+    liveAuthoringContext.current = authoringContext;
+    return () => { liveAuthoringContext.current = null; };
+  }, [authoringContext]);
   const validPasteTime =
     shot.durationMs > 0 &&
     isValidFrameTime(currentTimeMs) &&
@@ -1221,6 +1230,7 @@ export function MotionKeyLaneControl({
     singleSelectedKeyTime !== null ? readEasing(singleSelectedKeyTime) : null;
 
   const isContextCurrent = (requiredTimesMs: readonly number[]): boolean =>
+    canEditKeys && liveAuthoringContext.current === authoringContext &&
     shotStore.getCurrentShotId() === shot.id &&
     selectionStore.getSelectedLayerId() === layer.id &&
     requiredTimesMs.every((timeMs) => timesMs.includes(timeMs)) &&
@@ -1260,7 +1270,7 @@ export function MotionKeyLaneControl({
         toolbarTestId={toolbarTestId}
         visible={canEditKeys}
         onCopyPose={() => {
-          if (singleSelectedKeyTime === null) return;
+          if (singleSelectedKeyTime === null || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onCopyPose(singleSelectedKeyTime);
@@ -1269,7 +1279,7 @@ export function MotionKeyLaneControl({
           }
         }}
         onDeleteKey={() => {
-          if (singleSelectedKeyTime === null || singleSelectedKeyTime === 0) return;
+          if (singleSelectedKeyTime === null || singleSelectedKeyTime === 0 || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onDeleteKey(singleSelectedKeyTime);
@@ -1279,7 +1289,7 @@ export function MotionKeyLaneControl({
           }
         }}
         onPastePose={() => {
-          if (!hasClipboard || !validPasteTime) return;
+          if (!hasClipboard || !validPasteTime || !isContextCurrent([])) return;
           try {
             setError(null);
             onPastePose(currentTimeMs);
@@ -1290,7 +1300,7 @@ export function MotionKeyLaneControl({
         }}
         onSeekKey={(timeMs) => activateKey(timeMs, false)}
         onSetEasing={(easing) => {
-          if (singleSelectedKeyTime === null) return;
+          if (singleSelectedKeyTime === null || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onSetEasing(singleSelectedKeyTime, easing);
@@ -1328,6 +1338,7 @@ export function MotionKeyLaneControl({
             setProtectedCue(true);
           }}
           onCommitRetime={(fromTimesMs, deltaFrames, anchorNext) => {
+            if (!isContextCurrent(fromTimesMs)) return;
             try {
               setError(null);
               setProtectedCue(false);

@@ -96,6 +96,24 @@ afterEach(() => {
 });
 
 describe('issue #1527 real TimelineDock batch playback protection', () => {
+  it('issue1542 does not advertise locked keys as shiftable in duration mode', () => {
+    mount();
+    act(() => {
+      const snapshot = editorProjectStore.getSnapshot()!;
+      editorProjectStore.updateProject({ ...snapshot.project, shots: snapshot.project.shots.map(shot => ({ ...shot,
+        layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, locked: true } : layer),
+      })) });
+    });
+    click('timeline-batch-time-toggle');
+    click('batch-time-mode-unify');
+    const rows = [...container.querySelectorAll('[data-batch-candidate]')];
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row.querySelector('input')!.disabled).toBe(true);
+      expect(row.textContent).toContain('已锁定');
+      expect(row.textContent).not.toContain('仅支持平移');
+    }
+  });
   it.each([[1000], [500, 1500]])('issue1542 seeds exactly the real root selection %j, never the whole layer', (...times) => {
     mount();
     const before = editorProjectStore.getSnapshot()!;

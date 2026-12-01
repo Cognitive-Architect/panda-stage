@@ -178,6 +178,7 @@ function listActionCandidates(shot: Shot): ActionCandidate[] {
       label: `${layerName} · ${typeLabel}`,
       startMs: event.startMs,
       endMs: event.endMs,
+      layerId: event.layerId,
       supportedModes: [
         ...(canShift ? (['shift'] as const) : []),
         ...(canSetDuration ? (['unify-duration'] as const) : []),
@@ -1075,7 +1076,9 @@ export function BatchTimeEditPanel({
                         <span>{item.label}</span>
                         {!supported ? (
                           <span className="batch-time-badge">
-                            {mode === 'unify-duration'
+                            {shot.layers.some(layer => layer.id === item.layerId && layer.locked)
+                              ? '已锁定'
+                              : mode === 'unify-duration' && item.supportedModes.includes('shift')
                               ? '仅支持平移'
                               : '暂不支持'}
                           </span>

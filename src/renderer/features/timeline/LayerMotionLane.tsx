@@ -28,6 +28,7 @@ export interface LayerMotionLaneProps {
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
   playbackActive?: boolean;
+  authoringSuspended?: boolean;
 }
 
 interface LayerPoseClipboard {
@@ -57,6 +58,7 @@ export function LayerMotionLane({
   toolbarHost = null,
   productPreviewOpen = false,
   playbackActive = false,
+  authoringSuspended = false,
 }: LayerMotionLaneProps): React.JSX.Element | null {
   const layer: Layer | undefined = shot.layers.find(
     (candidate) => candidate.id === layerId,
@@ -82,6 +84,7 @@ export function LayerMotionLane({
       currentTimeMs={currentTimeMs}
       hasClipboard={hasClipboard}
       playbackActive={playbackActive}
+      authoringSuspended={authoringSuspended}
       hasOutgoingInterval={(timeMs) =>
         hasLayerCompositeKeyOutgoingInterval(layer, timeMs)
       }

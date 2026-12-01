@@ -515,6 +515,7 @@ export function TimelineDock({
         toolbarHost={motionToolbarHost}
         productPreviewOpen={productPreviewOpen}
         playbackActive={playbackActive}
+        authoringSuspended={!panelVisible || !ui.expanded}
       />
     ) : null}
   </>;
