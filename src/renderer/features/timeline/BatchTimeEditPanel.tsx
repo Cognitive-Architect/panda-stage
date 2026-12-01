@@ -642,11 +642,11 @@ export function BatchTimeEditPanel({
   useEffect(() => {
     if (
       confirmedGapExtensionToMs !== null &&
-      !gapExtensionConfirmed
+      (confirmedGapExtensionToMs !== previewGapExtensionToMs || !gapExtensionConfirmed)
     ) {
       setConfirmedGapExtensionToMs(null);
     }
-  }, [confirmedGapExtensionToMs, gapExtensionConfirmed]);
+  }, [confirmedGapExtensionToMs, previewGapExtensionToMs, gapExtensionConfirmed]);
   const canApply =
     !suspended &&
     draftCurrent &&

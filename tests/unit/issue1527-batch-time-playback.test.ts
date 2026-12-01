@@ -168,6 +168,12 @@ describe('issue #1527 real TimelineDock batch playback protection', () => {
     const consent = () => container.querySelector<HTMLInputElement>('[data-testid="batch-time-gap-extension"] input')!;
     act(() => consent().click());
     expect(element('batch-time-apply').disabled).toBe(false);
+    act(() => timelineUiStore.seek(2500, 3000));
+    expect(container.querySelector('[data-testid="batch-time-gap-extension"]')).toBeNull();
+    act(() => timelineUiStore.seek(0, 3000));
+    expect(consent().checked).toBe(false);
+    expect(element('batch-time-apply').disabled).toBe(true);
+    act(() => consent().click());
     act(() => timelineUiStore.seek(1000, 3000));
     expect(consent().checked).toBe(false);
     expect(element('batch-time-apply').disabled).toBe(true);
