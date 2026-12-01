@@ -496,6 +496,7 @@ export function TimelineDock({
         toolbarHost={motionToolbarHost}
         productPreviewOpen={productPreviewOpen}
         playbackActive={playbackActive}
+        authoringSuspended={!panelVisible || !ui.expanded}
       />
     ) : null}
     {shot && snapshot && selectedLayerId ? <MouthPoseLane
@@ -770,7 +771,7 @@ export function TimelineDock({
                   {desktop && shot && snapshot ? <TimelineLayerTracks
                     key={String(projectInstance) + ":" + shot.id} shot={shot} snapshot={snapshot}
                     selectedLayerId={selectedLayerId} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs} trackWidth={trackWidth}
-                    disabled={productPreviewOpen || playbackActive} activeTracks={<>{mainTracks}{motionTracks}</>}
+                    disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded} activeTracks={<>{mainTracks}{motionTracks}</>}
                     openInspector={onOpenInspector} openCurve={onOpenCurve} /> : mainTracks}
                   <div
                     className="timeline-media-lanes"

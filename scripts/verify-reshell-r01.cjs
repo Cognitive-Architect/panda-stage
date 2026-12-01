@@ -156,7 +156,7 @@ function sync05Fixture(relative) {
   return module.exports;
 }
 let sync05Rig;
-if (phase === 'sync05-bones') {
+if (['sync05-bones', 'sync05-actions'].includes(phase)) {
   sync05Rig = sync05Fixture('tests/helpers/boneTreeFixtures.ts').buildLegPairFixture();
   const art = project.assets.filter(asset => asset.kind === 'image');
   const fixture = sync05Rig.project;
@@ -167,6 +167,30 @@ if (phase === 'sync05-bones') {
       layer.id === shot.backgroundLayerId || layer.id === sync05Rig.layerId
         ? layer : { ...layer, visible: false }) })),
   });
+  if (phase === 'sync05-actions') {
+    const domain = require(path.join(root, 'dist-electron/domain/index.js'));
+    const actionId = '71000000-0000-4000-8000-000000001538';
+    project = ProjectSchema.parse({ ...project, characters: project.characters.map(character =>
+      character.id !== sync05Rig.characterId ? character : { ...character, actions: [{
+        id: actionId, name: 'SYNC-05 source', kind: 'layered', tracks: [{
+          partId: sync05Rig.partIds[0], property: 'transform.rotationDeg',
+          keys: [0, 42, 250, 1000].map(timeMs => ({ timeMs, value: timeMs / 50, interpolationToNext: 'linear' })),
+        }],
+      }] }) });
+    const placed = new LayerService().createFromAdaptiveCharacter(project, project.shots[0].id,
+      sync05Rig.characterId, { x: 1300, y: 450 });
+    project = placed.project;
+    sync05Rig.otherLayerId = placed.layer.id;
+    sync05Rig.actionId = actionId;
+    for (const layerId of [sync05Rig.layerId, sync05Rig.otherLayerId]) {
+      project = upsertCharacterActionEvent(project, project.shots[0].id, layerId, { actionId, startMs: 2000, endMs: 3000 });
+      const event = project.shots[0].timelineEvents.find(event => event.layerId === layerId);
+      project = domain.applyCharacterActionEventSourceMapping(project,
+        { shotId: project.shots[0].id, layerId, eventId: event.id },
+        { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2 });
+      if (layerId === sync05Rig.layerId) sync05Rig.eventId = event.id;
+    }
+  }
 }
 if (phase === 'sync04-native') {
   const durationMs = 1000 / 24;
@@ -450,7 +474,7 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
-  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones'].includes(phase)) {
+  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions'].includes(phase)) {
     win.webContents.setBackgroundThrottling(false);
   }
   if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
@@ -490,6 +514,92 @@ async function run() {
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
+  if (phase === 'sync05-actions') {
+    const id = name => '[data-testid="' + name + '"]';
+    const action = id('character-action-at-time');
+    const state = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const event = id('timeline-character-action') + '[data-action-id="' + sync05Rig.eventId + '"] > button:first-child';
+    const row = '[data-part-id="' + sync05Rig.partIds[0] + '"]';
+    const marker = row + ' button[data-source-frame-time-ms="42"]';
+    await click(event);
+    await visibleTab('属性检查器');
+    const beforeCopy = await state();
+    await clickText(action + ' button', '复制为可编辑副本');
+    assert.equal(Number((await state()).revision), Number(beforeCopy.revision) + 1);
+    await click(row + ' .character-motion-part-select');
+    await waitFor(sel => document.querySelector(sel)?.dataset.timeMs === '2021', marker);
+    await click(marker);
+    const beforeDelete = await state();
+    await click(id('character-motion-key-actions'));
+    await click(id('character-motion-delete-key'));
+    assert.equal(Number((await state()).revision), Number(beforeDelete.revision) + 1);
+    assert.equal(await js(sel => Boolean(document.querySelector(sel)), marker), false);
+    await click('[aria-label="撤销"]');
+    await waitFor(sel => document.querySelector(sel)?.dataset.timeMs === '2021', marker);
+    await click('[aria-label="重做"]');
+    assert.equal(await js(sel => Boolean(document.querySelector(sel)), marker), false);
+    await click('[aria-label="撤销"]');
+    const beforeHide = await state();
+    const point = await pointInside(marker);
+    const scale = await js(() => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs));
+    await drag(point.x, point.y, point.x + scale * 125, point.y, async () => {
+      await js(sel => document.querySelector(sel).click(), menu);
+      await js(sel => document.querySelector(sel).click(), pref('timeline'));
+    });
+    await click(menu);
+    await click(pref('timeline'));
+    assert.deepEqual(await state(), beforeHide, 'hidden action-source lane rejects late gesture');
+    assert.equal(await js(sel => document.querySelector(sel)?.dataset.timeMs, marker), '2021');
+    await clickText(action + ' button', '枢轴校准');
+    const pivot = id('character-action-pivot-fields');
+    await js(sel => {
+      const input = document.querySelector(sel);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, '12');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, pivot + ' input[aria-label="枢轴水平偏移"]');
+    const beforePivot = await state();
+    await clickText(pivot + ' button', '应用');
+    assert.equal(Number((await state()).revision), Number(beforePivot.revision) + 1);
+    await clickText(action + ' button', '裁剪/变速');
+    const beforeCancel = await state();
+    await clickText(id('character-action-source-fields') + ' button', '取消');
+    assert.deepEqual(await state(), beforeCancel);
+    await click(id('quick-action-play'));
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'playing', id('quick-action-play'));
+    await click(id('quick-action-play'));
+    await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', id('quick-action-play'));
+    assert.deepEqual(await state(), beforeCancel);
+    await click(id('quick-action-save'));
+    await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+    const persisted = ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    const character = persisted.characters.find(character => character.id === sync05Rig.characterId);
+    const events = persisted.shots[0].timelineEvents;
+    const a = events.find(event => event.layerId === sync05Rig.layerId);
+    const b = events.find(event => event.layerId === sync05Rig.otherLayerId);
+    assert.notEqual(a.actionId, b.actionId);
+    assert.equal(b.actionId, sync05Rig.actionId);
+    const shared = character.actions.find(action => action.id === sync05Rig.actionId);
+    assert.deepEqual(shared, project.characters.find(character => character.id === sync05Rig.characterId).actions[0]);
+    const copy = character.actions.find(action => action.id === a.actionId);
+    assert.equal(copy.instanceScope.layerId, sync05Rig.layerId);
+    assert.equal(copy.partPivotOffsets[0].offset.x, 12);
+    assert.equal(a.playbackRate, 2);
+    assert.deepEqual(copy.tracks, shared.tracks);
+    await click(id('workbench-file-menu'));
+    await click(id('quick-action-close'));
+    await waitFor(() => document.querySelector('[data-testid="open-project"]'));
+    await click(id('open-project'));
+    await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
+    await click(event);
+    await visibleTab('属性检查器');
+    assert(await js(sel => [...document.querySelectorAll(sel)].some(node => node.textContent === '恢复共享动作'), action + ' button'));
+    assert.equal((await state()).undo, '0');
+    console.log('SYNC-05 B: actual private copy, source42/shot2021 at 2x, source-key delete/Undo/Redo, dock cancellation, private pivot, A/B origin isolation, play/pause, and save/reopen passed');
+    return;
+  }
   if (phase === 'sync05-bones') {
     const ids = sync05Fixture('tests/helpers/boneTreeFixtures.ts').LEG_PAIR_BONE_IDS;
     const id = name => '[data-testid="' + name + '"]';

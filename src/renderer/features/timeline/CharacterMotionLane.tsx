@@ -90,6 +90,7 @@ export interface CharacterMotionLaneProps {
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
   playbackActive?: boolean;
+  authoringSuspended?: boolean;
 }
 
 interface PoseClipboard {
@@ -522,6 +523,7 @@ export function CharacterMotionLane({
   toolbarHost = null,
   productPreviewOpen = false,
   playbackActive = false,
+  authoringSuspended = false,
 }: CharacterMotionLaneProps): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -1459,10 +1461,11 @@ export function CharacterMotionLane({
         currentTimeMs={currentTimeMs}
         dragPreview={dragPreview}
         durationMs={shot.durationMs}
-        editable={!layer.locked && !productPreviewOpen && !playbackActive}
+        editable={!layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended}
         {...(lockSegments ? { lockSegments } : {})}
         {...(dragStrategy ? { dragStrategy } : {})}
         isContextCurrent={(requiredTimesMs, sourceIdentity) => {
+          if (authoringSuspended) return false;
           if (!isCurrentCharacterMotionContext({
             adapter: targetAdapter,
             snapshot,
@@ -1812,7 +1815,7 @@ export function CharacterMotionLane({
         testIdPrefix="character-motion"
         toolbarHost={toolbarHost}
         toolbarTestId="character-motion-toolbar"
-        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen && !playbackActive)}
+        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended)}
         onCopyPose={copySelectedPose}
         onDeleteKey={deleteSelectedKey}
         onPastePose={pasteAtPlayhead}

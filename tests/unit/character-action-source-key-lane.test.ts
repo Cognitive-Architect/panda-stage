@@ -131,7 +131,7 @@ async function renderLane(rig: LaneRig) {
   const toolbarHost = document.createElement('div');
   document.body.append(element, toolbarHost);
   const root = createRoot(element);
-  const draw = () => {
+  const draw = (authoringSuspended = false) => {
     const snapshot = editorProjectStore.getSnapshot()!;
     const shot = snapshot.project.shots[0]!;
     root.render(createElement(CharacterMotionLane, {
@@ -141,6 +141,7 @@ async function renderLane(rig: LaneRig) {
       currentTimeMs: timelineUiStore.getSnapshot().currentTimeMs,
       pixelsPerMs: 0.2,
       toolbarHost,
+      authoringSuspended,
     }));
   };
   const cleanup = async () => {
@@ -322,6 +323,34 @@ it('drags a projected source key by source frames and selects the real new key',
     await act(async () => editorProjectStore.undo());
     await act(async () => lane.draw());
     expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2021, 2125, 2500]);
+  } finally {
+    await lane.cleanup();
+  }
+});
+
+it('cancels a source-key drag when its dock is hidden and rejects late release after reopening', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const rig = laneRig({
+    keys: [{ timeMs: 0, value: 0 }, { timeMs: 42, value: 10 }, { timeMs: 1000, value: 20 }],
+    source: { sourceStartMs: 0, sourceEndMs: 1000, playbackRate: 2 },
+  });
+  editorProjectStore.open('D:/source-key-lane-hidden', rig.project);
+  shotStore.select(IDS.shot);
+  selectionStore.select(rig.layerId);
+  selectionStore.selectCharacterPart(rig.armId);
+  timelineUiStore.seek(2100, 3000);
+  const lane = await renderLane(rig);
+  try {
+    const before = editorProjectStore.getSnapshot();
+    const marker = lane.marker(2021)!;
+    await act(async () => lane.dispatchPointer(marker, 'pointerdown', 2021 * 0.2));
+    await act(async () => lane.dispatchPointer(marker, 'pointermove', 2063 * 0.2));
+    await act(async () => lane.draw(true));
+    await act(async () => lane.draw(false));
+    await act(async () => lane.dispatchPointer(marker, 'pointerup', 2063 * 0.2));
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    expect(lane.marker(2021)?.dataset.sourceFrameTimeMs).toBe('42');
   } finally {
     await lane.cleanup();
   }
