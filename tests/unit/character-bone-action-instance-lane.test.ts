@@ -62,7 +62,7 @@ interface CopyLaneFixture {
  * real mapping instead of the identity.
  */
 function copyLaneFixture(
-  options: { playbackRate?: number; reverse?: boolean } = {},
+  options: { playbackRate?: number; reverse?: boolean; overlapping?: boolean } = {},
 ): CopyLaneFixture {
   const base = buildBoneFixture(3);
   let project = withBones(base.project, base.characterId, [rootBone(), childBone()]);
@@ -106,7 +106,7 @@ function copyLaneFixture(
   const copied = duplicateCharacterActionForInstance(withEvent, {
     shotId: IDS.shot, layerId: base.layerId, eventId: EVENT_ID,
   }, () => COPY_ID).project;
-  const mapped = applyCharacterActionEventSourceMapping(copied, {
+  let mapped = applyCharacterActionEventSourceMapping(copied, {
     shotId: IDS.shot, layerId: base.layerId, eventId: EVENT_ID,
   }, {
     sourceStartMs: 250,
@@ -114,6 +114,15 @@ function copyLaneFixture(
     playbackRate: options.playbackRate ?? 2,
     ...(options.reverse ? { reverse: true } : {}),
   });
+  if (options.overlapping) {
+    const sibling = upsertCharacterActionEvent(mapped, IDS.shot, base.layerId, {
+      actionId: ACTION_ID, startMs: 2000, endMs: 3000, priority: 10,
+    });
+    mapped = duplicateCharacterActionForInstance(sibling, {
+      shotId: IDS.shot, layerId: base.layerId,
+      eventId: sibling.shots[0]!.timelineEvents.at(-1)!.id,
+    }).project;
+  }
   return {
     project: mapped,
     layerId: base.layerId,
@@ -129,13 +138,14 @@ function Harness(): React.ReactElement {
   );
 }
 
-it('dispatches a Bone row inside an instance copy to its own source keys (#1539 R03)', async () => {
-  const fixture = copyLaneFixture();
+it.each([false, true])('dispatches Bone dragging to the explicitly selected copy (overlapping=%s, #1541 R01)', async (overlapping) => {
+  const fixture = copyLaneFixture({ overlapping });
   editorProjectStore.open('D:/bone-copy-lane-test', fixture.project);
   shotStore.select(IDS.shot);
   selectionStore.select(fixture.layerId);
   timelineUiStore.setExpanded(true);
   timelineUiStore.seek(2100, fixture.durationMs);
+  timelineUiStore.selectCharacterActionSegment({ layerId: fixture.layerId, eventId: EVENT_ID, actionId: COPY_ID });
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);

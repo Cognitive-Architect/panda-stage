@@ -99,6 +99,7 @@ export interface CharacterBoneKeyRetimeInput {
   readonly boneId: string;
   readonly fromTimeMs: number;
   readonly toTimeMs: number;
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneKeysRetimeInput {
@@ -107,6 +108,7 @@ export interface CharacterBoneKeysRetimeInput {
   readonly boneId: string;
   readonly fromTimesMs: readonly number[];
   readonly deltaFrames: number;
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBonePasteInput {
@@ -657,6 +659,7 @@ export class CharacterBoneService {
       shotId: input.shotId,
       layerId: input.layerId,
       timeMs: input.fromTimeMs,
+      actionEdit: input.actionEdit,
     });
     if (instanceEdit) {
       return retimeCharacterActionInstanceBoneKey(
@@ -696,6 +699,7 @@ export class CharacterBoneService {
       shotId: input.shotId,
       layerId: input.layerId,
       timeMs: input.fromTimesMs[0] ?? 0,
+      actionEdit: input.actionEdit,
     });
     if (instanceEdit) {
       return retimeCharacterActionInstanceBoneKeys(

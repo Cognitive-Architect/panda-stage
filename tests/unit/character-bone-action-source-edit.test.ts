@@ -129,6 +129,38 @@ function privateEdit(rig: EditRig, shotTimeMs = 500) {
 }
 
 describe('private Bone source-key editing (#1534)', () => {
+  it.each(['single', 'batch'] as const)('retimes an explicitly selected overlapping B copy through the %s service (#1541 R01)', (mode) => {
+    const rig = editRig();
+    const a = duplicateCharacterActionForInstance(rig.project, {
+      shotId: IDS.shot, layerId: rig.layerId, eventId: EVENT_A,
+    });
+    const b = privateEdit({ ...rig, project: a.project });
+    const project = ProjectSchema.parse({ ...b.project, shots: b.project.shots.map(shot => ({
+      ...shot, timelineEvents: shot.timelineEvents.map(event => event.id === EVENT_A ? { ...event, priority: 20 } : event),
+    })) });
+    const service = new CharacterBoneService();
+    const address = { shotId: IDS.shot, layerId: rig.layerId, boneId: UPPER };
+    const move = (inputProject: Project, actionEdit?: CharacterActionInstanceEdit | null) => mode === 'single'
+      ? service.retimeBoneKey(inputProject, { ...address, fromTimeMs: 500, toTimeMs: 750, actionEdit })
+      : service.retimeBoneKeys(inputProject, { ...address, fromTimesMs: [500], deltaFrames: 6, actionEdit });
+    const next = move(project, b.identity);
+    expect(actionOf(next, rig.characterId, b.copyId).boneTracks![0]!.keys.map(key => key.timeMs)).toEqual([0, 750, 1000]);
+    expect(actionOf(next, rig.characterId, a.actionId)).toEqual(actionOf(project, rig.characterId, a.actionId));
+    expect(actionOf(next, rig.characterId, ACTION)).toEqual(actionOf(project, rig.characterId, ACTION));
+    expect(next.shots).toEqual(project.shots);
+    expect(() => move(project, { ...b.identity, actionId: ACTION })).toThrow(/编辑目标已失效/);
+    const base = service.applyBonePose(project, { ...address, timeMs: 500, actionEdit: null }, { 'transform.rotationDeg': 17 });
+    const movedBase = move(base, null);
+    expect(movedBase.characters).toEqual(base.characters);
+    const clip = movedBase.shots[0]!.layers.find(layer => layer.id === rig.layerId)!.animationClip!;
+    expect(clip.tracks.some(track => track.target.kind === 'character-bone' &&
+      track.keys.some(key => key.timeMs === 750))).toBe(true);
+    // With no explicit identity, the historical default still selects A.
+    const compatible = move(project);
+    expect(actionOf(compatible, rig.characterId, a.actionId).boneTracks![0]!.keys.map(key => key.timeMs)).toEqual([0, 750, 1000]);
+    expect(actionOf(compatible, rig.characterId, b.copyId)).toEqual(actionOf(project, rig.characterId, b.copyId));
+  });
+
   it('writes the selected copy only and leaves the shared origin, the sibling segment and the other instance intact', () => {
     const rig = editRig();
     const { project, copyId, edit } = privateEdit(rig);
