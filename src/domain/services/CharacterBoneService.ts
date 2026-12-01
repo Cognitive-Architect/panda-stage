@@ -43,6 +43,12 @@ import {
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
+import {
+  resolveCharacterActionInstanceEditForInput,
+  writeCharacterActionInstanceBoneValues,
+  type CharacterActionInstanceEdit,
+} from './CharacterActionCopyService';
+import { STALE_CHARACTER_ACTION_EDIT_MESSAGE } from './CharacterMotionService';
 
 /** Parts that stay in the face/mouth/head-follow pipeline and are never bone-bound. */
 export { characterBoneProtectedPartIds } from '../character-bone-pose';
@@ -72,6 +78,13 @@ export interface CharacterBonePoseInput {
   readonly layerId: string;
   readonly boneId: string;
   readonly timeMs: number;
+  /**
+   * #1534 explicit editing target. `undefined` keeps the compatible default (an
+   * active instance-scoped action copy wins, otherwise the base Layer Clip),
+   * `null` forces the base Layer Clip, and an explicit identity must still
+   * resolve or the write is refused instead of landing on another segment.
+   */
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneKeyRetimeInput {
@@ -96,6 +109,8 @@ export interface CharacterBonePasteInput {
   readonly boneId: string;
   readonly targetTimeMs: number;
   readonly pose: AnimationMotionValues;
+  /** #1534 same three-state target as `applyBonePose`. */
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneEasingInput {
@@ -268,6 +283,29 @@ function assertBindablePart(
   if (owner !== undefined && owner !== exceptBoneId) {
     throw new Error('该部件已绑定到其他骨骼，请先解除绑定。');
   }
+}
+
+/**
+ * #1534 three-state private/base target for a Bone write, mirroring the Part
+ * path: an explicit identity that no longer resolves is refused (a stale drag
+ * must never write another segment), while `null` explicitly targets the base
+ * Layer Clip and `undefined` keeps the historical compatible default.
+ */
+function instanceBoneEditFor(
+  project: Project,
+  input: { shotId: string; layerId: string; timeMs: number; actionEdit?: CharacterActionInstanceEdit | null },
+): ReturnType<typeof resolveCharacterActionInstanceEditForInput> {
+  if (input.actionEdit === null) return undefined;
+  const resolved = resolveCharacterActionInstanceEditForInput(project, {
+    shotId: input.shotId,
+    layerId: input.layerId,
+    timeMs: input.timeMs,
+    ...(input.actionEdit ? { actionEdit: input.actionEdit } : {}),
+  });
+  if (input.actionEdit !== undefined && resolved === undefined) {
+    throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+  }
+  return resolved;
 }
 
 /** Reads the five transform values of one Bone pose target at Shot time. */
@@ -520,6 +558,17 @@ export class CharacterBoneService {
     changes: Partial<AnimationMotionValues>,
   ): Project {
     const { shot, layer, character } = requireEditableBonePoseContext(project, input);
+    // #1534: inside an instance copy the Bone pose is a SOURCE key of that copy,
+    // never the base Layer Clip.
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return writeCharacterActionInstanceBoneValues(
+        project,
+        instanceEdit,
+        input.boneId,
+        changes as Partial<Record<AnimationProperty, number>>,
+      );
+    }
     // Canvas handles, paste and the Inspector share one FK limit rule.
     const rotations = changes['transform.rotationDeg'];
     const boundedChanges: Partial<AnimationMotionValues> =
@@ -625,6 +674,16 @@ export class CharacterBoneService {
     });
     for (const value of Object.values(input.pose)) {
       if (!Number.isFinite(value)) throw new Error('复制的骨骼姿势数值无效。');
+    }
+    // #1534: pasting inside an instance copy writes that copy's source key.
+    const instanceEdit = instanceBoneEditFor(project, { ...input, timeMs: input.targetTimeMs });
+    if (instanceEdit) {
+      return writeCharacterActionInstanceBoneValues(
+        project,
+        instanceEdit,
+        input.boneId,
+        input.pose as Partial<Record<AnimationProperty, number>>,
+      );
     }
     // #1490: a copied pose must obey the *current* authored FK limit of the
     // target Bone, exactly like Canvas handles and Inspector edits. A pose

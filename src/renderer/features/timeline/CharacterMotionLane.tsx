@@ -8,14 +8,20 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  characterActionInstanceBoneCompositeKeyEasingAtShotTime,
+  characterActionInstanceBoneHasOutgoingIntervalAtShotTime,
+  characterActionInstanceBoneKeyRefs,
   characterActionInstanceCompositeKeyEasingAtShotTime,
   characterActionInstanceHasOutgoingIntervalAtShotTime,
   characterActionInstanceKeyRefs,
   characterActionSourceFrameShotTime,
+  deleteCharacterActionInstanceBoneKeyAtSourceFrame,
   deleteCharacterActionInstanceKeyAtSourceFrame,
   deleteMouthCueEvent,
   previewCharacterActionSourceKeyGroupShift,
+  retimeCharacterActionInstanceSourceBoneKeys,
   retimeCharacterActionInstanceSourceKeys,
+  setCharacterActionInstanceBoneKeyEasingAtSourceFrame,
   setCharacterActionInstanceKeyEasingAtSourceFrame,
   characterBoneCompositeKeyEasing,
   characterBoneCompositeKeyTimes,
@@ -207,8 +213,8 @@ interface MotionTargetAdapter {
    */
   instanceKeyRefs?(
     edit: ResolvedCharacterActionInstanceEdit,
-    partId: string,
-  ): CharacterActionInstanceKeyRef[];
+    targetId: string,
+  ): CharacterActionInstanceKeyMarker[];
   instanceHasOutgoingInterval?(
     edit: ResolvedCharacterActionInstanceEdit,
     partId: string,
@@ -241,6 +247,16 @@ interface MotionTargetAdapter {
     interpolationToNext: AnimationInterpolation,
   ): Project;
 }
+
+/**
+ * #1534 marker projection shared by Part and Bone source identities. The lane
+ * only needs the source frame plus its Shot projection, so one marker type
+ * keeps both target kinds on the same rendering and edit path.
+ */
+type CharacterActionInstanceKeyMarker = Pick<
+  CharacterActionInstanceKeyRef,
+  'shotTimeMs' | 'sourceFrameTimeMs' | 'sourceFrameIndex' | 'loopIndex' | 'actionId' | 'eventId'
+> & { readonly layerId: string };
 
 const motionService = new CharacterMotionService();
 const nodeMotionService = new CharacterNodeMotionService();
@@ -437,6 +453,30 @@ const ADAPTERS: Record<MotionLaneKind, MotionTargetAdapter> = {
         boneLayer,
         boneIdFromTargetKey(targetId),
         timeMs,
+      ),
+    // #1534: a Bone lane inside an instance copy shows and edits that copy's
+    // own source keys, exactly like the Part lane.
+    instanceKeyRefs: (edit, targetId) =>
+      characterActionInstanceBoneKeyRefs(edit, boneIdFromTargetKey(targetId)),
+    instanceHasOutgoingInterval: (edit, targetId, shotTimeMs) =>
+      characterActionInstanceBoneHasOutgoingIntervalAtShotTime(
+        edit, boneIdFromTargetKey(targetId), shotTimeMs,
+      ),
+    instanceEasing: (edit, targetId, shotTimeMs) =>
+      characterActionInstanceBoneCompositeKeyEasingAtShotTime(
+        edit, boneIdFromTargetKey(targetId), shotTimeMs,
+      ),
+    instanceDeleteKey: (instanceProject, edit, targetId, sourceFrameTimeMs) =>
+      deleteCharacterActionInstanceBoneKeyAtSourceFrame(
+        instanceProject, edit, boneIdFromTargetKey(targetId), sourceFrameTimeMs,
+      ),
+    instanceRetimeKeys: (instanceProject, edit, targetId, fromSourceFrameTimesMs, sourceDeltaFrames) =>
+      retimeCharacterActionInstanceSourceBoneKeys(
+        instanceProject, edit, boneIdFromTargetKey(targetId), fromSourceFrameTimesMs, sourceDeltaFrames,
+      ),
+    instanceSetEasing: (instanceProject, edit, targetId, sourceFrameTimeMs, interpolationToNext) =>
+      setCharacterActionInstanceBoneKeyEasingAtSourceFrame(
+        instanceProject, edit, boneIdFromTargetKey(targetId), sourceFrameTimeMs, interpolationToNext,
       ),
     readPose: (project, shotId, layerId, targetId, timeMs) =>
       characterBonePoseValues(project, {
@@ -917,8 +957,8 @@ export function CharacterMotionLane({
    * #1506 F7: the lane marker identity. Shot times are only the display
    * projection of an event/action/source-frame (+ displayed loop cycle).
    */
-  const instanceKeyRefsFor = (targetId: string): CharacterActionInstanceKeyRef[] | null =>
-    laneMode === 'v1' && instanceEdit && adapter.instanceKeyRefs
+  const instanceKeyRefsFor = (targetId: string): CharacterActionInstanceKeyMarker[] | null =>
+    instanceEdit && adapter.instanceKeyRefs
       ? adapter.instanceKeyRefs(instanceEdit, targetId)
       : null;
   const instanceKeyTimesFor = (targetId: string): number[] | null => {
@@ -930,7 +970,7 @@ export function CharacterMotionLane({
   const instanceRefsAtShotTime = (
     targetId: string,
     shotTimeMs: number,
-  ): CharacterActionInstanceKeyRef[] =>
+  ): CharacterActionInstanceKeyMarker[] =>
     (instanceKeyRefsFor(targetId) ?? []).filter((ref) => ref.shotTimeMs === shotTimeMs);
   /**
    * Projection collisions are not expected under the supported rate/grid range,
@@ -942,7 +982,7 @@ export function CharacterMotionLane({
     targetId: string,
     shotTimeMs: number,
     sampleFrameIndex?: number,
-  ): CharacterActionInstanceKeyRef | undefined => {
+  ): CharacterActionInstanceKeyMarker | undefined => {
     const refs = instanceRefsAtShotTime(targetId, shotTimeMs);
     if (refs.length === 0) return undefined;
     const sample = sampleFrameIndex ?? instanceEdit?.sourceFrameIndex;
@@ -1150,9 +1190,8 @@ export function CharacterMotionLane({
   const activateKey = (targetKey: string, timeMs: number, shiftKey = false): void => {
     setError(null);
     selectTarget(targetKey);
-    const instanceRef = targetKey.startsWith(BONE_TARGET_PREFIX)
-      ? undefined
-      : resolveInstanceRefAt(targetKey, timeMs);
+    // #1534 a Bone row selects the same source identity inside a copy.
+    const instanceRef = resolveInstanceRefAt(targetKey, timeMs);
     if (instanceRef) {
       // #1507 G1: capture the complete source identity, not just a part + time.
       const identity = {

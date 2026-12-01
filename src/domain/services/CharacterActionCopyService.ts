@@ -11,12 +11,18 @@ import {
 } from '../animation-track-ops';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
+  characterBoneAllowsPoseTranslation,
+  characterBoneTargetRef,
+  clampCharacterBonePoseRotation,
+} from '../character-bone-pose';
+import {
   CHARACTER_ACTION_SOURCE_MAX_RATE,
   CHARACTER_ACTION_SOURCE_MIN_RATE,
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
 } from '../constants';
 import {
+  characterActionSourceBoneKeyFrameTimes,
   characterActionSourceExtentMs,
   characterActionSourceFrameShotTime,
   characterActionSourceKeyFrameTimes,
@@ -651,7 +657,10 @@ function currentInstanceEditContext(
   if (!action || !('kind' in action) || !isCharacterActionInstanceCopyForLayer(action, layer.id)) {
     throw new Error('当前动作段已不是独立副本，请重新选择。');
   }
-  if (JSON.stringify(action.tracks) !== JSON.stringify(edit.action.tracks)) {
+  // #1534: the stale-write snapshot covers Part AND Bone source keys, so a late
+  // drag against a changed Bone track is rejected like a Part one.
+  if (JSON.stringify([action.tracks, action.boneTracks ?? []]) !==
+      JSON.stringify([edit.action.tracks, edit.action.boneTracks ?? []])) {
     throw new Error('动作关键帧已变化，请重新选择后再操作。');
   }
   const mappingResult = resolveCharacterActionSourceMapping(event, action);
@@ -1473,4 +1482,463 @@ export function setCharacterActionEventReverse(
   }
   if (context.event.reverse === true) return project;
   return replaceCharacterActionEvent(project, context, { reverse: true });
+}
+
+/* ------------------------------------------------------------------------- *
+ * #1534 private Bone source-key editing.
+ *
+ * A layered action's Bone channels are edited through exactly the same
+ * identity (event + action + source frame), the same 24 fps source grid, the
+ * same editable-window / loop / hold rules and the same Animation Core key
+ * operations as a Part channel. Only the track array and the target ref differ,
+ * so no second bone clock or editor is introduced.
+ * ------------------------------------------------------------------------- */
+
+/** One Bone address of the instance copy, resolved from the same segment identity. */
+function actionBoneTargetRef(layerId: string, boneId: string) {
+  return characterBoneTargetRef(layerId, boneId);
+}
+
+/** Adapter from the layered action's Bone tracks to Animation Core tracks. */
+function actionBoneTracksAsAnimationTracks(
+  action: LayeredCharacterAction,
+  layerId: string,
+  boneId: string,
+): AnimationTrack[] {
+  return (action.boneTracks ?? [])
+    .filter((track) => track.boneId === boneId)
+    .map((track) => ({
+      target: actionBoneTargetRef(layerId, boneId),
+      property: track.property,
+      keys: track.keys,
+    }));
+}
+
+/** Thin adapter back to the layered action's Bone tracks, preserving order. */
+function replaceActionBoneTracks(
+  action: LayeredCharacterAction,
+  boneId: string,
+  nextTracks: readonly AnimationTrack[],
+): NonNullable<LayeredCharacterAction['boneTracks']> {
+  const byProperty = new Map<AnimationProperty, AnimationKey[]>();
+  for (const track of nextTracks) {
+    if (track.target.kind === 'character-bone' && track.target.boneId === boneId) {
+      byProperty.set(track.property, track.keys);
+    }
+  }
+  const merged: NonNullable<LayeredCharacterAction['boneTracks']> = [];
+  for (const track of action.boneTracks ?? []) {
+    if (track.boneId !== boneId) {
+      merged.push(track);
+      continue;
+    }
+    const keys = byProperty.get(track.property);
+    if (keys) {
+      merged.push({ boneId, property: track.property, keys });
+      byProperty.delete(track.property);
+    }
+  }
+  for (const [property, keys] of byProperty) merged.push({ boneId, property, keys });
+  return merged;
+}
+
+function storeActionBoneTracks(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  nextTracks: readonly AnimationTrack[],
+): Project {
+  const { character, action: current } = currentInstanceEditContext(project, edit);
+  const boneTracks = replaceActionBoneTracks(current, boneId, nextTracks);
+  const nextAction = LayeredCharacterActionSchema.parse({
+    ...current,
+    ...(boneTracks.length > 0 ? { boneTracks } : {}),
+  });
+  return replaceCharacterActions(
+    project,
+    character,
+    (character.actions ?? []).map((candidate) =>
+      candidate.id === nextAction.id ? nextAction : candidate),
+  );
+}
+
+/** One editable Bone source key of the instance copy with its Shot projection. */
+export interface CharacterActionInstanceBoneKeyRef extends CharacterActionSourceKeyIdentity {
+  readonly boneId: string;
+  readonly layerId: string;
+  /** Shot projection inside the current loop cycle (display only). */
+  readonly shotTimeMs: number;
+}
+
+/** Source key markers of one Bone, mapped through the segment's own clock. */
+export function characterActionInstanceBoneKeyRefs(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+): CharacterActionInstanceBoneKeyRef[] {
+  const mapping = requireSupportedMapping(edit);
+  const refs: CharacterActionInstanceBoneKeyRef[] = [];
+  const seen = new Set<string>();
+  for (const keyTimeMs of characterActionSourceBoneKeyFrameTimes(edit.action, boneId, mapping)) {
+    const sourceFrameIndex = actionSourceFrameIndex(keyTimeMs);
+    const sourceFrameTimeMs = frameTimeMs(sourceFrameIndex);
+    const identity = `${sourceFrameTimeMs}`;
+    if (seen.has(identity)) continue;
+    if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) continue;
+    const shotTimeMs = characterActionSourceFrameShotTime(edit.event, mapping, sourceFrameIndex, edit.loopIndex);
+    if (shotTimeMs === null) continue;
+    seen.add(identity);
+    refs.push({
+      eventId: edit.event.id,
+      actionId: edit.action.id,
+      boneId,
+      layerId: edit.layerId,
+      sourceFrameIndex,
+      sourceFrameTimeMs,
+      loopIndex: edit.loopIndex,
+      shotTimeMs,
+    });
+  }
+  return refs.sort(
+    (left, right) => left.shotTimeMs - right.shotTimeMs || left.sourceFrameTimeMs - right.sourceFrameTimeMs,
+  );
+}
+
+function actionBoneCompositeTimes(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+): number[] {
+  return compositeKeyTimesForTarget(
+    actionBoneTracksAsAnimationTracks(edit.action, edit.layerId, boneId),
+    actionBoneTargetRef(edit.layerId, boneId),
+  );
+}
+
+/** Composite source key times of one Bone (the 0 ms reference excluded). */
+export function characterActionInstanceBoneKeyTimes(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+): number[] {
+  return actionBoneCompositeTimes(edit, boneId).filter((timeMs) => timeMs > 0);
+}
+
+export function characterActionInstanceBoneHasOutgoingInterval(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  sourceFrameTimeMs: number,
+): boolean {
+  return hasTargetOutgoingInterval(
+    actionBoneTracksAsAnimationTracks(edit.action, edit.layerId, boneId),
+    actionBoneTargetRef(edit.layerId, boneId),
+    sourceFrameTimeMs,
+  );
+}
+
+export function characterActionInstanceBoneCompositeKeyEasing(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  sourceFrameTimeMs: number,
+) {
+  return targetCompositeKeyEasing(
+    actionBoneTracksAsAnimationTracks(edit.action, edit.layerId, boneId),
+    actionBoneTargetRef(edit.layerId, boneId),
+    sourceFrameTimeMs,
+  );
+}
+
+/** Insert or update one Bone source key, keeping the 0 ms / two-key invariants. */
+function upsertInstanceActionBoneTrack(
+  boneTracks: NonNullable<LayeredCharacterAction['boneTracks']>,
+  boneId: string,
+  property: AnimationProperty,
+  sourceTimeMs: number,
+  value: number,
+  seedValue: number,
+  sourceExtentMs: number,
+): NonNullable<LayeredCharacterAction['boneTracks']> {
+  const index = boneTracks.findIndex((track) => track.boneId === boneId && track.property === property);
+  if (index >= 0) {
+    const track = boneTracks[index]!;
+    const existing = track.keys.find((key) => key.timeMs === sourceTimeMs);
+    const nextKey: AnimationKey = {
+      timeMs: sourceTimeMs,
+      value,
+      interpolationToNext: existing?.interpolationToNext ?? 'linear',
+    };
+    const nextTracks = [...boneTracks];
+    nextTracks[index] = {
+      ...track,
+      keys: [...track.keys.filter((key) => key.timeMs !== sourceTimeMs), nextKey]
+        .sort((left, right) => left.timeMs - right.timeMs),
+    };
+    return nextTracks;
+  }
+  const actionEndMs = Math.max(frameTimeMs(1), sourceExtentMs);
+  const keys: AnimationKey[] = sourceTimeMs === 0
+    ? [
+        { timeMs: 0, value, interpolationToNext: 'linear' },
+        { timeMs: Math.max(actionEndMs, frameTimeMs(1)), value, interpolationToNext: 'linear' },
+      ]
+    : [
+        { timeMs: 0, value: seedValue, interpolationToNext: 'linear' },
+        { timeMs: sourceTimeMs, value, interpolationToNext: 'linear' },
+      ];
+  return [...boneTracks, { boneId, property, keys }];
+}
+
+/**
+ * Writes Bone pose values into the instance copy at the edit's source frame.
+ * The base Layer Clip is never touched, and a shared origin action is never
+ * written: `currentInstanceEditContext` only accepts an instance copy owned by
+ * this Layer.
+ */
+export function writeCharacterActionInstanceBoneValues(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  changes: Partial<Record<AnimationProperty, number>>,
+): Project {
+  if (edit.sourceMappingError) {
+    throw new Error(`当前动作段的源时间范围无效：${edit.sourceMappingError}`);
+  }
+  const {
+    shot,
+    layer,
+    character,
+    event,
+    action: currentAction,
+    mapping,
+  } = currentInstanceEditContext(project, edit);
+  const bone = (character.bones ?? []).find((candidate) => candidate.id === boneId);
+  if (!bone) throw new Error('角色默认骨架中已没有此骨骼。');
+  const sourceFrameIndex = actionSourceFrameIndex(edit.sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
+  }
+  const sourceTimeMs = frameTimeMs(sourceFrameIndex);
+  // The 0 ms reference keeps the un-overridden Bone pose at the Shot time that
+  // maps to source 0, exactly like the Part seed rule.
+  const seedShotTimeMs = Math.round(event.startMs - mapping.sourceStartMs / mapping.playbackRate);
+  const clipTracks = layer.animationClip?.version === 1 ? layer.animationClip.tracks : [];
+  const seed = evaluateTargetMotionValues(
+    clipTracks,
+    actionBoneTargetRef(layer.id, boneId),
+    Math.max(0, Math.min(shot.durationMs, seedShotTimeMs)),
+  );
+  const sourceExtentMs = characterActionSourceExtentMs(currentAction);
+
+  let boneTracks = currentAction.boneTracks ?? [];
+  for (const [property, rawValue] of Object.entries(changes) as [AnimationProperty, number | undefined][]) {
+    if (rawValue === undefined) continue;
+    if (!Number.isFinite(rawValue)) throw new Error('请输入有效的变换数值。');
+    const translation = property === 'transform.offsetX' || property === 'transform.offsetY';
+    if (translation && !characterBoneAllowsPoseTranslation(bone)) {
+      throw new Error('该骨骼只接受旋转与缩放，位移请使用根骨骼或关闭旋转继承的骨骼。');
+    }
+    const value = property === 'transform.rotationDeg'
+      ? clampCharacterBonePoseRotation(bone, rawValue)
+      : rawValue;
+    if (
+      (property === 'transform.scaleX' || property === 'transform.scaleY') &&
+      (value < CHARACTER_PART_MIN_SCALE || value > CHARACTER_PART_MAX_SCALE)
+    ) {
+      throw new Error(
+        `缩放范围为 ${CHARACTER_PART_MIN_SCALE * 100}%～${CHARACTER_PART_MAX_SCALE * 100}%。`,
+      );
+    }
+    boneTracks = upsertInstanceActionBoneTrack(
+      boneTracks,
+      boneId,
+      property,
+      sourceTimeMs,
+      value,
+      seed[property],
+      sourceExtentMs,
+    );
+  }
+  const nextAction = LayeredCharacterActionSchema.parse({ ...currentAction, boneTracks });
+  return replaceCharacterActions(
+    project,
+    character,
+    (character.actions ?? []).map((candidate) =>
+      candidate.id === nextAction.id ? nextAction : candidate),
+  );
+}
+
+/** Delete all Bone source keys at one source frame; the 0 ms reference stays. */
+export function deleteCharacterActionInstanceBoneKeyAtSourceFrame(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  sourceFrameTimeMs: number,
+): Project {
+  const context = currentInstanceEditContext(project, edit);
+  const sourceFrameIndex = actionSourceFrameIndex(sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(context.mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
+  }
+  const targetTimeMs = frameTimeMs(sourceFrameIndex);
+  if (targetTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
+  const target = actionBoneTargetRef(context.layer.id, boneId);
+  const tracks = actionBoneTracksAsAnimationTracks(context.action, context.layer.id, boneId);
+  if (!compositeKeyTimesForTarget(tracks, target).includes(targetTimeMs)) {
+    throw new Error('找不到要删除的骨骼源关键帧。');
+  }
+  const next = deleteTargetKeyAtTime(tracks, target, targetTimeMs, {
+    protectedBaseMessage: '0 秒基础姿势关键帧不可删除。',
+    missingMessage: '找不到要删除的骨骼源关键帧。',
+  });
+  const extentMs = characterActionSourceExtentMs(context.action);
+  const normalized = next.map((track) => {
+    if (track.keys.length >= 2) return track;
+    const [only] = track.keys;
+    if (!only) {
+      return {
+        ...track,
+        keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear' as const },
+          { timeMs: Math.max(frameTimeMs(1), extentMs), value: 0, interpolationToNext: 'linear' as const },
+        ],
+      };
+    }
+    const tailTime = Math.max(frameTimeMs(1), extentMs, only.timeMs + frameTimeMs(1));
+    return {
+      ...track,
+      keys: [only, { timeMs: tailTime, value: only.value, interpolationToNext: 'linear' as const }],
+    };
+  });
+  if (normalized.every((track, index) => track === tracks[index])) return project;
+  return storeActionBoneTracks(project, edit, boneId, normalized);
+}
+
+/** Delete the Bone source key resolved on the edit. */
+export function deleteCharacterActionInstanceBoneKey(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+): Project {
+  return deleteCharacterActionInstanceBoneKeyAtSourceFrame(project, edit, boneId, edit.sourceFrameTimeMs);
+}
+
+/** Atomically retime a batch of Bone source keys by a source-frame delta. */
+export function retimeCharacterActionInstanceSourceBoneKeys(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  fromSourceFrameTimesMs: readonly number[],
+  sourceDeltaFrames: number,
+): Project {
+  const context = currentInstanceEditContext(project, edit);
+  const fromTimesMs = editableSourceFrameTimes(context.mapping, fromSourceFrameTimesMs);
+  if (!Number.isInteger(sourceDeltaFrames)) throw new Error('帧偏移量必须是整数。');
+  if (sourceDeltaFrames === 0) return project;
+  const target = actionBoneTargetRef(context.layer.id, boneId);
+  const tracks = actionBoneTracksAsAnimationTracks(context.action, context.layer.id, boneId);
+  const extentMs = characterActionSourceExtentMs(context.action);
+  const plan = planTargetKeysRetime(
+    tracks,
+    target,
+    extentMs,
+    { fromTimesMs, deltaFrames: sourceDeltaFrames },
+    SOURCE_RETIME_POLICY,
+  );
+  if (!plan.changed) return project;
+  for (const move of plan.moves) {
+    const targetFrame = actionSourceFrameIndex(move.toTimeMs);
+    if (!isCharacterActionSourceFrameEditable(context.mapping, targetFrame)) {
+      throw new Error('目标时间不能超出动作源范围。');
+    }
+  }
+  return storeActionBoneTracks(project, edit, boneId, applyTargetKeyMoves(tracks, target, plan.moves));
+}
+
+/** Plan the Bone source-key shift without mutating the project. */
+export function planCharacterActionInstanceSourceBoneKeysRetime(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  fromSourceFrameTimesMs: readonly number[],
+  sourceDeltaFrames: number,
+): { changed: boolean; moves: readonly { fromTimeMs: number; toTimeMs: number }[] } {
+  const mapping = requireSupportedMapping(edit);
+  const fromTimesMs = editableSourceFrameTimes(mapping, fromSourceFrameTimesMs);
+  const target = actionBoneTargetRef(edit.layerId, boneId);
+  return planTargetKeysRetime(
+    actionBoneTracksAsAnimationTracks(edit.action, edit.layerId, boneId),
+    target,
+    characterActionSourceExtentMs(edit.action),
+    { fromTimesMs, deltaFrames: sourceDeltaFrames },
+    SOURCE_RETIME_POLICY,
+  );
+}
+
+/** Set the outgoing easing of one Bone source composite key. */
+export function setCharacterActionInstanceBoneKeyEasingAtSourceFrame(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  sourceFrameTimeMs: number,
+  interpolationToNext: AnimationKey['interpolationToNext'],
+): Project {
+  const context = currentInstanceEditContext(project, edit);
+  const sourceFrameIndex = actionSourceFrameIndex(sourceFrameTimeMs);
+  if (!isCharacterActionSourceFrameEditable(context.mapping, sourceFrameIndex)) {
+    throw new Error('源关键帧不在可编辑的源时间范围内。');
+  }
+  const targetTimeMs = frameTimeMs(sourceFrameIndex);
+  if (!actionBoneCompositeTimes(edit, boneId).includes(targetTimeMs)) {
+    throw new Error('找不到要修改补间的骨骼源关键帧。');
+  }
+  const target = actionBoneTargetRef(context.layer.id, boneId);
+  const tracks = actionBoneTracksAsAnimationTracks(context.action, context.layer.id, boneId);
+  const next = setTargetKeyEasing(tracks, target, targetTimeMs, interpolationToNext, {
+    missingOutgoingMessage: '当前骨骼源关键帧没有可修改的补间区间。',
+  });
+  if (next === tracks) return project;
+  return storeActionBoneTracks(project, edit, boneId, next);
+}
+
+/** Paste a full Bone pose at the edit's source frame (same seed semantics). */
+export function pasteCharacterActionInstanceBonePose(
+  project: Project,
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  pose: Record<AnimationProperty, number>,
+): Project {
+  return writeCharacterActionInstanceBoneValues(project, edit, boneId, pose);
+}
+
+/** Source key projections of one Bone (including the non-loop terminal hold). */
+export function characterActionInstanceBoneKeyShotTimes(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+): number[] {
+  return [...new Set(characterActionInstanceBoneKeyRefs(edit, boneId).map((ref) => ref.shotTimeMs))]
+    .sort((left, right) => left - right);
+}
+
+/** Lane outgoing-interval probe for a Bone marker displayed at `shotTimeMs`. */
+export function characterActionInstanceBoneHasOutgoingIntervalAtShotTime(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  shotTimeMs: number,
+): boolean {
+  const ref = characterActionInstanceBoneKeyRefs(edit, boneId)
+    .find((candidate) => candidate.shotTimeMs === shotTimeMs);
+  if (ref) return characterActionInstanceBoneHasOutgoingInterval(edit, boneId, ref.sourceFrameTimeMs);
+  const sample = resolveCharacterActionSourceSample(edit.event, edit.action, shotTimeMs);
+  if (!sample) return false;
+  return characterActionInstanceBoneHasOutgoingInterval(edit, boneId, sample.sourceFrameTimeMs);
+}
+
+/** Lane easing probe for a Bone marker displayed at `shotTimeMs`. */
+export function characterActionInstanceBoneCompositeKeyEasingAtShotTime(
+  edit: ResolvedCharacterActionInstanceEdit,
+  boneId: string,
+  shotTimeMs: number,
+) {
+  const ref = characterActionInstanceBoneKeyRefs(edit, boneId)
+    .find((candidate) => candidate.shotTimeMs === shotTimeMs);
+  if (ref) return characterActionInstanceBoneCompositeKeyEasing(edit, boneId, ref.sourceFrameTimeMs);
+  const sample = resolveCharacterActionSourceSample(edit.event, edit.action, shotTimeMs);
+  if (!sample) return null;
+  return characterActionInstanceBoneCompositeKeyEasing(edit, boneId, sample.sourceFrameTimeMs);
 }

@@ -397,6 +397,24 @@ export function characterActionSourceKeyFrameTimes(
   ].sort((left, right) => left - right);
 }
 
+/** #1534 the same source key times for one Bone track address. */
+export function characterActionSourceBoneKeyFrameTimes(
+  action: LayeredCharacterAction,
+  boneId: string,
+  mapping: CharacterActionSourceMapping,
+): number[] {
+  return [
+    ...new Set(
+      (action.boneTracks ?? [])
+        .filter((track) => track.boneId === boneId)
+        .flatMap((track) => track.keys.map((key) => key.timeMs))
+        .filter((timeMs) =>
+          timeMs >= mapping.sourceStartMs &&
+          (mapping.loop ? timeMs < mapping.sourceEndMs : timeMs <= mapping.sourceEndMs)),
+    ),
+  ].sort((left, right) => left - right);
+}
+
 /** Shot projection of one persisted source frame, or null when not visible. */
 export function characterActionSourceFrameShotTime(
   event: Pick<CharacterActionEvent, 'startMs' | 'endMs'>,
