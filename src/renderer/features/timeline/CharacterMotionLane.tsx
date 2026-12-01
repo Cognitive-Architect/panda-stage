@@ -1066,7 +1066,10 @@ export function CharacterMotionLane({
 
   const activateKey = (targetKey: string, timeMs: number, shiftKey = false): void => {
     setError(null);
+    selectionStore.selectRootKeys([]);
     selectTarget(targetKey);
+    // A Bone/Part/SOURCE key is not selection of its containing action segment.
+    selectionStore.selectCharacterAction(null);
     const instanceRef = targetKey.startsWith(BONE_TARGET_PREFIX)
       ? undefined
       : resolveInstanceRefAt(targetKey, timeMs);

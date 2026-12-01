@@ -700,7 +700,7 @@ export function TimelineDock({
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
-          suspended={playbackActive}
+          suspended={playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);
             batchTimeButton.current?.focus();

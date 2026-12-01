@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ProjectSchema, migrateProject, ShotService, upsertCharacterActionEvent } from '../../src/domain';
+import { LayerMotionService, ProjectSchema, migrateProject, ShotService, upsertCharacterActionEvent } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerSelectionStore } from '../../src/renderer/stores/selectionStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
@@ -9,6 +9,37 @@ import { buildProject, buildProjectWithAnimation, IDS } from './domain/testProje
 import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
 
 describe('LayerSelectionStore project boundary', () => {
+  it('owns precise root-key selection as session state and reconciles deletion/layer/reopen boundaries', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const motion = new LayerMotionService();
+    const base = buildProject();
+    const screen = ProjectSchema.parse({ ...base, shots: base.shots.map(shot => ({ ...shot,
+      layers: shot.layers.map(layer => layer.id === IDS.layerAsset ? { ...layer, cameraSpace: 'screen' } : layer),
+    })) });
+    const project = motion.applyTransform(screen, { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 1000, autoKey: true }, { x: 100 });
+    try {
+      editor.open('D:/root-keys', project);
+      selection.select(IDS.layerAsset);
+      const before = editor.getSnapshot();
+      selection.selectRootKeys([1000, 1000, 42]);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([1000]);
+      expect(editor.getSnapshot()).toBe(before);
+      expect(editor.history.getSnapshot().undoCount).toBe(0);
+      editor.updateProject(motion.deleteKey(project, { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 1000 }));
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+      editor.open('D:/root-keys', project);
+      selection.selectRootKeys([1000]);
+      selection.select(IDS.layerChar);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+      selection.select(IDS.layerAsset);
+      selection.selectRootKeys([1000]);
+      editor.open('D:/root-keys', project);
+      expect(selection.getSelectedLayerId()).toBe(IDS.layerAsset);
+      expect(selection.getSelectedRootKeyTimes()).toEqual([]);
+    } finally { selection.dispose(); shots.dispose(); }
+  });
   it('keeps an applicable character root selected when selecting its action segment', () => {
     const base = buildProjectWithAnimation();
     const actionId = '00000000-0000-4000-8000-000000000604';

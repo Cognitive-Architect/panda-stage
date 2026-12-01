@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -1176,13 +1177,13 @@ export function MotionKeyLaneControl({
   onDeleteKey,
   onSetEasing,
 }: MotionKeyLaneControlProps): React.JSX.Element {
-  const [selectedTimes, setSelectedTimes] = useState<number[]>([]);
+  const selectedTimes = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedRootKeyTimes);
+  const setSelectedTimes = selectionStore.selectRootKeys;
   const [dragPreview, setDragPreview] = useState<MotionKeyDragPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [protectedCue, setProtectedCue] = useState(false);
 
   useEffect(() => {
-    setSelectedTimes([]);
     setDragPreview(null);
     setError(null);
     setProtectedCue(false);
@@ -1230,10 +1231,10 @@ export function MotionKeyLaneControl({
     setError(null);
     setProtectedCue(false);
     if (shiftKey) {
-      setSelectedTimes((current) =>
-        current.includes(timeMs)
-          ? current.filter((candidate) => candidate !== timeMs)
-          : [...current, timeMs].sort((left, right) => left - right),
+      setSelectedTimes(
+        selectedTimes.includes(timeMs)
+          ? selectedTimes.filter((candidate) => candidate !== timeMs)
+          : [...selectedTimes, timeMs].sort((left, right) => left - right),
       );
       return;
     }
