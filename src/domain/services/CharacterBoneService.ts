@@ -444,6 +444,19 @@ export class CharacterBoneService {
       }
     }
     const bones = tree.bones.filter((bone) => !descendants.has(bone.id));
+    // #1532: deleting a Bone (or its subtree) must not leave a dangling Bone
+    // track on a saved action. Tracks are pruned with the Bone; an action whose
+    // only remaining content would be gone is refused instead of being deleted
+    // behind the author's back.
+    const actions = (character.actions ?? []).map((action) => {
+      if (!('kind' in action) || !action.boneTracks?.length) return action;
+      const remaining = action.boneTracks.filter((track) => !descendants.has(track.boneId));
+      if (remaining.length === action.boneTracks.length) return action;
+      if (remaining.length === 0 && action.tracks.length === 0) {
+        throw new Error(`动作「${action.name}」只由将被删除的骨骼驱动，请先删除该动作或改绑其他骨骼。`);
+      }
+      return { ...action, ...(remaining.length > 0 ? { boneTracks: remaining } : { boneTracks: undefined }) };
+    });
     // #1459: a deleted Bone must not leave a dangling vector skin behind.
     const remainingBoneIds = new Set(bones.map((bone) => bone.id));
     const prunedSkins = pruneCharacterVectorSkins(character, {
@@ -452,6 +465,7 @@ export class CharacterBoneService {
     });
     const nextCharacter = AdaptivePartsCharacterSchema.parse({
       ...character,
+      actions,
       ...(bones.length === 0 ? { bones: undefined } : { bones }),
       ...(prunedSkins.changed
         ? { vectorSkins: prunedSkins.skins.length > 0 ? prunedSkins.skins : undefined }

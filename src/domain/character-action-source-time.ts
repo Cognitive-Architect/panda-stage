@@ -99,10 +99,14 @@ export interface CharacterActionSourceShotTime {
   readonly loopIndex: number;
 }
 
-/** Last authored time of the referenced action source (its terminal key). */
+/**
+ * Last authored time of the referenced action source (its terminal key). Part
+ * and Bone tracks share one source clock (#1532), so the extent is the maximum
+ * terminal time over both target types.
+ */
 export function characterActionSourceExtentMs(action: LayeredCharacterAction): number {
   let extent = 0;
-  for (const track of action.tracks) {
+  for (const track of [...action.tracks, ...(action.boneTracks ?? [])]) {
     const last = track.keys.at(-1);
     if (last && last.timeMs > extent) extent = last.timeMs;
   }

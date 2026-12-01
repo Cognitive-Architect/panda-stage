@@ -865,6 +865,20 @@ export const ProjectV48Schema = ProjectV48DataSchema.superRefine(validateProject
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
+/**
+ * Frozen v49 envelope before layered Character actions could carry Bone pose
+ * tracks (#1532). `boneTracks` is optional, so a v49 project reads through this
+ * envelope unchanged; the bump only stops an older build from silently
+ * dropping authored Bone channels.
+ */
+const ProjectV49DataSchema = ProjectV48DataSchema.extend({
+  schemaVersion: z.literal(49),
+});
+
+export const ProjectV49Schema = ProjectV49DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),
   shots: z.array(ShotV46Schema),

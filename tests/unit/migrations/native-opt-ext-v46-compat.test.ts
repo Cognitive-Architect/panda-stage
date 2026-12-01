@@ -172,7 +172,7 @@ describe('P2-04 (#1402/#1403 + AN #1265) v46 -> current compatibility fixtures &
   it('migrates legacy v46 projects without autoFraming or offsetMs to the current schema with exact defaults', () => {
     const rawV46 = createLegacyV46ProjectFixture();
     expect(detectSchemaVersion(rawV46)).toBe(46);
-    expect(PROJECT_SCHEMA_VERSION).toBe(49);
+    expect(PROJECT_SCHEMA_VERSION).toBe(50);
     expect(ProjectV46Schema.safeParse(rawV46).success).toBe(true);
 
     const migrated = migrateProject(rawV46);

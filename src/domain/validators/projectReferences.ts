@@ -240,7 +240,20 @@ export function validateProjectReferences(
       if ('kind' in action) {
         if (character.mode !== 'adaptive-parts') {
           addIssue(context, ['characters', characterIndex, 'actions', actionIndex], 'Layered actions require an Adaptive Parts Character.');
+          return;
         }
+        // #1532 a Bone channel must address a Bone of this exact Character
+        // definition; otherwise it would play as a silently ignored track.
+        const boneIds = new Set((character.bones ?? []).map((bone) => bone.id));
+        action.boneTracks?.forEach(({ boneId }, boneTrackIndex) => {
+          if (!boneIds.has(boneId)) {
+            addIssue(
+              context,
+              ['characters', characterIndex, 'actions', actionIndex, 'boneTracks', boneTrackIndex, 'boneId'],
+              `Layered action Bone track references unknown Bone: ${boneId}`,
+            );
+          }
+        });
         return;
       }
       if (!animations.has(action.animationId)) {

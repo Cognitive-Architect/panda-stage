@@ -4,6 +4,7 @@ import { LayeredCharacterActionSchema, type CharacterAction } from '../models/ch
 import { characterActionSegmentsCompete } from '../character-action-mix';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { captureMotionTrackRange } from '../user-motion-presets';
+import { hasAuthoredCharacterBoneMotion } from './CharacterBoneService';
 import { frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 
 function replaceShot(project: Project, shot: Shot): Project {
@@ -26,9 +27,15 @@ function selectedCharacterShot(project: Project, shotId: string, layerId: string
   return { shot, characterId: layer.source.characterId };
 }
 
-/** Capture selected Part tracks as a named action on the same Character definition. */
+/**
+ * Capture selected Part and/or Bone tracks as a named action on the same
+ * Character definition. #1532: a pure Bone capture is a first-class action, so
+ * a Bone-only clip saves `boneTracks` with `tracks: []` instead of failing.
+ */
 export function saveLayeredCharacterAction(project: Project, shotId: string, layerId: string, input: {
   name: string; startMs: number; endMs: number; partIds: readonly string[]; headAnchorPartId?: string;
+  /** #1532 Bones whose authored pose channels are captured into `boneTracks`. */
+  boneIds?: readonly string[];
 }, createId: () => string = () => crypto.randomUUID()): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const character = project.characters.find(({ id }) => id === characterId);
@@ -53,11 +60,26 @@ export function saveLayeredCharacterAction(project: Project, shotId: string, lay
       keys: saved.keys.map(({ frameOffset, ...key }) => ({ ...key, timeMs: frameTimeMs(frameOffset) })),
     }];
   });
-  if (!tracks.length) throw new Error('所选身体部件没有可保存的属性轨。');
+  const boneIds = new Set(input.boneIds ?? []);
+  const boneTracks = clip.tracks.flatMap((track) => {
+    if (track.target.kind !== 'character-bone' || !boneIds.has(track.target.boneId)) return [];
+    // Only authored Bone channels become action tracks; a neutral 0 ms key is
+    // an implicit default, not an authored pose.
+    if (!hasAuthoredCharacterBoneMotion(shot.layers.find(({ id }) => id === layerId), track.target.boneId)) {
+      return [];
+    }
+    const saved = captureMotionTrackRange(track, startMs, endMs, false);
+    return [{
+      property: saved.property, boneId: track.target.boneId,
+      keys: saved.keys.map(({ frameOffset, ...key }) => ({ ...key, timeMs: frameTimeMs(frameOffset) })),
+    }];
+  });
+  if (!tracks.length && !boneTracks.length) throw new Error('所选身体部件与骨骼没有可保存的属性轨。');
   if (input.headAnchorPartId && !tracks.some(({ partId }) => partId === input.headAnchorPartId)) {
     throw new Error('请选择已勾选且有动作轨的身体部件作为头部跟随锚点。');
   }
   const action = LayeredCharacterActionSchema.parse({ id: createId(), name, kind: 'layered', tracks,
+    ...(boneTracks.length ? { boneTracks } : {}),
     headAnchorPartId: input.headAnchorPartId });
   return ProjectSchema.parse({ ...project, characters: project.characters.map((entry) => entry === character
     ? { ...character, actions: [...(character.actions ?? []), action] } : entry) });

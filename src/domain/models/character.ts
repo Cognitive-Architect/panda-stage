@@ -912,17 +912,26 @@ export const CharacterActionInstanceScopeSchema = z
   })
   .strict();
 
-export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safeExtend({
+const LayeredCharacterActionV49DecorationsShape = {
   partPivotOffsets: z.array(z.object({ partId: IdSchema, offset: ArmPointSchema }).strict()).optional(),
   /** Source shared action this instance copy was cloned from. */
   originActionId: IdSchema.optional(),
   /** Present only on an instance-editable copy; scoped to one Character Layer. */
   instanceScope: CharacterActionInstanceScopeSchema.optional(),
-}).superRefine(({ tracks, partPivotOffsets, originActionId, instanceScope }, context) => {
+};
+
+function validateLayeredActionDecorations(
+  { partPivotOffsets, originActionId, instanceScope }: {
+    partPivotOffsets?: readonly { partId: string }[];
+    originActionId?: string;
+    instanceScope?: { layerId: string };
+  },
+  mappedPartIds: ReadonlySet<string>,
+  context: z.RefinementCtx,
+): void {
   const seen = new Set<string>();
   partPivotOffsets?.forEach(({ partId }, index) => {
-    if (seen.has(partId) || !tracks.some(track => track.partId === partId &&
-      (track.property === 'transform.rotationDeg' || track.property === 'transform.scaleX' || track.property === 'transform.scaleY'))) {
+    if (seen.has(partId) || !mappedPartIds.has(partId)) {
       context.addIssue({ code: 'custom', path: ['partPivotOffsets', index], message: 'Pivot calibration requires a mapped rotation or scale.' });
     }
     seen.add(partId);
@@ -933,9 +942,102 @@ export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safe
   if (originActionId && !instanceScope) {
     context.addIssue({ code: 'custom', path: ['originActionId'], message: 'An action origin is only valid on an instance-scoped copy.' });
   }
+}
+
+/**
+ * Frozen v49 layered action: Part tracks only, at least one track. Kept so a
+ * v49 reader never silently reinterprets the pre-#1532 meaning of `tracks`.
+ */
+export const LayeredCharacterActionV49Schema = LayeredCharacterActionV37Schema.safeExtend(
+  LayeredCharacterActionV49DecorationsShape,
+).superRefine(({ tracks, ...rest }, context) => {
+  validateLayeredActionDecorations(
+    rest,
+    new Set(tracks.filter(track => track.property === 'transform.rotationDeg' ||
+      track.property === 'transform.scaleX' || track.property === 'transform.scaleY')
+      .map(track => track.partId)),
+    context,
+  );
 });
 
-const CharacterActionV37Schema = z.union([BakedCharacterActionSchema, LayeredCharacterActionV37Schema]);
+/**
+ * #1532 one Bone pose channel of a layered action. The address is
+ * `(boneId, property)`; values are the same parent-space pose offsets a Bone
+ * Clip key authors, so an action never stores a rest/world matrix.
+ */
+export const CharacterBoneActionTrackSchema = z.object({
+  boneId: IdSchema,
+  property: AnimationPropertySchema,
+  /** Key 0 is the source reference; `timeMs` is action-local source time. */
+  keys: z.array(AnimationKeySchema).min(2),
+}).strict();
+
+function validateActionKeys(
+  keys: readonly { timeMs: number; value: number }[],
+  property: string,
+  context: z.RefinementCtx,
+  path: (string | number)[],
+): void {
+  const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
+  if (keys[0]?.timeMs !== 0 || keys.some((key, keyIndex) =>
+    (keyIndex > 0 && key.timeMs <= keys[keyIndex - 1]!.timeMs) ||
+    (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)))) {
+    context.addIssue({ code: 'custom', path, message: 'Invalid layered action track.' });
+  }
+}
+
+/**
+ * #1532 the single layered-action shape. A `layered` action carries Part pose
+ * tracks, Bone pose tracks, or both; at least one valid track must exist so an
+ * empty definition can never become a silent no-op.
+ */
+export const LayeredCharacterActionSchema = z.object({
+  id: IdSchema,
+  name: NameSchema,
+  kind: z.literal('layered'),
+  tracks: z.array(z.object({
+    partId: IdSchema,
+    property: AnimationPropertySchema,
+    keys: z.array(AnimationKeySchema).min(2),
+  }).strict()),
+  /** #1532 Bone pose channels; absent on every pre-v50 action. */
+  boneTracks: z.array(CharacterBoneActionTrackSchema).optional(),
+  headAnchorPartId: IdSchema.optional(),
+  ...LayeredCharacterActionV49DecorationsShape,
+}).strict().superRefine(({ tracks, boneTracks, headAnchorPartId, ...rest }, context) => {
+  if (tracks.length + (boneTracks?.length ?? 0) === 0) {
+    context.addIssue({ code: 'custom', path: ['tracks'], message: 'A layered action requires at least one Part or Bone track.' });
+  }
+  const addresses = new Set<string>();
+  tracks.forEach(({ partId, property, keys }, index) => {
+    const address = `part:${partId}:${property}`;
+    if (addresses.has(address)) {
+      context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Invalid or duplicate layered action track.' });
+    }
+    addresses.add(address);
+    validateActionKeys(keys, property, context, ['tracks', index]);
+  });
+  const boneAddresses = new Set<string>();
+  boneTracks?.forEach(({ boneId, property, keys }, index) => {
+    const address = `bone:${boneId}:${property}`;
+    if (boneAddresses.has(address)) {
+      context.addIssue({ code: 'custom', path: ['boneTracks', index], message: 'Invalid or duplicate layered action Bone track.' });
+    }
+    boneAddresses.add(address);
+    validateActionKeys(keys, property, context, ['boneTracks', index]);
+  });
+  if (headAnchorPartId && !tracks.some(({ partId }) => partId === headAnchorPartId)) {
+    context.addIssue({ code: 'custom', path: ['headAnchorPartId'], message: 'The head anchor must have an action track.' });
+  }
+  validateLayeredActionDecorations(
+    rest,
+    new Set(tracks.filter(track => track.property === 'transform.rotationDeg' ||
+      track.property === 'transform.scaleX' || track.property === 'transform.scaleY')
+      .map(track => track.partId)),
+    context,
+  );
+});
+
 export const CharacterActionSchema = z.union([BakedCharacterActionSchema, LayeredCharacterActionSchema]);
 
 const BodyPosePartV39Schema = z.strictObject({
@@ -1326,7 +1428,7 @@ const SingleImageCharacterWithTalkingSchema = SingleImageCharacterV28Schema.safe
 const CompositeCharacterWithTalkingSchema = CompositeCharacterV28Schema.safeExtend(ExpressionTalkingShape);
 const AdaptivePartsCharacterV34Schema = AdaptivePartsCharacterV28Schema.safeExtend(ExpressionTalkingShape);
 const CurrentCharacterActionsShape = {
-  actions: z.array(CharacterActionV37Schema).max(64).optional(),
+  actions: z.array(CharacterActionSchema).max(64).optional(),
 };
 const CurrentCharacterFields = { ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);

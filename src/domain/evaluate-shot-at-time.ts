@@ -19,6 +19,7 @@ import type {
   GraphicPlaybackEvent,
 } from './models';
 import type { MouthCueEvent, MouthCueState, CharacterActionEvent } from './models/timeline-event';
+import type { AnimationProperty } from './models/animationCore';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
@@ -32,7 +33,12 @@ import {
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
 import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
 import { evaluateLayerMotionAtTime, type EvaluatedLayerMotion } from './evaluate-layer-motion';
-import { evaluateAnimationClipAtTime, evaluateAnimationEase, type EvaluatedAnimationValue } from './evaluate-animation-core';
+import {
+  evaluateAnimationClipAtTime,
+  evaluateAnimationEase,
+  evaluateAnimationTrackAtTime,
+  type EvaluatedAnimationValue,
+} from './evaluate-animation-core';
 import {
   evaluateCompositeFacePoseAtTime,
   type EvaluatedCharacterNodePose,
@@ -61,7 +67,9 @@ import {
 } from './layer-animation';
 import { resolveCharacterActionForLayer } from './character-part-animation';
 import {
+  characterActionBoneChannelOwners,
   characterActionEventEffectiveWeight,
+  mixCharacterActionValues,
   type CharacterActionMixSegment,
 } from './character-action-mix';
 import {
@@ -152,6 +160,16 @@ export interface EvaluatedLayer {
     readonly segmentCount: number;
     readonly degradedSegmentIds: readonly string[];
   };
+  /**
+   * #1532 Bone channels the active layered action(s) actually wrote at this
+   * instant. Ownership readers (direct posing, Inspector availability, end
+   * effector lock) use this instead of guessing from the Clip alone.
+   */
+  characterBoneActionChannels?: {
+    readonly boneId: string;
+    readonly property: AnimationProperty;
+    readonly eventId: string;
+  }[];
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
   animationFrame?: {
@@ -1084,6 +1102,29 @@ export function evaluateShotAtTime(
               : {}),
           }
         : undefined;
+      // #1532 Bone channels: the active segments author Bone pose values in the
+      // same parent space the Layer Clip authors them, so one mix pass produces
+      // them next to the Part channels and FK stays the only consumer.
+      const segments = layeredSegments.map((segment) => segment.contribution);
+      const adaptiveCharacter = character?.mode === 'adaptive-parts' ? character : undefined;
+      const boneActionValues: EvaluatedAnimationValue[] = !adaptiveCharacter || segments.length === 0
+        ? []
+        : needsMix
+          ? mixCharacterActionValues({
+              layerId: layer.id,
+              baseValues: [],
+              segments,
+              character: adaptiveCharacter,
+              protectedPartIds: new Set<string>(),
+            }).values.filter((value) => value.target.kind === 'character-bone')
+          : primarySegment!.action.boneTracks?.map((track) => ({
+              target: { kind: 'character-bone' as const, layerId: layer.id, boneId: track.boneId },
+              property: track.property,
+              value: evaluateAnimationTrackAtTime(track, primarySegment!.resolved.localTimeMs),
+            })) ?? [];
+      const boneActionChannels = adaptiveCharacter && segments.length > 0
+        ? characterActionBoneChannelOwners(segments, adaptiveCharacter)
+        : undefined;
       const degradedMixSegmentIds = activeActionEvents
         .filter((event) => {
           const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
@@ -1133,14 +1174,19 @@ export function evaluateShotAtTime(
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
+      // #1532: an action Bone channel replaces the Clip value of the same
+      // channel (mixed absolute value), so appending it keeps one FK read.
+      const boneValues: EvaluatedAnimationValue[] = boneActionValues.length > 0
+        ? [...(animationValues ?? []), ...boneActionValues]
+        : (animationValues ?? []);
       const characterBonePose =
-        clip?.version === 1 &&
         character?.mode === 'adaptive-parts' &&
-        (character.bones?.length ?? 0) > 0
+        (character.bones?.length ?? 0) > 0 &&
+        (clip?.version === 1 || boneActionValues.length > 0)
           ? evaluatedCharacterBonePoseList(
               evaluateCharacterBonePose({
                 character,
-                values: animationValues ?? [],
+                values: boneValues,
                 layerId: layer.id,
               }),
             )
@@ -1189,6 +1235,7 @@ export function evaluateShotAtTime(
         currentExpressionId: preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
         ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+        ...(boneActionChannels?.length ? { characterBoneActionChannels: boneActionChannels } : {}),
         ...(activeActionEvents.length > 1
           ? { characterActionMix: { segmentCount: layeredSegments.length, degradedSegmentIds: degradedMixSegmentIds } }
           : {}),

@@ -49,6 +49,7 @@ import {
   ProjectV46Schema,
   ProjectV47Schema,
   ProjectV48Schema,
+  ProjectV49Schema,
   ProjectV1Schema,
   inferLegacyBackgroundLayerId,
   migrateFormalProject,
@@ -91,6 +92,7 @@ export type DetectedSchemaVersion =
   | 46
   | 47
   | 48
+  | 49
   | 25
   | 24
   | 23
@@ -189,6 +191,7 @@ export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
     version === 46 ||
     version === 47 ||
     version === 48 ||
+    version === 49 ||
     version === PROJECT_SCHEMA_VERSION
   ) {
     return version as DetectedSchemaVersion;
@@ -547,6 +550,9 @@ export function migrateProject(input: unknown): Project {
     case 48:
       // v48 predates the #1522 NLA blend fields, which are optional per event.
       return ProjectSchema.parse({ ...ProjectV48Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
+    case 49:
+      // v49 predates #1532 Bone tracks, which are optional per layered action.
+      return ProjectSchema.parse({ ...ProjectV49Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
     case PROJECT_SCHEMA_VERSION:
       // Current projects are validated without an implicit compatibility rewrite.
       project = ProjectSchema.parse(input);
