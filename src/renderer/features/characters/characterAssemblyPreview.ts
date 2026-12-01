@@ -216,6 +216,64 @@ export function assemblyBoundsExceedFrame(
 }
 
 /**
+ * Largest area of the Assembly viewport that is actually free.
+ *
+ * The preview viewport already sits inside the Dockview stage panel, so its
+ * own box is the real available stage. Only overlays that physically cover it
+ * may be subtracted: expanded floating composite panels and the fine-tune
+ * panel. Legacy shell hosts (the old bottom workspace and the resource drawer)
+ * no longer exist in the workbench; querying them risked subtracting space
+ * Dockview had already allocated, so the fit area is derived from the real
+ * viewport and real overlays only.
+ */
+export function resolveAssemblyViewportFitArea(
+  viewport: HTMLDivElement,
+  fineTunePanel: HTMLDivElement | null,
+  floating = false,
+): AssemblyViewportRect {
+  const container = {
+    width: viewport.clientWidth,
+    height: viewport.clientHeight,
+  };
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { x: 0, y: 0, ...container };
+  }
+
+  const viewportBounds = viewport.getBoundingClientRect();
+  const originX = viewportBounds.left + viewport.clientLeft;
+  const originY = viewportBounds.top + viewport.clientTop;
+  const occlusions: DOMRect[] = [];
+  if (floating) {
+    const root = viewport.closest('.character-float-detail');
+    for (const panel of root?.querySelectorAll('.character-float-panel[data-expanded="true"]') ?? []) {
+      const bounds = panel.getBoundingClientRect();
+      occlusions.push(new DOMRect(bounds.x - 8, viewportBounds.top, bounds.width + 16, viewportBounds.height));
+    }
+  }
+  if (fineTunePanel && !floating) {
+    const panelStyle = window.getComputedStyle(fineTunePanel);
+    if (
+      panelStyle.display !== 'none' &&
+      panelStyle.visibility === 'visible' &&
+      Number(panelStyle.opacity) > 0.01
+    ) {
+      occlusions.push(fineTunePanel.getBoundingClientRect());
+    }
+  }
+
+  const localOcclusions = occlusions.flatMap((bounds): AssemblyViewportRect[] => {
+    const left = Math.max(0, bounds.left - originX);
+    const top = Math.max(0, bounds.top - originY);
+    const right = Math.min(container.width, bounds.right - originX);
+    const bottom = Math.min(container.height, bounds.bottom - originY);
+    return right > left && bottom > top
+      ? [{ x: left, y: top, width: right - left, height: bottom - top }]
+      : [];
+  });
+  return largestUnoccludedAssemblyViewportRect(container, localOcclusions);
+}
+
+/**
  * Returns the largest rectangle left uncovered by overlay panels, measured
  * from the viewport's content origin.
  */

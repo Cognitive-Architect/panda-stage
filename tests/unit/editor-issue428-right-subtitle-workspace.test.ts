@@ -14,12 +14,12 @@ describe('Issue #428 Right Subtitle Workspace R2', () => {
       'src/renderer/features/timeline/PendingDialoguePlacement.tsx',
     );
 
-    expect(shell.match(/<PendingDialoguePlacementProvider>/gu)).toHaveLength(1);
-    expect(shell.indexOf('<PendingDialoguePlacementProvider>')).toBeLessThan(
-      shell.indexOf('className="editor-body"'),
+    expect(shell.match(/<PendingDialoguePlacementProvider desktopWorkbench>/gu)).toHaveLength(1);
+    expect(shell.indexOf('<PendingDialoguePlacementProvider desktopWorkbench>')).toBeLessThan(
+      shell.indexOf('<EditorWorkbench'),
     );
     expect(shell.indexOf('</PendingDialoguePlacementProvider>')).toBeGreaterThan(
-      shell.indexOf('<BottomWorkspace'),
+      shell.indexOf('<TimelineDock'),
     );
     expect(placement).toContain('createContext<PendingDialoguePlacementContextValue');
     expect(placement).toContain('dialogueStore.previewArrange(');
@@ -56,9 +56,8 @@ describe('Issue #428 Right Subtitle Workspace R2', () => {
     expect(sheet).toMatch(/<GripVertical size=\{14\} \/>/u);
   });
 
-  it('leaves only timeline chrome and tracks in the Bottom Workspace', () => {
+  it('leaves only timeline chrome and tracks in the TimelineDock owner', () => {
     const timeline = source('src/renderer/features/timeline/TimelineDock.tsx');
-    const bottom = source('src/renderer/shell/BottomWorkspace.tsx');
 
     expect(timeline).toContain('data-timeline-layer="toolbar"');
     expect(timeline).toContain('data-timeline-layer="ruler"');
@@ -67,7 +66,6 @@ describe('Issue #428 Right Subtitle Workspace R2', () => {
     expect(timeline).toContain('registerDropTarget({ element, durationMs, pixelsPerMs })');
     expect(timeline).not.toContain('<DialogueSheet');
     expect(timeline).not.toContain('timeline-task-tray');
-    expect(bottom).not.toContain('data-timeline-task-tray-density');
   });
 
   it('bounds the queue and authoring content inside the right surface', () => {

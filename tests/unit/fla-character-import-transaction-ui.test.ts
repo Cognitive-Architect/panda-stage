@@ -135,6 +135,37 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(queryBody).not.toContain("status.status === 'RECOVERY_REQUIRED') {\n        setSafeExitAvailable(true)");
   });
 
+  it('verifies the committed transaction artifacts instead of a fresh revision counter', () => {
+    const shell = source('src/renderer/shell/EditorShell.tsx');
+    const recovery = source('src/renderer/features/fla-import/FlaCharacterCreateRecoveryPanel.tsx');
+    const recoveryBlock = shell.slice(
+      shell.indexOf('const resolvePendingFlaCharacterRecovery'),
+      shell.indexOf('const openProjectCenter'),
+    );
+
+    // A fresh open restarts the session revision at 0, and any later save makes
+    // Main return an identity-only COMMITTED receipt. The panel must hand the
+    // whole trusted outcome to the shell, which verifies the created artifacts.
+    expect(recovery).toContain(
+      "await onResolved(credential, 'committed', status.result)",
+    );
+    expect(recoveryBlock).toContain('committedOutcome?: FlaCharacterCreateOutcome');
+    expect(recoveryBlock).toContain('decideCommittedSettlementForOpenProject({');
+    expect(recoveryBlock).toContain('editorProjectStore.getSavedProjectSnapshot()');
+    expect(recoveryBlock).toContain('getProjectInstanceId()');
+    expect(recoveryBlock).toContain('artifacts !== \'complete\'');
+    expect(recoveryBlock).toContain('没有找到本次创建的角色、默认语音或资源');
+    expect(recoveryBlock).toContain('无法完整核对。核对记录已保留');
+    expect(recoveryBlock).toContain(
+      'reopened.revision < credential.baseRevision + 1',
+    );
+    expect(
+      recoveryBlock.indexOf('verifyCommittedFlaCharacterArtifacts('),
+    ).toBeLessThan(
+      recoveryBlock.indexOf('reopened.revision < credential.baseRevision + 1'),
+    );
+  });
+
   it('keeps the assembled preview, unsupported whole-image fallback, and part collapse in one viewport', () => {
     const flow = source('src/renderer/features/fla-import/FlaCharacterImportFlow.tsx');
     const partsControl = source('src/renderer/features/fla-import/FlaCharacterImportPartsControl.tsx');

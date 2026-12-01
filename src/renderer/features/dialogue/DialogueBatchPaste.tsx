@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AutoSubtitleAudioService,
   attachDialogueManifestIdentities,
@@ -42,7 +42,11 @@ import {
   type ParsedDialogueLine,
 } from './parseDialoguePaste';
 import { NARRATOR_SPEAKER_NAME } from './dialogueSpeaker';
-import type { DialogueAuthoringDraft } from './dialogueAuthoringDraft';
+import {
+  dialogueDraftIdentityKey,
+  useDialogueAuthoringDraft,
+  type DialogueAuthoringDraft,
+} from './dialogueAuthoringDraft';
 import { DialogueBatchAudioRow } from './DialogueBatchAudioRow';
 
 interface ManualAudioOverride {
@@ -59,6 +63,30 @@ interface ImportedAudioBinding {
   readonly sourceStartMs: number;
   readonly sourceEndMs: number;
   readonly textHash?: string;
+}
+
+/**
+ * Everything the batch surface must keep when the user leaves a Shot's task
+ * and returns: stable draft-row identity, logical ordinals, CSV slots, imported
+ * and manually confirmed audio bindings. It is transient UI draft state and is
+ * stored by `DialogueAuthoringDraft` under the same (projectRoot, shotId)
+ * identity as the draft text; it never enters Project, History or disk.
+ */
+interface BatchDraftSession {
+  readonly projectInstanceId: number | null;
+  readonly nextDraftRowId: () => string;
+  readonly stableRows: readonly StableDialogueDraftRow[];
+  readonly confirmedAudio: Record<string, { assetId: string; speakerKey: string }>;
+  readonly preservedLineOrdinals: readonly {
+    raw: string;
+    logicalOrdinal: number;
+  }[] | null;
+  readonly committedMaxOrdinal: number;
+  readonly pendingManifest: ReadonlyArray<readonly [number, PendingManifestLine]>;
+  readonly importedAudio: ReadonlyArray<readonly [string, ImportedAudioBinding]>;
+  readonly lineKeyByDraftRowId: ReadonlyArray<readonly [string, string]>;
+  readonly manifestLineBreak: string | null;
+  readonly manualAudioEntries: Record<string, ManualAudioOverride>;
 }
 
 const autoSubtitleAudioService = new AutoSubtitleAudioService();
@@ -119,23 +147,48 @@ function mappingIssueCopy(line: ParsedDialogueLine): string {
  * transient draft state; DialogueStore.createMany or DialogueStore.applyAudioBatch
  * performs the sole, atomic Project/History commit.
  */
-export function DialogueBatchPaste({
-  draft,
-  onSuccess,
-  showDefaultExpression = true,
-}: {
+interface DialogueBatchPasteProps {
   draft: DialogueAuthoringDraft;
   onSuccess: () => void;
+  onPartialSuccess?: () => void;
   showDefaultExpression?: boolean;
+}
+
+export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.Element {
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const currentShotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
+  const sessionKey = dialogueDraftIdentityKey({
+    projectRoot: snapshot?.projectRoot ?? '',
+    shotId: currentShotId,
+  });
+  const draftState = useDialogueAuthoringDraft(props.draft, sessionKey);
+  const generation = props.draft.getBatchGeneration(sessionKey);
+  return (
+    <DialogueBatchTask
+      {...props}
+      key={JSON.stringify([projectInstanceId, sessionKey, generation])}
+      snapshot={snapshot}
+      currentShotId={currentShotId}
+      projectInstanceId={projectInstanceId}
+      sessionKey={sessionKey}
+      draftState={draftState}
+      generation={generation}
+    />
+  );
+}
+
+function DialogueBatchTask({
+  draft, onSuccess, onPartialSuccess, showDefaultExpression = true,
+  snapshot, currentShotId, projectInstanceId, sessionKey, draftState, generation,
+}: DialogueBatchPasteProps & {
+  snapshot: ReturnType<typeof editorProjectStore.getSnapshot>;
+  currentShotId: string | null;
+  projectInstanceId: number | null;
+  sessionKey: string;
+  draftState: ReturnType<typeof useDialogueAuthoringDraft>;
+  generation: number;
 }): React.JSX.Element {
-  const snapshot = useSyncExternalStore(
-    editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
-  );
-  const currentShotId = useSyncExternalStore(
-    shotStore.subscribe,
-    shotStore.getCurrentShotId,
-  );
   const timelineUi = useTimelineUi();
   const characters: readonly Character[] = snapshot?.project.characters ?? [];
   const audioAssets: readonly AudioAsset[] = useMemo(
@@ -149,69 +202,32 @@ export function DialogueBatchPaste({
     onThumbnailError: onCharacterThumbnailError,
     thumbnails: characterThumbnails,
   } = useCharacterAvatarThumbnails(snapshot, characters);
-  const draftState = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  const [restored] = useState(() => {
+    const saved = draft.getBatchSession<BatchDraftSession>(sessionKey);
+    return saved?.projectInstanceId === projectInstanceId ? saved : undefined;
+  });
   const [commitError, setCommitError] = useState<string | null>(null);
   const [manifestError, setManifestError] = useState<string | null>(null);
   const [manifestNotice, setManifestNotice] = useState<string | null>(null);
   const manifestInputRef = useRef<HTMLInputElement | null>(null);
-  const pendingManifestByLineNumberRef = useRef<Map<number, PendingManifestLine>>(
-    new Map(),
+  const manifestRequestRef = useRef(0);
+  const pendingManifestByLineNumberRef = useRef(new Map(restored?.pendingManifest));
+  const importedAudioByLineKeyRef = useRef(new Map(restored?.importedAudio));
+  const lineKeyByDraftRowIdRef = useRef(new Map(restored?.lineKeyByDraftRowId));
+  const manifestLineBreakRef = useRef(restored?.manifestLineBreak ?? null);
+  const [manualAudioByRowId, setManualAudioByRowId] = useState<Record<string, ManualAudioOverride>>(
+    () => restored?.manualAudioEntries ?? {},
   );
-  const importedAudioByLineKeyRef = useRef<Map<string, ImportedAudioBinding>>(
-    new Map(),
-  );
-  const lineKeyByDraftRowIdRef = useRef<Map<string, string>>(new Map());
-  const manifestLineBreakRef = useRef<string | null>(null);
-  const [manualAudioState, setManualAudioState] = useState<{
-    sessionKey: string;
-    entries: Record<string, ManualAudioOverride>;
-  }>({ sessionKey: '', entries: {} });
-  const [confirmedExtensionToMs, setConfirmedExtensionToMs] = useState<
-    number | null
-  >(null);
-  const previousStableRowsRef = useRef<readonly StableDialogueDraftRow[]>([]);
-  const confirmedAudioByRowIdRef = useRef<
-    Record<string, { assetId: string; speakerKey: string }>
-  >({});
-  const nextDraftRowIdRef = useRef<() => string>(createDraftRowIdGenerator());
-  const preservedLineOrdinalsRef = useRef<
-    readonly { raw: string; logicalOrdinal: number }[] | null
-  >(null);
-  const committedMaxOrdinalRef = useRef<number>(0);
-  const sessionKey = `${snapshot?.projectRoot ?? ''}::${currentShotId ?? ''}`;
-  const lastSessionKeyRef = useRef<string>(sessionKey);
+  const [confirmedExtensionToMs, setConfirmedExtensionToMs] = useState<number | null>(null);
+  const previousStableRowsRef = useRef<readonly StableDialogueDraftRow[]>(restored?.stableRows ?? []);
+  const confirmedAudioByRowIdRef = useRef({ ...restored?.confirmedAudio });
+  const nextDraftRowIdRef = useRef(restored?.nextDraftRowId ?? createDraftRowIdGenerator());
+  const preservedLineOrdinalsRef = useRef(restored?.preservedLineOrdinals ?? null);
+  const committedMaxOrdinalRef = useRef(restored?.committedMaxOrdinal ?? 0);
 
-  // Synchronously reset transient session refs before reconciliation when the
-  // active project or shot changes so no stale draft IDs or audio bindings leak
-  // into the first render of the new session.
-  if (lastSessionKeyRef.current !== sessionKey) {
-    lastSessionKeyRef.current = sessionKey;
-    previousStableRowsRef.current = [];
-    confirmedAudioByRowIdRef.current = {};
-    nextDraftRowIdRef.current = createDraftRowIdGenerator();
-    preservedLineOrdinalsRef.current = null;
-    committedMaxOrdinalRef.current = 0;
-    pendingManifestByLineNumberRef.current = new Map();
-    importedAudioByLineKeyRef.current = new Map();
-    lineKeyByDraftRowIdRef.current = new Map();
-    manifestLineBreakRef.current = null;
-  }
-
-  const manualAudioByRowId = useMemo(
-    () =>
-      manualAudioState.sessionKey === sessionKey
-        ? manualAudioState.entries
-        : {},
-    [manualAudioState, sessionKey],
-  );
-
-  useEffect(() => {
-    setManualAudioState({ sessionKey, entries: {} });
-    setConfirmedExtensionToMs(null);
-    setCommitError(null);
-    setManifestError(null);
-    setManifestNotice(null);
-  }, [sessionKey]);
+  useLayoutEffect(() => () => {
+    manifestRequestRef.current += 1;
+  }, []);
 
   const parsed = useMemo(
     () => parseDialoguePaste(draftState.batchRaw, characters),
@@ -272,7 +288,7 @@ export function DialogueBatchPaste({
       map.set(line.lineNumber, index + 1);
     });
     return map;
-  }, [parsed.lines]);
+  }, [parsed.lines, sessionKey]);
 
   const stableDraftRows = useMemo(() => {
     const seeds: DialogueDraftRowSeed[] = [];
@@ -336,24 +352,24 @@ export function DialogueBatchPaste({
     logicalOrdinalsByLineNumber,
     parsed.lines,
     resolution.resolvedLines,
+    sessionKey,
   ]);
 
   // Prune manual audio overrides for deleted draft rows.
   useEffect(() => {
     const activeIds = new Set(stableDraftRows.map((row) => row.draftRowId));
-    setManualAudioState((prev) => {
-      if (prev.sessionKey !== sessionKey) return prev;
-      const keys = Object.keys(prev.entries);
+    setManualAudioByRowId((prev) => {
+      const keys = Object.keys(prev);
       if (keys.every((id) => activeIds.has(id))) return prev;
       const nextEntries: Record<string, ManualAudioOverride> = {};
       for (const id of keys) {
         if (activeIds.has(id)) {
-          nextEntries[id] = prev.entries[id]!;
+          nextEntries[id] = prev[id]!;
         }
       }
-      return { sessionKey, entries: nextEntries };
+      return nextEntries;
     });
-  }, [sessionKey, stableDraftRows]);
+  }, [stableDraftRows]);
 
   const matchReport = useMemo(() => {
     if (!snapshot || audioAssets.length === 0 || stableDraftRows.length === 0) {
@@ -433,7 +449,7 @@ export function DialogueBatchPaste({
     stableDraftRows,
   ]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!matchReport) {
       if (stableDraftRows.length === 0) {
         confirmedAudioByRowIdRef.current = {};
@@ -451,6 +467,24 @@ export function DialogueBatchPaste({
     }
     confirmedAudioByRowIdRef.current = nextConfirmed;
   }, [matchReport, stableDraftRows.length]);
+
+  // Checkpoint committed task state while mounted so cleanup cannot restore a discarded draft.
+  useLayoutEffect(() => {
+    if (draft.getBatchGeneration(sessionKey) !== generation) return;
+    draft.stashBatchSession(sessionKey, {
+      projectInstanceId,
+      nextDraftRowId: nextDraftRowIdRef.current,
+      stableRows: previousStableRowsRef.current,
+      confirmedAudio: { ...confirmedAudioByRowIdRef.current },
+      preservedLineOrdinals: preservedLineOrdinalsRef.current,
+      committedMaxOrdinal: committedMaxOrdinalRef.current,
+      pendingManifest: [...pendingManifestByLineNumberRef.current],
+      importedAudio: [...importedAudioByLineKeyRef.current],
+      lineKeyByDraftRowId: [...lineKeyByDraftRowIdRef.current],
+      manifestLineBreak: manifestLineBreakRef.current,
+      manualAudioEntries: manualAudioByRowId,
+    } satisfies BatchDraftSession);
+  });
 
   const matchRowByLineNumber = useMemo(() => {
     const map = new Map<
@@ -568,13 +602,12 @@ export function DialogueBatchPaste({
       for (const rowId of committedRowIds) {
         delete confirmedAudioByRowIdRef.current[rowId];
       }
-      setManualAudioState((prev) => {
-        if (prev.sessionKey !== sessionKey) return prev;
-        const entries = { ...prev.entries };
+      setManualAudioByRowId((prev) => {
+        const entries = { ...prev };
         for (const rowId of committedRowIds) {
           delete entries[rowId];
         }
-        return { sessionKey, entries };
+        return entries;
       });
 
       const committedLineNumbers = new Set(
@@ -588,6 +621,7 @@ export function DialogueBatchPaste({
         committedMaxOrdinalRef.current = 0;
         onSuccess();
       } else {
+        onPartialSuccess?.();
         // Preserve original logical ordinals for all remaining draft lines so
         // partial commit never re-numbers remaining rows onto already-committed
         // numbered audio files.
@@ -689,24 +723,33 @@ export function DialogueBatchPaste({
 
   const handleManifestFile = async (file: File): Promise<void> => {
     if (!snapshot || !currentShotId) return;
+    const request = ++manifestRequestRef.current;
+    const isCurrentRequest = (): boolean =>
+      manifestRequestRef.current === request &&
+      draft.getBatchGeneration(sessionKey) === generation &&
+      draft.getIdentityKey() === sessionKey &&
+      editorProjectStore.getProjectInstanceId() === projectInstanceId &&
+      shotStore.getCurrentShotId() === currentShotId;
     setManifestError(null);
     setManifestNotice(null);
     try {
-      const parsedManifest = parseDialogueAudioManifestCsv(await file.text());
+      const text = await file.text();
+      if (!isCurrentRequest()) return;
+      const project = editorProjectStore.getSnapshot()?.project;
+      const shot = project?.shots.find((candidate) => candidate.id === currentShotId);
+      if (!project || !shot) return;
+      const parsedManifest = parseDialogueAudioManifestCsv(text);
       if (parsedManifest.rows.length === 0) {
         setManifestError(
           parsedManifest.issues[0]?.message ?? '清单中没有可导入的对白。',
         );
         return;
       }
-      const shot = snapshot.project.shots.find(
-        (candidate) => candidate.id === currentShotId,
-      );
       const resolvedRows = resolveDialogueAudioManifestRows(
         parsedManifest.rows,
-        snapshot.project.id,
+        project.id,
         currentShotId,
-        new Set((shot?.dialogues ?? []).map((dialogue) => dialogue.id)),
+        new Set(shot.dialogues.map((dialogue) => dialogue.id)),
       );
       if (resolvedRows.every((entry) => !entry.inScope)) {
         setManifestError(
@@ -717,7 +760,9 @@ export function DialogueBatchPaste({
 
       // Candidate sets, not last-write-wins: two assets sharing a name must be
       // reported as ambiguous instead of silently binding whichever came last.
-      const audioNameIndex = buildAudioAssetFileNameIndex(audioAssets);
+      const audioNameIndex = buildAudioAssetFileNameIndex(
+        project.assets.filter((asset): asset is AudioAsset => asset.kind === 'audio'),
+      );
       const findAudioCandidates = (fileName: string): readonly AudioAsset[] =>
         resolveAudioAssetFileNameCandidates(audioNameIndex, fileName);
 
@@ -804,7 +849,7 @@ export function DialogueBatchPaste({
       confirmedAudioByRowIdRef.current = {};
       preservedLineOrdinalsRef.current = null;
       committedMaxOrdinalRef.current = 0;
-      setManualAudioState({ sessionKey, entries: {} });
+      setManualAudioByRowId({});
       setConfirmedExtensionToMs(null);
       setCommitError(null);
       draft.setBatchRaw(rawLines.join('\n'), {});
@@ -823,6 +868,7 @@ export function DialogueBatchPaste({
       ];
       setManifestNotice(`${notices.join('，')}。`);
     } catch (error) {
+      if (!isCurrentRequest()) return;
       setManifestError(
         error instanceof DialogueAudioManifestError
           ? error.message
@@ -1053,15 +1099,9 @@ export function DialogueBatchPaste({
                       plannedRow={plannedRow}
                       onSelectAudio={(assetId) => {
                         setCommitError(null);
-                        setManualAudioState((prev) => ({
-                          sessionKey,
-                          entries: {
-                            ...(prev.sessionKey === sessionKey ? prev.entries : {}),
-                            [matchRow.draftRowId]: {
-                              assetId,
-                              speakerKey: rowSpeakerKey,
-                            },
-                          },
+                        setManualAudioByRowId((prev) => ({
+                          ...prev,
+                          [matchRow.draftRowId]: { assetId, speakerKey: rowSpeakerKey },
                         }));
                       }}
                     />

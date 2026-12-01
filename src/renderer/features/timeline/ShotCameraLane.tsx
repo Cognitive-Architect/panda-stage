@@ -17,6 +17,7 @@ import {
 import { previewPositionKeyTime } from './positionKeyGesture';
 import { formatTimecode, timeToPx } from './timeGeometry';
 import { timelineUiStore } from './timelineUiStore';
+import { selectCameraTimelineTarget } from './cameraTimelineSelection';
 
 interface OverrideDragState {
   pointer: number;
@@ -76,13 +77,15 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
   }, [overrideDraft]);
 
   function commit(operation: (project: Project) => Project, actionLabel: string) {
-    if (inactive || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) return;
+    if (inactive || editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shot.id) return false;
     try {
       const next = operation(snapshot.project);
       if (next !== snapshot.project) editorProjectStore.updateProject(next, actionLabel);
       setError(false);
+      return true;
     } catch {
       setError(true);
+      return false;
     }
   }
 
@@ -98,7 +101,6 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
   ) {
     event.stopPropagation();
     if (inactive || event.button !== 0) return;
-    shotStore.selectCameraOverride(override.id);
     event.currentTarget.setPointerCapture?.(event.pointerId);
     overrideDrag.current = {
       pointer: event.pointerId,
@@ -152,8 +154,7 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
       return;
     }
     if (!active.moved) {
-      shotStore.selectCameraOverride(override.id);
-      timelineUiStore.seek(override.startMs, shot.durationMs);
+      selectCameraTimelineTarget(shot, override);
       return;
     }
     const target = previewCameraOverrideDrag({
@@ -165,14 +166,17 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
       durationMs: shot.durationMs,
     });
     if (target.startMs === override.startMs && target.endMs === override.endMs) return;
-    if (active.mode === 'move') {
-      commit((project) => moveShotCameraOverride(project, shot.id, override.id, target.startMs), '移动相机接管段');
-    } else if (active.mode === 'resize-start') {
-      commit((project) => updateShotCameraOverride(project, shot.id, override.id, { startMs: target.startMs }), '调整相机接管段');
-    } else {
-      commit((project) => updateShotCameraOverride(project, shot.id, override.id, { endMs: target.endMs }), '调整相机接管段');
-    }
+    const applied = active.mode === 'move'
+      ? commit((project) => moveShotCameraOverride(project, shot.id, override.id, target.startMs), '移动相机接管段')
+      : commit((project) => updateShotCameraOverride(project, shot.id, override.id,
+        active.mode === 'resize-start' ? { startMs: target.startMs } : { endMs: target.endMs }), '调整相机接管段');
+    if (applied) selectCameraTimelineTarget(shot, override, false);
   }
+
+  const activateKey = (timeMs: number) => {
+    if (layerId) timelineUiStore.seek(timeMs, shot.durationMs);
+    else selectCameraTimelineTarget(shot, timeMs);
+  };
 
   return (
     <div className="timeline-lane timeline-position-lane" data-testid={testId + "-lane"} role="group" aria-label={label}>
@@ -190,7 +194,7 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
           const displayStartMs = isDragging ? overrideDraft.startMs : override.startMs;
           const displayEndMs = isDragging ? overrideDraft.endMs : override.endMs;
           const active = time >= displayStartMs && time < displayEndMs;
-          const selected = effectiveSelectedOverrideId === override.id;
+          const selected = isDragging || effectiveSelectedOverrideId === override.id;
           return (
             <div
               key={override.id}
@@ -215,8 +219,7 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
                 event.stopPropagation();
                 if (inactive) return;
                 if (event.detail === 0) {
-                  shotStore.selectCameraOverride(override.id);
-                  timelineUiStore.seek(override.startMs, shot.durationMs);
+                  selectCameraTimelineTarget(shot, override);
                 }
               }}
               onPointerDown={(event) => startOverrideDrag(event, override, 'move')}
@@ -235,8 +238,7 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
                   if (inactive) return;
                   event.stopPropagation();
                   event.preventDefault();
-                  shotStore.selectCameraOverride(override.id);
-                  timelineUiStore.seek(override.startMs, shot.durationMs);
+                  selectCameraTimelineTarget(shot, override);
                   return;
                 }
                 if (event.key !== 'Delete' && event.key !== 'Backspace') return;
@@ -283,7 +285,9 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
               aria-label={`${label}关键帧 ${formatTimecode(key.timeMs)}`}
               onClick={(event) => {
                 event.stopPropagation();
-                if (event.detail === 0) timelineUiStore.seek(key.timeMs, shot.durationMs);
+                if (event.detail === 0) {
+                  activateKey(key.timeMs);
+                }
               }}
               onPointerDown={(event) => {
                 event.stopPropagation();
@@ -304,11 +308,17 @@ export function ShotCameraLane({ snapshot, shot, currentTimeMs, pixelsPerMs, tra
                 drag.current = null;
                 setDraft(null);
                 if (active.snapshot !== snapshot || editorProjectStore.getSnapshot() !== snapshot) return;
-                commit((project) => layerId ? moveLayerDepthKey(project, shot.id, layerId, key.timeMs, target) : moveShotCameraKey(project, shot.id, key.timeMs, target), `移动${label}关键帧`);
-                timelineUiStore.seek(target, shot.durationMs);
+                const applied = commit((project) => layerId ? moveLayerDepthKey(project, shot.id, layerId, key.timeMs, target) : moveShotCameraKey(project, shot.id, key.timeMs, target), `移动${label}关键帧`);
+                if (applied) activateKey(target);
               }}
               onLostPointerCapture={() => { drag.current = null; setDraft(null); }}
               onKeyDown={(event) => {
+                if (!layerId && (event.key === 'Enter' || event.key === ' ')) {
+                  event.stopPropagation();
+                  event.preventDefault();
+                  activateKey(key.timeMs);
+                  return;
+                }
                 if (event.key !== 'Delete' && event.key !== 'Backspace') return;
                 event.stopPropagation();
                 event.preventDefault();

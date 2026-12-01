@@ -14,6 +14,8 @@ import {
 export interface PortraitPropertiesSectionsProps {
   backgroundLayerSelected: boolean;
   parentControl?: ReactNode;
+  effectsControl?: ReactNode;
+  layerListDocked?: boolean;
   presentation?: LayerBackgroundControlProps['presentation'];
 }
 
@@ -24,6 +26,8 @@ export interface PortraitPropertiesSectionsProps {
 export function PortraitPropertiesSections({
   backgroundLayerSelected,
   parentControl,
+  effectsControl,
+  layerListDocked = false,
   presentation = 'portrait',
 }: PortraitPropertiesSectionsProps): React.JSX.Element {
   const sectionsRef = useRef<HTMLDivElement | null>(null);
@@ -52,8 +56,11 @@ export function PortraitPropertiesSections({
           showResetTransform
         />
         <AnimationPlaybackControls />
-        {parentControl}
       </details>
+      {parentControl && <details className="right-inspector-section" data-testid="right-inspector-parent-section">
+        <summary>父级与景深</summary>
+        {parentControl}
+      </details>}
       <details
         className="right-inspector-section right-inspector-appearance-section"
         data-testid="right-inspector-appearance-section"
@@ -64,14 +71,16 @@ export function PortraitPropertiesSections({
           compact
           transformController={transformController}
         />
+        {effectsControl}
       </details>
       <details
         className="right-inspector-section right-inspector-layer-section"
         data-testid="right-inspector-layer-section"
       >
-        <summary>图层</summary>
-        <ShotLayerListPanel />
+        <summary>{layerListDocked ? '图层操作' : '图层'}</summary>
+        {!layerListDocked && <ShotLayerListPanel />}
         <LayerOrderControls
+          organizationDocked={layerListDocked}
           backgroundLayerSelected={backgroundLayerSelected}
           compact
           showLockControl

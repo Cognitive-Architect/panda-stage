@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   clampTime,
   clampZoom,
+  anchoredTimelineScroll,
   computePixelsPerMs,
   formatTimecode,
   frameDurationMs,
@@ -10,6 +11,7 @@ import {
   pxToTime,
   snapToFrame,
   timeToPx,
+  stepTimelineTime,
 } from '../../../../src/renderer/features/timeline/timeGeometry';
 
 const FRAME_MS = frameDurationMs();
@@ -111,4 +113,15 @@ describe('timeGeometry timecode', () => {
     expect(formatTimecode(65000)).toBe('01:05.000');
     expect(formatTimecode(-10)).toBe('00:00.000');
   });
+});
+
+it('keeps the observed timeline time anchored and clamps at the content boundary', () => {
+  expect(anchoredTimelineScroll(100, 75, 0.5, 1, 1_000, 500)).toBe(275);
+  expect(anchoredTimelineScroll(100, 75, 0.5, 0.5, 1_000, 500)).toBe(0);
+});
+
+it('steps across a non-frame-aligned shot endpoint without skipping the final legal frame', () => {
+  expect(stepTimelineTime(4_321, 4_321, -1)).toBe(4_292);
+  expect(stepTimelineTime(4_292, 4_321, 1)).toBe(4_321);
+  expect(stepTimelineTime(4_000, 4_321, -1)).toBe(3_958);
 });

@@ -122,14 +122,6 @@
     white-space: nowrap;
   }
 
-  .compact-project-path {
-    max-width: min(25vw, 280px);
-  }
-
-  .compact-project-feedback {
-    max-width: min(18vw, 180px);
-  }
-
   .recent-projects-list li {
     align-items: flex-start;
   }
@@ -228,65 +220,6 @@
 }
 
 @media (max-width: 720px) {
-  .bottom-workspace {
-    min-height: 128px;
-    max-height: 160px;
-    padding: 6px 6px;
-  }
-
-  /* Issue 197: the compact history grid below stacks into two rows, so the
-     collapsed cap is raised a little while staying strictly under the narrow
-     expanded floor (120px < 128px). Canvas still reclaims the difference. */
-  .bottom-workspace[data-timeline-expanded='false'] {
-    max-height: 120px;
-  }
-
-  .bottom-workspace > .history-controls {
-    padding: 4px 8px;
-    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
-    grid-template-areas:
-      "heading actions"
-      "status status";
-    gap: 3px 8px;
-  }
-
-  .bottom-workspace > .history-controls > div:first-child {
-    grid-area: heading;
-  }
-
-  .bottom-workspace > .history-controls > .history-actions {
-    grid-area: actions;
-    justify-content: flex-end;
-  }
-
-  .bottom-workspace > .history-controls > output {
-    grid-area: status;
-    text-align: left;
-  }
-
-  .compact-project-bar {
-    gap: 6px;
-  }
-
-  .compact-project-center-button,
-  .compact-project-controls button {
-    min-height: 44px;
-    padding: 6px 8px;
-  }
-
-  .compact-project-path,
-  .compact-project-feedback {
-    display: none;
-  }
-
-  .compact-project-name {
-    max-width: 28vw;
-  }
-
-  .compact-project-save-state {
-    max-width: 112px;
-  }
-
   .app-header,
   .transport-bar {
     align-items: flex-start;

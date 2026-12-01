@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { readCanvasControlColor } from './canvasControlColors';
+import { useCallback, useLayoutEffect, useRef } from 'react';
 import Konva from 'konva';
 import { Transformer } from 'react-konva';
 import {
@@ -78,6 +79,7 @@ export interface LayerTransformerProps {
   locked: boolean;
   scale: number;
   scaleY?: number;
+  viewportScale?: number;
   /**
    * Optional owner-provided handle (#1507 G4). The Canvas needs the live
    * transformer to stop a real transform gesture when its pinned context is
@@ -93,15 +95,16 @@ export function LayerTransformer({
   locked,
   scale,
   scaleY = scale,
+  viewportScale = 1,
   transformerRef,
 }: LayerTransformerProps): React.JSX.Element | null {
   const localTransformerRef = useRef<Konva.Transformer>(null);
-  const attachTransformer = (node: Konva.Transformer | null): void => {
+  const attachTransformer = useCallback((node: Konva.Transformer | null): void => {
     localTransformerRef.current = node;
     if (transformerRef) transformerRef.current = node;
-  };
+  }, [transformerRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const transformer = localTransformerRef.current;
     const node = nodeRef.current;
     if (!transformer) return;
@@ -110,13 +113,16 @@ export function LayerTransformer({
   }, [locked, nodeBindingKey, nodeRef, selected]);
 
   if (!selected || locked) return null;
+  const pixel = 1 / Math.max(0.001, viewportScale);
   return (
     <Transformer
-      anchorFill="#e8fff0"
-      anchorSize={18}
-      anchorStroke="#235739"
-      borderStroke="#83d39a"
-      borderStrokeWidth={3}
+      anchorFill={readCanvasControlColor('text-primary')}
+      anchorSize={11 * pixel}
+      anchorStrokeWidth={1.5 * pixel}
+      anchorCornerRadius={2 * pixel}
+      anchorStroke={readCanvasControlColor('action-primary')}
+      borderStroke={readCanvasControlColor('action-primary')}
+      borderStrokeWidth={1.5 * pixel}
       boundBoxFunc={(oldBox, newBox) =>
         isTransformerBoxAllowed(oldBox, newBox, scale, scaleY)
           ? newBox
@@ -129,10 +135,11 @@ export function LayerTransformer({
         'bottom-right',
       ]}
       flipEnabled={false}
+      ignoreStroke
       keepRatio
       name="layer-transformer"
       ref={attachTransformer}
-      rotateAnchorOffset={42}
+      rotateAnchorOffset={22 * pixel}
       rotateEnabled
     />
   );

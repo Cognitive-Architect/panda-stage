@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { isEditableKeyboardTarget } from '../properties/LayerOrderControls';
+import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../properties/LayerOrderControls';
 
 export type HistoryShortcut = 'undo' | 'redo' | null;
 
@@ -19,7 +19,8 @@ export function resolveHistoryShortcut(
     event.defaultPrevented ||
     event.altKey ||
     (!event.ctrlKey && !event.metaKey) ||
-    isEditableKeyboardTarget(event.target)
+    isEditableKeyboardTarget(event.target) ||
+    isMenuOrModalKeyboardTarget(event.target)
   ) {
     return null;
   }

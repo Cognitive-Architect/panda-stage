@@ -1,10 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { Project } from '../../src/domain';
 import type {
   FlaCharacterCreateOutcome,
   FlaCharacterCreateStatusRequest,
 } from '../../src/shared/fla-character-create-api';
 import {
   clearPendingFlaCharacterCreateCredential,
+  decideCommittedSettlementForOpenProject,
   decideFlaCharacterCreateQueryFailure,
   decideFlaCharacterCreateCommittedOutcome,
   decideFlaCharacterCreateStatus,
@@ -15,6 +17,7 @@ import {
   readPendingFlaCharacterCreateRecord,
   samePendingFlaCharacterCreateCredential,
   shouldBlockFlaCharacterImportClose,
+  verifyCommittedFlaCharacterArtifacts,
   writePendingFlaCharacterCreateCredential,
   type PendingFlaCharacterCreateCredential,
 } from '../../src/renderer/features/fla-import/fla-character-create-recovery';
@@ -402,5 +405,222 @@ describe('FLA Character create recovery credentials', () => {
       ...base,
       operationState: 'unknown',
     })).toMatchObject({ allowed: false, reason: 'not-armed' });
+  });
+});
+
+describe('FLA Character committed artifact verification', () => {
+  const assetA = {
+    occurrenceId: `occ-${'a'.repeat(40)}`,
+    partId: 'part-a',
+    assetId: 'asset-a',
+    sha256: '1'.repeat(64),
+    relativePath: 'assets/a.png',
+    status: 'created' as const,
+  };
+  const assetB = {
+    occurrenceId: `occ-${'b'.repeat(40)}`,
+    partId: 'part-b',
+    assetId: 'asset-b',
+    sha256: '2'.repeat(64),
+    relativePath: 'assets/b.png',
+    status: 'created' as const,
+  };
+
+  function artifactOutcome(): FlaCharacterCreateOutcome {
+    return committedOutcome({
+      characterId: 'character-artifact',
+      voiceProfileId: 'voice-artifact',
+      assets: [assetA, assetB],
+      createdAssetCount: 2,
+      reusedAssetCount: 0,
+    });
+  }
+
+  function artifactProject(overrides: Record<string, unknown> = {}): Project {
+    return {
+      id: credential.projectId,
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        name: 'Panda',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [
+          { partId: 'part-a', assetId: 'asset-a' },
+          { partId: 'part-b', assetId: 'asset-b' },
+        ],
+      }],
+      voiceProfiles: [{ id: 'voice-artifact', characterId: 'character-artifact' }],
+      assets: [
+        { id: 'asset-a', kind: 'image', relativePath: 'assets/a.png', sha256: '1'.repeat(64) },
+        { id: 'asset-b', kind: 'image', relativePath: 'assets/b.png', sha256: '2'.repeat(64) },
+      ],
+      shots: [],
+      ...overrides,
+    } as unknown as Project;
+  }
+
+  it('accepts the unchanged committed Character, VoiceProfile, Assets and Part links', () => {
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject()))
+      .toBe('complete');
+  });
+
+  it('accepts a legal later save that only renames or adds content', () => {
+    const project = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        name: 'Renamed by the user',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [
+          { partId: 'part-a', assetId: 'asset-a' },
+          { partId: 'part-b', assetId: 'asset-b' },
+          { partId: 'part-c', assetId: 'asset-c' },
+        ],
+      }],
+      assets: [
+        { id: 'asset-a', kind: 'image', relativePath: 'assets/a.png', sha256: '1'.repeat(64) },
+        { id: 'asset-b', kind: 'image', relativePath: 'assets/b.png', sha256: '2'.repeat(64) },
+        { id: 'asset-c', kind: 'image', relativePath: 'assets/c.png', sha256: '3'.repeat(64) },
+      ],
+      shots: [{ id: 'shot-after-commit' }],
+    });
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), project))
+      .toBe('complete');
+  });
+
+  it('rejects an unlinked VoiceProfile or a changed Asset identity', () => {
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'another-voice',
+        parts: [
+          { partId: 'part-a', assetId: 'asset-a' },
+          { partId: 'part-b', assetId: 'asset-b' },
+        ],
+      }],
+    }))).toBe('partial');
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject({
+      assets: [
+        { id: 'asset-a', kind: 'image', relativePath: 'assets/a.png', sha256: '9'.repeat(64) },
+        { id: 'asset-b', kind: 'image', relativePath: 'assets/b.png', sha256: '2'.repeat(64) },
+      ],
+    }))).toBe('partial');
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject({
+      assets: [
+        { id: 'asset-a', kind: 'image', relativePath: 'assets/renamed.png', sha256: '1'.repeat(64) },
+        { id: 'asset-b', kind: 'image', relativePath: 'assets/b.png', sha256: '2'.repeat(64) },
+      ],
+    }))).toBe('partial');
+  });
+
+  it('rejects a missing Part link and reports fully absent artifacts separately', () => {
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [{ partId: 'part-a', assetId: 'asset-a' }],
+      }],
+    }))).toBe('partial');
+    expect(verifyCommittedFlaCharacterArtifacts(artifactOutcome(), artifactProject({
+      characters: [{ id: 'other-character', mode: 'adaptive-parts', defaultVoiceProfileId: 'other-voice', parts: [] }],
+      voiceProfiles: [{ id: 'other-voice', characterId: 'other-character' }],
+      assets: [{ id: 'other-asset', kind: 'image', relativePath: 'assets/other.png', sha256: '4'.repeat(64) }],
+    }))).toBe('absent');
+  });
+
+  it('settles only when the saved baseline and the current related artifacts both match', () => {
+    const saved = artifactProject();
+    const current = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        name: 'Unsaved rename',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [
+          { partId: 'part-a', assetId: 'asset-a' },
+          { partId: 'part-b', assetId: 'asset-b' },
+          { partId: 'snapshot-only-part', assetId: 'snapshot-only-asset' },
+        ],
+      }],
+      assets: [
+        ...(artifactProject().assets as Array<{ id: string }>),
+        { id: 'snapshot-only-asset', kind: 'image', relativePath: 'assets/snapshot.png', sha256: '3'.repeat(64) },
+      ],
+      shots: [{ id: 'unsaved-shot' }],
+    });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'settled' });
+  });
+
+  it('keeps the credential when the saved baseline is stale but the unsaved current Project is complete', () => {
+    const saved = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [{ partId: 'part-a', assetId: 'asset-a' }],
+      }],
+    });
+    const current = artifactProject();
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-artifacts' });
+  });
+
+  it('keeps the credential when the saved baseline matches but the current related artifacts are unsaved or broken', () => {
+    const saved = artifactProject();
+    const current = artifactProject({
+      characters: [{
+        id: 'character-artifact',
+        mode: 'adaptive-parts',
+        defaultVoiceProfileId: 'voice-artifact',
+        parts: [{ partId: 'part-a', assetId: 'asset-a' }],
+      }],
+    });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: saved },
+      current: { projectRoot: credential.projectRoot, project: current },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'current-artifacts' });
+  });
+
+  it('keeps the credential for a missing saved baseline or an identity mismatch', () => {
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: null,
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-missing' });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: {
+        projectRoot: credential.projectRoot,
+        project: artifactProject({ id: 'other-project' }),
+      },
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: 9,
+    })).toEqual({ kind: 'keep', reason: 'saved-identity' });
+    expect(decideCommittedSettlementForOpenProject({
+      credential,
+      committedOutcome: artifactOutcome(),
+      saved: { projectRoot: credential.projectRoot, project: artifactProject() },
+      current: { projectRoot: credential.projectRoot, project: artifactProject() },
+      currentInstanceId: null,
+    })).toEqual({ kind: 'keep', reason: 'current-identity' });
   });
 });

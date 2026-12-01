@@ -141,12 +141,12 @@ describe('Issue #641 feedback hierarchy', () => {
   it('records a general feedback contract without changing the project save owner', () => {
     const design = readFileSync('DESIGN.md', 'utf8');
     const agents = readFileSync('AGENTS.md', 'utf8');
-    const saveOwner = readFileSync('src/renderer/shell/CompactProjectBar.tsx', 'utf8');
-    for (const phrase of ['操作结果已在界面中直接可见', '极短的加载', '用户确实需要等待', '错误、动作受阻']) {
+    const saveOwner = readFileSync('src/renderer/shell/WorkbenchCommandBar.tsx', 'utf8');
+    for (const phrase of ['普通成功已经能在界面看到结果时', '短暂加载不刻意展示瞬闪提示', '长任务反馈保持可见直到实际结束', '部分成功 / 结果未知']) {
       expect(design).toContain(phrase);
     }
-    expect(design).toContain('项目保存状态属于项目级保存界面');
-    expect(design).toContain('真正耗时的任务仍需保留有意义的进度');
+    expect(design).toContain('项目级入口统一负责');
+    expect(design).toContain('保存失败明确显示重试');
     expect(agents).toContain('Before adding or changing visible status');
     expect(agents).toContain('项目尚未保存');
     expect(agents).toContain('Do not delete a status');

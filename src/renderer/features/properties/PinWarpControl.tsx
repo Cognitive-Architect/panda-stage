@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import {
   PIN_WARP_MAX_MESH_CELLS,
   PIN_WARP_MIN_MESH_CELLS,
@@ -8,6 +8,7 @@ import {
   type Shot,
 } from '../../../domain';
 import { layerStore } from '../../stores/layerStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { Button, Stepper } from '../../ui';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
@@ -46,6 +47,7 @@ export function PinWarpControl({
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const [error, setError] = useState('');
+  const editing = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
 
   if (layer.source.kind !== 'asset' || shot.backgroundLayerId === layer.id) {
     return null;
@@ -82,7 +84,10 @@ export function PinWarpControl({
         <Button
           disabled={layer.locked}
           onClick={() =>
-            run(() => layerStore.bindPinWarp(layer.id, authoringTimeMs))
+            run(() => {
+              layerStore.bindPinWarp(layer.id, authoringTimeMs);
+              selectionStore.setPinWarpEditActive(true);
+            })
           }
           type="button"
           variant="secondary"
@@ -113,6 +118,15 @@ export function PinWarpControl({
   return (
     <details className="animation-key-selection" data-testid="layer-pin-warp">
       <summary>控制点变形</summary>
+      <Button
+        aria-pressed={editing}
+        disabled={layer.locked || !layer.visible}
+        onClick={() => selectionStore.setPinWarpEditActive(!editing)}
+        type="button"
+        variant="secondary"
+      >
+        {editing ? '退出控制点编辑' : '编辑控制点'}
+      </Button>
       <fieldset className="animation-curve-fields" disabled={layer.locked}>
         <legend>变形网格</legend>
         <div
@@ -189,7 +203,6 @@ export function PinWarpControl({
             移除变形
           </Button>
         </div>
-        <p>选中图层后在画布上拖动黄色控制点；拖动结束会写入当前帧的姿态。</p>
       </fieldset>
       {error ? <p role="alert">{error}</p> : null}
     </details>

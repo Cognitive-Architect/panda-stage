@@ -223,6 +223,7 @@ export function PositionKeyMarker(props: PositionKeyMarkerProps): React.JSX.Elem
             return;
           }
           setDeleteOpen(true);
+          selectionStore.selectRootKeys([]);
           seekPositionMarker(point.timeMs, durationMs);
         }}
         onPointerCancel={cancelDrag}

@@ -148,19 +148,6 @@
   scrollbar-color: #3f6d4e #0a100c;
 }
 
-.resource-activity-auxiliary {
-  display: grid;
-  min-width: 0;
-  padding: 10px;
-  border-top: 1px solid rgb(255 255 255 / 8%);
-  gap: 10px;
-}
-
-.resource-activity-auxiliary > * {
-  max-width: none;
-  margin: 0;
-}
-
 .resource-activity-panel > .shot-manager,
 .resource-activity-panel > .asset-library,
 .resource-activity-panel > .character-manager {
@@ -295,3 +282,14 @@
   border: 1px solid rgb(255 255 255 / 9%);
 }
 
+
+/* The Shot workspace stays mounted (hidden) across resource activities so the
+   auto-scene script/config/preview-shot draft survives. Layout-transparent so
+   the existing direct-child workspace rules still apply. */
+.resource-shots-host {
+  display: contents;
+}
+
+.resource-shots-host[hidden] {
+  display: none;
+}

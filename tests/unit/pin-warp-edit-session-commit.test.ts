@@ -48,6 +48,7 @@ function openFixture(): Fixture {
   });
   layerStore.bindPinWarp(layer.id, 0);
   selectionStore.select(layer.id);
+  selectionStore.setPinWarpEditActive(true);
   timelineUiStore.seek(0, shot.durationMs);
   return { layerId: layer.id, durationMs: shot.durationMs };
 }
@@ -75,6 +76,7 @@ function sessionAt(
   sessionId = 1,
 ): PinWarpEditSessionDescriptor {
   const session = createPinWarpEditSession(sessionId, {
+    ...currentPinWarpEditOwnership(),
     shotId: shotStore.getCurrentShotId(),
     layerId: fixture.layerId,
     timeMs,
@@ -85,6 +87,25 @@ function sessionAt(
 }
 
 describe('pin-warp pointer-up session commit (#1479 G2)', () => {
+  it('rejects late commits after leaving the tool or reopening the same project instance identity', () => {
+    const fixture = openFixture();
+    const session = sessionAt(fixture, 0);
+    const before = editorProjectStore.getSnapshot();
+    const history = undoCount();
+    selectionStore.setPinWarpEditActive(false);
+    const input = { session, pinIndex: 1, point: { x: 0, y: 120 } };
+    expect(commitPinWarpEditorSession(input).status).toBe('stale');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(undoCount()).toBe(history);
+    editorProjectStore.open(before!.projectRoot, before!.project);
+    selectionStore.select(fixture.layerId);
+    selectionStore.setPinWarpEditActive(true);
+    const reopened = editorProjectStore.getSnapshot();
+    expect(commitPinWarpEditorSession(input).status).toBe('stale');
+    expect(editorProjectStore.getSnapshot()).toBe(reopened);
+    expect(undoCount()).toBe(0);
+  });
+
   it('writes nothing on a frame reached by seeking, then commits the same drag on its own frame', () => {
     const fixture = openFixture();
     timelineUiStore.seek(FRAME_A, fixture.durationMs);
@@ -144,6 +165,7 @@ describe('pin-warp pointer-up session commit (#1479 G2)', () => {
     });
     layerStore.bindPinWarp(other.id, 0);
     selectionStore.select(fixture.layerId);
+    selectionStore.setPinWarpEditActive(true);
     const projectBefore = currentProject();
     const undoBefore = undoCount();
     timelineUiStore.seek(FRAME_A, fixture.durationMs);

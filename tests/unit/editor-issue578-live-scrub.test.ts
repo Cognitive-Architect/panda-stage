@@ -85,8 +85,6 @@ function temporalController(): LayerTransformController {
     cancelOpacityPreview: () => undefined,
     commitPendingDraft: () => 'temporal-preview',
     resetTransform: () => undefined,
-    adjustScale: () => undefined,
-    adjustRotation: () => undefined,
     toggleFlip: () => undefined,
   };
 }

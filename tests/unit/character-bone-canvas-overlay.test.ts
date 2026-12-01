@@ -494,7 +494,7 @@ describe('character bone Canvas overlay', () => {
     }
   });
 
-  it('cancels with Escape without writing Project, revision, dirty or History', async () => {
+  it.each(['Escape', 'blur'])('cancels with %s and rejects late release without writing Project, revision, dirty or History', async (reason) => {
     const fixture = overlayFixture();
     const previews: (Project | null)[] = [];
     const host = document.createElement('div');
@@ -534,8 +534,11 @@ describe('character bone Canvas overlay', () => {
       ));
       expect(previews.at(-1)).not.toBeNull();
       await act(async () => {
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        window.dispatchEvent(reason === 'blur'
+          ? new Event('blur')
+          : new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       });
+      await act(async () => jointButton.dispatchEvent(pointerEvent('pointerup', rootJoint.head)));
       expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
       expect(editorProjectStore.getSnapshot()!.dirty).toBe(false);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);

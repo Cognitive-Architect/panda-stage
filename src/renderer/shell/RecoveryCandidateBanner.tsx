@@ -1,4 +1,6 @@
+import { Ellipsis, TriangleAlert } from 'lucide-react';
 import type { RecoveryCandidate } from '../../shared/recovery-api';
+import { Button, DecorativeIcon } from '../ui';
 
 export interface RecoveryCandidateBannerProps {
   candidate: RecoveryCandidate;
@@ -46,7 +48,7 @@ export function RecoveryCandidateBanner({
     >
       <div className="recovery-prompt-content">
         <span aria-hidden="true" className="recovery-prompt-icon">
-          ↶
+          <DecorativeIcon icon={TriangleAlert} size={16} />
         </span>
         <div className="recovery-prompt-summary">
           <strong>发现可恢复内容</strong>
@@ -54,30 +56,29 @@ export function RecoveryCandidateBanner({
         </div>
       </div>
       <div className="recovery-prompt-actions">
-        <button
-          className="task4-hit-target"
+        <Button
           data-task4-core="recovery-restore"
           disabled={busy}
           onClick={() => void onRestore()}
           type="button"
         >
           恢复
-        </button>
-        <button
-          className="task4-hit-target"
+        </Button>
+        <Button
           data-task4-core="recovery-ignore"
           disabled={busy}
           onClick={() => void onIgnore()}
           type="button"
+          variant="secondary"
         >
           忽略
-        </button>
+        </Button>
         <details className="recovery-details">
           <summary
             aria-label="查看恢复详情"
             data-testid="recovery-details-toggle"
           >
-            <span aria-hidden="true">···</span>
+            <DecorativeIcon icon={Ellipsis} size={16} />
           </summary>
           <div className="recovery-details-content">
             <span>项目：{candidate.project.name}</span>

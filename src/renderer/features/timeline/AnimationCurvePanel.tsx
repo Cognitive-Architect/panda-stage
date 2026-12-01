@@ -1,8 +1,11 @@
+import { NumericField } from '../../ui/NumericField';
+import { snapBezierHandleY } from './curveHandleSnapping';
+import './curveNumericFields.css';
 import { useEffect, useRef, useState, type PointerEvent } from 'react';
 import {
   RICH_EASING_DIRECTIONS, RICH_EASING_FAMILIES, animationTargetIdentity, bakeRichEasingToPropertySegments,
   characterFaceAndMouthPartIds, editAnimationPropertyKey, editOpacityEventKey, evaluateAnimationEase,
-  evaluateRichEasing, getRichEasingPropertyApplicability, keySelectedAnimationTargets,
+  evaluateRichEasing, inspectAnimationCurve, getRichEasingPropertyApplicability, keySelectedAnimationTargets,
   resolveTimelineFrameTime, retimeAnimationPropertyRange, richEasingPresetId, saveLayeredCharacterAction,
   type AnimationBezier, type AnimationInterpolation, type AnimationKey, type Layer, type RichEasingDirection,
   type RichEasingFamily, type RichEasingPresetId, type Shot, type AnimationTargetRef, type AnimationTrack,
@@ -42,6 +45,9 @@ type Drag = {
   revision: number;
   projectInstanceId: number | null;
   handles: AnimationBezier;
+  initial: AnimationBezier;
+  clientX: number;
+  clientY: number;
   draft?: AnimationCurveDraft;
 };
 type CurveTrack = AnimationTrack | {
@@ -70,12 +76,18 @@ type RichEasingDraftBinding = {
   presetId: RichEasingPresetId;
 };
 
+export function hasAnimationCurveTracks(shot: Shot, layer: Layer): boolean {
+  return Boolean(layer.animationClip?.tracks.length || shot.timelineEvents.some(
+    (event) => event.layerId === layer.id && event.type === 'opacity' && event.endMs > event.startMs,
+  ));
+}
+
 export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }: {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
   onDraft?: (draft: AnimationCurveDraft | null) => void;
-  onClose: () => void;
+  onClose?: () => void;
 }): React.JSX.Element {
   const tracks: CurveTrack[] = [...(layer.animationClip?.tracks ?? [])];
   for (const event of shot.timelineEvents) {
@@ -170,7 +182,9 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     !hasStaleRichSelection && !hasStaleRichDraft,
   );
   const curve = handles ? { bezier: handles } : key?.curveToNext;
-  const points = handles ?? key?.curveToNext?.bezier ?? defaults;
+  const inspected = key && next ? inspectAnimationCurve(key.interpolationToNext, key.curveToNext) : null;
+  const points = handles ?? inspected?.equivalentBezier ?? defaults;
+  const canEditHandles = Boolean(inspected?.canDragHandles && !trackReadOnly);
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
   const character = snapshot.project.characters.find(({ id }) => id === characterId);
   const protectedParts = character?.mode === 'adaptive-parts' ? characterFaceAndMouthPartIds(character) : undefined;
@@ -192,7 +206,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   }
   const curveSamples = Array.from({ length: 65 }, (_, i) => {
     const x = i / 64;
-    const y = richDraftActive
+    const y = richDraftActive && !handles
       ? evaluateRichEasing(richPresetId, x)
       : evaluateAnimationEase(x, key?.interpolationToNext ?? 'linear', curve);
     return { x, y };
@@ -253,8 +267,15 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     const matrix = event.currentTarget.getScreenCTM();
     if (!state || !matrix) { cancel(); return; }
     const location = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+    if (event.clientX === active.clientX && event.clientY === active.clientY) {
+      active.handles = active.initial;
+      active.draft = undefined;
+      setHandles(undefined);
+      onDraft?.(null);
+      return;
+    }
     const x = clamp((location.x - chart.left) / chart.width);
-    const y = clamp(1 - (location.y - chart.top) / chart.height);
+    const y = snapBezierHandleY(clamp(1 - (location.y - chart.top) / chart.height), event.shiftKey);
     const adjusted = active.handle === 'first'
       ? { ...active.handles, x1: Math.min(x, active.handles.x2), y1: y }
       : { ...active.handles, x2: Math.max(x, active.handles.x1), y2: y };
@@ -278,14 +299,35 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   }
 
   function begin(event: PointerEvent<SVGCircleElement>, handle: Drag['handle']): void {
-    if (event.button !== 0 || !next || trackReadOnly || !current() || !svg.current) return;
+    if (event.button !== 0 || !next || !canEditHandles || !current() || !svg.current) return;
     if (drag.current) cancel();
     event.preventDefault();
     event.currentTarget.focus();
     svg.current.setPointerCapture(event.pointerId);
-    drag.current = { pointer: event.pointerId, handle, revision: snapshot.revision, projectInstanceId: instance, handles: points };
+    drag.current = { pointer: event.pointerId, handle, revision: snapshot.revision, projectInstanceId: instance, handles: points,
+      initial: points, clientX: event.clientX, clientY: event.clientY };
   }
 
+  const curveScope = JSON.stringify([instance, snapshot.revision, shot.id, layer.id, currentTrackKey, key?.timeMs]);
+  const setCoordinate = (field: keyof AnimationBezier, value: number, live: boolean) => {
+    const state = current();
+    if (!state || !key || !next || !canEditHandles) return;
+    const nextPoints = { ...points, [field]: value };
+    if (live) {
+      try {
+        const project = edit({ curveToNext: { bezier: nextPoints } }, state.project);
+        setHandles(nextPoints);
+        onDraft?.({ project, projectInstanceId: instance, revision: state.revision, shotId: shot.id, layerId: layer.id,
+          timeMs: Math.round((key.timeMs + next.timeMs) / 2) });
+      } catch (cause) {
+        cancel();
+        setError(cause instanceof Error ? cause.message : '无法调整曲线。');
+      }
+      return;
+    }
+    cancel();
+    commit({ curveToNext: { bezier: nextPoints } });
+  };
   function keySelected(): void {
     const state = current();
     if (!state || !selected.length) return;
@@ -415,6 +457,15 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     }
   }
 
+  useEffect(() => {
+    if (drag.current) cancel();
+  }, [curveScope]);
+  useEffect(() => {
+    const stop = () => { if (drag.current) cancel(); };
+    window.addEventListener('blur', stop);
+    return () => window.removeEventListener('blur', stop);
+  }, [onDraft]);
+
   function cancelPropertyDraft(): void {
     cancel();
     if (trackMissing) {
@@ -429,9 +480,9 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     event.stopPropagation();
     if (drag.current || richDraft !== null || hasStaleRichSelection || trackMissing) {
       cancelPropertyDraft();
-    } else onClose();
+    } else onClose?.();
   }}>
-    <header><strong>属性曲线</strong><Button variant="secondary" onClick={() => { cancel(); onClose(); }}>关闭</Button></header>
+    {onClose && <header><strong>属性曲线</strong><Button variant="secondary" onClick={() => { cancel(); onClose(); }}>关闭</Button></header>}
     {tracks.length || trackMissing ? <div className="animation-curve-fields">
         <label>属性<select value={trackMissing ? '' : currentTrackKey} onChange={(event) => {
           cancel(); setTrackId(event.target.value); setKeyTime(0); setRichSelection(null);
@@ -479,11 +530,26 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         }}>
         <rect x={chart.left} y={chart.top} width={chart.width} height={chart.height} />
         <polyline points={polyline} className="animation-curve-line" />
+        {inspected?.canDragHandles && <>
         <line x1={toX(0)} y1={toY(0)} x2={toX(points.x1)} y2={toY(points.y1)} />
         <line x1={toX(1)} y1={toY(1)} x2={toX(points.x2)} y2={toY(points.y2)} />
         <circle cx={toX(points.x1)} cy={toY(points.y1)} r={7} data-curve-handle="first" tabIndex={-1} onPointerDown={(event) => begin(event, 'first')} />
         <circle cx={toX(points.x2)} cy={toY(points.y2)} r={7} data-curve-handle="second" tabIndex={-1} onPointerDown={(event) => begin(event, 'second')} />
+        </>}
       </svg> : null}
+      {!next && <p className="workbench-empty">当前关键帧没有后续区间。</p>}
+      {inspected?.canDragHandles && <details className="animation-key-selection">
+        <summary>控制点</summary>
+        <div className="animation-curve-coordinates">
+          {(['x1', 'y1', 'x2', 'y2'] as const).map(field => <NumericField key={field}
+            label={field.toUpperCase()} scrubLabel={field.toUpperCase()} value={String(Number(points[field].toFixed(4)))}
+            step={0.01} min={field === 'x2' ? points.x1 : 0} max={field === 'x1' ? points.x2 : 1}
+            disabled={!canEditHandles} scope={curveScope}
+            onPreview={value => setCoordinate(field, value, true)}
+            onCommit={value => setCoordinate(field, value, false)}
+            onCancel={() => { if (handles) cancel(); }} />)}
+        </div>
+      </details>}
       {rangeKeys.length > 1 ? <details className="animation-key-selection" open data-testid="rich-easing-section"
         data-rich-easing-draft={richDraftStatus}>
         <summary>丰富缓动</summary>

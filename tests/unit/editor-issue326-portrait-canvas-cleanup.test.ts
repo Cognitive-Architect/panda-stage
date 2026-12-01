@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,19 +8,13 @@ function source(path: string): string {
 }
 
 describe('Issue #326 portrait Canvas cleanup', () => {
-  it('renames only the top-level Canvas entry', () => {
-    const switcher = source(
-      'src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx',
+  it('retires the Cloud Touch workspace switcher without a label mapping', () => {
+    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
+      false,
     );
-
-    expect(switcher).toContain("{ value: 'canvas', label: '画布' }");
-    expect(switcher).not.toContain("{ value: 'canvas', label: 'Canvas' }");
-    for (const label of ['素材', '属性', '时间轴']) {
-      expect(switcher).toContain(`label: '${label}'`);
-    }
   });
 
-  it('keeps one Canvas and one Shot owner while placing Shots below portrait Canvas', () => {
+  it('keeps one Canvas and one resource owner in the desktop workbench', () => {
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const canvasWorkspace = source('src/renderer/shell/CanvasWorkspace.tsx');
     const resourceDock = source('src/renderer/shell/ResourceActivityDock.tsx');
@@ -28,7 +22,7 @@ describe('Issue #326 portrait Canvas cleanup', () => {
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<LeftWorkspace/gu)).toHaveLength(1);
     expect(shell).toContain(
-      "setPortraitCanvasSurface(workspace === 'canvas' ? 'shots' : 'none')",
+      'assets: (',
     );
     expect(shell).not.toContain('portrait-canvas-context-actions');
     expect(shell).not.toContain('portrait-open-properties');

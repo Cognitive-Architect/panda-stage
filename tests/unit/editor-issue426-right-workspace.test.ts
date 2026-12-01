@@ -51,7 +51,7 @@ describe('Issue #426 unified Right Workspace R1', () => {
     const workspace = source('src/renderer/shell/RightWorkspace.tsx');
     const styles = source('src/renderer/styles.css');
 
-    expect(workspace).toContain('data-active-activity={activeActivity}');
+    expect(workspace).toContain("data-active-activity={activeActivity ?? 'none'}");
     expect(styles).toMatch(
       /\.right-workspace-surface\[data-active-activity='properties'\]\s*\{\s*overflow-y:\s*hidden;/u,
     );

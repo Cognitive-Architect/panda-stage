@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -25,6 +26,8 @@ import { dialogueStore } from '../../stores/dialogueStore';
 import {
   DIALOGUE_AUTHORING_TEXT_MAX_LENGTH,
   DialogueAuthoringDraft,
+  dialogueDraftIdentityKey,
+  useDialogueAuthoringDraft,
   validateSingleDialogueDraft,
 } from './dialogueAuthoringDraft';
 import { DialogueBatchPaste } from './DialogueBatchPaste';
@@ -41,7 +44,6 @@ import {
 import subtitleEmptyStateArt from './assets/subtitle-empty-state.png';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 import { formatTimecode, integerFrameSpanMs } from '../timeline/timeGeometry';
-import { isHorizontalPendingTrayGesture } from '../timeline/pendingDialogueDrag';
 import type { PendingTrayInteractionController } from '../timeline/PendingDialoguePlacement';
 
 export { isHorizontalPendingTrayGesture } from '../timeline/pendingDialogueDrag';
@@ -63,27 +65,18 @@ export type DialogueAuthoringMode = 'none' | 'single' | 'batch';
 // that established transition so the newly active task keeps final focus.
 const TASK_TRAY_FOCUS_DELAY_MS = 180;
 
-function isCloudTouchLandscapeTray(element: HTMLElement): boolean {
-  return Boolean(
-    element.closest(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']",
-    ),
-  );
-}
-
-interface PendingTrayPointerState {
-  pointerId: number;
-  startX: number;
-  startY: number;
-  swiping: boolean;
-}
-
 export interface DialogueSheetProps {
   onClose?: () => void;
   pendingTrayInteraction?: PendingTrayInteractionController;
   pendingDragDialogueId?: string | null;
   presentation?: 'timeline' | 'right-workspace';
   unifiedTaskTray?: boolean;
+  /**
+   * The right workspace keeps the subtitle surface mounted while another
+   * activity is showing so its draft and batch task survive the switch. A
+   * suspended sheet must not react to global keys or steal focus.
+   */
+  suspended?: boolean;
 }
 
 /**
@@ -268,6 +261,7 @@ export function DialogueSheet({
   pendingDragDialogueId = null,
   presentation = 'timeline',
   unifiedTaskTray = false,
+  suspended = false,
 }: DialogueSheetProps = {}): React.JSX.Element {
   const rightWorkspace = presentation === 'right-workspace';
   const snapshot = useSyncExternalStore(
@@ -286,7 +280,17 @@ export function DialogueSheet({
   const [draft] = useState(() => new DialogueAuthoringDraft());
   const [authoringMode, setAuthoringMode] =
     useState<DialogueAuthoringMode>('none');
-  const draftState = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  const projectRoot = snapshot?.projectRoot ?? '';
+  const shotId = currentShotId ?? null;
+  const draftIdentityKey = dialogueDraftIdentityKey({ projectRoot, shotId });
+  const draftState = useDialogueAuthoringDraft(draft, draftIdentityKey);
+  const authoringModeRef = useRef<DialogueAuthoringMode>(authoringMode);
+  authoringModeRef.current = authoringMode;
+  const authoringModeByKeyRef = useRef(
+    new Map<string, DialogueAuthoringMode>(),
+  );
+  const lastDraftIdentityKeyRef = useRef(draftIdentityKey);
+  const lastVisibleSelectionRef = useRef<string | null>(selectedDialogueId);
   const [singleTouched, setSingleTouched] = useState({
     speaker: false,
     text: false,
@@ -299,7 +303,6 @@ export function DialogueSheet({
     message: string;
   } | null>(null);
   const taskSheetRef = useRef<HTMLDivElement>(null);
-  const pendingTrayPointerRef = useRef<PendingTrayPointerState | null>(null);
 
   const focusDefaultTaskControl = useCallback((): void => {
     window.setTimeout(() => {
@@ -325,25 +328,42 @@ export function DialogueSheet({
     }, TASK_TRAY_FOCUS_DELAY_MS);
   }, []);
 
-  const projectRoot = snapshot?.projectRoot ?? '';
-  const shotId = currentShotId ?? null;
-  useEffect(() => {
-    draft.bindIdentity({ projectRoot, shotId });
-    setAuthoringMode('none');
+  useLayoutEffect(() => {
+    const previousKey = lastDraftIdentityKeyRef.current;
+    if (previousKey !== draftIdentityKey) {
+      authoringModeByKeyRef.current.set(previousKey, authoringModeRef.current);
+      lastDraftIdentityKeyRef.current = draftIdentityKey;
+    }
+    if (!draft.bindIdentity({ projectRoot, shotId })) return;
+    // Re-entering a Shot restores its suspended authoring task instead of
+    // forcing the user to reopen the batch tray and re-paste the draft.
+    setAuthoringMode(authoringModeByKeyRef.current.get(draftIdentityKey) ?? 'none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
-  }, [draft, projectRoot, shotId]);
+  }, [draft, draftIdentityKey, projectRoot, shotId]);
 
   useEffect(() => {
-    if (selectedDialogueId === null) return;
+    if (suspended) {
+      // A timeline selection made while the sheet is hidden must not discard
+      // the suspended draft. Absorb it so returning to 字幕 keeps the task.
+      lastVisibleSelectionRef.current = selectedDialogueId;
+      return;
+    }
+    if (
+      selectedDialogueId === null ||
+      selectedDialogueId === lastVisibleSelectionRef.current
+    ) {
+      return;
+    }
+    lastVisibleSelectionRef.current = selectedDialogueId;
     if (authoringMode !== 'none') draft.clear();
     setAuthoringMode('none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
-  }, [authoringMode, draft, selectedDialogueId]);
+  }, [authoringMode, draft, selectedDialogueId, suspended]);
 
-  useEffect(() => {
-    if (authoringMode === 'none') return undefined;
+  useLayoutEffect(() => {
+    if (authoringMode === 'none' || suspended) return undefined;
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
@@ -356,7 +376,7 @@ export function DialogueSheet({
     };
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
-  }, [authoringMode, draft, focusDefaultTaskControl]);
+  }, [authoringMode, draft, focusDefaultTaskControl, suspended]);
 
   useEffect(() => {
     setQueueError(null);
@@ -505,111 +525,49 @@ export function DialogueSheet({
     const nextMode = authoringMode === 'single' ? 'batch' : 'single';
     handleOpenAuthoring(nextMode);
     requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLButtonElement>(
-          `[data-testid="dialogue-authoring-tab-${nextMode}"]`,
-        )
-        ?.focus();
+      const tab = taskSheetRef.current?.querySelector<HTMLButtonElement>(
+        `[data-testid="dialogue-authoring-tab-${nextMode}"]`,
+      );
+      if (tab?.getClientRects().length) tab.focus();
     });
   };
 
   const handlePendingTrayPointerDown = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerDown(
-        event,
-        pendingDialogueIdFromTarget(event.target),
-      );
-      return;
-    }
-    if (event.pointerType === 'mouse' && event.button !== 0) {
-      pendingTrayPointerRef.current = null;
-      return;
-    }
-    pendingTrayPointerRef.current = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      swiping: false,
-    };
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerDown(
+      event,
+      pendingDialogueIdFromTarget(event.target),
+    );
   };
 
   const handlePendingTrayPointerMove = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerMove(event);
-      return;
-    }
-    const gesture = pendingTrayPointerRef.current;
-    if (!gesture || gesture.pointerId !== event.pointerId || gesture.swiping) {
-      return;
-    }
-    if (
-      isHorizontalPendingTrayGesture(
-        gesture.startX,
-        gesture.startY,
-        event.clientX,
-        event.clientY,
-      )
-    ) {
-      gesture.swiping = true;
-    }
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerMove(event);
   };
 
   const handlePendingTrayPointerUp = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerUp(event);
-      return;
-    }
-    const gesture = pendingTrayPointerRef.current;
-    if (!gesture || gesture.pointerId !== event.pointerId) return;
-    if (!gesture.swiping) {
-      pendingTrayPointerRef.current = null;
-      return;
-    }
-
-    // Keep the swipe marker through the browser's subsequent click dispatch,
-    // then clear it even when the platform emits no click for the swipe.
-    const pointerId = gesture.pointerId;
-    window.setTimeout(() => {
-      if (pendingTrayPointerRef.current?.pointerId === pointerId) {
-        pendingTrayPointerRef.current = null;
-      }
-    }, 0);
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerUp(event);
   };
 
   const handlePendingTrayPointerCancel = (
     event: React.PointerEvent<HTMLUListElement>,
   ): void => {
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onPointerCancel(event);
-      return;
-    }
-    if (pendingTrayPointerRef.current?.pointerId === event.pointerId) {
-      pendingTrayPointerRef.current = null;
-    }
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onPointerCancel(event);
   };
 
   const handlePendingTrayClickCapture = (
     event: React.MouseEvent<HTMLUListElement>,
   ): void => {
-    if (!isCloudTouchLandscapeTray(event.currentTarget)) return;
-    if (pendingTrayInteraction) {
-      pendingTrayInteraction.onClickCapture(event);
-      return;
-    }
-    if (!pendingTrayPointerRef.current?.swiping) return;
-    event.preventDefault();
-    event.stopPropagation();
-    pendingTrayPointerRef.current = null;
+    if (!pendingTrayInteraction) return;
+    pendingTrayInteraction.onClickCapture(event);
   };
 
   const speakerName = (dialogue: Dialogue): string =>
@@ -1131,6 +1089,10 @@ export function DialogueSheet({
             <DialogueBatchPaste
               draft={draft}
               onSuccess={handleCloseAuthoring}
+              onPartialSuccess={() => {
+                // The batch commit selects its first result. Keep the remaining task open.
+                lastVisibleSelectionRef.current = dialogueSelectionStore.getSelectedDialogueId();
+              }}
               showDefaultExpression={!rightWorkspace}
             />
           )}
@@ -1188,6 +1150,7 @@ export function DialogueSheet({
             className="dialogue-untimed-queue dialogue-pending-tray-list"
             data-testid="dialogue-pending-tray-list"
             onClickCapture={handlePendingTrayClickCapture}
+            onLostPointerCapture={handlePendingTrayPointerCancel}
             onPointerCancel={handlePendingTrayPointerCancel}
             onPointerDown={handlePendingTrayPointerDown}
             onPointerMove={handlePendingTrayPointerMove}

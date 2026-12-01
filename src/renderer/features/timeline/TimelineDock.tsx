@@ -1,3 +1,4 @@
+import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { MouthPoseLane } from './MouthPoseLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
 import { LayerMotionLane } from './LayerMotionLane';
@@ -5,16 +6,24 @@ import { LayerParentLane } from './LayerParentLane';
 import { ShotCameraLane } from './ShotCameraLane';
 import {
   useLayoutEffect,
-  useContext,
   useRef,
   useState,
   useSyncExternalStore,
+  type RefObject,
 } from 'react';
 import {
   ChevronDown,
+  CircleAlert,
+  CircleDashed,
   ChevronUp,
   Clock3,
+  Frame,
+  StepBack,
+  StepForward,
   MessageSquareText,
+  LoaderCircle,
+  Pause,
+  Play,
   Spline,
   Search,
   SkipBack,
@@ -23,18 +32,26 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getBoundAudioEndRange, type DialogueTextMatch } from '../../../domain';
+import { getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import {
+  anchoredTimelineScroll,
+  clampZoom,
   computePixelsPerMs,
+  MAX_TIMELINE_ZOOM,
+  MIN_TIMELINE_ZOOM,
   formatTimecode,
   generateRulerTicks,
   pxToTime,
   timeToPx,
 } from './timeGeometry';
-import { timelineUiStore, useTimelineUi } from './timelineUiStore';
+import {
+  isFlaGraphicInternalTimelineInteractive,
+  timelineUiStore,
+  useTimelineUi,
+} from './timelineUiStore';
 import { DialogueClip } from './DialogueClip';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -46,17 +63,32 @@ import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { StandaloneAudioLane } from './StandaloneAudioLane';
 import { StandaloneAudioControls } from './StandaloneAudioControls';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
+import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
-import { AnimationCurveDraftDispatch } from './AnimationCurveDraft';
-import { AnimationCurvePanel } from './AnimationCurvePanel';
+import { NumericField } from '../../ui/NumericField';
+import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 import { BatchTimeEditPanel } from './BatchTimeEditPanel';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
 
+function desktopLabelWidth(width: number): number {
+  return Math.min(206, Math.max(76, Math.floor(width * 0.32)));
+}
+
 export interface TimelineDockProps {
   productPreviewOpen?: boolean;
+  docked?: boolean;
+  onOpenCurve?(): void;
+  onOpenInspector?(): void;
+  playbackStatus?: 'idle' | 'preparing' | 'playing';
+  playbackWarning?: string | null;
+  onPlaybackToggle?(): void;
+  onPlaybackStep?(direction: -1 | 1): void;
+  playbackAvailable?: boolean;
+  panelVisible?: boolean;
+  auditionStopRef?: RefObject<(() => void) | null>;
   presentation?: 'desktop' | 'landscape' | 'portrait';
 }
 
@@ -91,6 +123,16 @@ export function bindTimelineRulerScroll(
  */
 export function TimelineDock({
   productPreviewOpen = false,
+  docked = false,
+  onOpenCurve,
+  onOpenInspector,
+  playbackStatus = 'idle',
+  playbackWarning,
+  onPlaybackToggle,
+  onPlaybackStep,
+  playbackAvailable = true,
+  panelVisible = true,
+  auditionStopRef,
   presentation = 'landscape',
 }: TimelineDockProps = {}): React.JSX.Element {
   const currentShotId = useSyncExternalStore(
@@ -125,22 +167,20 @@ export function TimelineDock({
     : null;
   const positionLane = recognizeSelectedPositionLane(shot, selectedLayerId);
   const motionLayer = shot?.layers.find(({ id }) => id === selectedLayerId);
-  const hasCurveTracks = Boolean(motionLayer && (motionLayer.animationClip?.tracks.length ||
-    shot?.timelineEvents.some((event) => event.layerId === motionLayer.id && event.type === 'opacity' && event.endMs > event.startMs)));
-  const [curveOpen, setCurveOpen] = useState(false);
-  const onAnimationCurveDraft = useContext(AnimationCurveDraftDispatch);
+  const hasCurveTracks = shot && motionLayer && hasAnimationCurveTracks(shot, motionLayer);
   const characters = snapshot?.project.characters ?? [];
   const audioClips = shot?.audioClips.filter(clip => clip.role === 'dialogue') ?? [];
   const selectedAudioClip = shot?.audioClips.find(clip => clip.id === selectedAudioClipId && clip.role !== 'dialogue');
   const selectedDialogueAudioId = shot?.dialogues.find(({ id }) => id === selectedDialogueId)?.audioClipId;
   const focusedAudio = selectedAudioClip ?? audioClips.find(({ id }) => id === selectedDialogueAudioId);
-  const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, ui.expanded && !productPreviewOpen);
+  const [visibleMedia, setVisibleMedia] = useState<ReadonlySet<ProjectAudioClip['role']>>(new Set());
   const [scrubAudio, setScrubAudio] = useState(true);
   const lastAudition = useRef<number | null>(null);
-  const laneLabelWidth =
-    presentation === 'portrait'
-      ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH
-      : TIMELINE_LANE_LABEL_WIDTH;
+  const desktop = presentation === 'desktop';
+  const playbackActive = playbackStatus !== 'idle';
+  const playbackLabel = playbackStatus === 'preparing' ? '取消播放' : playbackStatus === 'playing' ? '暂停' : '播放';
+  const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
+  const projectInstance = editorProjectStore.getProjectInstanceId();
 
   const audioClipName = (assetId: string, clipName: string): string =>
     snapshot?.project.assets.find((asset) => asset.id === assetId)?.name ??
@@ -163,6 +203,11 @@ export function TimelineDock({
   } | null>(null);
   const mediaGestureRef = useRef<{ pointerId: number; x: number; y: number; axis: 'pending' | 'horizontal' | 'vertical' } | null>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
+  const viewportWidthRef = useRef(0);
+  const verticalScroll = useRef(0);
+  const laneLabelWidth = desktop ? desktopLabelWidth(viewportWidth || 650)
+    : presentation === 'portrait' ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH : TIMELINE_LANE_LABEL_WIDTH;
+  const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
@@ -183,12 +228,26 @@ export function TimelineDock({
   useLayoutEffect(() => {
     const node = scrollRef.current;
     if (!node) return;
-    const measure = (): void => setViewportWidth(node.clientWidth);
+    const measure = (): void => {
+      const width = node.clientWidth;
+      if (!width) { endRulerDrag(true); return; }
+      const previous = viewportWidthRef.current;
+      if (width !== previous && desktop && previous) {
+        const live = timelineUiStore.getSnapshot();
+        const before = previous - desktopLabelWidth(previous);
+        const after = width - desktopLabelWidth(width);
+        timelineUiStore.setScrollPx(anchoredTimelineScroll(live.scrollPx, 0,
+          computePixelsPerMs(before, durationMs, live.zoom), computePixelsPerMs(after, durationMs, live.zoom), durationMs, after));
+      }
+      viewportWidthRef.current = width;
+      setViewportWidth(width);
+      if (desktop) node.scrollTop = verticalScroll.current;
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [ui.expanded, hasShot]);
+  }, [ui.expanded, hasShot, desktop, durationMs]);
 
   // The store owns horizontal scroll intent. Subscribe the mounted ruler so a
   // return-to-start request can reconcile DOM even when UI state is 0/0.
@@ -208,32 +267,105 @@ export function TimelineDock({
 
   useLayoutEffect(() => {
     if (!hasShot || !ui.expanded) return;
-    const cancelRulerDrag = (): void => endRulerDrag(true);
+    const cancelRulerDrag = (): void => { endRulerDrag(true); mediaGestureRef.current = null; };
+    const escape = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && rulerDragRef.current) {
+        event.preventDefault();
+        cancelRulerDrag();
+      }
+    };
     window.addEventListener('blur', cancelRulerDrag);
+    window.addEventListener('keydown', escape);
     return () => {
       window.removeEventListener('blur', cancelRulerDrag);
+      window.removeEventListener('keydown', escape);
       cancelRulerDrag();
     };
-  }, [currentShotId, hasShot, ui.expanded]);
+  }, [currentShotId, hasShot, ui.expanded, productPreviewOpen, panelVisible, projectInstance, playbackActive]);
 
-  const pixelsPerMs = computePixelsPerMs(viewportWidth, durationMs, ui.zoom);
+  const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
   const playheadPx = timeToPx(ui.currentTimeMs, pixelsPerMs);
-  const ticks = generateRulerTicks(durationMs, pixelsPerMs);
-  const selectedWaveform = focusedAudio && timelineAudio.samples ? (
-    <TimelineAudioWaveform clip={focusedAudio} samples={timelineAudio.samples} pixelsPerMs={pixelsPerMs}
-      scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />
-  ) : null;
+  const ticks = generateRulerTicks(durationMs, pixelsPerMs, desktop ? Math.ceil(trackWidth / 86) : undefined);
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
+  }, [trackWidth, laneLabelWidth, ui.scrollPx]);
+
+  const zoomTimeline = (requested: number, anchorPx = contentWidth / 2) => {
+    const zoom = clampZoom(requested);
+    const live = timelineUiStore.getSnapshot();
+    if (!desktop) { timelineUiStore.setZoom(zoom); return; }
+    if (zoom === live.zoom) return;
+    const before = computePixelsPerMs(contentWidth, durationMs, live.zoom);
+    const after = computePixelsPerMs(contentWidth, durationMs, zoom);
+    timelineUiStore.setZoom(zoom, anchoredTimelineScroll(live.scrollPx, anchorPx, before, after, durationMs, contentWidth));
+  };
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!desktop || !viewport || !hasShot) return;
+    const wheel = (event: WheelEvent) => {
+      if ((!event.ctrlKey && !event.altKey) || !event.deltaY || productPreviewOpen) return;
+      event.preventDefault();
+      const x = Math.min(contentWidth, Math.max(0, event.clientX - viewport.getBoundingClientRect().left - laneLabelWidth));
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * viewport.clientHeight : event.deltaY;
+      zoomTimeline(timelineUiStore.getSnapshot().zoom * Math.exp(-delta / 460), x);
+    };
+    viewport.addEventListener('wheel', wheel, { passive: false });
+    return () => viewport.removeEventListener('wheel', wheel);
+  }, [desktop, hasShot, ui.expanded, contentWidth, durationMs, laneLabelWidth, productPreviewOpen]);
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!desktop || !viewport || !panelVisible || !hasShot || !ui.expanded) return;
+    const lanes = [...viewport.querySelectorAll<HTMLElement>('[data-track-kind="audio"], [data-track-kind="bgm"], [data-track-kind="sfx"]')];
+    const role = (lane: HTMLElement) => (lane.dataset.trackKind === 'audio' ? 'dialogue' : lane.dataset.trackKind) as ProjectAudioClip['role'];
+    if (typeof IntersectionObserver === 'undefined') { setVisibleMedia(new Set(lanes.map(role))); return; }
+    const visible = new Set<ProjectAudioClip['role']>();
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const kind = role(entry.target as HTMLElement);
+        if (entry.isIntersecting && entry.intersectionRect.height > 0) visible.add(kind);
+        else visible.delete(kind);
+      }
+      setVisibleMedia(new Set(visible));
+    }, { root: viewport });
+    for (const lane of lanes) observer.observe(lane);
+    return () => { observer.disconnect(); };
+  }, [desktop, panelVisible, hasShot, ui.expanded, currentShotId]);
+
+  const waveformCandidates = desktop && panelVisible ? shot?.audioClips.filter(clip => visibleMedia.has(clip.role) &&
+    projectWaveformViewport(clip, pixelsPerMs, ui.scrollPx, viewportWidth, laneLabelWidth)) ?? [] : [];
+  const timelineAudio = useTimelineAudio(currentShotId, focusedAudio, panelVisible && ui.expanded && !productPreviewOpen, waveformCandidates);
+  useLayoutEffect(() => {
+    if (!auditionStopRef) return;
+    const samples = timelineAudio.samples;
+    const stop = () => { samples?.stop(); lastAudition.current = null; };
+    auditionStopRef.current = stop;
+    return () => { if (auditionStopRef.current === stop) auditionStopRef.current = null; stop(); };
+  }, [auditionStopRef, timelineAudio.samples]);
+
+  const waveformFor = (clip: ProjectAudioClip): React.ReactNode => {
+    const result = timelineAudio.waveform(clip);
+    if (result?.status === 'ready') return <TimelineAudioWaveform clip={clip} samples={result.samples} pixelsPerMs={pixelsPerMs}
+      scrollPx={ui.scrollPx} viewportWidth={viewportWidth} laneLabelWidth={laneLabelWidth} />;
+    if (result?.status === 'capacity') return <span className="timeline-waveform-capacity" title="音频容量不足，波形暂不可用"
+      aria-label="音频容量不足，波形暂不可用">
+      <CircleDashed size={12} aria-hidden="true" />
+    </span>;
+    return result?.status === 'unavailable' ? <span className="timeline-waveform-unavailable" title="波形不可用" aria-label="波形不可用">
+      <CircleAlert size={12} aria-hidden="true" />
+    </span> : null;
+  };
 
   useLayoutEffect(() => {
     const element = subtitleLaneContentRef.current;
-    if (presentation !== 'landscape' || !hasShot || !element) {
+    if (presentation === 'portrait' || !ui.expanded || productPreviewOpen || !hasShot || !element) {
       registerDropTarget(null);
       return;
     }
     registerDropTarget({ element, durationMs, pixelsPerMs });
     return () => registerDropTarget(null);
-  }, [durationMs, hasShot, pixelsPerMs, presentation, registerDropTarget]);
+  }, [durationMs, hasShot, pixelsPerMs, presentation, productPreviewOpen, registerDropTarget, ui.expanded]);
 
   const seekFromClientX = (clientX: number): void => {
     const track = trackRef.current;
@@ -242,7 +374,7 @@ export function TimelineDock({
     const time = pxToTime(clientX - rect.left - laneLabelWidth, pixelsPerMs);
     timelineUiStore.seek(time, durationMs);
     const position = timelineUiStore.getSnapshot().currentTimeMs;
-    if (!scrubAudio || productPreviewOpen || position === lastAudition.current) return;
+    if (!scrubAudio || productPreviewOpen || playbackActive || position === lastAudition.current) return;
     lastAudition.current = position;
     const samples = timelineAudio.samples;
     if (samples && rulerDragRef.current) {
@@ -252,7 +384,8 @@ export function TimelineDock({
   };
 
   const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
-    if (!hasShot || !event.isPrimary || event.button !== 0 || rulerDragRef.current) return;
+    if (!hasShot || !event.isPrimary || event.button !== 0 || rulerDragRef.current || productPreviewOpen) return;
+    if (desktop && event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer')) return;
     lastAudition.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     rulerDragRef.current = { pointerId: event.pointerId, element: event.currentTarget };
@@ -271,6 +404,8 @@ export function TimelineDock({
   };
 
   const handleScroll = (event: React.UIEvent<HTMLDivElement>): void => {
+    if (!event.currentTarget.clientWidth) return;
+    verticalScroll.current = event.currentTarget.scrollTop;
     timelineUiStore.setScrollPx(event.currentTarget.scrollLeft);
   };
 
@@ -308,9 +443,82 @@ export function TimelineDock({
     dialogueSelectionStore.select(target.id);
     timelineUiStore.setExpanded(true);
     timelineUiStore.seek(target.startMs, targetShot.durationMs);
-    const scale = computePixelsPerMs(viewportWidth, targetShot.durationMs, timelineUiStore.getSnapshot().zoom);
-    timelineUiStore.setScrollPx(Math.max(0, timeToPx(target.startMs, scale) - viewportWidth / 4));
+    const scale = computePixelsPerMs(contentWidth, targetShot.durationMs, timelineUiStore.getSnapshot().zoom);
+    timelineUiStore.setScrollPx(Math.max(0, timeToPx(target.startMs, scale) - contentWidth / 4));
   };
+
+  const mainTracks = <>
+    {shot && snapshot && motionLayer ? (
+      <ShotCameraLane key={shot.id + ":" + motionLayer.id + ":depth"} shot={shot} snapshot={snapshot}
+        depthLayer={motionLayer} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs}
+        trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
+    ) : null}
+    {shot && snapshot && motionLayer && shot.backgroundLayerId !== motionLayer.id && motionLayer.parentKeys?.length ? (
+      <LayerParentLane
+        key={shot.id + ":" + motionLayer.id + ":parent"}
+        shot={shot}
+        snapshot={snapshot}
+        layer={motionLayer}
+        currentTimeMs={ui.currentTimeMs}
+        pixelsPerMs={pixelsPerMs}
+        trackWidth={trackWidth}
+        disabled={Boolean(productPreviewOpen)}
+      />
+    ) : null}
+    {!playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
+      <FlaGraphicInternalTimelineBar
+        context={ui.flaGraphicInternalContext}
+        project={snapshot.project}
+      />
+    ) : null}
+    {positionLane && shot ? (
+      <PositionLane
+        productPreviewOpen={productPreviewOpen}
+        key={`${shot.id}:${positionLane.layer.id}`}
+        currentTimeMs={ui.currentTimeMs}
+        layer={positionLane.layer}
+        pixelsPerMs={pixelsPerMs}
+        shot={shot}
+        trackWidth={trackWidth}
+        snapshot={snapshot!}
+      />
+    ) : null}
+  </>;
+  const motionTracks = <>
+    {shot && snapshot ? (
+      <CharacterMotionLane
+        project={snapshot.project}
+        shot={shot}
+        layerId={selectedLayerId}
+        pixelsPerMs={pixelsPerMs}
+        currentTimeMs={ui.currentTimeMs}
+        trackWidth={trackWidth}
+        toolbarHost={motionToolbarHost}
+        productPreviewOpen={productPreviewOpen}
+        playbackActive={playbackActive}
+        authoringSuspended={!panelVisible || !ui.expanded}
+      />
+    ) : null}
+    {shot && snapshot && selectedLayerId ? <MouthPoseLane
+      key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
+      project={snapshot.project} shot={shot} layerId={selectedLayerId}
+      pixelsPerMs={pixelsPerMs} currentTimeMs={ui.currentTimeMs}
+      trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} /> : null}
+    {shot && snapshot ? (
+      <LayerMotionLane
+        snapshot={snapshot}
+        shot={shot}
+        layerId={selectedLayerId}
+        pixelsPerMs={pixelsPerMs}
+        currentTimeMs={ui.currentTimeMs}
+        trackWidth={trackWidth}
+        toolbarHost={motionToolbarHost}
+        productPreviewOpen={productPreviewOpen}
+        playbackActive={playbackActive}
+        authoringSuspended={!panelVisible || !ui.expanded}
+      />
+    ) : null}
+  </>;
 
   return (
     <section
@@ -320,6 +528,7 @@ export function TimelineDock({
       data-has-shot={hasShot ? 'true' : 'false'}
       data-lane-label-width={laneLabelWidth}
       data-has-position-lane={positionLane ? 'true' : 'false'}
+      data-waveform-leases={timelineAudio.leaseCount}
       data-presentation={presentation}
       data-testid="timeline-dock"
       style={
@@ -336,7 +545,7 @@ export function TimelineDock({
         data-timeline-layer="toolbar"
         role="toolbar"
       >
-        <button
+        {!docked && <button
           type="button"
           className="timeline-collapse"
           data-testid="timeline-collapse"
@@ -354,7 +563,7 @@ export function TimelineDock({
           <span className="timeline-collapse-label">
             {ui.expanded ? '收起时间轴' : '展开时间轴'}
           </span>
-        </button>
+        </button>}
         <output
           className="timeline-timecode"
           data-testid="timeline-timecode"
@@ -377,6 +586,20 @@ export function TimelineDock({
         >
           <SkipBack aria-hidden="true" focusable="false" size={18} />
         </button>
+        {desktop && <>
+          {onPlaybackToggle && <button type="button" aria-label={playbackLabel} title={playbackLabel} data-testid="timeline-play-pause"
+            aria-pressed={playbackStatus === 'playing'} disabled={!hasShot || !playbackAvailable || productPreviewOpen}
+            onClick={onPlaybackToggle}><PlaybackIcon aria-hidden="true" size={16} /></button>}
+          <button type="button" aria-label="前一帧" title="前一帧" disabled={!hasShot || productPreviewOpen}
+            onClick={() => onPlaybackStep ? onPlaybackStep(-1) : timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
+          <button type="button" aria-label="后一帧" title="后一帧" disabled={!hasShot || productPreviewOpen}
+            onClick={() => onPlaybackStep ? onPlaybackStep(1) : timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
+          <div className="timeline-exact-time">
+            <NumericField label="定位时间（毫秒）" scrubLabel="ms" value={String(ui.currentTimeMs)} min={0} max={durationMs} step={1}
+              disabled={!hasShot || productPreviewOpen} scope={String(projectInstance) + ':' + currentShotId}
+              onCommit={time => timelineUiStore.seek(time, durationMs)} />
+          </div>
+        </>}
         <button type="button" className="timeline-dialogue-find" ref={findButton}
           aria-label="台词查找替换" title="台词查找替换" aria-expanded={findOpen && !productPreviewOpen}
           disabled={!hasShot || productPreviewOpen} onClick={() => setFindOpen(!findOpen)}>
@@ -390,8 +613,10 @@ export function TimelineDock({
           aria-label="批量时间编辑"
           title="批量时间编辑"
           aria-expanded={batchTimeOpen && !productPreviewOpen}
-          disabled={!hasShot || productPreviewOpen}
-          onClick={() => setBatchTimeOpen((open) => !open)}
+          disabled={!hasShot || productPreviewOpen || playbackActive}
+          onClick={() => {
+            if (!playbackActive) setBatchTimeOpen((open) => !open);
+          }}
         >
           <SlidersHorizontal aria-hidden="true" focusable="false" size={16} />
           {selectedDialogueIds.length > 1 ? (
@@ -400,12 +625,9 @@ export function TimelineDock({
             </span>
           ) : null}
         </button>
-        {hasCurveTracks && !productPreviewOpen ? (
+        {hasCurveTracks && !productPreviewOpen && onOpenCurve ? (
           <button type="button" className="animation-curve-toggle" aria-label="属性曲线" title="属性曲线"
-            aria-expanded={curveOpen && ui.expanded} onClick={() => {
-              if (!ui.expanded) timelineUiStore.setExpanded(true);
-              setCurveOpen(!(curveOpen && ui.expanded));
-            }}>
+            onClick={onOpenCurve}>
             <Spline aria-hidden="true" focusable="false" size={16} />
           </button>
         ) : null}
@@ -413,18 +635,23 @@ export function TimelineDock({
           className="character-motion-toolbar-host"
           data-testid="character-motion-toolbar-host"
           ref={setMotionToolbarHost}
+          inert={playbackActive || undefined}
         />
-        {focusedAudio && ui.expanded && !productPreviewOpen ? (timelineAudio.unavailable ? (
-          <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
-        ) : (
-          <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
-            title="拖动播放头时试听附近声音"
-            onClick={() => {
-              timelineAudio.samples?.stop();
-              setScrubAudio(!scrubAudio);
-            }}>擦听</button>
-        )) : null}
-        {selectedAudioClip && ui.expanded && !productPreviewOpen ? (
+        {playbackWarning && <span role="status" className="timeline-audio-notice">{playbackWarning}</span>}
+        {focusedAudio && ui.expanded && !productPreviewOpen && !playbackActive ? (
+          timelineAudio.status === 'unavailable' ? (
+            <span role="status" className="timeline-audio-notice">这段音频无法解码</span>
+          ) : timelineAudio.status === 'capacity' ? (
+            <span role="status" className="timeline-audio-notice">音频容量不足，波形与试听暂不可用</span>
+          ) : (
+            <button type="button" className="timeline-scrub-audio" aria-pressed={scrubAudio}
+              title="拖动播放头时试听附近声音"
+              onClick={() => {
+                timelineAudio.samples?.stop();
+                setScrubAudio(!scrubAudio);
+              }}>擦听</button>
+          )) : null}
+        {selectedAudioClip && ui.expanded && !productPreviewOpen && !playbackActive ? (
           <StandaloneAudioControls
             key={`${editorProjectStore.getProjectInstanceId()}:${selectedAudioClip.id}`}
             clip={selectedAudioClip}
@@ -432,37 +659,36 @@ export function TimelineDock({
           />
         ) : null}
         <div className="timeline-zoom">
+          {desktop && <button type="button" aria-label="适合时间轴视图" title="适合时间轴视图" disabled={!hasShot}
+            onClick={() => timelineUiStore.setZoom(1, 0)}><Frame aria-hidden="true" size={16} /></button>}
           <button
             type="button"
             className="timeline-zoom-out"
             data-testid="timeline-zoom-out"
             aria-label="缩小时间轴"
             title="缩小时间轴"
-            onClick={() => timelineUiStore.setZoom(ui.zoom / 2)}
+            onClick={() => zoomTimeline(ui.zoom / 2)}
           >
             <ZoomOut aria-hidden="true" focusable="false" size={16} />
-            −
           </button>
           <span className="timeline-zoom-value" data-testid="timeline-zoom-value">
-            {ui.zoom}×
+            {Number(ui.zoom.toFixed(2))}×
           </span>
+          {desktop && <input type="range" className="timeline-zoom-slider" aria-label="时间轴缩放"
+            min={MIN_TIMELINE_ZOOM} max={MAX_TIMELINE_ZOOM} step={0.05} value={ui.zoom} disabled={!hasShot}
+            onChange={event => zoomTimeline(Number(event.target.value))} />}
           <button
             type="button"
             className="timeline-zoom-in"
             data-testid="timeline-zoom-in"
             aria-label="放大时间轴"
             title="放大时间轴"
-            onClick={() => timelineUiStore.setZoom(ui.zoom * 2)}
+            onClick={() => zoomTimeline(ui.zoom * 2)}
           >
             <ZoomIn aria-hidden="true" focusable="false" size={16} />
-            +
           </button>
         </div>
       </header>
-      {curveOpen && ui.expanded && !productPreviewOpen && snapshot && shot && motionLayer && hasCurveTracks ? (
-        <AnimationCurvePanel key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, motionLayer.id])}
-          snapshot={snapshot} shot={shot} layer={motionLayer} onDraft={onAnimationCurveDraft} onClose={() => setCurveOpen(false)} />
-      ) : null}
       {findOpen && !productPreviewOpen && snapshot && currentShotId ? (
         <DialogueFindReplace key={editorProjectStore.getProjectInstanceId()} project={snapshot.project} shotId={currentShotId}
           onLocate={locateDialogue} onClose={() => {
@@ -475,6 +701,7 @@ export function TimelineDock({
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
+          suspended={playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);
             batchTimeButton.current?.focus();
@@ -489,6 +716,7 @@ export function TimelineDock({
             data-timeline-scroll-owner="timeline-ui-store"
             ref={scrollRef}
             onScroll={handleScroll}
+            data-pixels-per-ms={pixelsPerMs}
             data-testid="timeline-ruler-scroll"
           >
             <div
@@ -515,6 +743,7 @@ export function TimelineDock({
                   aria-hidden="true"
                   className="timeline-ruler-label-spacer"
                 />
+                {desktop && <span className="timeline-playhead-handle" aria-hidden="true" style={{ left: laneLabelWidth + playheadPx }} />}
                 {ticks.map((tick) => (
                   <div
                     key={tick.timeMs}
@@ -535,46 +764,16 @@ export function TimelineDock({
                 data-timeline-layer="track-stack"
                 role="group"
               >
-                <div className="timeline-lanes" data-testid="timeline-lanes">
+                <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
                   {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
                   ) : null}
-                  {shot && snapshot && motionLayer ? (
-                    <ShotCameraLane key={shot.id + ":" + motionLayer.id + ":depth"} shot={shot} snapshot={snapshot}
-                      depthLayer={motionLayer} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs}
-                      trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
-                  ) : null}
-                  {shot && snapshot && motionLayer && shot.backgroundLayerId !== motionLayer.id && motionLayer.parentKeys?.length ? (
-                    <LayerParentLane
-                      key={shot.id + ":" + motionLayer.id + ":parent"}
-                      shot={shot}
-                      snapshot={snapshot}
-                      layer={motionLayer}
-                      currentTimeMs={ui.currentTimeMs}
-                      pixelsPerMs={pixelsPerMs}
-                      trackWidth={trackWidth}
-                      disabled={Boolean(productPreviewOpen)}
-                    />
-                  ) : null}
-                  {ui.flaGraphicInternalContext && snapshot?.project ? (
-                    <FlaGraphicInternalTimelineBar
-                      context={ui.flaGraphicInternalContext}
-                      project={snapshot.project}
-                    />
-                  ) : null}
-                  {positionLane && shot ? (
-                    <PositionLane
-                      productPreviewOpen={productPreviewOpen}
-                      key={`${shot.id}:${positionLane.layer.id}`}
-                      currentTimeMs={ui.currentTimeMs}
-                      layer={positionLane.layer}
-                      pixelsPerMs={pixelsPerMs}
-                      shot={shot}
-                      trackWidth={trackWidth}
-                      snapshot={snapshot!}
-                    />
-                  ) : null}
+                  {desktop && shot && snapshot ? <TimelineLayerTracks
+                    key={String(projectInstance) + ":" + shot.id} shot={shot} snapshot={snapshot}
+                    selectedLayerId={selectedLayerId} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs} trackWidth={trackWidth}
+                    disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded} activeTracks={<>{mainTracks}{motionTracks}</>}
+                    openInspector={onOpenInspector} openCurve={onOpenCurve} /> : mainTracks}
                   <div
                     className="timeline-media-lanes"
                     onPointerDown={mediaPointerDown}
@@ -582,35 +781,7 @@ export function TimelineDock({
                     onPointerUp={mediaPointerEnd}
                     onPointerCancel={mediaPointerEnd}
                   >
-                  {shot && snapshot ? (
-                    <CharacterMotionLane
-                      project={snapshot.project}
-                      shot={shot}
-                      layerId={selectedLayerId}
-                      pixelsPerMs={pixelsPerMs}
-                      currentTimeMs={ui.currentTimeMs}
-                      trackWidth={trackWidth}
-                      toolbarHost={motionToolbarHost}
-                      productPreviewOpen={productPreviewOpen}
-                    />
-                  ) : null}
-                  {shot && snapshot && selectedLayerId ? <MouthPoseLane
-                    key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
-                    project={snapshot.project} shot={shot} layerId={selectedLayerId}
-                    pixelsPerMs={pixelsPerMs} currentTimeMs={ui.currentTimeMs}
-                    trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} /> : null}
-                  {shot && snapshot ? (
-                    <LayerMotionLane
-                      snapshot={snapshot}
-                      shot={shot}
-                      layerId={selectedLayerId}
-                      pixelsPerMs={pixelsPerMs}
-                      currentTimeMs={ui.currentTimeMs}
-                      trackWidth={trackWidth}
-                      toolbarHost={motionToolbarHost}
-                      productPreviewOpen={productPreviewOpen}
-                    />
-                  ) : null}
+                  {!desktop && motionTracks}
                   <div
                     className="timeline-lane timeline-subtitle-lane"
                     data-testid="timeline-subtitle-track"
@@ -767,7 +938,7 @@ export function TimelineDock({
                                 selectedDialogueIds.includes(dialogue!.id))
                             }
                             shotId={shot!.id}
-                            waveform={clip.id === focusedAudio?.id ? selectedWaveform : null}
+                            waveform={waveformFor(clip)}
                           />
                         );
                       })}
@@ -783,7 +954,7 @@ export function TimelineDock({
                   </div>
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
-                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} selectedWaveform={selectedWaveform} />
+                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor} />
                   )) : null}
                   </div>
                 </div>
@@ -796,7 +967,7 @@ export function TimelineDock({
                 }}
                 data-current-time={ui.currentTimeMs}
               >
-                <span className="timeline-playhead-handle" />
+                {!desktop && <span className="timeline-playhead-handle" />}
               </div>
             </div>
           </div>

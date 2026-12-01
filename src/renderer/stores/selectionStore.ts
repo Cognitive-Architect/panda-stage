@@ -2,7 +2,7 @@ import {
   EditorProjectStore,
   editorProjectStore,
 } from './EditorProjectStore';
-import { resolveCharacterBoneTree, type FlaShapeVertexTarget, type Shot } from '../../domain';
+import { layerCompositeKeyTimes, resolveCharacterBoneTree, type FlaShapeVertexTarget, type Shot } from '../../domain';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
 import type { FlaGraphicEditScopeState } from '../features/canvas/flaGraphicEditScope';
 import {
@@ -20,15 +20,60 @@ interface SelectionContext {
 }
 
 export class LayerSelectionStore {
+  /** Ordinary layer-root keys only; never Bone/Part or action SOURCE times. */
+  private selectedRootKeyTimes: readonly number[] = [];
+  readonly getSelectedRootKeyTimes = (): readonly number[] => this.selectedRootKeyTimes;
+  readonly selectRootKeys = (timesMs: readonly number[]): void => {
+    const layer = this.currentShotValue()?.layers.find(({ id }) => id === this.selectedLayerId);
+    const available = layer ? layerCompositeKeyTimes(layer) : [];
+    const next = [...new Set(timesMs)].filter(time => available.includes(time)).sort((a, b) => a - b);
+    if (next.length === this.selectedRootKeyTimes.length && next.every((time, i) => time === this.selectedRootKeyTimes[i])) return;
+    this.selectedRootKeyTimes = next;
+    if (next.length) {
+      this.selectedCharacterActionId = null;
+      this.selectedBoneId = null;
+      this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
+    }
+    for (const listener of this.listeners) listener();
+  };
+
+  private selectedCharacterActionId: string | null = null;
+  readonly getSelectedCharacterActionId = (): string | null => this.selectedCharacterActionId;
+  readonly selectCharacterAction = (eventId: string | null): void => {
+    const next = eventId && this.currentShotValue()?.timelineEvents.some(event =>
+      event.type === 'character-action' && event.id === eventId && event.layerId === this.selectedLayerId) ? eventId : null;
+    if (next === this.selectedCharacterActionId) return;
+    this.selectedCharacterActionId = next;
+    if (next) this.selectedRootKeyTimes = [];
+    if (next && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+      this.selectedCharacterNodeId = null;
+    }
+    for (const listener of this.listeners) listener();
+  };
+
   private selectedCharacterNodeId: CharacterNodeId | null = null;
   /** Selected Bone for direct Canvas posing; session-only, never Project data. */
   private selectedBoneId: string | null = null;
   readonly getSelectedCharacterNodeId = (): CharacterNodeId | null => this.selectedCharacterNodeId;
   readonly getSelectedBoneId = (): string | null => this.selectedBoneId;
+  /** Direct bitmap-pin tool, scoped to the existing selection/session only. */
+  private pinWarpEditActive = false;
+  readonly isPinWarpEditActive = (): boolean => this.pinWarpEditActive;
+  readonly setPinWarpEditActive = (active: boolean): void => {
+    const shot = this.currentShotValue();
+    const layer = shot?.layers.find(({ id }) => id === this.selectedLayerId);
+    const next = active && Boolean(layer?.source.kind === 'asset' && layer.pinWarp &&
+      layer.id !== shot?.backgroundLayerId && !layer.locked && layer.visible);
+    if (next === this.pinWarpEditActive) return;
+    this.pinWarpEditActive = next;
+    for (const listener of this.listeners) listener();
+  };
   readonly selectCharacterNode = (nodeId: CharacterNodeId | null): void => {
     if (nodeId && !this.characterNodeExists(nodeId)) throw new Error('找不到当前角色部件。');
     if (nodeId === this.selectedCharacterNodeId && this.selectedBoneId === null) return;
     this.selectedCharacterNodeId = nodeId;
+    if (nodeId && nodeId !== 'root') this.selectedRootKeyTimes = [];
+    if (nodeId && nodeId !== 'root') this.selectedCharacterActionId = null;
     // Selecting a Character node leaves direct Bone posing.
     this.selectedBoneId = null;
     for (const listener of this.listeners) listener();
@@ -39,6 +84,12 @@ export class LayerSelectionStore {
       throw new Error('找不到当前角色骨骼。');
     }
     this.selectedBoneId = boneId;
+    if (boneId !== null) this.selectedRootKeyTimes = [];
+    // A Part/Face is an actual edit target; the character root and a valid
+    // action segment are context that can coexist with direct Bone posing.
+    if (boneId !== null && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+      this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
+    }
     for (const listener of this.listeners) listener();
   };
   readonly getSelectedCharacterPartId = (): string | null =>
@@ -292,8 +343,11 @@ export class LayerSelectionStore {
     ) {
       this.setSelectedLayerId(null, null);
     } else if (context.projectInstanceId !== this.selectedContext.projectInstanceId) {
+      this.selectedRootKeyTimes = [];
+      this.selectedCharacterActionId = null;
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
       this.selectedBoneId = null;
+      this.pinWarpEditActive = false;
       this.selectedContext = context;
       this.structuredEditScope = null;
       this.selectedStructuredNodePath = null;
@@ -310,6 +364,14 @@ export class LayerSelectionStore {
     } else if (this.selectedBoneId && !this.characterBoneExists(this.selectedBoneId)) {
       this.selectBone(null);
     }
+    if (this.selectedCharacterActionId && !context?.shot.timelineEvents.some(event =>
+      event.type === 'character-action' && event.id === this.selectedCharacterActionId && event.layerId === this.selectedLayerId)) {
+      this.selectCharacterAction(null);
+    }
+    // Removing/replacing the deformation leaves the tool, not a latent mode
+    // that could unexpectedly hide object handles after a later bind/Undo.
+    if (this.pinWarpEditActive) this.setPinWarpEditActive(true);
+    if (this.selectedRootKeyTimes.length) this.selectRootKeys(this.selectedRootKeyTimes);
   }
 
   private setSelectedLayerId(
@@ -318,8 +380,11 @@ export class LayerSelectionStore {
   ): void {
     if (layerId === this.selectedLayerId) return;
     this.selectedLayerId = layerId;
+    this.selectedRootKeyTimes = [];
+    this.selectedCharacterActionId = null;
     this.selectedCharacterNodeId = layerId && this.characterNodeExists('root') ? 'root' : null;
     this.selectedBoneId = null;
+    this.pinWarpEditActive = false;
     this.selectedContext = context;
     this.structuredEditScope = null;
     this.selectedStructuredNodePath = null;

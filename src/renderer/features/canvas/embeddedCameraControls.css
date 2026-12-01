@@ -1,0 +1,4 @@
+.shot-camera-control[data-embedded] { margin: 0; }
+.shot-camera-control[data-embedded] > summary { width: 100%; justify-content: start; padding: 0 8px; }
+.shot-camera-control[data-embedded] > .shot-camera-panel { position: static; width: 100%; max-height: none; }
+.shot-camera-control[data-embedded] .shot-camera-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }

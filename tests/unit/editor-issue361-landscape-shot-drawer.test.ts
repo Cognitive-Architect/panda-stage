@@ -19,17 +19,16 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
     const right = source('src/renderer/shell/RightWorkspace.tsx');
     const styles = source('src/renderer/styles.css');
 
-    expect(dock).toContain(
-      '!landscapePresentation && auxiliaryContent ? (',
-    );
+    expect(dock).not.toContain('auxiliaryContent');
+    expect(dock).not.toContain('showCompatibility');
     expect(dock).not.toContain('resource-activity-secondary-tools');
     expect(styles).not.toContain('resource-activity-secondary-tools');
     expect(left).not.toContain('<ProjectToolsDrawer');
     expect(dock).not.toContain('resource-activity-rail-project-tools');
     expect(right).toContain('<ProjectToolsDrawer');
     expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
-    expect(left).toContain('<ProjectRecoveryPanel');
-    expect(left).toContain('<LegacyCompatibilityActivity');
+    expect(left).not.toContain('<ProjectRecoveryPanel');
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
   });
 
   it('keeps the selected card compact and quiet in landscape', () => {

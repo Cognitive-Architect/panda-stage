@@ -196,9 +196,6 @@
 
 .editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
   .layer-transform-position-row
-  input,
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper-value
   input {
   min-height: 44px;
   padding: 9px 10px;
@@ -213,61 +210,6 @@
   grid-template-columns: 44px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper {
-  display: grid;
-  min-width: 0;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
-  align-items: center;
-  gap: 8px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper
-  > button {
-  width: 44px;
-  min-width: 44px;
-  height: 44px;
-  padding: 0;
-  border: 1px solid var(--ui-color-separator);
-  border-radius: var(--ui-radius-small);
-  color: var(--ui-color-text-primary);
-  background: transparent;
-  font-size: 21px;
-  line-height: 1;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper
-  > button:hover:not(:disabled) {
-  background: var(--ui-color-surface-overlay);
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper-value {
-  position: relative;
-  display: block;
-  min-width: 0;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper-value
-  input {
-  padding-right: 28px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .layer-transform-stepper-value
-  > span {
-  position: absolute;
-  right: 10px;
-  top: 50%;
-  color: var(--ui-color-text-secondary);
-  font-size: 14px;
-  pointer-events: none;
-  transform: translateY(-50%);
 }
 
 .editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']

@@ -260,11 +260,20 @@ export interface ProductPreviewAudioWorkingSetSnapshot {
   peakEstimatedWorkingSetBytes: number;
 }
 
-class AudioWorkingSetCapacityError extends Error {
+export class AudioWorkingSetCapacityError extends Error {
   constructor() {
     super('Preview audio working-set capacity is exhausted.');
     this.name = 'AudioWorkingSetCapacityError';
   }
+}
+
+/**
+ * The bounded working set is full: this is a local, recoverable degradation,
+ * not a missing or corrupt source. Callers must not cache it as a permanent
+ * read/decode failure or present it as if the file were damaged.
+ */
+export function isAudioWorkingSetCapacityError(error: unknown): boolean {
+  return error instanceof AudioWorkingSetCapacityError;
 }
 
 /**
@@ -326,6 +335,7 @@ export class ProductPreviewAudioTransport {
     input: ProjectAudioAssetContext,
     clip: AudioClip,
     signal: AbortSignal,
+    purpose: 'selected' | 'waveform' = 'selected',
   ): Promise<EditorAudioClipSamples | null> {
     const selection = selectionFor(input.project, clip);
     if (!selection || signal.aborted || this.disposed) return null;
@@ -352,7 +362,8 @@ export class ProductPreviewAudioTransport {
     signal.addEventListener('abort', release, { once: true });
     let record: DecodedAudioBufferRecord;
     try {
-      record = await this.requestBuffer(selection, input, consumer, CURRENT_PLAYBACK_PRIORITY);
+      record = await this.requestBuffer(selection, input, consumer,
+        purpose === 'waveform' ? PREFETCH_PRIORITY : CURRENT_PLAYBACK_PRIORITY);
     } catch (error) {
       signal.removeEventListener('abort', release);
       release();
@@ -2135,7 +2146,7 @@ export interface ProductPreviewAudioController {
   syncImmediately: (input: ProductPreviewAudioSyncInput) => void;
 }
 
-export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput): ProductPreviewAudioController {
+export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput | null): ProductPreviewAudioController {
   const [warning, setWarning] = useState<string | null>(null);
   const transportRef = useRef<ProductPreviewAudioTransport | null>(null);
   useEffect(() => {
@@ -2143,8 +2154,12 @@ export function useProductPreviewAudio(input: ProductPreviewAudioSyncInput): Pro
     transportRef.current = transport;
     return () => { transport.dispose(); transportRef.current = null; };
   }, []);
-  useEffect(() => { transportRef.current?.sync(input); }, [input]);
+  useEffect(() => {
+    if (input) transportRef.current?.sync(input);
+    else transportRef.current?.cancelPlaybackImmediately();
+  }, [input]);
   const prepareForPlayback = useCallback((startTimeMs: number) => {
+    if (!input) return Promise.resolve({ ready: false, reason: 'cancelled' as const, waitedMs: 0 });
     const preparation = transportRef.current?.prepareForPlayback(input, startTimeMs);
     return preparation?.catch(() => {
       setWarning(AUDIO_READ_WARNING);

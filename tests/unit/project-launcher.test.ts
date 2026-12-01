@@ -92,7 +92,7 @@ describe('Issue #414 Project Launcher visual refinement presentation', () => {
     expect(markup).toContain('class="dirty-state"');
   });
 
-  it('uses a local atmospheric Banner and removes the duplicate no-project Hero copy', () => {
+  it('keeps the no-project actions inside the compact two-column launcher', () => {
     const markup = renderStartScreen();
 
     expect(markup).toContain('data-project-launcher-state="no-project"');
@@ -101,8 +101,10 @@ describe('Issue #414 Project Launcher visual refinement presentation', () => {
     expect(markup).not.toContain('>项目</h1>');
     expect(markup).toContain('开始创作');
     expect(markup).toContain('新建一个项目，或继续最近的工作');
-    expect(markup).toContain('data-testid="project-launcher-banner"');
-    expect(markup).toContain('class="project-launcher-banner"');
+    expect(markup).toContain('data-testid="project-launcher-columns"');
+    expect(markup).toContain('class="launcher-recent"');
+    expect(markup).toContain('class="recovery-panel launcher-primary"');
+    expect(markup).not.toContain('project-launcher-banner');
     expect(markup).not.toContain('data-testid="project-center-current-project"');
     expect(markup).not.toContain('继续创作');
     expect(markup).not.toContain('当前项目仍保持打开');

@@ -61,7 +61,10 @@ import type {
   PendingFlaCharacterCreateCredential,
   PendingFlaCharacterCreateRecord,
 } from '../fla-import/fla-character-create-recovery';
-import type { FlaCharacterCreateStatusResponse } from '../../../shared/fla-character-create-api';
+import type {
+  FlaCharacterCreateOutcome,
+  FlaCharacterCreateStatusResponse,
+} from '../../../shared/fla-character-create-api';
 import {
   ASSEMBLY_DISCARD_CONFIRM_MESSAGE,
   isCharacterAssemblyPending,
@@ -155,6 +158,7 @@ export interface CharacterManagerProps {
   onResolvePendingFlaCharacterRecovery?(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange?(
     credential: PendingFlaCharacterCreateCredential | null,

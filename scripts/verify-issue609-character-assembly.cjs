@@ -1184,7 +1184,7 @@ async function dragFaceWithNativeInput(window) {
       history: document.querySelector('[data-testid="history-controls"]')?.dataset.undoCount ?? '',
       revision: document.querySelector('[data-testid="character-manager"] [data-project-revision]')?.dataset.projectRevision ?? '',
       rightInactive: document.querySelector('[data-workspace-owner="properties"]')?.dataset.characterAssemblyInactive ?? '',
-      timelineInactive: document.querySelector('[data-testid="bottom-workspace"]')?.dataset.characterAssemblyInactive ?? '',
+      timelineInert: document.querySelector('.workbench-timeline')?.inert === true,
       canvasOwners: document.querySelectorAll('[data-workspace-owner="canvas"]').length,
       canvasBackgroundWarnings: backgroundWarnings,
       canvasOwnerVisibility: getComputedStyle(document.querySelector('.character-assembly-canvas-owner')).visibility,
@@ -3777,7 +3777,7 @@ async function verifyIssue815FineTuneTimelineOverlay(window) {
   );
   await waitForDom(
     window,
-    'document.querySelector(\'[data-testid="bottom-workspace"]\')?.dataset.characterAssemblyInactive === "false"',
+    'document.querySelector(\'.workbench-timeline\')?.inert === false',
     'Issue 815 timeline was not active before entering Assembly.',
   );
   await waitForPaint(window);
@@ -4005,7 +4005,7 @@ async function verifyIssue815FineTuneTimelineOverlay(window) {
     );
     await waitForDom(
       window,
-      'document.querySelector(\'[data-testid="bottom-workspace"]\')?.dataset.characterAssemblyInactive === "false"',
+      'document.querySelector(\'.workbench-timeline\')?.inert === false',
       'Issue 815 timeline did not become active after leaving Assembly.',
     );
     await waitForPaint(window);
@@ -5041,7 +5041,7 @@ async function verifyIssue820LargeAssetFit(window) {
     );
     await waitForDom(
       window,
-      "document.querySelector('[data-testid=bottom-workspace]')?.dataset.characterAssemblyInactive === 'false'",
+      "document.querySelector('.workbench-timeline')?.inert === false",
       label + ' did not leave the timeline active before Assembly.',
     );
   };
@@ -7126,7 +7126,7 @@ async function run() {
     evidence.createAssemblyAttempt = dragEvidence;
     assert(dragEvidence.revision === '0' && dragEvidence.history === '0', 'Assembly interactions wrote Project or History before Create.');
     assert(dragEvidence.rightInactive === 'true', 'The right Inspector remained active during Assembly.');
-    assert(dragEvidence.timelineInactive === 'true', 'The Timeline remained active during Assembly.');
+    assert(dragEvidence.timelineInert === true, 'The Timeline stayed interactive during Assembly.');
     assert(dragEvidence.canvasOwners === 1, 'Assembly introduced a second Canvas owner.');
     evidence.createAssembly = dragEvidence;
     await click(windowRef, '[data-testid="character-assembly-reset"]', 'Reset Face Placement');

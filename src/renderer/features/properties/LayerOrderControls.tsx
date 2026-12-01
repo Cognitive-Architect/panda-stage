@@ -19,6 +19,7 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon } from '../../ui';
+import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
 export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
@@ -28,6 +29,11 @@ export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
     (target.isContentEditable ||
       ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
   );
+}
+
+export function isMenuOrModalKeyboardTarget(target: EventTarget | null): boolean {
+  return typeof Element !== 'undefined' && target instanceof Element &&
+    Boolean(target.closest('[role="menu"], [aria-modal="true"], dialog[open], [inert]'));
 }
 
 export function shouldDeleteSelectedLayer(
@@ -40,7 +46,8 @@ export function shouldDeleteSelectedLayer(
     !backgroundLayerSelected &&
     !event.defaultPrevented &&
     (event.key === 'Delete' || event.key === 'Backspace') &&
-    !isEditableKeyboardTarget(event.target)
+    !isEditableKeyboardTarget(event.target) &&
+    !isMenuOrModalKeyboardTarget(event.target)
   );
 }
 
@@ -48,6 +55,7 @@ export interface LayerOrderControlsProps {
   compact?: boolean;
   backgroundLayerSelected?: boolean;
   showLockControl?: boolean;
+  organizationDocked?: boolean;
   presentation?: 'portrait' | 'landscape';
 }
 
@@ -118,6 +126,7 @@ export function LayerOrderControls({
   compact = false,
   backgroundLayerSelected,
   showLockControl = false,
+  organizationDocked = false,
   presentation = 'portrait',
 }: LayerOrderControlsProps = {}): React.JSX.Element {
   const snapshot = useSyncExternalStore(
@@ -198,6 +207,8 @@ export function LayerOrderControls({
       ) {
         return;
       }
+      // Window listeners still see keys during modal focus handoff, when the target can be body.
+      if (hasVisibleModal()) return;
       event.preventDefault();
       deleteLayer();
     };
@@ -250,6 +261,13 @@ export function LayerOrderControls({
     orderedContent.length,
     isBackgroundLayer,
   );
+
+  if (organizationDocked) {
+    return <section className="layer-order-controls">
+      {clipboardActions}
+      <output data-testid="layer-order-status">{status}</output>
+    </section>;
+  }
 
   if (compact) {
     return (

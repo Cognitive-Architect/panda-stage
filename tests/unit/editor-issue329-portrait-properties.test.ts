@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -8,16 +8,10 @@ function source(path: string): string {
 }
 
 describe('Issue #329 portrait Properties first pass', () => {
-  it('uses the product-facing portrait workspace label without changing the other tabs', () => {
-    const switcher = source(
-      'src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx',
+  it('retires the Cloud Touch workspace switcher with its label mapping', () => {
+    expect(existsSync('src/renderer/shell/AdaptiveWorkspaceSwitcher.tsx')).toBe(
+      false,
     );
-
-    expect(switcher).toContain("{ value: 'properties', label: '属性' }");
-    expect(switcher).toContain("{ value: 'canvas', label: '画布' }");
-    expect(switcher).toContain("{ value: 'assets', label: '素材' }");
-    expect(switcher).toContain("{ value: 'timeline', label: '时间轴' }");
-    expect(switcher).not.toContain("label: 'Properties'");
   });
 
   it('keeps selection, thumbnail projection, and existing panel owners single', () => {
@@ -59,7 +53,7 @@ describe('Issue #329 portrait Properties first pass', () => {
     const styles = source('src/renderer/styles.css');
 
     expect(dock).toContain('hidePortraitAssetsChrome');
-    expect(dock).toContain('hidePortraitAssetsChrome ? null :');
+    expect(dock).toContain('docked || hidePortraitAssetsChrome || hidePortraitShotChrome ? null :');
     expect(dock).toContain('id="resource-activity-heading"');
     expect(dock).toContain('setAssetReviewCloseRequest');
     expect(styles).toContain(

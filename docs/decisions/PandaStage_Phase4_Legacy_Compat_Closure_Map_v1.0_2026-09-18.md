@@ -6,6 +6,15 @@ Audit date: 2026-09-18
 Audited stack: `agent/issue-559-p4-00` at `afc9b135d89f85d9f9fa12e70968ff51a5bf20fa`, based on the current `#556` head
 Receipt: [`docs/evidence/P4-00/receipt.json`](../evidence/P4-00/receipt.json)
 
+> **R07-C / R07-FIX update (#1513, #1517, 2026-11-30):** the historical audit
+> below is kept as evidence for the 2026-09-18 snapshot. The R07 shell now
+> deletes 26 unimported `legacy-slices/` files; only the three empty
+> `05-…--between-shots-create.css`, `05-…--after-shot-create.css` and
+> `07-…-after-assets.css` imports remain. The retired `BottomWorkspace`,
+> `HistoryControls` component, `.bottom-workspace`/`.timeline-resize-handle`
+> CSS and the related resize API are gone; current-state counts and LIVE
+> classifications in this document no longer describe `refactor/reshell-ui2`.
+
 ## Decision boundary
 
 This document is the canonical inventory requested by P4-00. Every CSS file

@@ -1,8 +1,10 @@
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   type Ref,
+  type ReactNode,
   useRef,
   useState,
 } from 'react';
@@ -15,6 +17,7 @@ import {
 } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
 import { DialogueSheet } from '../features/dialogue/DialogueSheet';
+import { hasVisibleModal } from '../ui/hasVisibleModal';
 import { usePendingDialoguePlacement } from '../features/timeline/PendingDialoguePlacement';
 import { ProjectToolsDrawer } from './ProjectToolsDrawer';
 import { RightInspector } from './RightInspector';
@@ -41,11 +44,17 @@ export function getNextRightActivity(
 
 export interface RightWorkspaceHandle {
   openPropertiesIfIdle(): void;
+  closeForPropertyFocus(): void;
 }
 
 export interface RightWorkspaceProps {
   ref?: Ref<RightWorkspaceHandle>;
+  children?: ReactNode;
   autoCameraEnabled: boolean;
+  docked?: boolean;
+  panelVisible?: boolean;
+  /** Clears the suspended subtitle draft when the open project instance changes. */
+  projectInstanceId?: number | null;
   onAutoCameraChange(enabled: boolean): void;
   onPreviewDraft?(project: Project): void;
   onCurveMotionDraft?(draft: CurveMotionStageDraft | null): void;
@@ -53,51 +62,73 @@ export interface RightWorkspaceProps {
 
 export function RightWorkspace({
   ref,
+  children,
   autoCameraEnabled,
+  docked = false,
+  panelVisible = true,
+  projectInstanceId = null,
   onAutoCameraChange,
   onPreviewDraft,
   onCurveMotionDraft,
 }: RightWorkspaceProps): React.JSX.Element {
   const pendingPlacement = usePendingDialoguePlacement();
+  const { cancelDrag } = pendingPlacement;
   const [activeActivity, setActiveActivity] =
     useState<RightActivity | null>(null);
+  // The subtitle task surface owns an uncommitted draft and a partially
+  // committed batch task. Once opened it stays mounted (hidden) while another
+  // activity shows, so switching to 工具/属性 and back never discards it.
+  const [subtitlesMounted, setSubtitlesMounted] = useState(false);
   const triggerRefs = useRef<Partial<Record<RightActivity, HTMLButtonElement>>>({});
   const surfaceRef = useRef<HTMLDivElement>(null);
   const previousActivityRef = useRef<RightActivity | null>(null);
+  const skipTriggerFocus = useRef(false);
+
+  const closeSurface = useCallback((): void => {
+    cancelDrag(false);
+    setActiveActivity(null);
+  }, [cancelDrag]);
 
   useImperativeHandle(ref, () => ({
     openPropertiesIfIdle: () => setActiveActivity((current) => current ?? 'properties'),
-  }), []);
-
-  const closeSurface = (): void => setActiveActivity(null);
+    closeForPropertyFocus() {
+      if (!activeActivity) return;
+      skipTriggerFocus.current = true;
+      closeSurface();
+    },
+  }), [activeActivity, closeSurface]);
 
   useEffect(() => {
+    if (!panelVisible) return;
     const onKeyDown = (event: KeyboardEvent): void => {
       if (
         event.key === 'Escape' &&
         !event.defaultPrevented &&
-        activeActivity
+        activeActivity &&
+        !hasVisibleModal()
       ) closeSurface();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeActivity]);
+  }, [activeActivity, closeSurface, panelVisible]);
 
   useEffect(() => {
     const previousActivity = previousActivityRef.current;
-    if (activeActivity) {
-      surfaceRef.current?.focus();
-    } else if (previousActivity) {
-      triggerRefs.current[previousActivity]?.focus();
+    if (panelVisible && previousActivity !== activeActivity) {
+      if (activeActivity) surfaceRef.current?.focus();
+      else if (previousActivity && !skipTriggerFocus.current) triggerRefs.current[previousActivity]?.focus();
     }
+    skipTriggerFocus.current = false;
     previousActivityRef.current = activeActivity;
-  }, [activeActivity]);
+  }, [activeActivity, panelVisible]);
 
   const selectActivity = (activity: RightActivity): void => {
+    cancelDrag(false);
+    if (activity === 'subtitles') setSubtitlesMounted(true);
     setActiveActivity((current) => getNextRightActivity(current, activity));
   };
 
-  return (
+  const workspace = (
     <aside
       aria-label="右侧工作区"
       className="right-workspace"
@@ -105,49 +136,57 @@ export function RightWorkspace({
       data-surface-open={String(activeActivity !== null)}
       data-testid="right-workspace"
     >
-      {activeActivity ? (
-        <div
-          ref={surfaceRef}
-          aria-label={`${RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
-          className="right-workspace-surface"
-          data-active-activity={activeActivity}
-          data-testid="right-workspace-surface"
-          id="right-workspace-surface"
-          tabIndex={-1}
-        >
-          {activeActivity === 'subtitles' ? (
+      <div
+        ref={surfaceRef}
+        aria-label={`${RIGHT_ACTIVITIES.find((item) => item.id === activeActivity)?.label ?? ''}工作区`}
+        className="right-workspace-surface"
+        data-active-activity={activeActivity ?? 'none'}
+        data-testid="right-workspace-surface"
+        hidden={activeActivity === null}
+        id="right-workspace-surface"
+        tabIndex={-1}
+      >
+        {subtitlesMounted ? (
+          <div
+            className="right-workspace-subtitles-host"
+            data-testid="right-workspace-subtitles-host"
+            hidden={activeActivity !== 'subtitles'}
+          >
             <DialogueSheet
+              key={`dialogue-sheet:${projectInstanceId ?? 'none'}`}
               onClose={closeSurface}
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}
               presentation="right-workspace"
+              suspended={!panelVisible || activeActivity !== 'subtitles'}
               unifiedTaskTray
             />
-          ) : activeActivity === 'properties' ? (
-            <RightInspector
-              drawerOpen
-              embedded
-              onDrawerOpenChange={(open) => {
-                if (!open) closeSurface();
-              }}
-              shellMode="landscape"
-            />
-          ) : (
-            <ProjectToolsDrawer
-              onClose={closeSurface}
-              onPreview={onPreviewDraft}
-              onCurveMotionDraft={onCurveMotionDraft}
-            />
-          )}
-        </div>
-      ) : null}
+          </div>
+        ) : null}
+        {activeActivity === 'properties' ? (
+          <RightInspector
+            drawerOpen
+            embedded
+            onDrawerOpenChange={(open) => {
+              if (!open) closeSurface();
+            }}
+            shellMode="landscape"
+          />
+        ) : activeActivity === 'tools' ? (
+          <ProjectToolsDrawer
+            onClose={closeSurface}
+            onPreview={onPreviewDraft}
+            onCurveMotionDraft={onCurveMotionDraft}
+          />
+        ) : null}
+      </div>
       <div className="right-rail-stack">
         <nav
           aria-label="右侧活动"
           className="right-activity-rail"
           data-testid="right-activity-rail"
         >
-          {RIGHT_ACTIVITIES.map((activity) => {
+          {RIGHT_ACTIVITIES.filter(({ id }) => !docked || id !== 'properties').map((activity) => {
             const active = activity.id === activeActivity;
             return (
               <button
@@ -161,6 +200,7 @@ export function RightWorkspace({
                 className={active ? 'right-activity-rail-active' : ''}
                 data-activity={activity.id}
                 data-testid={`right-activity-rail-${activity.id}`}
+                key={activity.id}
                 onClick={() => selectActivity(activity.id)}
                 type="button"
               >
@@ -187,5 +227,14 @@ export function RightWorkspace({
         </div>
       </div>
     </aside>
+  );
+
+  return (
+    <>
+      {workspace}
+      {children ? <div className="workbench-inspector-slot" inert={activeActivity !== null}>
+        {children}
+      </div> : null}
+    </>
   );
 }

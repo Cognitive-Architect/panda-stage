@@ -2,8 +2,10 @@ import {
   Fragment,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -128,6 +130,10 @@ interface KeyDragSession {
   anchorPreviewTimeMs: number;
   previewTimesByOrigin: Map<number, number>;
   moved: boolean;
+  /** Formal context captured at pointer-down; a later render cannot re-claim it. */
+  snapshot: EditorProjectSnapshot | null;
+  instanceId: number | null;
+  isContextCurrent: () => boolean;
   /** #1506 F7: exact source-frame delta for projected source-key rows. */
   sourceDeltaFrames?: number;
   sourceAnchorFrameTimeMs?: number;
@@ -198,6 +204,8 @@ export interface MotionKeyTrackStripProps {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   /** #1506 F7: source-aware drag math when markers are Shot projections. */
   dragStrategy?: MotionKeyDragStrategy;
@@ -233,6 +241,8 @@ export interface MotionKeyLaneControlProps {
   trackWidth: number;
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
+  playbackActive?: boolean;
+  authoringSuspended?: boolean;
   hasClipboard: boolean;
   hasOutgoingInterval: (timeMs: number) => boolean;
   readEasing: (timeMs: number) => AnimationInterpolation | null;
@@ -260,6 +270,8 @@ function prepareKeyDragSession(input: {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   dragStrategy?: MotionKeyDragStrategy;
 }):
@@ -290,9 +302,12 @@ function prepareKeyDragSession(input: {
     anchorTimeMs: input.anchorTimeMs,
     unselectedTimesMs,
   }) ?? undefined;
+  const snapshot = editorProjectStore.getSnapshot();
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  const isContextCurrent = () => input.isContextCurrent(dragGroup, sourceIdentity, snapshot, instanceId);
   if (
     !dragGroup.every((timeMs) => input.allTimesMs.includes(timeMs)) ||
-    !input.isContextCurrent(dragGroup, sourceIdentity)
+    !isContextCurrent()
   ) {
     return { kind: 'stale' };
   }
@@ -311,6 +326,9 @@ function prepareKeyDragSession(input: {
         dragGroup.map((candidate) => [candidate, candidate]),
       ),
       moved: false,
+      snapshot,
+      instanceId,
+      isContextCurrent,
       ...(sourceIdentity ? { sourceIdentity } : {}),
     },
   };
@@ -380,6 +398,8 @@ interface MotionKeyMarkerProps {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   dragStrategy?: MotionKeyDragStrategy;
   onPointerDownKeyArea?: () => void;
@@ -454,7 +474,7 @@ function MotionKeyMarker({
 
   useEffect(() => {
     const drag = dragRef.current;
-    if (!editable || (drag && !isContextCurrent(drag.fromTimesMs, drag.sourceIdentity))) {
+    if (!editable || (drag && !drag.isContextCurrent())) {
       cancelDrag(drag ? 'stale-context' : 'user');
     }
   }, [allTimesMs, editable, isContextCurrent, rowId]);
@@ -504,6 +524,10 @@ function MotionKeyMarker({
     }
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.isContextCurrent()) {
+      cancelDrag('stale-context');
+      return;
+    }
     const nextPreview = stepKeyDragSession(
       drag,
       event.clientX,
@@ -557,7 +581,7 @@ function MotionKeyMarker({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     onDragPreview(null);
-    if (!drag.moved) return;
+    if (!drag.moved && drag.isContextCurrent()) return;
     suppressClickRef.current = true;
     window.setTimeout(() => {
       suppressClickRef.current = false;
@@ -870,7 +894,7 @@ export function MotionKeyTrackStrip({
   }, [rowId]);
 
   const commitDrag = (drag: KeyDragSession): void => {
-    if (!isContextCurrent(drag.fromTimesMs, drag.sourceIdentity)) {
+    if (!drag.isContextCurrent() || !isContextCurrent(drag.fromTimesMs, drag.sourceIdentity, drag.snapshot, drag.instanceId)) {
       onError(staleErrorMessage);
       return;
     }
@@ -904,6 +928,15 @@ export function MotionKeyTrackStrip({
         : undefined,
     );
   };
+
+  useEffect(() => {
+    const session = touchKeySessionRef.current;
+    if (session?.kind === 'drag' && (!editable || !session.drag.isContextCurrent())) {
+      touchKeySessionRef.current = null;
+      suppressTouchClickRef.current = true;
+      onDragPreview(null);
+    }
+  }, [editable, isContextCurrent, onDragPreview, rowId]);
 
   const spanStart = timesMs.length >= 2 ? timesMs[0]! : null;
   const spanEnd = timesMs.length >= 2 ? timesMs[timesMs.length - 1]! : null;
@@ -995,7 +1028,8 @@ export function MotionKeyTrackStrip({
           }
           return;
         }
-        if (!editable || !isContextCurrent(session.drag.fromTimesMs, session.drag.sourceIdentity)) {
+        if (!editable || !session.drag.isContextCurrent() || !isContextCurrent(session.drag.fromTimesMs, session.drag.sourceIdentity,
+          session.drag.snapshot, session.drag.instanceId)) {
           touchKeySessionRef.current = null;
           onDragPreview(null);
           return;
@@ -1041,6 +1075,7 @@ export function MotionKeyTrackStrip({
           return;
         }
         onDragPreview(null);
+        if (!session.drag.isContextCurrent()) return;
         if (!session.drag.moved) {
           onActivateKey(session.ownerTimeMs, false);
           return;
@@ -1165,6 +1200,8 @@ export function MotionKeyLaneControl({
   trackWidth,
   toolbarHost = null,
   productPreviewOpen = false,
+  playbackActive = false,
+  authoringSuspended = false,
   hasClipboard,
   hasOutgoingInterval,
   readEasing,
@@ -1174,13 +1211,13 @@ export function MotionKeyLaneControl({
   onDeleteKey,
   onSetEasing,
 }: MotionKeyLaneControlProps): React.JSX.Element {
-  const [selectedTimes, setSelectedTimes] = useState<number[]>([]);
+  const selectedTimes = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedRootKeyTimes);
+  const setSelectedTimes = selectionStore.selectRootKeys;
   const [dragPreview, setDragPreview] = useState<MotionKeyDragPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [protectedCue, setProtectedCue] = useState(false);
 
   useEffect(() => {
-    setSelectedTimes([]);
     setDragPreview(null);
     setError(null);
     setProtectedCue(false);
@@ -1207,7 +1244,13 @@ export function MotionKeyLaneControl({
     followingAnchor !== undefined
       ? timesMs.find((timeMs) => timeMs > followingAnchor)
       : timesMs.find((timeMs) => timeMs > currentTimeMs);
-  const canEditKeys = !layer.locked && !productPreviewOpen;
+  const canEditKeys = !layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended;
+  const authoringContext = useMemo(() => ({ snapshot, scopeKey, canEditKeys }), [snapshot, scopeKey, canEditKeys]);
+  const liveAuthoringContext = useRef<typeof authoringContext | null>(authoringContext);
+  useLayoutEffect(() => {
+    liveAuthoringContext.current = authoringContext;
+    return () => { liveAuthoringContext.current = null; };
+  }, [authoringContext]);
   const validPasteTime =
     shot.durationMs > 0 &&
     isValidFrameTime(currentTimeMs) &&
@@ -1217,21 +1260,27 @@ export function MotionKeyLaneControl({
   const selectedEasing =
     singleSelectedKeyTime !== null ? readEasing(singleSelectedKeyTime) : null;
 
-  const isContextCurrent = (requiredTimesMs: readonly number[]): boolean =>
+  const isContextCurrent = (
+    requiredTimesMs: readonly number[],
+    _sourceIdentity?: MotionKeyDragSourceIdentity,
+    expectedSnapshot: EditorProjectSnapshot | null = snapshot,
+    expectedInstanceId: number | null = instanceId,
+  ): boolean =>
+    canEditKeys && liveAuthoringContext.current === authoringContext &&
     shotStore.getCurrentShotId() === shot.id &&
     selectionStore.getSelectedLayerId() === layer.id &&
     requiredTimesMs.every((timeMs) => timesMs.includes(timeMs)) &&
-    instanceId === editorProjectStore.getProjectInstanceId() &&
-    snapshot === editorProjectStore.getSnapshot();
+    expectedInstanceId === editorProjectStore.getProjectInstanceId() &&
+    expectedSnapshot === editorProjectStore.getSnapshot();
 
   const activateKey = (timeMs: number, shiftKey = false): void => {
     setError(null);
     setProtectedCue(false);
     if (shiftKey) {
-      setSelectedTimes((current) =>
-        current.includes(timeMs)
-          ? current.filter((candidate) => candidate !== timeMs)
-          : [...current, timeMs].sort((left, right) => left - right),
+      setSelectedTimes(
+        selectedTimes.includes(timeMs)
+          ? selectedTimes.filter((candidate) => candidate !== timeMs)
+          : [...selectedTimes, timeMs].sort((left, right) => left - right),
       );
       return;
     }
@@ -1257,7 +1306,7 @@ export function MotionKeyLaneControl({
         toolbarTestId={toolbarTestId}
         visible={canEditKeys}
         onCopyPose={() => {
-          if (singleSelectedKeyTime === null) return;
+          if (singleSelectedKeyTime === null || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onCopyPose(singleSelectedKeyTime);
@@ -1266,7 +1315,7 @@ export function MotionKeyLaneControl({
           }
         }}
         onDeleteKey={() => {
-          if (singleSelectedKeyTime === null || singleSelectedKeyTime === 0) return;
+          if (singleSelectedKeyTime === null || singleSelectedKeyTime === 0 || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onDeleteKey(singleSelectedKeyTime);
@@ -1276,7 +1325,7 @@ export function MotionKeyLaneControl({
           }
         }}
         onPastePose={() => {
-          if (!hasClipboard || !validPasteTime) return;
+          if (!hasClipboard || !validPasteTime || !isContextCurrent([])) return;
           try {
             setError(null);
             onPastePose(currentTimeMs);
@@ -1287,7 +1336,7 @@ export function MotionKeyLaneControl({
         }}
         onSeekKey={(timeMs) => activateKey(timeMs, false)}
         onSetEasing={(easing) => {
-          if (singleSelectedKeyTime === null) return;
+          if (singleSelectedKeyTime === null || !isContextCurrent([singleSelectedKeyTime])) return;
           try {
             setError(null);
             onSetEasing(singleSelectedKeyTime, easing);
@@ -1325,6 +1374,7 @@ export function MotionKeyLaneControl({
             setProtectedCue(true);
           }}
           onCommitRetime={(fromTimesMs, deltaFrames, anchorNext) => {
+            if (!isContextCurrent(fromTimesMs)) return;
             try {
               setError(null);
               setProtectedCue(false);

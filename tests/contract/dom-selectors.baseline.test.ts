@@ -51,11 +51,11 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
 
     expect(shell).toContain("page === 'project-center'");
     expect(shell).toContain('<ProjectCenterScreen');
-    expect(shell).toContain('<CompactProjectBar');
+    expect(shell).toContain('<WorkbenchCommandBar');
     expect(shell).toContain('<CanvasWorkspace');
     expect(shell).not.toContain('CurrentNoProjectLegacySurface');
-    expect(leftWorkspace).toContain('<ProjectRecoveryPanel');
-    expect(startScreen).toContain('className="recovery-panel"');
+    expect(leftWorkspace).not.toContain('<ProjectRecoveryPanel');
+    expect(startScreen).toContain('className="recovery-panel launcher-primary"');
     expect(startScreen).toContain('id="recovery-heading"');
     expect(startScreen).toContain('className="clean-state"');
     expect(startScreen).toContain('<NewProjectEntry');
@@ -103,7 +103,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
   it('locks the Stage 1B product preview selectors into one owner', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
     const overlay = readSource('renderer/shell/ProductPreviewOverlay.tsx');
-    const topBar = readSource('renderer/shell/CompactProjectBar.tsx');
+    const topBar = readSource('renderer/shell/WorkbenchCommandBar.tsx');
     const styles = readOrderedStylesheetSource();
 
     for (const selector of [
@@ -134,7 +134,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
   it('locks the Stage 1B close confirmation selectors into one owner', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
     const dialog = readSource('renderer/shell/CloseConfirmDialog.tsx');
-    const topBar = readSource('renderer/shell/CompactProjectBar.tsx');
+    const topBar = readSource('renderer/shell/WorkbenchCommandBar.tsx');
     const styles = readOrderedStylesheetSource();
 
     for (const selector of [
@@ -167,7 +167,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
       dialog.indexOf('className="close-confirm-actions"'),
       dialog.indexOf('className="close-confirm-hint"'),
     );
-    expect(actions.match(/<button/gu)).toHaveLength(3);
+    expect(actions.match(/<(?:button|Button)\b/gu)).toHaveLength(3);
     expect(actions.match(/onChoose\('/gu)).toHaveLength(3);
     expect(actions).toContain("onChoose('save-and-close')");
     expect(actions).toContain("onChoose('close-without-saving')");
@@ -185,17 +185,11 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     const canvasWorkspace = readSource(
       'renderer/shell/CanvasWorkspace.tsx',
     );
-    const bottomWorkspace = readSource(
-      'renderer/shell/BottomWorkspace.tsx',
-    );
     const rightInspector = readSource(
       'renderer/shell/RightInspector.tsx',
     );
-    const legacyCompatibility = readSource(
-      'renderer/shell/LegacyCompatibilityActivity.tsx',
-    );
-    const legacyWorkspace = readSource(
-      'renderer/shell/LegacyWorkspace.tsx',
+    const tools = readSource(
+      'renderer/shell/ProjectToolsDrawer.tsx',
     );
     const app = readSource('renderer/App.tsx');
     const styles = readOrderedStylesheetSource();
@@ -214,17 +208,11 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(rightInspector).toContain('data-testid="right-inspector"');
     expect(rightInspector.match(/<LayerTransformPanel/gu)).toHaveLength(1);
     expect(rightInspector.match(/<LayerOrderControls/gu)).toHaveLength(1);
-    expect(shell).toContain('<BottomWorkspace');
-    expect(bottomWorkspace).toContain(
-      'data-testid="bottom-workspace"',
-    );
-    expect(bottomWorkspace.match(/<HistoryControls/gu)).toHaveLength(1);
+    expect(shell).toContain('<TimelineDock');
+    expect(shell).not.toContain('<BottomWorkspace');
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<LegacyWorkspace/gu)).toBeNull();
-    expect(legacyCompatibility).toContain(
-      'data-testid="legacy-compatibility-toggle"',
-    );
-    expect(legacyCompatibility.match(/<LegacyWorkspace/gu)).toHaveLength(1);
+    expect(styles).not.toContain('.legacy-compatibility-activity');
     expect(canvasWorkspace).toContain(
       'data-testid="canvas-workspace-scroll"',
     );
@@ -235,59 +223,42 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(readSource('renderer/features/canvas/CanvasStage.tsx')).not.toContain(
       '<LayerOrderControls',
     );
-    expect(legacyWorkspace).toContain('className="legacy-workspace"');
-    expect(legacyWorkspace).toContain(
-      'data-testid="legacy-workspace-scroll"',
+    expect(tools).toContain('className="project-tools-action-presets-view"');
+    expect(tools).toContain(
+      'data-testid="project-tools-action-presets-view"',
     );
-    expect(legacyWorkspace.match(/<CanvasStage/gu)).toBeNull();
-    expect(legacyWorkspace).toContain('<ActionPresetPanel');
-    expect(styles).toMatch(
-      /\.legacy-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
+    expect(tools.match(/<CanvasStage/gu)).toBeNull();
+    expect(tools).toContain('<ActionPresetPanel');
+    expect(styles).not.toMatch(
+      /\.legacy-workspace\s*\{/u,
     );
     expect(styles).toMatch(
       /\.canvas-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
     );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*\{[\s\S]*?min-height:\s*132px;[\s\S]*?max-height:\s*168px;[\s\S]*?overflow:\s*hidden;/u,
-    );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*>\s*\.history-controls\s*\.history-actions\s*\{[\s\S]*?flex-wrap:\s*nowrap;/u,
-    );
-    expect(styles).toMatch(
-      /\.bottom-workspace\s*>\s*\.history-controls\s*\{[\s\S]*?border:\s*0;[\s\S]*?background:\s*transparent;/u,
-    );
-    expect(styles).toMatch(
-      /@media\s*\(max-width:\s*720px\)\s*\{[\s\S]*?grid-template-areas:[\s\S]*?"heading actions"[\s\S]*?"status status";/u,
-    );
-    expect(styles).not.toMatch(
-      /\.bottom-workspace\s*\{[^}]*overflow-y:\s*auto;/u,
-    );
+    expect(styles).not.toMatch(/\.bottom-workspace/u);
     expect(styles).toMatch(
       /html,[\s\S]*?#root\s*\{[\s\S]*?overflow:\s*hidden;/u,
     );
   });
 
-  it('locks the quick action drawer selectors and removes the old editor panel', () => {
+  it('locks the command bar selectors and removes the old editor panel', () => {
     const shell = readSource('renderer/shell/EditorShell.tsx');
-    const topBar = readSource('renderer/shell/CompactProjectBar.tsx');
-    const panel = readSource(
-      'renderer/features/recovery/ProjectRecoveryPanel.tsx',
-    );
-    expect(shell).toContain('<CompactProjectBar');
+    const topBar = readSource('renderer/shell/WorkbenchCommandBar.tsx');
+    expect(shell).toContain('<WorkbenchCommandBar');
     expect(shell).not.toContain('<EditorTopBar');
-    expect(topBar).toContain('data-testid="quick-action-drawer"');
-    expect(topBar).toContain('className="quick-action-drawer"');
+    expect(topBar).toContain('data-testid="workbench-command-bar"');
+    expect(topBar).toContain('className="workbench-command-bar"');
     expect(topBar).not.toContain('className="recovery-panel"');
     expect(topBar).not.toContain('className="recovery-open-row"');
-    expect(topBar).toContain('data-testid="project-save-state"');
-    expect(topBar).toContain('data-testid="quick-action-drawer-handle"');
+    expect(topBar).toContain('data-save-state={saveState}');
+    expect(topBar).toContain('testId="workbench-file-menu"');
     for (const action of [
       'quick-action-home',
       'quick-action-folder',
       'quick-action-save',
       'quick-action-play',
       'quick-action-export',
-      'quick-action-history',
+      'history-controls',
       'quick-action-close',
     ]) {
       expect(topBar).toContain(`data-testid="${action}"`);
@@ -300,30 +271,21 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(topBar).toContain('保存中');
     expect(topBar).toContain('保存失败');
     expect(topBar).not.toContain('data-testid="product-preview-open"');
-    expect(topBar).toContain('aria-pressed={productPreviewOpen}');
+    expect(topBar).toContain('aria-pressed={playing}');
+    expect(topBar).toContain('data-testid="quick-action-preview"');
     expect(topBar).not.toContain('product-preview-placeholder');
     expect(topBar).toContain('data-testid="quick-action-close"');
     expect(topBar).toMatch(
-      /data-testid="quick-action-close"[\s\S]*?disabled=\{busy \|\| closeConfirmOpen\}/u,
+      /disabled=\{navigationDisabled\} onSelect=\{onClose\} data-testid="quick-action-close"/u,
     );
-    expect(panel).not.toContain('id="recovery-heading"');
-    expect(panel).not.toContain('className="recovery-open-row"');
-    expect(panel).not.toContain('className="recovery-status-row"');
-    expect(panel).not.toContain('className="editor-save-button"');
-    expect(panel).not.toContain('RecoveryCandidateBanner');
-    expect(panel).not.toContain('className="recovery-prompt"');
-    expect(panel).not.toContain('clean-state');
-    expect(panel).not.toContain('dirty-state');
+    expect(shell).not.toContain('ProjectRecoveryPanel');
   });
 
   it('locks the Stage 1A-3 prompt to RecoveryCandidateBanner only', () => {
     const banner = readSource(
       'renderer/shell/RecoveryCandidateBanner.tsx',
     );
-    const panel = readSource(
-      'renderer/features/recovery/ProjectRecoveryPanel.tsx',
-    );
-    const topBar = readSource('renderer/shell/CompactProjectBar.tsx');
+    const topBar = readSource('renderer/shell/WorkbenchCommandBar.tsx');
 
     expect(banner).toContain('className="recovery-prompt"');
     expect(banner).toContain(
@@ -332,17 +294,18 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(banner).toContain('role="alert"');
     expect(banner.match(/disabled=\{busy\}/gu)).toHaveLength(2);
     expect(
-      (banner + panel + topBar).match(/className="recovery-prompt"/gu),
+      (banner + topBar).match(/className="recovery-prompt"/gu),
     ).toHaveLength(1);
     expect(banner).not.toContain('className="recovery-open-row"');
     expect(banner).not.toContain('className="editor-save-button"');
     expect(banner).not.toContain('className="recovery-status-row"');
   });
 
-  it('locks history-controls selectors into HistoryControls', () => {
-    const code = readSource('renderer/features/editor/HistoryControls.tsx');
-    expect(code).toContain('className="history-controls"');
+  it('locks history-controls selectors into the workbench command bar', () => {
+    const code = readSource('renderer/shell/WorkbenchCommandBar.tsx');
     expect(code).toContain('data-testid="history-controls"');
+    expect(code).toContain('data-undo-count={history.undoCount}');
+    expect(code).toContain('data-redo-count={history.redoCount}');
   });
 
   it('locks canvas-stage selectors into CanvasStage', () => {
@@ -365,13 +328,10 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     const shell = readSource('renderer/shell/EditorShell.tsx');
     const left = readSource('renderer/shell/LeftWorkspace.tsx');
     const dock = readSource('renderer/shell/ResourceActivityDock.tsx');
-    const compatibility = readSource(
-      'renderer/shell/LegacyCompatibilityActivity.tsx',
-    );
     const canvasWorkspace = readSource(
       'renderer/shell/CanvasWorkspace.tsx',
     );
-    const legacy = readSource('renderer/shell/LegacyWorkspace.tsx');
+    const tools = readSource('renderer/shell/ProjectToolsDrawer.tsx');
     const recent = readSource(
       'renderer/features/welcome/RecentProjectsPanel.tsx',
     );
@@ -384,13 +344,12 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
 
     expect(shell.match(/<CanvasWorkspace/gu)).toHaveLength(1);
     expect(shell.match(/<LegacyWorkspace/gu) ?? []).toHaveLength(0);
-    expect(left.match(/<ProjectRecoveryPanel/gu)).toHaveLength(1);
+    expect(left.match(/<ProjectRecoveryPanel/gu) ?? []).toHaveLength(0);
     expect(left.match(/<ResourceActivityDock/gu)).toHaveLength(1);
-    expect(left.match(/<LegacyCompatibilityActivity/gu)).toHaveLength(1);
+    expect(left.match(/<LegacyCompatibilityActivity/gu) ?? []).toHaveLength(0);
     expect(canvasWorkspace.match(/<CanvasStage/gu)).toHaveLength(1);
-    expect(legacy.match(/<ActionPresetPanel/gu)).toHaveLength(1);
-    expect(legacy.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
-    expect(compatibility).toContain('{active ? <LegacyWorkspace');
+    expect(tools.match(/<ActionPresetPanel/gu)).toHaveLength(1);
+    expect(tools.match(/<CanvasStage/gu) ?? []).toHaveLength(0);
 
     for (const selector of [
       'data-testid="recent-projects-panel"',
@@ -408,7 +367,7 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(dock.match(/<ShotManager/gu)).toHaveLength(1);
     expect(dock.match(/<AssetLibrary/gu)).toHaveLength(1);
     expect(dock.match(/<CharacterManager/gu)).toHaveLength(1);
-    expect(dock).toContain("useState<ResourceActivity>('shots')");
+    expect(dock).toContain("useState<ResourceActivity>(docked ? 'assets' : 'shots')");
     expect(styles).toMatch(
       /html,[\s\S]*?#root\s*\{[\s\S]*?overflow:\s*hidden;/u,
     );
@@ -418,8 +377,6 @@ describe('Phase 0A DOM selector contract (existing whitelisted selectors)', () =
     expect(styles).toMatch(
       /\.canvas-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
     );
-    expect(styles).toMatch(
-      /\.legacy-workspace\s*\{[\s\S]*?overflow-y:\s*auto;/u,
-    );
+    expect(styles).not.toMatch(/\.legacy-workspace\s*\{/u);
   });
 });

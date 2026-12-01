@@ -1,22 +1,4 @@
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .editor-layout[data-active-workspace='timeline']
-  > .bottom-workspace[data-presentation='portrait'] {
-  min-height: 0;
-  max-height: none;
-  padding: 0;
-  overflow: visible;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
 
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .editor-layout[data-active-workspace='timeline']
-  > .bottom-workspace[data-presentation='portrait']
-  .timeline-dock {
-  overflow: visible;
-  gap: 12px;
-}
 
 .editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
   .editor-layout[data-active-workspace='timeline']

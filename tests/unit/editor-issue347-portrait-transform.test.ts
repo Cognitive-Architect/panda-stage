@@ -33,28 +33,22 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     expect(transform).toContain(
       'y: compact ? formatPositionDisplay(layer.y) : String(layer.y)',
     );
-    expect(transform).toContain("updateDraft('x', event.target.value)");
-    expect(transform).toContain("updateDraft('y', event.target.value)");
-    expect(transform).toContain(
-      'updateScalePercentDraft(event.target.value)',
-    );
-    expect(transform).toContain(
-      "updateDraft('rotationDeg', event.target.value)",
-    );
+    expect(transform).toContain("numericField('x',");
+    expect(transform).toContain("numericField('y',");
+    expect(transform).toContain("numericField('scale',");
+    expect(transform).toContain("numericField('rotationDeg',");
+    expect(transform).toContain("key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)");
     expect(transform).toContain('commitPendingDraft');
     expect(transform).toContain('layerStore.updateTransform');
     expect(transform).toContain('layerStore.toggleFlipX');
   });
 
-  it('keeps one aligned portrait row grid and grouped editable steppers', () => {
+  it('keeps one aligned portrait row grid and grouped numeric fields', () => {
     const transform = source(
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
-    const styles = source('src/renderer/styles.css');
-    const issue347Styles = styles.slice(
-      styles.lastIndexOf('/* Issue #347:'),
-      styles.indexOf('/* Issue #368:'),
-    );
+    const styles = source('src/renderer/styles/features/properties/s08-12--portrait-appearance.css');
+    const issue347Styles = styles.slice(styles.indexOf('/* Issue #347:'), styles.indexOf('/* Issue #349:'));
 
     expect(transform).toContain(
       'layer-transform-control-row layer-transform-position-row',
@@ -68,12 +62,10 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
     expect(issue347Styles).toContain(
       'grid-template-columns: 44px repeat(2, minmax(0, 1fr));',
     );
-    expect(issue347Styles).toContain(
-      'grid-template-columns: 44px minmax(0, 1fr) 44px;',
-    );
-    expect(issue347Styles).toContain('gap: 0;');
-    expect(issue347Styles).toContain('border-radius: var(--ui-radius-small);');
-    expect(issue347Styles).toContain('input:focus-visible');
+    expect(issue347Styles).toContain('grid-template-columns: 44px minmax(0, 1fr);');
+    const fieldStyles = source('src/renderer/ui/numericField.css');
+    expect(fieldStyles).toContain('border-radius: var(--ui-radius-small);');
+    expect(fieldStyles).toContain('.ui-numeric-field:focus-within');
     expect(issue347Styles).not.toContain("data-editor-shell-layout='landscape'");
   });
 
@@ -82,11 +74,8 @@ describe('Issue #347 portrait Properties Transform refinement', () => {
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
     const inspector = source('src/renderer/shell/RightInspector.tsx');
-    const styles = source('src/renderer/styles.css');
-    const issue347Styles = styles.slice(
-      styles.lastIndexOf('/* Issue #347:'),
-      styles.indexOf('/* Issue #368:'),
-    );
+    const styles = source('src/renderer/styles/features/properties/s08-12--portrait-appearance.css');
+    const issue347Styles = styles.slice(styles.indexOf('/* Issue #347:'), styles.indexOf('/* Issue #349:'));
 
     for (const icon of ['FlipHorizontal2', 'RotateCcw', 'Check']) {
       expect(transform).toContain(icon);

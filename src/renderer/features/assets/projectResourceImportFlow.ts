@@ -27,11 +27,57 @@ export type CrossProjectResourceImportCommitResult =
       reusedAssetCount: number;
       createdShotCount: number;
       createdShotIds: string[];
+      /** Requested definition reuses that the formal transaction copied instead. */
+      degradedReuseCount: number;
     }
   | {
       ok: false;
       message: string;
     };
+
+/**
+ * One wording for both consumers (resource library and Shot workspace) built
+ * only from the formal apply result. Counts are actual outcomes, not preview
+ * estimates.
+ */
+export function describeCrossProjectImportResult(
+  result: Extract<CrossProjectResourceImportCommitResult, { ok: true }>,
+): string {
+  const added: string[] = [];
+  if (result.importedAssetCount > 0) {
+    added.push(`${result.importedAssetCount} 个素材`);
+  }
+  if (result.importedCharacterCount > 0) {
+    added.push(`${result.importedCharacterCount} 个角色`);
+  }
+  if (result.importedAnimationCount > 0) {
+    added.push(`${result.importedAnimationCount} 个 Graphic/动画`);
+  }
+
+  const reused: string[] = [];
+  if (result.reusedAssetCount > 0) {
+    reused.push(`${result.reusedAssetCount} 个素材`);
+  }
+  if (result.reusedCharacterCount > 0) {
+    reused.push(`${result.reusedCharacterCount} 个角色`);
+  }
+  if (result.reusedAnimationCount > 0) {
+    reused.push(`${result.reusedAnimationCount} 个 Graphic/动画`);
+  }
+
+  const parts: string[] = [];
+  if (added.length > 0) parts.push(`新增 ${added.join('、')}`);
+  if (reused.length > 0) parts.push(`复用 ${reused.join('、')}`);
+  if (result.createdShotCount > 0) {
+    parts.push(`新建 ${result.createdShotCount} 个镜头`);
+  }
+  if (result.degradedReuseCount > 0) {
+    parts.push(`有 ${result.degradedReuseCount} 项复用未成立，已按复制导入`);
+  }
+
+  const detail = parts.length > 0 ? `：${parts.join('；')}` : '';
+  return `已从“${result.sourceProjectName}”导入${detail}。`;
+}
 
 export async function commitCrossProjectResourceImport(options: {
   sourceToken: string;
@@ -92,6 +138,14 @@ export async function commitCrossProjectResourceImport(options: {
           : '从其他工程导入素材',
       );
     }
+    const reusedCharacterIds = new Set(response.reusedCharacterIds ?? []);
+    const reusedAnimationIds = new Set(response.reusedAnimationIds ?? []);
+    const degradedReuseCount = (options.reuseDefinitions ?? []).filter(
+      (choice) =>
+        choice.kind === 'character'
+          ? !reusedCharacterIds.has(choice.targetId)
+          : !reusedAnimationIds.has(choice.targetId),
+    ).length;
     return {
       ok: true,
       sourceProjectName: response.sourceProjectName,
@@ -103,6 +157,7 @@ export async function commitCrossProjectResourceImport(options: {
       reusedAssetCount: response.reusedAssetIds.length,
       createdShotCount: response.createdShotIds?.length ?? 0,
       createdShotIds: response.createdShotIds ?? [],
+      degradedReuseCount,
     };
   } catch (error) {
     return {

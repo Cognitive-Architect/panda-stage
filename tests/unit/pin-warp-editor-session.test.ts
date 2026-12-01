@@ -485,6 +485,9 @@ describe('pin-warp drag session cancellation (#1479 G2)', () => {
     handle.rerender({ editing: editingAt(FRAME_A, { onCommitPin }) });
     beginDrag(handle.container, 1);
     moveDrag(handle.container, 1, dragged);
+    // The detached old handle cannot finish or alter this new gesture.
+    act(() => staleDragEnd({ cancelBubble: false, target: pointTarget({ x: 99, y: 99 }) }));
+    expect(onCommitPin).not.toHaveBeenCalled();
     endDrag(handle.container, 1, dragged);
     expect(onCommitPin).toHaveBeenCalledTimes(1);
   });

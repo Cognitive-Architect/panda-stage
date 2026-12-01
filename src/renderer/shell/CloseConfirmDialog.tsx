@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { Button } from '../ui';
+import { useEffect, useRef } from 'react';
 import {
   describeCloseConfirm,
   type CloseProjectChoice,
@@ -11,6 +12,7 @@ export interface CloseConfirmDialogProps {
   dirty: boolean;
   /** Disables every branch while a close or save is already running. */
   busy: boolean;
+  opener?: HTMLElement | null;
   /** Feedback line, e.g. why a save-and-close attempt failed. */
   status: string;
   onChoose(choice: CloseProjectChoice): void;
@@ -28,19 +30,33 @@ export function CloseConfirmDialog({
   projectName,
   dirty,
   busy,
+  opener,
   status,
   onChoose,
 }: CloseConfirmDialogProps): React.JSX.Element {
   const presentation = describeCloseConfirm(dirty);
+  // Return keyboard focus to the control that opened the confirmation.
+  const returnFocusRef = useRef<HTMLElement | null>(
+    opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null),
+  );
+  useEffect(() => {
+    const target = returnFocusRef.current;
+    return () => {
+      if (target?.isConnected) target.focus();
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || busy) return;
+      if (event.key !== 'Escape') return;
       event.preventDefault();
-      onChoose('cancel');
+      event.stopPropagation();
+      if (!busy) onChoose('cancel');
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [busy, onChoose]);
 
   return (
@@ -71,7 +87,7 @@ export function CloseConfirmDialog({
           {status}
         </output>
         <div className="close-confirm-actions">
-          <button
+          <Button
             className="close-confirm-save task4-hit-target"
             data-task4-core="close-save"
             data-testid="close-confirm-save"
@@ -80,8 +96,9 @@ export function CloseConfirmDialog({
             type="button"
           >
             保存后关闭
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="danger"
             className="close-confirm-discard task4-hit-target"
             data-task4-core="close-discard"
             data-testid="close-confirm-discard"
@@ -90,9 +107,11 @@ export function CloseConfirmDialog({
             type="button"
           >
             不保存关闭
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="secondary"
             className="close-confirm-cancel task4-hit-target"
+            autoFocus
             data-task4-core="close-cancel"
             data-testid="close-confirm-cancel"
             disabled={busy}
@@ -100,7 +119,7 @@ export function CloseConfirmDialog({
             type="button"
           >
             取消
-          </button>
+          </Button>
         </div>
         <p className="close-confirm-hint">
           仅关闭当前项目，应用窗口保持打开；点击窗口关闭按钮仍会走系统确认。

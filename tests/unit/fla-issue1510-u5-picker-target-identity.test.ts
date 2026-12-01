@@ -106,6 +106,7 @@ function mount(fixture: FrameFixture): {
     internalTimeMs: 0,
     fps: 24,
     timelineAuthoringActive: false,
+    suspended: false,
   };
   timelineUiStore.setFlaGraphicInternalContext(context);
   mountedContainer = document.createElement('div');

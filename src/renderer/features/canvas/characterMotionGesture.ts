@@ -53,21 +53,24 @@ export class CharacterMotionGesture {
       this.resetValues = { ...NEUTRAL_CHARACTER_MOTION };
     }
   }
+  preview(changes: Partial<CharacterMotionValues>) {
+    if (this.editor.getSnapshot() !== this.before || this.instanceId !== this.editor.getProjectInstanceId() || !this.isCurrent()) {
+      throw new Error('工程、镜头、部件或时间已变化，操作已取消。');
+    }
+    return isCharacterNodeMotionInput(this.input)
+      ? new CharacterNodeMotionService().apply(this.before.project, this.input, changes)
+      : new CharacterMotionService().apply(this.before.project, this.input, changes);
+  }
+
   commit(changes: Partial<CharacterMotionValues>): void {
     if (this.finished) return;
     this.finished = true;
-    const current = this.editor.getSnapshot();
-    if (current !== this.before || this.instanceId !== this.editor.getProjectInstanceId() || !this.isCurrent()) throw new Error('工程、镜头、部件或时间已变化，操作已取消。');
-    if (isCharacterNodeMotionInput(this.input)) {
-      const next = new CharacterNodeMotionService().apply(this.before.project, this.input, changes);
-      if (next !== this.before.project) {
-        this.editor.updateProject(next, this.input.autoKey ? '编辑脸部动作' : '编辑脸部默认姿势');
-      }
-      return;
-    }
-    const next = new CharacterMotionService().apply(this.before.project, this.input, changes);
+    const next = this.preview(changes);
     if (next !== this.before.project) {
-      this.editor.updateProject(next, this.input.autoKey ? '编辑部件动作' : '编辑角色默认姿势');
+      const label = isCharacterNodeMotionInput(this.input)
+        ? this.input.autoKey ? '编辑脸部动作' : '编辑脸部默认姿势'
+        : this.input.autoKey ? '编辑部件动作' : '编辑角色默认姿势';
+      this.editor.updateProject(next, label);
     }
   }
 }

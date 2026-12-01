@@ -74,6 +74,7 @@ export function FlaGraphicInternalTimelineBar({
     (candidate) => candidate.id === context.animationId,
   );
   if (
+    context.suspended ||
     !animation ||
     !('kind' in animation) ||
     animation.kind !== 'fla-graphic' ||

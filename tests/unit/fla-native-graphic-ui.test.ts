@@ -84,6 +84,7 @@ describe('issue #1453 native Graphic exposure controls (static render)', () => {
       internalTimeMs: 0,
       fps: 24,
       timelineAuthoringActive: false,
+      suspended: false,
     };
     return renderToStaticMarkup(createElement(FlaGraphicInternalTimelineBar, {
       context,

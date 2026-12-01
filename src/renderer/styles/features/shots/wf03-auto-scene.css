@@ -1,5 +1,6 @@
 .auto-scene-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding: 10px;
   min-width: 0;
@@ -7,27 +8,34 @@
 
 .auto-scene-toolbar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .auto-scene-toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 
 .auto-scene-option-row {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: 12px;
 }
 
 .auto-scene-script-row {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+  min-width: 0;
 }
 
 .auto-scene-perf-toggle {
@@ -50,6 +58,7 @@
 
 .auto-scene-input {
   width: 100%;
+  max-width: 100%;
   min-height: 128px;
   resize: vertical;
   padding: 8px;
@@ -161,6 +170,13 @@
 .auto-scene-actions {
   display: flex;
   gap: 8px;
+}
+
+.auto-scene-suspend-note {
+  margin: 0;
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 .auto-scene-primary-btn,

@@ -381,6 +381,25 @@ describe('pin-warp editor live drag with Layer effects (#1472 F2)', () => {
     expect(cacheCalls[cacheCalls.length - 1]!.bounds).toEqual(committedBounds);
   });
 
+  it.each(['Escape', 'blur', 'pointercancel'])('cancels %s and ignores late dragend while restoring effect bounds', (reason) => {
+    const onCommitPin = vi.fn();
+    const pinWarp = pinWarpFixture();
+    const { container } = renderLayer({
+      pinWarp,
+      editing: { enabled: true, pinRadius: 8, shotId: SHOT_ID, timeMs: TIME_MS, onCommitPin },
+    });
+    const point = { x: pinWarp.pins[1]!.x + 35, y: pinWarp.pins[1]!.y + 35 };
+    dragPinTo(container, 1, point);
+    const committedBounds = resolvePinWarpDrawBounds(PLAIN_BOUNDS, pinWarp.committed);
+    expect(cacheCalls.at(-1)!.bounds).not.toEqual(committedBounds);
+    act(() => window.dispatchEvent(reason === 'Escape'
+      ? new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+      : new Event(reason)));
+    endDragPin(container, 1, point);
+    expect(onCommitPin).not.toHaveBeenCalled();
+    expect(cacheCalls.at(-1)!.bounds).toEqual(committedBounds);
+  });
+
   it('renders no handles and no overlay while the Layer is not being edited', () => {
     const pinWarp = pinWarpFixture();
     const { container } = renderLayer({ editing: null, pinWarp });

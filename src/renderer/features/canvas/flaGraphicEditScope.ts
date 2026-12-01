@@ -26,6 +26,28 @@ export type FlaGraphicEditDrafts = Readonly<
 export type FlaGraphicEditMode = 'instance' | 'definition';
 
 /**
+ * An FLA Graphic edit scope only owns the canvas while no formal camera frame
+ * and no playback owns it. Playback suspends the projection instead of
+ * discarding the scope, so the same scope resumes when playback stops if its
+ * target is still valid.
+ */
+export function resolveFlaGraphicEditActive(input: {
+  readonly cameraViewActive: boolean;
+  readonly cameraTool: boolean;
+  readonly playbackActive: boolean;
+  readonly targetKey: string | null;
+  readonly scopeTargetKey: string | null | undefined;
+}): boolean {
+  return Boolean(
+    !input.playbackActive &&
+      !input.cameraViewActive &&
+      !input.cameraTool &&
+      input.targetKey &&
+      input.scopeTargetKey === input.targetKey,
+  );
+}
+
+/**
  * Played/exposure cell requested by the internal timeline. This is deliberately
  * separate from the authored frame ordinal: a played cell may be a held
  * exposure of an earlier authored keyframe (native Graphic authoring), and the
@@ -33,6 +55,8 @@ export type FlaGraphicEditMode = 'instance' | 'definition';
  * the exposure control keeps showing the played cell.
  */
 export interface FlaGraphicExposureSelection {
+  /** Present for production session state; rejects exposure from another session. */
+  readonly sessionKey?: string;
   readonly animationId: string;
   readonly exposureFrameOrdinal: number;
 }
@@ -187,21 +211,6 @@ export function resolveFlaGraphicEditTarget(input: {
     animation.kind !== 'fla-graphic' ||
     !animation.structure
   ) return null;
-  const requestedExposureOrdinal =
-    exposure && exposure.animationId === animation.id
-      ? exposure.exposureFrameOrdinal
-      : 0;
-  const exposureFrameOrdinal = resolveFlaGraphicExposureFrameOrdinal(
-    animation.structure,
-    requestedExposureOrdinal,
-  );
-  const resolved = resolveFlaGraphicStructureFrame(
-    animation.structure,
-    exposureFrameOrdinal,
-  );
-  if (!resolved) return null;
-  const frame = resolved.frame;
-  const frameOrdinal = resolved.authoredOrdinal;
   // Played exposure cells, the authored frame, and the internal millisecond
   // clock are three different axes. The edit target identity must not change
   // when only the played cell changes, otherwise switching frames silently
@@ -230,6 +239,22 @@ export function resolveFlaGraphicEditTarget(input: {
     animation.source.canvas,
   ];
   const sessionKey = JSON.stringify(sessionParts);
+  const requestedExposureOrdinal =
+    exposure && exposure.animationId === animation.id &&
+      (exposure.sessionKey === undefined || exposure.sessionKey === sessionKey)
+      ? exposure.exposureFrameOrdinal
+      : 0;
+  const exposureFrameOrdinal = resolveFlaGraphicExposureFrameOrdinal(
+    animation.structure,
+    requestedExposureOrdinal,
+  );
+  const resolved = resolveFlaGraphicStructureFrame(
+    animation.structure,
+    exposureFrameOrdinal,
+  );
+  if (!resolved) return null;
+  const frame = resolved.frame;
+  const frameOrdinal = resolved.authoredOrdinal;
   const key = JSON.stringify([
     ...sessionParts,
     structureIdentity(animation),

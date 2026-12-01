@@ -4,8 +4,23 @@ import { prepareFlaNestedGraphicFrameSelections } from '../../src/main/services/
 import {
   adaptFlaXflDisplaySource,
   adaptFlaXflDisplaySourceCooperatively,
+  getFlaXflDirectChildren,
   type FlaXflGraphicSymbolDescriptor,
 } from '../../src/main/services/fla-static-snapshot-display-list-adapter';
+
+it('keeps quote-aware subtree boundaries and decodes attributes of returned children (#1540)', () => {
+  const nested = `<item name="outer"><item name='nested &amp; &gt;'><leaf data="/> &quot;"/></item></item>`;
+  const xml = `<?xml version="1.0"?><root><!-- <root> --><![CDATA[<root>]]>${nested}<leaf name="A &amp; B > C" value='&apos;&#65;&#x42;'/></root>`;
+  expect(getFlaXflDirectChildren(xml, 'root')).toEqual([
+    { name: 'item', attributes: { name: 'outer' }, xml: nested },
+    { name: 'leaf', attributes: { name: 'A & B > C', value: "'AB" }, xml: `<leaf name="A &amp; B > C" value='&apos;&#65;&#x42;'/>` },
+  ]);
+  expect(getFlaXflDirectChildren(nested, 'item')).toEqual([
+    { name: 'item', attributes: { name: 'nested & >' }, xml: `<item name='nested &amp; &gt;'><leaf data="/> &quot;"/></item>` },
+  ]);
+  expect(getFlaXflDirectChildren('<root><item name="unterminated>child</item></root>', 'root')).toEqual([]);
+  expect(getFlaXflDirectChildren('<root><root/></root>', 'root', 0)).toEqual([]);
+});
 
 function matrix(tx = 0, ty = 0): string {
   return `<matrix><Matrix a="1" b="0" c="0" d="1" tx="${tx}" ty="${ty}"/></matrix>`;

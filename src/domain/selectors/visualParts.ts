@@ -1813,9 +1813,21 @@ export function resolveLayerVisualParts(
     let visualDefinition: AdaptivePartVisualDefinition = character;
     if (clip) {
       const values = evaluated.animationValues ?? [];
-      if (values.length !== clip.tracks.length || clip.tracks.some(track =>
-        !values.some(value => sameAnimationTarget(value.target, track.target) && value.property === track.property),
-      )) throw new Error('Animation Clip requires complete Shot-time evaluation.');
+      // The lock post-pass can synthesize Bone values without authoring Bone
+      // tracks. Require every authored slot exactly once, while admitting only
+      // the formal instance's evaluated Bone pose slots beyond the Clip.
+      const matches = (a: EvaluatedAnimationValue, b: { target: EvaluatedAnimationValue['target']; property: EvaluatedAnimationValue['property'] }) =>
+        sameAnimationTarget(a.target, b.target) && a.property === b.property;
+      if (clip.tracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
+        values.some(value => {
+          if (values.filter(other => matches(other, value)).length !== 1) return true;
+          if (clip.tracks.some(track => matches(value, track))) return false;
+          return !(layer.endEffectorLocks?.length &&
+            value.target.kind === 'character-bone' && value.target.layerId === layer.id &&
+            evaluated.characterBonePose?.some(pose => value.target.kind === 'character-bone' && pose.boneId === value.target.boneId) &&
+            values.filter(other => sameAnimationTarget(other.target, value.target)).length === 5 &&
+            ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(value.property));
+        })) throw new Error('Animation Clip requires complete Shot-time evaluation.');
       const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(clip, character, values, layeredAction) : undefined;
       // One authored Bone delta on top of one authored Part pose. Parts without
       // a Bone keep today's matrices exactly; protected face/mouth/head Parts

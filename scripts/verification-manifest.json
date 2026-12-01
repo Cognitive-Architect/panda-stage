@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 104,
+  "count": 116,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -41,12 +41,12 @@
       "script": "verify:issue663-dialogue-voice",
       "suite": "editor",
       "subsystem": "dialogue",
-      "status": "active",
+      "status": "manual",
       "platform": "windows",
-      "runIn": "local",
+      "runIn": "manual",
       "owner": "dialogue",
       "supersedes": null,
-      "notes": "Real sandboxed landscape Cloud Touch chooser integration: touch/mouse Ready selection, immediate bound UI, one-command History, change/remove, unavailable assets and BGM/SFX isolation. Human hardware/listening acceptance remains separate."
+      "notes": "RETIRED from the active R07 gate set (#1517/#1519): the harness registers a historical IPC subset and no longer matches the desktop workbench's audio-preview routes. The Cloud Touch/landscape root assertion was migrated to the fixed desktop root and a missing info handler was added, but the script still cannot complete a real run. `dialogue-audio-trim` and `dialogue-silence-export-capture` cover trimming, silence analysis and export, NOT the chooser's available/not-ready/unavailable, bind/replace/unbind, one-History, Undo/Redo and BGM/SFX isolation. Those real desktop chooser scenarios are explicitly handed to #1514 joint acceptance; no claim of full replacement."
     },
     {
       "id": "issue659-preview-mixer",
@@ -989,12 +989,12 @@
       "script": "verify:issue609-character-assembly",
       "suite": "character",
       "subsystem": "character",
-      "status": "active",
+      "status": "manual",
       "platform": "windows",
-      "runIn": "local",
+      "runIn": "manual",
       "owner": "character",
       "supersedes": null,
-      "notes": "Bounded Issue #609 real Electron production-UI proof for composite Character creation/edit, Body-only raw placement, and one-layer Shot placement; synthetic fixture input and screenshot evidence are not human acceptance."
+      "notes": "RETIRED from the active R07 gate set (#1517/#1519): the fixture schema drifted (missing `keywords`) before any UI step, and its BottomWorkspace resize/timeline-handle modes no longer exist in the Dockview shell. `r06-assembly` covers the current assembly creation path: fit/stage ownership, creation draft isolation and exactly one revision plus one History entry. It does NOT cover later editing/save-reopen of an already-created composite Character; that remaining real scenario is handed to #1514 joint acceptance, not claimed as replaced."
     },
     {
       "id": "issue816-dl01",
@@ -1259,8 +1259,151 @@
       "owner": "canvas",
       "supersedes": null,
       "notes": "Local synthetic Windows Electron evidence for same-source dual animation drops, independent UI timing and playback modes, Canvas transforms, duplicate/delete History, continuous Product Preview pause/replay/reverse seek, real ProjectService save/reopen, and file-backed 21-frame PNG rendering. Does not replace OWNER acceptance with private footage."
-    }
-  ,
+    },
+    {
+      "id": "r06-assembly-fit-and-creation",
+      "script": "verify:r06-assembly",
+      "suite": "character",
+      "subsystem": "character",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-B bounded Electron proof that the composite Assembly preview fits the real Dockview stage panel, subtracts only real overlays, keeps the creation draft out of the Project, and commits the created Character as exactly one revision and one History entry. Synthetic demo assets are not OWNER acceptance."
+    },
+    {
+      "id": "r06-subtitle-authoring",
+      "script": "verify:r06-subtitles",
+      "suite": "dialogue",
+      "subsystem": "dialogue",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-E bounded Electron proof that the desktop subtitle workspace binds a real Character speaker, creates a single pending subtitle, recognizes and commits a two-line batch, and records each action as one revision and one History entry."
+    },
+    {
+      "id": "r06-tools-entry",
+      "script": "verify:r06-tools",
+      "suite": "tools",
+      "subsystem": "tools",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-F bounded Electron proof that the desktop workbench exposes one tools entry with every existing creation tool, owns ActionPresetPanel exactly once while open, unmounts it on back, and does not mount the retired legacy compatibility host."
+    },
+    {
+      "id": "r06-character-detail",
+      "script": "verify:r06-character",
+      "suite": "character",
+      "subsystem": "character",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-C bounded Electron proof that the desktop character detail host exposes the expression list, set-default action, mouth pose settings and mouth resource picker, and that opening and cancelling an expression preview writes neither the Project nor History."
+    },
+    {
+      "id": "r06-fla-review",
+      "script": "verify:r06-fla",
+      "suite": "assets",
+      "subsystem": "fla-import",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-D1 bounded Electron proof that the asset workspace enters the real FLA review for the dynamic-mask fixture, exposes the Graphic tab, search and multi-select, drives the shared candidate preview with a real focus label, and cancels without writing the Project or History."
+    },
+    {
+      "id": "r07b-fla-character-recovery",
+      "script": "verify:r07b-fla-character-recovery",
+      "suite": "character",
+      "subsystem": "fla-import",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R07-FIX bounded Electron proof on the real Main journal using a fresh owned per-run acceptance directory: a FLA Character commit whose IPC reply is lost persists a complete pending credential and stays locked; a real subsequent save then makes Main return an identity-only COMMITTED receipt; after an application restart the Project Center panel verifies the created Character/VoiceProfile/Assets/Part links against the reopened persisted Project, preserves the follow-up edit, reopens the Project, never re-submits the commit, and clears a NOT_FOUND receipt without touching the Project. The saved-baseline-vs-unsaved-current settlement split is covered by focused unit tests, not by this Electron run. The verifier never recursively deletes an existing directory. Synthetic fault injection is not OWNER human acceptance."
+    },
+    {
+      "id": "r06-product-preview",
+      "script": "verify:r06-preview",
+      "suite": "preview",
+      "subsystem": "preview",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-G bounded Electron proof that the standalone product preview takes playback ownership (the editor becomes inert), plays, pauses, seeks through the real scrubber, closes cleanly, and never writes the Project or History."
+    },
+    {
+      "id": "r06-export-task",
+      "script": "verify:r06-export",
+      "suite": "export",
+      "subsystem": "export",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-H bounded Electron proof that the command-bar export settings dialog offers the real format/resolution/fps choices, submits the production export task, completes with an MP4 on disk and a visible receipt, and leaves the Project, dirty state and History untouched."
+    },
+    {
+      "id": "r06-recovery-candidate",
+      "script": "verify:r06-recovery",
+      "suite": "recovery",
+      "subsystem": "recovery",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-I bounded Electron proof that a genuine autosave recovery candidate survives an application restart, is surfaced with restore/ignore/details, and restore loads the recovered project into memory (hidden-layer state, dirty status) without pretending it was saved."
+    },
+    {
+      "id": "r06-recovery-ignore",
+      "script": "verify:r06-recovery-ignore",
+      "suite": "recovery",
+      "subsystem": "recovery",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-I bounded Electron proof that ignoring a genuine autosave recovery candidate after an application restart keeps the formal project (no recovered hidden layer, revision 0, saved) and dismisses the banner without inventing edits."
+    },
+    {
+      "id": "r06-recovery-error",
+      "script": "verify:r06-recovery-error",
+      "suite": "recovery",
+      "subsystem": "recovery",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-I bounded Electron proof that restoring a recovery candidate whose file disappeared fails loudly (visible recovery error), keeps the candidate banner, and leaves the formal project at revision 0 saved with no recovered edits applied."
+    },
+    {
+      "id": "r06-preview-audio-degrade",
+      "script": "verify:r06-preview-audio",
+      "suite": "preview",
+      "subsystem": "preview",
+      "status": "active",
+      "platform": "windows",
+      "runIn": "local",
+      "owner": "reshell",
+      "supersedes": null,
+      "notes": "R06-G bounded Electron proof that a project whose dialogue audio file is missing surfaces the real preview audio warning (\"部分音频无法预览，画面和字幕将继续播放。\"), keeps picture playback advancing, and writes neither the Project nor History."
+     },
   {
     "id": "issue1472-pin-warp-pixels",
     "script": "verify:issue1472",
@@ -1272,5 +1415,6 @@
     "owner": "stage",
     "supersedes": null,
     "notes": "Real headless-Chromium Canvas 2D pixel probe for the issue #1472 F1 pin-warp painter: strict rest equals the plain image, translated/curved poses keep authored alpha at interior seams (single-write coverage), seeded artwork edges show no fringe/crack/erase, and 50% alpha composited over an opaque layer matches once. Extended for issue #1479 G1: folded poses (top-middle pin down 40/60/80/100/120 px) report flipped-triangle counts and require the genuinely overlapping interior to keep the authored alpha instead of additively saturating to 255, flipped triangles to stay painted, the documented fold seam band to stay local, and releasing the fold to recover the ordinary image draw. Transpiles the production painter module; not a Windows Electron or OWNER acceptance run."
-  }]
+   }
+  ]
 }

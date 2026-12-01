@@ -16,6 +16,7 @@ import {
   evaluatedCharacterBonePoseList,
   resolveLayerCameraTransform,
   resolveCharacterEndEffectorLockChain,
+  resolveLayerVisualParts,
   validateCharacterEndEffectorLock,
   type CharacterBone,
   type CharacterBonePoseValues,
@@ -394,6 +395,31 @@ describe('character end-effector lock pure solver', () => {
 });
 
 describe('character end-effector lock evaluation', () => {
+  it('renders a first lock before any Bone tracks exist, without persisting solved tracks', () => {
+    const fixture = legFixture();
+    const { project } = lockService().pinFromCurrentPose(fixture.project, {
+      shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 0,
+    }, { boneId: FOOT, space: 'character' });
+    const shot = project.shots[0]!;
+    const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
+    expect(layer.animationClip).toEqual(fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.animationClip);
+    expect(layer.animationClip!.tracks.some(track => track.target.kind === 'character-bone')).toBe(false);
+    for (const timeMs of [0, 500, 2500]) {
+      const evaluated = evaluateShotAtTime(shot, timeMs, project).layers.find(({ id }) => id === layer.id)!;
+      expect(evaluated.animationValues!.length).toBeGreaterThan(layer.animationClip!.tracks.length);
+      expect(resolveLayerVisualParts(project, shot, evaluated).parts).toHaveLength(fixture.partIds.length);
+      const values = evaluated.animationValues!;
+      for (const invalid of [
+        values.slice(1),
+        [...values, values[0]!],
+        [...values, { ...values[0]!, target: { kind: 'character-bone' as const, layerId: layer.id, boneId: 'missing-bone' } }],
+      ]) {
+        expect(() => resolveLayerVisualParts(project, shot, { ...evaluated, animationValues: invalid }))
+          .toThrow('Animation Clip requires complete Shot-time evaluation.');
+      }
+    }
+  });
+
   it('keeps a no-lock project on the exact #1455 FK path', () => {
     const fixture = legFixture();
     const shot = fixture.project.shots[0]!;

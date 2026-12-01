@@ -3,6 +3,8 @@ import type { AudioClip } from '../../../domain';
 import type { EditorAudioClipSamples } from '../../shell/productPreviewAudio';
 import { buildWaveformPeaks, projectWaveformViewport } from './audioWaveformGeometry';
 
+const peaksByBuffer = new WeakMap<AudioBuffer, ReturnType<typeof buildWaveformPeaks>>();
+
 export function TimelineAudioWaveform({ clip, samples, pixelsPerMs, scrollPx, viewportWidth, laneLabelWidth }: {
   clip: AudioClip;
   samples: EditorAudioClipSamples;
@@ -12,11 +14,19 @@ export function TimelineAudioWaveform({ clip, samples, pixelsPerMs, scrollPx, vi
   laneLabelWidth: number;
 }): React.JSX.Element | null {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const peaks = useMemo(() => buildWaveformPeaks(samples.buffer), [samples.buffer]);
+  const peaks = useMemo(() => {
+    const cached = peaksByBuffer.get(samples.buffer);
+    if (cached) return cached;
+    const lookup = buildWaveformPeaks(samples.buffer);
+    peaksByBuffer.set(samples.buffer, lookup);
+    return lookup;
+  }, [samples.buffer]);
   const view = projectWaveformViewport(clip, pixelsPerMs, scrollPx, viewportWidth, laneLabelWidth);
-  const fromPx = view?.fromPx ?? 0;
-  const width = view?.width ?? 0;
-  const sourceMs = (view?.sourceStartMs ?? 0) - samples.sourceStartMs;
+  const rawSourceMs = (view?.sourceStartMs ?? 0) - samples.sourceStartMs;
+  const firstPx = Math.max(0, -rawSourceMs * pixelsPerMs);
+  const fromPx = (view?.fromPx ?? 0) + firstPx;
+  const sourceMs = Math.max(0, rawSourceMs);
+  const width = Math.max(0, Math.min((view?.width ?? 0) - firstPx, (samples.buffer.duration * 1000 - sourceMs) * pixelsPerMs));
   useLayoutEffect(() => {
     const node = canvas.current;
     const graphics = node?.getContext('2d');
@@ -32,7 +42,7 @@ export function TimelineAudioWaveform({ clip, samples, pixelsPerMs, scrollPx, vi
       graphics.fillRect(column, top, 1, Math.max(1, (Math.min(1, max) - Math.max(-1, min)) * middle));
     }
   }, [peaks, sourceMs, width, pixelsPerMs]);
-  if (!view) return null;
+  if (width <= 0) return null;
   return <canvas ref={canvas} className="timeline-audio-waveform" data-testid="timeline-audio-waveform"
     aria-hidden="true" width={Math.ceil(width)} height={24} style={{ left: fromPx, width }} />;
 }

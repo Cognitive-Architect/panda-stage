@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { FlaCharacterCreateStatusResponse } from '../../../shared/fla-character-create-api';
+import type { FlaCharacterCreateOutcome, FlaCharacterCreateStatusResponse } from '../../../shared/fla-character-create-api';
 import type {
   FlaCharacterCreateOperationState,
 } from './FlaCharacterImportFlow';
@@ -19,6 +19,7 @@ export interface FlaCharacterCreateRecoveryPanelProps {
   onResolved(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onOperationStateChange(state: FlaCharacterCreateOperationState): void;
   onSafeExit(operationId: string): void;
@@ -92,12 +93,12 @@ export function FlaCharacterCreateRecoveryPanel({
           setMessage('Main 已确认保存，但本机核对记录无法验证。保持窗口打开并复制核对信息。');
           return;
         }
-        const resolved = await onResolved(credential, 'committed');
+        const resolved = await onResolved(credential, 'committed', status.result);
         if (!resolved) {
           if (decision.canClose) {
             setSafeExitAvailable(true);
             onOperationStateChange('safe-to-close');
-            setMessage('保存已确认，项目尚未重新载入。本机核对记录已验证；可安全关闭后从项目中心重新打开项目。');
+            setMessage('保存已确认，但当前项目内容未通过完整核对。本机核对记录已验证；可安全关闭后从项目中心重新打开项目，或复制编号继续核查。');
           } else {
             onOperationStateChange('unknown');
             setMessage('保存已确认，但当前项目快照尚未同步。请保持窗口打开并重试查询。');

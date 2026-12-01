@@ -1,10 +1,12 @@
-import { useId, type KeyboardEventHandler, type ReactNode } from 'react';
-import { ArrowLeft, Link2, LockKeyhole, LogIn } from 'lucide-react';
+import { useId, useLayoutEffect, useRef, type KeyboardEventHandler, type ReactNode } from 'react';
+import { ArrowLeft, Link2, LockKeyhole, LogIn, Maximize2, ScanLine } from 'lucide-react';
 import type {
   CanvasViewportMode,
   Point,
   ViewportTransform,
+  VisualLocalRect,
 } from '../../../domain';
+import { DecorativeIcon, IconButton } from '../../ui';
 import type { FlaGraphicEditMode } from './flaGraphicEditScope';
 
 export interface CanvasToolbarProps {
@@ -24,7 +26,9 @@ export interface CanvasToolbarProps {
   onEnterSelected?: () => void;
   onReturn?: () => void;
   onFlaGraphicEditKeyDownCapture?: KeyboardEventHandler<HTMLDivElement>;
-  onModeChange?: never;
+  onViewModeChange?: (mode: CanvasViewportMode) => void;
+  navigationCustomized?: boolean;
+  onControlBoundsChange?: (bounds: readonly VisualLocalRect[]) => void;
 }
 
 /**
@@ -48,28 +52,83 @@ export function CanvasToolbar({
   onEnterSelected = () => undefined,
   onReturn = () => undefined,
   onFlaGraphicEditKeyDownCapture,
+  onViewModeChange,
+  navigationCustomized = false,
+  onControlBoundsChange,
 }: CanvasToolbarProps): React.JSX.Element {
   const returnTooltipId = `fla-group-edit-return-${useId()}`;
   const enterTooltipId = `fla-group-edit-enter-${useId()}`;
   const readOnlyTooltipId = `fla-group-edit-readonly-${useId()}`;
   const sharedTooltipId = `fla-group-edit-shared-${useId()}`;
 
+  const chrome = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = chrome.current;
+    const viewport = root?.parentElement;
+    if (!root || !viewport || !onControlBoundsChange) return;
+
+    let controls: Element[] = [];
+    let previous = '';
+    const measure = () => {
+      const frame = viewport.getBoundingClientRect();
+      const x = frame.left + viewport.clientLeft;
+      const y = frame.top + viewport.clientTop;
+      const bounds = controls.flatMap(control => {
+        if (control.closest('details:not([open])') && !control.matches('details')) return [];
+        const box = control.getBoundingClientRect();
+        const left = Math.max(0, box.left - x);
+        const top = Math.max(0, box.top - y);
+        const right = Math.min(viewport.clientWidth, box.right - x);
+        const bottom = Math.min(viewport.clientHeight, box.bottom - y);
+        return right > left && bottom > top ? [{ x: left, y: top, width: right - left, height: bottom - top }] : [];
+      });
+      const current = JSON.stringify(bounds);
+      if (current === previous) return;
+      previous = current;
+      onControlBoundsChange(bounds);
+    };
+    const resize = new ResizeObserver(measure);
+    const synchronize = () => {
+      resize.disconnect();
+      resize.observe(viewport);
+      controls = [...root.querySelectorAll('[data-canvas-interactive-chrome="true"]')];
+      controls.forEach(control => resize.observe(control));
+      measure();
+    };
+    const mutations = new MutationObserver(synchronize);
+    mutations.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['open', 'hidden'] });
+    synchronize();
+    return () => { resize.disconnect(); mutations.disconnect(); };
+  }, [onControlBoundsChange]);
+
   return (
     <div
+      ref={chrome}
       className="canvas-toolbar canvas-viewport-chrome"
       data-testid="canvas-toolbar-feedback"
       aria-label="画布状态"
     >
+      {onViewModeChange ? (
+        <div className="canvas-viewport-navigation" role="group" aria-label="画布视口" data-canvas-interactive-chrome="true">
+          <IconButton variant="secondary" aria-label="适应窗口" title="适应窗口"
+            aria-pressed={mode === 'fit' && !navigationCustomized} data-testid="canvas-mode-fit"
+            icon={<DecorativeIcon icon={Maximize2} size={15} />} onClick={() => onViewModeChange('fit')} />
+          <IconButton variant="secondary" aria-label="1:1 像素" title="1:1 像素"
+            aria-pressed={mode === 'actual' && !navigationCustomized} data-testid="canvas-mode-actual"
+            icon={<DecorativeIcon icon={ScanLine} size={15} />} onClick={() => onViewModeChange('actual')} />
+          <output data-testid="canvas-mode-feedback" aria-label="画布显示倍率">{(transform.scale * 100).toFixed(1)}%</output>
+        </div>
+      ) : null}
       {showStatus ? (
         <>
-          <output
+          {!onViewModeChange && <output
             className="canvas-mode-feedback"
             data-testid="canvas-mode-feedback"
           >
             {mode === 'fit' ? '适应窗口' : '1:1 像素 · 可滚动查看'}
             {' · '}
             {(transform.scale * 100).toFixed(1)}%
-          </output>
+          </output>}
           <output
             data-testid="canvas-pointer-coordinate"
             hidden={!point}

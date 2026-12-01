@@ -1,3 +1,4 @@
+import { CanvasPropertyPreviewProvider } from '../features/properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext, LayerEffectPreviewDispatch, type LayerEffectPreview } from '../stage/LayerEffectPreview';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import {
@@ -63,13 +64,16 @@ import {
 } from '../features/fla-import/FlaCharacterCreateRecoveryPanel';
 import {
   clearPendingFlaCharacterCreateCredential,
+  decideCommittedSettlementForOpenProject,
   decideFlaCharacterNativeClose,
   isFlaCharacterOperationLocked,
   queryPendingFlaCharacterCreateStatus,
   readPendingFlaCharacterCreateRecord,
+  verifyCommittedFlaCharacterArtifacts,
   type PendingFlaCharacterCreateCredential,
   type PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
+import type { FlaCharacterCreateOutcome } from '../../shared/fla-character-create-api';
 import type {
   CreateFlaCharacter,
   FlaCharacterCreateOperationState,
@@ -90,13 +94,10 @@ import {
   safeExportFailureMessage,
   shouldRestoreExportTask,
 } from './exportTaskState';
-import { AdaptiveWorkspaceSwitcher } from './AdaptiveWorkspaceSwitcher';
-import { BottomWorkspace } from './BottomWorkspace';
 import { CanvasWorkspace } from './CanvasWorkspace';
-import {
-  CompactProjectBar,
-  type CompactProjectSaveState,
-} from './CompactProjectBar';
+import { WorkbenchCommandBar, type ProjectSaveState } from './WorkbenchCommandBar';
+import type { ResourceCommands } from './ResourceActivityDock';
+import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { LeftWorkspace } from './LeftWorkspace';
 import { NewProjectDialog } from './NewProjectDialog';
 import { useDialogueSilence } from './useDialogueSilence';
@@ -104,16 +105,15 @@ import { useDesktopAutomation } from './useDesktopAutomation';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
-import { RightInspector } from './RightInspector';
+import { RightInspector, focusLayerParentBinding } from './RightInspector';
 import { RightWorkspace, type RightWorkspaceHandle } from './RightWorkspace';
+import type { WorkbenchPanel } from './editorWorkbenchLayout';
+import { EditorWorkbench, type WorkbenchControls } from './EditorWorkbench';
+import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
+import { useEditorPlayback } from './useEditorPlayback';
+import { TimelineDock } from '../features/timeline/TimelineDock';
+import { DockedAnimationCurve } from '../features/timeline/DockedAnimationCurve';
 import { CharacterFloatHost, type FloatingCharacterMode } from '../features/characters/characterFloatHost';
-import type { ResourceActivity } from './ResourceActivityDock';
-import {
-  reconcileEditorWorkspace,
-  useEditorShellLayoutMode,
-  type EditorDeviceMode,
-  type EditorWorkspace,
-} from './adaptiveEditorShell';
 import { useDebugFlag } from './useDebugFlag';
 import {
   CLOSE_PROJECT_DIRTY_PROMPT,
@@ -139,7 +139,6 @@ export type EditorShellSessionRegion =
   | 'start-screen'
   | 'editor-layout';
 export type EditorShellPage = 'project-center' | 'editor';
-type PortraitCanvasSurface = 'none' | 'shots';
 
 export function getEditorShellState(
   snapshot: EditorProjectSnapshot | null,
@@ -510,13 +509,36 @@ interface ProductPreviewProjectIdentity {
   projectRoot: string;
 }
 
+function committedSettlementMessage(
+  reason: 'current-identity' | 'saved-missing' | 'saved-identity' | 'saved-artifacts' | 'current-artifacts',
+): string {
+  switch (reason) {
+    case 'current-artifacts':
+      return '保存已确认，但当前工程中的相关产物与本次创建记录不一致（可能尚未保存）。核对记录已保留；请保存或放弃当前修改后重新查询。';
+    case 'saved-artifacts':
+      return 'Main 已确认保存，但已保存的项目内容与本次创建记录不一致。核对记录已保留；请复制编号后联系维护者核查。';
+    case 'saved-missing':
+      return 'Main 已确认角色保存，但当前会话没有可核对的已保存基线。核对记录已保留；请重新打开项目核对。';
+    case 'saved-identity':
+      return '已保存的项目身份与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。';
+    case 'current-identity':
+      return '当前工程与本次角色创建记录不匹配。核对记录已保留；请重新打开项目核对。';
+  }
+}
+
 export function EditorShell({
   debugSurface,
   gatePreview,
 }: EditorShellProps): React.JSX.Element {
   const [characterFloatTarget, setCharacterFloatTarget] = useState<HTMLElement | null>(null);
   const [characterFloatMode, setCharacterFloatMode] = useState<FloatingCharacterMode | null>(null);
-  const rightWorkspaceRef = useRef<RightWorkspaceHandle>(null);
+  const workbench = useRef<WorkbenchControls>(null);
+  const resourceCommands = useRef<ResourceCommands>(null);
+  const rightWorkspace = useRef<RightWorkspaceHandle>(null);
+  const [panelVisibility, setPanelVisibility] = useState<Partial<Record<WorkbenchPanel, boolean>>>({});
+  const updatePanelVisibility = useCallback((panel: WorkbenchPanel, visible: boolean) => {
+    setPanelVisibility(current => current[panel] === visible ? current : { ...current, [panel]: visible });
+  }, []);
   const projectSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -674,6 +696,7 @@ export function EditorShell({
   const [busy, setBusy] = useState(false);
   const [recentRefreshToken, setRecentRefreshToken] = useState(0);
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
+  const newProjectOpener = useRef<HTMLButtonElement | null>(null);
   const [projectTemplateMode, setProjectTemplateMode] = useState<
     { kind: 'save-template' } | { kind: 'from-template'; templateRoot: string } | null
   >(null);
@@ -689,6 +712,7 @@ export function EditorShell({
   const [curveMotionStageDraft, setCurveMotionStageDraft] = useState<CurveMotionStageDraft | null>(null);
   const [layerEffectPreview, setLayerEffectPreview] = useState<LayerEffectPreview | null>(null);
   const [animationCurveDraft, setAnimationCurveDraft] = useState<AnimationCurveDraft | null>(null);
+  const [dockedCurveDraft, setDockedCurveDraft] = useState<AnimationCurveDraft | null>(null);
   const productPreviewOpenRef = useRef(false);
   const productPreviewSessionRef = useRef(0);
   const productPreviewFocusRestoreFrameRef = useRef<number | null>(null);
@@ -750,6 +774,7 @@ export function EditorShell({
     [],
   );
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
+  const fileMenuTrigger = useRef<HTMLButtonElement>(null);
   const [closeConfirmStatus, setCloseConfirmStatus] = useState('');
   const [exportTask, setExportTask] = useState<ExportTaskState>({
     status: 'idle',
@@ -793,17 +818,6 @@ export function EditorShell({
     flaCharacterRecoveryRecord.kind === 'none' ? 'terminal' : 'unknown',
   );
   const safeFlaCharacterCloseArmedRef = useRef<string | null>(null);
-  // Cloud Touch is the sole product route. This presentation value is kept
-  // only as a DOM/CSS contract; it never enters Project, History, autosave,
-  // or any cross-process contract.
-  const deviceMode: EditorDeviceMode = 'cloud-touch';
-  const layoutMode = useEditorShellLayoutMode(deviceMode);
-  const [portraitWorkspace, setPortraitWorkspace] =
-    useState<EditorWorkspace>('canvas');
-  const [portraitResourceActivity, setPortraitResourceActivity] =
-    useState<ResourceActivity>('shots');
-  const [portraitCanvasSurface, setPortraitCanvasSurface] =
-    useState<PortraitCanvasSurface>('none');
   const flaCharacterCommitActiveRef = useRef(
     flaCharacterRecoveryRecord.kind !== 'none',
   );
@@ -862,14 +876,11 @@ export function EditorShell({
   const assemblyKind = activeAssemblySession
     ? activeAssemblySession.kind ?? 'composite'
     : 'none';
-  const assemblyHidesResourceDrawer = assemblyKind === 'adaptive-parts';
-  const legacyCompositeAssemblyActive =
-    assemblyActive && assemblyKind === 'composite';
   const recoveryCandidate = getEditorShellRecoveryCandidate(
     shellState,
     sessionSnapshot,
   );
-  const saveState: CompactProjectSaveState =
+  const saveState: ProjectSaveState =
     saveActivity.phase === 'saving'
       ? 'saving'
       : saveActivity.phase === 'failed' &&
@@ -881,7 +892,6 @@ export function EditorShell({
           : 'saved';
   const { debug, gateA } = useDebugFlag();
   const renderProductSurface = shouldRenderProductSurface(gateA);
-  const isPortrait = layoutMode === 'portrait';
 
   const setExportTaskState = (next: ExportTaskState): void => {
     exportTaskRef.current = next;
@@ -1486,16 +1496,12 @@ export function EditorShell({
   }, [autoCameraEnabled]);
 
   useEffect(() => {
-    setPortraitWorkspace((current) =>
-      reconcileEditorWorkspace(layoutMode, current),
-    );
-  }, [layoutMode]);
+    if (assemblyActive || characterFloatMode) workbench.current?.show('stage');
+  }, [assemblyActive, characterFloatMode]);
 
   useEffect(() => {
-    setPortraitCanvasSurface(
-      isPortrait && portraitWorkspace === 'canvas' ? 'shots' : 'none',
-    );
-  }, [isPortrait, portraitWorkspace]);
+    if (page === 'editor' && flaCharacterRecoveryRecord.kind !== 'none') workbench.current?.show('assets');
+  }, [page, flaCharacterRecoveryRecord.kind]);
 
   useEffect(() => {
     // Electron uses the renderer document title for the native window title.
@@ -1692,6 +1698,7 @@ export function EditorShell({
   const resolvePendingFlaCharacterRecovery = async (
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): Promise<boolean> => {
     if (result === 'not-committed') {
       if (!clearPendingFlaCharacterCreateCredential(credential)) {
@@ -1709,7 +1716,24 @@ export function EditorShell({
       current?.projectRoot === credential.projectRoot &&
       current.project.id === credential.projectId
     ) {
-      if (current.revision < credential.baseRevision + 1) {
+      if (committedOutcome) {
+        // The Project may already be open with unsaved edits. Only the last
+        // acknowledged saved baseline can prove Main's result persisted; the
+        // current in-memory Project must stay coherent but is never treated as
+        // a saved result before it is written.
+        const settlement = decideCommittedSettlementForOpenProject({
+          credential,
+          committedOutcome,
+          saved: editorProjectStore.getSavedProjectSnapshot(),
+          current,
+          currentInstanceId: editorProjectStore.getProjectInstanceId(),
+        });
+        if (settlement.kind === 'keep') {
+          setFlaCharacterOperationState('unknown');
+          setStatus(committedSettlementMessage(settlement.reason));
+          return false;
+        }
+      } else if (current.revision < credential.baseRevision + 1) {
         setFlaCharacterOperationState('safe-to-close');
         setStatus('Main 已确认角色保存，但当前编辑器快照仍旧。核对记录已保留；请稍后重新打开项目以载入已保存结果。');
         return false;
@@ -1736,9 +1760,27 @@ export function EditorShell({
       const reopened = editorProjectStore.getSnapshot();
       if (
         reopened?.projectRoot !== credential.projectRoot ||
-        reopened.project.id !== credential.projectId ||
-        reopened.revision < credential.baseRevision + 1
+        reopened.project.id !== credential.projectId
       ) {
+        setStatus('重新打开的项目与本次已确认保存记录不匹配。保留核对信息并继续核查。');
+        return false;
+      }
+      if (committedOutcome) {
+        // A fresh open always starts its revision counter at 0, and Main
+        // legitimately returns an identity-only COMMITTED receipt once any
+        // later save changed the Project. Verify the created Character, its
+        // default VoiceProfile, its Assets and Part links instead.
+        const artifacts = verifyCommittedFlaCharacterArtifacts(
+          committedOutcome,
+          reopened.project,
+        );
+        if (artifacts !== 'complete') {
+          setStatus(artifacts === 'absent'
+            ? '保存已确认，但重新打开的项目中没有找到本次创建的角色、默认语音或资源。核对记录已保留；请复制编号后联系维护者核查，不要重新创建。'
+            : '保存已确认，但本次创建的角色、语音、资源或部件关联已被修改，无法完整核对。核对记录已保留；请复制编号后联系维护者核查，不要重新创建。');
+          return false;
+        }
+      } else if (reopened.revision < credential.baseRevision + 1) {
         setStatus('重新打开的项目与本次已确认保存记录不匹配。保留核对信息并继续核查。');
         return false;
       }
@@ -1829,7 +1871,8 @@ export function EditorShell({
     }
   };
 
-  const requestNewProject = (): void => {
+  const requestNewProject = (opener: HTMLButtonElement | null = null): void => {
+    newProjectOpener.current = opener;
     setProjectTemplateMode(null);
     setNewProjectParentDirectoryTouched(false);
     setNewProjectNameTouched(false);
@@ -1981,8 +2024,18 @@ export function EditorShell({
     }
   };
 
+  const timelineAuditionStop = useRef<(() => void) | null>(null);
+  const editorPlaybackAvailable = !productPreviewOpen && !busy && !assemblyActive && !characterFloatMode &&
+    !closeConfirmOpen && !newProjectDialogOpen && !exportOptionsOpen &&
+    (panelVisibility.stage !== false || panelVisibility.timeline !== false);
+  const editorPlayback = useEditorPlayback(projectSnapshot,
+    projectSnapshot?.project.shots.find(shot => shot.id === currentShotId),
+    openInstanceId, editorPlaybackAvailable, timelineAuditionStop);
+  const editorPlaybackActive = editorPlayback.status !== 'idle';
   const openProductPreview = (): void => {
     if (productPreviewOpenRef.current) return;
+    editorPlayback.stop();
+    timelineAuditionStop.current?.();
     cancelProductPreviewFocusRestore();
     const sessionId = productPreviewSessionRef.current + 1;
     productPreviewSessionRef.current = sessionId;
@@ -2833,65 +2886,6 @@ export function EditorShell({
     }
   };
 
-  const selectPortraitWorkspace = (workspace: EditorWorkspace): void => {
-    if (flaCharacterCommitActiveRef.current) return;
-    setPortraitWorkspace(workspace);
-    setPortraitCanvasSurface(workspace === 'canvas' ? 'shots' : 'none');
-    if (workspace === 'assets') {
-      setPortraitResourceActivity('assets');
-    } else if (workspace === 'canvas') {
-      setPortraitResourceActivity('shots');
-    }
-  };
-
-  const closePortraitCanvasSurface = (): void => {
-    if (flaCharacterCommitActiveRef.current) return;
-    setPortraitCanvasSurface('none');
-  };
-
-  const handlePortraitResourceActivityChange = (
-    activity: ResourceActivity,
-  ): void => {
-    if (!isPortrait || flaCharacterCommitActiveRef.current) return;
-    setPortraitResourceActivity(activity);
-    if (activity === 'assets') {
-      setPortraitWorkspace('assets');
-      setPortraitCanvasSurface('none');
-    } else {
-      setPortraitWorkspace('canvas');
-      setPortraitCanvasSurface('shots');
-    }
-  };
-
-  const portraitCanvasVisible =
-    !isPortrait ||
-    portraitWorkspace === 'canvas' ||
-    portraitWorkspace === 'properties' ||
-    portraitWorkspace === 'timeline';
-  const portraitResourcesVisible =
-    !isPortrait ||
-    portraitWorkspace === 'assets' ||
-    (portraitWorkspace === 'canvas' && portraitCanvasSurface === 'shots');
-  const portraitResourcesSlotVisible =
-    (portraitResourcesVisible &&
-      !(isPortrait && assemblyHidesResourceDrawer)) ||
-    (isPortrait && legacyCompositeAssemblyActive);
-  const portraitPropertiesVisible =
-    !isPortrait ||
-    portraitWorkspace === 'properties';
-  const portraitContextSurface =
-    isPortrait && portraitWorkspace === 'canvas'
-      ? portraitCanvasSurface
-      : isPortrait && portraitWorkspace === 'properties'
-        ? 'properties'
-        : isPortrait && portraitWorkspace === 'timeline'
-          ? 'timeline'
-        : 'none';
-  // Keep the CanvasStage mounted as the sole Canvas owner, but expose its
-  // existing toolbar only for the active portrait Canvas workspace.
-  const canvasToolbarVisible =
-    !isPortrait || portraitWorkspace === 'canvas';
-
   useDesktopAutomation({
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
     previewDraft: (project, shotId) => {
@@ -2905,8 +2899,8 @@ export function EditorShell({
     <main
       className="app-shell editor-shell"
       data-debug={debug ? 'enabled' : 'disabled'}
-      data-editor-device-mode={deviceMode}
-      data-editor-shell-layout={layoutMode}
+      data-editor-device-mode="desktop"
+      data-editor-shell-layout="desktop"
       data-editor-shell-state={shellState}
       data-editor-shell-region={sessionRegion}
       data-editor-page={page}
@@ -2925,7 +2919,7 @@ export function EditorShell({
           onOpenProject={openProject}
           onOpenRecentProject={switchToRecentProject}
           onOpenCandidatePathChange={setOpenCandidatePath}
-          onRequestNewProject={requestNewProject}
+          onRequestNewProject={() => requestNewProject()}
           onCreateFromTemplate={requestCreateFromTemplate}
           onRequestSaveTemplate={requestSaveTemplate}
           onReturnToEditor={returnToEditor}
@@ -2958,16 +2952,16 @@ export function EditorShell({
         />
       ) : projectSnapshot ? (
         <div
-          className="editor-layout"
-          data-active-workspace={portraitWorkspace}
+          className="editor-layout editor-workbench"
           data-preview-surface-active={productPreviewSurfaceActive ? 'true' : 'false'}
-          data-shell-mode={layoutMode}
-          data-top-region-layout={isPortrait ? 'flow' : 'overlay'}
+          data-shell-mode="desktop"
+          data-project-revision={projectSnapshot.revision}
+          data-top-region-layout="flow"
           data-testid="editor-layout"
         >
           <div
             className="editor-top-region"
-            inert={productPreviewOpen || undefined}
+            inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}
             data-testid="editor-top-region"
           >
             {recoveryCandidate ? (
@@ -2976,12 +2970,6 @@ export function EditorShell({
                 candidate={recoveryCandidate}
                 onIgnore={ignoreRecovery}
                 onRestore={restoreRecovery}
-              />
-            ) : null}
-            {isPortrait ? (
-              <AdaptiveWorkspaceSwitcher
-                onChange={selectPortraitWorkspace}
-                value={portraitWorkspace}
               />
             ) : null}
             <ExportTaskSurface
@@ -2995,192 +2983,146 @@ export function EditorShell({
               task={exportTask}
             />
           </div>
-          <PendingDialoguePlacementProvider>
-            <div
-              className="editor-body"
-              inert={productPreviewOpen || undefined}
-              data-active-workspace={isPortrait ? portraitWorkspace : 'canvas'}
-              data-portrait-surface={portraitContextSurface}
-              data-shell-mode={layoutMode}
-              data-testid="editor-body"
-            >
-              <CompactProjectBar
-                busy={busy}
-                closeConfirmOpen={closeConfirmOpen}
-                exportBusy={exportTaskIsActive(exportTask)}
-                exportSurfaceOpen={exportSurfaceOpen}
-                key={`quick-action-drawer:${projectSnapshot.projectRoot}`}
-                onExportVideo={onExportVideo}
-                onOpenExportSettings={() => setExportOptionsOpen(true)}
-                onOpenProductPreview={openProductPreview}
-                onOpenProjectCenter={openProjectCenter}
-                onOpenProjectFolder={openProjectFolder}
-                onRequestCloseProject={requestCloseProject}
-                onSaveProject={saveProject}
-                productPreviewOpen={productPreviewOpen}
-                projectSnapshot={projectSnapshot}
-                saveState={saveState}
-                status={status}
-                presentation={layoutMode}
-              />
-            <div
-              aria-hidden={!portraitResourcesSlotVisible}
-              className="editor-workspace-slot editor-workspace-slot-resources"
-              data-active={portraitResourcesSlotVisible}
-              data-workspace-owner="resources"
-              hidden={!portraitResourcesSlotVisible}
-            >
-              <CharacterFloatHost.Provider value={{ target: characterFloatTarget, setMode: setCharacterFloatMode }}>
-              <LeftWorkspace
-                adaptivePartsActionsRef={adaptivePartsActionsRef}
-                onCreateFlaCharacter={createFlaCharacter}
-                onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
-                onImportGraphicInstance={importFlaGraphicInstance}
-                onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
-                flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
-                onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}
-                onResolvePendingFlaCharacterRecovery={resolvePendingFlaCharacterRecovery}
-                onFlaCharacterRecoveryCredentialChange={setFlaCharacterRecoveryCredential}
-                onFlaCharacterOperationStateChange={setFlaCharacterOperationState}
-                onSafeFlaCharacterExit={armSafeFlaCharacterClose}
-                flaCharacterRecoveryAction={
-                  recoveryCandidate && projectSnapshot ? (
-                    <RecoveryCandidateBanner
-                      busy={busy}
-                      candidate={recoveryCandidate}
-                      onIgnore={ignoreRecovery}
-                      onRestore={restoreRecovery}
-                    />
-                  ) : null
-                }
-                flaCharacterRecoveryBusy={busy}
-                onFlaCharacterCommitStateChange={setFlaCharacterCommitActive}
-                onFlaCharacterImportStart={() => {
-                  setPortraitWorkspace('canvas');
-                  setPortraitResourceActivity('characters');
-                  setPortraitCanvasSurface('shots');
-                }}
-                activeActivity={
-                  isPortrait
-                    ? assemblyActive
-                      ? 'characters'
-                      : portraitResourceActivity
-                    : undefined
-                }
-                drawerOpen={
-                  assemblyActive || (isPortrait && portraitResourcesVisible)
-                    ? true
-                    : undefined
-                }
-                onDrawerOpenChange={(open) => {
-                  if (!isPortrait || open || flaCharacterCommitActiveRef.current) return;
-                  if (portraitWorkspace === 'assets') {
-                    setPortraitWorkspace('canvas');
-                    setPortraitResourceActivity('shots');
-                  } else {
-                    closePortraitCanvasSurface();
-                  }
-                }}
-                onActiveActivityChange={handlePortraitResourceActivityChange}
-                onOpenRecentProject={switchToRecentProject}
-                projectSnapshot={projectSnapshot}
-                recentRefreshToken={recentRefreshToken}
-                shellMode={layoutMode}
-              />
-              </CharacterFloatHost.Provider>
-            </div>
-            <div
-              aria-hidden={!portraitCanvasVisible && !assemblyActive}
-              className="editor-workspace-slot editor-workspace-slot-canvas"
-              data-active={portraitCanvasVisible || assemblyActive}
-              data-workspace-owner="canvas"
-              data-character-assembly-active={assemblyActive ? 'true' : 'false'}
-              hidden={!portraitCanvasVisible && !assemblyActive}
-            >
-              <div
-                aria-hidden={Boolean(characterFloatMode) || assemblyActive || !portraitCanvasVisible}
-                className="character-assembly-canvas-owner"
-                data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
-                hidden={!portraitCanvasVisible && !assemblyActive}
-                inert={Boolean(characterFloatMode) || assemblyActive || undefined}
-              >
-                <CanvasWorkspace
-                  showHeading={false}
-                  showToolbar={canvasToolbarVisible}
-                  dialogueSilence={dialogueSilence}
-                  onCharacterPartSelected={() => rightWorkspaceRef.current?.openPropertiesIfIdle()}
-                  curveDraft={animationCurveDraft}
-                  curveMotionDraft={curveMotionStageDraft}
+          <CanvasPropertyPreviewProvider>
+          <PendingDialoguePlacementProvider desktopWorkbench>
+            <GraphicFrameTargetProvider>
+              <div className="workbench-body" data-testid="editor-body" inert={productPreviewOpen || newProjectDialogOpen || closeConfirmOpen || undefined}>
+                <EditorWorkbench onPanelVisibilityChange={updatePanelVisibility}
+                  controls={workbench}
+                  canHide={(panel) => {
+                    if (panel === 'assets') return !assemblyActive && !characterFloatMode && !flaCharacterCommitActiveRef.current;
+                    if (panel === 'stage') return !assemblyActive && !characterFloatMode;
+                    return true;
+                  }}
+                  header={(windowMenu) => <WorkbenchCommandBar
+                    windowMenu={windowMenu} snapshot={projectSnapshot} shotId={currentShotId}
+                    busy={busy} previewOpen={productPreviewOpen}
+                    modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen}
+                    navigationBlocked={assemblyActive || Boolean(characterFloatMode) || flaCharacterRecoveryRecord.kind !== 'none'}
+                    exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
+                    saveState={saveState} status={status}
+                    onShotChange={(id) => shotStore.select(id)}
+                    fileMenuTrigger={fileMenuTrigger}
+                    onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
+                    onOpen={() => void openProjectFromChooser()} onSave={() => void saveProject()}
+                    onClose={requestCloseProject} onFolder={() => void openProjectFolder()}
+                    onProjectCenter={openProjectCenter}
+                    onImport={(kind) => {
+                      workbench.current?.show('assets');
+                      resourceCommands.current?.importAssets(kind);
+                    }}
+                    onPreview={openProductPreview} onExport={onExportVideo}
+                    playbackStatus={editorPlayback.status} playbackAvailable={editorPlaybackAvailable}
+                    onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
+                    onExportSettings={() => setExportOptionsOpen(true)}
+                    onCanvasView={(mode) => {
+                      workbench.current?.show('stage');
+                      canvasViewportStore.setMode(mode);
+                    }}
+                  />}
+                  panels={{
+                    assets: (
+                      <CharacterFloatHost.Provider value={{ target: characterFloatTarget, setMode: setCharacterFloatMode }}>
+                        <LeftWorkspace
+                          commandsRef={resourceCommands}
+                          onPreviewDraft={openDraftPreview}
+                          docked
+                          drawerOpen
+                          panelVisible={panelVisibility.assets !== false}
+                          playbackActive={editorPlaybackActive}
+                          onDrawerOpenChange={(open) => { if (!open) workbench.current?.close('assets'); }}
+                          adaptivePartsActionsRef={adaptivePartsActionsRef}
+                          onCreateFlaCharacter={createFlaCharacter}
+                          onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
+                          onImportGraphicInstance={importFlaGraphicInstance}
+                          onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
+                          flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
+                          onQueryPendingFlaCharacterCreateStatus={queryPendingFlaCreateStatus}
+                          onResolvePendingFlaCharacterRecovery={resolvePendingFlaCharacterRecovery}
+                          onFlaCharacterRecoveryCredentialChange={setFlaCharacterRecoveryCredential}
+                          onFlaCharacterOperationStateChange={setFlaCharacterOperationState}
+                          onSafeFlaCharacterExit={armSafeFlaCharacterClose}
+                          flaCharacterRecoveryAction={
+                            recoveryCandidate && projectSnapshot ? (
+                              <RecoveryCandidateBanner
+                                busy={busy}
+                                candidate={recoveryCandidate}
+                                onIgnore={ignoreRecovery}
+                                onRestore={restoreRecovery}
+                              />
+                            ) : null
+                          }
+                          flaCharacterRecoveryBusy={busy}
+                          onFlaCharacterCommitStateChange={setFlaCharacterCommitActive}
+                          onFlaCharacterImportStart={() => workbench.current?.show('assets')}
+                          projectSnapshot={projectSnapshot}
+                        />
+                      </CharacterFloatHost.Provider>
+                    ),
+                    layers: <div className="workbench-scroll" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
+                      <ShotLayerListPanel onFocusParentBinding={(layerId) => {
+                        workbench.current?.show('props');
+                        rightWorkspace.current?.closeForPropertyFocus();
+                        requestAnimationFrame(() => {
+                          if (selectionStore.getSelectedLayerId() === layerId) focusLayerParentBinding();
+                        });
+                      }} />
+                    </div>,
+                    stage: <div className="workbench-stage editor-workspace-slot-canvas"
+                      data-character-assembly-active={assemblyActive ? 'true' : 'false'}>
+                      <div className="character-assembly-canvas-owner"
+                        aria-hidden={Boolean(characterFloatMode) || assemblyActive}
+                        data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
+                        inert={Boolean(characterFloatMode) || assemblyActive || undefined}>
+                        <CanvasWorkspace showHeading={false} dialogueSilence={dialogueSilence}
+                          objectToolbarSuspended={productPreviewOpen || editorPlaybackActive || assemblyActive || Boolean(characterFloatMode)}
+                          playbackActive={editorPlaybackActive}
+                          autoCameraEnabled={autoCameraEnabled}
+                          rigToolsSuspended={panelVisibility.stage === false || panelVisibility.props === false || productPreviewOpen || assemblyActive || Boolean(characterFloatMode)}
+                          onCharacterPartSelected={() => workbench.current?.show('props')}
+                          curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
+                          curveMotionDraft={!editorPlaybackActive && panelVisibility.props ? curveMotionStageDraft : null} />
+                      </div>
+                      <div className="character-float-host" ref={setCharacterFloatTarget} />
+                      {activeAssemblySession && characterFloatMode !== 'composite' ? (
+                        <CharacterAssemblyWorkbench adaptivePartsActionsRef={adaptivePartsActionsRef}
+                          projectSnapshot={projectSnapshot}
+                          savedProjectSnapshot={editorProjectStore.getSavedProjectSnapshot()}
+                          session={activeAssemblySession} />
+                      ) : null}
+                    </div>,
+                    props: <div className="workbench-properties" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
+                      <RightWorkspace ref={rightWorkspace} docked autoCameraEnabled={autoCameraEnabled}
+                        key={projectSnapshot.projectRoot}
+                        projectInstanceId={editorProjectStore.getProjectInstanceId()}
+                        panelVisible={panelVisibility.props !== false}
+                        onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
+                        onCurveMotionDraft={setCurveMotionStageDraft}>
+                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />
+                      </RightWorkspace>
+                    </div>,
+                    curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
+                      <DockedAnimationCurve onDraft={setDockedCurveDraft} />
+                    </div>,
+                    timeline: <div className="workbench-timeline" inert={assemblyActive || Boolean(characterFloatMode) || undefined}>
+                      <TimelineDock docked presentation="desktop" productPreviewOpen={productPreviewOpen}
+                        panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
+                        playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
+                        onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
+                        onOpenInspector={() => workbench.current?.show('props')}
+                        onOpenCurve={() => workbench.current?.show('curve')} />
+                    </div>,
+                  }}
                 />
               </div>
-              <div className="character-float-host" ref={setCharacterFloatTarget} />
-              {activeAssemblySession && projectSnapshot && characterFloatMode !== 'composite' ? (
-                <CharacterAssemblyWorkbench
-                  adaptivePartsActionsRef={adaptivePartsActionsRef}
-                  projectSnapshot={projectSnapshot}
-                  savedProjectSnapshot={editorProjectStore.getSavedProjectSnapshot()}
-                  session={activeAssemblySession}
-                />
-              ) : null}
-            </div>
-            <div
-              aria-hidden={!portraitPropertiesVisible || assemblyActive || Boolean(characterFloatMode)}
-              className={`editor-workspace-slot editor-workspace-slot-properties${assemblyActive ? ' is-character-assembly-inactive' : ''}`}
-              data-active={portraitPropertiesVisible || assemblyActive}
-              data-workspace-owner="properties"
-              data-character-assembly-inactive={assemblyActive ? 'true' : 'false'}
-              hidden={!portraitPropertiesVisible || (isPortrait && assemblyActive)}
-              inert={Boolean(characterFloatMode) || assemblyActive || undefined}
-            >
-              <GraphicFrameTargetProvider>
-              {isPortrait ? (
-                <RightInspector
-                compact={isPortrait ? portraitPropertiesVisible : undefined}
-                dialogueSelectionVisible={
-                  !isPortrait || portraitWorkspace !== 'timeline'
-                }
-                drawerOpen={
-                  isPortrait && portraitPropertiesVisible ? true : undefined
-                }
-                onDrawerOpenChange={(open) => {
-                  if (!isPortrait || open) return;
-                  if (portraitWorkspace === 'properties') {
-                    setPortraitWorkspace('canvas');
-                  } else {
-                    closePortraitCanvasSurface();
-                  }
-                }}
-                shellMode={layoutMode}
-                />
-              ) : (
-                <RightWorkspace
-                  ref={rightWorkspaceRef}
-                  autoCameraEnabled={autoCameraEnabled}
-                  key={`right-workspace:${projectSnapshot.projectRoot}`}
-                  onAutoCameraChange={setAutoCameraEnabled}
-                  onPreviewDraft={openDraftPreview}
-                  onCurveMotionDraft={setCurveMotionStageDraft}
-                />
-              )}
-              </GraphicFrameTargetProvider>
-            </div>
-            {/* 右侧检查器由 RightInspector 作为唯一属性所有者渲染。 */}
-            </div>
-            <BottomWorkspace
-              productPreviewOpen={productPreviewOpen}
-              hidden={
-                isPortrait && portraitWorkspace !== 'timeline' && !assemblyActive
-              }
-              assemblyInactive={assemblyActive || Boolean(characterFloatMode)}
-              presentation={layoutMode}
-              resizable={layoutMode === 'landscape'}
-              showHistoryControls={false}
-            />
+            </GraphicFrameTargetProvider>
           </PendingDialoguePlacementProvider>
+          </CanvasPropertyPreviewProvider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               autoPlay
               autoCameraEnabled={autoCameraEnabled}
+              initialRange="shot"
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}
@@ -3210,19 +3152,19 @@ export function EditorShell({
               busy={busy}
               dirty={projectSnapshot.dirty}
               onChoose={(choice) => void closeProject(choice)}
+              opener={fileMenuTrigger.current}
               projectName={projectSnapshot.project.name}
               status={closeConfirmStatus}
             />
           ) : null}
         </div>
       ) : null}
-      {renderProductSurface &&
-        page === 'project-center' &&
-        newProjectDialogOpen ? (
+      {renderProductSurface && newProjectDialogOpen ? (
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
           onCancel={cancelNewProject}
+          opener={newProjectOpener.current}
           onChooseParentDirectory={chooseNewProjectParentDirectory}
           onCreateProject={createProject}
           onParentDirectoryBlur={() =>

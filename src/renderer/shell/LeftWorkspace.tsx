@@ -1,7 +1,7 @@
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
-import { ProjectRecoveryPanel } from '../features/recovery/ProjectRecoveryPanel';
 import { ResourceActivityDock } from './ResourceActivityDock';
-import type { ResourceActivity } from './ResourceActivityDock';
+import type { Ref } from 'react';
+import type { ResourceActivity, ResourceCommands } from './ResourceActivityDock';
 import type {
   CreateFlaCharacter,
   FlaCharacterCreateOperationState,
@@ -13,16 +13,24 @@ import type {
   PendingFlaCharacterCreateCredential,
   PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
-import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
+import type {
+  FlaCharacterCreateOutcome,
+  FlaCharacterCreateStatusResponse,
+} from '../../shared/fla-character-create-api';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
-import { LegacyCompatibilityActivity } from './LegacyCompatibilityActivity';
-import type { EditorShellLayoutMode } from './adaptiveEditorShell';
+import type { EditorShellLayoutMode } from './shellMode';
 
 export interface LeftWorkspaceProps {
   projectSnapshot: EditorProjectSnapshot;
-  recentRefreshToken: number;
+  commandsRef?: Ref<ResourceCommands>;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
   shellMode?: EditorShellLayoutMode;
   drawerOpen?: boolean;
+  docked?: boolean;
+  /** Workbench panel visibility; false means the dock is closed or folded. */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
   onDrawerOpenChange?(open: boolean): void;
   activeActivity?: ResourceActivity;
   onActiveActivityChange?(activity: ResourceActivity): void;
@@ -38,6 +46,7 @@ export interface LeftWorkspaceProps {
   onResolvePendingFlaCharacterRecovery(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange(
     credential: PendingFlaCharacterCreateCredential | null,
@@ -50,17 +59,17 @@ export interface LeftWorkspaceProps {
   flaCharacterRecoveryBusy?: boolean;
   onFlaCharacterImportStart?(): void;
   onFlaCharacterCommitStateChange?(committing: boolean): void;
-  onOpenRecentProject(
-    projectRoot: string,
-    expectedProjectId: string,
-  ): Promise<void>;
 }
 
 export function LeftWorkspace({
   projectSnapshot,
-  recentRefreshToken,
+  commandsRef,
+  onPreviewDraft,
   shellMode,
   drawerOpen,
+  docked,
+  panelVisible = true,
+  playbackActive = false,
   onDrawerOpenChange,
   activeActivity,
   onActiveActivityChange,
@@ -79,22 +88,7 @@ export function LeftWorkspace({
   flaCharacterRecoveryBusy,
   onFlaCharacterImportStart,
   onFlaCharacterCommitStateChange,
-  onOpenRecentProject,
 }: LeftWorkspaceProps): React.JSX.Element {
-  const projectUtilities = (
-    <>
-      <ProjectRecoveryPanel
-        onOpenRecentProject={onOpenRecentProject}
-        projectSnapshot={projectSnapshot}
-        recentRefreshToken={recentRefreshToken}
-      />
-      <LegacyCompatibilityActivity
-        key={`compatibility:${projectSnapshot.projectRoot}`}
-        projectRoot={projectSnapshot.projectRoot}
-      />
-    </>
-  );
-
   return (
     <aside
       aria-label="左侧工作区"
@@ -102,17 +96,21 @@ export function LeftWorkspace({
       data-testid="left-workspace-scroll"
     >
       <ResourceActivityDock
+        commandsRef={commandsRef}
+        onPreviewDraft={onPreviewDraft}
         activeActivity={activeActivity}
         adaptivePartsActionsRef={adaptivePartsActionsRef}
-        auxiliaryContent={shellMode === 'landscape' ? undefined : projectUtilities}
         compact={
-          shellMode === undefined ? undefined : shellMode === 'landscape'
+          docked ? false : shellMode === undefined ? undefined : shellMode === 'landscape'
         }
         drawerOpen={drawerOpen}
+        docked={docked}
         hideSectionLabels={shellMode === 'portrait'}
         key={`resource:${projectSnapshot.projectRoot}`}
         onActiveActivityChange={onActiveActivityChange}
         onDrawerOpenChange={onDrawerOpenChange}
+        panelVisible={panelVisible}
+        playbackActive={playbackActive}
         onCreateFlaCharacter={onCreateFlaCharacter}
         onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
         onImportGraphicInstance={onImportGraphicInstance}

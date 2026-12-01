@@ -6,116 +6,13 @@ import {
 } from '../../../domain';
 import { shotStore } from '../../stores/shotStore';
 import type { FlaGraphicExposureSelection } from '../canvas/flaGraphicEditScope';
-import { clampTime, clampZoom, snapToFrame } from './timeGeometry';
+import { clampTime, clampZoom, snapToFrame, stepTimelineTime } from './timeGeometry';
 
 type Listener = () => void;
 
-/**
- * Stage A keeps the existing expanded Timeline surface usable while allowing
- * Cloud Touch landscape to trade Canvas space for Timeline space. These are
- * UI/session bounds only; they are never part of the formal Project model.
- *
- * Issue #422 re-baselines the expanded floor after the Toolbar, ruler/track
- * stack, and unified Task Tray were added. Collapse remains the explicit way
- * to reclaim more vertical space; an expanded Timeline must keep its core
- * surface usable.
- *
- * Issue #431 removes the obsolete Task Tray contribution from the expanded
- * floor. The pure Timeline minimum is derived only from the unchanged
- * Toolbar/ruler geometry and the BottomWorkspace border around them. The
- * final Cloud Touch landscape cascade already removes local padding and gap.
- *
- * Issue #432 R3-A keeps the accepted MIN = 162px total and reduces the upper
- * bound to exactly 2×MIN = 324px total so Timeline cannot expand into the
- * dead-cavity territory above the old 420px target. The real Subtitle/Audio
- * lanes now flex with the resize range and stay equal height (50/50 of the
- * available lane area), so a stored expanded height that exceeds the new MAX
- * is clamped by `setHeight` / `setHeightMax` to the new bound.
- */
-export const TIMELINE_TOOLBAR_HEIGHT = 48;
-export const TIMELINE_RULER_SCROLL_HEIGHT = 112;
-export const TIMELINE_BOTTOM_WORKSPACE_BORDER_HEIGHT = 2;
-export const TIMELINE_EXPANDED_CORE_MIN_HEIGHT =
-  TIMELINE_TOOLBAR_HEIGHT + TIMELINE_RULER_SCROLL_HEIGHT;
-export const TIMELINE_EXPANDED_MIN_HEIGHT =
-  TIMELINE_EXPANDED_CORE_MIN_HEIGHT + TIMELINE_BOTTOM_WORKSPACE_BORDER_HEIGHT;
-export const TIMELINE_EXPANDED_DEFAULT_HEIGHT = 280;
-// Issue #432 R3-A: the accepted pure-Timeline MAX is 2×MIN = 324px, derived
-// from the constant so the relationship stays auditable in the source.
-export const TIMELINE_EXPANDED_MAX_HEIGHT = TIMELINE_EXPANDED_MIN_HEIGHT * 2;
-export const TIMELINE_MIN_CANVAS_HEIGHT = 240;
-export const TIMELINE_RESIZE_KEYBOARD_STEP = 16;
-
-export interface TimelineHeightBounds {
-  minHeight: number;
-  maxHeight: number;
-}
-
-/** Clamp a candidate expanded height to one safe UI/session range. */
-export function clampTimelineHeight(
-  height: number,
-  minHeight = TIMELINE_EXPANDED_MIN_HEIGHT,
-  maxHeight = TIMELINE_EXPANDED_MAX_HEIGHT,
-): number {
-  const min = Number.isFinite(minHeight)
-    ? Math.max(0, Math.round(minHeight))
-    : TIMELINE_EXPANDED_MIN_HEIGHT;
-  const max = Math.max(
-    min,
-    Number.isFinite(maxHeight) ? Math.round(maxHeight) : min,
-  );
-  const candidate = Number.isFinite(height) ? Math.round(height) : min;
-  return Math.min(max, Math.max(min, candidate));
-}
-
-/**
- * Derive a generous but finite maximum from the live editor geometry. The
- * current body+bottom sum represents the available grid budget. The caller
- * may provide the strongest measured editor-body floor so Canvas and the
- * side-rail affordances are protected by the same bound.
- */
-export function getTimelineHeightBounds(
-  editorBodyHeight: number,
-  currentBottomHeight: number,
-  editorBodyMinimumHeight = TIMELINE_MIN_CANVAS_HEIGHT,
-): TimelineHeightBounds {
-  const body = Number.isFinite(editorBodyHeight)
-    ? Math.max(0, editorBodyHeight)
-    : 0;
-  const bottom = Number.isFinite(currentBottomHeight)
-    ? Math.max(0, currentBottomHeight)
-    : 0;
-  const bodyMinimum = Number.isFinite(editorBodyMinimumHeight)
-    ? Math.max(TIMELINE_MIN_CANVAS_HEIGHT, editorBodyMinimumHeight)
-    : TIMELINE_MIN_CANVAS_HEIGHT;
-  const editorBodyPreservingMaximum = Math.floor(
-    body + bottom - bodyMinimum,
-  );
-  const maxHeight = Math.min(
-    TIMELINE_EXPANDED_MAX_HEIGHT,
-    Math.max(TIMELINE_EXPANDED_MIN_HEIGHT, editorBodyPreservingMaximum),
-  );
-  return {
-    minHeight: TIMELINE_EXPANDED_MIN_HEIGHT,
-    maxHeight,
-  };
-}
-
-/** Convert an upward/downward pointer delta into a clamped Timeline height. */
-export function getTimelineHeightFromPointer(
-  startHeight: number,
-  startY: number,
-  currentY: number,
-  maxHeight: number,
-): number {
-  return clampTimelineHeight(
-    startHeight - (currentY - startY),
-    TIMELINE_EXPANDED_MIN_HEIGHT,
-    maxHeight,
-  );
-}
-
 export interface FlaGraphicInternalTimelineContext {
+  /** Stable project/shot/instance/Definition identity from the target resolver. */
+  readonly sessionKey?: string;
   readonly layerId: string;
   readonly animationId: string;
   /**
@@ -134,6 +31,48 @@ export interface FlaGraphicInternalTimelineContext {
   readonly internalTimeMs: number;
   readonly fps: number;
   readonly timelineAuthoringActive: boolean;
+  /**
+   * Playback formally suspends the interactive internal-timeline view. The
+   * context is kept (internal time and authoring flag included) so the paused
+   * definition scope resumes when playback stops, but seek and authoring
+   * writes are rejected while suspended.
+   */
+  readonly suspended: boolean;
+}
+
+/**
+ * True when both contexts describe the same Graphic definition timeline target.
+ * Internal time and authoring state may only carry over inside one layer /
+ * animation session; a legal authored/exposure frame change is not a new session.
+ */
+export function isSameFlaGraphicInternalTimelineTarget(
+  previous: Pick<
+    FlaGraphicInternalTimelineContext,
+    'layerId' | 'animationId' | 'frameOrdinal' | 'sessionKey'
+  > | null,
+  next: Pick<
+    FlaGraphicInternalTimelineContext,
+    'layerId' | 'animationId' | 'frameOrdinal' | 'sessionKey'
+  >,
+): boolean {
+  return Boolean(
+    previous &&
+      previous.layerId === next.layerId &&
+      previous.animationId === next.animationId &&
+      (previous.sessionKey !== undefined || next.sessionKey !== undefined
+        ? previous.sessionKey === next.sessionKey
+        : previous.frameOrdinal === next.frameOrdinal),
+  );
+}
+
+/**
+ * The internal-timeline tools render only while playback has not formally
+ * suspended the session; the context itself intentionally stays alive.
+ */
+export function isFlaGraphicInternalTimelineInteractive(
+  context: FlaGraphicInternalTimelineContext | null,
+): context is FlaGraphicInternalTimelineContext {
+  return context !== null && !context.suspended;
 }
 
 /**
@@ -147,6 +86,7 @@ export function flaGraphicExposureSelectionFromContext(
 ): FlaGraphicExposureSelection | null {
   if (!context || !layerId || context.layerId !== layerId) return null;
   return {
+    ...(context.sessionKey !== undefined ? { sessionKey: context.sessionKey } : {}),
     animationId: context.animationId,
     exposureFrameOrdinal: context.exposureFrameOrdinal,
   };
@@ -169,12 +109,6 @@ export interface TimelineUiState {
   scrollPx: number;
   /** Whether the timeline ruler is expanded or collapsed to its header. */
   expanded: boolean;
-  /** Last valid expanded height, in CSS pixels; UI-only and session-only. */
-  expandedHeightPx: number;
-  /** Live layout-derived upper bound for the expanded height. */
-  expandedHeightMaxPx: number;
-  /** Whether the dedicated Stage A resize handle currently owns a pointer. */
-  resizing: boolean;
   /** Active Shared Definition internal timeline session context, if any. */
   flaGraphicInternalContext: FlaGraphicInternalTimelineContext | null;
 }
@@ -187,12 +121,6 @@ const INITIAL_STATE: TimelineUiState = {
   zoom: 1,
   scrollPx: 0,
   expanded: true,
-  // Issue #431 P-04: the old 280px startup height included room for the
-  // removed Bottom Task Tray. Start the pure Timeline at the existing legal
-  // minimum; the incumbent resize owner and its min/max bounds remain intact.
-  expandedHeightPx: TIMELINE_EXPANDED_MIN_HEIGHT,
-  expandedHeightMaxPx: TIMELINE_EXPANDED_MAX_HEIGHT,
-  resizing: false,
   flaGraphicInternalContext: null,
 };
 
@@ -252,7 +180,7 @@ export class TimelineUiStore {
     // Snap to the nearest 24 FPS frame, then re-clamp to the shot window so a
     // non-integer-frame duration (e.g. 4321ms) never yields a playhead past
     // the shot end. The final current time always satisfies [0, durationMs].
-    const snapped = Math.min(snapToFrame(clamped), durationMs);
+    const snapped = clamped === durationMs ? clamped : clampTime(snapToFrame(clamped), durationMs);
     if (snapped === this.state.currentTimeMs) return;
     this.patch({ currentTimeMs: snapped });
   }
@@ -261,10 +189,11 @@ export class TimelineUiStore {
     context:
       | (Omit<
           FlaGraphicInternalTimelineContext,
-          'internalTimeMs' | 'timelineAuthoringActive' | 'exposureFrameOrdinal'
+          'internalTimeMs' | 'timelineAuthoringActive' | 'suspended' | 'exposureFrameOrdinal'
         > & {
           readonly internalTimeMs?: number;
           readonly timelineAuthoringActive?: boolean;
+          readonly suspended?: boolean;
           readonly exposureFrameOrdinal?: number;
         })
       | null,
@@ -275,29 +204,29 @@ export class TimelineUiStore {
       return;
     }
     const prev = this.state.flaGraphicInternalContext;
-    const sameAnimation = Boolean(prev && prev.animationId === context.animationId);
+    const sameTarget = isSameFlaGraphicInternalTimelineTarget(prev, context);
     const internalTimeMs =
-      context.internalTimeMs ??
-      (sameAnimation ? prev!.internalTimeMs : 0);
+      context.internalTimeMs ?? (sameTarget && prev ? prev.internalTimeMs : 0);
     const timelineAuthoringActive =
       context.timelineAuthoringActive ??
-      (sameAnimation ? prev!.timelineAuthoringActive : false);
+      (sameTarget && prev ? prev.timelineAuthoringActive : false);
+    const suspended = context.suspended ?? false;
     // Selecting another exposure cell keeps the internal millisecond clock and
     // the exposure selection distinct: only the authored frame ordinal follows
     // the resolved target, while the played cell stays where the author put it.
     const exposureFrameOrdinal = normalizeExposureFrameOrdinal(
       context.exposureFrameOrdinal ??
-        (sameAnimation ? prev!.exposureFrameOrdinal : 0),
+        (sameTarget && prev ? prev.exposureFrameOrdinal : 0),
     );
     if (
       prev &&
-      prev.layerId === context.layerId &&
-      prev.animationId === context.animationId &&
+      sameTarget &&
       prev.frameOrdinal === context.frameOrdinal &&
       prev.exposureFrameOrdinal === exposureFrameOrdinal &&
       prev.internalTimeMs === internalTimeMs &&
       prev.fps === context.fps &&
       prev.timelineAuthoringActive === timelineAuthoringActive &&
+      prev.suspended === suspended &&
       JSON.stringify(prev.selectedNodePath) ===
         JSON.stringify(context.selectedNodePath)
     ) {
@@ -305,6 +234,7 @@ export class TimelineUiStore {
     }
     this.patch({
       flaGraphicInternalContext: {
+        sessionKey: context.sessionKey,
         layerId: context.layerId,
         animationId: context.animationId,
         frameOrdinal: context.frameOrdinal,
@@ -313,6 +243,7 @@ export class TimelineUiStore {
         internalTimeMs,
         fps: context.fps,
         timelineAuthoringActive,
+        suspended,
       },
     });
   }
@@ -332,7 +263,7 @@ export class TimelineUiStore {
     authoredFrameOrdinal?: number,
   ): void {
     const current = this.state.flaGraphicInternalContext;
-    if (!current) return;
+    if (!current || current.suspended) return;
     const normalized = normalizeExposureFrameOrdinal(exposureFrameOrdinal);
     const nextAuthored =
       authoredFrameOrdinal !== undefined && Number.isFinite(authoredFrameOrdinal)
@@ -352,7 +283,9 @@ export class TimelineUiStore {
 
   setFlaGraphicTimelineAuthoringActive(active: boolean): void {
     const current = this.state.flaGraphicInternalContext;
-    if (!current || current.timelineAuthoringActive === active) return;
+    if (!current || current.suspended || current.timelineAuthoringActive === active) {
+      return;
+    }
     this.patch({
       flaGraphicInternalContext: {
         ...current,
@@ -363,7 +296,7 @@ export class TimelineUiStore {
 
   seekFlaGraphicInternalTime(timeMs: number, durationMs = 10_000): void {
     const current = this.state.flaGraphicInternalContext;
-    if (!current) return;
+    if (!current || current.suspended) return;
     const clamped = clampTime(timeMs, durationMs);
     const snapped = Math.min(snapToFrame(clamped), durationMs);
     if (
@@ -400,10 +333,15 @@ export class TimelineUiStore {
     return legalTimeMs;
   }
 
-  setZoom(zoom: number): void {
+  stepFrame(direction: -1 | 1, durationMs: number): void {
+    this.seek(stepTimelineTime(this.state.currentTimeMs, durationMs, direction), durationMs);
+  }
+
+  setZoom(zoom: number, scrollPx = this.state.scrollPx): void {
     const next = clampZoom(zoom);
-    if (next === this.state.zoom) return;
-    this.patch({ zoom: next });
+    const nextScroll = Number.isFinite(scrollPx) ? Math.max(0, Math.round(scrollPx)) : 0;
+    if (next === this.state.zoom && nextScroll === this.state.scrollPx) return;
+    this.patch({ zoom: next, scrollPx: nextScroll });
   }
 
   setScrollPx(scrollPx: number): void {
@@ -425,46 +363,6 @@ export class TimelineUiStore {
   setExpanded(expanded: boolean): void {
     if (expanded === this.state.expanded) return;
     this.patch({ expanded });
-  }
-
-  /** Set the last expanded height without touching Project or History. */
-  setHeight(height: number): void {
-    const next = clampTimelineHeight(
-      height,
-      TIMELINE_EXPANDED_MIN_HEIGHT,
-      this.state.expandedHeightMaxPx,
-    );
-    if (next === this.state.expandedHeightPx) return;
-    this.patch({ expandedHeightPx: next });
-  }
-
-  /** Update the live geometry bound and clamp the current expanded height. */
-  setHeightMax(maxHeight: number): void {
-    const nextMax = clampTimelineHeight(
-      maxHeight,
-      TIMELINE_EXPANDED_MIN_HEIGHT,
-      TIMELINE_EXPANDED_MAX_HEIGHT,
-    );
-    const nextHeight = clampTimelineHeight(
-      this.state.expandedHeightPx,
-      TIMELINE_EXPANDED_MIN_HEIGHT,
-      nextMax,
-    );
-    if (
-      nextMax === this.state.expandedHeightMaxPx &&
-      nextHeight === this.state.expandedHeightPx
-    ) {
-      return;
-    }
-    this.patch({
-      expandedHeightMaxPx: nextMax,
-      expandedHeightPx: nextHeight,
-    });
-  }
-
-  setResizing(resizing: boolean): void {
-    if (resizing === this.state.resizing) return;
-    this.patch({ resizing });
   }
 
   /** Reset playhead + scroll on shot change. Zoom is intentionally kept. */
@@ -493,5 +391,5 @@ export const timelineUiStore = new TimelineUiStore();
 
 /** React hook that subscribes to the Timeline UI store. */
 export function useTimelineUi(): TimelineUiState {
-  return useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot);
+  return useSyncExternalStore(timelineUiStore.subscribe, timelineUiStore.getSnapshot, timelineUiStore.getSnapshot);
 }

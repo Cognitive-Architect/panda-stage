@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { assertDesignV2StylesheetRevision } from '../helpers/css-runtime-revisions';
 
 const root = resolve(process.cwd());
 const manifest = JSON.parse(
@@ -164,6 +165,9 @@ function projection(segment: typeof manifest.semanticRelocations[number]): Expec
 }
 
 describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () => {
+  // R07-FIX (#1517) retires the BottomWorkspace-only geometry slices.
+  const retiredB10 = new Set(['G101', 'G102', 'G104', 'G108', 'G110']);
+
   it('registers exactly the 11 B10 segments covering all 12 approved Sections', () => {
     const ids = expectedB10.map(({ id }) => id);
     const actual = manifest.semanticRelocations
@@ -181,7 +185,9 @@ describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () =
 
   it('loads every B10 target exactly once in canonical production order', () => {
     const imports = importPaths();
-    const expectedImports = expectedB10.map(({ targetPath }) => entryImportPath(targetPath));
+    const expectedImports = expectedB10
+      .filter(({ id }) => !retiredB10.has(id))
+      .map(({ targetPath }) => entryImportPath(targetPath));
 
     for (const expectedImport of expectedImports) {
       expect(imports.filter((candidate) => candidate === expectedImport)).toHaveLength(1);
@@ -191,9 +197,11 @@ describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () =
 
   it('keeps all B10 targets byte-exact after Phase 3 begins', () => {
     for (const expected of expectedB10) {
+      if (retiredB10.has(expected.id)) continue;
       const actual = manifest.semanticRelocations.find(({ id }) => id === expected.id);
       expect(actual).toBeDefined();
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
+      if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
 
       expect(sha256(target)).toBe(expected.sourceSha256);
       expect(sha256(target)).toBe(actual!.sourceSha256);
@@ -212,26 +220,12 @@ describe('Issue #550 SER-03 / P2-15 Timeline Geometry stylesheet contract', () =
     expect(manifest.remainderParts.find(({ id }) => id === 'S13-R02')).toBeUndefined();
 
     const timelineStore = readFileSync(resolve(root, 'src/renderer/features/timeline/timelineUiStore.ts'), 'utf8');
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
-    const boundaryCss = readFileSync(resolve(root, 'src/renderer/styles/shell/timeline-boundary/s11-08--resize-boundary.css'), 'utf8');
-    const flexCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s13-03--final-resize-flex-422-432.css'), 'utf8');
-    const pendingCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s12-03--pending-placement-and-overlays.css'), 'utf8');
     const audioCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-04--audio-trim-447.css'), 'utf8');
     const audioPolishCss = readFileSync(resolve(root, 'src/renderer/styles/features/timeline/s14-09--audio-trim-448b.css'), 'utf8');
 
-    expect(timelineStore).toMatch(/TIMELINE_TOOLBAR_HEIGHT = 48/u);
-    expect(timelineStore).toMatch(/TIMELINE_RULER_SCROLL_HEIGHT = 112/u);
-    expect(timelineStore).toMatch(/TIMELINE_EXPANDED_MAX_HEIGHT = TIMELINE_EXPANDED_MIN_HEIGHT \* 2/u);
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
-    expect(bottomWorkspace).toContain("'--timeline-expanded-height'");
-    expect(bottomWorkspace).toContain("'--timeline-expanded-min-height'");
-    expect(bottomWorkspace).toContain("'--timeline-expanded-max-height'");
-    expect(boundaryCss).toMatch(/height: 50px;\s+min-height: 50px;\s+max-height: 50px;/u);
-    expect(boundaryCss).toMatch(/min-height: var\(--timeline-expanded-min-height, 162px\)/u);
-    expect(boundaryCss).toMatch(/max-height: var\(--timeline-expanded-max-height, 324px\)/u);
-    expect(flexCss).toMatch(/\.timeline-toolbar \{[\s\S]*?flex: 0 0 48px;/u);
-    expect(flexCss).toMatch(/\.timeline-lane \{[\s\S]*?flex: 1 1 0;/u);
-    expect(pendingCss).toMatch(/\.timeline-pending-drag-layer \{[\s\S]*?position: fixed;[\s\S]*?pointer-events: none;/u);
+    expect(timelineStore).toContain('setExpanded(');
+    expect(timelineStore).not.toContain('setHeightMax');
+    expect(timelineStore).not.toContain('TIMELINE_EXPANDED_MIN_HEIGHT');
     expect(audioCss).toContain('.timeline-audio-clip.selected');
     expect(audioPolishCss).toMatch(/\.timeline-audio-clip\.selected \{[\s\S]*?overflow: visible;/u);
     expect(audioPolishCss).toContain('touch-action: none;');

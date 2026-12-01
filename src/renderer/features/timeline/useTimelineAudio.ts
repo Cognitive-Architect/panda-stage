@@ -1,47 +1,133 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { AudioClip } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { ProductPreviewAudioTransport, type EditorAudioClipSamples } from '../../shell/productPreviewAudio';
+import {
+  isAudioWorkingSetCapacityError,
+  ProductPreviewAudioTransport,
+  type EditorAudioClipSamples,
+} from '../../shell/productPreviewAudio';
+import { planWaveformLeases } from './waveformLeasePolicy';
 
-export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefined, enabled: boolean) {
+const MAX_FAILED_WAVEFORM_KEYS = 32;
+
+/** A capacity-blocked read keeps a local degraded lease; only real failures are remembered. */
+export type TimelineWaveformRead =
+  | { status: 'ready'; samples: EditorAudioClipSamples }
+  | { status: 'capacity'; samples: null }
+  | { status: 'unavailable'; samples: null };
+
+type WaveformLease = { controller: AbortController; read?: TimelineWaveformRead };
+
+export function useTimelineAudio(shotId: string | null, clip: AudioClip | undefined, enabled: boolean,
+  visible: readonly AudioClip[] = []) {
   const transport = useRef<ProductPreviewAudioTransport | null>(null);
-  const project = editorProjectStore.getSnapshot()?.project;
-  const asset = project?.assets.find(({ id }) => clip?.assetId === id);
+  const leases = useRef(new Map<string, WaveformLease>());
+  const failures = useRef(new Set<string>());
+  const plannedKeys = useRef<string | null>(null);
+  // Bumped when a read settles so the next queued clip in the bounded window is admitted
+  // and the strip re-reads the settled lease.
+  const [admitted, admit] = useState(0);
+  const snapshot = editorProjectStore.getSnapshot();
   const instance = editorProjectStore.getProjectInstanceId();
-  const clipId = clip?.id;
-  const key = enabled && clip && asset && shotId ? JSON.stringify([
-    instance, shotId, clipId, clip.assetId, asset.sha256, clip.startMs, clip.endMs, clip.offsetMs, clip.volume,
-  ]) : null;
-  const [read, setRead] = useState<{ key: string; samples: EditorAudioClipSamples | null; error: boolean }>();
+  const candidates = enabled && snapshot && shotId
+    ? [...(clip ? [clip] : []), ...visible.filter(entry => entry.id !== clip?.id)]
+      .map(entry => ({ entry, selected: entry.id === clip?.id }))
+    : [];
+  const readKey = (entry: AudioClip) => {
+    const selected = entry.id === clip?.id;
+    const asset = snapshot?.project.assets.find(asset => asset.id === entry.assetId);
+    return JSON.stringify([instance, shotId, entry.id, entry.assetId, asset?.sha256, entry.offsetMs,
+      entry.endMs - entry.startMs, selected ? entry.startMs : null, selected ? entry.volume : null]);
+  };
+  const keys = JSON.stringify(candidates.map(candidate => readKey(candidate.entry)));
+  const candidateIds = new Set(candidates.map(candidate => candidate.entry.id));
 
   useLayoutEffect(() => {
-    if (!enabled || instance === null) return;
+    if (!enabled || instance === null || !shotId) return;
     const owner = new ProductPreviewAudioTransport();
     transport.current = owner;
     return () => {
+      for (const lease of leases.current.values()) lease.controller.abort();
+      leases.current.clear();
+      failures.current.clear();
       transport.current = null;
       owner.dispose();
     };
-  }, [enabled, instance]);
+  }, [enabled, instance, shotId]);
 
   useLayoutEffect(() => {
     const owner = transport.current;
-    const current = editorProjectStore.getSnapshot();
-    const active = current?.project.shots.find(({ id }) => id === shotId)?.audioClips.find(({ id }) => id === clipId);
-    setRead(undefined);
-    if (!owner || !current || !active || !key) return;
-    const cancellation = new AbortController();
-    void owner.readEditorClip(current, active, cancellation.signal).then((samples) => {
-      if (!cancellation.signal.aborted) setRead({ key, samples, error: !samples });
-    }, () => {
-      if (!cancellation.signal.aborted) setRead({ key, samples: null, error: true });
+    if (!owner || !snapshot) return;
+    if (plannedKeys.current !== keys) {
+      plannedKeys.current = keys;
+      // A capacity lease holds no transport consumer. Releasing the lease (viewport
+      // or selection change) may have freed working-set room, so allow one bounded
+      // re-read here. The settle -> admit() re-plan below keeps the same keys and
+      // must NOT restart it, otherwise a permanently over-budget clip would spin.
+      for (const [key, lease] of leases.current) {
+        if (lease.read?.status === 'capacity') leases.current.delete(key);
+      }
+    }
+    const inFlight: string[] = [];
+    const settled: string[] = [];
+    for (const [key, lease] of leases.current) {
+      if (lease.read) settled.push(key);
+      else inFlight.push(key);
+    }
+    const plan = planWaveformLeases({
+      candidates: candidates.map(candidate => ({ key: readKey(candidate.entry), selected: candidate.selected })),
+      inFlight,
+      settled,
+      failed: [...failures.current],
     });
-    return () => cancellation.abort();
-  }, [key, shotId, clipId]);
+    for (const key of plan.abort) {
+      // Abort releases the transport consumer even for a lease that already
+      // settled; keeping it would pin the decoded buffer outside the viewport.
+      leases.current.get(key)?.controller.abort();
+      leases.current.delete(key);
+    }
+    for (const key of plan.start) {
+      const entry = candidates.find(candidate => readKey(candidate.entry) === key)?.entry;
+      if (!entry) continue;
+      const controller = new AbortController();
+      const lease: WaveformLease = { controller };
+      leases.current.set(key, lease);
+      const settle = (read: TimelineWaveformRead) => {
+        if (controller.signal.aborted || leases.current.get(key) !== lease) return;
+        lease.read = read;
+        if (read.status === 'unavailable') {
+          failures.current.add(key);
+          if (failures.current.size > MAX_FAILED_WAVEFORM_KEYS) {
+            const oldest = failures.current.values().next().value;
+            if (oldest) failures.current.delete(oldest);
+          }
+        }
+        admit(value => value + 1);
+      };
+      const accept = (samples: EditorAudioClipSamples | null) => settle(samples
+        ? { status: 'ready', samples }
+        // Aborted reads are filtered by settle(); a resolved null here means the
+        // clip has no resolvable source, so it is a real unavailable state.
+        : { status: 'unavailable', samples: null });
+      const reject = (error: unknown) => settle(isAudioWorkingSetCapacityError(error)
+        ? { status: 'capacity', samples: null }
+        : { status: 'unavailable', samples: null });
+      void owner.readEditorClip(snapshot, entry, controller.signal, entry.id === clip?.id ? 'selected' : 'waveform')
+        .then(accept, reject);
+    }
+  }, [keys, admitted, admit, enabled, instance, shotId]);
 
-  const selected = read?.key === key ? read : undefined;
+  const waveform = (entry: AudioClip): TimelineWaveformRead | undefined => {
+    if (!enabled || !candidateIds.has(entry.id)) return undefined;
+    const key = readKey(entry);
+    return leases.current.get(key)?.read ??
+      (failures.current.has(key) ? { status: 'unavailable', samples: null } : undefined);
+  };
+  const selected = clip ? waveform(clip) : undefined;
   return {
-    samples: selected?.samples ?? null,
-    unavailable: Boolean(selected?.error || (enabled && clip && !asset)),
+    waveform,
+    samples: selected?.status === 'ready' ? selected.samples : null,
+    status: selected?.status ?? null,
+    leaseCount: leases.current.size,
   };
 }

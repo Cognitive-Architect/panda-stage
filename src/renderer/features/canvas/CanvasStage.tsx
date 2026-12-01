@@ -1,5 +1,7 @@
+import { CanvasPropertyPreviewContext } from '../properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
+import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import {
   createRef,
   useCallback,
@@ -62,7 +64,6 @@ import {
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   calculateViewportTransform,
-  collectFlaGraphicTimelineDurationMs,
   getFlaGraphicInstanceTransformOverride,
   evaluateShotAtTime,
   listShotRuntimeImageAssets,
@@ -115,7 +116,11 @@ import {
   structuredChildTransformerScales,
 } from './LayerTransformer';
 import { ParentLayerTransformer } from './ParentLayerTransformer';
-import { SelectableLayer, type SelectableLayerPinWarp, type SelectableLayerPinWarpEditing } from './SelectableLayer';
+import { CanvasObjectToolbar } from './CanvasObjectToolbar';
+import { useCanvasSelectionGeometry } from './useCanvasSelectionGeometry';
+import type { VisualLocalRect } from '../../../domain';
+import { InteractiveSelectableLayer } from './SelectableLayer';
+import { type SelectableLayerPinWarp, type SelectableLayerPinWarpEditing } from './SelectableLayer';
 import { commitPinWarpEditorSession } from './pinWarpEditSession';
 import { resolvePinWarpMesh } from '../../stage/pinWarpCanvas';
 import { StageLayerSpace } from '../../stage/StageLayerSpace';
@@ -178,6 +183,7 @@ import {
   isFlaGraphicGestureEventOwner,
   isFlaGraphicNodeEnterable,
   recordFlaGraphicEditDraft,
+  resolveFlaGraphicEditActive,
   recoverFlaGraphicEditScope,
   revalidateFlaGraphicNodePathWithParentFallback,
   resolveFlaGraphicExitScopeTransition,
@@ -187,6 +193,7 @@ import {
   resolveFlaGraphicEditTarget,
   type FlaGraphicEditGestureSession,
 } from './flaGraphicEditScope';
+import { resolveFlaGraphicInternalTimelineContext } from './flaGraphicInternalTimelineScope';
 import {
   resolveFlaShapeTweenHintDraftPair,
   withFlaShapeTweenHintDraftPick,
@@ -357,6 +364,11 @@ function isCurrentCanvasAssetReady(
 }
 
 export interface CanvasStageProps {
+  objectToolbarSuspended?: boolean;
+  /** Suspend only Rig/deformation tools when their workbench surfaces are hidden. */
+  rigToolsSuspended?: boolean;
+  playbackActive?: boolean;
+  autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   dialogueSilence?: DialogueSilence;
@@ -366,6 +378,10 @@ export interface CanvasStageProps {
 }
 
 export function CanvasStage({
+  objectToolbarSuspended = false,
+  rigToolsSuspended = false,
+  playbackActive = false,
+  autoCameraEnabled = false,
   curveDraft,
   curveMotionDraft,
   dialogueSilence,
@@ -395,6 +411,7 @@ export function CanvasStage({
   const positionAuthoringSnapshot = usePositionAuthoringSession();
   const positionAuthoringSession =
     positionAuthoringSessionStore.getActiveSessionHandle();
+  const [fixedControls, setFixedControls] = useState<readonly VisualLocalRect[]>([]);
   const [toolbarTransform, setToolbarTransform] =
     useState<ViewportTransform>(() =>
       calculateViewportTransform({ width: 0, height: 0 }, 'fit'),
@@ -461,7 +478,7 @@ export function CanvasStage({
   useEffect(() => {
     if (!assemblingArm) return;
     function onKey(event: KeyboardEvent): void {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented || hasVisibleModal()) return;
       event.preventDefault();
       event.stopPropagation();
       setAssembly?.(undefined);
@@ -471,19 +488,21 @@ export function CanvasStage({
   }, [assemblingArm, setAssembly]);
 
   const effectsPreview = useContext(LayerEffectPreviewContext);
-  const activeEffects = !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
+  const activeEffects = !playbackActive && !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
     effectsPreview?.revision === snapshot?.revision && effectsPreview?.shotId === currentShotId &&
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
-  const activeCurveMotion = !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
+  const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
   const depthPreview = useDepthPreview();
+  const propertyPreview = useContext(CanvasPropertyPreviewContext);
   const layoutPreview = useLayoutPreview();
   const scenePreview = useScenePreview();
   const layerNodeRefs = useRef(
@@ -517,18 +536,21 @@ export function CanvasStage({
     readonly shotId: string;
     readonly layerId: string;
   } | null>(null);
-  const activeCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
+  const validCameraCurveDraft = resolveActiveShotCameraCurveDraft(cameraCurveDraft, {
     projectInstanceId,
     revision: snapshot?.revision,
     shotId: currentShotId,
     blocked: Boolean(armAssembly),
   });
+  // Playback keeps the draft alive but keeps it out of the frame: stopping
+  // restores it when it is still valid for the current project revision.
+  const activeCameraCurveDraft = playbackActive ? null : validCameraCurveDraft;
   useLayoutEffect(() => {
-    if (cameraCurveDraft && !activeCameraCurveDraft) {
+    if (cameraCurveDraft && !validCameraCurveDraft) {
       setCameraCurveDraft((current) => (current === cameraCurveDraft ? null : current));
     }
-  }, [activeCameraCurveDraft, cameraCurveDraft]);
-  const activeDepthPreview = !armAssembly && depthPreview &&
+  }, [validCameraCurveDraft, cameraCurveDraft]);
+  const activeDepthPreview = !playbackActive && !armAssembly && depthPreview &&
     depthPreview.projectInstanceId === projectInstanceId &&
     depthPreview.projectId === snapshot?.project.id &&
     depthPreview.projectRoot === snapshot?.projectRoot &&
@@ -538,7 +560,11 @@ export function CanvasStage({
     depthPreview.timeMs === timelineUi.currentTimeMs
     ? depthPreview
     : null;
-  const activeLayoutPreview = !armAssembly && layoutPreview &&
+  const activePropertyPreview = !playbackActive && !armAssembly && propertyPreview &&
+    propertyPreview.instance === projectInstanceId && propertyPreview.revision === snapshot?.revision &&
+    propertyPreview.shotId === currentShotId && propertyPreview.layerId === selectedLayerId &&
+    propertyPreview.timeMs === timelineUi.currentTimeMs ? propertyPreview.project : null;
+  const activeLayoutPreview = !playbackActive && !armAssembly && layoutPreview &&
     layoutPreview.projectInstanceId === projectInstanceId &&
     layoutPreview.projectId === snapshot?.project.id &&
     layoutPreview.projectRoot === snapshot?.projectRoot &&
@@ -547,7 +573,7 @@ export function CanvasStage({
     layoutPreview.timeMs === timelineUi.currentTimeMs
     ? layoutPreview
     : null;
-  const activeScenePreview = !armAssembly && scenePreview &&
+  const activeScenePreview = !playbackActive && !armAssembly && scenePreview &&
     scenePreview.projectInstanceId === projectInstanceId &&
     scenePreview.projectId === snapshot?.project.id &&
     scenePreview.projectRoot === snapshot?.projectRoot &&
@@ -555,6 +581,7 @@ export function CanvasStage({
     ? scenePreview
     : null;
   const activeCharacterBonePreview =
+    !playbackActive &&
     !armAssembly &&
     characterBonePreview &&
     projectInstanceId !== null &&
@@ -575,30 +602,40 @@ export function CanvasStage({
   const effectiveCameraProject =
     activeCameraCurveDraft?.project ??
     activeDepthPreview?.previewProject ??
+    activePropertyPreview ??
     activeLayoutPreview?.previewProject ??
     snapshot?.project ??
     null;
   const effectiveCameraShot =
     effectiveCameraProject?.shots.find(({ id }) => id === currentShotId) ?? shot;
-  const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? timelineUi.currentTimeMs;
+  const propertyCameraTime = activePropertyPreview && propertyPreview?.layerId === null ? propertyPreview.previewTimeMs : undefined;
+  const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
-  const cameraTool = !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
+  const cameraTool = !playbackActive && !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
   const shotCameraPlan = useMemo(
-    () => effectiveCameraProject && effectiveCameraShot &&
+    () => !playbackActive && effectiveCameraProject && effectiveCameraShot &&
       (effectiveCameraShot.camera?.mode === 'manual' || effectiveCameraShot.camera?.mode === 'hybrid')
       ? prepareShotCamera(effectiveCameraProject, effectiveCameraShot, 'speaker-focus')
       : null,
-    [effectiveCameraProject, effectiveCameraShot],
+    [effectiveCameraProject, effectiveCameraShot, playbackActive],
   );
-  const displayCamera = showCameraView && !armAssembly && shotCameraPlan
-    ? shotCameraPlan(effectiveCameraTimeMs)
-    : undefined;
+  // In-place playback evaluates the same formal plan as the standalone preview:
+  // every shot mode, the project camera default, and the formal project only.
+  const playbackCameraPlan = useMemo(
+    () => playbackActive && snapshot?.project && shot
+      ? prepareShotCamera(snapshot.project, shot, autoCameraEnabled ? 'speaker-focus' : 'static')
+      : null,
+    [autoCameraEnabled, playbackActive, shot, snapshot?.project],
+  );
+  const displayCamera = armAssembly ? undefined : playbackActive
+    ? playbackCameraPlan?.(timelineUi.currentTimeMs)
+    : showCameraView ? shotCameraPlan?.(effectiveCameraTimeMs) : undefined;
   const cameraViewActive = Boolean(displayCamera);
   const [parentPick, setParentPick] = useState<{ shotId: string; childId: string; instance: number | null } | null>(null);
   const pickingParent = !cameraTool && !cameraViewActive && !armAssembly &&
     parentPick?.shotId === shot?.id && parentPick?.instance === projectInstanceId &&
     parentPick?.childId === selectedLayerId ? parentPick : null;
-  const activeCurveDraft = !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
+  const activeCurveDraft = !playbackActive && !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
   const effectivePreviewTimeMs = activeScenePreview
@@ -613,6 +650,7 @@ export function CanvasStage({
     activeCharacterBonePreview ??
     activeCameraCurveDraft?.project ??
     activeCurveDraft?.project ??
+    activePropertyPreview ??
     snapshot?.project ??
     null;
   const effectivePreviewShot = activeScenePreview
@@ -638,6 +676,8 @@ export function CanvasStage({
     timelineUi.flaGraphicInternalContext?.layerId;
   const flaGraphicInternalContextAnimationId =
     timelineUi.flaGraphicInternalContext?.animationId;
+  const flaGraphicInternalSessionKey =
+    timelineUi.flaGraphicInternalContext?.sessionKey;
   const flaGraphicInternalExposureOrdinal =
     timelineUi.flaGraphicInternalContext?.exposureFrameOrdinal;
   const flaGraphicExposureSelection = useMemo(
@@ -651,6 +691,7 @@ export function CanvasStage({
     [
       flaGraphicInternalContextLayerId,
       flaGraphicInternalContextAnimationId,
+      flaGraphicInternalSessionKey,
       flaGraphicInternalExposureOrdinal,
       selectedLayerId,
     ],
@@ -697,23 +738,34 @@ export function CanvasStage({
    */
   const flaGraphicEditScope = useMemo(() => {
     if (!storedFlaGraphicEditScope) return null;
-    if (validFlaGraphicTargetKeys.has(storedFlaGraphicEditScope.targetKey)) {
-      return storedFlaGraphicEditScope;
-    }
-    return recoverFlaGraphicEditScope({
+    // Exposure changes can invalidate a nested path without changing targetKey.
+    // Normalize before any consumer effect can publish a null timeline context.
+    const recoveredScope = recoverFlaGraphicEditScope({
       scope: storedFlaGraphicEditScope,
       target: selectedFlaGraphicTarget,
       validTargetKeys: validFlaGraphicTargetKeys,
     }).scope;
+    // Recovery returns a fresh value for a continuing session. Keep the stored
+    // reference when unchanged so reconciliation does not republish it forever.
+    return recoveredScope &&
+      recoveredScope.targetKey === storedFlaGraphicEditScope.targetKey &&
+      recoveredScope.frameOrdinal === storedFlaGraphicEditScope.frameOrdinal &&
+      flaGraphicNodePathKey(recoveredScope.path) ===
+        flaGraphicNodePathKey(storedFlaGraphicEditScope.path)
+      ? storedFlaGraphicEditScope
+      : recoveredScope;
   }, [
     selectedFlaGraphicTarget,
     storedFlaGraphicEditScope,
     validFlaGraphicTargetKeys,
   ]);
-  const flaGraphicEditActive = Boolean(
-    !cameraViewActive && !cameraTool && selectedFlaGraphicTarget &&
-      flaGraphicEditScope?.targetKey === selectedFlaGraphicTarget.key,
-  );
+  const flaGraphicEditActive = resolveFlaGraphicEditActive({
+    cameraViewActive,
+    cameraTool,
+    playbackActive,
+    targetKey: selectedFlaGraphicTarget?.key ?? null,
+    scopeTargetKey: flaGraphicEditScope?.targetKey,
+  });
   const flaGraphicEditMode = flaGraphicEditActive
     ? flaGraphicEditScope?.editMode ?? 'instance'
     : 'instance';
@@ -1223,31 +1275,26 @@ export function CanvasStage({
     [],
   );
   useEffect(() => {
-    if (flaGraphicEditActive && flaGraphicEditMode === 'definition' && selectedFlaGraphicTarget) {
-      const existingContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
-      const defaultAuthoringActive =
-        existingContext &&
-        existingContext.animationId === selectedFlaGraphicTarget.animation.id
-          ? existingContext.timelineAuthoringActive
-          : collectFlaGraphicTimelineDurationMs(
-              selectedFlaGraphicTarget.animation.structure?.timeline,
-              selectedFlaGraphicTarget.animation.structure,
-            ) > 0;
-      timelineUiStore.setFlaGraphicInternalContext({
-        layerId: selectedFlaGraphicTarget.layerId,
-        animationId: selectedFlaGraphicTarget.animation.id,
-        frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
-        exposureFrameOrdinal: selectedFlaGraphicTarget.exposureFrameOrdinal,
+    // Playback only suspends the interactive internal-timeline view: the
+    // resolved context keeps its internal time / authoring state while the
+    // formal shot evaluation owns the frame, and resumes on pause when the
+    // target is still the same valid Graphic definition scope.
+    timelineUiStore.setFlaGraphicInternalContext(
+      resolveFlaGraphicInternalTimelineContext({
+        target: selectedFlaGraphicTarget,
+        scope: flaGraphicEditScope,
+        cameraViewActive,
+        cameraTool,
+        playbackActive,
         selectedNodePath: selectedFlaGraphicNodePath,
-        fps: Math.max(1, selectedFlaGraphicTarget.animation.source.sourceFps || 24),
-        timelineAuthoringActive: defaultAuthoringActive,
-      });
-      return;
-    }
-    timelineUiStore.setFlaGraphicInternalContext(null);
+        existingContext: timelineUiStore.getSnapshot().flaGraphicInternalContext,
+      }),
+    );
   }, [
-    flaGraphicEditActive,
-    flaGraphicEditMode,
+    cameraTool,
+    cameraViewActive,
+    flaGraphicEditScope,
+    playbackActive,
     selectedFlaGraphicNodePath,
     selectedFlaGraphicTarget,
   ]);
@@ -1453,7 +1500,7 @@ export function CanvasStage({
     flaShapeTweenHintEditActive,
   ]);
   const activeOpacityPreview =
-    !cameraViewActive && opacityPreview &&
+    !playbackActive && !armAssembly && opacityPreview &&
     snapshot &&
     shot &&
     opacityPreview.projectInstanceId ===
@@ -1679,7 +1726,7 @@ export function CanvasStage({
             readyResourceKeys: imageState.readyResourceKeys,
             missingAssetIds: imageState.missing,
             shot: effectivePreviewShot,
-            positionDraft: !cameraViewActive && positionAuthoringSnapshot
+            positionDraft: !playbackActive && !cameraViewActive && positionAuthoringSnapshot
               ? {
                   layerId: positionAuthoringSnapshot.layerId,
                   position: positionAuthoringSnapshot.draft,
@@ -1698,6 +1745,7 @@ export function CanvasStage({
       imageState.missing,
       imageState.readyResourceKeys,
       imageState.sourceKeys,
+      playbackActive,
       previousTemporalVisuals,
       positionAuthoringSnapshot,
       shot,
@@ -1809,14 +1857,17 @@ export function CanvasStage({
     stageLayer: NonNullable<typeof stageModel>['layers'][number],
   ): boolean => {
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    if (cameraTool || pickingParent || stageLayer.evaluated.parentSpaceUnavailable) return false;
-    if (stageLayer.layer.source.kind !== 'animation' && !isSupportedLayerMotionLayer(snapshot?.project, shot, stageLayer.layer)) {
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || cameraTool || pickingParent || stageLayer.evaluated.parentSpaceUnavailable) return false;
+    const current = editorProjectStore.getSnapshot();
+    if (!snapshot || !shot || !current || current.revision !== snapshot.revision ||
+      editorProjectStore.getProjectInstanceId() !== projectInstanceId || shotStore.getCurrentShotId() !== shot.id ||
+      selectionStore.getSelectedLayerId() !== stageLayer.layer.id) return false;
+    if (stageLayer.layer.source.kind !== 'animation' && !isSupportedLayerMotionLayer(snapshot.project, shot, stageLayer.layer)) {
       return currentTimeMs === 0 && (!cameraViewActive ||
         (timelineUi.currentTimeMs === currentTimeMs && directEditingEnabledForStageLayer(stageLayer)));
     }
-    const current = editorProjectStore.getSnapshot();
-    const currentShot = current?.project.shots.find(
-      (candidate) => candidate.id === shot?.id,
+    const currentShot = current.project.shots.find(
+      (candidate) => candidate.id === shot.id,
     );
     const currentLayer = currentShot?.layers.find(
       (candidate) => candidate.id === stageLayer.layer.id,
@@ -1828,17 +1879,8 @@ export function CanvasStage({
       : undefined;
     const currentFrameAssetId = stageLayer.visual.parts[0]?.assetId;
     return Boolean(
-      snapshot &&
-        shot &&
-        current &&
-        currentLayer &&
+      currentLayer &&
         !currentLayer.locked &&
-        editorProjectStore.getProjectInstanceId() === projectInstanceId &&
-        current.project.id === snapshot.project.id &&
-        current.projectRoot === snapshot.projectRoot &&
-        current.revision === snapshot.revision &&
-        shotStore.getCurrentShotId() === shot.id &&
-        selectionStore.getSelectedLayerId() === stageLayer.layer.id &&
         (isSupportedLayerMotionLayer(current.project, currentShot, currentLayer)
           ? isLayerMotionTransformEditableAtTime(
               current.project,
@@ -1861,7 +1903,7 @@ export function CanvasStage({
   const directEditingEnabledForStageLayer = (
     stageLayer: NonNullable<typeof stageModel>['layers'][number],
   ): boolean => {
-    if (stageLayer.evaluated.parentSpaceUnavailable) return false;
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || stageLayer.evaluated.parentSpaceUnavailable) return false;
     if (stageLayer.layer.source.kind !== 'animation' && !isSupportedLayerMotionLayer(snapshot?.project, shot, stageLayer.layer)) {
       if (!cameraViewActive) return directEditingEnabled;
       return timelineUi.currentTimeMs === 0 && !stageLayer.layer.locked &&
@@ -2039,7 +2081,7 @@ export function CanvasStage({
     !flaGraphicEditActive && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
   const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
   const motionCanvasForLayer = (motionLayer: Layer, view: CharacterView | null): CharacterMotionCanvas | undefined => {
-    if (!snapshot || !shot || !view?.nodes.some(isCharacterNodeMotionEditable) || positionAuthoringSession) {
+    if (playbackActive || activeScenePreview || activeLayoutPreview || selectedBoneId || !snapshot || !shot || !view?.nodes.some(isCharacterNodeMotionEditable) || positionAuthoringSession) {
       return undefined;
     }
     const selectedOnLayer = selectedLayerId === motionLayer.id;
@@ -2224,10 +2266,32 @@ export function CanvasStage({
       ? isStageLayerVisualReady(selectedStageLayer)
       : false,
   });
-  const transformerVisible = !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  // The generic Transformer sits above content. Its edge/corner anchors would
+  // otherwise cover the bitmap's six Pin Warp handles at those same positions.
+  const pinWarpToolActive = Boolean(pinWarpEditActive && !playbackActive && !rigToolsSuspended &&
+    selectedStageLayer?.layer.source.kind === 'asset' && selectedStageLayer.render.visible &&
+    !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer) &&
+    imageForStageLayer(selectedStageLayer) &&
+    resolvePinWarpMesh(selectedStageLayer.evaluated, selectedStageLayer.visual, { isBackground: false }) &&
+    selectedStageLayer.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
+    !displayCamera && !cameraTool && !pickingParent && !armAssembly && !selectedBoneId &&
+    !activeCurveMotion && !activeEffects && !activeDepthPreview && !activeCameraCurveDraft && !activeCurveDraft &&
+    !positionAuthoringSession && !flaGraphicEditActive &&
+    !activeScenePreview && !activeLayoutPreview);
+  const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  const selectionGeometryTarget = !pinWarpToolActive && !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
+    !playbackActive && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
+    !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
+    !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
+    ? selectedStageLayer.layer.id : null;
+  const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, pinWarpToolActive, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
+  const selectionGeometry = useCanvasSelectionGeometry(selectionGeometryTarget,
+    selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
   // #1490: direct Bone posing is an editor-only overlay; it never enters the
   // Stage render model, Preview/Export, effects caches or the output path.
   const characterBonePoseVisible = Boolean(
+    !playbackActive &&
+    !rigToolsSuspended &&
     snapshot &&
       shot &&
       selectedLayerId &&
@@ -2327,6 +2391,7 @@ export function CanvasStage({
             : null
         }
         mode={viewport.mode}
+        navigation={viewport.navigation}
         onAssetDrop={(payload, point) => {
           if (
             payload.type !== 'animation' &&
@@ -2362,7 +2427,16 @@ export function CanvasStage({
         }
         onTransform={setToolbarTransform}
         onViewportChromePointerDown={() => { if (!armAssembly) selectionStore.clear(); }}
-        viewportOverlay={empty ? <CanvasEmptyState /> : null}
+        viewportOverlay={empty ? <CanvasEmptyState /> : selectionGeometry && !selectionGeometry.manipulating ? (
+          <>
+            <div hidden data-testid="canvas-selection-geometry" data-layer-id={selectionGeometry.target}
+              data-bounds={JSON.stringify(selectionGeometry.bounds)} data-rotation-handle={JSON.stringify(selectionGeometry.rotationHandle)} />
+            {!objectToolbarSuspended && snapshot && shot && selectedStageLayer && !dropPreview &&
+              <CanvasObjectToolbar key={JSON.stringify([projectInstanceId, shot.id, selectionGeometry.target])}
+                geometry={selectionGeometry} viewport={toolbarTransform.container} fixedControls={fixedControls} snapshot={snapshot}
+                instanceId={projectInstanceId} shot={shot} layer={selectedStageLayer.layer} currentTimeMs={timelineUi.currentTimeMs} />}
+          </>
+        ) : null}
         viewportChrome={(
           <>
             {activeScenePreview ? (
@@ -2403,6 +2477,7 @@ export function CanvasStage({
                 timeMs={timelineUi.currentTimeMs}
                 throughCamera={showCameraView}
                 cameraTool={cameraTool}
+                readOnly={playbackActive}
                 onCurveDraft={setCameraCurveDraft}
                 onViewChange={(enabled) => { setCameraToolShotId(null); setShowCameraView(enabled); }}
                 onToolChange={(enabled) => {
@@ -2420,7 +2495,7 @@ export function CanvasStage({
                   ),
               )}
               flaGraphicEditActive={flaGraphicEditActive}
-              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget)}
+              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget) && !playbackActive}
               flaGraphicEditMode={flaGraphicEditMode}
               readOnlySelected={Boolean(
                 flaGraphicEditActive &&
@@ -2432,6 +2507,8 @@ export function CanvasStage({
                       !selectedStructuredAuthoringState?.canEditTransform)),
               )}
               mode={viewport.mode}
+              onViewModeChange={canvasViewportStore.setMode}
+              navigationCustomized={viewport.navigation.zoom !== 1 || viewport.navigation.pan.x !== 0 || viewport.navigation.pan.y !== 0}
               onEnterSelected={enterSelectedFlaGraphicNode}
               onFlaGraphicEditKeyDownCapture={handleFlaGraphicEditKeyDownCapture}
               onReturn={exitOrPopFlaGraphicScope}
@@ -2440,6 +2517,7 @@ export function CanvasStage({
               point={viewport.lastStagePoint}
               showStatus={showToolbar}
               transform={toolbarTransform}
+              onControlBoundsChange={setFixedControls}
             />
           ) : null}
           </>
@@ -2554,7 +2632,7 @@ export function CanvasStage({
             >
               <Stage
                 height={PROJECT_HEIGHT}
-                listening
+                listening={!playbackActive}
                 width={PROJECT_WIDTH}
               >
                 <KonvaLayer listening ref={configureEditorLayer}>
@@ -2603,15 +2681,10 @@ export function CanvasStage({
                               }
                             : null;
                         const pinWarpEditing: SelectableLayerPinWarpEditing | null =
-                          pinWarp && selectedLayerId === layer.id &&
-                          !displayCamera && !cameraTool && !pickingParent &&
+                          pinWarp && pinWarpToolActive && selectedLayerId === layer.id &&
                           shot && pinWarpEditingTimeMs !== null
                             ? {
-                                enabled:
-                                  !layer.locked &&
-                                  !activeScenePreview &&
-                                  !render.isBackground &&
-                                  !armAssembly,
+                                enabled: true,
                                 pinRadius: Math.max(
                                   6,
                                   Math.min(
@@ -2625,6 +2698,7 @@ export function CanvasStage({
                                   ),
                                 ),
                                 shotId: shot.id,
+                                projectInstanceId,
                                 timeMs: pinWarpEditingTimeMs,
                                 // One owned gesture = at most one write: the
                                 // session descriptor captured at drag start must
@@ -2702,13 +2776,15 @@ export function CanvasStage({
                             : undefined;
                         const content = (
                           <StageLayerSpace key={render.id} space={stageLayer.evaluated.parentSpace} projection={displayCamera ? projection : undefined}>
-                          <SelectableLayer
+                          <InteractiveSelectableLayer
                             characterMotion={displayCamera || cameraTool || pickingParent ? undefined : motionCanvasForLayer(layer, characterView)}
                             characterView={characterView}
+                            transformerVisible={selectedLayerId === layer.id && layerTransformerVisible && transformerVisible && !cameraTool && !pickingParent}
+                            gestureContext={gestureContext}
+                            viewportScale={transform.scale}
                             selectedCharacterNodeId={selectedLayerId === layer.id ? selectedCharacterNodeId : null}
-                            directEditingEnabled={!armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
+                            directEditingEnabled={!(pinWarpToolActive && selectedLayerId === layer.id) && !armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
                             inheritedSpace={Boolean(stageLayer.evaluated.parentSpace)}
-                            projected={cameraViewActive}
                             image={image}
                             images={currentReadyImages}
                             imagesByResourceKey={imageState.imagesByResourceKey}
@@ -2939,7 +3015,7 @@ export function CanvasStage({
                                  : render
                              }
                             positionAuthoringSession={
-                               !displayCamera && !cameraTool && !stageLayer.evaluated.parentSpace &&
+                               !playbackActive && !displayCamera && !cameraTool && !stageLayer.evaluated.parentSpace &&
                                positionAuthoringSnapshot?.layerId === layer.id &&
                                selectedLayerId === layer.id
                                  ? positionAuthoringSession
@@ -3005,6 +3081,7 @@ export function CanvasStage({
                           nodeRef={getLayerNodeRef(selectedStageLayer.layer.id)}
                           render={selectedStageLayer.render}
                           rootScale={selectedStageLayer.evaluated}
+                          viewportScale={transform.scale}
                           bounds={selectedStageLayer.visual.combinedLocalBounds}
                           onCommit={(patch) => {
                             if (!canCommitCanvasEdit(selectedStageLayer)) return;
@@ -3042,6 +3119,7 @@ export function CanvasStage({
                       scaleY={structuredTransformerVisible
                         ? selectedStructuredNodeScales?.scaleY
                         : Math.abs(selectedStageLayer.render.scaleY)}
+                      viewportScale={transform.scale}
                       selected
                     />
                   ) : null}
@@ -3083,7 +3161,7 @@ export function CanvasStage({
                   onStatus={setInteractionStatus}
                 />
               ) : null}
-              {snapshot && shot && selectedLayerId && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
+              {snapshot && shot && selectedLayerId && !playbackActive && !rigToolsSuspended && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
                 key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, armChainId, timelineUi.currentTimeMs, snapshot.revision])}
                 snapshot={snapshot}
                 chainId={armChainId}

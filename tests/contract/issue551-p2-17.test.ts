@@ -1,3 +1,4 @@
+import { assertDesignV2StylesheetRevision } from '../helpers/css-runtime-revisions';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -196,6 +197,9 @@ function project(relocation: Relocation) {
 }
 
 describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
+  // R07-FIX (#1519) retires the Cloud Touch landscape inspector-handle slice.
+  const retiredP217 = new Set(['G055']);
+
   it('registers the ten approved host segments and all twelve unique Sections', () => {
     const ids = expectedP217.map(({ id }) => id);
     const actual = manifest.semanticRelocations
@@ -217,7 +221,9 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
 
   it('loads each host target exactly once at canonical source order', () => {
     const imports = importPaths();
-    const expectedImports = expectedP217.map(({ targetPath }) => entryImportPath(targetPath));
+    const expectedImports = expectedP217
+      .filter(({ id }) => !retiredP217.has(id))
+      .map(({ targetPath }) => entryImportPath(targetPath));
 
     for (const expectedImport of expectedImports) {
       expect(imports.filter((candidate) => candidate === expectedImport)).toHaveLength(1);
@@ -231,7 +237,9 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
 
   it('keeps host targets byte-exact after Phase 3 begins', () => {
     for (const expected of expectedP217) {
+      if (retiredP217.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
+      if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);
       expect(Buffer.byteLength(target, 'utf8')).toBe(
         expected.sourceEndByteExclusive - expected.sourceStartByte,
@@ -252,20 +260,16 @@ describe('Issue #551 P2-17 right Workspace/Inspector Host contract', () => {
       resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
       'utf8',
     );
-    const inspectorHandle = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css'),
+    const inspectorHost = readFileSync(
+      resolve(root, 'src/renderer/styles/shell/layout/s06-12--adaptive-shell.css'),
       'utf8',
     );
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
+    const imports = importPaths();
 
     expect(rightWorkspace).toContain('.right-workspace');
-    expect(inspectorHandle).toContain('.inspector-rail-handle');
-    expect(inspectorHandle).toContain('min-height: 132px;');
-    expect(inspectorHandle).toContain('max-height: 168px;');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_BUTTON_MIN_HEIGHT = 72');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_GAP = 8');
-    expect(bottomWorkspace).toContain('[data-testid="inspector-rail-handle"]');
-    expect(bottomWorkspace).toContain('readLiveTimelineHeightBounds');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
+    expect(inspectorHost).toContain('.inspector-rail-handle');
+    expect(imports).not.toContain(
+      entryImportPath('src/renderer/styles/shell/right-workspace/s06-13--legacy-landscape-inspector-handle.css'),
+    );
   });
 });

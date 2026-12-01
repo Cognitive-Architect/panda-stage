@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { Project } from '../../../domain';
 import type {
   FlaCharacterCreateErrorCode,
   FlaCharacterCreateOutcome,
@@ -370,6 +371,125 @@ export function matchesPendingFlaCharacterCreateOutcome(
     result.savedRevision === credential.baseRevision + 1 &&
     result.identity.planId === credential.planId &&
     result.identity.poseIdentity === credential.poseIdentity;
+}
+
+export type FlaCharacterCommittedArtifacts = 'complete' | 'partial' | 'absent';
+
+/**
+ * Verifies a COMMITTED result against the Project that is currently persisted.
+ * This mirrors the Main journal's artifact check: a subsequent legal save may
+ * make the whole Project differ from the commit snapshot (identity-only reply),
+ * but the created Character, its default VoiceProfile, its image Assets and
+ * Part links must still match before the pending credential may be cleared.
+ * Missing or modified artifacts are reported as `partial`/`absent`; the caller
+ * must keep the credential and the existing safe handling instead of creating,
+ * rolling back or overwriting the user's Project.
+ */
+export function verifyCommittedFlaCharacterArtifacts(
+  result: FlaCharacterCreateOutcome,
+  project: Project,
+): FlaCharacterCommittedArtifacts {
+  const character = project.characters.find(
+    candidate => candidate.id === result.characterId,
+  );
+  const voice = project.voiceProfiles.find(
+    candidate => candidate.id === result.voiceProfileId,
+  );
+  const expectedAssetIds = new Set(result.assets.map(entry => entry.assetId));
+  const hasAnyExpectedAsset = project.assets.some(asset =>
+    expectedAssetIds.has(asset.id),
+  );
+  if (!character && !voice && !hasAnyExpectedAsset) return 'absent';
+  if (
+    !character ||
+    character.mode !== 'adaptive-parts' ||
+    character.defaultVoiceProfileId !== result.voiceProfileId
+  ) {
+    return 'partial';
+  }
+  if (!voice || voice.characterId !== result.characterId) return 'partial';
+  for (const entry of result.assets) {
+    const asset = project.assets.find(candidate => candidate.id === entry.assetId);
+    if (
+      !asset ||
+      asset.kind !== 'image' ||
+      asset.relativePath !== entry.relativePath ||
+      asset.sha256 !== entry.sha256
+    ) {
+      return 'partial';
+    }
+    if (
+      !character.parts.some(
+        part => part.partId === entry.partId && part.assetId === entry.assetId,
+      )
+    ) {
+      return 'partial';
+    }
+  }
+  return 'complete';
+}
+
+export type FlaCharacterOpenProjectSettlement =
+  | { kind: 'settled' }
+  | {
+      kind: 'keep';
+      reason:
+        | 'current-identity'
+        | 'saved-missing'
+        | 'saved-identity'
+        | 'saved-artifacts'
+        | 'current-artifacts';
+    };
+
+export interface FlaCharacterOpenProjectSettlementInput {
+  credential: PendingFlaCharacterCreateCredential;
+  committedOutcome: FlaCharacterCreateOutcome;
+  saved: { projectRoot: string; project: Project } | null;
+  current: { projectRoot: string; project: Project } | null;
+  currentInstanceId: number | null;
+}
+
+/**
+ * Decides whether an already-open Project can settle a COMMITTED receipt.
+ *
+ * Only the last acknowledged saved baseline can prove that Main's result is
+ * persistent. The current in-memory Project may contain unsaved edits, so it
+ * is checked only to keep the identity coherent and to avoid clearing a
+ * credential while the user's related edit is still unsaved. A matching saved
+ * baseline with unrelated unsaved edits settles and leaves those edits alone.
+ */
+export function decideCommittedSettlementForOpenProject(
+  input: FlaCharacterOpenProjectSettlementInput,
+): FlaCharacterOpenProjectSettlement {
+  const { credential, committedOutcome, saved, current, currentInstanceId } = input;
+  if (
+    !current ||
+    currentInstanceId === null ||
+    current.projectRoot !== credential.projectRoot ||
+    current.project.id !== credential.projectId
+  ) {
+    return { kind: 'keep', reason: 'current-identity' };
+  }
+  if (!saved) return { kind: 'keep', reason: 'saved-missing' };
+  if (
+    saved.projectRoot !== credential.projectRoot ||
+    saved.project.id !== credential.projectId
+  ) {
+    return { kind: 'keep', reason: 'saved-identity' };
+  }
+  if (
+    verifyCommittedFlaCharacterArtifacts(committedOutcome, saved.project) !==
+    'complete'
+  ) {
+    return { kind: 'keep', reason: 'saved-artifacts' };
+  }
+  if (
+    verifyCommittedFlaCharacterArtifacts(committedOutcome, current.project) !==
+    'complete'
+  ) {
+    return { kind: 'keep', reason: 'current-artifacts' };
+  }
+  return { kind: 'settled' };
 }
 
 export async function queryPendingFlaCharacterCreateStatus(

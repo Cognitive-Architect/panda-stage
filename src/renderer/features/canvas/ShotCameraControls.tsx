@@ -1,3 +1,7 @@
+import { snapBezierHandleY } from '../timeline/curveHandleSnapping';
+import { selectCameraTimelineTarget } from '../timeline/cameraTimelineSelection';
+import { NumericField } from '../../ui/NumericField';
+import './embeddedCameraControls.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { Camera } from 'lucide-react';
 import {
@@ -104,13 +108,15 @@ function defaultAmplitudeForPreset(preset: CameraMotionPresetId): number {
   }
 }
 
-export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft }: {
+export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, cameraTool, onToolChange, onCurveDraft, embedded = false, readOnly = false }: {
   shot: Shot;
   timeMs: number;
-  throughCamera: boolean;
-  onViewChange: (enabled: boolean) => void;
-  cameraTool: boolean;
-  onToolChange: (enabled: boolean) => void;
+  throughCamera?: boolean;
+  onViewChange?: (enabled: boolean) => void;
+  cameraTool?: boolean;
+  onToolChange?: (enabled: boolean) => void;
+  embedded?: boolean;
+  readOnly?: boolean;
   onCurveDraft?: (draft: ShotCameraCurveDraft | null) => void;
 }): React.JSX.Element {
   const [error, setError] = useState('');
@@ -134,7 +140,6 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   const curveSvgRef = useRef<SVGSVGElement>(null);
   const curveDragRef = useRef<CurveDragState | null>(null);
-  const canceledCurveFieldRef = useRef<('x1' | 'y1' | 'x2' | 'y2') | null>(null);
 
   const time = resolveTimelineFrameTime(timeMs, shot.durationMs);
   const mode = shot.camera?.mode;
@@ -161,7 +166,9 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
       ? 'custom'
       : (key?.interpolationToNext ?? 'linear');
 
-  const selectedOverride = resolveSelectedCameraOverride(shot, selectedOverrideId, time);
+  const selectedOverride = embedded && !selectedOverrideId ? undefined : resolveSelectedCameraOverride(shot, selectedOverrideId, time);
+  const overrideChoice = selectedOverride?.id ?? '';
+  const keyChoice = embedded && selectedOverrideId ? '' : key?.timeMs ?? '';
   const newOverrideBounds = mode === 'hybrid' ? resolveNewOverrideBounds(shot, time, overrides) : null;
   const targetableLayers = shot.layers.filter((layer) => layer.cameraSpace !== 'screen');
 
@@ -181,6 +188,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
       setDragHandles(undefined);
     }
   }, [onCurveDraft, time]);
+
+  // Playback owns the canvas frame: an already-started curve gesture must not
+  // keep drafting against a moving playhead or commit on release.
+  useEffect(() => {
+    if (!readOnly) return;
+    const active = curveDragRef.current;
+    curveDragRef.current = null;
+    if (active && curveSvgRef.current?.hasPointerCapture(active.pointer)) {
+      curveSvgRef.current.releasePointerCapture(active.pointer);
+    }
+    onCurveDraft?.(null);
+    setDragHandles(undefined);
+  }, [onCurveDraft, readOnly]);
 
   function cancelCurveDrag(): void {
     const active = curveDragRef.current;
@@ -243,7 +263,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   function moveCurveDrag(event: PointerEvent<SVGSVGElement>): void {
     const active = curveDragRef.current;
-    if (!active || event.pointerId !== active.pointer || !key || !nextKey) return;
+    if (readOnly || !active || event.pointerId !== active.pointer || !key || !nextKey) return;
     const snapshot = currentSnapshot(active.revision, active.projectInstanceId);
     const matrix = event.currentTarget.getScreenCTM();
     if (!snapshot || !matrix) {
@@ -252,7 +272,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
     }
     const location = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
     const x = clampUnit((location.x - curveChart.left) / curveChart.width);
-    const y = clampUnit(1 - (location.y - curveChart.top) / curveChart.height);
+    const y = snapBezierHandleY(clampUnit(1 - (location.y - curveChart.top) / curveChart.height), event.shiftKey);
     const adjusted: AnimationBezier = active.handle === 'first'
       ? { ...active.handles, x1: Math.min(x, active.handles.x2), y1: y }
       : { ...active.handles, x2: Math.max(x, active.handles.x1), y2: y };
@@ -289,6 +309,10 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   function endCurveDrag(event: PointerEvent<SVGSVGElement>): void {
     const active = curveDragRef.current;
     if (!active || active.pointer !== event.pointerId) return;
+    if (readOnly) {
+      cancelCurveDrag();
+      return;
+    }
     const snapshot = currentSnapshot(active.revision, active.projectInstanceId);
     cancelCurveDrag();
     if (snapshot && active.draft && active.draft.project !== snapshot.project) {
@@ -380,6 +404,10 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   return <details
     className="shot-camera-control"
+    data-embedded={embedded || undefined}
+    data-playback-locked={readOnly || undefined}
+    inert={readOnly || undefined}
+    open={embedded || undefined}
     data-canvas-interactive-chrome="true"
     onToggle={(event) => setPanelOpen(event.currentTarget.open)}
     onKeyDown={(event) => {
@@ -390,7 +418,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
     }}
   >
     <summary title="镜头相机" aria-label="镜头相机"><Camera aria-hidden="true" size={17} /></summary>
-    <div className="shot-camera-panel">
+    <div className="shot-camera-panel" data-canvas-interactive-chrome="true">
       <label>相机<select aria-label="相机模式" value={mode ?? 'default'} onChange={(event) => {
         cancelCurveDrag();
         const nextMode = ShotCameraModeSchema.parse(event.currentTarget.value);
@@ -406,17 +434,18 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
         <ShotAutoFramingControls shot={shot} onEdit={edit} onError={setError} />
       )}
       {hasManualTrack && <>
-        <div className="shot-camera-actions">
-          <Button variant={cameraTool ? 'primary' : 'secondary'} aria-pressed={cameraTool} onClick={() => onToolChange(!cameraTool)}>编辑相机框</Button>
-          <Button variant={throughCamera ? 'primary' : 'secondary'} aria-pressed={throughCamera} onClick={() => onViewChange(!throughCamera)}>相机视角</Button>
-        </div>
+        {!embedded && <div className="shot-camera-actions">
+          <Button variant={cameraTool ? 'primary' : 'secondary'} aria-pressed={cameraTool} onClick={() => onToolChange?.(!cameraTool)}>编辑相机框</Button>
+          <Button variant={throughCamera ? 'primary' : 'secondary'} aria-pressed={throughCamera} onClick={() => onViewChange?.(!throughCamera)}>相机视角</Button>
+        </div>}
         {mode === 'hybrid' && <>
           <div className="shot-camera-actions">
             <Button variant="secondary" disabled={!newOverrideBounds} onClick={() => {
               if (!newOverrideBounds) return;
               const id = crypto.randomUUID();
               if (edit((project) => addShotCameraOverride(project, shot.id, { id, ...newOverrideBounds }), '添加相机接管段')) {
-                shotStore.selectCameraOverride(id);
+                if (embedded) selectCameraTimelineTarget(shot, { id, startMs: newOverrideBounds.startMs });
+                else shotStore.selectCameraOverride(id);
               }
             }}>新增接管段</Button>
             <Button variant="secondary" disabled={!selectedOverride} onClick={() => {
@@ -426,14 +455,19 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
             }}>删除接管段</Button>
           </div>
           {overrides.length > 0 && <>
-            <label>接管段<select aria-label="接管段" value={selectedOverride?.id ?? ''} onChange={(event) => {
+            <label>接管段<select aria-label="接管段" value={overrideChoice} onChange={(event) => {
               const nextId = event.currentTarget.value;
               if (!nextId) return;
-              shotStore.selectCameraOverride(nextId);
               const target = overrides.find((override) => override.id === nextId);
-              if (target) timelineUiStore.seek(target.startMs, shot.durationMs);
+              if (!target) return;
+              cancelCurveDrag();
+              if (embedded) selectCameraTimelineTarget(shot, target);
+              else {
+                shotStore.selectCameraOverride(nextId);
+                timelineUiStore.seek(target.startMs, shot.durationMs);
+              }
             }}>
-              {!selectedOverride && <option value="" disabled>未选中接管段</option>}
+              {!overrideChoice && <option value="" disabled>未选中接管段</option>}
               {overrides.map((override, overrideIndex) => (
                 <option key={override.id} value={override.id}>
                   {`${overrideIndex + 1}. ${formatTimecode(override.startMs)}–${formatTimecode(override.endMs)}`}
@@ -469,27 +503,29 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
             edit((project) => removeShotCameraKey(project, shot.id, time), '删除相机关键帧');
           }}>删除关键帧</Button>
         </div>
-        <label>关键帧<select value={key?.timeMs ?? ''} onChange={(event) => {
+        <label>关键帧<select aria-label="相机关键帧" value={keyChoice} onChange={(event) => {
           cancelCurveDrag();
-          timelineUiStore.seek(Number(event.currentTarget.value), shot.durationMs);
+          const keyTime = Number(event.currentTarget.value);
+          if (embedded) selectCameraTimelineTarget(shot, keyTime);
+          else timelineUiStore.seek(keyTime, shot.durationMs);
         }}>
           <option value="" disabled>{formatTimecode(time)}</option>
           {keys.map((entry) => <option key={entry.timeMs} value={entry.timeMs}>{formatTimecode(entry.timeMs)}</option>)}
         </select></label>
         <div className="shot-camera-fields">
-          {poseFields.map(([field, label]) => <label key={field}>{label}
-            <input key={`${time}-${pose[field]}`} type="number" step="any" defaultValue={pose[field]}
-              onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
-              onBlur={(event) => {
-                const value = event.currentTarget.valueAsNumber;
-                if (!Number.isFinite(value) || (field === 'zoom' && value <= 0)) {
-                  event.currentTarget.value = String(pose[field]);
-                  setError(field === 'zoom' ? '倍率必须大于 0。' : '请输入有效数值。');
-                } else if (value !== pose[field]) {
-                  setKey({ [field]: value });
-                }
-              }} />
-          </label>)}
+          {poseFields.map(([field, label]) => <NumericField key={field} label={label} scrubLabel={label}
+            value={String(pose[field])} step={field === 'zoom' ? 0.01 : 1} min={field === 'zoom' ? 0.0001 : undefined}
+            scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentSnapshot()?.revision, shot.id, time])}
+            onPreview={value => {
+              const state = currentSnapshot();
+              if (!state) return;
+              try {
+                onCurveDraft?.({ project: setShotCameraKey(state.project, shot.id, time, { [field]: value }),
+                  projectInstanceId: editorProjectStore.getProjectInstanceId(), revision: state.revision,
+                  shotId: shot.id, keyTimeMs: time, timeMs: time });
+              } catch { onCurveDraft?.(null); }
+            }}
+            onCancel={() => onCurveDraft?.(null)} onCommit={value => setKey({ [field]: value })} />)}
         </div>
         {key && nextKey && inspectedCurve && <div className="shot-camera-curve">
           <label>缓动<select aria-label="相机缓动" value={curveSelectValue} onChange={(event) => {
@@ -544,59 +580,36 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               </Button>
             </div>
           )}
-          {key.curveToNext && inspectedCurve.equivalentBezier && <div className="shot-camera-fields">
-            {(['x1', 'y1', 'x2', 'y2'] as const).map((field) => {
-              const exactValue = handlePoints[field];
-              const formattedValue = String(Number(exactValue.toFixed(4)));
-              return <label key={field}>{field.toUpperCase()}
-                <input
-                  defaultValue={formattedValue}
-                  key={`${time}-${field}-${exactValue}`}
-                  type="number"
-                  min={0}
-                  max={1}
-                  step="any"
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      canceledCurveFieldRef.current = null;
-                      event.currentTarget.blur();
-                    } else if (event.key === 'Escape') {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      canceledCurveFieldRef.current = field;
-                      event.currentTarget.value = formattedValue;
-                      event.currentTarget.blur();
-                    }
-                  }}
-                  onBlur={(event) => {
-                    const input = event.currentTarget;
-                    if (canceledCurveFieldRef.current === field) {
-                      canceledCurveFieldRef.current = null;
-                      input.value = formattedValue;
-                      return;
-                    }
-                    const rawText = input.value.trim();
-                    if (rawText === formattedValue) {
-                      input.value = formattedValue;
-                      return;
-                    }
-                    const value = rawText === '' ? Number.NaN : input.valueAsNumber;
-                    const next = { ...handlePoints, [field]: value };
-                    if (!Number.isFinite(value) || value < 0 || value > 1 || next.x1 > next.x2) {
-                      input.value = formattedValue;
-                      setError('缓动控制点须在 0–1 内，且 X1 不能大于 X2。');
-                      return;
-                    }
-                    if (Math.abs(value - exactValue) <= 1e-6 || Math.abs(value - Number(formattedValue)) < 1e-9) {
-                      input.value = formattedValue;
-                      return;
-                    }
-                    setKey({ curveToNext: { bezier: next } });
-                  }}
-                />
-              </label>;
-            })}
-          </div>}
+          {inspectedCurve.canDragHandles && <details className="animation-key-selection">
+            <summary>控制点</summary>
+            <div className="animation-curve-coordinates">
+              {(['x1', 'y1', 'x2', 'y2'] as const).map(field => <NumericField key={field}
+                label={field.toUpperCase()} scrubLabel={field.toUpperCase()}
+                value={String(Number(handlePoints[field].toFixed(4)))} step={0.01}
+                min={field === 'x2' ? handlePoints.x1 : 0} max={field === 'x1' ? handlePoints.x2 : 1}
+                scope={JSON.stringify([liveProjectInstanceId, liveSnapshot?.revision, shot.id, time])}
+                onCancel={cancelCurveDrag}
+                onInvalid={() => setError('缓动控制点须在 0–1 内，且 X1 不能大于 X2。')}
+                onCommit={value => {
+                  if (Math.abs(value - (inspectedCurve.equivalentBezier ?? handlePoints)[field]) <= 1e-6) {
+                    cancelCurveDrag();
+                    return;
+                  }
+                  setKey({ curveToNext: { bezier: { ...handlePoints, [field]: value } } });
+                }}
+                onPreview={value => {
+                  const state = currentSnapshot();
+                  if (!state) return;
+                  const handles = { ...handlePoints, [field]: value };
+                  try {
+                    const project = setShotCameraKey(state.project, shot.id, key.timeMs, { curveToNext: { bezier: handles } });
+                    setDragHandles(handles);
+                    onCurveDraft?.({ project, projectInstanceId: liveProjectInstanceId, revision: state.revision,
+                      shotId: shot.id, keyTimeMs: key.timeMs, timeMs: Math.round((key.timeMs + nextKey.timeMs) / 2) });
+                  } catch { cancelCurveDrag(); }
+                }} />)}
+            </div>
+          </details>}
         </div>}
         <details
           className="shot-camera-presets"
@@ -714,7 +727,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               );
               if (ok) {
                 setConfirmedOverwriteKey(null);
-                if (newOverrideId) shotStore.selectCameraOverride(newOverrideId);
+                if (newOverrideId) {
+                  const created = editorProjectStore.getSnapshot()?.project.shots.find(entry => entry.id === shot.id)?.camera?.overrides?.find(entry => entry.id === newOverrideId);
+                  if (embedded && created) selectCameraTimelineTarget(shot, created);
+                  else shotStore.selectCameraOverride(newOverrideId);
+                }
               }
             }}>应用运镜</Button>
           </div>

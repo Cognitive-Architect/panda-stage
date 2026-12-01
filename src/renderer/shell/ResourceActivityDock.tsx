@@ -1,9 +1,10 @@
 import {
   useEffect,
+  useImperativeHandle,
+  type Ref,
   useLayoutEffect,
   useRef,
   useState,
-  type ReactNode,
 } from 'react';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { characterAssemblySessionStore } from '../stores/characterAssemblySessionStore';
@@ -27,7 +28,10 @@ import type {
   PendingFlaCharacterCreateCredential,
   PendingFlaCharacterCreateRecord,
 } from '../features/fla-import/fla-character-create-recovery';
-import type { FlaCharacterCreateStatusResponse } from '../../shared/fla-character-create-api';
+import type {
+  FlaCharacterCreateOutcome,
+  FlaCharacterCreateStatusResponse,
+} from '../../shared/fla-character-create-api';
 import type {
   AdaptivePartsAssemblyActionsRef,
   CharacterWorkspaceView,
@@ -59,19 +63,29 @@ export type ResourceActivity = 'shots' | 'assets' | 'characters';
 
 export type ResourceActivityPresentation = 'default' | 'landscape';
 
+export interface ResourceCommands {
+  importAssets(kind: 'files' | 'fla' | 'project'): void;
+}
+
 export interface ResourceActivityDockProps {
+  commandsRef?: Ref<ResourceCommands>;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
   snapshot: EditorProjectSnapshot;
-  auxiliaryContent?: ReactNode;
   /** Force the existing resource owner into the landscape drawer contract. */
   compact?: boolean;
   /** Re-slot the same owners into the persistent landscape rail + drawer. */
   presentation?: ResourceActivityPresentation;
   /** Optional controlled drawer state for a portrait Canvas-context surface. */
   drawerOpen?: boolean;
+  docked?: boolean;
   onDrawerOpenChange?(open: boolean): void;
   /** Optional portrait workspace request; the resource owner remains single. */
   activeActivity?: ResourceActivity;
   onActiveActivityChange?(activity: ResourceActivity): void;
+  /** The workbench panel hosting this dock is visible (not closed/folded). */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   onCreateFlaCharacter?: CreateFlaCharacter;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
@@ -84,6 +98,7 @@ export interface ResourceActivityDockProps {
   onResolvePendingFlaCharacterRecovery?(
     credential: PendingFlaCharacterCreateCredential,
     result: 'committed' | 'not-committed',
+    committedOutcome?: FlaCharacterCreateOutcome,
   ): boolean | Promise<boolean>;
   onFlaCharacterRecoveryCredentialChange?(
     credential: PendingFlaCharacterCreateCredential | null,
@@ -149,14 +164,18 @@ export function useNarrowViewport(
 }
 
 export function ResourceActivityDock({
+  commandsRef,
+  onPreviewDraft,
   snapshot,
-  auxiliaryContent,
   compact,
   presentation = 'default',
   drawerOpen: requestedDrawerOpen,
+  docked = false,
   onDrawerOpenChange,
   activeActivity: requestedActivity,
   onActiveActivityChange,
+  panelVisible = true,
+  playbackActive = false,
   adaptivePartsActionsRef,
   onCreateFlaCharacter,
   onCreateCharacterFromGraphic,
@@ -176,11 +195,20 @@ export function ResourceActivityDock({
 }: ResourceActivityDockProps): React.JSX.Element {
   const landscapePresentation = presentation === 'landscape';
   const [internalActivity, setInternalActivity] =
-    useState<ResourceActivity>('shots');
+    useState<ResourceActivity>(docked ? 'assets' : 'shots');
   const activeActivity = requestedActivity ?? internalActivity;
   const previousActivity = useRef(activeActivity);
   const approvedPendingExit = useRef(false);
   const [shotView, setShotView] = useState<ShotWorkspaceView>('list');
+  // The Shot workspace is mounted on first visit and then kept alive (hidden)
+  // while another activity shows, so the auto-scene script/config/preview-shot
+  // draft survives an activity switch. Return/取消 still unmounts it.
+  const [shotsMounted, setShotsMounted] = useState(
+    activeActivity === 'shots',
+  );
+  useEffect(() => {
+    if (activeActivity === 'shots') setShotsMounted(true);
+  }, [activeActivity]);
   const [assetView, setAssetView] =
     useState<AssetWorkspaceView>('browser');
   const [characterView, setCharacterView] =
@@ -430,7 +458,7 @@ export function ResourceActivityDock({
   const showPortraitAssetActionGroup =
     hidePortraitAssetsChrome && assetView === 'browser';
   const showLandscapeAssetActionGroup =
-    landscapePresentation &&
+    (landscapePresentation || docked) &&
     activeActivity === 'assets' &&
     assetView === 'browser';
   const hideLandscapeCharacterPrimaryAction =
@@ -473,6 +501,13 @@ export function ResourceActivityDock({
   const shotEditorPresentation: ShotEditorPresentation =
     hidePortraitShotChrome ? 'portrait' : 'default';
 
+  const startImport = (kind: 'files' | 'fla' | 'project') => {
+    if (flaCharacterImportCommittingRef.current) return;
+    if (kind === 'files') setAssetImportRequest(value => value + 1);
+    else if (kind === 'fla') setAssetFlaReviewRequest(value => value + 1);
+    else setAssetCrossProjectImportRequest(value => value + 1);
+  };
+
   const primaryAction =
     activeActivity === 'shots'
       ? shotView !== 'list'
@@ -492,7 +527,7 @@ export function ResourceActivityDock({
             }
           : {
               label: '导入素材',
-              onClick: () => setAssetImportRequest((value) => value + 1),
+              onClick: () => startImport('files'),
             }
         : characterView === 'create'
           ? {
@@ -512,7 +547,7 @@ export function ResourceActivityDock({
     ) {
       return;
     }
-    if (narrow && drawerOpen && activity === activeActivity) {
+    if (!docked && narrow && drawerOpen && activity === activeActivity) {
       setDrawerOpen(false);
       return;
     }
@@ -521,6 +556,19 @@ export function ResourceActivityDock({
     onActiveActivityChange?.(activity);
     setDrawerOpen(true);
   };
+
+  useImperativeHandle(commandsRef, () => ({
+    importAssets(kind) {
+      if (flaCharacterImportCommittingRef.current) return;
+      if (activeActivity !== 'assets' && !confirmLeavingCharacterActivity()) return;
+      if (activeActivity !== 'assets') {
+        setInternalActivity('assets');
+        onActiveActivityChange?.('assets');
+      }
+      setAssetView('browser');
+      startImport(kind);
+    },
+  }));
 
   return (
     <section
@@ -577,7 +625,7 @@ export function ResourceActivityDock({
             );
           })}
         </nav>
-      ) : (
+      ) : docked ? null : (
         <button
           aria-controls="resource-activity-drawer"
           aria-expanded={drawerOpen}
@@ -597,7 +645,23 @@ export function ResourceActivityDock({
         data-testid="resource-activity-drawer"
         id="resource-activity-drawer"
       >
-        {!collapseLandscapeCharacterDetailHeader ? (
+        {docked && activeActivity === 'assets' && assetView === 'browser' ? (
+          <div className="workbench-resource-bar">
+            <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
+              {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
+                aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
+            </nav>
+            <button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
+              <DecorativeIcon icon={Upload} size={15} />
+            </button>
+            <button type="button" aria-label="导入 FLA" title="导入 FLA" data-testid="resource-asset-import-fla" onClick={() => startImport('fla')}>
+              <DecorativeIcon icon={FileArchive} size={15} />
+            </button>
+            <button type="button" aria-label="从其他工程导入" title="从其他工程导入" data-testid="resource-asset-import-project" onClick={() => startImport('project')}>
+              <DecorativeIcon icon={FolderInput} size={15} />
+            </button>
+          </div>
+        ) : !collapseLandscapeCharacterDetailHeader ? (
           <div className="resource-activity-header">
           <div
             className="resource-activity-heading"
@@ -685,7 +749,10 @@ export function ResourceActivityDock({
                   className="resource-activity-fla-action"
                   data-resource-action="shots-auto-scene"
                   data-testid="resource-shot-auto-scene"
-                  onClick={() => setShotView('auto-scene')}
+                  disabled={flaCharacterImportCommitting}
+                  onClick={() => {
+                    if (!flaCharacterImportCommittingRef.current) setShotView('auto-scene');
+                  }}
                   type="button"
                 >
                   <span>自动布景</span>
@@ -698,9 +765,8 @@ export function ResourceActivityDock({
                     className="resource-activity-fla-action"
                     data-resource-action="assets-import-fla"
                     data-testid="resource-asset-import-fla"
-                    onClick={() =>
-                      setAssetFlaReviewRequest((value) => value + 1)
-                    }
+                    disabled={flaCharacterImportCommitting}
+                    onClick={() => startImport('fla')}
                     type="button"
                   >
                     <DecorativeIcon icon={FileArchive} size={18} />
@@ -711,9 +777,8 @@ export function ResourceActivityDock({
                     className="resource-activity-fla-action"
                     data-resource-action="assets-import-project"
                     data-testid="resource-asset-import-project"
-                    onClick={() =>
-                      setAssetCrossProjectImportRequest((value) => value + 1)
-                    }
+                    disabled={flaCharacterImportCommitting}
+                    onClick={() => startImport('project')}
                     type="button"
                   >
                     <DecorativeIcon icon={FolderInput} size={18} />
@@ -728,9 +793,8 @@ export function ResourceActivityDock({
                     className="resource-activity-fla-action"
                     data-resource-action="assets-import-fla"
                     data-testid="resource-asset-import-fla"
-                    onClick={() =>
-                      setAssetFlaReviewRequest((value) => value + 1)
-                    }
+                    disabled={flaCharacterImportCommitting}
+                    onClick={() => startImport('fla')}
                     type="button"
                   >
                     <DecorativeIcon icon={FileArchive} size={18} />
@@ -741,9 +805,8 @@ export function ResourceActivityDock({
                     className="resource-activity-fla-action"
                     data-resource-action="assets-import-project"
                     data-testid="resource-asset-import-project"
-                    onClick={() =>
-                      setAssetCrossProjectImportRequest((value) => value + 1)
-                    }
+                    disabled={flaCharacterImportCommitting}
+                    onClick={() => startImport('project')}
                     type="button"
                   >
                     <DecorativeIcon icon={FolderInput} size={18} />
@@ -751,7 +814,7 @@ export function ResourceActivityDock({
                   </button>
                 </>
               ) : null}
-              {hidePortraitAssetsChrome ? null : hidePortraitShotChrome ? null : (
+              {docked || hidePortraitAssetsChrome || hidePortraitShotChrome ? null : (
                 <button
                   aria-label="关闭资源工作区"
                   className={`resource-activity-close${showCharacterCreateModeSelector ? ' resource-activity-create-close' : ''}`}
@@ -816,20 +879,12 @@ export function ResourceActivityDock({
             data-testid="resource-activity-panel"
             id="resource-activity-panel"
           >
-            {activeActivity === 'shots' ? (
-              <ShotManager
-                hideHeading={hideLocalActivityTabs}
-                onViewChange={setShotView}
-                presentation={
-                  landscapePresentation ? 'landscape' : 'default'
-                }
-                shotEditorPresentation={shotEditorPresentation}
-                snapshot={snapshot}
-                view={shotView}
-              />
-            ) : activeActivity === 'assets' ? (
+            {(docked || activeActivity === 'assets') && (
+              <div className={docked ? 'workbench-asset-owner' : undefined} hidden={activeActivity !== 'assets'}>
               <AssetLibrary
                 closeRequestToken={assetReviewCloseRequest}
+                compactImport={docked}
+                onPreviewDraft={onPreviewDraft}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}
                 hideHeading={hideLocalActivityTabs}
@@ -848,10 +903,33 @@ export function ResourceActivityDock({
                 snapshot={snapshot}
                 view={assetView}
                 showFlaAction={
-                  !hidePortraitAssetsChrome && !landscapePresentation
+                  !docked && !hidePortraitAssetsChrome && !landscapePresentation
                 }
               />
-            ) : (
+              </div>
+            )}
+            {shotsMounted ? (
+              <div
+                className="resource-shots-host"
+                data-testid="resource-shots-host"
+                hidden={activeActivity !== 'shots'}
+              >
+                <ShotManager
+                  active={activeActivity === 'shots'}
+                  hideHeading={hideLocalActivityTabs}
+                  onViewChange={setShotView}
+                  panelVisible={panelVisible}
+                  playbackActive={playbackActive}
+                  presentation={
+                    landscapePresentation ? 'landscape' : 'default'
+                  }
+                  shotEditorPresentation={shotEditorPresentation}
+                  snapshot={snapshot}
+                  view={shotView}
+                />
+              </div>
+            ) : null}
+            {activeActivity === 'characters' ? (
               <CharacterManager
                 floatEnabled={drawerOpen}
                 adaptivePartsActionsRef={adaptivePartsActionsRef}
@@ -890,13 +968,8 @@ export function ResourceActivityDock({
                 }
                 onCloseDrawer={() => setDrawerOpen(false)}
               />
-            )}
+            ) : null}
           </div>
-          {!landscapePresentation && auxiliaryContent ? (
-            <div className="resource-activity-auxiliary">
-              {auxiliaryContent}
-            </div>
-          ) : null}
         </div>
       </div>
     </section>

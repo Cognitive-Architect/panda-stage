@@ -1,3 +1,4 @@
+import { assertDesignV2StylesheetRevision } from '../helpers/css-runtime-revisions';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -199,6 +200,7 @@ describe('Issue #551 P2-16 left Resource Host contract', () => {
   it('keeps host targets byte-exact after Phase 3 begins', () => {
     for (const expected of expectedP216) {
       const target = normalize(readFileSync(resolve(root, expected.targetPath), 'utf8'));
+      if (assertDesignV2StylesheetRevision(expected.id, target)) continue;
       expect(sha256(target)).toBe(expected.sourceSha256);
       expect(Buffer.byteLength(target, 'utf8')).toBe(
         expected.sourceEndByteExclusive - expected.sourceStartByte,
@@ -223,16 +225,11 @@ describe('Issue #551 P2-16 left Resource Host contract', () => {
       resolve(root, 'src/renderer/styles/shell/resources/s10-05--landscape-rail-polish.css'),
       'utf8',
     );
-    const bottomWorkspace = readFileSync(resolve(root, 'src/renderer/shell/BottomWorkspace.tsx'), 'utf8');
 
     expect(rail).toContain('.resource-activity-rail');
     expect(rail).toContain('min-height: 72px;');
     expect(rail).toContain('gap: 8px;');
     expect(railPolish).toContain('.resource-activity-rail');
     expect(railPolish).toContain('min-height: 72px;');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_BUTTON_MIN_HEIGHT = 72');
-    expect(bottomWorkspace).toContain('LANDSCAPE_RAIL_GAP = 8');
-    expect(bottomWorkspace).toContain('[data-testid="resource-activity-rail"]');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax(bounds.maxHeight)');
   });
 });

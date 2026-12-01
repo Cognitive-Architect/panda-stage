@@ -30,6 +30,8 @@ export function resolveSelectedCameraOverride(
 export class ShotStore {
   private currentProjectRoot: string | null = null;
   private currentShotId: string | null = null;
+  private projectInstanceId: number | null = null;
+  private selectedCameraKeyTimeMs: number | null = null;
   private selectedCameraOverrideId: string | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeEditor: () => void;
@@ -47,6 +49,15 @@ export class ShotStore {
   readonly getCurrentShotId = (): string | null => this.currentShotId;
 
   readonly getSelectedCameraOverrideId = (): string | null => this.selectedCameraOverrideId;
+
+  readonly getSelectedCameraKeyTimeMs = (): number | null => this.selectedCameraKeyTimeMs;
+
+  selectCameraKey(timeMs: number | null): void {
+    const next = this.currentShot()?.camera?.keys.some(key => key.timeMs === timeMs) ? timeMs : null;
+    if (next === this.selectedCameraKeyTimeMs) return;
+    this.selectedCameraKeyTimeMs = next;
+    for (const listener of this.listeners) listener();
+  }
 
   selectCameraOverride(overrideId: string | null): void {
     if (overrideId === null) {
@@ -206,7 +217,9 @@ export class ShotStore {
     const editorSnapshot = this.editorStore.getSnapshot();
     const project = editorSnapshot?.project;
     const projectRoot = editorSnapshot?.projectRoot ?? null;
-    const projectChanged = projectRoot !== this.currentProjectRoot;
+    const instance = this.editorStore.getProjectInstanceId();
+    const projectChanged = projectRoot !== this.currentProjectRoot || instance !== this.projectInstanceId;
+    this.projectInstanceId = instance;
     this.currentProjectRoot = projectRoot;
     const nextId =
       !projectChanged &&
@@ -224,7 +237,10 @@ export class ShotStore {
         ? this.selectedCameraOverrideId
         : null;
     const overrideChanged = nextOverrideId !== this.selectedCameraOverrideId;
-    if (!shotChanged && !overrideChanged) return;
+    const nextKey = !projectChanged && !shotChanged && nextShot?.camera?.keys.some(key => key.timeMs === this.selectedCameraKeyTimeMs)
+      ? this.selectedCameraKeyTimeMs : null;
+    if (!shotChanged && !overrideChanged && nextKey === this.selectedCameraKeyTimeMs) return;
+    this.selectedCameraKeyTimeMs = nextKey;
     this.currentShotId = nextId;
     this.selectedCameraOverrideId = nextOverrideId;
     for (const listener of this.listeners) listener();
@@ -233,6 +249,7 @@ export class ShotStore {
   private setCurrentShotId(shotId: string | null): void {
     if (shotId === this.currentShotId) return;
     this.currentShotId = shotId;
+    this.selectedCameraKeyTimeMs = null;
     this.selectedCameraOverrideId = null;
     for (const listener of this.listeners) listener();
   }

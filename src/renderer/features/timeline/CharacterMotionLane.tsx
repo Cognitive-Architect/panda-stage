@@ -89,6 +89,8 @@ export interface CharacterMotionLaneProps {
   trackWidth?: number;
   toolbarHost?: HTMLElement | null;
   productPreviewOpen?: boolean;
+  playbackActive?: boolean;
+  authoringSuspended?: boolean;
 }
 
 interface PoseClipboard {
@@ -520,6 +522,8 @@ export function CharacterMotionLane({
   trackWidth = shot.durationMs * pixelsPerMs,
   toolbarHost = null,
   productPreviewOpen = false,
+  playbackActive = false,
+  authoringSuspended = false,
 }: CharacterMotionLaneProps): React.JSX.Element | null {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -1062,7 +1066,10 @@ export function CharacterMotionLane({
 
   const activateKey = (targetKey: string, timeMs: number, shiftKey = false): void => {
     setError(null);
+    selectionStore.selectRootKeys([]);
     selectTarget(targetKey);
+    // A Bone/Part/SOURCE key is not selection of its containing action segment.
+    selectionStore.selectCharacterAction(null);
     const instanceRef = targetKey.startsWith(BONE_TARGET_PREFIX)
       ? undefined
       : resolveInstanceRefAt(targetKey, timeMs);
@@ -1457,10 +1464,11 @@ export function CharacterMotionLane({
         currentTimeMs={currentTimeMs}
         dragPreview={dragPreview}
         durationMs={shot.durationMs}
-        editable={!layer.locked && !productPreviewOpen}
+        editable={!layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended}
         {...(lockSegments ? { lockSegments } : {})}
         {...(dragStrategy ? { dragStrategy } : {})}
         isContextCurrent={(requiredTimesMs, sourceIdentity) => {
+          if (authoringSuspended) return false;
           if (!isCurrentCharacterMotionContext({
             adapter: targetAdapter,
             snapshot,
@@ -1810,7 +1818,7 @@ export function CharacterMotionLane({
         testIdPrefix="character-motion"
         toolbarHost={toolbarHost}
         toolbarTestId="character-motion-toolbar"
-        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen)}
+        visible={Boolean(activeTarget && !layer.locked && !productPreviewOpen && !playbackActive && !authoringSuspended)}
         onCopyPose={copySelectedPose}
         onDeleteKey={deleteSelectedKey}
         onPastePose={pasteAtPlayhead}

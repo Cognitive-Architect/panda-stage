@@ -253,12 +253,17 @@ export interface AnimationLibraryCardProps {
   animation: ProjectAnimationDefinition;
   project: Project;
   projectRoot: string;
+  selected?: boolean;
+  onSelect?(): void;
+  onActivate?(): void;
+  onContext?(): void;
 }
 
 export function AnimationLibraryCard({
   animation,
   project,
   projectRoot,
+  selected, onSelect, onActivate, onContext,
 }: AnimationLibraryCardProps): React.JSX.Element {
   const [cover, setCover] = useState<AnimationCoverState>({ url: null, error: false, loading: false });
   const [open, setOpen] = useState(false);
@@ -471,12 +476,16 @@ export function AnimationLibraryCard({
     </div>
   ) : null;
 
+  const chooseCard = onSelect ?? openPreview;
   return (
     <>
       <article
-        aria-haspopup="dialog"
-        aria-label={`${animation.name}，${animation.frames.length} 帧，${formatDuration(animation.durationMs)}，打开预览`}
-        className="asset-card animation-library-card"
+        aria-haspopup={onSelect ? undefined : "dialog"}
+        aria-pressed={onSelect ? Boolean(selected) : undefined}
+        aria-label={`${animation.name}，${animation.frames.length} 帧，${formatDuration(animation.durationMs)}${onSelect ? "" : "，打开预览"}`}
+        className={"asset-card animation-library-card" + (selected ? " asset-card-selected" : "")}
+        onDoubleClick={onActivate}
+        onContextMenu={onContext ? event => { event.preventDefault(); onContext(); } : undefined}
         data-animation-id={animation.id}
         data-asset-kind="animation"
         data-category="animation"
@@ -487,7 +496,7 @@ export function AnimationLibraryCard({
             draggedCardRef.current = false;
             return;
           }
-          openPreview();
+          chooseCard();
         }}
         onDragStart={(event) => {
           draggedCardRef.current = true;
@@ -530,7 +539,7 @@ export function AnimationLibraryCard({
           if (event.target !== event.currentTarget) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
-            openPreview();
+            chooseCard();
           }
         }}
         ref={cardRef}
@@ -606,6 +615,7 @@ export function AnimationLibraryCard({
           </p>
         ) : null}
       </article>
+      {selected && onSelect && <button type="button" className="workbench-animation-preview" onClick={openPreview}>预览动画</button>}
       {dialog && typeof document !== 'undefined' ? createPortal(dialog, document.body) : null}
     </>
   );

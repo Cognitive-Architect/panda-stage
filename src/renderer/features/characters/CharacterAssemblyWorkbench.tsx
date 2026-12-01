@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Eye, EyeOff, Minus, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw } from 'lucide-react';
+import { DecorativeIcon } from '../../ui';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -91,6 +92,7 @@ import {
   isCharacterCreationSnapshot,
   isAdaptivePartsAssemblySnapshot,
   largestUnoccludedAssemblyViewportRect,
+  resolveAssemblyViewportFitArea,
   panAssemblyViewportTransform,
   parseAssemblyRotationInput,
   resizeAssemblyViewportTransformPreservingCenter,
@@ -98,7 +100,6 @@ import {
   zoomAssemblyViewportTransformAtPoint,
   type AssemblyHeadMotionTestToken,
   type AssemblyFaceSelection,
-  type AssemblyViewportRect,
   type CharacterAssemblySnapshotUnion,
   type NormalizedImageBounds,
 } from './characterAssemblyPreview';
@@ -201,82 +202,6 @@ function layoutReuseFailureMessage(code: CharacterLayoutReuseFailureCode): strin
     case 'head-structure-mismatch':
       return '头部结构不同，无法套用。';
   }
-}
-
-function assemblyViewportFitArea(
-  viewport: HTMLDivElement,
-  fineTunePanel: HTMLDivElement | null,
-  floating = false,
-): AssemblyViewportRect {
-  const container = {
-    width: viewport.clientWidth,
-    height: viewport.clientHeight,
-  };
-  if (typeof document === 'undefined' || typeof window === 'undefined') {
-    return { x: 0, y: 0, ...container };
-  }
-
-  const viewportBounds = viewport.getBoundingClientRect();
-  const originX = viewportBounds.left + viewport.clientLeft;
-  const originY = viewportBounds.top + viewport.clientTop;
-  const occlusions: DOMRect[] = [];
-  if (floating) {
-    const root = viewport.closest('.character-float-detail');
-    for (const panel of root?.querySelectorAll('.character-float-panel[data-expanded="true"]') ?? []) {
-      const bounds = panel.getBoundingClientRect();
-      occlusions.push(new DOMRect(bounds.x - 8, viewportBounds.top, bounds.width + 16, viewportBounds.height));
-    }
-  }
-  const dock = document.querySelector<HTMLElement>(
-    '[data-testid="resource-activity-dock"]',
-  );
-  const drawer = document.querySelector<HTMLElement>(
-    '[data-testid="resource-activity-drawer"]',
-  );
-  const drawerStyle = drawer ? window.getComputedStyle(drawer) : null;
-  if (
-    dock?.dataset.resourceDrawerOpen === 'true' &&
-    drawer &&
-    drawerStyle?.display !== 'none' &&
-    drawerStyle?.visibility === 'visible' &&
-    Number(drawerStyle.opacity) > 0.01
-  ) {
-    occlusions.push(drawer.getBoundingClientRect());
-  }
-  if (fineTunePanel && !floating) {
-    const panelStyle = window.getComputedStyle(fineTunePanel);
-    if (
-      panelStyle.display !== 'none' &&
-      panelStyle.visibility === 'visible' &&
-      Number(panelStyle.opacity) > 0.01
-    ) {
-      occlusions.push(fineTunePanel.getBoundingClientRect());
-    }
-  }
-  const timeline = document.querySelector<HTMLElement>(
-    '[data-testid="bottom-workspace"]',
-  );
-  if (timeline) {
-    const timelineStyle = window.getComputedStyle(timeline);
-    if (
-      timelineStyle.display !== 'none' &&
-      timelineStyle.visibility === 'visible' &&
-      Number(timelineStyle.opacity) > 0.01
-    ) {
-      occlusions.push(timeline.getBoundingClientRect());
-    }
-  }
-
-  const localOcclusions = occlusions.flatMap((bounds): AssemblyViewportRect[] => {
-    const left = Math.max(0, bounds.left - originX);
-    const top = Math.max(0, bounds.top - originY);
-    const right = Math.min(container.width, bounds.right - originX);
-    const bottom = Math.min(container.height, bounds.bottom - originY);
-    return right > left && bottom > top
-      ? [{ x: left, y: top, width: right - left, height: bottom - top }]
-      : [];
-  });
-  return largestUnoccludedAssemblyViewportRect(container, localOcclusions);
 }
 
 function layoutReuseImageAssets(
@@ -2543,7 +2468,7 @@ function AdaptivePartsAssemblyWorkbench({
         title={operationsOpen ? '收起零件操作' : '展开零件操作'}
         type="button"
       >
-        <span className="quick-action-drawer-grip" aria-hidden="true" />
+        <span className="floating-panel-grip" aria-hidden="true" />
       </button>
       <div className="adaptive-parts-assembly-list" id={panelId + '-operations'} inert={!operationsOpen}>
         <nav aria-label="角色操作" className="character-float-left-nav adaptive-parts-left-nav">
@@ -3302,7 +3227,7 @@ function AdaptivePartsAssemblyWorkbench({
           title={inspectorOpen ? '收起属性' : '展开属性'}
           type="button"
         >
-          <span className="quick-action-drawer-grip" aria-hidden="true" />
+          <span className="floating-panel-grip" aria-hidden="true" />
         </button>
         <div className="adaptive-parts-properties-body" id={panelId + '-properties'} inert={!inspectorOpen}>
           {assemblyCharacter?.mode === 'adaptive-parts' ? (
@@ -4105,7 +4030,7 @@ function CompositeCharacterAssemblyWorkbench({
         height: viewport.clientHeight,
       };
       if (floatingLayout !== null && floatingLayout > 0) {
-        const availableArea = assemblyViewportFitArea(viewport, null, true);
+        const availableArea = resolveAssemblyViewportFitArea(viewport, null, true);
         const focusBounds = bounds ?? latestAssemblyBoundsRef.current;
         if (focusBounds) return calculateAssemblyFitViewportTransform(container, logicalFrame, focusBounds, availableArea);
         const fit = calculateViewportTransform(availableArea, 'fit', logicalFrame);
@@ -4116,7 +4041,7 @@ function CompositeCharacterAssemblyWorkbench({
           container,
           logicalFrame,
           bounds,
-          assemblyViewportFitArea(viewport, fineTunePanelRef.current),
+          resolveAssemblyViewportFitArea(viewport, fineTunePanelRef.current),
         );
       }
       return calculateViewportTransform(container, 'fit', logicalFrame);
@@ -4792,63 +4717,63 @@ function CompositeCharacterAssemblyWorkbench({
                 <>
                   <div aria-label="身体左右位置" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">身体左右</span>
-                    <button aria-label="向左移动身体" data-testid="character-assembly-body-left-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(-1, 0)} type="button">−</button>
+                    <button aria-label="向左移动身体" data-testid="character-assembly-body-left-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(-1, 0)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="身体水平位置" data-testid="character-assembly-body-offset-x">{(session.draft.bodyPlacement ?? DEFAULT_BODY_PLACEMENT).offsetX.toFixed(1)}</output>
-                    <button aria-label="向右移动身体" data-testid="character-assembly-body-right-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(1, 0)} type="button">+</button>
+                    <button aria-label="向右移动身体" data-testid="character-assembly-body-right-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(1, 0)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="身体上下位置" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">身体上下</span>
-                    <button aria-label="向上移动身体" data-testid="character-assembly-body-up-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(0, -1)} type="button">−</button>
+                    <button aria-label="向上移动身体" data-testid="character-assembly-body-up-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(0, -1)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="身体垂直位置" data-testid="character-assembly-body-offset-y">{(session.draft.bodyPlacement ?? DEFAULT_BODY_PLACEMENT).offsetY.toFixed(1)}</output>
-                    <button aria-label="向下移动身体" data-testid="character-assembly-body-down-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(0, 1)} type="button">+</button>
+                    <button aria-label="向下移动身体" data-testid="character-assembly-body-down-step" disabled={isTestingHeadMotion} onClick={() => nudgeBody(0, 1)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="身体大小" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">身体大小</span>
-                    <button aria-label="缩小身体" data-testid="character-assembly-body-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustBodyScale(-0.05)} type="button">−</button>
+                    <button aria-label="缩小身体" data-testid="character-assembly-body-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustBodyScale(-0.05)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="身体大小" data-testid="character-assembly-body-scale">{(session.draft.bodyPlacement ?? DEFAULT_BODY_PLACEMENT).scale.toFixed(2)}×</output>
-                    <button aria-label="放大身体" data-testid="character-assembly-body-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustBodyScale(0.05)} type="button">+</button>
+                    <button aria-label="放大身体" data-testid="character-assembly-body-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustBodyScale(0.05)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                 </>
               ) : activeEditTarget === 'head' && head ? (
                 <>
                   <div aria-label="头部左右位置" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">头部左右</span>
-                    <button aria-label="向左移动头部" data-testid="character-assembly-head-left-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(-1, 0)} type="button">−</button>
+                    <button aria-label="向左移动头部" data-testid="character-assembly-head-left-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(-1, 0)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="头部水平位置" data-testid="character-assembly-head-offset-x">{head.placement.offsetX.toFixed(1)}</output>
-                    <button aria-label="向右移动头部" data-testid="character-assembly-head-right-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(1, 0)} type="button">+</button>
+                    <button aria-label="向右移动头部" data-testid="character-assembly-head-right-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(1, 0)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="头部上下位置" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">头部上下</span>
-                    <button aria-label="向上移动头部" data-testid="character-assembly-head-up-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(0, -1)} type="button">−</button>
+                    <button aria-label="向上移动头部" data-testid="character-assembly-head-up-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(0, -1)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="头部垂直位置" data-testid="character-assembly-head-offset-y">{head.placement.offsetY.toFixed(1)}</output>
-                    <button aria-label="向下移动头部" data-testid="character-assembly-head-down-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(0, 1)} type="button">+</button>
+                    <button aria-label="向下移动头部" data-testid="character-assembly-head-down-step" disabled={isTestingHeadMotion} onClick={() => nudgeHead(0, 1)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="头部大小" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">头部大小</span>
-                    <button aria-label="缩小头部" data-testid="character-assembly-head-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustHeadScale(-0.05)} type="button">−</button>
+                    <button aria-label="缩小头部" data-testid="character-assembly-head-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustHeadScale(-0.05)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="头部大小" data-testid="character-assembly-head-scale">{head.placement.scale.toFixed(2)}×</output>
-                    <button aria-label="放大头部" data-testid="character-assembly-head-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustHeadScale(0.05)} type="button">+</button>
+                    <button aria-label="放大头部" data-testid="character-assembly-head-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustHeadScale(0.05)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                 </>
               ) : (
                 <>
                   <div aria-label="左右" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">左右</span>
-                    <button aria-label="向左移动脸部" data-testid="character-assembly-left-step" disabled={isTestingHeadMotion} onClick={() => moveFace(-1, 0)} type="button">−</button>
+                    <button aria-label="向左移动脸部" data-testid="character-assembly-left-step" disabled={isTestingHeadMotion} onClick={() => moveFace(-1, 0)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="左右偏移" data-testid="character-assembly-offset-x">{session.draft.facePlacement.offsetX.toFixed(1)}</output>
-                    <button aria-label="向右移动脸部" data-testid="character-assembly-right-step" disabled={isTestingHeadMotion} onClick={() => moveFace(1, 0)} type="button">+</button>
+                    <button aria-label="向右移动脸部" data-testid="character-assembly-right-step" disabled={isTestingHeadMotion} onClick={() => moveFace(1, 0)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="上下" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">上下</span>
-                    <button aria-label="向上移动脸部" data-testid="character-assembly-up-step" disabled={isTestingHeadMotion} onClick={() => moveFace(0, -1)} type="button">−</button>
+                    <button aria-label="向上移动脸部" data-testid="character-assembly-up-step" disabled={isTestingHeadMotion} onClick={() => moveFace(0, -1)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="上下偏移" data-testid="character-assembly-offset-y">{session.draft.facePlacement.offsetY.toFixed(1)}</output>
-                    <button aria-label="向下移动脸部" data-testid="character-assembly-down-step" disabled={isTestingHeadMotion} onClick={() => moveFace(0, 1)} type="button">+</button>
+                    <button aria-label="向下移动脸部" data-testid="character-assembly-down-step" disabled={isTestingHeadMotion} onClick={() => moveFace(0, 1)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                   <div aria-label="大小" className="character-assembly-control-set" role="group">
                     <span className="character-assembly-control-label">大小</span>
-                    <button aria-label="缩小脸部" data-testid="character-assembly-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustScale(-0.05)} type="button">−</button>
+                    <button aria-label="缩小脸部" data-testid="character-assembly-scale-down" disabled={isTestingHeadMotion} onClick={() => adjustScale(-0.05)} type="button"><DecorativeIcon icon={Minus} /></button>
                     <output aria-label="脸部大小" data-testid="character-assembly-scale">{session.draft.facePlacement.scale.toFixed(2)}×</output>
-                    <button aria-label="放大脸部" data-testid="character-assembly-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustScale(0.05)} type="button">+</button>
+                    <button aria-label="放大脸部" data-testid="character-assembly-scale-up" disabled={isTestingHeadMotion} onClick={() => adjustScale(0.05)} type="button"><DecorativeIcon icon={Plus} /></button>
                   </div>
                 </>
               )}

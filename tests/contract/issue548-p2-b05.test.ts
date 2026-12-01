@@ -1,3 +1,4 @@
+import { assertDesignV2StylesheetRevision } from '../helpers/css-runtime-revisions';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -351,7 +352,7 @@ describe('Issue #548 P2-B05 dialogue properties and subtitle-style relocation', 
     expect(indexes).toEqual([...indexes].sort((left, right) => left - right));
 
     const s14 = manifest.slices.find(({ id }) => id === 'S14')!;
-    const s14Paths = s14.sourceParts!.map(({ targetPath }) => entryImportPath(targetPath));
+    const s14Paths = s14.sourceParts!.filter(({ id }) => id !== 'G121').map(({ targetPath }) => entryImportPath(targetPath));
     const s14Start = imports.indexOf(s14Paths[0]!);
     expect(imports.slice(s14Start, s14Start + s14Paths.length)).toEqual(s14Paths);
 
@@ -364,6 +365,7 @@ describe('Issue #548 P2-B05 dialogue properties and subtitle-style relocation', 
   it('keeps every P2-10 target byte-exact after Phase 3 begins', () => {
     for (const relocation of expectedB05) {
       const target = normalize(readFileSync(resolve(root, relocation.targetPath), 'utf8'));
+      if (assertDesignV2StylesheetRevision(relocation.id, target)) continue;
       expect(sha256(target)).toBe(relocation.sourceSha256);
       expect(Buffer.byteLength(target, 'utf8')).toBe(
         relocation.sourceEndByteExclusive - relocation.sourceStartByte,

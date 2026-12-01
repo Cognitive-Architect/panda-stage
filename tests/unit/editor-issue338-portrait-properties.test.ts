@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   formatScalePercent,
   parseScalePercentDraft,
-  stepScalePercentDraft,
 } from '../../src/renderer/features/properties/LayerTransformPanel';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
@@ -19,10 +18,6 @@ describe('Issue #338 portrait Properties refinement', () => {
     expect(formatScalePercent(0.333333333333)).toBe('33.3');
     expect(formatScalePercent(1.79986731171)).toBe('180');
     expect(parseScalePercentDraft('200')).toBe('2');
-    expect(stepScalePercentDraft('5', -1)).toBe('5');
-    expect(stepScalePercentDraft('200', 1)).toBe('210');
-    expect(stepScalePercentDraft('2000', 1)).toBe('2000');
-    expect(stepScalePercentDraft('', 1)).toBeNull();
   });
 
   it('integrates the portrait close action and keeps lock/order ownership singular', () => {
@@ -35,7 +30,7 @@ describe('Issue #338 portrait Properties refinement', () => {
     expect(inspector).toContain('aria-label="关闭属性"');
     expect(inspector).not.toContain('inspector-drawer-close');
     expect(inspector).toContain(
-      'showLockControl={!compact && !landscapePresentation}',
+      'showLockControl={!layerListDocked && !compact && !landscapePresentation}',
     );
     expect(inspector).toContain(
       'showLockControl={Boolean(compact) || landscapePresentation}',
@@ -50,11 +45,8 @@ describe('Issue #338 portrait Properties refinement', () => {
   });
 
   it('scopes the flattened hierarchy and touch controls to Cloud Touch portrait', () => {
-    const styles = source('src/renderer/styles.css');
-    const issue338Styles = styles.slice(
-      styles.lastIndexOf('/* Issue #338:'),
-      styles.indexOf('/* Issue #368:'),
-    );
+    const styles = source('src/renderer/styles/shell/right-workspace/s08-03--portrait-properties-flatten.css');
+    const issue338Styles = styles.slice(styles.indexOf('/* Issue #338:'));
 
     expect(issue338Styles).toContain(
       ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']",

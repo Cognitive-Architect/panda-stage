@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react';
+import { Button } from '../ui';
 import { validateNewProjectInput } from './projectCreateFlow';
 
 export interface NewProjectDialogProps {
@@ -5,6 +7,7 @@ export interface NewProjectDialogProps {
   projectName: string;
   status: string;
   busy: boolean;
+  opener?: HTMLElement | null;
   mode?: 'project' | 'from-template' | 'save-template';
   parentDirectoryTouched?: boolean;
   projectNameTouched?: boolean;
@@ -29,6 +32,7 @@ export function NewProjectDialog({
   projectName,
   status,
   busy,
+  opener,
   mode = 'project',
   parentDirectoryTouched = false,
   projectNameTouched = false,
@@ -41,6 +45,30 @@ export function NewProjectDialog({
   onCancel,
 }: NewProjectDialogProps): React.JSX.Element {
   const validation = validateNewProjectInput(parentDirectory, projectName);
+  // Capture the invoking control before autofocus moves into the dialog so an
+  // Escape or cancel returns keyboard focus to the launcher entry.
+  const returnFocusRef = useRef<HTMLElement | null>(
+    opener ?? (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null),
+  );
+  useEffect(() => {
+    const target = returnFocusRef.current;
+    return () => {
+      if (target?.isConnected) target.focus();
+    };
+  }, []);
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!busy) onCancel();
+    };
+    // Consume Escape before background tools and subtitle editors see it.
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [busy, onCancel]);
   const savingTemplate = mode === 'save-template';
   const heading = savingTemplate ? '存为模板' : mode === 'from-template' ? '从模板创建工程' : '新建项目';
   const showParentDirectoryValidation =
@@ -82,7 +110,8 @@ export function NewProjectDialog({
               placeholder={savingTemplate ? '选择或输入模板的存放文件夹' : '选择或输入新项目的存放文件夹'}
               value={parentDirectory}
             />
-            <button
+            <Button
+              variant="secondary"
               className="task4-hit-target"
               data-task4-core="new-project-choose-directory"
               data-testid="new-project-choose-directory"
@@ -91,7 +120,7 @@ export function NewProjectDialog({
               type="button"
             >
               浏览…
-            </button>
+            </Button>
           </span>
           {showParentDirectoryValidation ? (
             <small
@@ -110,6 +139,7 @@ export function NewProjectDialog({
             aria-describedby={
               showProjectNameValidation ? 'new-project-name-error' : undefined
             }
+            autoFocus
             data-testid="new-project-name"
             disabled={busy}
             onBlur={onProjectNameBlur}
@@ -131,7 +161,7 @@ export function NewProjectDialog({
           {status}
         </output>
         <div className="new-project-actions">
-          <button
+          <Button
             className="task4-hit-target"
             data-task4-core="new-project-confirm"
             data-testid="new-project-confirm"
@@ -140,8 +170,9 @@ export function NewProjectDialog({
             type="button"
           >
             {savingTemplate ? '保存模板' : '创建项目'}
-          </button>
-          <button
+          </Button>
+          <Button
+            variant="secondary"
             className="task4-hit-target"
             data-task4-core="new-project-cancel"
             data-testid="new-project-cancel"
@@ -150,7 +181,7 @@ export function NewProjectDialog({
             type="button"
           >
             取消
-          </button>
+          </Button>
         </div>
       </div>
     </div>

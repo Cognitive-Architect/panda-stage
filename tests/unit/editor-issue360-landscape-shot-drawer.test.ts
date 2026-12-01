@@ -13,19 +13,16 @@ describe('Issue #360 landscape Shot drawer', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const right = source('src/renderer/shell/RightWorkspace.tsx');
 
-    expect(left).toContain(
-      "auxiliaryContent={shellMode === 'landscape' ? undefined : projectUtilities}",
-    );
+    expect(left).not.toContain('auxiliaryContent');
     expect(left).not.toContain('<ProjectToolsDrawer');
     expect(dock).not.toContain('resource-activity-rail-project-tools');
     expect(right).toContain('<ProjectToolsDrawer');
     expect(right).toContain('data-testid={`right-activity-rail-${activity.id}`}');
-    expect(left).toContain('<ProjectRecoveryPanel');
-    expect(left).toContain('<LegacyCompatibilityActivity');
-    expect(dock).toContain('resource-activity-auxiliary');
-    expect(dock).toContain(
-      '!landscapePresentation && auxiliaryContent ? (',
-    );
+    expect(left).not.toContain('<ProjectRecoveryPanel');
+    expect(left).not.toContain('<LegacyCompatibilityActivity');
+    expect(dock).not.toContain('auxiliaryContent');
+    expect(dock).not.toContain('showCompatibility');
+    expect(dock).not.toContain('resource-activity-auxiliary');
     expect(dock).not.toContain('resource-activity-secondary-tools');
   });
 

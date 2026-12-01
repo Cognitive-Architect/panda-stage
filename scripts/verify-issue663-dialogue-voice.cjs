@@ -76,6 +76,13 @@ register('ASSET_PREVIEW_AUDIO_READ', (_e, r) => {
   const bytes = waves.get(r.assetId);
   return { ok: true, status: 'ready', assetId: r.assetId, mimeType: 'audio/wav', byteLength: bytes.length, bytes: new Uint8Array(bytes) };
 });
+register('ASSET_PREVIEW_AUDIO_INFO', (_e, r) => {
+  const bytes = waves.get(r.assetId);
+  if (!bytes) {
+    return { ok: false, error: { code: 'ASSET_PREVIEW_AUDIO_READ_FAILED', message: 'The sandboxed audio preview is unavailable.', assetId: String(r.assetId ?? '') } };
+  }
+  return { ok: true, status: 'ready', assetId: r.assetId, mimeType: 'audio/wav', byteLength: bytes.length };
+});
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const assert = (value, message) => { if (!value) throw new Error(message); };
 let win;
@@ -126,7 +133,7 @@ async function run() {
     await activate('[data-testid="dialogue-clip"]', false);
     await activate('[data-testid="right-activity-rail-properties"]', false);
     await wait(`document.querySelector('[data-testid="dialogue-inspector-audio"]')`);
-    assert(await js(`document.querySelector('.editor-shell').dataset.editorDeviceMode === 'cloud-touch' && document.querySelector('.editor-shell').dataset.editorShellLayout === 'landscape'`), 'Not landscape Cloud Touch');
+    assert(await js(`document.querySelector('.editor-shell').dataset.editorDeviceMode === 'desktop' && document.querySelector('.editor-shell').dataset.editorShellLayout === 'desktop'`), 'Not the desktop workbench');
     const baseline = await historyCount();
     await activate('[data-testid="dialogue-inspector-audio"]');
     await wait(`document.querySelectorAll('[data-testid="dialogue-inspector-audio-option"]').length === 4`);

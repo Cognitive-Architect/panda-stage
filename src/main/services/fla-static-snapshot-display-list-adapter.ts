@@ -258,7 +258,7 @@ function findTagEnd(xml: string, start: number): number {
   return -1;
 }
 
-function parseTagToken(xml: string, start: number): XmlToken | null {
+function parseTagToken(xml: string, start: number, readAttributes = true): XmlToken | null {
   if (xml[start] !== '<') return null;
   if (xml.startsWith('<!--', start)) {
     const end = xml.indexOf('-->', start + 4);
@@ -314,6 +314,10 @@ function parseTagToken(xml: string, start: number): XmlToken | null {
   if (!nameMatch) return null;
   const name = nameMatch[1] as string;
   const selfClosing = !closing && /\/\s*$/u.test(content);
+  // Subtree-boundary scans need only structural tokens. Re-decoding every
+  // descendant's attributes for each ancestor dominates large gradient inputs.
+  // Keep quote-aware tag boundaries and nesting checks identical in both paths.
+  if (!readAttributes) return { start, end, name, closing, selfClosing, attributes: {} };
   const attributeText = content.slice(name.length).replace(/\/\s*$/u, '');
   const attributes: Record<string, string> = {};
   const attributePattern = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/gu;
@@ -325,12 +329,12 @@ function parseTagToken(xml: string, start: number): XmlToken | null {
   return { start, end, name, closing, selfClosing, attributes };
 }
 
-function nextTagToken(xml: string, from: number): XmlToken | null {
+function nextTagToken(xml: string, from: number, readAttributes = true): XmlToken | null {
   let cursor = from;
   for (;;) {
     const start = xml.indexOf('<', cursor);
     if (start < 0) return null;
-    const token = parseTagToken(xml, start);
+    const token = parseTagToken(xml, start, readAttributes);
     if (!token) return null;
     if (token.name) return token;
     cursor = token.end;
@@ -342,7 +346,7 @@ function matchingElementEnd(xml: string, opening: XmlToken): number {
   let depth = 1;
   let cursor = opening.end;
   while (cursor < xml.length) {
-    const token = nextTagToken(xml, cursor);
+    const token = nextTagToken(xml, cursor, false);
     if (!token) return -1;
     if (token.name === opening.name) {
       if (token.closing) depth -= 1;

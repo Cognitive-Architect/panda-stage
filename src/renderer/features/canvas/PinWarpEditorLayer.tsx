@@ -77,14 +77,15 @@ export function PinWarpEditorLayer({
   const committedPinsRef = useRef(pinWarp.pins);
 
   const editingShotId = editing?.shotId ?? null;
+  const editingProjectInstanceId = editing?.projectInstanceId;
   const editingTimeMs = editing?.timeMs ?? null;
   const editingEnabled = editing?.enabled ?? false;
   const ownership = useMemo<PinWarpEditOwnership | null>(
     () =>
       editingShotId !== null && editingTimeMs !== null
-        ? { shotId: editingShotId, layerId, timeMs: editingTimeMs, eligible: editingEnabled }
+        ? { projectInstanceId: editingProjectInstanceId, shotId: editingShotId, layerId, timeMs: editingTimeMs, eligible: editingEnabled }
         : null,
-    [editingEnabled, editingShotId, editingTimeMs, layerId],
+    [editingEnabled, editingProjectInstanceId, editingShotId, editingTimeMs, layerId],
   );
   const sessionCurrent = isPinWarpEditSessionCurrent(session, ownership);
   // Sync these refs with the latest committed render *before* React can remove
@@ -156,11 +157,21 @@ export function PinWarpEditorLayer({
   useLayoutEffect(() => {
     if (session === null) return;
     const cancel = (): void => cancelSession();
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelSession();
+    };
     window.addEventListener('pointercancel', cancel, true);
     window.addEventListener('touchcancel', cancel, true);
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointercancel', cancel, true);
       window.removeEventListener('touchcancel', cancel, true);
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [cancelSession, session]);
 
@@ -216,6 +227,7 @@ export function PinWarpEditorLayer({
     setDraft(null);
   };
   const previewPin = (pinIndex: number, point: PinWarpPoint): void => {
+    if (ownership !== ownershipRef.current) return;
     const active = sessionRef.current;
     if (!active || !isPinWarpEditSessionCurrent(active, ownershipRef.current)) {
       // A preview from an already invalidated gesture must not revive a draft.
@@ -227,6 +239,9 @@ export function PinWarpEditorLayer({
     );
   };
   const commitPin = (pinIndex: number, point: PinWarpPoint): void => {
+    // A detached handle from an earlier tool/context must not finish a newer
+    // gesture, even when shot/layer/time happen to be equal again.
+    if (ownership !== ownershipRef.current) return;
     const active = sessionRef.current;
     // stopDrag may fire dragend during cancellation; the disarmed session
     // must neither commit nor discard the handle before it has been restored.

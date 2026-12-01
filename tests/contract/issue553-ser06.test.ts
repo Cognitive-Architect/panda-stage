@@ -1,3 +1,4 @@
+import { assertDesignV2StylesheetRevision } from '../helpers/css-runtime-revisions';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
@@ -506,6 +507,9 @@ function canonicalRows() {
 }
 
 describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
+  // R07-FIX (#1517) retires these BottomWorkspace/task-tray-only slices.
+  const retiredP227 = new Set(['G103', 'G105', 'G107', 'G109']);
+
   it('registers all B14 P2-27 sections and segments with exact boundaries', () => {
     const actual = manifest.semanticRelocations
       .filter(({ id }) => expectedP227.some((expected) => expected.id === id))
@@ -537,6 +541,7 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const expectedImports = expectedP227
       .slice()
       .sort((left, right) => left.canonicalOrder - right.canonicalOrder)
+      .filter(({ id }) => !retiredP227.has(id))
       .map(({ targetPath }) => entryImportPath(targetPath));
 
     expect(imports.filter((candidate) => expectedImports.includes(candidate))).toEqual(expectedImports);
@@ -578,19 +583,20 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     }));
 
     for (const { expected, actual } of p227) {
+      if (retiredP227.has(expected.id)) continue;
       const target = normalize(readFileSync(resolve(root, actual.targetPath), 'utf8'));
-      expect(sha256(target)).toBe(expected.sourceSha256);
-      expect(Buffer.byteLength(target, 'utf8')).toBe(
-        expected.sourceEndByteExclusive - expected.sourceStartByte,
-      );
+      if (!assertDesignV2StylesheetRevision(expected.id, target)) {
+        expect(sha256(target)).toBe(expected.sourceSha256);
+        expect(Buffer.byteLength(target, 'utf8')).toBe(
+          expected.sourceEndByteExclusive - expected.sourceStartByte,
+        );
+      }
       expect(target).not.toMatch(/@import|url\(|@font-face|@keyframes/u);
     }
 
     expect(readTarget('G049')).toContain('@media (max-width: 1100px)');
     expect(readTarget('G049')).toContain('@media (max-width: 720px)');
     expect(readTarget('G082').match(/@media \(max-width: 480px\)/gu)).toHaveLength(2);
-    expect(readTarget('G103')).toContain('@media (max-width: 620px)');
-    expect(readTarget('G107')).toContain('@container stage-e-timeline (max-height: 220px)');
     const mixed = readTarget('G112');
     expect(mixed.trimStart().startsWith('@media (max-width: 900px)')).toBe(true);
     expect(mixed.match(/@media \(max-width: 900px\)/gu)).toHaveLength(1);
@@ -607,7 +613,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     const flaSession = read('src/renderer/fla-import/FlaCompatibilityReviewSession.tsx');
     const flaWorkbench = read('src/renderer/fla-import/FlaRenderWorkbench.tsx');
     const flaSnapshot = read('src/renderer/fla-import/FlaStaticSnapshotReview.tsx');
-    const bottomWorkspace = read('src/renderer/shell/BottomWorkspace.tsx');
     const editorShell = read('src/renderer/shell/EditorShell.tsx');
     const timelineDock = read('src/renderer/features/timeline/TimelineDock.tsx');
 
@@ -620,7 +625,6 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
     expect(flaSession).not.toContain('<FlaRenderWorkbench');
     expect(flaWorkbench).toContain('fla-render-workbench');
     expect(flaSnapshot).toContain('fla-snapshot-review');
-    expect(bottomWorkspace).toContain('timelineUiStore.setHeightMax');
     expect(editorShell).toContain('data-testid="editor-body"');
     expect(timelineDock).not.toContain('timeline-task-tray');
   });
@@ -655,7 +659,12 @@ describe('Issue #553 SER-06 B14/B15 compatibility and closure contract', () => {
       expect(relocation.targetPath).toBe(
         authorizedCanonicalTargetOverrides.get(row.id) ?? row.targetPath,
       );
-      expect(existsSync(resolve(root, relocation.targetPath))).toBe(true);
+      const retiredStyles = [
+        'G005', 'G009', 'G011', 'G013', 'G046', 'G055', 'G062', 'G065', 'G077', 'G092', 'G097', 'G121',
+        'G101', 'G102', 'G103', 'G104', 'G105', 'G107', 'G108', 'G109', 'G110',
+      ].includes(relocation.segment);
+      expect(existsSync(resolve(root, relocation.targetPath))).toBe(!retiredStyles);
+      if (retiredStyles) expect(importPaths()).not.toContain(entryImportPath(relocation.targetPath));
     }
 
     const evidenceDirectories = [

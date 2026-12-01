@@ -56,10 +56,10 @@ export function StartScreen({
     onOpenProjectFromChooser ?? onChooseProjectDirectory;
 
   return (
-    <>
+    <div className="launcher-columns" data-testid="project-launcher-columns">
       <section
         aria-labelledby="recovery-heading"
-        className="recovery-panel"
+        className="recovery-panel launcher-primary"
         data-project-launcher-panel="true"
         data-project-launcher-state={
           currentProject ? 'current-project' : 'no-project'
@@ -132,7 +132,7 @@ export function StartScreen({
                 </code>
               </div>
             </div>
-            <button
+            <Button
               className="launcher-continue-button task4-hit-target"
               data-task4-core="return-to-editor"
               data-testid="return-to-editor"
@@ -142,15 +142,9 @@ export function StartScreen({
             >
               <span>继续创作</span>
               <DecorativeIcon icon={ArrowRight} size={19} strokeWidth={2.2} />
-            </button>
+            </Button>
           </section>
-        ) : (
-          <div
-            aria-hidden="true"
-            className="project-launcher-banner"
-            data-testid="project-launcher-banner"
-          />
-        )}
+        ) : null}
 
         <NewProjectEntry
           busy={busy}
@@ -179,11 +173,13 @@ export function StartScreen({
           {status}
         </output>
       </section>
-      <RecentProjectsPanel
-        onOpenProject={onOpenRecentProject}
-        presentation="launcher"
-        refreshToken={recentRefreshToken}
-      />
-    </>
+      <div className="launcher-recent">
+        <RecentProjectsPanel
+          onOpenProject={onOpenRecentProject}
+          presentation="launcher"
+          refreshToken={recentRefreshToken}
+        />
+      </div>
+    </div>
   );
 }

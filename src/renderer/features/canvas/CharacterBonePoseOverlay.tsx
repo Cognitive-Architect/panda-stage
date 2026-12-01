@@ -302,7 +302,12 @@ export function CharacterBonePoseOverlay({
       cancelDrag('已取消骨骼手势。');
     };
     window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
+    const onBlur = (): void => cancelDrag();
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onBlur);
+    };
   }, [activeDrag]);
 
   if (!projection || poses.length === 0 || joints.length === 0) return null;

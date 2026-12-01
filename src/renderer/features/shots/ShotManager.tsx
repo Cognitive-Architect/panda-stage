@@ -8,6 +8,7 @@ import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
+import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
@@ -32,6 +33,12 @@ export interface ShotManagerProps {
   presentation?: ShotManagerPresentation;
   /** Presentation-only seam for the selected Shot detail surface. */
   shotEditorPresentation?: ShotEditorPresentation;
+  /** The Shot activity is the visible resource activity. */
+  active?: boolean;
+  /** The hosting workbench panel is visible (not closed or folded). */
+  panelVisible?: boolean;
+  /** The formal editor playback owner is preparing or playing. */
+  playbackActive?: boolean;
 }
 
 export function ShotManager({
@@ -41,6 +48,9 @@ export function ShotManager({
   hideHeading = false,
   presentation = 'default',
   shotEditorPresentation = 'default',
+  active = true,
+  panelVisible = true,
+  playbackActive = false,
 }: ShotManagerProps): React.JSX.Element {
   const selectedShotId = useSyncExternalStore(
     shotStore.subscribe,
@@ -255,7 +265,10 @@ export function ShotManager({
         />
       ) : view === 'auto-scene' ? (
         <AutoScenePanel
+          active={active}
           onBack={() => onViewChange('list')}
+          panelVisible={panelVisible}
+          playbackActive={playbackActive}
           snapshot={snapshot}
         />
       ) : (
@@ -340,9 +353,7 @@ export function ShotManager({
             setTemplateImportSession(null);
             const createdShotId = result.createdShotIds[0];
             if (createdShotId) shotStore.select(createdShotId);
-            setStatus(
-              `已从“${result.sourceProjectName}”导入 ${result.createdShotCount} 个镜头模板镜头。`,
-            );
+            setStatus(describeCrossProjectImportResult(result));
           }}
           session={templateImportSession}
           snapshot={snapshot}

@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useLayoutEffect,
+  useContext,
   useRef,
   useState,
   useSyncExternalStore,
@@ -29,6 +31,8 @@ import {
   positionAuthoringSessionStore,
   usePositionAuthoringSession,
 } from '../../stores/positionAuthoringSessionStore';
+import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
+import { NumericField } from '../../ui/NumericField';
 import { Button, DecorativeIcon } from '../../ui';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { FlaGraphicChildTransform } from './FlaGraphicChildTransform';
@@ -86,6 +90,11 @@ export interface LayerTransformPanelProps {
 }
 
 export interface LayerTransformController {
+  numericScope?: string;
+  numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
+  previewNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
+  commitNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
+  cancelNumeric?: () => void;
   layer: Layer | null;
   isBackgroundLayer: boolean;
   selectedLayerId: string | null;
@@ -120,8 +129,6 @@ export interface LayerTransformController {
     draftOverride?: LayerTransformDraft,
   ) => CommitPositionDraftResult;
   resetTransform: () => void;
-  adjustScale: (direction: -1 | 1) => void;
-  adjustRotation: (direction: -1 | 1) => void;
   toggleFlip: () => void;
 }
 
@@ -130,9 +137,6 @@ export interface LayerTransformControllerOptions {
   compact?: boolean;
   commitBoundaryRef?: RefObject<HTMLElement | null>;
 }
-
-const SCALE_STEP = 0.1;
-const ROTATION_STEP_DEG = 15;
 
 /** Format the domain scale as an editable, user-facing percentage. */
 export function formatScalePercent(scale: number): string {
@@ -149,19 +153,6 @@ export function parseScalePercentDraft(percentDraft: string): string {
 }
 
 /** Step a percentage draft while respecting the existing domain scale bounds. */
-export function stepScalePercentDraft(
-  percentDraft: string,
-  direction: -1 | 1,
-): string | null {
-  if (!percentDraft.trim()) return null;
-  const percent = Number(percentDraft);
-  if (!Number.isFinite(percent)) return null;
-  const nextScale = Math.min(
-    LAYER_MAX_SCALE,
-    Math.max(LAYER_MIN_SCALE, percent / 100 + direction * SCALE_STEP),
-  );
-  return formatScalePercent(nextScale);
-}
 
 export function canRunTransformAction(
   result: CommitTransformDraftResult,
@@ -237,6 +228,8 @@ export function useLayerTransformController({
   compact = false,
   commitBoundaryRef,
 }: LayerTransformControllerOptions = {}): LayerTransformController {
+  const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
+  const positionPreviewStart = useRef<{ previous: Point; session: NonNullable<ReturnType<typeof positionAuthoringSessionStore.getActiveSessionHandle>> } | null>(null);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -376,10 +369,22 @@ export function useLayerTransformController({
       : staticBasePositionDraft;
   const basePositionX = basePositionDraft?.x;
   const basePositionY = basePositionDraft?.y;
+  const formalPosition = positionAuthoringSnapshot?.mainPosition ?? (temporalInspection && !motionEditableLayer
+    ? positionMain
+    : displayLayerX !== undefined && displayLayerY !== undefined ? { x: displayLayerX, y: displayLayerY } : null);
+  const numericCommittedValue = (key: keyof LayerTransformDraft): string => {
+    if (!layer) return '';
+    switch (key) {
+      case 'x': case 'y': return formalPosition ? formatPositionDisplay(formalPosition[key]) : '';
+      case 'scale': return formatScalePercent(displayLayerScale ?? layer.scaleX);
+      case 'rotationDeg': return String(displayLayerRotation ?? layer.rotationDeg);
+      case 'opacity': return String(layer.opacity);
+    }
+  };
 
   useEffect(() => () => opacitySessionRef.current?.cancel(), []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     opacitySessionRef.current?.cancel();
     opacitySessionRef.current = null;
     opacityGestureKindRef.current = null;
@@ -475,6 +480,7 @@ export function useLayerTransformController({
     positionHoldAvailable,
     supportedLayerMotion,
     temporalInspection,
+    snapshot?.revision,
   ]);
 
   const updateDraft = (
@@ -482,22 +488,26 @@ export function useLayerTransformController({
     value: string,
   ): void => {
     draftVersionRef.current += 1;
-    const nextDraft = { ...draft, [key]: value };
+    const nextDraft = { ...draftRef.current, [key]: value };
+    draftRef.current = nextDraft;
     setDraft(nextDraft);
     if (positionAuthoringActive && (key === 'x' || key === 'y')) {
       const point = positionDraftPoint(nextDraft);
-      if (point) positionSessionRef.current?.setDraft(point);
+      if (point) {
+        const restoredCoordinate = formalPosition && value === numericCommittedValue(key) ? formalPosition[key] : point[key];
+        positionSessionRef.current?.setDraft({ ...point, [key]: restoredCoordinate });
+      }
     }
   };
 
   const updateScalePercentDraft = (value: string): void => {
     draftVersionRef.current += 1;
-    scalePercentEditedRef.current = true;
+    scalePercentEditedRef.current = value !== numericCommittedValue('scale');
     setScalePercentDraft(value);
-    setDraft((current) => ({
-      ...current,
-      scale: parseScalePercentDraft(value),
-    }));
+    const scale = scalePercentEditedRef.current ? parseScalePercentDraft(value) : String(displayLayerScale ?? layer?.scaleX ?? '');
+    const nextDraft = { ...draftRef.current, scale };
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
   };
 
   const updateOpacityPercentDraft = (value: string): void => {
@@ -614,13 +624,15 @@ export function useLayerTransformController({
   const draftForCommit = (
     draftValue: LayerTransformDraft,
     scaleValue = scalePercentDraft,
-  ): LayerTransformDraft =>
-    compact && scalePercentEditedRef.current
-      ? {
-          ...draftValue,
-          scale: parseScalePercentDraft(scaleValue),
-        }
-      : draftValue;
+  ): LayerTransformDraft => {
+    if (!compact) return draftValue;
+    const position = resolvePositionDraftForCommit(draftValue, formalPosition);
+    return {
+      ...draftValue,
+      ...(position ? { x: String(position.x), y: String(position.y) } : {}),
+      scale: scalePercentEditedRef.current ? parseScalePercentDraft(scaleValue) : draftValue.scale,
+    };
+  };
 
   const positionDraftPoint = (draftValue: LayerTransformDraft): Point | null => {
     return resolvePositionDraftForCommit(
@@ -702,12 +714,128 @@ export function useLayerTransformController({
     return result.status === 'rejected' ? 'invalid' : 'stale';
   };
 
+  const applyTransform = (transform: LayerTransformInput, reason: string, preview: boolean) => {
+    if (!layer) return null;
+    if (supportedLayerMotion && reason !== 'opacity') {
+      const liveTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
+      const autoKey = timelineUiStore.getSnapshot().layerMotionAutoKey;
+      const currentProject = editorProjectStore.getSnapshot()?.project;
+      const currentShot = currentProject?.shots.find((candidate) => candidate.id === shotId);
+      const currentEvaluated = currentProject && currentShot
+        ? evaluateShotAtTime(currentShot, liveTimeMs, currentProject).layers.find(
+            (candidate) => candidate.id === layer.id,
+          )
+        : undefined;
+      const patch: {
+        x?: number;
+        y?: number;
+        scaleX?: number;
+        scaleY?: number;
+        rotationDeg?: number;
+      } = {};
+      if (!currentEvaluated || Math.abs(transform.x - currentEvaluated.x) > 1e-6) {
+        patch.x = transform.x;
+      }
+      if (!currentEvaluated || Math.abs(transform.y - currentEvaluated.y) > 1e-6) {
+        patch.y = transform.y;
+      }
+      if (!currentEvaluated || Math.abs(transform.scale - currentEvaluated.scaleX) > 1e-6) {
+        patch.scaleX = transform.scale;
+        patch.scaleY = currentEvaluated?.parentSpace
+          ? currentEvaluated.scaleY * (transform.scale / currentEvaluated.scaleX)
+          : transform.scale;
+      }
+      if (
+        !currentEvaluated ||
+        Math.abs(transform.rotationDeg - currentEvaluated.rotationDeg) > 1e-6
+      ) {
+        patch.rotationDeg = transform.rotationDeg;
+      }
+      const appearance = liveTimeMs === 0 && transform.opacity !== layer.opacity ? { opacity: transform.opacity } : undefined;
+      return preview
+        ? layerStore.previewMotionTransform(layer.id, liveTimeMs, autoKey, patch, appearance)
+        : layerStore.applyMotionTransform(layer.id, liveTimeMs, autoKey, patch, appearance);
+    } else {
+      return preview ? layerStore.previewTransform(layer.id, transform) : layerStore.updateTransform(layer.id, transform);
+    }
+  };
+
+  const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id,
+    timelineUi.currentTimeMs, timelineUi.layerMotionAutoKey, positionAuthoringSnapshot?.sessionId]);
+  const currentNumericTarget = () => Boolean(layer && !layer.locked && snapshot &&
+    editorProjectStore.getProjectInstanceId() === projectInstanceId &&
+    editorProjectStore.getSnapshot()?.revision === snapshot.revision &&
+    shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === layer.id &&
+    timelineUiStore.getSnapshot().currentTimeMs === timelineUi.currentTimeMs &&
+    timelineUiStore.getSnapshot().layerMotionAutoKey === timelineUi.layerMotionAutoKey &&
+    positionAuthoringSessionStore.getActiveSessionHandle()?.sessionId === positionAuthoringSnapshot?.sessionId);
+  const numericDraft = (key: keyof LayerTransformDraft, value: number): LayerTransformDraft => ({
+    ...draftRef.current, [key]: String(key === 'scale' || key === 'opacity' ? value / 100 : value),
+  });
+  const previewNumeric = (key: keyof LayerTransformDraft, value: number) => {
+    if (!currentNumericTarget() || !layer || !shotId || !snapshot || isBackgroundLayer) return;
+    if (key === 'opacity') {
+      beginOpacityPreview('pointer');
+      opacitySessionRef.current?.setOpacity(value / 100);
+      return;
+    }
+    const next = numericDraft(key, value);
+    if (positionAuthoringActive && (key === 'x' || key === 'y')) {
+      const session = positionSessionRef.current;
+      const point = positionDraftPoint(next);
+      if (session && point && positionMain) {
+        positionPreviewStart.current ??= { previous: positionMain, session };
+        session.setDraft(point);
+      }
+      return;
+    }
+    if (!(motionEditableLayer ? canCommitAnimationBaseTransformAtTime(timelineUi.currentTimeMs) : !temporalInspection)) return;
+    try {
+      const project = applyTransform(parseLayerTransformDraft(next, layer.flipX), 'action', true);
+      if (project) setCanvasPreview?.({ project, instance: projectInstanceId, revision: snapshot.revision,
+        shotId, layerId: layer.id, timeMs: timelineUi.currentTimeMs });
+    } catch {
+      setCanvasPreview?.(null);
+    }
+  };
+  const cancelNumeric = () => {
+    setCanvasPreview?.(null);
+    const position = positionPreviewStart.current;
+    positionPreviewStart.current = null;
+    if (position && positionAuthoringSessionStore.getActiveSessionHandle() === position.session) {
+      position.session.setDraft(position.previous);
+    }
+    if (opacitySessionRef.current) cancelOpacityPreview();
+  };
+  const commitNumeric = (key: keyof LayerTransformDraft, value: number) => {
+    const current = currentNumericTarget();
+    setCanvasPreview?.(null);
+    if (!current) { cancelNumeric(); return; }
+    positionPreviewStart.current = null;
+    if (key === 'opacity') {
+      updateOpacityPercentDraft(String(value));
+      finishOpacityPreview();
+      return;
+    }
+    const draft = numericDraft(key, value);
+    const percent = key === 'scale' ? String(value) : scalePercentDraft;
+    if (key === 'scale') scalePercentEditedRef.current = true;
+    draftVersionRef.current += 1;
+    const result = commitPendingDraft('action', draft, percent);
+    if (canRunTransformAction(result)) {
+      draftRef.current = draft;
+      setDraft(draft);
+      if (key === 'scale') setScalePercentDraft(percent);
+    }
+  };
+
   const commitPendingDraft = (
     reason: 'action' | 'blur' | 'submit' | 'opacity',
     draftOverride = draft,
     scaleValue = scalePercentDraft,
   ): CommitTransformDraftResult => {
     if (!layer) return 'invalid';
+    if (compact && !layer.locked && !currentNumericTarget()) return 'temporal-preview';
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
     const animationBaseEdit =
       reason !== 'opacity' &&
@@ -767,46 +895,7 @@ export function useLayerTransformController({
           const transform = parseLayerTransformDraft(nextDraft, layer.flipX);
           revisionBefore =
             editorProjectStore.getSnapshot()?.revision ?? null;
-          if (supportedLayerMotion && reason !== 'opacity') {
-            const liveTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-            const autoKey = timelineUiStore.getSnapshot().layerMotionAutoKey;
-            const currentProject = editorProjectStore.getSnapshot()?.project;
-            const currentShot = currentProject?.shots.find((candidate) => candidate.id === shotId);
-            const currentEvaluated = currentProject && currentShot
-              ? evaluateShotAtTime(currentShot, liveTimeMs, currentProject).layers.find(
-                  (candidate) => candidate.id === layer.id,
-                )
-              : undefined;
-            const patch: {
-              x?: number;
-              y?: number;
-              scaleX?: number;
-              scaleY?: number;
-              rotationDeg?: number;
-            } = {};
-            if (!currentEvaluated || Math.abs(transform.x - currentEvaluated.x) > 1e-6) {
-              patch.x = transform.x;
-            }
-            if (!currentEvaluated || Math.abs(transform.y - currentEvaluated.y) > 1e-6) {
-              patch.y = transform.y;
-            }
-            if (!currentEvaluated || Math.abs(transform.scale - currentEvaluated.scaleX) > 1e-6) {
-              patch.scaleX = transform.scale;
-              patch.scaleY = currentEvaluated?.parentSpace
-                ? currentEvaluated.scaleY * (transform.scale / currentEvaluated.scaleX)
-                : transform.scale;
-            }
-            if (
-              !currentEvaluated ||
-              Math.abs(transform.rotationDeg - currentEvaluated.rotationDeg) > 1e-6
-            ) {
-              patch.rotationDeg = transform.rotationDeg;
-            }
-            const appearance = liveTimeMs === 0 && transform.opacity !== layer.opacity ? { opacity: transform.opacity } : undefined;
-            layerStore.applyMotionTransform(layer.id, liveTimeMs, autoKey, patch, appearance);
-          } else {
-            layerStore.updateTransform(layer.id, transform);
-          }
+          applyTransform(transform, reason, false);
           revisionAfter =
             editorProjectStore.getSnapshot()?.revision ?? null;
         },
@@ -882,54 +971,6 @@ export function useLayerTransformController({
         error instanceof Error ? error.message : '变换重置失败。',
       );
     }
-  };
-
-  const adjustScale = (direction: -1 | 1): void => {
-    const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    const canEdit = motionEditableLayer
-      ? canCommitAnimationBaseTransformAtTime(currentTimeMs)
-      : isLayerTransformEditableAtTime(currentTimeMs);
-    if (!canEdit) {
-      rejectTemporalTransformWrite();
-      return;
-    }
-    const nextPercent = stepScalePercentDraft(scalePercentDraft, direction);
-    if (nextPercent === null) {
-      setStatus('缩放数值必须是有限数字。');
-      return;
-    }
-    const nextDraft = {
-      ...draft,
-      scale: parseScalePercentDraft(nextPercent),
-    };
-    draftVersionRef.current += 1;
-    scalePercentEditedRef.current = true;
-    setScalePercentDraft(nextPercent);
-    setDraft(nextDraft);
-    commitPendingDraft('action', nextDraft, nextPercent);
-  };
-
-  const adjustRotation = (direction: -1 | 1): void => {
-    const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
-    const canEdit = motionEditableLayer
-      ? canCommitAnimationBaseTransformAtTime(currentTimeMs)
-      : isLayerTransformEditableAtTime(currentTimeMs);
-    if (!canEdit) {
-      rejectTemporalTransformWrite();
-      return;
-    }
-    const currentRotation = Number(draft.rotationDeg);
-    if (!Number.isFinite(currentRotation)) {
-      setStatus('旋转数值必须是有限数字。');
-      return;
-    }
-    const nextDraft = {
-      ...draft,
-      rotationDeg: String(currentRotation + direction * ROTATION_STEP_DEG),
-    };
-    draftVersionRef.current += 1;
-    setDraft(nextDraft);
-    commitPendingDraft('action', nextDraft);
   };
 
   const toggleFlip = (): void => {
@@ -1039,6 +1080,11 @@ export function useLayerTransformController({
     positionHoldAvailable,
     positionMain,
     setStatus,
+    numericScope,
+    numericCommittedValue,
+    commitNumeric,
+    previewNumeric,
+    cancelNumeric,
     updateDraft,
     updateScalePercentDraft,
     updateOpacityPercentDraft,
@@ -1050,8 +1096,6 @@ export function useLayerTransformController({
     createPositionHold,
     commitPositionDraft,
     resetTransform,
-    adjustScale,
-    adjustRotation,
     toggleFlip,
   };
 }
@@ -1084,8 +1128,6 @@ function LayerTransformPanelView({
     positionAuthoringActive = false,
     positionAuthoringAvailable = false,
     positionHoldAvailable = false,
-    adjustRotation,
-    adjustScale,
     commitPendingDraft,
     createPositionHold = () => undefined,
     startPositionAuthoring = () => undefined,
@@ -1114,6 +1156,16 @@ function LayerTransformPanelView({
       (layer?.source.kind === 'animation' || supportedLayerMotion
         ? !animationBaseTransformEditable
         : temporalInspection && !positionAuthoringActive),
+  );
+
+  const numericField = (key: keyof LayerTransformDraft, label: string, scrubLabel: string, value: string,
+    step: number, disabled: boolean, testId?: string, min?: number, max?: number) => (
+    <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
+      min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
+      committedValue={controller.numericCommittedValue?.(key)}
+      onTextChange={text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
+      onPreview={value => controller.previewNumeric?.(key, value)}
+      onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />
   );
 
   const resetButton = layer && showResetTransform ? (
@@ -1272,32 +1324,8 @@ function LayerTransformPanelView({
                 data-testid="layer-transform-position"
               >
                 <span className="layer-transform-control-label">位置</span>
-                <label>
-                  X
-                  <input
-                    aria-label="X（中心）"
-                    data-testid="layer-transform-x"
-                    disabled={positionControlsDisabled}
-                    inputMode="decimal"
-                    onChange={(event) =>
-                      updateDraft('x', event.target.value)
-                    }
-                    value={draft.x}
-                  />
-                </label>
-                <label>
-                  Y
-                  <input
-                    aria-label="Y（中心）"
-                    data-testid="layer-transform-y"
-                    disabled={positionControlsDisabled}
-                    inputMode="decimal"
-                    onChange={(event) =>
-                      updateDraft('y', event.target.value)
-                    }
-                    value={draft.y}
-                  />
-                </label>
+                {numericField('x', 'X（中心）', 'X', draft.x, 1, positionControlsDisabled, 'layer-transform-x')}
+                {numericField('y', 'Y（中心）', 'Y', draft.y, 1, positionControlsDisabled, 'layer-transform-y')}
               </div>
               <div
                 className="position-authoring-entry"
@@ -1337,72 +1365,12 @@ function LayerTransformPanelView({
                 data-testid="layer-transform-scale"
               >
                 <span className="layer-transform-control-label">缩放</span>
-                <div className="layer-transform-stepper">
-                  <button
-                    aria-label="缩小缩放"
-      disabled={baseTransformControlsDisabled}
-                    onClick={() => adjustScale(-1)}
-                    type="button"
-                  >
-                    −
-                  </button>
-                  <label className="layer-transform-stepper-value">
-                    <input
-                      aria-label="缩放百分比"
-                      disabled={baseTransformControlsDisabled}
-                      inputMode="decimal"
-                      onChange={(event) =>
-                        updateScalePercentDraft(event.target.value)
-                      }
-                      value={scalePercentDraft}
-                    />
-                    <span aria-hidden="true">%</span>
-                  </label>
-                  <button
-                    aria-label="放大缩放"
-                    disabled={baseTransformControlsDisabled}
-                    onClick={() => adjustScale(1)}
-                    type="button"
-                  >
-                    +
-                  </button>
-                </div>
+                {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
+                  undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
               </div>
-              <div
-                className="layer-transform-control-row layer-transform-stepper-row"
-                data-testid="layer-transform-rotation"
-              >
+              <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
                 <span className="layer-transform-control-label">旋转</span>
-                <div className="layer-transform-stepper">
-                  <button
-                    aria-label="减少旋转角度"
-                    disabled={baseTransformControlsDisabled}
-                    onClick={() => adjustRotation(-1)}
-                    type="button"
-                  >
-                    −
-                  </button>
-                  <label className="layer-transform-stepper-value">
-                    <input
-                      aria-label="旋转角度"
-                      disabled={baseTransformControlsDisabled}
-                      inputMode="decimal"
-                      onChange={(event) =>
-                        updateDraft('rotationDeg', event.target.value)
-                      }
-                      value={draft.rotationDeg}
-                    />
-                    <span aria-hidden="true">°</span>
-                  </label>
-                  <button
-                    aria-label="增加旋转角度"
-                    disabled={baseTransformControlsDisabled}
-                    onClick={() => adjustRotation(1)}
-                    type="button"
-                  >
-                    +
-                  </button>
-                </div>
+                {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-action-row">
                 {flipButton}

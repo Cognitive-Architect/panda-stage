@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   characterActionInstancePivotTargets,
   characterActionSourceExtentMs,
@@ -15,6 +15,7 @@ import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from '../../.
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
 import { Button } from '../../ui/Button';
 
@@ -66,6 +67,38 @@ export function CharacterActionAtTimeControl({
     loop: boolean;
   } | null>(null);
   const [error, setError] = useState('');
+  const startInput = useRef<HTMLInputElement>(null);
+  const section = useRef<HTMLDetailsElement>(null);
+  // Selection can arrive while the timeline owns a pointer gesture. Only an
+  // explicit "edit this action" intent may pull keyboard focus into the field;
+  // passive selection sync must not steal pointer capture mid-drag.
+  const focusStartInput = useRef(false);
+  const selectedEventId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
+  const externalEdit = useRef<string | null>(null);
+  const selectedEvent = shot.timelineEvents.find((event): event is CharacterActionEvent =>
+    event.type === 'character-action' && event.id === selectedEventId && event.layerId === layer.id);
+  useLayoutEffect(() => {
+    if (!selectedEvent) {
+      if (externalEdit.current && editing?.id === externalEdit.current) {
+        setEditing(null);
+        setManualRange(null);
+        setAdjusting(false);
+      }
+      externalEdit.current = null;
+      return;
+    }
+    externalEdit.current = selectedEvent.id;
+    if (section.current) section.current.open = true;
+    setEditing({ id: selectedEvent.id, actionId: selectedEvent.actionId });
+    setManualRange({ startMs: selectedEvent.startMs, endMs: selectedEvent.endMs });
+    setError('');
+  }, [selectedEvent?.id, selectedEvent?.actionId, selectedEvent?.startMs, selectedEvent?.endMs]);
+  useLayoutEffect(() => {
+    const requested = focusStartInput.current;
+    focusStartInput.current = false;
+    if (!requested || !editing) return;
+    startInput.current?.focus();
+  }, [editing?.id]);
   if (!character || layer.source.kind !== 'character' || actions.length === 0) return null;
   const events = shot.timelineEvents
     .filter((event): event is CharacterActionEvent => event.type === 'character-action' && event.layerId === layer.id)
@@ -81,6 +114,7 @@ export function CharacterActionAtTimeControl({
   const validRange = Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs >= 0 && startMs < endMs && endMs <= shot.durationMs;
 
   const resetRange = (): void => {
+    if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
     setManualRange(null);
     setAdjusting(false);
@@ -198,33 +232,34 @@ export function CharacterActionAtTimeControl({
   };
 
   return (
-    <section className="expression-at-time character-action-at-time" data-testid="character-action-at-time">
-      <div className="expression-at-time-heading">
-        <h3>动作</h3>
-        <time>{formatTimecode(currentTimeMs)}</time>
-      </div>
-      <div className="character-action-range-fields">
-        <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
-          onChange={(event) => {
-            if (editing) setEditing({ ...editing, actionId: event.target.value });
-            else setSelectedActionId(event.target.value);
-            setError('');
-          }}>
-          {actions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
-        </select>
-        {editing || adjusting ? <>
-          <label>开始（毫秒） <input aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
-            disabled={layer.locked} value={startMs} onChange={(event) => setManualRange({ startMs: Number(event.target.value), endMs })} /></label>
-          <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
-            disabled={layer.locked} value={endMs} onChange={(event) => setManualRange({ startMs, endMs: Number(event.target.value) })} /></label>
-        </> : null}
-        <Button disabled={layer.locked || !validRange} onClick={save}>
-          {editing ? '更新' : '添加动作'}
-        </Button>
-        {editing || adjusting
-          ? <Button variant="secondary" onClick={resetRange}>取消</Button>
-          : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
-      </div>
+    <details ref={section} className="right-inspector-section" data-testid="character-action-at-time">
+      <summary>动作</summary>
+      <div className="expression-at-time character-action-at-time">
+        <div className="expression-at-time-heading">
+          <time>{formatTimecode(currentTimeMs)}</time>
+        </div>
+        <div className="character-action-range-fields">
+          <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
+            onChange={(event) => {
+              if (editing) setEditing({ ...editing, actionId: event.target.value });
+              else setSelectedActionId(event.target.value);
+              setError('');
+            }}>
+            {actions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
+          </select>
+          {editing || adjusting ? <>
+            <label>开始（毫秒） <input ref={startInput} aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
+              disabled={layer.locked} value={startMs} onChange={(event) => setManualRange({ startMs: Number(event.target.value), endMs })} /></label>
+            <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
+              disabled={layer.locked} value={endMs} onChange={(event) => setManualRange({ startMs, endMs: Number(event.target.value) })} /></label>
+          </> : null}
+          <Button disabled={layer.locked || !validRange} onClick={save}>
+            {editing ? '更新' : '添加动作'}
+          </Button>
+          {editing || adjusting
+            ? <Button variant="secondary" onClick={resetRange}>取消</Button>
+            : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
+        </div>
       {events.length > 0 ? <div className="expression-at-time-events">
         <ul aria-label="角色动作段">
           {events.map((event) => {
@@ -249,6 +284,11 @@ export function CharacterActionAtTimeControl({
                 </button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
                   aria-label={`编辑动作段 ${name}`} onClick={() => {
+                    if (editing?.id === event.id) {
+                      startInput.current?.focus();
+                      return;
+                    }
+                    focusStartInput.current = true;
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
                   }}>编辑</button>
@@ -362,6 +402,7 @@ export function CharacterActionAtTimeControl({
         </ul>
       </div> : null}
       {error ? <p className="expression-at-time-error" role="alert">{error}</p> : null}
-    </section>
+      </div>
+    </details>
   );
 }

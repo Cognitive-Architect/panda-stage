@@ -35,7 +35,7 @@ const MODEL_PATH = 'src/renderer/shell/productPreviewModel.ts';
 const AUDIO_PATH = 'src/renderer/shell/productPreviewAudio.ts';
 const IMAGES_PATH = 'src/renderer/shell/productPreviewImages.ts';
 const SHELL_PATH = 'src/renderer/shell/EditorShell.tsx';
-const TOP_BAR_PATH = 'src/renderer/shell/CompactProjectBar.tsx';
+const TOP_BAR_PATH = 'src/renderer/shell/WorkbenchCommandBar.tsx';
 
 function readSource(path: string): string {
   if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
@@ -523,7 +523,7 @@ describe('product preview overlay contract', () => {
 
     expect(overlay).toContain('const [timeMs, setTimeMs] = useState(0)');
     expect(overlay).toContain(
-      'const [range, setRange] = useState<ProductPreviewRange>(\'project\')',
+      'const [range, setRange] = useState<ProductPreviewRange>(initialRange)',
     );
     expect(overlay).toContain('durationMs: projectDurationMs(project)');
     expect(overlay).toContain('mapProjectTime(');
@@ -756,10 +756,10 @@ describe('product preview overlay contract', () => {
     );
     expect(styles).toContain('background: transparent;');
     expect(surfaceStyles).toMatch(
-      /\.product-preview-overlay\[data-preview-surface='active'\]\s*\{\s*background:\s*rgb\(6 14 11\);\s*\}/u,
+      /\.product-preview-overlay\[data-preview-surface='active'\]\s*\{\s*background:\s*var\(--ui-color-surface-app\);\s*\}/u,
     );
     expect(surfaceStyles).toMatch(
-      /\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-top-region,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-body,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.bottom-workspace\s*\{\s*visibility:\s*hidden;/u,
+      /\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-top-region,\s*\.editor-layout\[data-preview-surface-active='true'\]\s*>\s*\.editor-body\s*\{\s*visibility:\s*hidden;/u,
     );
     expect(surfaceStyles).not.toMatch(
       /\.editor-layout\[data-preview-surface-active='true'\]\s*\{\s*visibility:\s*hidden/u,
@@ -832,14 +832,15 @@ describe('product preview overlay contract', () => {
     expect(shell).not.toContain("display: 'none'");
   });
 
-  it('keeps a real preview entry in the quick action drawer', () => {
+  it('keeps separate editor playback and product preview entries', () => {
     const topBar = readSource(TOP_BAR_PATH);
 
     expect(topBar).not.toContain('product-preview-placeholder');
     expect(topBar).not.toContain('产品预览（后续阶段启用）');
     expect(topBar).toContain('data-testid="quick-action-play"');
-    expect(topBar).toContain('aria-pressed={productPreviewOpen}');
-    expect(topBar).toContain('disabled={busy || productPreviewOpen}');
-    expect(topBar).toContain('onOpenProductPreview');
+    expect(topBar).toContain('aria-pressed={playing}');
+    expect(topBar).toContain('onClick={onPlaybackToggle ?? onPreview}');
+    expect(topBar).toContain('data-testid="quick-action-preview"');
+    expect(topBar).toContain('disabled={previewDisabled} onSelect={onPreview}');
   });
 });

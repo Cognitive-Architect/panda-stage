@@ -108,6 +108,19 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## R04 numeric fields
+
+The scrub and precise-input interaction in src/renderer/ui/NumericField.tsx
+adapts the Animora NumberField and OpenCut Classic control patterns reviewed in
+prototype b2c6a4dc4a467b399c18cdfba546db92ccdc8ab6. Panda uses incremental
+pointer deltas, a shared fine and coarse multiplier, and one formal commit.
+
+- [Animora MIT license](licenses/animora-LICENSE)
+- [OpenCut MIT license](licenses/opencut-LICENSE)
+
+The property and camera Bézier editors use the reviewed Animora EasingEditor
+and OpenCut Classic bezier-graph.tsx snapping guidance. Curve targets, bounds,
+projection, and formal History remain in Panda Stage.
 ## excalidraw/excalidraw
 
 - Upstream: https://github.com/excalidraw/excalidraw
