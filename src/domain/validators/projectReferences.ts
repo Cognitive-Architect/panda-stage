@@ -8,7 +8,6 @@ import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } f
 import { isFlaGraphicDefinition } from '../models/animation';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
-import { characterActionSegmentsCompete } from '../character-action-mix';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
 import { isNarratorDialogue } from '../models/dialogue';
@@ -994,25 +993,12 @@ export function validateProjectReferences(
         for (const candidate of overlaps) {
           const other = candidate as typeof event;
           const otherAction = owner?.actions?.find((entry) => entry.id === other.actionId);
-          const ambiguous = owner?.mode !== 'adaptive-parts' ||
-            !action || !('kind' in action) ||
-            !otherAction || !('kind' in otherAction)
-            ? true
-            : characterActionSegmentsCompete({
-                action,
-                priority: event.priority ?? 0,
-                blendMode: event.blendMode ?? 'override',
-                weight: event.weight ?? 1,
-                ...(event.mask ? { mask: event.mask } : {}),
-              }, {
-                action: otherAction,
-                priority: other.priority ?? 0,
-                blendMode: other.blendMode ?? 'override',
-                weight: other.weight ?? 1,
-                ...(other.mask ? { mask: other.mask } : {}),
-              }, owner);
+          // #1533: only a whole-image (baked) action is genuinely unmixable; a
+          // layered overlap is deterministic through the residual-weight rule.
+          const ambiguous = owner?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
+            !otherAction || !('kind' in otherAction);
           if (ambiguous) {
-            addIssue(context, [...path, 'startMs'], 'Character action events on one layer must not overlap ambiguously.');
+            addIssue(context, [...path, 'startMs'], 'A whole-image action cannot overlap another action on one layer.');
             break;
           }
         }

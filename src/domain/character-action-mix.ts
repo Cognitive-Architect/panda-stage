@@ -256,43 +256,6 @@ export function characterActionEventEffectiveWeight(
   return (event.weight ?? 1) * characterActionEventFadeWeight(event, shotTimeMs);
 }
 
-/**
- * Do two overlapping segments really compete for the same channel? Same
- * priority plus two `override` segments plus a shared channel is ambiguous, so
- * that pair keeps the historical "segments cannot overlap" rejection. A
- * different priority, an additive segment, or disjoint masks make the overlap
- * legal because the stacking order is fully determined.
- */
-export function characterActionSegmentsCompete(
-  left: {
-    readonly action: LayeredCharacterAction;
-    readonly priority: number;
-    readonly blendMode: CharacterActionBlendMode;
-    readonly mask?: CharacterActionChannelMask;
-    /** Effective authored weight; a zero-weight segment writes nothing. */
-    readonly weight?: number;
-  },
-  right: {
-    readonly action: LayeredCharacterAction;
-    readonly priority: number;
-    readonly blendMode: CharacterActionBlendMode;
-    readonly mask?: CharacterActionChannelMask;
-    readonly weight?: number;
-  },
-  character: AdaptivePartsCharacter,
-): boolean {
-  // Nothing competes with a segment that contributes no value at all.
-  if (left.weight === 0 || right.weight === 0) return false;
-  if (left.priority !== right.priority) return false;
-  if (left.blendMode !== 'override' || right.blendMode !== 'override') return false;
-  const leftChannels = characterActionSegmentChannels(left.action, left.mask, character);
-  const rightChannels = characterActionSegmentChannels(right.action, right.mask, character);
-  for (const channel of leftChannels) {
-    if (rightChannels.has(channel)) return true;
-  }
-  return false;
-}
-
 function channelKey(kind: 'part' | 'bone', id: string, property: AnimationProperty): string {
   return `${kind}\u0000${id}\u0000${property}`;
 }
@@ -385,11 +348,35 @@ export function characterActionEffectiveChannels(input: {
 }
 
 /**
+ * One channel writer captured for a single priority level.
+ *
+ * #1533 blending contract per `(priority, channel)`:
+ *
+ * - `override` writers of the SAME level are blended together first: their
+ *   weights are summed; when the sum is `<= 1` the lower stack keeps
+ *   `1 - sum` and the writers take their own weights, and when the sum exceeds
+ *   `1` the same-level weights are normalised. Sequential `current*(1-w)+v*w`
+ *   per writer would instead give the later writer a larger share purely
+ *   because of array order, which is exactly what this rule removes.
+ * - `additive` writers of the same level then stack on that result, in the
+ *   ascending `(priority, startMs, eventId)` order.
+ * - A higher level always consumes the lower level's result, so a higher
+ *   priority never loses to a lower one.
+ */
+interface CharacterActionLevelWriter {
+  readonly weight: number;
+  readonly blendMode: CharacterActionBlendMode;
+  readonly sampled: number;
+  /** The writer's own source 0 ms value, used by `additive`. */
+  readonly reference: number;
+}
+
+/**
  * Mix every active layered segment onto the Layer Clip pose. `baseValues` is
  * the unauthored pose of the same instant, so an unmasked channel keeps exactly
  * the value the Clip already produced. Part and Bone channels share one ordered
- * pass, so a higher-priority segmented Bone channel consumes the lower result
- * exactly like a Part channel does.
+ * pass, so a higher-priority Bone channel consumes the lower result exactly
+ * like a Part channel does.
  */
 export function mixCharacterActionValues(input: {
   readonly layerId: string;
@@ -416,51 +403,69 @@ export function mixCharacterActionValues(input: {
   >();
   const touches = new Map<string, Set<string>>();
   const boneTouches = new Map<string, Set<string>>();
-  const apply = (
-    kind: 'part' | 'bone',
-    targetId: string,
-    property: AnimationProperty,
-    weight: number,
-    blendMode: CharacterActionBlendMode,
-    sampled: number,
-    reference: number,
-  ): void => {
-    const key = channelKey(kind, targetId, property);
-    const current = state.get(key)?.value ?? baseByChannel.get(key) ?? neutralValue(property);
-    // #1533 `additive` contributes only the deviation from the source 0 ms
-    // reference. Scale is a positive proportional channel, so its deviation is
-    // the ratio `sampled / reference`; adding a raw scale delta would let two
-    // half-strength lifts push a Part past a legal scale.
-    const scaleChannel = property === 'transform.scaleX' || property === 'transform.scaleY';
-    const next = blendMode === 'additive'
-      ? scaleChannel
-        ? (reference === 0 ? current : current * Math.pow(sampled / reference, weight))
-        : current + (sampled - reference) * weight
-      : current * (1 - weight) + sampled * weight;
-    if (!Number.isFinite(next)) return;
-    state.set(key, { kind, targetId, property, value: next });
-    const bucket = kind === 'part' ? touches : boneTouches;
-    const properties = bucket.get(targetId) ?? new Set<string>();
-    properties.add(property);
-    bucket.set(targetId, properties);
-  };
-  for (const segment of ordered) {
-    const maskedPartIds = characterActionMaskPartIds(segment.mask, character);
-    const maskedBoneIds = characterActionMaskBoneIds(segment.mask, character);
-    const weight = segmentWeight(segment);
-    if (weight === 0) continue;
-    const timeMs = Math.max(0, Math.round(segment.localTimeMs));
-    for (const track of segment.action.tracks) {
-      const { partId, property } = track;
-      if (!segmentWritesChannel(segment, maskedPartIds, track, protectedPartIds, input.excludedPartIds)) continue;
-      apply('part', partId, property, weight, segment.blendMode,
-        evaluateAnimationTrackAtTime(track, timeMs), track.keys[0]!.value);
+  const priorities = [...new Set(ordered.map((segment) => segment.priority))].sort((left, right) => left - right);
+  for (const priority of priorities) {
+    // Collect this level's writers per channel before applying any of them.
+    const level = new Map<
+      string,
+      { kind: 'part' | 'bone'; targetId: string; property: AnimationProperty; writers: CharacterActionLevelWriter[] }
+    >();
+    for (const segment of ordered) {
+      if (segment.priority !== priority) continue;
+      const weight = segmentWeight(segment);
+      if (weight === 0) continue;
+      const timeMs = Math.max(0, Math.round(segment.localTimeMs));
+      const maskedPartIds = characterActionMaskPartIds(segment.mask, character);
+      const maskedBoneIds = characterActionMaskBoneIds(segment.mask, character);
+      const write = (
+        kind: 'part' | 'bone',
+        targetId: string,
+        property: AnimationProperty,
+        sampled: number,
+        reference: number,
+      ): void => {
+        const key = channelKey(kind, targetId, property);
+        const entry = level.get(key) ?? { kind, targetId, property, writers: [] };
+        entry.writers.push({ weight, blendMode: segment.blendMode, sampled, reference });
+        level.set(key, entry);
+      };
+      for (const track of segment.action.tracks) {
+        if (!segmentWritesChannel(segment, maskedPartIds, track, protectedPartIds, input.excludedPartIds)) continue;
+        write('part', track.partId, track.property,
+          evaluateAnimationTrackAtTime(track, timeMs), track.keys[0]!.value);
+      }
+      for (const track of segment.action.boneTracks ?? []) {
+        if (!segmentWritesBoneChannel(segment, maskedBoneIds, track)) continue;
+        write('bone', track.boneId, track.property,
+          evaluateAnimationTrackAtTime(track, timeMs), track.keys[0]!.value);
+      }
     }
-    for (const track of segment.action.boneTracks ?? []) {
-      const { boneId, property } = track;
-      if (!segmentWritesBoneChannel(segment, maskedBoneIds, track)) continue;
-      apply('bone', boneId, property, weight, segment.blendMode,
-        evaluateAnimationTrackAtTime(track, timeMs), track.keys[0]!.value);
+    for (const [key, entry] of level) {
+      const lower = state.get(key)?.value ?? baseByChannel.get(key) ?? neutralValue(entry.property);
+      const overrides = entry.writers.filter((writer) => writer.blendMode === 'override');
+      const additives = entry.writers.filter((writer) => writer.blendMode === 'additive');
+      let value = lower;
+      const total = overrides.reduce((sum, writer) => sum + writer.weight, 0);
+      if (overrides.length > 0 && total > 0) {
+        const weighted = overrides.reduce((sum, writer) => sum + writer.sampled * writer.weight, 0);
+        value = total <= 1 ? lower * (1 - total) + weighted : weighted / total;
+      }
+      // `additive` contributes only the deviation from the writer's source 0 ms
+      // reference. Scale is a positive proportional channel, so its deviation is
+      // the ratio `sampled / reference`; adding a raw scale delta would let two
+      // half-strength lifts push a Part past a legal scale.
+      const scaleChannel = entry.property === 'transform.scaleX' || entry.property === 'transform.scaleY';
+      for (const writer of additives) {
+        value = scaleChannel
+          ? (writer.reference === 0 ? value : value * Math.pow(writer.sampled / writer.reference, writer.weight))
+          : value + (writer.sampled - writer.reference) * writer.weight;
+      }
+      if (!Number.isFinite(value)) continue;
+      state.set(key, { kind: entry.kind, targetId: entry.targetId, property: entry.property, value });
+      const bucket = entry.kind === 'part' ? touches : boneTouches;
+      const properties = bucket.get(entry.targetId) ?? new Set<string>();
+      properties.add(entry.property);
+      bucket.set(entry.targetId, properties);
     }
   }
   const values: EvaluatedAnimationValue[] = [];

@@ -65,7 +65,10 @@ import {
   resolveLayerAnimationBasis,
   type LayerBasePose,
 } from './layer-animation';
-import { resolveCharacterActionForLayer } from './character-part-animation';
+import {
+  captureCharacterPartAnimationBasis,
+  resolveCharacterActionForLayer,
+} from './character-part-animation';
 import {
   characterActionBoneChannelOwners,
   characterActionEventEffectiveWeight,
@@ -1318,6 +1321,31 @@ interface ActiveEndEffectorLockCandidate {
  * Only Layers with an active lock are touched, so a project without locks is
  * evaluated byte-identically through the early return above.
  */
+/**
+ * #1533 Reconstruct the five authored Bone channels of an evaluated pose. An
+ * action-driven Layer has no Clip `animationValues`, but the end-effector solver
+ * and its residual reader need the same channel list, so the FK pose is the
+ * single source for both instead of a second evaluation.
+ */
+function boneValuesFromPose(
+  poses: readonly EvaluatedCharacterBonePose[] | undefined,
+  layerId: string,
+): EvaluatedAnimationValue[] | undefined {
+  if (!poses?.length) return undefined;
+  const values: EvaluatedAnimationValue[] = [];
+  for (const pose of poses) {
+    const target = { kind: 'character-bone' as const, layerId, boneId: pose.boneId };
+    values.push(
+      { target, property: 'transform.offsetX', value: pose.values.offsetX },
+      { target, property: 'transform.offsetY', value: pose.values.offsetY },
+      { target, property: 'transform.rotationDeg', value: pose.values.rotationDeg },
+      { target, property: 'transform.scaleX', value: pose.values.scaleX },
+      { target, property: 'transform.scaleY', value: pose.values.scaleY },
+    );
+  }
+  return values;
+}
+
 function applyEndEffectorLocks(
   project: Project,
   shot: Shot,
@@ -1326,6 +1354,7 @@ function applyEndEffectorLocks(
   timeMs: number,
 ): EvaluatedLayer[] {
   const candidates = new Map<string, ActiveEndEffectorLockCandidate>();
+  const baseLayersById = new Map(baseLayers.map((layer) => [layer.id, layer] as const));
   for (const layer of shot.layers) {
     const locks = layer.endEffectorLocks;
     if (!locks?.length) continue;
@@ -1333,14 +1362,23 @@ function applyEndEffectorLocks(
     if (activeLocks.length === 0) continue;
     const source = layer.source;
     if (source.kind !== 'character') continue;
-    if (layer.animationClip?.version !== 1) continue;
     const character = project.characters.find(({ id }) => id === source.characterId);
     if (character?.mode !== 'adaptive-parts' || !character.bones?.length) continue;
-    candidates.set(layer.id, {
-      character,
-      locks: activeLocks,
-      fixedCharacterCenter: layer.animationClip.fixedCharacterCenter,
-    });
+    const authoredClip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    // #1533: a Layer whose Bone pose comes from a layered action instead of a
+    // manual Clip must consume the same locks. Its Clip-space basis is the one
+    // the shared visual path already synthesises, so the centre agrees.
+    let fixedCharacterCenter = authoredClip?.fixedCharacterCenter;
+    if (!fixedCharacterCenter) {
+      if (!baseLayersById.get(layer.id)?.characterBoneActionChannels?.length) continue;
+      try {
+        fixedCharacterCenter = captureCharacterPartAnimationBasis(project, character, layer.id).fixedCharacterCenter;
+      } catch {
+        // Unresolvable source geometry degrades this Layer's locks locally.
+        continue;
+      }
+    }
+    candidates.set(layer.id, { character, locks: activeLocks, fixedCharacterCenter });
   }
   if (candidates.size === 0) return parentedLayers;
 
@@ -1351,7 +1389,6 @@ function applyEndEffectorLocks(
   // target; feeding it the first pass's already-solved values would apply the
   // lock weight again on top of the remaining error, so a half-weight lock
   // became ~0.75 and the final pose depended on whether a prop was attached.
-  const baseLayersById = new Map(baseLayers.map((layer) => [layer.id, layer] as const));
   const structuralReasonsByLayerId = new Map<
     string,
     ReadonlyMap<string, CharacterEndEffectorResidualReason>
@@ -1363,7 +1400,12 @@ function applyEndEffectorLocks(
     currentLayers = currentLayers.map((layer): EvaluatedLayer => {
       const candidate = candidates.get(layer.id);
       const baseLayer = baseLayersById.get(layer.id);
-      const baseValues = baseLayer?.animationValues;
+      // A Clip-less action Layer never carries `animationValues` (the shared
+      // visual path owns that invariant), so its unconstrained pose is read
+      // back from the evaluated FK result.
+      const authoredValues = baseLayer?.animationValues;
+      const baseValues = authoredValues ??
+        boneValuesFromPose(baseLayer?.characterBonePose, layer.id);
       if (!candidate || !baseLayer || !baseValues) return layer;
       const localToStage = characterEndEffectorLayerStageMatrix(
         { ...layer, parentSpace: spacesById.get(layer.id) },
@@ -1386,7 +1428,7 @@ function applyEndEffectorLocks(
         resetThisPass = true;
         return {
           ...layer,
-          animationValues: baseValues,
+          ...(authoredValues ? { animationValues: baseValues } : {}),
           ...(baseLayer.characterBonePose
             ? { characterBonePose: baseLayer.characterBonePose }
             : {}),
@@ -1400,7 +1442,7 @@ function applyEndEffectorLocks(
       });
       return {
         ...layer,
-        animationValues: applied.values,
+        ...(authoredValues ? { animationValues: applied.values } : {}),
         characterBonePose: evaluatedCharacterBonePoseList(poses),
       };
     });

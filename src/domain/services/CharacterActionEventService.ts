@@ -1,7 +1,6 @@
 import { ProjectSchema, type Project, type Shot } from '../models';
 import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeline-event';
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
-import { characterActionSegmentsCompete } from '../character-action-mix';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { captureMotionTrackRange } from '../user-motion-presets';
 import { hasAuthoredCharacterBoneMotion } from './CharacterBoneService';
@@ -124,13 +123,10 @@ export function upsertCharacterActionEvent(
       )
     : undefined;
   if (values.eventId && !existing) throw new Error('该角色动作段已不存在。');
-  // #1522: overlapping segments are legal once the stacking order and the
-  // channel scope make the result deterministic. Only two same-priority
-  // `override` segments that really share a Part channel stay rejected, which
-  // keeps the historical single-action contract for unchanged projects.
-  const candidatePriority = values.priority ?? existing?.priority ?? 0;
-  const candidateBlendMode = values.blendMode ?? existing?.blendMode ?? 'override';
-  const candidateMask = values.mask === undefined ? existing?.mask : (values.mask ?? undefined);
+  // #1533: every layered overlap is legal — the residual-weight rule makes a
+  // same-priority same-channel pair deterministic. The ONE remaining conflict
+  // is a whole-image (baked) action, which holds a single frame sequence and
+  // cannot join a partial mix at all.
   const conflict = shot.timelineEvents.find((candidate) => {
     if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === existing?.id) {
       return false;
@@ -140,26 +136,9 @@ export function upsertCharacterActionEvent(
     const otherAction: CharacterAction | undefined = character?.actions?.find(
       (entry) => entry.id === event.actionId,
     );
-    // A whole-image action holds a single frame sequence: any overlap with it
-    // stays an authored conflict instead of a silent partial mix.
-    if (character?.mode !== 'adaptive-parts' || !otherAction || !('kind' in otherAction) || !('kind' in action)) {
-      return true;
-    }
-    return characterActionSegmentsCompete({
-      action,
-      priority: candidatePriority,
-      blendMode: candidateBlendMode,
-      weight: values.weight ?? existing?.weight ?? 1,
-      ...(candidateMask ? { mask: candidateMask } : {}),
-    }, {
-      action: otherAction,
-      priority: event.priority ?? 0,
-      blendMode: event.blendMode ?? 'override',
-      weight: event.weight ?? 1,
-      ...(event.mask ? { mask: event.mask } : {}),
-    }, character);
+    return character?.mode !== 'adaptive-parts' || !otherAction || !('kind' in otherAction) || !('kind' in action);
   });
-  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠；请设置不同的优先级、附加混合或不重叠的作用部件。');
+  if (conflict) throw new Error('整图动作不能重叠，请改用分件动作进行分层。');
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs) return project;
 
@@ -248,31 +227,20 @@ export function setCharacterActionEventBlend(
   }
   const next = TimelineEventSchema.parse(nextEvent) as CharacterActionEvent;
   if (JSON.stringify(next) === JSON.stringify(existing)) return project;
+  // #1533: blend edits never make a layered overlap undefined, so only a baked
+  // (whole-image) overlap stays rejected.
   const action = adaptive?.actions?.find((entry) => entry.id === next.actionId);
   if (adaptive && action && 'kind' in action) {
-    const conflict = shot.timelineEvents.find((candidate) => {
+    const bakedOverlap = shot.timelineEvents.some((candidate) => {
       if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === eventId) {
         return false;
       }
       const event = candidate as CharacterActionEvent;
       if (!(event.startMs < next.endMs && next.startMs < event.endMs)) return false;
       const otherAction = adaptive.actions?.find((entry) => entry.id === event.actionId);
-      if (!otherAction || !('kind' in otherAction)) return true;
-      return characterActionSegmentsCompete({
-        action,
-        priority: next.priority ?? 0,
-        blendMode: next.blendMode ?? 'override',
-        weight: next.weight ?? 1,
-        ...(next.mask ? { mask: next.mask } : {}),
-      }, {
-        action: otherAction,
-        priority: event.priority ?? 0,
-        blendMode: event.blendMode ?? 'override',
-        weight: event.weight ?? 1,
-        ...(event.mask ? { mask: event.mask } : {}),
-      }, adaptive);
+      return !otherAction || !('kind' in otherAction);
     });
-    if (conflict) throw new Error('同一优先级的两段覆盖动作不能作用在同一部件上，请调整优先级或作用部件。');
+    if (bakedOverlap) throw new Error('整图动作不能重叠，请改用分件动作进行分层。');
   }
   return replaceShot(project, {
     ...shot,

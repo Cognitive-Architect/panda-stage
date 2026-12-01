@@ -250,20 +250,25 @@ describe('character action NLA mix (#1522)', () => {
       .toBeCloseTo(partRotation(rig.project, rig.layerId, rig.wavePartId, 500), 9);
   });
 
-  it('keeps ambiguous same-priority override overlap rejected and allows a legal overlap', () => {
+  it('accepts a same-priority override overlap and blends it by residual weight', () => {
     const rig = nlaRig();
     const withWalk = upsertCharacterActionEvent(rig.project, IDS.shot, rig.layerId, {
       actionId: ACTION_WALK, startMs: 0, endMs: 1000,
     }, () => EVENT_WALK);
-    // Same priority, both override, same Part channel: still an authored conflict.
-    expect(() => upsertCharacterActionEvent(withWalk, IDS.shot, rig.layerId, {
-      actionId: ACTION_SHAKE, startMs: 0, endMs: 1000,
-    }, () => EVENT_SHAKE)).toThrow(/优先级/);
+    // #1533: the same Part channel at the same priority is legal now. Total
+    // weight 1.5 > 1, so the level normalises: (10*1 + 5*0.5) / 1.5.
+    const sameLevel = upsertCharacterActionEvent(withWalk, IDS.shot, rig.layerId, {
+      actionId: ACTION_SHAKE, startMs: 0, endMs: 1000, weight: 0.5,
+    }, () => EVENT_SHAKE);
+    expect(actionEvent(sameLevel, EVENT_SHAKE)).toMatchObject({ weight: 0.5 });
+    expect(partRotation(sameLevel, rig.layerId, rig.walkPartId, 500)).toBeCloseTo((10 + 5 * 0.5) / 1.5, 4);
     // A different priority makes the stacking order explicit.
     const layered = upsertCharacterActionEvent(withWalk, IDS.shot, rig.layerId, {
       actionId: ACTION_SHAKE, startMs: 0, endMs: 1000, priority: 1,
     }, () => EVENT_SHAKE);
     expect(actionEvent(layered, EVENT_SHAKE)).toMatchObject({ priority: 1 });
+    // The higher level consumes the lower result, so shake alone owns the pose.
+    expect(partRotation(layered, rig.layerId, rig.walkPartId, 500)).toBeCloseTo(5, 4);
     // Same priority on disjoint Parts is legal because no channel competes.
     const disjoint = upsertCharacterActionEvent(withWalk, IDS.shot, rig.layerId, {
       actionId: ACTION_WAVE, startMs: 0, endMs: 1000, mask: { partIds: [rig.wavePartId] },
@@ -274,25 +279,32 @@ describe('character action NLA mix (#1522)', () => {
       actionId: ACTION_SHAKE, startMs: 0, endMs: 1000, blendMode: 'additive',
     }, () => EVENT_SHAKE);
     expect(actionEvent(additive, EVENT_SHAKE)).toMatchObject({ blendMode: 'additive' });
+    // Additive stacks its own deviation on the walking pose: 10 + (5 - 0).
+    expect(partRotation(additive, rig.layerId, rig.walkPartId, 500)).toBeCloseTo(15, 4);
   });
 
-  it('rejects a blend edit that would create an ambiguous override overlap', () => {
+  it('normalises a unified same-level override instead of rejecting the edit', () => {
     const rig = mixedRig();
     // Shake becomes a second override segment on the same Part as walk; its
-    // higher priority keeps the pair legal until the priority is unified.
+    // higher priority keeps the pair stacked until the priority is unified.
     const overridden = setCharacterActionEventBlend(rig.project, IDS.shot, rig.layerId, EVENT_SHAKE, {
       blendMode: 'override',
     });
     expect(actionEvent(overridden, EVENT_SHAKE)).toMatchObject({ blendMode: 'override', priority: 2 });
-    expect(() => setCharacterActionEventBlend(overridden, IDS.shot, rig.layerId, EVENT_SHAKE, {
+    // #1533: unifying the priority is legal; both writers are weight 1 at the
+    // same level, so the level normalises to their mean.
+    const unified = setCharacterActionEventBlend(overridden, IDS.shot, rig.layerId, EVENT_SHAKE, {
       priority: 0,
-    })).toThrow(/优先级/);
-    // Zero-weight overlap stays legal because nothing is authored against it.
-    const nested = setCharacterActionEventBlend(rig.project, IDS.shot, rig.layerId, EVENT_SHAKE, {
+    });
+    expect(actionEvent(unified, EVENT_SHAKE)).toMatchObject({ priority: 0 });
+    expect(partRotation(unified, rig.layerId, rig.walkPartId, 500)).toBeCloseTo((10 + 5) / 2, 4);
+    // Zero-weight overlap contributes nothing at all.
+    const nested = setCharacterActionEventBlend(overridden, IDS.shot, rig.layerId, EVENT_SHAKE, {
       priority: 0,
       weight: 0,
     });
     expect(actionEvent(nested, EVENT_SHAKE)).toMatchObject({ priority: 0, weight: 0 });
+    expect(partRotation(nested, rig.layerId, rig.walkPartId, 500)).toBeCloseTo(10, 4);
     const retimed = setCharacterActionEventBlend(rig.project, IDS.shot, rig.layerId, EVENT_WAVE, {
       weight: 0.5,
     });
@@ -468,24 +480,25 @@ describe('character action NLA blend clearing (#1528 R04)', () => {
     expect(rotate(reauthored, 250)).toBeCloseTo(0, 6);
   });
 
-  it('rejects clearing a mask that creates an ambiguous same-priority overlap without a partial write', () => {
+  it('accepts clearing a mask into a same-priority overlap and blends the shared channel', () => {
     const rig = nlaRig();
     let project = upsertCharacterActionEvent(rig.project, IDS.shot, rig.layerId, {
       actionId: ACTION_WALK, startMs: 0, endMs: 1000,
     }, () => EVENT_WALK);
-    // Shake tracks the walking Part but starts masked to a disjoint Part, so the
-    // same-priority overlap is legal until the mask is removed.
+    // Shake tracks the walking Part but starts masked to a disjoint Part.
     project = upsertCharacterActionEvent(project, IDS.shot, rig.layerId, {
       actionId: ACTION_SHAKE, startMs: 0, endMs: 1000,
       mask: { partIds: [rig.wavePartId] },
     }, () => EVENT_SHAKE);
-    const before = JSON.stringify(project);
     expect(actionEvent(project, EVENT_SHAKE)).toMatchObject({ mask: { partIds: [rig.wavePartId] } });
-    expect(() => setCharacterActionEventBlend(project, IDS.shot, rig.layerId, EVENT_SHAKE, {
+    // While masked away the walking pose is untouched.
+    expect(partRotation(project, rig.layerId, rig.walkPartId, 500)).toBeCloseTo(10, 4);
+    // #1533: clearing the mask shares the channel deterministically instead of
+    // being rejected, so the two weight-1 writers average at the same level.
+    const cleared = setCharacterActionEventBlend(project, IDS.shot, rig.layerId, EVENT_SHAKE, {
       mask: null,
-    })).toThrow(/优先级/);
-    // The rejected edit wrote nothing: the input project and its event are intact.
-    expect(JSON.stringify(project)).toBe(before);
-    expect(actionEvent(project, EVENT_SHAKE)).toMatchObject({ mask: { partIds: [rig.wavePartId] } });
+    });
+    expect(actionEvent(cleared, EVENT_SHAKE).mask).toBeUndefined();
+    expect(partRotation(cleared, rig.layerId, rig.walkPartId, 500)).toBeCloseTo((10 + 5) / 2, 4);
   });
 });

@@ -84,6 +84,8 @@ export function CharacterActionAtTimeControl({
     weight: number;
     priority: number;
     partIds: string[];
+    /** #1533 Bone scope; a Bone mask also covers that Bone's subtree. */
+    boneIds: string[];
     properties: AnimationProperty[];
     fadeInMs: number;
     fadeOutMs: number;
@@ -101,9 +103,18 @@ export function CharacterActionAtTimeControl({
         .filter((part) => part.visible && !protectedPartIds.has(part.partId))
         .map((part) => ({ id: part.partId, name: part.displayName ?? part.partId }))
     : [];
+  // #1533: Bone channels are a first-class mask scope, so the picker lists the
+  // Character's own Bone tree instead of forcing an unrelated Part choice.
+  const blendBoneOptions = character.mode === 'adaptive-parts'
+    ? (character.bones ?? []).map((bone) => ({ id: bone.id, name: bone.name ?? bone.id }))
+    : [];
   const selectedAction = actions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ?? actions[0]!;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
-  const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
+  // #1532: Part and Bone tracks share one source clock, so the default range
+  // must come from the shared extent rather than from Part tracks only.
+  const layeredDuration = 'kind' in selectedAction
+    ? Math.max(1, characterActionSourceExtentMs(selectedAction))
+    : undefined;
   const playhead = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
   const { startMs, endMs } = manualRange ?? {
     startMs: playhead,
@@ -285,15 +296,17 @@ export function CharacterActionAtTimeControl({
     weight: event.weight ?? 1,
     priority: event.priority ?? 0,
     partIds: event.mask?.partIds ?? [],
+    boneIds: event.mask?.boneIds ?? [],
     properties: event.mask?.properties ?? [],
     fadeInMs: event.fadeInMs ?? 0,
     fadeOutMs: event.fadeOutMs ?? 0,
   });
   const applyBlendDraft = (): void => {
     if (!blendDraft) return;
-    const mask = blendDraft.partIds.length || blendDraft.properties.length
+    const mask = blendDraft.partIds.length || blendDraft.boneIds.length || blendDraft.properties.length
       ? {
           ...(blendDraft.partIds.length ? { partIds: blendDraft.partIds } : {}),
+          ...(blendDraft.boneIds.length ? { boneIds: blendDraft.boneIds } : {}),
           ...(blendDraft.properties.length ? { properties: blendDraft.properties } : {}),
         }
       : null;
@@ -539,6 +552,15 @@ export function CharacterActionAtTimeControl({
                           ? { ...current, partIds: [...change.target.selectedOptions].map((option) => option.value) }
                           : current)}>
                         {blendPartOptions.map((part) => <option key={part.id} value={part.id}>{part.name}</option>)}
+                      </select>
+                    </label>
+                    <label>作用骨骼
+                      <select multiple size={4} aria-label="动作作用骨骼" disabled={layer.locked || blendBoneOptions.length === 0}
+                        value={blendDraft.boneIds}
+                        onChange={(change) => setBlendDraft((current) => current
+                          ? { ...current, boneIds: [...change.target.selectedOptions].map((option) => option.value) }
+                          : current)}>
+                        {blendBoneOptions.map((bone) => <option key={bone.id} value={bone.id}>{bone.name}</option>)}
                       </select>
                     </label>
                     <label>作用属性
