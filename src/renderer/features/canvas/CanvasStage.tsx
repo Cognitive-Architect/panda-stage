@@ -2265,8 +2265,14 @@ export function CanvasStage({
       ? isStageLayerVisualReady(selectedStageLayer)
       : false,
   });
-  const transformerVisible = !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
-  const selectionGeometryTarget = !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
+  // The generic Transformer sits above content. Its edge/corner anchors would
+  // otherwise cover the bitmap's six Pin Warp handles at those same positions.
+  const pinWarpToolActive = Boolean(!playbackActive && !rigToolsSuspended &&
+    selectedStageLayer?.evaluated.pinWarp?.status === 'valid' && !selectedStageLayer.layer.locked &&
+    !displayCamera && !cameraTool && !pickingParent && !armAssembly && !selectedBoneId &&
+    !activeScenePreview && !activeLayoutPreview);
+  const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  const selectionGeometryTarget = !pinWarpToolActive && !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
     !playbackActive && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
     !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
@@ -2674,6 +2680,7 @@ export function CanvasStage({
                             ? {
                                 enabled:
                                   !playbackActive &&
+                                  !rigToolsSuspended &&
                                   !activeLayoutPreview &&
                                   !selectedBoneId &&
                                   !layer.locked &&

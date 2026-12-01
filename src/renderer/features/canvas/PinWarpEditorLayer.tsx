@@ -156,11 +156,21 @@ export function PinWarpEditorLayer({
   useLayoutEffect(() => {
     if (session === null) return;
     const cancel = (): void => cancelSession();
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelSession();
+    };
     window.addEventListener('pointercancel', cancel, true);
     window.addEventListener('touchcancel', cancel, true);
+    window.addEventListener('blur', cancel);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointercancel', cancel, true);
       window.removeEventListener('touchcancel', cancel, true);
+      window.removeEventListener('blur', cancel);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [cancelSession, session]);
 

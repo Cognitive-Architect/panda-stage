@@ -156,6 +156,23 @@ function sync05Fixture(relative) {
   return module.exports;
 }
 let sync05Rig;
+if (phase === 'sync05-deform') {
+  sync05Rig = sync05Fixture('tests/helpers/vectorSkinFixtures.ts').buildVectorSkinFixture();
+  const art = project.assets.filter(asset => asset.kind === 'image');
+  const fixture = sync05Rig.project;
+  sync05Rig.bitmapLayerId = '60000000-0000-4000-8000-000000001538';
+  project = ProjectSchema.parse({ ...fixture,
+    assets: fixture.assets.map((asset, index) => ({ ...art[index], id: asset.id })),
+    shots: fixture.shots.map(shot => ({ ...shot, layers: [
+      ...shot.layers.map(layer => layer.id === shot.backgroundLayerId || layer.id === sync05Rig.layerId
+        ? layer : { ...layer, visible: false }),
+      { ...shot.layers[1], id: sync05Rig.bitmapLayerId, name: 'SYNC-05 bitmap',
+        source: { kind: 'asset', assetId: fixture.assets[1].id }, x: 1300, y: 540,
+        scaleX: 0.6, scaleY: 0.6, zIndex: 10,
+        effects: { blend: 'normal', blur: 3, glow: { radius: 6, color: '#fff4ad' }, outline: { radius: 0, color: '#000000' }, feather: 0 } },
+    ] })),
+  });
+}
 if (['sync05-bones', 'sync05-actions'].includes(phase)) {
   sync05Rig = sync05Fixture('tests/helpers/boneTreeFixtures.ts').buildLegPairFixture();
   const art = project.assets.filter(asset => asset.kind === 'image');
@@ -474,7 +491,7 @@ async function run() {
     if (!win) await delay();
   }
   assert(win, 'Production window started');
-  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions'].includes(phase)) {
+  if (['dialogue-drop', 'sync03-lifecycle', 'sync04-native', 'sync05-bones', 'sync05-actions', 'sync05-deform'].includes(phase)) {
     win.webContents.setBackgroundThrottling(false);
   }
   if (phase.startsWith('r03-')) win.webContents.on('console-message', details => {
@@ -514,6 +531,106 @@ async function run() {
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
+  if (phase === 'sync05-deform') {
+    const id = name => '[data-testid="' + name + '"]';
+    const bone = id('character-bone');
+    const warp = id('layer-pin-warp');
+    const state = async () => {
+      const { revision, dirty, undo, redo } = await editingState();
+      return { revision, dirty, undo, redo };
+    };
+    const transact = async action => {
+      const before = await state();
+      await action();
+      const after = await state();
+      assert.equal(Number(after.revision), Number(before.revision) + 1);
+      assert.equal(Number(after.undo), Number(before.undo) + 1);
+    };
+    const seek = async time => {
+      const selector = '[aria-label="定位时间（毫秒）"]';
+      await js(sel => { const input = document.querySelector(sel); input.focus(); input.select(); }, selector);
+      await win.webContents.insertText(String(time));
+      await pressKey('Enter');
+    };
+    await click(id('layer-list-row-' + sync05Rig.layerId) + ' > button');
+    await visibleTab('属性检查器');
+    await click(id('character-vector-skin') + ' > summary');
+    await transact(() => clickText(id('character-vector-skin') + ' button', '创建蒙皮'));
+    await click(bone + ' > summary');
+    await clickText(bone + ' button', '在画布摆骨骼');
+    const handle = id('character-bone-joint-' + sync05Rig.boneIds[1]);
+    const point = await pointInside(handle);
+    await transact(() => drag(point.x, point.y, point.x + 30, point.y + 20));
+    await waitFor(sel => document.querySelector(sel)?.textContent.includes('已变形'), id('character-vector-skin-list'));
+    await click('[aria-label="撤销"]');
+    await click('[aria-label="重做"]');
+    await click(id('layer-list-row-' + sync05Rig.bitmapLayerId) + ' > button');
+    await click(warp + ' > summary');
+    await transact(() => clickText(warp + ' button', '启用控制点变形'));
+    // Observe the actual Konva hit graph; only native input moves the handles.
+    const pinPoint = () => waitFor(() => {
+      const stage = window.Konva.stages.find(item => item.container().closest('[data-testid="project-canvas-stage"]'));
+      const pin = stage?.find('.pin-warp-pin')[1];
+      if (!pin?.draggable()) return false;
+      const point = pin.getAbsolutePosition();
+      if (stage.getIntersection(point) !== pin) return false;
+      const bounds = stage.content.getBoundingClientRect();
+      return { x: bounds.left + point.x * bounds.width / stage.width(),
+        y: bounds.top + point.y * bounds.height / stage.height() };
+    });
+    const first = await pinPoint();
+    assert.equal(await js(() => document.querySelector('[data-testid="project-canvas-stage"]').dataset.transformerVisible), 'false');
+    for (const cancellation of ['escape', 'hide', 'play']) {
+      const before = await state();
+      const point = await pinPoint();
+      await drag(point.x, point.y, point.x + 18, point.y + 14, async () => {
+        assert.deepEqual(await state(), before);
+        if (cancellation === 'escape') await pressKey('Escape');
+        if (cancellation === 'hide') {
+          await js(sel => document.querySelector(sel).click(), menu);
+          await js(sel => document.querySelector(sel).click(), pref('props'));
+        }
+        if (cancellation === 'play') await js(sel => document.querySelector(sel).click(), id('quick-action-play'));
+      });
+      if (cancellation === 'hide') { await click(menu); await click(pref('props')); }
+      if (cancellation === 'play') {
+        await click(id('quick-action-play'));
+        await waitFor(sel => document.querySelector(sel)?.dataset.playbackStatus === 'idle', id('quick-action-play'));
+      }
+      assert.deepEqual(await state(), before, cancellation + ' cancels Pin Warp');
+    }
+    await transact(() => drag(first.x, first.y, first.x + 18, first.y + 14));
+    await seek(1000);
+    const second = await pinPoint();
+    await transact(() => drag(second.x, second.y, second.x - 30, second.y + 20));
+    await click('[aria-label="撤销"]');
+    await click('[aria-label="重做"]');
+    await seek(500);
+    assert.match(await js(sel => document.querySelector(sel)?.textContent, id('layer-pin-warp-pose')), /两姿态之间插值/u);
+    await click(id('quick-action-save'));
+    await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved');
+    const persisted = ProjectSchema.parse(JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8')));
+    const skin = sync05Fixture('tests/helpers/vectorSkinFixtures.ts').evaluateVectorSkinVisual(persisted, sync05Rig, 0);
+    assert.equal(skin.part.vectorSkin.deformed, true);
+    const bitmap = persisted.shots[0].layers.find(layer => layer.id === sync05Rig.bitmapLayerId);
+    assert.deepEqual(bitmap.pinWarp.poses.map(pose => pose.timeMs), [0, 1000]);
+    const evaluated = time => evaluateShotAtTime(persisted.shots[0], time, persisted).layers.find(layer => layer.id === bitmap.id).pinWarp;
+    const middle = evaluated(500);
+    assert.equal(middle.status, 'valid');
+    assert.deepEqual(evaluated(500), middle, 'seek is deterministic');
+    await click(id('workbench-file-menu'));
+    await click(id('quick-action-close'));
+    await waitFor(() => document.querySelector('[data-testid="open-project"]'));
+    await click(id('open-project'));
+    await waitFor(() => document.querySelector('[data-testid="workbench-dock"] .dv-tab'));
+    await click(id('layer-list-row-' + sync05Rig.bitmapLayerId) + ' > button');
+    await visibleTab('属性检查器');
+    await click(warp + ' > summary');
+    assert.match(await js(sel => document.querySelector(sel)?.textContent, id('layer-pin-warp-pose')), /2 个姿态/u);
+    assert.equal((await state()).undo, '0');
+    console.log('SYNC-05 C: actual vector skin and FK deformation, native Pin Warp hit/drag under blur/glow, exclusive tools, Esc/hide/play cancellation, two poses/midpoint, Undo/Redo, and save/reopen passed');
+    return;
+  }
   if (phase === 'sync05-actions') {
     const id = name => '[data-testid="' + name + '"]';
     const action = id('character-action-at-time');
