@@ -1438,10 +1438,17 @@ export const CharacterMotionMappingSchema = z.object({
   sourceCharacterId: IdSchema,
   sourceActionId: IdSchema,
   generatedActionId: IdSchema,
-  rules: z.array(CharacterMotionMappingRuleSchema).min(1),
+  /**
+   * #1539 R05: Part rules may be empty. A pure-Bone retarget has no Part
+   * identity at all, and storing a Bone id as `sourcePartId` was a fake that
+   * made the record unreadable for the Part transaction.
+   */
+  rules: z.array(CharacterMotionMappingRuleSchema),
   /** #1535 Bone-to-Bone rules of the same saved mapping; absent on part-only ones. */
   boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional(),
-}).strict().refine(({ rules }) => {
+}).strict().refine(({ rules, boneRules }) =>
+  rules.length > 0 || (boneRules?.length ?? 0) > 0,
+'A saved mapping must map at least one Part or Bone.').refine(({ rules }) => {
   const targets = rules.flatMap(({ targetPartId }) => targetPartId ? [targetPartId] : []);
   return new Set(rules.map(({ sourcePartId }) => sourcePartId)).size === rules.length && new Set(targets).size === targets.length;
 }, 'Each mapped source and selected target part must be unique.').refine(({ boneRules }) => {

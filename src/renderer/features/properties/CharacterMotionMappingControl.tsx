@@ -1,10 +1,13 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import {
   CHARACTER_MOTION_AMBIGUITY_REASON, CHARACTER_MOTION_SOURCE_AMBIGUITY_REASON, MOTION_PROPERTY_LABELS,
+  characterBoneMappingRuleAmbiguityReason,
   characterFaceAndMouthPartIds, characterMotionMappingAmbiguities,
   characterMotionMappingRuleAmbiguityReason,
+  characterSemanticBoneSlotAmbiguities,
   planMappedCharacterBoneMotion, planMappedCharacterMotion,
-  resolveCharacterSemanticPartSlots, resolveTimelineFrameTime, suggestCharacterBoneMotionMapping,
+  lastValidFrameTime, resolveCharacterSemanticPartSlots, resolveTimelineFrameTime,
+  suggestCharacterBoneMotionMapping,
   suggestCharacterMotionMapping,
   type AdaptivePartsCharacter, type CharacterBoneMotionMappingRule, type CharacterMotionMappingRule,
   type CharacterSemanticSlot, type Layer,
@@ -88,6 +91,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   ));
   const [bonePending, setBonePending] = useState<{
     plan: ReturnType<typeof planMappedCharacterBoneMotion>; revision: number; instance: number | null;
+    timeMs: number;
   }>();
   const activeDraft = useRef(false);
   const preview = pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
@@ -96,6 +100,14 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const sourceSlots = resolveCharacterSemanticPartSlots(source.character);
   // One shared derivation for both sides' ambiguity (#1528 R06).
   const ambiguities = characterMotionMappingAmbiguities(source.character, target);
+  // #1539 R07: the same derivation for Bones, so a duplicated slot on either
+  // side is reported and left for the author instead of guessing.
+  const boneSourceAmbiguities = new Set(
+    characterSemanticBoneSlotAmbiguities(source.character).map((entry) => entry.slot),
+  );
+  const boneTargetAmbiguities = new Set(
+    characterSemanticBoneSlotAmbiguities(target).map((entry) => entry.slot),
+  );
 
   useEffect(() => () => {
     if (activeDraft.current) {
@@ -137,24 +149,48 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
     name: bone.name ?? bone.id,
   }));
 
+  function editBoneRule(rule: CharacterBoneMotionMappingRule, patch: Partial<CharacterBoneMotionMappingRule>): void {
+    cancel();
+    setError('');
+    setBoneRules((current) => current.map((entry) =>
+      entry.sourceBoneId === rule.sourceBoneId ? { ...entry, ...patch } : entry));
+  }
+
+  /** #1539 R07: an unconfirmed duplicated slot is reported, never guessed. */
+  function boneRuleAmbiguityReason(rule: CharacterBoneMotionMappingRule): string | undefined {
+    return characterBoneMappingRuleAmbiguityReason(boneSourceAmbiguities, boneTargetAmbiguities, rule);
+  }
+
+  /** Properties the source action really authored on this Bone (#1539 R09). */
+  function sourceBoneProperties(boneId: string): string[] {
+    return [...new Set((source.action.boneTracks ?? [])
+      .filter((track) => track.boneId === boneId)
+      .map((track) => track.property))];
+  }
+
   function beginBonePreview(): void {
     if (!dispatch) return;
     cancel();
     try {
+      // #1539 R04: the formal event is planned from the mapped content, so the
+      // caller only supplies the insertion point. The preview then samples a
+      // frame the action really covers instead of an empty placeholder.
+      const startMs = Math.min(lastValidFrameTime(shot.durationMs), Math.max(0, timeMs));
       const mapped = planMappedCharacterBoneMotion(
         snapshot.project, shot.id, layer.id,
-        Math.max(0, Math.min(shot.durationMs - 1, timeMs)),
-        Math.min(shot.durationMs, Math.max(timeMs + 1, timeMs)),
+        startMs,
+        Math.min(shot.durationMs, startMs + 1),
         {
           sourceCharacterId: source.character.id,
           sourceActionId: source.action.id,
           boneRules,
         },
       );
+      const previewTime = Math.floor((mapped.startMs + mapped.endMs) / 2);
       activeDraft.current = true;
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
-        shotId: shot.id, layerId: layer.id, timeMs });
-      setBonePending({ plan: mapped, revision: snapshot.revision, instance });
+        shotId: shot.id, layerId: layer.id, timeMs: previewTime });
+      setBonePending({ plan: mapped, revision: snapshot.revision, instance, timeMs: previewTime });
       setNotice([
         ...(mapped.missingSourceBoneIds.length ? [`保留目标现状：${mapped.missingSourceBoneIds.join('、')}`] : []),
         ...mapped.warnings.map((warning) => warning.reason),
@@ -257,10 +293,14 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
           <label>目标骨骼<select aria-label={`目标骨骼 ${sourceLabel}`}
             value={targetBones.some((bone) => bone.id === boneRule.targetBoneId) ? boneRule.targetBoneId : ''}
             disabled={layer.locked}
-            onChange={(event) => setBoneRules((current) => current.map((entry) =>
-              entry.sourceBoneId === boneRule.sourceBoneId
-                ? { ...entry, targetBoneId: event.target.value || undefined }
-                : entry))}>
+            onChange={(event) => editBoneRule(boneRule, {
+              targetBoneId: event.target.value || undefined,
+              // #1539 R09: a freshly confirmed pair starts on the automatic
+              // Bone-length proportion, exactly like a suggested one.
+              ...(event.target.value && !boneRule.targetBoneId
+                ? { translationScaleMode: 'auto-proportion' as const }
+                : {}),
+            })}>
             <option value="">保留目标现状</option>
             {targetBones.map((bone) => <option key={bone.id} value={bone.id}
               disabled={boneRules.some((entry) =>
@@ -268,12 +308,41 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
               {bone.name}
             </option>)}
           </select></label>
+          {boneRuleAmbiguityReason(boneRule)
+            ? <p role="status" data-testid="character-bone-motion-mapping-ambiguity">
+              {boneRuleAmbiguityReason(boneRule)}
+            </p>
+            : null}
           <label><input type="checkbox" aria-label={`镜像骨骼 ${sourceLabel}`}
             checked={boneRule.mirror} disabled={layer.locked}
-            onChange={(event) => setBoneRules((current) => current.map((entry) =>
-              entry.sourceBoneId === boneRule.sourceBoneId
-                ? { ...entry, mirror: event.target.checked }
-                : entry))} />镜像</label>
+            onChange={(event) => editBoneRule(boneRule, { mirror: event.target.checked })} />镜像</label>
+          {boneRule.targetBoneId ? <details className="animation-key-selection">
+            <summary>校准</summary>
+            {/* #1539 R09: the same proportion/attribute calibration the Part
+                rule offers, on the existing Bone mapping control. */}
+            <label><input type="checkbox" aria-label={`按骨骼比例适配位移 ${sourceLabel}`}
+              checked={boneRule.translationScaleMode === 'auto-proportion'}
+              onChange={(event) => editBoneRule(boneRule, {
+                translationScaleMode: event.target.checked ? 'auto-proportion' : 'explicit',
+              })} />按骨骼比例适配</label>
+            <label>位移比例<input type="number" min={0.01} max={100} step={0.01}
+              aria-label={`骨骼位移比例 ${sourceLabel}`}
+              value={boneRule.translationScale}
+              disabled={boneRule.translationScaleMode === 'auto-proportion'}
+              onChange={(event) => editBoneRule(boneRule, { translationScale: Number(event.target.value) })} /></label>
+            <div className="animation-key-targets" aria-label={`骨骼覆盖属性 ${sourceLabel}`}>
+              {sourceBoneProperties(boneRule.sourceBoneId).map((property) => {
+                const typed = property as CharacterMotionMappingRule['properties'][number];
+                return <label key={property}><input type="checkbox"
+                  checked={boneRule.properties.includes(typed)}
+                  onChange={(event) => editBoneRule(boneRule, {
+                    properties: event.target.checked
+                      ? [...boneRule.properties, typed]
+                      : boneRule.properties.filter((value) => value !== typed),
+                  })} />{MOTION_PROPERTY_LABELS[typed]}</label>;
+              })}
+            </div>
+          </details> : null}
         </div>;
       })}
       {bonePending ? <>

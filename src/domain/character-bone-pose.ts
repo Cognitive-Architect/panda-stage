@@ -256,6 +256,32 @@ export function characterBoneParentSpaceOffset(
   };
 }
 
+/**
+ * #1539 R06: mirror a parent-space displacement about the Character's vertical
+ * axis and express the result in the destination Bone's parent space. Mirroring
+ * inside the SOURCE parent space (or negating X after the conversion) is only
+ * correct for axis-aligned parents; with a rotated parent it produces a
+ * displacement that is not a mirror at all. The shared contract is:
+ * `local → character space → negate X → target parent space`.
+ */
+export function characterBoneMirroredParentSpaceOffset(
+  sourceParentRest: AffineMatrix2D,
+  targetParentRest: AffineMatrix2D,
+  offset: { readonly x: number; readonly y: number },
+): { x: number; y: number } {
+  const world = {
+    x: sourceParentRest.a * offset.x + sourceParentRest.c * offset.y,
+    y: sourceParentRest.b * offset.x + sourceParentRest.d * offset.y,
+  };
+  const mirrored = { x: -world.x, y: world.y };
+  const inverse = invertAffineMatrix(targetParentRest);
+  if (!inverse) return mirrored;
+  return {
+    x: inverse.a * mirrored.x + inverse.c * mirrored.y,
+    y: inverse.b * mirrored.x + inverse.d * mirrored.y,
+  };
+}
+
 /** Character-space rest world matrix of every Bone, or `null` for an invalid tree. */
 export function characterBoneWorldRestTransforms(
   character: CharacterBoneTreeSource,

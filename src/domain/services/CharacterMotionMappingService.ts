@@ -230,30 +230,31 @@ export function characterMotionMappingWarnings(
 }
 
 /** Prepare the target occurrence and the saved mapping together so confirmation is one History entry. */
-export function planMappedCharacterMotion(project: Project, shotId: string, layerId: string, startMs: number, input: MappingInput,
-  createId: () => string = () => crypto.randomUUID()) {
-  const shot = project.shots.find(({ id }) => id === shotId);
-  const layer = shot?.layers.find(({ id }) => id === layerId);
-  const targetId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
-  const target = project.characters.find(({ id }) => id === targetId);
-  const source = project.characters.find(({ id }) => id === input.sourceCharacterId);
-  const sourceAction = source?.actions?.find(({ id }) => id === input.sourceActionId);
-  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || source.id === target.id ||
-    !sourceAction || !('kind' in sourceAction) || !shot || !layer || layer.locked) throw new Error('请选择另一分件角色的可用身体动作。');
-  if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
-  const records = target.motionMappings ?? [];
-  const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
-  const checked = CharacterMotionMappingSchema.safeParse({ ...input, generatedActionId: previous?.generatedActionId ?? createId() });
-  if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
-  if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
-  const rules = checked.data.rules;
+/**
+ * #1539 R05: the Part half of one retarget, extracted so the Bone mapping saves a
+ * mixed action through the SAME formal conversion instead of dropping or faking
+ * its Part tracks. `rules` are real Part rules (one per source Part), never a
+ * Bone id used as a `sourcePartId`.
+ */
+export function mapCharacterActionPartTracks(
+  source: AdaptivePartsCharacter,
+  target: AdaptivePartsCharacter,
+  sourceAction: LayeredCharacterAction,
+  rules: readonly CharacterMotionMappingRule[],
+  clip: { readonly targetBases: readonly { readonly target: { readonly partId: string }; readonly visible: boolean }[] } | undefined,
+): {
+  tracks: LayeredCharacterAction['tracks'];
+  headAnchorPartId: string | undefined;
+  partPivotOffsets: NonNullable<LayeredCharacterAction['partPivotOffsets']>;
+  missingSourcePartIds: string[];
+} {
   const targetPartIds = usablePartIds(target);
   const sourcePartIds = usablePartIds(source);
-  if (layer.animationClip?.version === 1) {
-    const bases = new Set(layer.animationClip.targetBases.filter(basis => basis.visible).map(({ target }) => target.partId));
+  if (clip) {
+    const bases = new Set(clip.targetBases.filter((basis) => basis.visible).map(({ target }) => target.partId));
     for (const id of targetPartIds) if (!bases.has(id)) targetPartIds.delete(id);
   }
-  const bySource = new Map(rules.map(rule => [rule.sourcePartId, rule]));
+  const bySource = new Map(rules.map((rule) => [rule.sourcePartId, rule]));
   // #1524: proportion-aware retarget. A rule authored as `auto-proportion`
   // derives its multiplier from the two rest Bone lengths, so a long-armed
   // Character receives the same travel distance in its own units.
@@ -274,12 +275,38 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
     const multiplier = (translation ? translationScale : 1) * (flip ? -1 : 1);
     tracks.push({ ...track, partId: rule.targetPartId, keys: track.keys.map(key => ({ ...key, value: key.value * multiplier })) });
   }
-  if (!tracks.length) throw new Error('没有可应用的身体部件属性。');
   const mappedAnchor = sourceAction.headAnchorPartId ? bySource.get(sourceAction.headAnchorPartId)?.targetPartId : undefined;
   const headAnchorPartId = tracks.some(track => track.partId === mappedAnchor) ? mappedAnchor : undefined;
   const partPivotOffsets = rules.flatMap(({ targetPartId, pivotOffset }) => targetPartId && (pivotOffset.x || pivotOffset.y) &&
     tracks.some(track => track.partId === targetPartId && track.property !== 'transform.offsetX' && track.property !== 'transform.offsetY')
     ? [{ partId: targetPartId, offset: pivotOffset }] : []);
+  return { tracks, headAnchorPartId, partPivotOffsets, missingSourcePartIds: [...missingSourcePartIds] };
+}
+
+export function planMappedCharacterMotion(project: Project, shotId: string, layerId: string, startMs: number, input: MappingInput,
+  createId: () => string = () => crypto.randomUUID()) {
+  const shot = project.shots.find(({ id }) => id === shotId);
+  const layer = shot?.layers.find(({ id }) => id === layerId);
+  const targetId = layer?.source.kind === 'character' ? layer.source.characterId : undefined;
+  const target = project.characters.find(({ id }) => id === targetId);
+  const source = project.characters.find(({ id }) => id === input.sourceCharacterId);
+  const sourceAction = source?.actions?.find(({ id }) => id === input.sourceActionId);
+  if (source?.mode !== 'adaptive-parts' || target?.mode !== 'adaptive-parts' || source.id === target.id ||
+    !sourceAction || !('kind' in sourceAction) || !shot || !layer || layer.locked) throw new Error('请选择另一分件角色的可用身体动作。');
+  if (!isValidFrameTime(startMs) || startMs >= shot.durationMs) throw new Error('请在镜头结束前选择一个有效帧。');
+  const records = target.motionMappings ?? [];
+  const previous = records.find(entry => entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
+  const checked = CharacterMotionMappingSchema.safeParse({ ...input, generatedActionId: previous?.generatedActionId ?? createId() });
+  if (!checked.success) throw new Error('请检查重复部件、位移比例和支点校准。');
+  if (!previous && records.length >= 64) throw new Error('一个角色最多可保存 64 组动作映射。');
+  const rules = checked.data.rules;
+  const {
+    tracks, headAnchorPartId, partPivotOffsets, missingSourcePartIds,
+  } = mapCharacterActionPartTracks(
+    source, target, sourceAction, rules,
+    layer.animationClip?.version === 1 ? layer.animationClip : undefined,
+  );
+  if (!tracks.length) throw new Error('没有可应用的身体部件属性。');
   const actions = target.actions ?? [];
   const reusable = actions.find(action => action.id === previous?.generatedActionId && 'kind' in action);
   const matches = reusable && 'kind' in reusable && JSON.stringify(reusable.tracks) === JSON.stringify(tracks) &&
@@ -301,7 +328,7 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const durationMs = Math.max(...sourceAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs));
   const endMs = Math.min(shot.durationMs, startMs + durationMs);
   return { project: upsertCharacterActionEvent(next, shotId, layerId, { actionId, startMs, endMs }, createId),
-    missingSourcePartIds: [...missingSourcePartIds],
+    missingSourcePartIds,
     warnings: characterMotionMappingWarnings(source, target, rules),
     startMs, endMs };
 }

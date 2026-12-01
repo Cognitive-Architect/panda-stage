@@ -1,7 +1,7 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterActionEffectiveBoneChannels, characterActionEffectiveChannels } from '../character-action-mix';
 import {
-  characterBoneParentSpaceOffset, characterBoneWorldRestTransforms, resolveCharacterBoneTree,
+  characterBoneMirroredParentSpaceOffset, characterBoneWorldRestTransforms, resolveCharacterBoneTree,
 } from '../character-bone-pose';
 import {
   characterSemanticBoneSlotAmbiguities, characterSemanticBoneSlotIndex,
@@ -287,10 +287,11 @@ function mirrorBodyPoseBones(
       const targetParent = tree.ok
         ? restWorlds?.get(tree.byId.get(targetBoneId)?.parentBoneId ?? '') ?? identity
         : identity;
-      // Mirror about the vertical axis in Character space, then express the
-      // result in the destination Bone's parent space.
-      const mirrored = characterBoneParentSpaceOffset(sourceParent, targetParent, {
-        x: -offsetX,
+      // #1539 R06: mirror about the vertical axis in Character space, then
+      // express the result in the destination Bone's parent space — the same
+      // contract cross-skeleton retarget uses.
+      const mirrored = characterBoneMirroredParentSpaceOffset(sourceParent, targetParent, {
+        x: offsetX,
         y: offsetY,
       });
       properties['transform.offsetX'] = mirrored.x;

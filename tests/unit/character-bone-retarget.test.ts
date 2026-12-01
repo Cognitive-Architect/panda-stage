@@ -1,140 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService,
-  CharacterService,
-  LayerService,
   ProjectSchema,
   characterBoneMotionMappingWarnings,
   evaluateShotAtTime,
   planMappedCharacterBoneMotion,
+  planMappedCharacterMotion,
   suggestCharacterBoneMotionMapping,
-  type AdaptivePartsCharacter,
   type CharacterBoneMotionMappingRule,
+  type CharacterMotionMappingRule,
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
-import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
-import { IDS, buildProject } from './domain/testProject';
-
-const SOURCE_ROOT = '79000000-0000-4000-8000-000000000000';
-const SOURCE_ARM = '79000000-0000-4000-8000-000000000001';
-const TARGET_ROOT = '79000000-0000-4000-8000-000000000010';
-const TARGET_ARM = '79000000-0000-4000-8000-000000000011';
-const TARGET_MIRROR_ARM = '79000000-0000-4000-8000-000000000012';
-const SOURCE_FORE = '79000000-0000-4000-8000-000000000002';
-const TARGET_FORE = '79000000-0000-4000-8000-000000000013';
-const ACTION = '79000000-0000-4000-8000-0000000000a1';
-
-interface RetargetRig {
-  project: Project;
-  sourceId: string;
-  targetId: string;
-  targetLayerId: string;
-  sourceAction: LayeredCharacterAction;
-}
-
-function partsSlice() {
-  return adaptivePartsFixture(IDS.assetChar).slice(0, 2).map((part, index) => ({
-    ...part,
-    restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 65, ty: 0 },
-    sourceRestTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 65, ty: 0 },
-  }));
-}
-
-function adaptive(project: Project, id: string): AdaptivePartsCharacter {
-  const found = project.characters.find((candidate) => candidate.id === id);
-  if (!found || found.mode !== 'adaptive-parts') throw new Error(`Missing adaptive character ${id}.`);
-  return found;
-}
-
-/** Source arm rests at +90°; the target arm rests at 0° and is twice as long. */
-function retargetRig(): RetargetRig {
-  const parts = partsSlice();
-  let project = new CharacterService({ createId: () => '79000000-0000-4000-8000-00000000c001' })
-    .createAdaptiveParts(buildProject(), { name: '源角色', parts });
-  const sourceId = project.characters.at(-1)!.id;
-  // The source root rests at +90°, so its child's parent space is rotated: a
-  // horizontal offset there travels along world +Y.
-  let bones = new CharacterBoneService({ createId: () => SOURCE_ROOT }).createBone(project, sourceId, {
-    parentBoneId: null, name: 'root', restLocal: { x: 0, y: 0, rotationDeg: 90 }, length: 5,
-  });
-  bones = new CharacterBoneService({ createId: () => SOURCE_ARM }).createBone(bones, sourceId, {
-    parentBoneId: SOURCE_ROOT, partId: parts[0]!.partId, name: 'upperArm.L',
-    restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 50,
-  });
-  project = new CharacterBoneService({ createId: () => SOURCE_FORE }).createBone(bones, sourceId, {
-    parentBoneId: SOURCE_ARM, partId: parts[1]!.partId, name: 'forearm.L',
-    restLocal: { x: 50, y: 0, rotationDeg: 0 }, length: 40,
-  });
-  const targetParts = parts.map((part, index) => ({
-    ...part,
-    partId: `79b00000-0000-4000-8000-00000000000${index}`,
-    restTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 90, ty: 0 },
-    sourceRestTransform: { a: 1, b: 0, c: 0, d: 1, tx: index * 90, ty: 0 },
-  }));
-  const targetCreated = new CharacterService({ createId: () => '79000000-0000-4000-8000-00000000c002' })
-    .createAdaptiveParts(project, { name: '目标角色', parts: targetParts });
-  project = targetCreated;
-  const targetId = project.characters.at(-1)!.id;
-  project = new CharacterBoneService({ createId: () => TARGET_ROOT }).createBone(project, targetId, {
-    parentBoneId: null, name: 'root', restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 5,
-  });
-  project = new CharacterBoneService({ createId: () => TARGET_ARM }).createBone(project, targetId, {
-    parentBoneId: TARGET_ROOT, partId: targetParts[0]!.partId, name: 'upperArm.L',
-    restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 100,
-  });
-  project = new CharacterBoneService({ createId: () => TARGET_MIRROR_ARM }).createBone(project, targetId, {
-    parentBoneId: TARGET_ROOT, partId: targetParts[1]!.partId, name: 'upperArm.R',
-    restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 100,
-  });
-  project = new CharacterBoneService({ createId: () => TARGET_FORE }).createBone(project, targetId, {
-    parentBoneId: TARGET_ARM, name: 'forearm.L',
-    restLocal: { x: 100, y: 0, rotationDeg: 0 }, length: 80,
-  });
-  const sourceAction: LayeredCharacterAction = {
-    id: ACTION, name: '挥手', kind: 'layered', tracks: [],
-    boneTracks: [
-      {
-        boneId: SOURCE_ARM,
-        property: 'transform.rotationDeg',
-        keys: [0, 1000].map((timeMs) => ({
-          timeMs, value: timeMs === 0 ? 0 : 60, interpolationToNext: 'linear' as const,
-        })),
-      },
-      {
-        boneId: SOURCE_ARM,
-        property: 'transform.offsetX',
-        keys: [0, 1000].map((timeMs) => ({
-          timeMs, value: timeMs === 0 ? 0 : 10, interpolationToNext: 'linear' as const,
-        })),
-      },
-      {
-        boneId: SOURCE_ARM,
-        property: 'transform.offsetY',
-        keys: [0, 1000].map((timeMs) => ({
-          timeMs, value: 0, interpolationToNext: 'linear' as const,
-        })),
-      },
-      {
-        boneId: SOURCE_FORE,
-        property: 'transform.rotationDeg',
-        keys: [0, 1000].map((timeMs) => ({
-          timeMs, value: timeMs === 0 ? 0 : 30, interpolationToNext: 'linear' as const,
-        })),
-      },
-    ],
-  };
-  project = ProjectSchema.parse({
-    ...project,
-    characters: project.characters.map((entry) => entry.id !== sourceId ? entry : {
-      ...entry, actions: [sourceAction],
-    }),
-  });
-  const layer = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, targetId, { x: 800, y: 400 });
-  return {
-    project: layer.project, sourceId, targetId, targetLayerId: layer.layer.id, sourceAction,
-  };
-}
+import {
+  ACTION, SOURCE_ARM, SOURCE_FORE, SOURCE_ROOT, TARGET_ARM, TARGET_FORE, TARGET_MIRROR_ARM,
+  TARGET_ROOT, adaptive, retargetRig, type RetargetRig,
+} from '../helpers/characterBoneRetargetFixtures';
+import { IDS } from './domain/testProject';
 
 function targetBoneTrack(
   project: Project,
@@ -298,7 +180,7 @@ describe('cross-skeleton Bone retarget (#1535)', () => {
     const saved = adaptive(planned.project, rig.targetId).motionMappings!;
     expect(saved).toHaveLength(1);
     expect(saved[0]!.boneRules?.[0]).toMatchObject({ sourceBoneId: SOURCE_ARM, targetBoneId: TARGET_ARM });
-    // Re-planning with the saved rules produces another valid action.
+    // Re-planning with the saved rules reuses the same action (#1539 R05).
     const again = planMappedCharacterBoneMotion(
       planned.project, IDS.shot, rig.targetLayerId, 0, 1000,
       {
@@ -308,8 +190,9 @@ describe('cross-skeleton Bone retarget (#1535)', () => {
       },
       () => '79000000-0000-4000-8000-0000000000f5',
     );
+    expect(again.actionId).toBe(planned.actionId);
     expect(adaptive(again.project, rig.targetId).actions!.length)
-      .toBe(adaptive(planned.project, rig.targetId).actions!.length + 1);
+      .toBe(adaptive(planned.project, rig.targetId).actions!.length);
     // The generated action is an ordinary editable layered action.
     const generated = adaptive(again.project, rig.targetId).actions!
       .find((candidate): candidate is LayeredCharacterAction =>
@@ -345,5 +228,207 @@ describe('cross-skeleton Bone retarget (#1535)', () => {
     const saved = adaptive(parsed, rig.targetId).motionMappings![0]!;
     expect(saved.boneRules).toBeUndefined();
     expect(saved.rules).toHaveLength(1);
+  });
+});
+
+describe('formal Bone retarget transactions (#1539 R04–R07)', () => {
+  const TARGET_DUPLICATE_ARM = '79000000-0000-4000-8000-000000000014';
+
+  function rotateRoot(project: Project, characterId: string, rootId: string, deg: number): Project {
+    return ProjectSchema.parse({
+      ...project,
+      characters: project.characters.map((entry) => entry.id !== characterId ? entry : {
+        ...entry,
+        bones: (entry.mode === 'adaptive-parts' ? entry.bones ?? [] : []).map((bone) =>
+          bone.id === rootId ? { ...bone, restLocal: { ...bone.restLocal, rotationDeg: deg } } : bone),
+      } as typeof entry),
+    });
+  }
+
+  function withRotatedRoots(rig: RetargetRig, sourceRootDeg: number, targetRootDeg: number): Project {
+    const source = rotateRoot(rig.project, rig.sourceId, SOURCE_ROOT, sourceRootDeg);
+    return rotateRoot(source, rig.targetId, TARGET_ROOT, targetRootDeg);
+  }
+
+  /** The same rig with one Part track on the source action (a mixed action). */
+  function withMixedPartTrack(rig: RetargetRig): {
+    rig: RetargetRig;
+    partRules: CharacterMotionMappingRule[];
+  } {
+    const sourcePartId = adaptive(rig.project, rig.sourceId).parts[0]!.partId;
+    const targetPartId = adaptive(rig.project, rig.targetId).parts[0]!.partId;
+    const sourceAction: LayeredCharacterAction = {
+      ...rig.sourceAction,
+      tracks: [{
+        partId: sourcePartId,
+        property: 'transform.rotationDeg',
+        keys: [0, 1000].map((timeMs) => ({
+          timeMs, value: timeMs === 0 ? 0 : 25, interpolationToNext: 'linear' as const,
+        })),
+      }],
+    };
+    const project = ProjectSchema.parse({
+      ...rig.project,
+      characters: rig.project.characters.map((entry) => entry.id !== rig.sourceId ? entry : {
+        ...entry, actions: [sourceAction],
+      }),
+    });
+    return {
+      rig: { ...rig, project, sourceAction },
+      partRules: [{
+        sourcePartId,
+        targetPartId,
+        mirror: false,
+        translationScale: 1,
+        pivotOffset: { x: 0, y: 0 },
+        properties: ['transform.rotationDeg'],
+      }],
+    };
+  }
+
+  it('sizes the formal event from the mapped content and clamps it to the Shot', () => {
+    const rig = retargetRig();
+    const shotDuration = rig.project.shots.find(({ id }) => id === IDS.shot)!.durationMs;
+    // A 1 ms request is only the insertion point; the action is 1000 ms long.
+    const planned = planMappedCharacterBoneMotion(
+      rig.project, IDS.shot, rig.targetLayerId, 500, 501,
+      { sourceCharacterId: rig.sourceId, sourceActionId: ACTION, boneRules: [rule()] },
+      () => '79000000-0000-4000-8000-0000000000f6',
+    );
+    expect(planned.startMs).toBe(500);
+    expect(planned.endMs).toBe(1500);
+    const event = planned.project.shots.find(({ id }) => id === IDS.shot)!.timelineEvents
+      .find((candidate) => candidate.type === 'character-action' && candidate.layerId === rig.targetLayerId)!;
+    expect([event.startMs, event.endMs]).toEqual([500, 1500]);
+    // The preview samples the middle of the real segment and really plays.
+    const previewTime = Math.floor((planned.startMs + planned.endMs) / 2);
+    expect(Math.abs(targetBoneRotation(planned.project, rig.targetLayerId, TARGET_ARM, previewTime)))
+      .toBeGreaterThan(5);
+
+    // A tail insertion is trimmed by the Shot instead of failing the write.
+    const tailStart = shotDuration - 200;
+    const tail = planMappedCharacterBoneMotion(
+      rig.project, IDS.shot, rig.targetLayerId, tailStart, tailStart + 1,
+      { sourceCharacterId: rig.sourceId, sourceActionId: ACTION, boneRules: [rule()] },
+      () => '79000000-0000-4000-8000-0000000000f7',
+    );
+    expect(tail.endMs).toBe(shotDuration);
+    expect(tail.endMs - tail.startMs).toBeLessThan(1000);
+  });
+
+  it('stores a pure-Bone mapping without faking a Part identity and keeps a mixed one whole', () => {
+    const rig = retargetRig();
+    const planned = planMappedCharacterBoneMotion(
+      rig.project, IDS.shot, rig.targetLayerId, 0, 1000,
+      { sourceCharacterId: rig.sourceId, sourceActionId: ACTION, boneRules: [rule()] },
+      () => '79000000-0000-4000-8000-0000000000f8',
+    );
+    const saved = adaptive(planned.project, rig.targetId).motionMappings![0]!;
+    // No Bone id is ever written as `sourcePartId`.
+    expect(saved.rules).toEqual([]);
+    expect(saved.boneRules?.[0]).toMatchObject({ sourceBoneId: SOURCE_ARM, targetBoneId: TARGET_ARM });
+    expect(planned.warnings.some((warning) => warning.reason.includes('部件轨道'))).toBe(false);
+
+    // A mixed action: save the Part half first, then the Bone half, and confirm
+    // both rule kinds and both track kinds survive.
+    const { rig: mixed, partRules } = withMixedPartTrack(rig);
+    const partPlan = planMappedCharacterMotion(
+      mixed.project, IDS.shot, mixed.targetLayerId, 0,
+      { sourceCharacterId: mixed.sourceId, sourceActionId: ACTION, rules: partRules },
+      () => '79000000-0000-4000-8000-0000000000f9',
+    );
+    const bonePlan = planMappedCharacterBoneMotion(
+      partPlan.project, IDS.shot, mixed.targetLayerId, 0, 1000,
+      { sourceCharacterId: mixed.sourceId, sourceActionId: ACTION, boneRules: [rule()] },
+      () => '79000000-0000-4000-8000-0000000000fa',
+    );
+    const mixedSaved = adaptive(bonePlan.project, mixed.targetId).motionMappings!
+      .find((entry) => entry.sourceActionId === ACTION)!;
+    expect(mixedSaved.rules.length).toBeGreaterThan(0);
+    expect(mixedSaved.boneRules).toHaveLength(1);
+    const generated = adaptive(bonePlan.project, mixed.targetId).actions!
+      .find((candidate): candidate is LayeredCharacterAction =>
+        'kind' in candidate && candidate.id === bonePlan.actionId)!;
+    expect(generated.tracks.length).toBeGreaterThan(0);
+    expect(generated.boneTracks?.length).toBeGreaterThan(0);
+    // Re-saving the Bone half keeps the same Part rules instead of dropping them.
+    const resaved = planMappedCharacterBoneMotion(
+      bonePlan.project, IDS.shot, mixed.targetLayerId, 0, 1000,
+      { sourceCharacterId: mixed.sourceId, sourceActionId: ACTION, boneRules: [rule({ mirror: true })] },
+      () => '79000000-0000-4000-8000-0000000000fb',
+    );
+    const resavedMapping = adaptive(resaved.project, mixed.targetId).motionMappings!
+      .find((entry) => entry.sourceActionId === ACTION)!;
+    expect(resavedMapping.rules).toEqual(mixedSaved.rules);
+  });
+
+  it('mirrors a displacement in Character space before entering the target parent', () => {
+    const rig = retargetRig();
+    // Source parent axis-aligned, target parent rotated 90°: the only correct
+    // result is the Character-space mirror expressed in the rotated parent.
+    const project = withRotatedRoots(rig, 0, 90);
+    const planned = planMappedCharacterBoneMotion(
+      project, IDS.shot, rig.targetLayerId, 0, 1000,
+      {
+        sourceCharacterId: rig.sourceId, sourceActionId: ACTION,
+        boneRules: [rule({ targetBoneId: TARGET_MIRROR_ARM, mirror: true })],
+      },
+      () => '79000000-0000-4000-8000-0000000000fc',
+    );
+    const offsetX = targetBoneTrack(planned.project, rig.targetId, planned.actionId, TARGET_MIRROR_ARM, 'transform.offsetX');
+    const offsetY = targetBoneTrack(planned.project, rig.targetId, planned.actionId, TARGET_MIRROR_ARM, 'transform.offsetY');
+    // Source +10 along X is mirrored to -10 in Character space and scaled by the
+    // auto proportion (target Bone is twice as long); the target parent rotates
+    // +90°, so the result is +20 along its own Y.
+    expect(offsetX!.keys.at(-1)!.value).toBeCloseTo(0, 6);
+    expect(offsetY!.keys.at(-1)!.value).toBeCloseTo(20, 6);
+    // Negating X after the conversion would have produced the opposite sign.
+    expect(offsetY!.keys.at(-1)!.value).toBeGreaterThan(0);
+  });
+
+  it('leaves duplicated semantic Bone slots unpaired for manual confirmation', () => {
+    const rig = retargetRig();
+    let project = new CharacterBoneService({ createId: () => TARGET_DUPLICATE_ARM }).createBone(
+      rig.project, rig.targetId, {
+        parentBoneId: TARGET_ROOT, name: 'upperArm.L', restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 100,
+      },
+    );
+    const suggestion = suggestCharacterBoneMotionMapping(
+      adaptive(project, rig.sourceId), rig.sourceAction, adaptive(project, rig.targetId),
+    );
+    const arm = suggestion.rules.find((entry) => entry.sourceBoneId === SOURCE_ARM)!;
+    // A duplicated target slot is not claimed by array order.
+    expect(arm.targetBoneId).toBeUndefined();
+    expect(suggestion.ambiguousSlots).toContain('upperArm.L');
+    // An unambiguous pair still completes.
+    expect(suggestion.rules.find((entry) => entry.sourceBoneId === SOURCE_FORE)?.targetBoneId)
+      .toBe(TARGET_FORE);
+
+    // A duplicated SOURCE slot is the same class of ambiguity.
+    project = new CharacterBoneService({ createId: () => '79000000-0000-4000-8000-000000000015' }).createBone(
+      project, rig.sourceId, {
+        parentBoneId: SOURCE_ROOT, name: 'upperArm.L', restLocal: { x: 0, y: 0, rotationDeg: 0 }, length: 50,
+      },
+    );
+    const duplicatedSource = suggestCharacterBoneMotionMapping(
+      adaptive(project, rig.sourceId),
+      {
+        ...rig.sourceAction,
+        boneTracks: [
+          ...(rig.sourceAction.boneTracks ?? []),
+          {
+            boneId: '79000000-0000-4000-8000-000000000015',
+            property: 'transform.rotationDeg' as const,
+            keys: [0, 1000].map((timeMs) => ({
+              timeMs, value: timeMs === 0 ? 0 : 20, interpolationToNext: 'linear' as const,
+            })),
+          },
+        ],
+      },
+      adaptive(project, rig.targetId),
+    );
+    expect(duplicatedSource.rules.every((entry) =>
+      entry.semanticRole !== 'upperArm.L' || entry.targetBoneId === undefined)).toBe(true);
+    expect(duplicatedSource.ambiguousSlots).toContain('upperArm.L');
   });
 });

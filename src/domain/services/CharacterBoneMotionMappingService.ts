@@ -1,9 +1,11 @@
 import { multiplyAffineMatrices, invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
 import {
+  characterBoneMirroredParentSpaceOffset,
   characterBoneParentSpaceOffset,
   characterBoneWorldRestTransforms,
   resolveCharacterBoneTree,
 } from '../character-bone-pose';
+import { characterActionSourceExtentMs } from '../character-action-source-time';
 import {
   characterSemanticBoneSlotAmbiguities,
   characterSemanticBoneSlotIndex,
@@ -21,6 +23,7 @@ import {
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { upsertCharacterActionEvent } from './CharacterActionEventService';
+import { mapCharacterActionPartTracks } from './CharacterMotionMappingService';
 import { instanceCharacterActionCopyName } from './CharacterActionCopyService';
 
 /**
@@ -59,6 +62,30 @@ export interface CharacterBoneMotionMappingWarning {
   readonly reason: string;
 }
 
+/**
+ * #1539 R07: a duplicated semantic slot makes the pairing ambiguous on that
+ * side, so no mapping may claim one Bone by array order. The reason is a single
+ * derived fact the suggestion and the Inspector both read.
+ */
+export const CHARACTER_BONE_TARGET_AMBIGUITY_REASON =
+  '目标角色有多个骨骼对应同一语义部位，请手动选择目标骨骼。';
+export const CHARACTER_BONE_SOURCE_AMBIGUITY_REASON =
+  '源角色有多个骨骼对应同一语义部位，请手动选择目标骨骼。';
+
+/** Ambiguity of one Bone rule, or `undefined` when the pair is unambiguous. */
+export function characterBoneMappingRuleAmbiguityReason(
+  sourceAmbiguous: ReadonlySet<CharacterSemanticSlot>,
+  targetAmbiguous: ReadonlySet<CharacterSemanticSlot>,
+  rule: Pick<CharacterBoneMotionMappingRule, 'semanticRole' | 'mirror' | 'targetBoneId'>,
+): string | undefined {
+  // A confirmed pair is no longer ambiguous: the author already chose it.
+  if (rule.targetBoneId || !rule.semanticRole) return undefined;
+  const wanted = rule.mirror ? mirrorSemanticSlot(rule.semanticRole) : rule.semanticRole;
+  if (targetAmbiguous.has(wanted)) return CHARACTER_BONE_TARGET_AMBIGUITY_REASON;
+  if (sourceAmbiguous.has(rule.semanticRole)) return CHARACTER_BONE_SOURCE_AMBIGUITY_REASON;
+  return undefined;
+}
+
 export interface CharacterBoneMotionMappingSuggestion {
   readonly rules: CharacterBoneMotionMappingRule[];
   /** Slots that matched more than one Bone; the author must confirm them. */
@@ -92,16 +119,26 @@ export function suggestCharacterBoneMotionMapping(
   );
   const used = new Set<string>();
   const ambiguousSlots = new Set<CharacterSemanticSlot>();
+  const sourceAmbiguities = new Set(
+    characterSemanticBoneSlotAmbiguities(source).map((entry) => entry.slot),
+  );
   const rules: CharacterBoneMotionMappingRule[] = [];
   const sourceBoneIds = [...new Set((action.boneTracks ?? []).map((track) => track.boneId))];
   for (const sourceBoneId of sourceBoneIds) {
     const slot = sourceSlots.get(sourceBoneId)?.slot;
     const wanted = slot ? (options.mirror ? mirrorSemanticSlot(slot) : slot) : undefined;
-    const targetEntry = wanted ? targetIndex.get(wanted) : undefined;
+    // #1539 R07: a duplicated slot on either side is reported and left unpaired
+    // so the author confirms it; taking `index.get(slot)` would pick the first
+    // Bone in array order and silently pair the wrong limb.
+    const ambiguous = Boolean(
+      slot && (sourceAmbiguities.has(slot) || (wanted && targetAmbiguities.has(wanted))),
+    );
+    const targetEntry = wanted && !ambiguous ? targetIndex.get(wanted) : undefined;
     const targetBoneId = targetEntry && !used.has(targetEntry.boneId) ? targetEntry.boneId : undefined;
     if (targetBoneId) used.add(targetBoneId);
     // A duplicated target slot is reported instead of guessed.
     if (wanted && targetAmbiguities.has(wanted)) ambiguousSlots.add(wanted);
+    if (slot && sourceAmbiguities.has(slot)) ambiguousSlots.add(slot);
     const ratio = proportionRatio(
       sourceSlots.get(sourceBoneId)?.boneLength,
       targetEntry?.boneLength,
@@ -270,9 +307,12 @@ export function planMappedCharacterBoneMotion(
         const converted = times.map((timeMs) => {
           const x = sourceOffsetX ? evaluateAnimationTrackAtTime(sourceOffsetX, timeMs) : 0;
           const y = sourceOffsetY ? evaluateAnimationTrackAtTime(sourceOffsetY, timeMs) : 0;
-          const local = characterBoneParentSpaceOffset(sourceParentRest, targetParentRest, { x, y });
-          const scaled = { x: local.x * ratio, y: local.y * ratio };
-          return mirror ? { x: -scaled.x, y: scaled.y } : scaled;
+          // The proportion is a length ratio, so it commutes with the rotation
+          // conversion; mirroring does not, and must happen in Character space.
+          const scaled = { x: x * ratio, y: y * ratio };
+          return mirror
+            ? characterBoneMirroredParentSpaceOffset(sourceParentRest, targetParentRest, scaled)
+            : characterBoneParentSpaceOffset(sourceParentRest, targetParentRest, scaled);
         });
         for (const channel of ['transform.offsetX', 'transform.offsetY'] as const) {
           boneTracks.push({
@@ -328,55 +368,89 @@ export function planMappedCharacterBoneMotion(
   }
   if (boneTracks.length === 0) throw new Error('所选骨骼没有可映射的骨骼轨道。');
 
+  // #1539 R05: the saved mapping keeps REAL identities. A pure-Bone source has
+  // no Part rule at all — a Bone id is never stored as `sourcePartId` — and an
+  // existing Part mapping for the same source action is preserved, so re-saving
+  // the Bone half can never drop the Part half of a mixed retarget.
+  const previousMapping = (target.motionMappings ?? []).find((entry) =>
+    entry.sourceCharacterId === source.id && entry.sourceActionId === sourceAction.id);
+  const partRules = previousMapping?.rules ?? [];
+  const partMapping = partRules.length > 0
+    ? mapCharacterActionPartTracks(
+        source, target, sourceAction, partRules,
+        layer.animationClip?.version === 1 ? layer.animationClip : undefined,
+      )
+    : { tracks: [], headAnchorPartId: undefined, partPivotOffsets: [], missingSourcePartIds: [] };
+  if (sourceAction.tracks.length > 0 && partRules.length === 0) {
+    warnings.push({
+      sourceBoneId: '*',
+      reason: '该动作还有部件轨道，请先在部件映射中确认目标部件后再保存骨骼映射。',
+    });
+  }
+
+  const actions = target.actions ?? [];
+  // Re-saving an unchanged mapping reuses its action instead of piling up a new
+  // one on every preview; any change creates a new action, exactly like the Part
+  // retarget transaction.
+  const reusable = actions.find(
+    (candidate): candidate is LayeredCharacterAction =>
+      candidate.id === previousMapping?.generatedActionId && 'kind' in candidate,
+  );
+  const matches = reusable !== undefined &&
+    JSON.stringify(reusable.tracks) === JSON.stringify(partMapping.tracks) &&
+    JSON.stringify(reusable.boneTracks ?? []) === JSON.stringify(boneTracks) &&
+    reusable.headAnchorPartId === partMapping.headAnchorPartId;
+  if (!matches && actions.length >= 64) throw new Error('一个角色最多可保存 64 个动作。');
   // Action names are unique per Character, so re-using a saved mapping gets a
   // deterministic suffix instead of failing the whole transaction.
-  const takenNames = new Set(
-    (target.actions ?? []).map((candidate) => candidate.name.toLocaleLowerCase()),
-  );
-  const name = instanceCharacterActionCopyName(
-    `${sourceAction.name} · ${target.name}`.slice(0, 48),
-    takenNames,
-  );
-  const action = LayeredCharacterActionSchema.parse({
+  const takenNames = new Set(actions.map((candidate) => candidate.name.toLocaleLowerCase()));
+  const action = matches ? reusable : LayeredCharacterActionSchema.parse({
     id: createId(),
-    name,
+    name: instanceCharacterActionCopyName(
+      `${sourceAction.name} · ${target.name}`.slice(0, 48),
+      takenNames,
+    ),
     kind: 'layered',
-    tracks: [],
+    tracks: partMapping.tracks,
     boneTracks,
+    ...(partMapping.headAnchorPartId ? { headAnchorPartId: partMapping.headAnchorPartId } : {}),
+    ...(partMapping.partPivotOffsets.length ? { partPivotOffsets: partMapping.partPivotOffsets } : {}),
   });
   const mapping = CharacterMotionMappingSchema.parse({
     sourceCharacterId: source.id,
     sourceActionId: sourceAction.id,
     generatedActionId: action.id,
-    rules: [{
-      sourcePartId: rules[0]!.sourceBoneId,
-      mirror: false,
-      translationScale: 1,
-      pivotOffset: { x: 0, y: 0 },
-      properties: [...AnimationPropertySchema.options],
-    }],
+    rules: partRules,
     boneRules: rules,
   });
   const nextTarget: AdaptivePartsCharacter = {
     ...target,
-    actions: [...(target.actions ?? []), action],
-    motionMappings: [...(target.motionMappings ?? []).filter((saved) =>
-      !(saved.sourceCharacterId === mapping.sourceCharacterId && saved.sourceActionId === mapping.sourceActionId)),
-      mapping],
+    actions: matches ? actions : [...actions, action],
+    motionMappings: previousMapping
+      ? (target.motionMappings ?? []).map((entry) => entry === previousMapping ? mapping : entry)
+      : [...(target.motionMappings ?? []), mapping],
   };
   const withAction = ProjectSchema.parse({
     ...project,
     characters: project.characters.map((entry) => entry.id === target.id ? nextTarget : entry),
   });
+  // #1539 R04: the formal event covers the mapped content, never a placeholder
+  // millisecond, and is clamped by the Shot so a tail segment is trimmed
+  // instead of rejected.
+  if (!Number.isSafeInteger(startMs) || startMs < 0 || startMs >= shot.durationMs) {
+    throw new Error('请在镜头结束前选择一个有效帧。');
+  }
+  const extentMs = Math.max(1, characterActionSourceExtentMs(sourceAction));
+  const resolvedEndMs = Math.min(shot.durationMs, Math.max(endMs, startMs + extentMs));
   return {
     project: upsertCharacterActionEvent(withAction, shotId, layerId, {
-      actionId: action.id, startMs, endMs,
+      actionId: action.id, startMs, endMs: resolvedEndMs,
     }, createId),
     actionId: action.id,
     missingSourceBoneIds: [...missingSourceBoneIds],
     warnings: [...characterBoneMotionMappingWarnings(source, target, rules), ...warnings],
     startMs,
-    endMs,
+    endMs: resolvedEndMs,
   };
 }
 
