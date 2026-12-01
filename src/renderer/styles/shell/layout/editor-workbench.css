@@ -366,6 +366,8 @@
 }
 
 .workbench-timeline .timeline-toolbar {
+  /* Keep source-key actions above the sticky ruler (6) and lane labels (8). */
+  z-index: 9;
   min-height: 32px;
   padding: 2px 8px;
   flex-wrap: wrap;
