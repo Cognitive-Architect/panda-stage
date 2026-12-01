@@ -4,7 +4,9 @@ const path = require('node:path');
 
 const projectRoot = path.resolve(__dirname, '..');
 const builderCli = require.resolve('electron-builder/cli.js');
-const args = [builderCli, '--win', 'nsis', '--x64'];
+// Local release candidates are built by hand; never let electron-builder pick
+// a publish provider from the tag/CI environment by accident.
+const args = [builderCli, '--win', 'nsis', '--x64', '--publish', 'never'];
 const override = process.env.ELECTRON_OVERRIDE_DIST_PATH?.trim();
 const installedElectronDist = path.join(projectRoot, 'node_modules', 'electron', 'dist');
 const electronDist = override || (fs.existsSync(installedElectronDist) ? installedElectronDist : null);

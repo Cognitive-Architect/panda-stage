@@ -19,6 +19,7 @@ extraResources:
   - from: scripts/panda-live.cjs
     to: automation/panda-live.cjs
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:

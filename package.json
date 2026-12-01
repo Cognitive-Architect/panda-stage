@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "description": "A beginner-friendly desktop editor for short 2D cutout animations.",
+  "author": "Panda Stage Contributors",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Cognitive-Architect/panda-stage.git"
+  },
   "main": "dist-electron/main/index.js",
   "packageManager": "pnpm@10.13.1",
   "engines": {
