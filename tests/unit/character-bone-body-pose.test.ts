@@ -8,6 +8,8 @@ import {
   deleteCharacterBodyPose,
   duplicateCharacterActionForInstance,
   evaluateShotAtTime,
+  evaluateCharacterBonePose,
+  characterBodyPoseMirrorAmbiguousBoneIds,
   mirrorCharacterBodyPose,
   migrateProject,
   planCharacterBodyPose,
@@ -234,6 +236,57 @@ describe('Bone body-pose library (#1536)', () => {
 });
 
 describe('bone-only pose scope (#1539 R08)', () => {
+  it.each([true, false])('mirrors translation in FK space using each Bone inheritance rule (%s, #1541 R03)', (inheritRotation) => {
+    const rig = poseRig();
+    const character = adaptive(rig.project, rig.characterId);
+    const mirroredRig = { ...character, bones: character.bones!.map(bone => bone.id === ROOT
+      ? { ...bone, restLocal: { ...bone.restLocal, rotationDeg: 65 } }
+      : { ...bone, inheritRotation }) };
+    const pose: CharacterBodyPose = { id: EVENT_A, name: '位移', parts: [], bones: [{
+      boneId: UPPER_L, properties: { 'transform.offsetX': 9, 'transform.offsetY': 4 },
+    }] };
+    const mirrored = mirrorCharacterBodyPose(mirroredRig, pose);
+    const fk = (boneId: string, x: number, y: number) => evaluateCharacterBonePose({
+      character: mirroredRig, values: [
+        { target: { kind: 'character-bone', layerId: rig.layerId, boneId }, property: 'transform.offsetX', value: x },
+        { target: { kind: 'character-bone', layerId: rig.layerId, boneId }, property: 'transform.offsetY', value: y },
+      ],
+    }).get(boneId)!;
+    const source = fk(UPPER_L, 9, 4);
+    const values = mirrored.bones![0]!.properties;
+    const target = fk(UPPER_R, values['transform.offsetX']!, values['transform.offsetY']!);
+    expect(target.world.tx - target.restWorld.tx).toBeCloseTo(-(source.world.tx - source.restWorld.tx), 6);
+    expect(target.world.ty - target.restWorld.ty).toBeCloseTo(source.world.ty - source.restWorld.ty, 6);
+  });
+
+  it.each(['source', 'target'] as const)('retains every Bone in place for duplicate %s semantics, independent of array order (#1541 R04)', (side) => {
+    const rig = poseRig();
+    const character = adaptive(rig.project, rig.characterId);
+    const duplicateId = '7a000000-0000-4000-8000-000000000003';
+    const duplicate = { ...character.bones!.find(bone => bone.id === (side === 'source' ? UPPER_L : UPPER_R))!,
+      id: duplicateId, partId: undefined };
+    const bones = [...character.bones!, duplicate];
+    const pose: CharacterBodyPose = { id: EVENT_A, name: '抬手', parts: [], bones: [
+      { boneId: UPPER_L, properties: { 'transform.rotationDeg': 12 } },
+      { boneId: UPPER_R, properties: { 'transform.rotationDeg': 34 } },
+      { boneId: duplicateId, properties: { 'transform.rotationDeg': 56 } },
+    ] };
+    const expected = pose.bones!.map(entry => ({ ...entry,
+      properties: { 'transform.rotationDeg': -entry.properties['transform.rotationDeg']! },
+    }));
+    for (const ordered of [bones, [...bones].reverse()]) {
+      const current = { ...character, bones: ordered };
+      expect(mirrorCharacterBodyPose(current, pose).bones).toEqual(expected);
+      expect(characterBodyPoseMirrorAmbiguousBoneIds(current, pose)).toEqual([UPPER_L, UPPER_R, duplicateId]);
+    }
+    const project = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(entry =>
+      entry.id === rig.characterId ? { ...character, bones, bodyPoses: [pose] } : entry) });
+    const plan = planCharacterBodyPose(project, { shotId: IDS.shot, layerId: rig.otherLayerId, timeMs: 625 }, pose.id,
+      { mirror: true, partIds: [], boneIds: [UPPER_L] });
+    expect(plan.ambiguousMirrorBoneIds).toEqual([UPPER_L]);
+    expect(boneRotation(plan.project, rig.otherLayerId, UPPER_L, 625)).toBeCloseTo(-12, 6);
+  });
+
   it('applies an explicit Bone scope with an explicitly empty Part scope', () => {
     const rig = poseRig();
     const saved = saveCharacterBodyPose(rig.project, {

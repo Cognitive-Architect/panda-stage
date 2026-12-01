@@ -1,6 +1,7 @@
 import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  characterFaceAndMouthPartIds, deleteCharacterBodyPose, duplicateCharacterBodyPoseMirrored, planCharacterBodyPose,
+  characterBodyPoseMirrorAmbiguousBoneIds, characterFaceAndMouthPartIds,
+  deleteCharacterBodyPose, duplicateCharacterBodyPoseMirrored, planCharacterBodyPose,
   renameCharacterBodyPose, resolveTimelineFrameTime, saveBodyPoseAsAction, saveCharacterBodyPose,
   type AdaptivePartsCharacter, type CharacterBodyPose, type Layer, type Shot,
 } from '../../../domain';
@@ -36,7 +37,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
 function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
-  const { currentTimeMs } = useTimelineUi();
+  const { currentTimeMs, characterActionSegment } = useTimelineUi();
   const onDraft = useContext(AnimationCurveDraftDispatch);
   const draftActive = useRef(false);
   const [expanded, setExpanded] = useState(false);
@@ -57,6 +58,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   // existing Part pose, without a second library.
   const [boneScope, setBoneScope] = useState(true);
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
+    actionSegment: string;
     /** The exact scope and mirror the plan was made with (#1528 R07, #1539 R08). */
     request: BodyPoseApplyScope;
     mirror: boolean;
@@ -84,12 +86,13 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
    * target set is never mistaken for the current one.
    */
   const currentScope: BodyPoseApplyScope = {
-    ...(scopeToSelection
-      ? { partIds: selectedParts }
-      : boneScopeToSelection && selectedBoneValid ? { partIds: [] } : {}),
-    ...(boneScopeToSelection && selectedBoneValid ? { boneIds: [selectedBoneValid] } : {}),
+    ...(scopeToSelection || boneScopeToSelection ? {
+      partIds: scopeToSelection ? selectedParts : [],
+      boneIds: boneScopeToSelection && selectedBoneValid ? [selectedBoneValid] : [],
+    } : {}),
   };
   const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
+    preview.actionSegment === JSON.stringify(characterActionSegment) &&
     preview.timeMs === timeMs && preview.poseId === pose?.id &&
     preview.mirror === mirrorPreview &&
     JSON.stringify(preview.request) === JSON.stringify(currentScope)
@@ -103,7 +106,8 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         onDraft?.(null);
       }
     };
-  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs]);
+  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs,
+    selectedBoneValid, characterActionSegment]);
 
   function cancelPreview(): void {
     if (draftActive.current) onDraft?.(null);
@@ -152,8 +156,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
       // empty scope; the domain service rejects it instead of planning a full body.
       // #1539 R08: an explicit Bone scope makes the Part scope an explicit empty
       // one, so "only this Bone" can never widen into a whole-body apply.
-      const boneIds = boneScoped && selectedBoneValid ? [selectedBoneValid] : undefined;
-      const partIds = scope ? selectedParts : boneIds ? [] : undefined;
+      const local = scope || boneScoped;
+      const boneIds = local ? boneScoped && selectedBoneValid ? [selectedBoneValid] : [] : undefined;
+      const partIds = local ? scope ? selectedParts : [] : undefined;
       const request: BodyPoseApplyScope = {
         ...(partIds ? { partIds } : {}),
         ...(boneIds ? { boneIds } : {}),
@@ -166,13 +171,16 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
       const feedback = [plan.missingPartIds.length ? `缺少部件：${list(plan.missingPartIds)}` : '',
         plan.actionPartIds.length ? `当前动作占用：${list(plan.actionPartIds)}` : '',
         plan.missingBoneIds.length ? `缺少骨骼：${boneList(plan.missingBoneIds)}` : '',
-        plan.blockedBoneIds.length ? `骨骼通道由动作占用：${boneList(plan.blockedBoneIds)}` : ''].filter(Boolean);
+        plan.blockedBoneIds.length ? `骨骼通道由动作占用：${boneList(plan.blockedBoneIds)}` : '',
+        plan.ambiguousMirrorBoneIds.length
+          ? `对应骨骼不唯一，已原位镜像：${boneList(plan.ambiguousMirrorBoneIds)}` : ''].filter(Boolean);
       if (plan.project !== snapshot.project) {
         draftActive.current = true;
         onDraft({ project: plan.project, projectInstanceId: instance, revision: snapshot.revision,
           shotId: shot.id, layerId: layer.id, timeMs });
         setPreview({
           poseId: selected.id, timeMs, revision: snapshot.revision, instance, plan,
+          actionSegment: JSON.stringify(characterActionSegment),
           request: {
             ...(partIds ? { partIds: [...partIds] } : {}),
             ...(boneIds ? { boneIds: [...boneIds] } : {}),
@@ -191,6 +199,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
 
   function apply(): void {
     if (!draftActive.current || !currentPreview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance ||
+        JSON.stringify(timelineUiStore.getSnapshot().characterActionSegment) !== currentPreview.actionSegment ||
         resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== currentPreview.timeMs) return;
     editorProjectStore.updateProject(currentPreview.plan.project, '应用身体姿势');
     cancelPreview();
@@ -223,6 +232,9 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
       editorProjectStore.updateProject(result.project, '保存镜像身体姿势');
       setActivePoseId(result.poseId);
       setError('');
+      const ambiguous = characterBodyPoseMirrorAmbiguousBoneIds(character, pose);
+      if (ambiguous.length) setNotice(`对应骨骼不唯一，已原位镜像：${ambiguous.map(id =>
+        character.bones?.find(bone => bone.id === id)?.name ?? '未命名骨骼').join('、')}`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法保存镜像姿势。');
     }
@@ -322,7 +334,6 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
             // #1528 R07: changing the selection invalidates a scope preview made
             // from the old selection; never commit a stale local plan.
             if (preview) cancelPreview();
-            if (!nextSelection.length) setScopeToSelection(false);
           }} />{displayName ?? `部件 ${index + 1}`}
         </label>)}
       </div> : null}

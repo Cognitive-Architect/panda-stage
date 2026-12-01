@@ -7,6 +7,7 @@ import {
   CharacterMotionService,
   CharacterService,
   LayerService,
+  ProjectSchema,
   evaluateShotAtTime,
   saveCharacterBodyPose,
 } from '../../src/domain';
@@ -17,12 +18,55 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { buildProject, IDS } from './domain/testProject';
+import { retargetRig, TARGET_ARM, TARGET_ROOT } from '../helpers/characterBoneRetargetFixtures';
 
 const BONE_ROOT = '75000000-0000-4000-8000-000000000201';
 const BONE_ARM = '75000000-0000-4000-8000-000000000202';
 const BONE_OTHER = '75000000-0000-4000-8000-000000000203';
 
-it('saves and applies a pure-Bone pose without touching other Bones or Parts (#1539 R08)', async () => {
+it('shows the local in-place result for an ambiguous mirror destination (#1541 R04)', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
+  const rig = retargetRig();
+  const duplicated = new CharacterBoneService({ createId: () => BONE_OTHER }).createBone(rig.project, rig.targetId, {
+    parentBoneId: TARGET_ROOT, name: 'upperArm.R', restLocal: { x: 0, y: 0, rotationDeg: 0 },
+  });
+  const project = ProjectSchema.parse({ ...duplicated, characters: duplicated.characters.map(character =>
+    character.id === rig.targetId ? { ...character, bodyPoses: [{ id: BONE_ARM, name: '抬臂', parts: [],
+      bones: [{ boneId: TARGET_ARM, properties: { 'transform.rotationDeg': 28 } }],
+    }] } : character) });
+  editorProjectStore.open('D:/ambiguous-bone-pose', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const shot = snapshot.project.shots[0]!;
+  const layer = shot.layers.find(entry => entry.id === rig.targetLayerId)!;
+  timelineUiStore.seek(500, shot.durationMs);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const draft = vi.fn();
+  try {
+    await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, { value: draft },
+      createElement(CharacterBodyPoseControl, { snapshot, shot, layer }))));
+    await act(async () => {
+      const section = host.querySelector('details')!;
+      section.open = true;
+      section.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => host.querySelector<HTMLInputElement>('[aria-label="镜像预览姿势"]')!.click());
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('对应骨骼不唯一，已原位镜像：upperArm.L');
+    const preview = draft.mock.lastCall![0] as AnimationCurveDraft;
+    const result = evaluateShotAtTime(preview.project.shots[0]!, 500, preview.project).layers
+      .find(entry => entry.id === rig.targetLayerId)!;
+    expect(result.characterBonePose?.find(entry => entry.boneId === TARGET_ARM)?.values.rotationDeg).toBe(-28);
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['bone', 'part', 'both'] as const)('applies %s scope exactly and invalidates changed selections (#1541 R05)', async mode => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
   // Build the rig inline so every id is under this test's control.
@@ -105,12 +149,19 @@ it('saves and applies a pure-Bone pose without touching other Bones or Parts (#1
       'input[aria-label="仅作用于已选骨骼"]',
     )!;
     expect(boneScopeBox.disabled).toBe(false);
-    await act(async () => boneScopeBox.click());
-    expect(boneScopeBox.checked).toBe(true);
+    const partBox = host.querySelector<HTMLInputElement>('details.animation-key-selection input[type="checkbox"]:not([aria-label])')!;
+    const partScopeBox = host.querySelector<HTMLInputElement>('input[aria-label="仅作用于已选部件"]')!;
+    if (mode !== 'bone') {
+      await act(async () => partBox.click());
+      await act(async () => partScopeBox.click());
+    }
+    if (mode !== 'part') await act(async () => boneScopeBox.click());
 
     // A pure-Bone local preview writes only that Bone.
-    const previewButton = [...host.querySelectorAll('button')]
+    const applyButton = () => [...host.querySelectorAll('button')]
       .find((button) => button.textContent === '应用并落键');
+    expect(applyButton()).toBeDefined();
+    const beforeBone = boneRotation(BONE_ARM);
     const draft = drafts.at(-1);
     expect(draft?.project).toBeTruthy();
     const plan = (draft!.project.shots.find(({ id }) => id === IDS.shot)!
@@ -124,16 +175,36 @@ it('saves and applies a pure-Bone pose without touching other Bones or Parts (#1
     const otherKeys = boneKeys.find((track) => track.target.boneId === BONE_OTHER)!.keys;
     expect(otherKeys.some((key) => key.timeMs === 875)).toBe(false);
     expect(otherKeys.at(-1)!.value).toBeCloseTo(20, 6);
-    expect(boneKeys.find((track) => track.target.boneId === BONE_ARM)
-      ?.keys.find((key) => key.timeMs === 875)?.value).toBeCloseTo(45, 6);
+    const selectedKey = boneKeys.find((track) => track.target.boneId === BONE_ARM)
+      ?.keys.find((key) => key.timeMs === 875);
+    if (mode === 'part') expect(selectedKey).toBeUndefined();
+    else expect(selectedKey?.value).toBeCloseTo(45, 6);
     // No Part channel was written at this frame by the preview.
     expect((plan.animationClip as { tracks: { target: { kind: string }; keys: { timeMs: number }[] }[] })
       .tracks.some((track) => track.target.kind === 'character-part' &&
-        track.keys.some((key) => key.timeMs === 875))).toBe(false);
+        track.keys.some((key) => key.timeMs === 875))).toBe(mode !== 'bone');
+    // Changing the selected Bone clears the draft even before confirmation.
+    await act(async () => selectionStore.selectBone(BONE_OTHER));
+    expect(applyButton()).toBeUndefined();
+    expect(drafts.at(-1)).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await act(async () => selectionStore.selectBone(BONE_ARM));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="body-pose-card"]')!.click());
+    // Empty selection stays local and cannot widen to the whole body.
+    if (mode === 'part') {
+      await act(async () => partBox.click());
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="body-pose-card"]')!.click());
+      expect(applyButton()).toBeUndefined();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('选择');
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+      await act(async () => partBox.click());
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="body-pose-card"]')!.click());
+    }
     // Confirming commits exactly the preview.
-    expect(previewButton).toBeDefined();
-    await act(async () => previewButton!.click());
-    expect(boneRotation(BONE_ARM)).toBeCloseTo(45, 6);
+    expect(applyButton()).toBeDefined();
+    await act(async () => applyButton()!.click());
+    expect(boneRotation(BONE_ARM)).toBeCloseTo(mode === 'part' ? beforeBone : 45, 6);
     expect(boneRotation(BONE_OTHER)).toBeCloseTo(20, 6);
 
     // A pure-Bone save works with no Part selected at all.

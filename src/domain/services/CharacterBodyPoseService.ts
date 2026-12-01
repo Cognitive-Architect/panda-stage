@@ -1,7 +1,8 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterActionEffectiveBoneChannels, characterActionEffectiveChannels } from '../character-action-mix';
 import {
-  characterBoneMirroredParentSpaceOffset, characterBoneWorldRestTransforms, resolveCharacterBoneTree,
+  characterBoneMirroredParentSpaceOffset, characterBoneParentRestFrame,
+  characterBoneWorldRestTransforms, resolveCharacterBoneTree,
 } from '../character-bone-pose';
 import {
   characterSemanticBoneSlotAmbiguities, characterSemanticBoneSlotIndex,
@@ -245,13 +246,20 @@ export function mirrorCharacterBodyPose(
   });
 }
 
-/**
- * #1536 mirror the Bone entries of one pose. The opposite-side Bone is resolved
- * through the shared Bone slots; without a counterpart the Bone is mirrored in
- * place. Either way the rotation and the world-space X offset flip sign, and the
- * offset is converted through both parents' rest frames, because a swapped Bone
- * lives in a different parent space.
- */
+/** Ambiguous source or opposite-side slots use an explicit in-place fallback. */
+export function characterBodyPoseMirrorAmbiguousBoneIds(
+  character: AdaptivePartsCharacter,
+  pose: CharacterBodyPose,
+): string[] {
+  const slots = resolveCharacterSemanticBoneSlots(character);
+  const ambiguous = new Set(characterSemanticBoneSlotAmbiguities(character).map(({ slot }) => slot));
+  return (pose.bones ?? []).filter(({ boneId }) => {
+    const slot = slots.get(boneId)?.slot;
+    return slot && (ambiguous.has(slot) || ambiguous.has(mirrorSemanticSlot(slot)));
+  }).map(({ boneId }) => boneId);
+}
+
+/** Mirror in Character space, using each Bone's effective FK parent frame. */
 function mirrorBodyPoseBones(
   character: AdaptivePartsCharacter,
   pose: CharacterBodyPose,
@@ -260,46 +268,37 @@ function mirrorBodyPoseBones(
   if (entries.length === 0) return [];
   const slots = resolveCharacterSemanticBoneSlots(character);
   const slotIndex = characterSemanticBoneSlotIndex(character);
-  const ambiguous = new Set(
-    characterSemanticBoneSlotAmbiguities(character).map(({ slot }) => slot),
-  );
+  const ambiguous = new Set(characterBodyPoseMirrorAmbiguousBoneIds(character, pose));
   const restWorlds = characterBoneWorldRestTransforms(character);
   const tree = resolveCharacterBoneTree(character);
-  const claimed = new Set<string>();
-  return entries.flatMap((entry) => {
+  return entries.map((entry) => {
     const slot = slots.get(entry.boneId)?.slot;
-    const counterpart = slot && !ambiguous.has(slot)
+    const counterpart = slot && !ambiguous.has(entry.boneId)
       ? slotIndex.get(mirrorSemanticSlot(slot))?.boneId
       : undefined;
     const targetBoneId = counterpart ?? entry.boneId;
-    if (claimed.has(targetBoneId)) return [];
-    claimed.add(targetBoneId);
     const properties = { ...entry.properties };
     const rotation = properties['transform.rotationDeg'];
     if (rotation !== undefined) properties['transform.rotationDeg'] = -rotation;
     const offsetX = properties['transform.offsetX'];
     const offsetY = properties['transform.offsetY'];
-    if (offsetX !== undefined && offsetY !== undefined) {
+    if (offsetX !== undefined || offsetY !== undefined) {
       const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-      const sourceParent = tree.ok
-        ? restWorlds?.get(tree.byId.get(entry.boneId)?.parentBoneId ?? '') ?? identity
-        : identity;
-      const targetParent = tree.ok
-        ? restWorlds?.get(tree.byId.get(targetBoneId)?.parentBoneId ?? '') ?? identity
-        : identity;
+      const sourceBone = tree.ok ? tree.byId.get(entry.boneId) : undefined;
+      const targetBone = tree.ok ? tree.byId.get(targetBoneId) : undefined;
+      const sourceParent = sourceBone ? characterBoneParentRestFrame(restWorlds, sourceBone) : identity;
+      const targetParent = targetBone ? characterBoneParentRestFrame(restWorlds, targetBone) : identity;
       // #1539 R06: mirror about the vertical axis in Character space, then
       // express the result in the destination Bone's parent space — the same
       // contract cross-skeleton retarget uses.
       const mirrored = characterBoneMirroredParentSpaceOffset(sourceParent, targetParent, {
-        x: offsetX,
-        y: offsetY,
+        x: offsetX ?? 0,
+        y: offsetY ?? 0,
       });
       properties['transform.offsetX'] = mirrored.x;
       properties['transform.offsetY'] = mirrored.y;
-    } else if (offsetX !== undefined) {
-      properties['transform.offsetX'] = -offsetX;
     }
-    return [{ boneId: targetBoneId, properties }];
+    return { boneId: targetBoneId, properties };
   });
 }
 
@@ -372,6 +371,7 @@ export function planCharacterBodyPose(
   actionBoneIds: string[];
   /** Bones whose channels an active action owns; they were left untouched. */
   blockedBoneIds: string[];
+  ambiguousMirrorBoneIds: string[];
 } {
   const { character, overlays, availableParts, protectedIds } = resolveBodyPoseTarget(project, address);
   const stored = character.bodyPoses?.find(({ id }) => id === poseId);
@@ -457,7 +457,10 @@ export function planCharacterBodyPose(
       }, writable);
     }
   }
-  return { project: next, missingPartIds, actionPartIds, missingBoneIds, actionBoneIds, blockedBoneIds };
+  const ambiguousMirrorBoneIds = options?.mirror
+    ? characterBodyPoseMirrorAmbiguousBoneIds(character, stored).filter(id => !boneScope || boneScope.has(id)) : [];
+  return { project: next, missingPartIds, actionPartIds, missingBoneIds, actionBoneIds, blockedBoneIds,
+    ambiguousMirrorBoneIds };
 }
 
 /** Express stored pose values around a destination part's pivot. */
