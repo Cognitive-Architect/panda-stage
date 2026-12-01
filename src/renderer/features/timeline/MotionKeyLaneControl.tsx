@@ -94,6 +94,11 @@ export interface MotionKeyDragSourceIdentity {
     readonly sourceEndMs: number;
     readonly playbackRate: number;
     readonly loop: boolean;
+    /**
+     * #1528 R05: source-clock direction frozen at pointer-down. Optional so an
+     * identity captured before the field existed still reads as forward.
+     */
+    readonly reverse?: boolean;
   };
   /** Origin Shot projection -> exact persisted source frame time. */
   readonly sourceFrameTimesByOrigin: ReadonlyMap<number, number>;

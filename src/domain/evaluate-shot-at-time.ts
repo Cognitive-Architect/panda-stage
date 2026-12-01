@@ -18,7 +18,8 @@ import type {
   TimelineEvent,
   GraphicPlaybackEvent,
 } from './models';
-import type { MouthCueEvent, MouthCueState } from './models/timeline-event';
+import type { MouthCueEvent, MouthCueState, CharacterActionEvent } from './models/timeline-event';
+import type { AnimationProperty } from './models/animationCore';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
@@ -32,7 +33,12 @@ import {
 import { LAYER_MAX_SCALE, LAYER_MIN_SCALE } from './constants';
 import { TIMELINE_FPS, frameTimeMs, isValidFrameTime, isValidSignedFrameTime } from './timeline/frame-grid';
 import { evaluateLayerMotionAtTime, type EvaluatedLayerMotion } from './evaluate-layer-motion';
-import { evaluateAnimationClipAtTime, evaluateAnimationEase, type EvaluatedAnimationValue } from './evaluate-animation-core';
+import {
+  evaluateAnimationClipAtTime,
+  evaluateAnimationEase,
+  evaluateAnimationTrackAtTime,
+  type EvaluatedAnimationValue,
+} from './evaluate-animation-core';
 import {
   evaluateCompositeFacePoseAtTime,
   type EvaluatedCharacterNodePose,
@@ -59,7 +65,16 @@ import {
   resolveLayerAnimationBasis,
   type LayerBasePose,
 } from './layer-animation';
-import { resolveCharacterActionForLayer } from './character-part-animation';
+import {
+  captureCharacterPartAnimationBasis,
+  resolveCharacterActionForLayer,
+} from './character-part-animation';
+import {
+  characterActionBoneChannelOwners,
+  characterActionEventEffectiveWeight,
+  mixCharacterActionValues,
+  type CharacterActionMixSegment,
+} from './character-action-mix';
 import {
   resolveCharacterActionSourceSample,
   type CharacterActionSourceMapping,
@@ -126,7 +141,8 @@ export interface EvaluatedLayer {
   /**
    * Transient layered Character action with the resolved source clock. Editing
    * (`sourceFrameTime`) and playback (`localTimeMs`) both come from the single
-   * #1492 source-time resolver.
+   * #1492 source-time resolver. `action` is the highest-priority active segment;
+   * `contributions` carries every segment when more than one is active (#1522).
    */
   layeredCharacterAction?: {
     action: LayeredCharacterAction;
@@ -135,7 +151,28 @@ export interface EvaluatedLayer {
     loopIndex: number;
     holding: boolean;
     mapping: CharacterActionSourceMapping;
+    /** Every active segment in ascending NLA order; absent for one segment. */
+    contributions?: readonly CharacterActionMixSegment[];
   };
+  /**
+   * #1522 mix diagnostics. `degradedSegmentIds` lists active whole-image (baked)
+   * actions that cannot join a partial mix; they are reported instead of being
+   * silently blended or silently dropped.
+   */
+  characterActionMix?: {
+    readonly segmentCount: number;
+    readonly degradedSegmentIds: readonly string[];
+  };
+  /**
+   * #1532 Bone channels the active layered action(s) actually wrote at this
+   * instant. Ownership readers (direct posing, Inspector availability, end
+   * effector lock) use this instead of guessing from the Clip alone.
+   */
+  characterBoneActionChannels?: {
+    readonly boneId: string;
+    readonly property: AnimationProperty;
+    readonly eventId: string;
+  }[];
   talkingAnimationElapsedMs?: number | 'rest';
   /** Transient source-canvas projection for a formal animation instance. */
   animationFrame?: {
@@ -890,6 +927,66 @@ function resolveAuthoredMouthOpenOverride(
 }
 
 /**
+ * #1492: every layered segment samples the single pure source-time resolver.
+ * An unsupported authored window degrades to the legacy
+ * `shotTimeMs - event.startMs` clock rather than guessing a window.
+ */
+function resolveLayeredSegmentClock(
+  event: CharacterActionEvent,
+  action: LayeredCharacterAction,
+  timeMs: number,
+): {
+  localTimeMs: number;
+  sourceFrameTimeMs: number;
+  loopIndex: number;
+  holding: boolean;
+  mapping: CharacterActionSourceMapping;
+} {
+  const sample = resolveCharacterActionSourceSample(event, action, timeMs);
+  if (sample) {
+    return {
+      localTimeMs: sample.continuousSourceTimeMs,
+      sourceFrameTimeMs: sample.sourceFrameTimeMs,
+      loopIndex: sample.loopIndex,
+      holding: sample.holding,
+      mapping: sample.mapping,
+    };
+  }
+  const legacyDurationMs = event.endMs - event.startMs;
+  const legacyLocalTimeMs = timeMs - event.startMs;
+  const legacyFrameIndex = Math.max(0, Math.round((legacyDurationMs * TIMELINE_FPS) / 1_000));
+  return {
+    localTimeMs: legacyLocalTimeMs,
+    sourceFrameTimeMs: frameTimeMs(Math.round((legacyLocalTimeMs * TIMELINE_FPS) / 1_000)),
+    loopIndex: 0,
+    holding: false,
+    mapping: {
+      sourceStartMs: 0,
+      sourceEndMs: legacyDurationMs,
+      playbackRate: 1,
+      loop: false,
+      reverse: false,
+      passDurationMs: legacyDurationMs,
+      lineage: 'legacy',
+      sourceStartFrameIndex: 0,
+      sourceEndFrameIndex: legacyFrameIndex,
+      lastEditableFrameIndex: legacyFrameIndex,
+      usesAuthoredSource: false,
+    },
+  };
+}
+
+/** Ascending NLA order shared by the mixer and the primary-segment choice. */
+function compareCharacterActionSegments(
+  left: { contribution: CharacterActionMixSegment },
+  right: { contribution: CharacterActionMixSegment },
+): number {
+  return left.contribution.priority - right.contribution.priority ||
+    left.contribution.eventStartMs - right.contribution.eventStartMs ||
+    left.contribution.eventId.localeCompare(right.contribution.eventId);
+}
+
+/**
  * Evaluates a validated shot into a deterministic, serializable snapshot at
  * one exact moment. Time is clamped to `[0, shot.durationMs]`. Supports all
  * seven timeline event kinds; character expression events resolve the active
@@ -919,13 +1016,19 @@ export function evaluateShotAtTime(
   const layers = [...shot.layers]
     .sort((left, right) => left.zIndex - right.zIndex)
     .map((layer): EvaluatedLayer => {
-      const actionEvent = layer.source.kind === 'character'
-        ? (eventsByLayer.get(layer.id) ?? []).find((event) =>
-            event.type === 'character-action' &&
-            event.startMs <= timeMs &&
-            timeMs < event.endMs,
+      // #1522: every active segment of this Character Layer participates in the
+      // NLA mix. With exactly one active segment the historical single-action
+      // path is taken unchanged; a Layer that never authors a blend keeps
+      // byte-identical pre-#1522 evaluation.
+      const activeActionEvents = layer.source.kind === 'character'
+        ? (eventsByLayer.get(layer.id) ?? []).filter(
+            (event): event is CharacterActionEvent =>
+              event.type === 'character-action' &&
+              event.startMs <= timeMs &&
+              timeMs < event.endMs,
           )
-        : undefined;
+        : [];
+      const actionEvent = activeActionEvents[0];
       const characterId = layer.source.kind === 'character'
         ? layer.source.characterId
         : undefined;
@@ -938,7 +1041,12 @@ export function evaluateShotAtTime(
       const characterAction = actionEvent?.type === 'character-action'
         ? resolveCharacterActionForLayer(character, actionEvent.actionId, layer.id)
         : undefined;
-      const bakedAction = characterAction && 'animationId' in characterAction ? characterAction : undefined;
+      // A baked whole-image action carries a single source frame sequence, so it
+      // cannot participate in a partial mix. It keeps its historical behaviour
+      // as the only active segment and is reported as degraded otherwise.
+      const bakedAction = activeActionEvents.length === 1 && characterAction && 'animationId' in characterAction
+        ? characterAction
+        : undefined;
       const actionAnimation = bakedAction
         ? project.animations.find((candidate) => candidate.id === bakedAction.animationId)
         : undefined;
@@ -954,49 +1062,93 @@ export function evaluateShotAtTime(
       const activeCharacterAction = bakedAction && actionAnimation && actionFrame
         ? bakedAction
         : undefined;
-      // #1492: the layered action always samples the single pure source-time
-      // resolver. Unsupported authored windows degrade to the legacy
-      // `shotTimeMs - event.startMs` clock rather than guessing a window.
-      const layeredCharacterAction = characterAction && 'kind' in characterAction && actionEvent
-        ? (() => {
-            const sample = resolveCharacterActionSourceSample(actionEvent, characterAction, timeMs);
-            if (!sample) {
-              return {
-                action: characterAction,
-                localTimeMs: timeMs - actionEvent.startMs,
-                sourceFrameTimeMs: frameTimeMs(Math.round(((timeMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                loopIndex: 0,
-                holding: false,
-                mapping: {
-                  sourceStartMs: 0,
-                  sourceEndMs: actionEvent.endMs - actionEvent.startMs,
-                  playbackRate: 1,
-                  loop: false,
-                  passDurationMs: actionEvent.endMs - actionEvent.startMs,
-                  lineage: 'legacy',
-                  sourceStartFrameIndex: 0,
-                  sourceEndFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  lastEditableFrameIndex: Math.max(
-                    0,
-                    Math.round((((actionEvent.endMs - actionEvent.startMs) * TIMELINE_FPS) / 1_000)),
-                  ),
-                  usesAuthoredSource: false,
-                } as CharacterActionSourceMapping,
-              };
-            }
-            return {
-              action: characterAction,
-              localTimeMs: sample.continuousSourceTimeMs,
-              sourceFrameTimeMs: sample.sourceFrameTimeMs,
-              loopIndex: sample.loopIndex,
-              holding: sample.holding,
-              mapping: sample.mapping,
-            };
-          })()
+      const layeredSegments = activeActionEvents.flatMap((event) => {
+        const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+        if (!action || !('kind' in action)) return [];
+        const resolved = resolveLayeredSegmentClock(event, action, timeMs);
+        return [{
+          event,
+          action,
+          resolved,
+          contribution: {
+            eventId: event.id,
+            eventStartMs: event.startMs,
+            priority: event.priority ?? 0,
+            weight: characterActionEventEffectiveWeight(event, timeMs),
+            blendMode: event.blendMode ?? 'override',
+            ...(event.mask ? { mask: event.mask } : {}),
+            action,
+            localTimeMs: resolved.localTimeMs,
+          } satisfies CharacterActionMixSegment,
+        }];
+      });
+      const primarySegment = layeredSegments.length > 0
+        ? layeredSegments.slice().sort(compareCharacterActionSegments).at(-1)
         : undefined;
+      // A single segment takes the historical path byte-identically unless it
+      // actually authors a blend intent (#1522 weight/mode/mask or a #1523 fade
+      // ramp, which folds into the effective weight).
+      const needsMix = layeredSegments.length > 1 || layeredSegments.some((segment) =>
+        segment.contribution.weight !== 1 ||
+        segment.contribution.blendMode !== 'override' ||
+        segment.contribution.mask !== undefined);
+      const layeredCharacterAction = primarySegment
+        ? {
+            action: primarySegment.action,
+            localTimeMs: primarySegment.resolved.localTimeMs,
+            sourceFrameTimeMs: primarySegment.resolved.sourceFrameTimeMs,
+            loopIndex: primarySegment.resolved.loopIndex,
+            holding: primarySegment.resolved.holding,
+            mapping: primarySegment.resolved.mapping,
+            ...(needsMix
+              ? { contributions: layeredSegments.map((segment) => segment.contribution) }
+              : {}),
+          }
+        : undefined;
+      // #1539 R01: the base Clip is read before the Bone mix because the mix
+      // consumes this frame's Clip Bone channels as its lower stack. Passing an
+      // empty base made a half-weight overlay blend against the neutral pose
+      // instead of the value the author already sees (40° Clip + 100° overlay at
+      // 0.5 must be 70°, not 50°), and `additive` started from the wrong rest.
+      const clip = layer.animationClip;
+      const clipTimeMs =
+        clip?.version === 2 && options?.graphicFrameTimeMs !== undefined
+          ? options.graphicFrameTimeMs
+          : timeMs;
+      const animationValues = clip
+        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
+        : undefined;
+      const baseBoneValues = (animationValues ?? [])
+        .filter((value) => value.target.kind === 'character-bone');
+      // #1532 Bone channels: the active segments author Bone pose values in the
+      // same parent space the Layer Clip authors them, so one mix pass produces
+      // them next to the Part channels and FK stays the only consumer.
+      const segments = layeredSegments.map((segment) => segment.contribution);
+      const adaptiveCharacter = character?.mode === 'adaptive-parts' ? character : undefined;
+      const boneActionValues: EvaluatedAnimationValue[] = !adaptiveCharacter || segments.length === 0
+        ? []
+        : needsMix
+          ? mixCharacterActionValues({
+              layerId: layer.id,
+              baseValues: baseBoneValues,
+              segments,
+              character: adaptiveCharacter,
+              protectedPartIds: new Set<string>(),
+            }).values.filter((value) => value.target.kind === 'character-bone')
+          : primarySegment!.action.boneTracks?.map((track) => ({
+              target: { kind: 'character-bone' as const, layerId: layer.id, boneId: track.boneId },
+              property: track.property,
+              value: evaluateAnimationTrackAtTime(track, primarySegment!.resolved.localTimeMs),
+            })) ?? [];
+      const boneActionChannels = adaptiveCharacter && segments.length > 0
+        ? characterActionBoneChannelOwners(segments, adaptiveCharacter)
+        : undefined;
+      const degradedMixSegmentIds = activeActionEvents
+        .filter((event) => {
+          const action = resolveCharacterActionForLayer(character, event.actionId, layer.id);
+          return action !== undefined && !('kind' in action);
+        })
+        .map((event) => event.id);
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
@@ -1026,28 +1178,25 @@ export function evaluateShotAtTime(
             timeMs,
           })
         : undefined;
-      const clip = layer.animationClip;
-      const clipTimeMs =
-        clip?.version === 2 && options?.graphicFrameTimeMs !== undefined
-          ? options.graphicFrameTimeMs
-          : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const animationValues = clip
-        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
-        : undefined;
       const faceTransform =
         clip?.version === 3
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
+      // #1532: an action Bone channel replaces the Clip value of the same
+      // channel (mixed absolute value), so appending it keeps one FK read.
+      const boneValues: EvaluatedAnimationValue[] = boneActionValues.length > 0
+        ? [...(animationValues ?? []), ...boneActionValues]
+        : (animationValues ?? []);
       const characterBonePose =
-        clip?.version === 1 &&
         character?.mode === 'adaptive-parts' &&
-        (character.bones?.length ?? 0) > 0
+        (character.bones?.length ?? 0) > 0 &&
+        (clip?.version === 1 || boneActionValues.length > 0)
           ? evaluatedCharacterBonePoseList(
               evaluateCharacterBonePose({
                 character,
-                values: animationValues ?? [],
+                values: boneValues,
                 layerId: layer.id,
               }),
             )
@@ -1096,6 +1245,10 @@ export function evaluateShotAtTime(
         currentExpressionId: preTrack.currentExpressionId,
         ...(activeCharacterAction ? { characterAction: activeCharacterAction } : {}),
         ...(layeredCharacterAction ? { layeredCharacterAction } : {}),
+        ...(boneActionChannels?.length ? { characterBoneActionChannels: boneActionChannels } : {}),
+        ...(activeActionEvents.length > 1
+          ? { characterActionMix: { segmentCount: layeredSegments.length, degradedSegmentIds: degradedMixSegmentIds } }
+          : {}),
         mouthOverrideAssetId: mouthOpenOverride?.mouthOverrideAssetId ?? null,
         ...(mouthOpenOverride?.mouthOpen ? { mouthOpen: true } : {}),
         ...(actionFrame && actionAnimation
@@ -1175,6 +1328,31 @@ interface ActiveEndEffectorLockCandidate {
  * Only Layers with an active lock are touched, so a project without locks is
  * evaluated byte-identically through the early return above.
  */
+/**
+ * #1533 Reconstruct the five authored Bone channels of an evaluated pose. An
+ * action-driven Layer has no Clip `animationValues`, but the end-effector solver
+ * and its residual reader need the same channel list, so the FK pose is the
+ * single source for both instead of a second evaluation.
+ */
+function boneValuesFromPose(
+  poses: readonly EvaluatedCharacterBonePose[] | undefined,
+  layerId: string,
+): EvaluatedAnimationValue[] | undefined {
+  if (!poses?.length) return undefined;
+  const values: EvaluatedAnimationValue[] = [];
+  for (const pose of poses) {
+    const target = { kind: 'character-bone' as const, layerId, boneId: pose.boneId };
+    values.push(
+      { target, property: 'transform.offsetX', value: pose.values.offsetX },
+      { target, property: 'transform.offsetY', value: pose.values.offsetY },
+      { target, property: 'transform.rotationDeg', value: pose.values.rotationDeg },
+      { target, property: 'transform.scaleX', value: pose.values.scaleX },
+      { target, property: 'transform.scaleY', value: pose.values.scaleY },
+    );
+  }
+  return values;
+}
+
 function applyEndEffectorLocks(
   project: Project,
   shot: Shot,
@@ -1183,6 +1361,7 @@ function applyEndEffectorLocks(
   timeMs: number,
 ): EvaluatedLayer[] {
   const candidates = new Map<string, ActiveEndEffectorLockCandidate>();
+  const baseLayersById = new Map(baseLayers.map((layer) => [layer.id, layer] as const));
   for (const layer of shot.layers) {
     const locks = layer.endEffectorLocks;
     if (!locks?.length) continue;
@@ -1190,14 +1369,23 @@ function applyEndEffectorLocks(
     if (activeLocks.length === 0) continue;
     const source = layer.source;
     if (source.kind !== 'character') continue;
-    if (layer.animationClip?.version !== 1) continue;
     const character = project.characters.find(({ id }) => id === source.characterId);
     if (character?.mode !== 'adaptive-parts' || !character.bones?.length) continue;
-    candidates.set(layer.id, {
-      character,
-      locks: activeLocks,
-      fixedCharacterCenter: layer.animationClip.fixedCharacterCenter,
-    });
+    const authoredClip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    // #1533: a Layer whose Bone pose comes from a layered action instead of a
+    // manual Clip must consume the same locks. Its Clip-space basis is the one
+    // the shared visual path already synthesises, so the centre agrees.
+    let fixedCharacterCenter = authoredClip?.fixedCharacterCenter;
+    if (!fixedCharacterCenter) {
+      if (!baseLayersById.get(layer.id)?.characterBoneActionChannels?.length) continue;
+      try {
+        fixedCharacterCenter = captureCharacterPartAnimationBasis(project, character, layer.id).fixedCharacterCenter;
+      } catch {
+        // Unresolvable source geometry degrades this Layer's locks locally.
+        continue;
+      }
+    }
+    candidates.set(layer.id, { character, locks: activeLocks, fixedCharacterCenter });
   }
   if (candidates.size === 0) return parentedLayers;
 
@@ -1208,7 +1396,6 @@ function applyEndEffectorLocks(
   // target; feeding it the first pass's already-solved values would apply the
   // lock weight again on top of the remaining error, so a half-weight lock
   // became ~0.75 and the final pose depended on whether a prop was attached.
-  const baseLayersById = new Map(baseLayers.map((layer) => [layer.id, layer] as const));
   const structuralReasonsByLayerId = new Map<
     string,
     ReadonlyMap<string, CharacterEndEffectorResidualReason>
@@ -1220,7 +1407,26 @@ function applyEndEffectorLocks(
     currentLayers = currentLayers.map((layer): EvaluatedLayer => {
       const candidate = candidates.get(layer.id);
       const baseLayer = baseLayersById.get(layer.id);
-      const baseValues = baseLayer?.animationValues;
+      // #1539 R02: the unconstrained pose of THIS frame is the formal result of
+      // the Clip *and* the mixed action Bone channels. Reading the raw Clip
+      // values here silently discarded every NLA Bone contribution, so a locked
+      // arm jumped back to its Clip pose. `characterBonePose` is that merged
+      // pose (Clip values first, action channels last), so it replaces the Bone
+      // channels while every non-Bone channel stays untouched.
+      // A Clip-less action Layer never carries `animationValues` (the shared
+      // visual path owns that invariant), so its unconstrained pose is read
+      // back from the evaluated FK result.
+      const authoredValues = baseLayer?.animationValues;
+      const frameBoneValues = boneValuesFromPose(baseLayer?.characterBonePose, layer.id);
+      // Only an action-driven Layer needs the merged pose; a Clip-only Layer
+      // keeps its historical raw-Clip basis byte-identically.
+      const actionBoneDriven = (baseLayer?.characterBoneActionChannels?.length ?? 0) > 0;
+      const baseValues = actionBoneDriven
+        ? [
+            ...(authoredValues ?? []).filter((value) => value.target.kind !== 'character-bone'),
+            ...(frameBoneValues ?? []),
+          ]
+        : authoredValues ?? frameBoneValues;
       if (!candidate || !baseLayer || !baseValues) return layer;
       const localToStage = characterEndEffectorLayerStageMatrix(
         { ...layer, parentSpace: spacesById.get(layer.id) },
@@ -1243,7 +1449,7 @@ function applyEndEffectorLocks(
         resetThisPass = true;
         return {
           ...layer,
-          animationValues: baseValues,
+          ...(authoredValues ? { animationValues: baseValues } : {}),
           ...(baseLayer.characterBonePose
             ? { characterBonePose: baseLayer.characterBonePose }
             : {}),
@@ -1257,7 +1463,7 @@ function applyEndEffectorLocks(
       });
       return {
         ...layer,
-        animationValues: applied.values,
+        ...(authoredValues ? { animationValues: applied.values } : {}),
         characterBonePose: evaluatedCharacterBonePoseList(poses),
       };
     });

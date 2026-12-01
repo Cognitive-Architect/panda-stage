@@ -48,6 +48,9 @@ import {
   ProjectV45Schema,
   ProjectV46Schema,
   ProjectV47Schema,
+  ProjectV48Schema,
+  ProjectV49Schema,
+  ProjectV50Schema,
   ProjectV1Schema,
   inferLegacyBackgroundLayerId,
   migrateFormalProject,
@@ -89,6 +92,9 @@ export type DetectedSchemaVersion =
   | 45
   | 46
   | 47
+  | 48
+  | 49
+  | 50
   | 25
   | 24
   | 23
@@ -186,6 +192,9 @@ export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
     version === 45 ||
     version === 46 ||
     version === 47 ||
+    version === 48 ||
+    version === 49 ||
+    version === 50 ||
     version === PROJECT_SCHEMA_VERSION
   ) {
     return version as DetectedSchemaVersion;
@@ -541,6 +550,15 @@ export function migrateProject(input: unknown): Project {
     case 47:
       // v47 has no named Shot templates yet; the optional array stays absent.
       return ProjectSchema.parse({ ...ProjectV47Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
+    case 48:
+      // v48 predates the #1522 NLA blend fields, which are optional per event.
+      return ProjectSchema.parse({ ...ProjectV48Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
+    case 49:
+      // v49 predates #1532 Bone tracks, which are optional per layered action.
+      return ProjectSchema.parse({ ...ProjectV49Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
+    case 50:
+      // v50 predates #1536 Bone entries in stored body poses, which are optional.
+      return ProjectSchema.parse({ ...ProjectV50Schema.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION });
     case PROJECT_SCHEMA_VERSION:
       // Current projects are validated without an implicit compatibility rewrite.
       project = ProjectSchema.parse(input);

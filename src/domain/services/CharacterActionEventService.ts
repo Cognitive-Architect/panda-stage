@@ -3,6 +3,7 @@ import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeli
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import { captureMotionTrackRange } from '../user-motion-presets';
+import { hasAuthoredCharacterBoneMotion } from './CharacterBoneService';
 import { frameTimeMs, isValidFrameTime } from '../timeline/frame-grid';
 
 function replaceShot(project: Project, shot: Shot): Project {
@@ -25,9 +26,15 @@ function selectedCharacterShot(project: Project, shotId: string, layerId: string
   return { shot, characterId: layer.source.characterId };
 }
 
-/** Capture selected Part tracks as a named action on the same Character definition. */
+/**
+ * Capture selected Part and/or Bone tracks as a named action on the same
+ * Character definition. #1532: a pure Bone capture is a first-class action, so
+ * a Bone-only clip saves `boneTracks` with `tracks: []` instead of failing.
+ */
 export function saveLayeredCharacterAction(project: Project, shotId: string, layerId: string, input: {
   name: string; startMs: number; endMs: number; partIds: readonly string[]; headAnchorPartId?: string;
+  /** #1532 Bones whose authored pose channels are captured into `boneTracks`. */
+  boneIds?: readonly string[];
 }, createId: () => string = () => crypto.randomUUID()): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const character = project.characters.find(({ id }) => id === characterId);
@@ -52,11 +59,26 @@ export function saveLayeredCharacterAction(project: Project, shotId: string, lay
       keys: saved.keys.map(({ frameOffset, ...key }) => ({ ...key, timeMs: frameTimeMs(frameOffset) })),
     }];
   });
-  if (!tracks.length) throw new Error('所选身体部件没有可保存的属性轨。');
+  const boneIds = new Set(input.boneIds ?? []);
+  const boneTracks = clip.tracks.flatMap((track) => {
+    if (track.target.kind !== 'character-bone' || !boneIds.has(track.target.boneId)) return [];
+    // Only authored Bone channels become action tracks; a neutral 0 ms key is
+    // an implicit default, not an authored pose.
+    if (!hasAuthoredCharacterBoneMotion(shot.layers.find(({ id }) => id === layerId), track.target.boneId)) {
+      return [];
+    }
+    const saved = captureMotionTrackRange(track, startMs, endMs, false);
+    return [{
+      property: saved.property, boneId: track.target.boneId,
+      keys: saved.keys.map(({ frameOffset, ...key }) => ({ ...key, timeMs: frameTimeMs(frameOffset) })),
+    }];
+  });
+  if (!tracks.length && !boneTracks.length) throw new Error('所选身体部件与骨骼没有可保存的属性轨。');
   if (input.headAnchorPartId && !tracks.some(({ partId }) => partId === input.headAnchorPartId)) {
     throw new Error('请选择已勾选且有动作轨的身体部件作为头部跟随锚点。');
   }
   const action = LayeredCharacterActionSchema.parse({ id: createId(), name, kind: 'layered', tracks,
+    ...(boneTracks.length ? { boneTracks } : {}),
     headAnchorPartId: input.headAnchorPartId });
   return ProjectSchema.parse({ ...project, characters: project.characters.map((entry) => entry === character
     ? { ...character, actions: [...(character.actions ?? []), action] } : entry) });
@@ -67,7 +89,14 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string },
+  values: {
+    actionId: string; startMs: number; endMs: number; eventId?: string;
+    /** #1522 optional blend fields applied on the same edit. */
+    weight?: number;
+    blendMode?: CharacterActionEvent['blendMode'];
+    priority?: number;
+    mask?: CharacterActionEvent['mask'];
+  },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -94,11 +123,22 @@ export function upsertCharacterActionEvent(
       )
     : undefined;
   if (values.eventId && !existing) throw new Error('该角色动作段已不存在。');
-  const conflict = shot.timelineEvents.find((event) =>
-    event.type === 'character-action' && event.layerId === layerId && event.id !== existing?.id &&
-    event.startMs < values.endMs && values.startMs < event.endMs,
-  );
-  if (conflict) throw new Error('同一角色图层的动作时间段不能重叠。');
+  // #1533: every layered overlap is legal — the residual-weight rule makes a
+  // same-priority same-channel pair deterministic. The ONE remaining conflict
+  // is a whole-image (baked) action, which holds a single frame sequence and
+  // cannot join a partial mix at all.
+  const conflict = shot.timelineEvents.find((candidate) => {
+    if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === existing?.id) {
+      return false;
+    }
+    const event = candidate as CharacterActionEvent;
+    if (!(event.startMs < values.endMs && values.startMs < event.endMs)) return false;
+    const otherAction: CharacterAction | undefined = character?.actions?.find(
+      (entry) => entry.id === event.actionId,
+    );
+    return character?.mode !== 'adaptive-parts' || !otherAction || !('kind' in otherAction) || !('kind' in action);
+  });
+  if (conflict) throw new Error('整图动作不能重叠，请改用分件动作进行分层。');
   if (existing && existing.actionId === values.actionId &&
       existing.startMs === values.startMs && existing.endMs === values.endMs) return project;
 
@@ -110,16 +150,102 @@ export function upsertCharacterActionEvent(
     endMs: values.endMs,
     actionId: values.actionId,
     // Whole-segment moves must not silently drop the optional #1492 source
-    // window / rate / loop fields.
+    // window / rate / loop fields or the #1522/#1523 blend fields.
     ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),
     ...(existing?.sourceEndMs !== undefined ? { sourceEndMs: existing.sourceEndMs } : {}),
     ...(existing?.playbackRate !== undefined ? { playbackRate: existing.playbackRate } : {}),
     ...(existing?.loop !== undefined ? { loop: existing.loop } : {}),
+    ...(existing?.weight !== undefined ? { weight: existing.weight } : {}),
+    ...(existing?.blendMode !== undefined ? { blendMode: existing.blendMode } : {}),
+    ...(existing?.priority !== undefined ? { priority: existing.priority } : {}),
+    ...(existing?.mask !== undefined ? { mask: existing.mask } : {}),
+    ...(existing?.fadeInMs !== undefined ? { fadeInMs: existing.fadeInMs } : {}),
+    ...(existing?.fadeOutMs !== undefined ? { fadeOutMs: existing.fadeOutMs } : {}),
+    ...(existing?.reverse !== undefined ? { reverse: existing.reverse } : {}),
+    ...(values.weight !== undefined ? { weight: values.weight } : {}),
+    ...(values.blendMode !== undefined ? { blendMode: values.blendMode } : {}),
+    ...(values.priority !== undefined ? { priority: values.priority } : {}),
+    ...(values.mask !== undefined ? { mask: values.mask } : {}),
   });
   const timelineEvents = existing
     ? shot.timelineEvents.map((candidate) => candidate.id === existing.id ? event : candidate)
     : [...shot.timelineEvents, event];
   return replaceShot(project, { ...shot, timelineEvents });
+}
+
+/** The blend fields a prospective segment would carry after this edit. */
+export interface CharacterActionEventBlendInput {
+  /** `null` removes the authored weight and restores the default full strength. */
+  weight?: number | null;
+  blendMode?: CharacterActionEvent['blendMode'] | null;
+  priority?: number | null;
+  /** `null` clears the mask and restores the full channel ownership. */
+  mask?: CharacterActionEvent['mask'] | null;
+  fadeInMs?: number | null;
+  fadeOutMs?: number | null;
+  reverse?: boolean | null;
+}
+
+/** The seven optional blend/composition fields `setCharacterActionEventBlend` owns. */
+const CHARACTER_ACTION_BLEND_KEYS = [
+  'weight',
+  'blendMode',
+  'priority',
+  'mask',
+  'fadeInMs',
+  'fadeOutMs',
+  'reverse',
+] as const;
+
+/**
+ * #1522/#1523: rewrite the NLA stacking of one existing segment. The action
+ * definition, its instance scope and every other field are preserved, so a
+ * blend edit can never leak into the shared or private action source.
+ */
+export function setCharacterActionEventBlend(
+  project: Project,
+  shotId: string,
+  layerId: string,
+  eventId: string,
+  input: CharacterActionEventBlendInput,
+): Project {
+  const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
+  const existing = shot.timelineEvents.find((event): event is CharacterActionEvent =>
+    event.id === eventId && event.type === 'character-action' && event.layerId === layerId);
+  if (!existing) throw new Error('该角色动作段已不存在。');
+  const character = project.characters.find((candidate) => candidate.id === characterId);
+  const adaptive = character?.mode === 'adaptive-parts' ? character : undefined;
+  // `undefined` keeps the persisted value, `null` really removes the optional
+  // property, and any other value sets it. Deleting instead of writing
+  // `undefined` keeps the persisted event byte-identical to one authored
+  // without that parameter.
+  const nextEvent: Record<string, unknown> = { ...existing };
+  for (const key of CHARACTER_ACTION_BLEND_KEYS) {
+    const value = input[key] === undefined ? existing[key] : input[key];
+    if (value === undefined || value === null) delete nextEvent[key];
+    else nextEvent[key] = value;
+  }
+  const next = TimelineEventSchema.parse(nextEvent) as CharacterActionEvent;
+  if (JSON.stringify(next) === JSON.stringify(existing)) return project;
+  // #1533: blend edits never make a layered overlap undefined, so only a baked
+  // (whole-image) overlap stays rejected.
+  const action = adaptive?.actions?.find((entry) => entry.id === next.actionId);
+  if (adaptive && action && 'kind' in action) {
+    const bakedOverlap = shot.timelineEvents.some((candidate) => {
+      if (candidate.type !== 'character-action' || candidate.layerId !== layerId || candidate.id === eventId) {
+        return false;
+      }
+      const event = candidate as CharacterActionEvent;
+      if (!(event.startMs < next.endMs && next.startMs < event.endMs)) return false;
+      const otherAction = adaptive.actions?.find((entry) => entry.id === event.actionId);
+      return !otherAction || !('kind' in otherAction);
+    });
+    if (bakedOverlap) throw new Error('整图动作不能重叠，请改用分件动作进行分层。');
+  }
+  return replaceShot(project, {
+    ...shot,
+    timelineEvents: shot.timelineEvents.map((event) => event.id === eventId ? next : event),
+  });
 }
 
 /** Delete one action interval from its owning Character Layer. */

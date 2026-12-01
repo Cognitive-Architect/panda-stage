@@ -17,6 +17,7 @@ export * from './CharacterBodyPoseService';
 export * from './CharacterArmIkService';
 export * from './CharacterBoneService';
 export * from './CharacterVectorSkinService';
+export * from './CharacterBoneMotionMappingService';
 export * from './CharacterMotionMappingService';
 export * from './MouthCueEventService';
 export * from './LayerService';

@@ -1,5 +1,6 @@
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
+import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import {
   applyTargetKeyMoves,
   compositeKeyTimesForTarget,
@@ -17,6 +18,7 @@ import {
   type TargetRetimePolicy,
 } from '../animation-track-ops';
 import {
+  characterBoneAllowsPoseTranslation,
   characterBoneProtectedPartIds,
   characterBoneTargetRef,
   characterBoneWorldRestTransforms,
@@ -43,6 +45,16 @@ import {
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
+import {
+  deleteCharacterActionInstanceBoneKey,
+  resolveCharacterActionInstanceEditForInput,
+  retimeCharacterActionInstanceBoneKey,
+  retimeCharacterActionInstanceBoneKeys,
+  setCharacterActionInstanceBoneKeyEasing,
+  writeCharacterActionInstanceBoneValues,
+  type CharacterActionInstanceEdit,
+} from './CharacterActionCopyService';
+import { STALE_CHARACTER_ACTION_EDIT_MESSAGE } from './CharacterMotionService';
 
 /** Parts that stay in the face/mouth/head-follow pipeline and are never bone-bound. */
 export { characterBoneProtectedPartIds } from '../character-bone-pose';
@@ -72,6 +84,13 @@ export interface CharacterBonePoseInput {
   readonly layerId: string;
   readonly boneId: string;
   readonly timeMs: number;
+  /**
+   * #1534 explicit editing target. `undefined` keeps the compatible default (an
+   * active instance-scoped action copy wins, otherwise the base Layer Clip),
+   * `null` forces the base Layer Clip, and an explicit identity must still
+   * resolve or the write is refused instead of landing on another segment.
+   */
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneKeyRetimeInput {
@@ -80,6 +99,7 @@ export interface CharacterBoneKeyRetimeInput {
   readonly boneId: string;
   readonly fromTimeMs: number;
   readonly toTimeMs: number;
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneKeysRetimeInput {
@@ -88,6 +108,7 @@ export interface CharacterBoneKeysRetimeInput {
   readonly boneId: string;
   readonly fromTimesMs: readonly number[];
   readonly deltaFrames: number;
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBonePasteInput {
@@ -96,6 +117,8 @@ export interface CharacterBonePasteInput {
   readonly boneId: string;
   readonly targetTimeMs: number;
   readonly pose: AnimationMotionValues;
+  /** #1534 same three-state target as `applyBonePose`. */
+  readonly actionEdit?: CharacterActionInstanceEdit | null;
 }
 
 export interface CharacterBoneEasingInput {
@@ -268,6 +291,51 @@ function assertBindablePart(
   if (owner !== undefined && owner !== exceptBoneId) {
     throw new Error('该部件已绑定到其他骨骼，请先解除绑定。');
   }
+}
+
+/**
+ * #1534 three-state private/base target for a Bone write, mirroring the Part
+ * path: an explicit identity that no longer resolves is refused (a stale drag
+ * must never write another segment), while `null` explicitly targets the base
+ * Layer Clip and `undefined` keeps the historical compatible default.
+ */
+function instanceBoneEditFor(
+  project: Project,
+  input: { shotId: string; layerId: string; timeMs: number; actionEdit?: CharacterActionInstanceEdit | null },
+): ReturnType<typeof resolveCharacterActionInstanceEditForInput> {
+  if (input.actionEdit === null) return undefined;
+  const resolved = resolveCharacterActionInstanceEditForInput(project, {
+    shotId: input.shotId,
+    layerId: input.layerId,
+    timeMs: input.timeMs,
+    ...(input.actionEdit ? { actionEdit: input.actionEdit } : {}),
+  });
+  if (input.actionEdit !== undefined && resolved === undefined) {
+    throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+  }
+  return resolved;
+}
+
+/**
+ * #1539 R03: the effective Bone pose values of one Bone, resolved exactly like
+ * the Part path: the base Layer Clip values at the Shot time, overridden by the
+ * displayed copy's own source keys at the quantized source frame. The three
+ * states of `actionEdit` stay explicit — `null` targets the base Clip only,
+ * `undefined` resolves the copy at that time when one is displayed, and an
+ * explicit identity that no longer resolves is refused.
+ */
+export function characterBoneMotionValues(
+  project: Project,
+  input: CharacterBonePoseInput,
+): AnimationMotionValues {
+  const values = characterBonePoseValues(project, input);
+  const edit = instanceBoneEditFor(project, input);
+  if (!edit) return values;
+  for (const track of edit.action.boneTracks ?? []) {
+    if (track.boneId !== input.boneId) continue;
+    values[track.property] = evaluateAnimationTrackAtTime(track, edit.sourceFrameTimeMs);
+  }
+  return values;
 }
 
 /** Reads the five transform values of one Bone pose target at Shot time. */
@@ -444,6 +512,19 @@ export class CharacterBoneService {
       }
     }
     const bones = tree.bones.filter((bone) => !descendants.has(bone.id));
+    // #1532: deleting a Bone (or its subtree) must not leave a dangling Bone
+    // track on a saved action. Tracks are pruned with the Bone; an action whose
+    // only remaining content would be gone is refused instead of being deleted
+    // behind the author's back.
+    const actions = (character.actions ?? []).map((action) => {
+      if (!('kind' in action) || !action.boneTracks?.length) return action;
+      const remaining = action.boneTracks.filter((track) => !descendants.has(track.boneId));
+      if (remaining.length === action.boneTracks.length) return action;
+      if (remaining.length === 0 && action.tracks.length === 0) {
+        throw new Error(`动作「${action.name}」只由将被删除的骨骼驱动，请先删除该动作或改绑其他骨骼。`);
+      }
+      return { ...action, ...(remaining.length > 0 ? { boneTracks: remaining } : { boneTracks: undefined }) };
+    });
     // #1459: a deleted Bone must not leave a dangling vector skin behind.
     const remainingBoneIds = new Set(bones.map((bone) => bone.id));
     const prunedSkins = pruneCharacterVectorSkins(character, {
@@ -452,6 +533,7 @@ export class CharacterBoneService {
     });
     const nextCharacter = AdaptivePartsCharacterSchema.parse({
       ...character,
+      actions,
       ...(bones.length === 0 ? { bones: undefined } : { bones }),
       ...(prunedSkins.changed
         ? { vectorSkins: prunedSkins.skins.length > 0 ? prunedSkins.skins : undefined }
@@ -506,6 +588,17 @@ export class CharacterBoneService {
     changes: Partial<AnimationMotionValues>,
   ): Project {
     const { shot, layer, character } = requireEditableBonePoseContext(project, input);
+    // #1534: inside an instance copy the Bone pose is a SOURCE key of that copy,
+    // never the base Layer Clip.
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return writeCharacterActionInstanceBoneValues(
+        project,
+        instanceEdit,
+        input.boneId,
+        changes as Partial<Record<AnimationProperty, number>>,
+      );
+    }
     // Canvas handles, paste and the Inspector share one FK limit rule.
     const rotations = changes['transform.rotationDeg'];
     const boundedChanges: Partial<AnimationMotionValues> =
@@ -536,6 +629,12 @@ export class CharacterBoneService {
     input: CharacterBonePoseInput,
   ): Project {
     const { layer } = requireEditableBonePoseContext(project, input);
+    // #1539 R03: inside a displayed copy the copy's source keys are the only
+    // formal playback data, so a delete targets them instead of the base Clip.
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return deleteCharacterActionInstanceBoneKey(project, instanceEdit, input.boneId);
+    }
     if (input.timeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     if (!clip) throw new Error('找不到要删除的骨骼关键帧。');
@@ -556,6 +655,17 @@ export class CharacterBoneService {
       boneId: input.boneId,
       timeMs: input.fromTimeMs,
     });
+    const instanceEdit = instanceBoneEditFor(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      timeMs: input.fromTimeMs,
+      actionEdit: input.actionEdit,
+    });
+    if (instanceEdit) {
+      return retimeCharacterActionInstanceBoneKey(
+        project, instanceEdit, input.boneId, input.fromTimeMs, input.toTimeMs,
+      );
+    }
     if (!isValidFrameTime(input.fromTimeMs)) throw new Error('源关键帧时间必须在项目帧网格上。');
     if (!isValidFrameTime(input.toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
     if (input.fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
@@ -585,6 +695,17 @@ export class CharacterBoneService {
       boneId: input.boneId,
       timeMs: 0,
     });
+    const instanceEdit = instanceBoneEditFor(project, {
+      shotId: input.shotId,
+      layerId: input.layerId,
+      timeMs: input.fromTimesMs[0] ?? 0,
+      actionEdit: input.actionEdit,
+    });
+    if (instanceEdit) {
+      return retimeCharacterActionInstanceBoneKeys(
+        project, instanceEdit, input.boneId, input.fromTimesMs, input.deltaFrames,
+      );
+    }
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
     const target = characterBoneTargetRef(layer.id, input.boneId);
     const plan = planTargetKeysRetime(
@@ -611,6 +732,24 @@ export class CharacterBoneService {
     });
     for (const value of Object.values(input.pose)) {
       if (!Number.isFinite(value)) throw new Error('复制的骨骼姿势数值无效。');
+    }
+    // #1534: pasting inside an instance copy writes that copy's source key.
+    const instanceEdit = instanceBoneEditFor(project, { ...input, timeMs: input.targetTimeMs });
+    if (instanceEdit) {
+      // #1539 R03: a copied pose carries all five channels, but a Bone that only
+      // expresses rotation/scale must not add translation keys. Dropping them is
+      // exactly what the base-Clip path stores (neutral 0), so no value is lost.
+      const changes: Partial<Record<AnimationProperty, number>> = { ...input.pose };
+      if (!characterBoneAllowsPoseTranslation(requireBone(character, input.boneId))) {
+        delete changes['transform.offsetX'];
+        delete changes['transform.offsetY'];
+      }
+      return writeCharacterActionInstanceBoneValues(
+        project,
+        instanceEdit,
+        input.boneId,
+        changes,
+      );
     }
     // #1490: a copied pose must obey the *current* authored FK limit of the
     // target Bone, exactly like Canvas handles and Inspector edits. A pose
@@ -644,6 +783,13 @@ export class CharacterBoneService {
   /** Sets outgoing interpolation only on Pose Property Keys that have a next key. */
   setBoneKeyEasing(project: Project, input: CharacterBoneEasingInput): Project {
     const { layer } = requireEditableBonePoseContext(project, input);
+    const instanceEdit = instanceBoneEditFor(project, input);
+    if (instanceEdit) {
+      return setCharacterActionInstanceBoneKeyEasing(
+        project, instanceEdit, input.boneId,
+        AnimationInterpolationSchema.parse(input.interpolationToNext),
+      );
+    }
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     const easing = AnimationInterpolationSchema.parse(input.interpolationToNext);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;

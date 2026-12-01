@@ -238,6 +238,59 @@ function translationOnly(matrix: AffineMatrix2D): AffineMatrix2D {
   return { a: 1, b: 0, c: 0, d: 1, tx: matrix.tx, ty: matrix.ty };
 }
 
+/** The current Bone decides which part of its parent's rest frame FK inherits. */
+export function characterBoneParentRestFrame(
+  worlds: ReadonlyMap<string, AffineMatrix2D> | null,
+  bone: Pick<CharacterBone, 'parentBoneId' | 'inheritRotation'>,
+): AffineMatrix2D {
+  const parent = worlds?.get(bone.parentBoneId ?? '') ?? IDENTITY_CHARACTER_BONE_MATRIX;
+  return bone.inheritRotation === false ? translationOnly(parent) : parent;
+}
+
+/** Rotation-only part of an affine matrix, applied to a parent-space offset. */
+export function characterBoneParentSpaceOffset(
+  sourceParentRest: AffineMatrix2D,
+  targetParentRest: AffineMatrix2D,
+  offset: { readonly x: number; readonly y: number },
+): { x: number; y: number } {
+  const world = {
+    x: sourceParentRest.a * offset.x + sourceParentRest.c * offset.y,
+    y: sourceParentRest.b * offset.x + sourceParentRest.d * offset.y,
+  };
+  const inverse = invertAffineMatrix(targetParentRest);
+  if (!inverse) return { x: offset.x, y: offset.y };
+  return {
+    x: inverse.a * world.x + inverse.c * world.y,
+    y: inverse.b * world.x + inverse.d * world.y,
+  };
+}
+
+/**
+ * #1539 R06: mirror a parent-space displacement about the Character's vertical
+ * axis and express the result in the destination Bone's parent space. Mirroring
+ * inside the SOURCE parent space (or negating X after the conversion) is only
+ * correct for axis-aligned parents; with a rotated parent it produces a
+ * displacement that is not a mirror at all. The shared contract is:
+ * `local → character space → negate X → target parent space`.
+ */
+export function characterBoneMirroredParentSpaceOffset(
+  sourceParentRest: AffineMatrix2D,
+  targetParentRest: AffineMatrix2D,
+  offset: { readonly x: number; readonly y: number },
+): { x: number; y: number } {
+  const world = {
+    x: sourceParentRest.a * offset.x + sourceParentRest.c * offset.y,
+    y: sourceParentRest.b * offset.x + sourceParentRest.d * offset.y,
+  };
+  const mirrored = { x: -world.x, y: world.y };
+  const inverse = invertAffineMatrix(targetParentRest);
+  if (!inverse) return mirrored;
+  return {
+    x: inverse.a * mirrored.x + inverse.c * mirrored.y,
+    y: inverse.b * mirrored.x + inverse.d * mirrored.y,
+  };
+}
+
 /** Character-space rest world matrix of every Bone, or `null` for an invalid tree. */
 export function characterBoneWorldRestTransforms(
   character: CharacterBoneTreeSource,

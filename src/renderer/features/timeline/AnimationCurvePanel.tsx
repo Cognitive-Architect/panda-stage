@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import {
   RICH_EASING_DIRECTIONS, RICH_EASING_FAMILIES, animationTargetIdentity, bakeRichEasingToPropertySegments,
   characterFaceAndMouthPartIds, editAnimationPropertyKey, editOpacityEventKey, evaluateAnimationEase,
-  evaluateRichEasing, getRichEasingPropertyApplicability, keySelectedAnimationTargets,
+  evaluateRichEasing, getRichEasingPropertyApplicability, hasAuthoredCharacterBoneMotion, keySelectedAnimationTargets,
   resolveTimelineFrameTime, retimeAnimationPropertyRange, richEasingPresetId, saveLayeredCharacterAction,
   type AnimationBezier, type AnimationInterpolation, type AnimationKey, type Layer, type RichEasingDirection,
   type RichEasingFamily, type RichEasingPresetId, type Shot, type AnimationTargetRef, type AnimationTrack,
@@ -177,6 +177,14 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   const selectedParts = selected.filter(target => target.kind === 'character-part')
     .filter(target => !protectedParts?.has(target.partId));
   const headAnchors = selectedParts.filter(target => tracks.some(entry => entry.target.kind === 'character-part' && entry.target.partId === target.partId));
+  // #1532 a Bone with authored pose keys is a first-class action source, so the
+  // capture entry must be reachable without selecting a Part.
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const captureBoneId = character?.mode === 'adaptive-parts' && selectedBoneId &&
+    (character.bones ?? []).some(bone => bone.id === selectedBoneId) &&
+    hasAuthoredCharacterBoneMotion(layer, selectedBoneId)
+    ? selectedBoneId
+    : null;
   function targetLabel(target: AnimationTargetRef): string {
     if (target.kind === 'layer') return layer.name;
     const node = target.kind === 'character-node' ? target.nodeId : null;
@@ -614,7 +622,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
         key={String(instance) + shot.id + layer.id}
         track={track} snapshot={snapshot} shotId={shot.id} durationMs={shot.durationMs}
         startMs={startMs} endMs={endMs} currentTimeMs={currentTimeMs} disabled={layer.locked || trackMissing} />
-      {character?.mode === 'adaptive-parts' && selectedParts.length > 0 ? <div className="animation-curve-fields">
+      {character?.mode === 'adaptive-parts' && (selectedParts.length > 0 || captureBoneId) ? <div className="animation-curve-fields">
         <label>分件动作名称<input value={actionName} maxLength={64} onChange={event => setActionName(event.target.value)} /></label>
         <label>头部跟随<select value={headAnchors.some(part => part.partId === headAnchor) ? headAnchor : ''}
           onChange={event => setHeadAnchor(event.target.value)}>
@@ -627,6 +635,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
             if (!state || trackReadOnly) return;
             const project = saveLayeredCharacterAction(state.project, shot.id, layer.id, {
               name: actionName, startMs, endMs, partIds: selectedParts.map(({ partId }) => partId),
+              ...(captureBoneId ? { boneIds: [captureBoneId] } : {}),
               headAnchorPartId: headAnchors.some(part => part.partId === headAnchor) ? headAnchor : undefined,
             });
             editorProjectStore.updateProject(project, '保存分件动作');

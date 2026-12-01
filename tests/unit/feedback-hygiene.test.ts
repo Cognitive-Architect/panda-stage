@@ -138,15 +138,40 @@ describe('Issue #641 feedback hierarchy', () => {
     expect(character).toContain('character-binding-reminder');
   });
 
-  it('records a general feedback contract without changing the project save owner', () => {
+  it('records the DESIGN 2.0 feedback contract without changing the project save owner', () => {
     const design = readFileSync('DESIGN.md', 'utf8');
     const agents = readFileSync('AGENTS.md', 'utf8');
     const saveOwner = readFileSync('src/renderer/shell/CompactProjectBar.tsx', 'utf8');
-    for (const phrase of ['操作结果已在界面中直接可见', '极短的加载', '用户确实需要等待', '错误、动作受阻']) {
+    // #1530 F05: the old DESIGN v1 wording was replaced by the DESIGN 2.0
+    // contract, so assert the equivalent substantive rules instead of restoring
+    // the retired sentences. Each phrase is a real, load-bearing clause.
+    // Red line 04: one fact, one primary owner; no permanent banner when a
+    // formal carrier already exists.
+    for (const phrase of ['一个事实一个主要信息 owner', '已有结果或状态的正式承载位置时，再增加永久提示条']) {
       expect(design).toContain(phrase);
     }
-    expect(design).toContain('项目保存状态属于项目级保存界面');
-    expect(design).toContain('真正耗时的任务仍需保留有意义的进度');
+    // Section 17: visible results do not repeat a success toast; a momentary
+    // load never flashes; long tasks stay visible until they really end.
+    for (const phrase of [
+      '普通成功已经能在界面看到结果时，默认无重复 toast',
+      '短暂加载不刻意展示瞬闪提示',
+      '长任务反馈保持可见直到实际结束',
+    ]) {
+      expect(design).toContain(phrase);
+    }
+    // Red line 04 + section 17: long tasks, failures, partial results and
+    // destructive confirmations are not governed by the transient toast timer.
+    expect(design).toContain('长任务、失败、部分成功、结果未知、破坏性确认和恢复不受短暂成功提示定时器约束');
+    // Section 16: a genuinely long task keeps real progress/stage/cancel/failure
+    // recovery, and never fakes a percentage.
+    expect(design).toContain('导出任务显示实际进度、当前阶段、取消和失败恢复');
+    expect(design).toContain('未获得可计算百分比时使用不确定进度，不造假');
+    // Errors and blocked actions stay explicit rather than hidden behind minimal copy.
+    expect(design).toContain('真实错误、阻塞原因、危险确认和用户必须知道的信息仍直接显示');
+    // The project save state is owned by the project-level entry; a local
+    // success never appends a generic "unsaved" reminder.
+    expect(design).toContain('项目级入口统一负责');
+    expect(design).toContain('不给每次局部成功追加“项目尚未保存”');
     expect(agents).toContain('Before adding or changing visible status');
     expect(agents).toContain('项目尚未保存');
     expect(agents).toContain('Do not delete a status');

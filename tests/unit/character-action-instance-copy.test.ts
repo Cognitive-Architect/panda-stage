@@ -376,8 +376,22 @@ describe('instance-scoped editable action copy (#1449)', () => {
     const goal = { x: neutral.x + 18, y: neutral.y + 22 };
     const plan = planCharacterArmIk(project, address, goal);
     expect(plan.project).not.toBe(project);
-    // The edit is persisted on the instance copy, not on the layer clip.
-    expect(plan.project.shots[0]!.layers.find((layer) => layer.id === rig.layerA)?.animationClip).toBeUndefined();
+    // #1530 F02: ownership is per chain Part. The arm is really written by the
+    // instance copy, while the free forearm channel belongs to the base Layer
+    // Clip and must not be forced into that unrelated private action.
+    const copyActionId = actionEvent(plan.project, rig.layerA).actionId;
+    const copyAction = plan.project.characters
+      .find((candidate) => candidate.id === rig.characterId)!.actions!
+      .find((action) => action.id === copyActionId)!;
+    expect('kind' in copyAction && copyAction.tracks.some(
+      (track) => track.partId === rig.armId && track.property === 'transform.rotationDeg')).toBe(true);
+    const clip = plan.project.shots[0]!.layers.find((layer) => layer.id === rig.layerA)?.animationClip;
+    expect(clip?.version).toBe(1);
+    if (clip?.version !== 1) throw new Error('Expected a Layer Clip write for the free chain Part.');
+    expect(clip.tracks.some((track) => track.target.kind === 'character-part' &&
+      track.target.partId === rig.foreArmId && track.property === 'transform.rotationDeg')).toBe(true);
+    expect(clip.tracks.some((track) => track.target.kind === 'character-part' &&
+      track.target.partId === rig.armId)).toBe(false);
     const actual = characterArmTipOnStage(plan.project, address);
     expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);
     expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(bBefore);

@@ -847,6 +847,51 @@ export const ProjectV47Schema = ProjectV47DataSchema.superRefine(validateProject
   .superRefine(validateAdaptiveClipOwnership)
   .superRefine(validateLayerClipOwnership);
 
+/**
+ * Frozen v48 envelope before NLA blend fields on Character action events
+ * (#1522). The added event fields are optional, so a v48 project reads through
+ * this envelope unchanged; the bump only tells an older build to refuse rather
+ * than fail a strict event parse.
+ */
+const ProjectV48DataSchema = ProjectV47DataSchema.extend({
+  schemaVersion: z.literal(48),
+  shotTemplates: z.array(ShotTemplateSchema).refine(
+    (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
+    'Shot template IDs must be unique.',
+  ).optional(),
+});
+
+export const ProjectV48Schema = ProjectV48DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
+/**
+ * Frozen v49 envelope before layered Character actions could carry Bone pose
+ * tracks (#1532). `boneTracks` is optional, so a v49 project reads through this
+ * envelope unchanged; the bump only stops an older build from silently
+ * dropping authored Bone channels.
+ */
+const ProjectV49DataSchema = ProjectV48DataSchema.extend({
+  schemaVersion: z.literal(49),
+});
+
+export const ProjectV49Schema = ProjectV49DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
+/**
+ * Frozen v50 envelope before stored body poses could carry Bone entries
+ * (#1536). `bones` is optional, so a v50 project reads through unchanged; the
+ * bump stops an older build from silently dropping authored Bone poses.
+ */
+const ProjectV50DataSchema = ProjectV49DataSchema.extend({
+  schemaVersion: z.literal(50),
+});
+
+export const ProjectV50Schema = ProjectV50DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
 export const ProjectV46Schema = ProjectV40DataSchema.extend({
   schemaVersion: z.literal(46),
   shots: z.array(ShotV46Schema),

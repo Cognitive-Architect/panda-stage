@@ -2037,7 +2037,11 @@ export function CanvasStage({
   const canPickParent = shot && selectedStageLayer && !selectedStageLayer.layer.locked &&
     shot.backgroundLayerId !== selectedLayerId && !cameraViewActive && !cameraTool && !armAssembly &&
     !flaGraphicEditActive && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
-  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
+  const motionContextKey = JSON.stringify([
+    projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId,
+    timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey,
+    timelineUi.characterActionSegment?.layerId === selectedLayerId ? timelineUi.characterActionSegment : null,
+  ]);
   const motionCanvasForLayer = (motionLayer: Layer, view: CharacterView | null): CharacterMotionCanvas | undefined => {
     if (!snapshot || !shot || !view?.nodes.some(isCharacterNodeMotionEditable) || positionAuthoringSession) {
       return undefined;

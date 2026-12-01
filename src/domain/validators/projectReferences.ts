@@ -239,7 +239,20 @@ export function validateProjectReferences(
       if ('kind' in action) {
         if (character.mode !== 'adaptive-parts') {
           addIssue(context, ['characters', characterIndex, 'actions', actionIndex], 'Layered actions require an Adaptive Parts Character.');
+          return;
         }
+        // #1532 a Bone channel must address a Bone of this exact Character
+        // definition; otherwise it would play as a silently ignored track.
+        const boneIds = new Set((character.bones ?? []).map((bone) => bone.id));
+        action.boneTracks?.forEach(({ boneId }, boneTrackIndex) => {
+          if (!boneIds.has(boneId)) {
+            addIssue(
+              context,
+              ['characters', characterIndex, 'actions', actionIndex, 'boneTracks', boneTrackIndex, 'boneId'],
+              `Layered action Bone track references unknown Bone: ${boneId}`,
+            );
+          }
+        });
         return;
       }
       if (!animations.has(action.animationId)) {
@@ -904,48 +917,90 @@ export function validateProjectReferences(
       }
       if (event.type === 'character-action') {
         const path = [...pathPrefix, 'timelineEvents', eventIndex];
+        const owner = layer?.source.kind === 'character'
+          ? characters.get(layer.source.characterId)
+          : undefined;
+        const action = owner?.actions?.find((candidate) => candidate.id === event.actionId);
         if (layer?.source.kind !== 'character') {
           addIssue(context, [...path, 'layerId'], 'Character actions require a character layer.');
-        } else {
-          const owner = characters.get(layer.source.characterId);
-          const action = owner?.actions?.find((candidate) => candidate.id === event.actionId);
-          if (!action) {
-            addIssue(context, [...path, 'actionId'], 'Character action is not defined on the instance character.');
-          } else if (!('kind' in action)) {
-            // #1492: baked full-image actions keep their existing playback and
-            // do not support local source-time windows or rate changes.
-            if (
-              event.sourceStartMs !== undefined ||
-              event.sourceEndMs !== undefined ||
-              event.playbackRate !== undefined ||
-              event.loop !== undefined
-            ) {
-              addIssue(
-                context,
-                [...path, 'sourceStartMs'],
-                'Baked character actions do not support local source-time edits.',
-              );
-            }
-          } else {
-            const resolved = resolveCharacterActionSourceMapping(event, action);
-            if (!resolved.supported) {
-              addIssue(
-                context,
-                [...path, 'sourceStartMs'],
-                `Invalid character action source window: ${resolved.reason}`,
-              );
-            }
+        } else if (!action) {
+          addIssue(context, [...path, 'actionId'], 'Character action is not defined on the instance character.');
+        } else if (!('kind' in action)) {
+          // #1492: baked full-image actions keep their existing playback and
+          // do not support local source-time windows or rate changes.
+          if (
+            event.sourceStartMs !== undefined ||
+            event.sourceEndMs !== undefined ||
+            event.playbackRate !== undefined ||
+            event.loop !== undefined
+          ) {
+            addIssue(
+              context,
+              [...path, 'sourceStartMs'],
+              'Baked character actions do not support local source-time edits.',
+            );
           }
+          // A baked action owns the whole image, so it cannot take part in a
+          // partial NLA mix nor carry blend fields (#1522).
+          if (
+            event.weight !== undefined ||
+            event.blendMode !== undefined ||
+            event.priority !== undefined ||
+            event.mask !== undefined
+          ) {
+            addIssue(
+              context,
+              [...path, 'weight'],
+              'Baked character actions do not support partial blending.',
+            );
+          }
+        } else {
+          const resolved = resolveCharacterActionSourceMapping(event, action);
+          if (!resolved.supported) {
+            addIssue(
+              context,
+              [...path, 'sourceStartMs'],
+              `Invalid character action source window: ${resolved.reason}`,
+            );
+          }
+          const addressablePartIds = new Set(owner?.mode === 'adaptive-parts'
+            ? owner.parts.map((part) => part.partId)
+            : []);
+          const addressableBoneIds = new Set(owner?.mode === 'adaptive-parts'
+            ? (owner.bones ?? []).map((bone) => bone.id)
+            : []);
+          event.mask?.partIds?.forEach((partId, partIndex) => {
+            if (!addressablePartIds.has(partId)) {
+              addIssue(context, [...path, 'mask', 'partIds', partIndex], 'Mask Part is not defined on this Character.');
+            }
+          });
+          event.mask?.boneIds?.forEach((boneId, boneIndex) => {
+            if (!addressableBoneIds.has(boneId)) {
+              addIssue(context, [...path, 'mask', 'boneIds', boneIndex], 'Mask Bone is not defined on this Character.');
+            }
+          });
         }
-        const overlap = shot.timelineEvents.find((candidate, candidateIndex) =>
-          candidateIndex !== eventIndex &&
+        // #1522: overlapping segments are legal when the stacking order and the
+        // channel scope make the result deterministic; only genuinely ambiguous
+        // pairs (same priority, both override, shared Part channel) stay invalid.
+        const overlaps = shot.timelineEvents.filter((candidate) =>
+          candidate !== event &&
           candidate.type === 'character-action' &&
           candidate.layerId === event.layerId &&
           candidate.startMs < event.endMs &&
           event.startMs < candidate.endMs,
         );
-        if (overlap) {
-          addIssue(context, [...path, 'startMs'], 'Character action events on one layer must not overlap.');
+        for (const candidate of overlaps) {
+          const other = candidate as typeof event;
+          const otherAction = owner?.actions?.find((entry) => entry.id === other.actionId);
+          // #1533: only a whole-image (baked) action is genuinely unmixable; a
+          // layered overlap is deterministic through the residual-weight rule.
+          const ambiguous = owner?.mode !== 'adaptive-parts' || !action || !('kind' in action) ||
+            !otherAction || !('kind' in otherAction);
+          if (ambiguous) {
+            addIssue(context, [...path, 'startMs'], 'A whole-image action cannot overlap another action on one layer.');
+            break;
+          }
         }
       }
     });

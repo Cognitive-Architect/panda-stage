@@ -1,8 +1,12 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../shared/affine-matrix';
+import {
+  characterActionEffectiveChannels, compareCharacterActionMixSegments, mixCharacterActionValues,
+  type CharacterActionEffectiveChannel, type CharacterActionMixSegment,
+} from './character-action-mix';
 import { characterPartSourceBounds } from './geometry/characterPartLayout';
 import {
   AnimationClipV0Schema, TargetLocalPivotSchema, sameAnimationTarget,
-  type AnimationClipV0, type CharacterPartTargetBasis, type CharacterPartTargetRef,
+  type AnimationClipV0, type AnimationProperty, type CharacterPartTargetBasis, type CharacterPartTargetRef,
   type TargetLocalPivot,
 } from './models/animationCore';
 import {
@@ -124,25 +128,163 @@ export function resolveCharacterActionPartBasis(
     : basis;
 }
 
+/**
+ * One resolved layered overlay for a Character Layer instance. `contributions`
+ * is present only when more than one action segment is active at this instant
+ * (#1522); the mixer then owns every Part channel and `action` stays the
+ * highest-priority segment for head anchor / pivot ownership decisions.
+ */
+export interface LayeredCharacterActionOverlay {
+  readonly action: LayeredCharacterAction;
+  readonly localTimeMs: number;
+  readonly contributions?: readonly CharacterActionMixSegment[];
+}
+
+function isPivotRelevantProperty(property: AnimationProperty): boolean {
+  return property === 'transform.rotationDeg' ||
+    property === 'transform.scaleX' ||
+    property === 'transform.scaleY';
+}
+
+/**
+ * #1528 R02: which single pivot calibration a mixed Part actually rotates and
+ * scales about. Only a segment that really writes a rotation/scale channel for
+ * the Part can own its pivot; zero weight, a fade that reached zero, or a mask
+ * that excludes the channel writes nothing and therefore changes nothing. The
+ * last writer in ascending NLA order wins, so the higher priority (and, for a
+ * tie, the later start / greater event id) owns the pivot deterministically and
+ * the timeline array order never decides it.
+ */
+function resolveMixedPartPivotOffsets(
+  contributions: readonly CharacterActionMixSegment[],
+  channels: readonly CharacterActionEffectiveChannel[],
+): NonNullable<LayeredCharacterAction['partPivotOffsets']> | undefined {
+  const writersByPart = new Map<string, Set<string>>();
+  for (const channel of channels) {
+    if (!isPivotRelevantProperty(channel.property)) continue;
+    const writers = writersByPart.get(channel.partId) ?? new Set<string>();
+    for (const segment of channel.segments) writers.add(segment.eventId);
+    writersByPart.set(channel.partId, writers);
+  }
+  const offsetsByPart = new Map<string, { x: number; y: number }>();
+  for (const segment of [...contributions].sort(compareCharacterActionMixSegments)) {
+    for (const entry of segment.action.partPivotOffsets ?? []) {
+      if (!writersByPart.get(entry.partId)?.has(segment.eventId)) continue;
+      // Later (higher-priority) writers overwrite the single Part pivot.
+      offsetsByPart.set(entry.partId, entry.offset);
+    }
+  }
+  return offsetsByPart.size
+    ? [...offsetsByPart].map(([partId, offset]) => ({ partId, offset }))
+    : undefined;
+}
+
+/**
+ * #1528 R03: the Part whose effective head contribution really carries the
+ * followers. A high-priority overlay with no head track, a zero weight, or a
+ * mask that excludes the head writes nothing and must not replace the base
+ * action's anchor; the last segment in ascending NLA order that really writes a
+ * channel on its own `headAnchorPartId` owns the follow.
+ */
+function resolveMixedHeadAnchorPartId(
+  contributions: readonly CharacterActionMixSegment[],
+  channels: readonly CharacterActionEffectiveChannel[],
+): string | undefined {
+  const writtenPartsBySegment = new Map<string, Set<string>>();
+  for (const channel of channels) {
+    for (const segment of channel.segments) {
+      const parts = writtenPartsBySegment.get(segment.eventId) ?? new Set<string>();
+      parts.add(channel.partId);
+      writtenPartsBySegment.set(segment.eventId, parts);
+    }
+  }
+  let anchorPartId: string | undefined;
+  for (const segment of [...contributions].sort(compareCharacterActionMixSegments)) {
+    const candidate = segment.action.headAnchorPartId;
+    if (candidate && writtenPartsBySegment.get(segment.eventId)?.has(candidate)) {
+      anchorPartId = candidate;
+    }
+  }
+  return anchorPartId;
+}
+
+/**
+ * #1528 F02: one overlay's Part-level contribution, resolved exactly as the
+ * formal display consumes it. The arm IK reads the same action values and the
+ * same pivot ownership, so its current tip / solve calibration / write-back
+ * basis can never disagree with the rendered Part.
+ */
+export interface LayeredCharacterActionPartSource {
+  /** Effective action-channel values in Clip target space (overlay on the base pose). */
+  readonly actionValues: readonly EvaluatedAnimationValue[];
+  /** Pivot calibration a really-contributing segment owns per Part. */
+  readonly pivotOffsets: NonNullable<LayeredCharacterAction['partPivotOffsets']> | undefined;
+  /** The Part whose effective head contribution owns the followers. */
+  readonly headAnchorPartId: string | undefined;
+}
+
+/** Resolve the mixed values and per-Part ownership one overlay really contributes. */
+export function resolveLayeredCharacterActionPartSource(
+  clip: AnimationClipV0,
+  character: AdaptivePartsCharacter,
+  baseValues: readonly EvaluatedAnimationValue[],
+  layered: LayeredCharacterActionOverlay,
+): LayeredCharacterActionPartSource {
+  const layerId = clip.targetBases[0]?.target.layerId;
+  if (!layerId) return { actionValues: [], pivotOffsets: undefined, headAnchorPartId: undefined };
+  const protectedParts = characterFaceAndMouthPartIds(character);
+  const contributions = layered.contributions;
+  const effectiveChannels = contributions?.length
+    ? characterActionEffectiveChannels({
+        segments: contributions,
+        character,
+        protectedPartIds: protectedParts,
+      })
+    : [];
+  const actionValues: EvaluatedAnimationValue[] = contributions?.length
+    ? mixCharacterActionValues({
+        layerId,
+        baseValues,
+        segments: contributions,
+        character,
+        protectedPartIds: protectedParts,
+      }).values
+    : layered.action.tracks
+        .filter(({ partId }) => !protectedParts.has(partId))
+        .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
+          property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
+  // A mix may calibrate different Parts from different segments; only the
+  // segment that really drives that Part's rotation/scale owns its pivot.
+  return {
+    actionValues,
+    pivotOffsets: contributions?.length
+      ? resolveMixedPartPivotOffsets(contributions, effectiveChannels)
+      : layered.action.partPivotOffsets,
+    headAnchorPartId: contributions?.length
+      ? resolveMixedHeadAnchorPartId(contributions, effectiveChannels)
+      : layered.action.headAnchorPartId,
+  };
+}
+
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
   clip: AnimationClipV0,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
-  layered: { action: LayeredCharacterAction; localTimeMs: number },
+  layered: LayeredCharacterActionOverlay,
 ): ReadonlyMap<string, CharacterPartTransform> {
   const layerId = clip.targetBases[0]?.target.layerId;
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
-  const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
-    .filter(({ partId }) => !protectedParts.has(partId))
-    .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
-      property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
+  const { actionValues, pivotOffsets, headAnchorPartId } = resolveLayeredCharacterActionPartSource(
+    clip, character, baseValues, layered,
+  );
   const values = [...baseValues, ...actionValues];
+  const pivotOwner = { partPivotOffsets: pivotOffsets };
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
-    return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
+    return resolveCharacterActionPartBasis(basis, pivotOwner, protectedParts);
   }
-  const anchor = clip.targetBases.find(({ target }) => target.partId === layered.action.headAnchorPartId);
+  const anchor = clip.targetBases.find(({ target }) => target.partId === headAnchorPartId);
   let headDelta: CharacterPartTransform | undefined;
   if (anchor && !protectedParts.has(anchor.target.partId)) {
     const before = composeAnimatedCharacterPartTransform(anchor, clip.fixedCharacterCenter, baseValues);

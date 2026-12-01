@@ -5,6 +5,7 @@ import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
   NEUTRAL_CHARACTER_MOTION,
+  STALE_CHARACTER_ACTION_EDIT_MESSAGE,
   isValidFrameTime,
   type CharacterMotionValues,
   type CharacterNodeTransformCapabilities,
@@ -70,15 +71,17 @@ export function CharacterPartTransformPanel({
         resetValues: session.resetValues,
         error: '',
       };
-    } catch {
+    } catch (error) {
       return {
         values: null,
         minScale: CHARACTER_PART_MIN_SCALE,
         maxScale: CHARACTER_PART_MAX_SCALE,
         resetValues: NEUTRAL_CHARACTER_MOTION,
-        error: isCharacterNodeMotionInput(input)
-          ? '无法读取当前节点变换。'
-          : '默认姿势中已没有此部件，请开启自动关键帧编辑已有动画。',
+        error: error instanceof Error && error.message === STALE_CHARACTER_ACTION_EDIT_MESSAGE
+          ? error.message
+          : isCharacterNodeMotionInput(input)
+            ? '无法读取当前节点变换。'
+            : '默认姿势中已没有此部件，请开启自动关键帧编辑已有动画。',
       };
     }
   };
@@ -136,7 +139,13 @@ export function CharacterPartTransformPanel({
   };
   const field = (key: keyof Draft, label: string, fieldDisabled = false) => <input inputMode="decimal" disabled={disabled || fieldDisabled} value={draft[key]} aria-label={label}
     title={locked ? '请先在角色整体中解锁图层。' : undefined}
-    onFocus={() => { gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent); }}
+    onFocus={() => {
+      try {
+        gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);
+      } catch (error) {
+        setError(error instanceof Error ? error.message : '部件编辑失败。');
+      }
+    }}
     onChange={event => { fields.current.add(key); setDraftValue({ ...draftRef.current, [key]: event.target.value }); }}
     onBlur={event => { if (!(event.relatedTarget instanceof HTMLElement && event.relatedTarget.closest('[data-character-motion-action]'))) commit(); }}
     onKeyDown={event => {

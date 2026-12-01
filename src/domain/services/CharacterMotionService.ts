@@ -61,10 +61,15 @@ export type CharacterMotionValues = Record<AnimationProperty, number>;
 export interface CharacterMotionInput {
   shotId: string; layerId: string; partId: string; timeMs: number; autoKey: boolean;
   /**
-   * Optional explicit instance-copy edit context. When omitted the service
-   * resolves the active instance-scoped action copy from the project itself.
+   * Explicit instance-copy edit context.
+   * - omitted: resolve the active instance-scoped action copy from the project
+   *   itself (historical compatible default),
+   * - an identity: edit exactly that copy, or cancel the operation when the
+   *   identity no longer resolves (#1530 F01),
+   * - `null`: never route into an instance copy; write the ordinary Layer Clip
+   *   (`#1530 F04` free-channel pose writes).
    */
-  actionEdit?: CharacterActionInstanceEdit;
+  actionEdit?: CharacterActionInstanceEdit | null;
 }
 export interface CharacterMotionKeyTargetInput {
   shotId: string; layerId: string; partId: string;
@@ -72,8 +77,10 @@ export interface CharacterMotionKeyTargetInput {
    * #1506 F7: explicit source-key identity. Instance-copy operations must not
    * depend on the Shot projection passing the ordinary Shot frame grid; the
    * explicit edit carries the exact action/source frame the marker selected.
+   * `null` forces the ordinary Layer Clip path (#1530 F04); a stale explicit
+   * identity cancels the operation instead of downgrading the write (#1530 F01).
    */
-  actionEdit?: CharacterActionInstanceEdit;
+  actionEdit?: CharacterActionInstanceEdit | null;
 }
 export interface CharacterMotionBatchRetimeMove {
   fromTimeMs: number;
@@ -143,7 +150,7 @@ export function characterMotionValues(project: Project, input: CharacterMotionIn
   // Instance-scoped copies are the only edit target inside an action segment:
   // their tracks are appended after base values by the shared evaluator.
   // Protected face/mouth Parts are excluded exactly like layered-action playback.
-  const actionEdit = resolveCharacterActionInstanceEditForInput(project, input);
+  const actionEdit = instanceActionEditFor(project, input, input.timeMs);
   if (!actionEdit || characterFaceAndMouthPartIds(character).has(input.partId)) {
     return values;
   }
@@ -243,18 +250,30 @@ function requireEditableClipContext(project: Project, input: CharacterMotionKeyT
 /**
  * #1506 F7: prefer the explicit source-key identity, otherwise resolve the
  * active instance copy from the Shot time exactly as before.
+ *
+ * #1530 F01: an explicit identity that no longer resolves (stale event, another
+ * layer, re-pointed action, or outside its time range) cancels the operation.
+ * It must never degrade into an ordinary Layer Clip write or another segment.
+ * `null` is the deliberate opposite: write the ordinary Layer Clip (#1530 F04).
  */
+export const STALE_CHARACTER_ACTION_EDIT_MESSAGE = '动作段编辑目标已失效，请重新选择后再操作。';
+
 function instanceActionEditFor(
   project: Project,
   input: CharacterMotionKeyTargetInput,
   timeMs: number,
 ): ReturnType<typeof resolveCharacterActionInstanceEditForInput> {
-  return resolveCharacterActionInstanceEditForInput(project, {
+  if (input.actionEdit === null) return undefined;
+  const resolved = resolveCharacterActionInstanceEditForInput(project, {
     shotId: input.shotId,
     layerId: input.layerId,
     timeMs,
     ...(input.actionEdit ? { actionEdit: input.actionEdit } : {}),
   });
+  if (input.actionEdit !== undefined && resolved === undefined) {
+    throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+  }
+  return resolved;
 }
 
 /** Thin Property Track facade, adapted from #979 set-key semantics. */
@@ -352,14 +371,33 @@ export class CharacterMotionService {
     // projection only, so resolve the identity before the Shot frame checks.
     const actionEdit = instanceActionEditFor(project, input, input.fromTimeMs);
     if (actionEdit) {
-      const toEdit = resolveCharacterActionInstanceEditForInput(project, {
-        shotId: input.shotId,
-        layerId: input.layerId,
-        timeMs: input.toTimeMs,
-      });
+      // #1530 F01: the target frame must be projected through the SAME segment's
+      // source mapping. Pass only the identity so it samples at `toTimeMs`
+      // instead of reusing this key's source time or another default segment.
+      const targetEdit = input.actionEdit
+        ? resolveCharacterActionInstanceEditForInput(project, {
+            shotId: input.shotId,
+            layerId: input.layerId,
+            timeMs: input.toTimeMs,
+            actionEdit: {
+              actionId: actionEdit.actionId,
+              eventId: actionEdit.event.id,
+            },
+          })
+        : resolveCharacterActionInstanceEditForInput(project, {
+            shotId: input.shotId,
+            layerId: input.layerId,
+            timeMs: input.toTimeMs,
+          });
       const sourceDeltaFrames = Number.isInteger(input.sourceDeltaFrames)
         ? input.sourceDeltaFrames!
-        : (toEdit ? toEdit.sourceFrameIndex - actionEdit.sourceFrameIndex : 0);
+        : (targetEdit ? targetEdit.sourceFrameIndex - actionEdit.sourceFrameIndex : 0);
+      // #1530 F01: an explicit segment identity must project the target frame
+      // through THAT segment. If the target time leaves it, cancel instead of
+      // silently doing nothing (or guessing another segment's mapping).
+      if (input.actionEdit && !Number.isInteger(input.sourceDeltaFrames) && !targetEdit && input.toTimeMs !== input.fromTimeMs) {
+        throw new Error('目标时间不在当前动作段内，无法按该段源时间改时。');
+      }
       return retimeCharacterActionInstanceSourceKeys(
         project,
         actionEdit,

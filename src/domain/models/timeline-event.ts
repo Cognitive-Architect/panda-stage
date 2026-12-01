@@ -4,6 +4,7 @@ import {
   CHARACTER_ACTION_SOURCE_MIN_RATE,
 } from '../constants';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
+import { AnimationPropertySchema } from './animationKeys';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
 import { AnimationPlaybackSchema } from './layer';
 import {
@@ -198,6 +199,43 @@ const TimelineEventV27Options = [...TimelineEventV26Options, MouthPoseEventSchem
 export const TimelineEventV27Schema = z.discriminatedUnion('type', TimelineEventV27Options)
   .superRefine(validateRange);
 
+/**
+ * #1522: the channel scope of one overlapping Character action segment. An
+ * absent mask owns every editable Part channel of the action. Part and Bone
+ * scopes are unioned; a Bone scope expands to the Parts that Bone (and its
+ * descendants) drive, so an author can scope "right arm" without listing Parts.
+ */
+export const CharacterActionChannelMaskSchema = z
+  .object({
+    partIds: z.array(IdSchema).max(512).optional(),
+    boneIds: z.array(IdSchema).max(512).optional(),
+    properties: z.array(AnimationPropertySchema).max(5).optional(),
+  })
+  .strict()
+  .superRefine((mask, context) => {
+    if (!mask.partIds?.length && !mask.boneIds?.length && !mask.properties?.length) {
+      context.addIssue({
+        code: 'custom',
+        message: 'A Character action mask requires at least one Part, Bone or property.',
+      });
+    }
+    if (new Set(mask.partIds ?? []).size !== (mask.partIds ?? []).length ||
+        new Set(mask.boneIds ?? []).size !== (mask.boneIds ?? []).length ||
+        new Set(mask.properties ?? []).size !== (mask.properties ?? []).length) {
+      context.addIssue({ code: 'custom', message: 'Character action mask entries must be unique.' });
+    }
+  });
+
+export type CharacterActionChannelMask = z.infer<typeof CharacterActionChannelMaskSchema>;
+
+export const CHARACTER_ACTION_BLEND_MODES = ['override', 'additive'] as const;
+export const CharacterActionBlendModeSchema = z.enum(CHARACTER_ACTION_BLEND_MODES);
+export type CharacterActionBlendMode = z.infer<typeof CharacterActionBlendModeSchema>;
+
+/** Upper bound of the authored NLA stacking order; keeps ordering comparable. */
+export const CHARACTER_ACTION_PRIORITY_MIN = -32 as const;
+export const CHARACTER_ACTION_PRIORITY_MAX = 32 as const;
+
 export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
   type: z.literal('character-action'),
@@ -217,6 +255,26 @@ export const CharacterActionEventSchema = z.object({
     .optional(),
   /** Half-open loop over the source window while the event is on screen. */
   loop: z.boolean().optional(),
+  /**
+   * #1522 NLA blend weight in `[0, 1]`. Absent keeps the historical
+   * full-strength single action, so legacy projects evaluate identically.
+   */
+  weight: FiniteNumberSchema.min(0).max(1).optional(),
+  /**
+   * #1522 stacking mode. `override` blends towards this action's value,
+   * `additive` adds the action's delta from its own reference pose.
+   */
+  blendMode: CharacterActionBlendModeSchema.optional(),
+  /** #1522 stacking order; higher priority is applied later. Absent = 0. */
+  priority: z.number().int().min(CHARACTER_ACTION_PRIORITY_MIN).max(CHARACTER_ACTION_PRIORITY_MAX).optional(),
+  /** #1522 channel scope of this segment; absent = every Part channel. */
+  mask: CharacterActionChannelMaskSchema.optional(),
+  /** #1523 linear fade-in weight ramp inside the segment. */
+  fadeInMs: MillisecondsSchema.optional(),
+  /** #1523 linear fade-out weight ramp before the segment end. */
+  fadeOutMs: MillisecondsSchema.optional(),
+  /** #1523 sample the source window from its end towards its start. */
+  reverse: z.boolean().optional(),
 }).strict().superRefine((event, context) => {
   if (event.endMs <= event.startMs) {
     context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character action ranges must have positive duration.' });
@@ -230,6 +288,15 @@ export const CharacterActionEventSchema = z.object({
         message: 'Character action source ranges must have positive duration.',
       });
     }
+  }
+  const fadeInMs = event.fadeInMs ?? 0;
+  const fadeOutMs = event.fadeOutMs ?? 0;
+  if (fadeInMs + fadeOutMs > event.endMs - event.startMs) {
+    context.addIssue({
+      code: 'custom',
+      path: ['fadeOutMs'],
+      message: 'Character action fades must fit inside the segment.',
+    });
   }
 });
 

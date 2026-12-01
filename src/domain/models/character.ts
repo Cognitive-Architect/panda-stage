@@ -12,6 +12,7 @@ import {
 import { FlaGraphicInstanceTransformOverridesV22Schema, type FlaGraphicInstanceTransformOverrides } from './flaGraphicInstanceOverrides';
 import { FLA_GRAPHIC_STRUCTURE_MAX_DEPTH } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
+import { CHARACTER_SEMANTIC_SLOTS } from '../character-semantic-slots';
 
 export const CharacterExpressionV19Schema = z
   .object({
@@ -911,17 +912,26 @@ export const CharacterActionInstanceScopeSchema = z
   })
   .strict();
 
-export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safeExtend({
+const LayeredCharacterActionV49DecorationsShape = {
   partPivotOffsets: z.array(z.object({ partId: IdSchema, offset: ArmPointSchema }).strict()).optional(),
   /** Source shared action this instance copy was cloned from. */
   originActionId: IdSchema.optional(),
   /** Present only on an instance-editable copy; scoped to one Character Layer. */
   instanceScope: CharacterActionInstanceScopeSchema.optional(),
-}).superRefine(({ tracks, partPivotOffsets, originActionId, instanceScope }, context) => {
+};
+
+function validateLayeredActionDecorations(
+  { partPivotOffsets, originActionId, instanceScope }: {
+    partPivotOffsets?: readonly { partId: string }[];
+    originActionId?: string;
+    instanceScope?: { layerId: string };
+  },
+  mappedPartIds: ReadonlySet<string>,
+  context: z.RefinementCtx,
+): void {
   const seen = new Set<string>();
   partPivotOffsets?.forEach(({ partId }, index) => {
-    if (seen.has(partId) || !tracks.some(track => track.partId === partId &&
-      (track.property === 'transform.rotationDeg' || track.property === 'transform.scaleX' || track.property === 'transform.scaleY'))) {
+    if (seen.has(partId) || !mappedPartIds.has(partId)) {
       context.addIssue({ code: 'custom', path: ['partPivotOffsets', index], message: 'Pivot calibration requires a mapped rotation or scale.' });
     }
     seen.add(partId);
@@ -932,9 +942,102 @@ export const LayeredCharacterActionSchema = LayeredCharacterActionV37Schema.safe
   if (originActionId && !instanceScope) {
     context.addIssue({ code: 'custom', path: ['originActionId'], message: 'An action origin is only valid on an instance-scoped copy.' });
   }
+}
+
+/**
+ * Frozen v49 layered action: Part tracks only, at least one track. Kept so a
+ * v49 reader never silently reinterprets the pre-#1532 meaning of `tracks`.
+ */
+export const LayeredCharacterActionV49Schema = LayeredCharacterActionV37Schema.safeExtend(
+  LayeredCharacterActionV49DecorationsShape,
+).superRefine(({ tracks, ...rest }, context) => {
+  validateLayeredActionDecorations(
+    rest,
+    new Set(tracks.filter(track => track.property === 'transform.rotationDeg' ||
+      track.property === 'transform.scaleX' || track.property === 'transform.scaleY')
+      .map(track => track.partId)),
+    context,
+  );
 });
 
-const CharacterActionV37Schema = z.union([BakedCharacterActionSchema, LayeredCharacterActionV37Schema]);
+/**
+ * #1532 one Bone pose channel of a layered action. The address is
+ * `(boneId, property)`; values are the same parent-space pose offsets a Bone
+ * Clip key authors, so an action never stores a rest/world matrix.
+ */
+export const CharacterBoneActionTrackSchema = z.object({
+  boneId: IdSchema,
+  property: AnimationPropertySchema,
+  /** Key 0 is the source reference; `timeMs` is action-local source time. */
+  keys: z.array(AnimationKeySchema).min(2),
+}).strict();
+
+function validateActionKeys(
+  keys: readonly { timeMs: number; value: number }[],
+  property: string,
+  context: z.RefinementCtx,
+  path: (string | number)[],
+): void {
+  const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
+  if (keys[0]?.timeMs !== 0 || keys.some((key, keyIndex) =>
+    (keyIndex > 0 && key.timeMs <= keys[keyIndex - 1]!.timeMs) ||
+    (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)))) {
+    context.addIssue({ code: 'custom', path, message: 'Invalid layered action track.' });
+  }
+}
+
+/**
+ * #1532 the single layered-action shape. A `layered` action carries Part pose
+ * tracks, Bone pose tracks, or both; at least one valid track must exist so an
+ * empty definition can never become a silent no-op.
+ */
+export const LayeredCharacterActionSchema = z.object({
+  id: IdSchema,
+  name: NameSchema,
+  kind: z.literal('layered'),
+  tracks: z.array(z.object({
+    partId: IdSchema,
+    property: AnimationPropertySchema,
+    keys: z.array(AnimationKeySchema).min(2),
+  }).strict()),
+  /** #1532 Bone pose channels; absent on every pre-v50 action. */
+  boneTracks: z.array(CharacterBoneActionTrackSchema).optional(),
+  headAnchorPartId: IdSchema.optional(),
+  ...LayeredCharacterActionV49DecorationsShape,
+}).strict().superRefine(({ tracks, boneTracks, headAnchorPartId, ...rest }, context) => {
+  if (tracks.length + (boneTracks?.length ?? 0) === 0) {
+    context.addIssue({ code: 'custom', path: ['tracks'], message: 'A layered action requires at least one Part or Bone track.' });
+  }
+  const addresses = new Set<string>();
+  tracks.forEach(({ partId, property, keys }, index) => {
+    const address = `part:${partId}:${property}`;
+    if (addresses.has(address)) {
+      context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Invalid or duplicate layered action track.' });
+    }
+    addresses.add(address);
+    validateActionKeys(keys, property, context, ['tracks', index]);
+  });
+  const boneAddresses = new Set<string>();
+  boneTracks?.forEach(({ boneId, property, keys }, index) => {
+    const address = `bone:${boneId}:${property}`;
+    if (boneAddresses.has(address)) {
+      context.addIssue({ code: 'custom', path: ['boneTracks', index], message: 'Invalid or duplicate layered action Bone track.' });
+    }
+    boneAddresses.add(address);
+    validateActionKeys(keys, property, context, ['boneTracks', index]);
+  });
+  if (headAnchorPartId && !tracks.some(({ partId }) => partId === headAnchorPartId)) {
+    context.addIssue({ code: 'custom', path: ['headAnchorPartId'], message: 'The head anchor must have an action track.' });
+  }
+  validateLayeredActionDecorations(
+    rest,
+    new Set(tracks.filter(track => track.property === 'transform.rotationDeg' ||
+      track.property === 'transform.scaleX' || track.property === 'transform.scaleY')
+      .map(track => track.partId)),
+    context,
+  );
+});
+
 export const CharacterActionSchema = z.union([BakedCharacterActionSchema, LayeredCharacterActionSchema]);
 
 const BodyPosePartV39Schema = z.strictObject({
@@ -962,7 +1065,49 @@ function bodyPoseSchema<Part extends typeof BodyPosePartV39Schema>(part: Part) {
 }
 
 const CharacterBodyPoseV39Schema = bodyPoseSchema(BodyPosePartV39Schema);
-export const CharacterBodyPoseSchema = bodyPoseSchema(BodyPosePartSchema);
+
+/**
+ * #1536 one Bone pose channel of a stored body pose. Values are the same
+ * parent-space pose offsets a Bone key authors, so a pose never stores a
+ * rest/world matrix and stays re-editable.
+ */
+const BodyPoseBoneSchema = z.strictObject({
+  boneId: IdSchema,
+  properties: z.partialRecord(AnimationPropertySchema, FiniteNumberSchema),
+});
+
+/** Frozen v50 pose: Part entries only, at least one entry. */
+export const CharacterBodyPoseV50Schema = bodyPoseSchema(BodyPosePartSchema);
+
+export const CharacterBodyPoseSchema = z.strictObject({
+  id: IdSchema,
+  name: NameSchema,
+  parts: z.array(BodyPosePartSchema),
+  /** #1536 Bone pose entries; absent on every pre-v51 pose. */
+  bones: z.array(BodyPoseBoneSchema).optional(),
+}).superRefine(({ parts, bones }, context) => {
+  const partIds = new Set<string>();
+  if (parts.length + (bones?.length ?? 0) === 0) {
+    context.addIssue({ code: 'custom', path: ['parts'], message: 'A body pose requires at least one Part or Bone entry.' });
+  }
+  parts.forEach(({ partId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (partIds.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
+    }
+    partIds.add(partId);
+  });
+  const boneIds = new Set<string>();
+  bones?.forEach(({ boneId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (boneIds.has(boneId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['bones', index], message: 'Invalid or duplicate body pose Bone target.' });
+    }
+    boneIds.add(boneId);
+  });
+});
 
 export const CharacterArmChainSchema = z.object({
   segments: z.array(z.object({
@@ -1250,24 +1395,67 @@ function validateCharacterVectorSkins(
   });
 }
 
+export const CHARACTER_MOTION_TRANSLATION_SCALE_MODES = ['explicit', 'auto-proportion'] as const;
+
 export const CharacterMotionMappingRuleSchema = z.object({
   sourcePartId: IdSchema,
   targetPartId: IdSchema.optional(),
   mirror: z.boolean(),
   translationScale: FiniteNumberSchema.min(0.01).max(100),
+  /**
+   * #1524 stable semantic slot this rule matched ("left upper arm"). Kept so a
+   * re-opened mapping reports why two differently named Parts are paired and so
+   * a later re-suggestion does not have to guess names again.
+   */
+  semanticRole: z.enum(CHARACTER_SEMANTIC_SLOTS).optional(),
+  /**
+   * #1524 `auto-proportion` recomputes the translation multiplier from the
+   * rest Bone length ratio at apply time; `explicit` keeps `translationScale`.
+   */
+  translationScaleMode: z.enum(CHARACTER_MOTION_TRANSLATION_SCALE_MODES).optional(),
   pivotOffset: ArmPointSchema,
   properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
 }).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
+
+/**
+ * #1535 one Bone-to-Bone retarget rule. The address is a stable Bone id on each
+ * side; the semantic slot is what the suggestion matched and what a reopened
+ * mapping reports, never the matching key itself.
+ */
+export const CharacterBoneMotionMappingRuleSchema = z.object({
+  sourceBoneId: IdSchema,
+  targetBoneId: IdSchema.optional(),
+  mirror: z.boolean(),
+  translationScale: FiniteNumberSchema.min(0.01).max(100),
+  translationScaleMode: z.enum(CHARACTER_MOTION_TRANSLATION_SCALE_MODES).optional(),
+  semanticRole: z.enum(CHARACTER_SEMANTIC_SLOTS).optional(),
+  properties: z.array(AnimationPropertySchema).max(AnimationPropertySchema.options.length),
+}).strict().refine(({ properties }) => new Set(properties).size === properties.length, 'Duplicate mapped properties.');
+
+export type CharacterBoneMotionMappingRule = z.infer<typeof CharacterBoneMotionMappingRuleSchema>;
 
 export const CharacterMotionMappingSchema = z.object({
   sourceCharacterId: IdSchema,
   sourceActionId: IdSchema,
   generatedActionId: IdSchema,
-  rules: z.array(CharacterMotionMappingRuleSchema).min(1),
-}).strict().refine(({ rules }) => {
+  /**
+   * #1539 R05: Part rules may be empty. A pure-Bone retarget has no Part
+   * identity at all, and storing a Bone id as `sourcePartId` was a fake that
+   * made the record unreadable for the Part transaction.
+   */
+  rules: z.array(CharacterMotionMappingRuleSchema),
+  /** #1535 Bone-to-Bone rules of the same saved mapping; absent on part-only ones. */
+  boneRules: z.array(CharacterBoneMotionMappingRuleSchema).optional(),
+}).strict().refine(({ rules, boneRules }) =>
+  rules.length > 0 || (boneRules?.length ?? 0) > 0,
+'A saved mapping must map at least one Part or Bone.').refine(({ rules }) => {
   const targets = rules.flatMap(({ targetPartId }) => targetPartId ? [targetPartId] : []);
   return new Set(rules.map(({ sourcePartId }) => sourcePartId)).size === rules.length && new Set(targets).size === targets.length;
-}, 'Each mapped source and selected target part must be unique.');
+}, 'Each mapped source and selected target part must be unique.').refine(({ boneRules }) => {
+  const targets = (boneRules ?? []).flatMap(({ targetBoneId }) => targetBoneId ? [targetBoneId] : []);
+  return new Set((boneRules ?? []).map(({ sourceBoneId }) => sourceBoneId)).size === (boneRules?.length ?? 0) &&
+    new Set(targets).size === targets.length;
+}, 'Each mapped source and selected target Bone must be unique.');
 
 const CharacterActionsShape = {
   actions: z.array(BakedCharacterActionSchema).max(64).optional(),
@@ -1312,7 +1500,7 @@ const SingleImageCharacterWithTalkingSchema = SingleImageCharacterV28Schema.safe
 const CompositeCharacterWithTalkingSchema = CompositeCharacterV28Schema.safeExtend(ExpressionTalkingShape);
 const AdaptivePartsCharacterV34Schema = AdaptivePartsCharacterV28Schema.safeExtend(ExpressionTalkingShape);
 const CurrentCharacterActionsShape = {
-  actions: z.array(CharacterActionV37Schema).max(64).optional(),
+  actions: z.array(CharacterActionSchema).max(64).optional(),
 };
 const CurrentCharacterFields = { ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);
