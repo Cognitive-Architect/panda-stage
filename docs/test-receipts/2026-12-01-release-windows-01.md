@@ -39,7 +39,7 @@ pnpm dist
 - 桌面快捷方式 `%USERPROFILE%\Desktop\Panda Stage.lnk` 与开始菜单 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Panda Stage.lnk` 均创建，目标为安装目录内 `Panda Stage.exe`，工作目录与图标指向同一安装。
 - 卸载注册项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\45994d4a-8c00-594d-8c74-500b96977154` 写入 `DisplayName=Panda Stage 0.1.0`、`DisplayVersion=0.1.0`、`Publisher=Panda Stage Contributors`、`DisplayIcon`、`QuietUninstallString` 与仓库 URL 元信息。
 - 通过桌面快捷方式（Explorer 启动）实际拉起应用并出现 `Panda Stage` 窗口；安装态进程可正常响应。
-- 安装器为未签名文件：本机未出现阻断，但公开分发前须解决代码签名；SmartScreen/企业策略行为未在干净机器单独登记。
+- 安装器为未签名文件：直接执行与安装未出现 SmartScreen 阻断；从受 DSH 沙箱 ACL 保护的 worktree `release\` 内以 ShellExecute 方式启动曾失败一次（随后从普通路径正常完成安装），公开分发前仍须解决代码签名；SmartScreen/企业策略行为未在干净机器单独登记。
 
 ## 安装态 GUI 与安全合同
 
