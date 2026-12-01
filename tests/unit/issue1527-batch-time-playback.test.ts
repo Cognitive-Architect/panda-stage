@@ -40,13 +40,14 @@ function fixture() {
   return result;
 }
 
-function render(status: 'idle' | 'preparing' | 'playing') {
+function render(status: 'idle' | 'preparing' | 'playing', panelVisible = true) {
   act(() => root!.render(createElement(PendingDialoguePlacementProvider, null,
     createElement(TimelineDock as ComponentType<TimelineDockProps>,
-      { playbackStatus: status, presentation: 'desktop' }))));
+      { playbackStatus: status, presentation: 'desktop', panelVisible }))));
 }
 
 function mount() {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1000);
   editorProjectStore.open('D:\\PandaStage-Acceptance\\issue1527', fixture());
   shotStore.select(IDS.shot);
   dialogueSelectionStore.select(dialogueId);
@@ -87,6 +88,18 @@ function rootTimes() {
   return layerCompositeKeyTimes(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.layerAsset)!);
 }
 
+function marker(time: number) {
+  return container.querySelector<HTMLButtonElement>(`[data-testid="layer-motion-lane"] button[data-time-ms="${time}"]`)!;
+}
+
+function pointer(target: HTMLElement, type: string, clientX: number) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  for (const [name, value] of Object.entries({ pointerType: 'mouse', pointerId: 9, button: 0, clientX })) {
+    Object.defineProperty(event, name, { value });
+  }
+  act(() => target.dispatchEvent(event));
+}
+
 afterEach(() => {
   if (root) act(() => root!.unmount());
   root = undefined;
@@ -96,6 +109,144 @@ afterEach(() => {
 });
 
 describe('issue #1527 real TimelineDock batch playback protection', () => {
+  it.each(['fold', 'hidden', 'preparing', 'playing'] as const)('issue1543 preserves suspended dialogue/root draft and Escape focus: %s', (kind) => {
+    mount();
+    selectKeys([500, 1500]);
+    click('timeline-batch-time-toggle');
+    act(() => container.querySelector<HTMLInputElement>('[data-testid="batch-time-dialogue-list"] input')!.click());
+    const panel = element('batch-time-edit-panel');
+    act(() => [...container.querySelectorAll('button')].find(button => button.textContent === '+0.1s')!.click());
+    const draft = element<HTMLInputElement>('batch-time-delta-input').value;
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    if (kind === 'fold') act(() => timelineUiStore.setExpanded(false));
+    else render(kind === 'hidden' ? 'idle' : kind, kind !== 'hidden');
+    const outside = document.createElement('input');
+    document.body.append(outside);
+    outside.focus();
+    act(() => {
+      dialogueSelectionStore.clear();
+      selectionStore.select(IDS.layerChar);
+    });
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    act(() => outside.dispatchEvent(escape));
+    expect(escape.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(outside);
+    if (kind === 'fold') act(() => timelineUiStore.setExpanded(true));
+    else render('idle');
+    expect(element('batch-time-edit-panel')).toBe(panel);
+    expect(element<HTMLInputElement>('batch-time-delta-input').value).toBe(draft);
+    expect(container.querySelectorAll('[data-testid="batch-time-dialogue-list"] input:checked')).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="batch-time-action-list"] input:checked')).toHaveLength(2);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+    click('batch-time-apply');
+    // Cross-type movement snaps the common 600ms delta to 14 frames (583ms).
+    expect(rootTimes()).toEqual([0, 1000, 1083, 2083]);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.startMs).toBe(1083);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history.undoCount + 1);
+    outside.remove();
+  });
+
+  it('issue1543 retains the parked Spacer insertion point and invalidates consent when its plan changes', () => {
+    mount();
+    act(() => timelineUiStore.seek(750, 3000));
+    click('timeline-batch-time-toggle');
+    click('batch-time-mode-insert-gap');
+    render('playing');
+    act(() => timelineUiStore.seek(2000, 3000));
+    render('idle');
+    const before = editorProjectStore.getSnapshot();
+    click('batch-time-apply');
+    expect(rootTimes()).toEqual([0, 500, 1500, 2000]);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before!.revision + 1);
+    act(() => editorProjectStore.undo());
+    act(() => timelineUiStore.seek(0, 3000));
+    click('timeline-batch-time-toggle');
+    click('batch-time-mode-insert-gap');
+    for (let i = 0; i < 2; i++) act(() => element('batch-time-gap-duration-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', shiftKey: true, bubbles: true })));
+    const consent = () => container.querySelector<HTMLInputElement>('[data-testid="batch-time-gap-extension"] input')!;
+    act(() => consent().click());
+    expect(element('batch-time-apply').disabled).toBe(false);
+    act(() => timelineUiStore.seek(1000, 3000));
+    expect(consent().checked).toBe(false);
+    expect(element('batch-time-apply').disabled).toBe(true);
+  });
+
+  it.each(['edit', 'undo-redo', 'fold', 'hidden', 'playback', 'target'] as const)('issue1543 cancels root preview and late pointerup/click after %s', (kind) => {
+    mount();
+    selectKeys([500, 1500]);
+    if (kind === 'undo-redo') act(() => editorProjectStore.updateProject({ ...editorProjectStore.getSnapshot()!.project, name: 'undo fixture' }));
+    const key = marker(500);
+    const scale = parseFloat(key.style.left) / 500;
+    pointer(key, 'pointerdown', 0);
+    pointer(key, 'pointermove', scale * 125);
+    expect(key.dataset.dragging).toBe('true');
+    if (kind === 'edit') act(() => editorProjectStore.updateProject({ ...editorProjectStore.getSnapshot()!.project, name: 'external' }));
+    if (kind === 'undo-redo') { act(() => editorProjectStore.undo()); act(() => editorProjectStore.redo()); }
+    if (kind === 'fold') { act(() => timelineUiStore.setExpanded(false)); act(() => timelineUiStore.setExpanded(true)); }
+    if (kind === 'hidden') { render('idle', false); render('idle'); }
+    if (kind === 'playback') { render('preparing'); render('playing'); render('idle'); }
+    if (kind === 'target') { act(() => selectionStore.select(IDS.layerChar)); act(() => selectionStore.select(IDS.layerAsset)); }
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    const selected = selectionStore.getSelectedRootKeyTimes();
+    expect(marker(500).dataset.dragging).toBe('false');
+    pointer(key, 'pointerup', scale * 125);
+    act(() => key.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })));
+    expect(rootTimes()).toEqual([0, 500, 1000, 1500]);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+    expect(selectionStore.getSelectedRootKeyTimes()).toEqual(selected);
+  });
+
+  it.each([[500], [500, 1500]])('issue1543 preserves valid root drag %j as one transaction and net-zero/cancel as zero', (...times) => {
+    mount();
+    selectKeys(times);
+    const before = editorProjectStore.getSnapshot()!;
+    const key = marker(500);
+    const scale = parseFloat(key.style.left) / 500;
+    pointer(key, 'pointerdown', 0);
+    pointer(key, 'pointermove', scale * 125);
+    pointer(key, 'pointerup', scale * 125);
+    expect(rootTimes()).toEqual([0, ...[500, 1000, 1500].map(time => times.includes(time) ? time + 125 : time)].sort((a, b) => a - b));
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const after = editorProjectStore.getSnapshot();
+    const moved = marker(625);
+    for (const cancel of ['pointerup', 'pointercancel']) {
+      pointer(moved, 'pointerdown', 0);
+      pointer(moved, 'pointermove', scale * 50);
+      pointer(moved, 'pointermove', 0);
+      pointer(moved, cancel, 0);
+      expect(editorProjectStore.getSnapshot()).toBe(after);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    }
+  });
+
+  it.each(['root', 'other', 'ambiguous'] as const)('issue1543 collapsed summary resolves %s identity without retaining A', (kind) => {
+    mount();
+    if (kind !== 'root') act(() => {
+      const current = editorProjectStore.getSnapshot()!;
+      editorProjectStore.updateProject(ProjectSchema.parse({ ...current.project, shots: current.project.shots.map(shot => ({ ...shot,
+        timelineEvents: [{ id: '90000000-0000-4000-8000-000000001543', type: 'visibility', layerId: IDS.layerAsset,
+          startMs: kind === 'other' ? 750 : 1000, endMs: kind === 'other' ? 750 : 1000, visible: false }],
+      })) }));
+    });
+    selectKeys([500]);
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    act(() => container.querySelector<HTMLButtonElement>(`[data-layer-id="${IDS.layerAsset}"] .timeline-layer-disclosure`)!.click());
+    const time = kind === 'other' ? 750 : 1000;
+    const scale = Number(element('timeline-ruler-scroll').dataset.pixelsPerMs);
+    act(() => [...container.querySelectorAll<HTMLButtonElement>(`[data-layer-id="${IDS.layerAsset}"] .timeline-layer-key`)]
+      .find(button => Math.abs(parseFloat(button.style.left) - time * scale) < 0.01)!.click());
+    expect(selectionStore.getSelectedRootKeyTimes()).toEqual(kind === 'root' ? [1000] : []);
+    click('timeline-batch-time-toggle');
+    expect(container.querySelectorAll('[data-testid="batch-time-action-list"] input:checked')).toHaveLength(kind === 'root' ? 1 : 0);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+  });
   it('issue1542 does not advertise locked keys as shiftable in duration mode', () => {
     mount();
     act(() => {

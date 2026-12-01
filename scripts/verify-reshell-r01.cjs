@@ -601,7 +601,7 @@ async function run() {
   const panels = await js(() => [...document.querySelectorAll('.dv-tab')].map(el => el.textContent.trim()));
   console.log('panels:', JSON.stringify(panels));
 
-  if (phase === 'sync06-time') {
+  if (phase === 'sync06-time' || phase === 'sync06-fix') {
     const domain = require(path.join(root, 'dist-electron/domain/index.js'));
     const id = name => '[data-testid="' + name + '"]';
     const key = time => id('layer-motion-lane') + ' button[data-time-ms="' + time + '"]';
@@ -630,6 +630,51 @@ async function run() {
     const original = await state();
     const initialLayers = await layers();
     await click('[data-testid="timeline-layer-track"][data-layer-id="' + sync06RootId + '"] .timeline-layer-name');
+    if (phase === 'sync06-fix') {
+      await click(key(500));
+      await click('[data-layer-id="' + sync06RootId + '"] .timeline-layer-disclosure');
+      await click('[data-layer-id="' + sync06RootId + '"] .timeline-layer-key[title="00:01.000"]');
+      assert.deepEqual(await js(() => [...document.querySelectorAll('[data-testid="layer-motion-lane"] button[data-selected="true"]')]
+        .map(button => Number(button.dataset.timeMs))), [1000], 'collapsed root B replaces A');
+      await click(id('timeline-batch-time-toggle'));
+      assert.equal(await js(() => document.querySelectorAll('[data-testid="batch-time-action-list"] input:checked').length), 1);
+      await write(id('batch-time-delta-input'), 0.25);
+      await click('[aria-label="折叠时间轴"]');
+      // Exercise the real external selection handler while its retained Dock is
+      // hidden; no renderer store injection or formal write is involved.
+      await js(layerId => document.querySelector('[data-layer-id="' + layerId + '"] .timeline-layer-name').click(), pandaLayerId);
+      await pressKey('Escape');
+      await click('[aria-label="展开时间轴"]');
+      assert.equal(await js(() => document.querySelector('[data-testid="batch-time-delta-input"]').value), '0.25');
+      assert.equal(await js(() => document.querySelectorAll('[data-testid="batch-time-action-list"] input:checked').length), 1);
+      assert.deepEqual(await state(), original, 'summary/fold/external selection/Escape are read-only');
+      await apply();
+      assert.deepEqual(await rootTimes(), [0, 500, 1250, 1500, 2000], 'resumed draft keeps its precise root identity');
+      await click('[aria-label="撤销"]');
+      await click('[data-layer-id="' + sync06RootId + '"] .timeline-layer-name');
+      await click(key(500));
+      const origin = await pointInside(key(500));
+      const scale = await js(() => Number(document.querySelector('[data-testid="timeline-ruler-scroll"]').dataset.pixelsPerMs));
+      let afterExternal;
+      await drag(origin.x, origin.y, origin.x + scale * 125, origin.y, async () => {
+        assert.equal(await js(() => document.querySelector('[data-testid="layer-motion-lane"] button[data-time-ms="500"]').dataset.dragging), 'true');
+        await js(() => document.querySelector('[aria-label="重做"]').click());
+        await js(() => document.querySelector('[aria-label="撤销"]').click());
+        afterExternal = await state();
+        assert.equal(await js(() => document.querySelector('[data-testid="layer-motion-lane"] button[data-time-ms="500"]').dataset.dragging), 'false');
+      });
+      assert.deepEqual(await state(), afterExternal, 'Undo/Redo during drag cancels late native pointerup/click');
+      assert.deepEqual(await rootTimes(), [0, 500, 1000, 1500, 2000]);
+      const fresh = await pointInside(key(500));
+      await drag(fresh.x, fresh.y, fresh.x + scale * 125, fresh.y);
+      assert.deepEqual(await rootTimes(), [0, 625, 1000, 1500, 2000]);
+      const afterFresh = await state();
+      assert.equal(Number(afterFresh.revision), Number(afterExternal.revision) + 1);
+      assert.equal(Number(afterFresh.undo), Number(afterExternal.undo) + 1);
+      await screenshot('sync06-fix.png');
+      console.log('SYNC-06 FIX: real collapsed B selection, retained suspended draft/Escape, Undo/Redo stale gesture and fresh native drag passed');
+      return;
+    }
     await click(key(1000));
     await click(id('timeline-batch-time-toggle'));
     assert.equal(await js(() => document.querySelectorAll('[data-testid="batch-time-action-list"] input:checked').length), 1);

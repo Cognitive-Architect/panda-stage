@@ -28,6 +28,23 @@ function layerKeyTimes(layer: Layer, shot: Shot): number[] {
   return [...timeKeys].sort((a, b) => a - b);
 }
 
+function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean {
+  if (!layerCompositeKeyTimes(layer).includes(timeMs)) return false;
+  const otherTimes = new Set<number>();
+  for (const track of layer.animationClip?.tracks ?? []) {
+    // Clip v2 layer-target tracks are the root identity itself, not a second
+    // source merely because the same key also occurs in the summary union.
+    if (layer.animationClip?.version === 2 && track.target.kind === 'layer' && track.target.layerId === layer.id) continue;
+    for (const key of track.keys) otherTimes.add(key.timeMs);
+  }
+  for (const key of layer.parentKeys ?? []) otherTimes.add(key.timeMs);
+  for (const key of layer.depthKeys ?? []) otherTimes.add(key.timeMs);
+  for (const event of shot.timelineEvents) {
+    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action') otherTimes.add(event.startMs);
+  }
+  return !otherTimes.has(timeMs);
+}
+
 export function TimelineLayerTracks({ shot, snapshot, selectedLayerId, currentTimeMs, pixelsPerMs, trackWidth,
   disabled, activeTracks, openInspector, openCurve }: {
   shot: Shot;
@@ -128,7 +145,14 @@ export function TimelineLayerTracks({ shot, snapshot, selectedLayerId, currentTi
               data-current={currentTimeMs === time} style={{ left: timeToPx(time, pixelsPerMs) }} disabled={disabled}
               aria-label={layer.name + '关键帧 ' + formatTimecode(time)} title={formatTimecode(time)}
               onPointerDown={event => event.stopPropagation()}
-              onClick={() => { pick(); setOpen(true); timelineUiStore.seek(time, shot.durationMs); }}><i /></button>)}
+              onClick={() => {
+                if (!isCurrent() || disabled) return;
+                pick();
+                setOpen(true);
+                if (isUnambiguousRootKey(layer, shot, time)) selectionStore.selectRootKeys([time]);
+                else selectionStore.selectRootKeys([]);
+                timelineUiStore.seek(time, shot.durationMs);
+              }}><i /></button>)}
             {actions.length > 0 && <CharacterActionLane layer={layer} shot={shot} snapshot={snapshot} events={actions}
               selectedActionId={selectedActionId} pixelsPerMs={pixelsPerMs} disabled={disabled}
               selectLayer={() => { selectLayer(layer); setOpen(true); }} openInspector={openInspector} />}

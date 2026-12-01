@@ -239,6 +239,25 @@ export function BatchTimeEditPanel({
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueIds,
   );
+  const dialogueSelectionAtSuspend = useRef<readonly string[] | null>(null);
+  const wasSuspended = useRef(suspended);
+  if (!suspended && !wasSuspended.current) dialogueSelectionAtSuspend.current = selectedDialogueIds;
+  else if (dialogueSelectionAtSuspend.current === null) {
+    dialogueSelectionAtSuspend.current = selectedDialogueIds;
+  }
+  const effectiveSelectedDialogueIds = (suspended || wasSuspended.current)
+    ? dialogueSelectionAtSuspend.current ?? selectedDialogueIds
+    : selectedDialogueIds;
+  useEffect(() => {
+    if (wasSuspended.current && !suspended && dialogueSelectionAtSuspend.current) {
+      const current = dialogueSelectionStore.getSelectedDialogueIds();
+      const frozen = dialogueSelectionAtSuspend.current;
+      if (current.length !== frozen.length || current.some((id, index) => id !== frozen[index])) {
+        dialogueSelectionStore.setSelection(frozen);
+      }
+    }
+    wasSuspended.current = suspended;
+  }, [selectedDialogueIds, suspended]);
   const [selectedActionIds, setSelectedActionIds] = useState<readonly string[]>(() => {
     const layerId = selectionStore.getSelectedLayerId();
     const eventId = selectionStore.getSelectedCharacterActionId();
@@ -270,7 +289,16 @@ export function BatchTimeEditPanel({
   const [confirmedGapExtensionToMs, setConfirmedGapExtensionToMs] = useState<
     number | null
   >(null);
+  const confirmedGapPlan = useRef<string | null>(null);
   const timelineUi = useTimelineUi();
+  const [gapAtMs, setGapAtMs] = useState(timelineUi.currentTimeMs);
+  const gapWasSuspended = useRef(suspended);
+  useEffect(() => {
+    // Playback/other workspaces may seek while this draft is parked. Only a
+    // subsequent active seek changes its insertion point and invalidates consent.
+    if (!suspended && !gapWasSuspended.current) setGapAtMs(timelineUi.currentTimeMs);
+    gapWasSuspended.current = suspended;
+  }, [suspended, timelineUi.currentTimeMs]);
   const editableLayers = useMemo(
     () => shot.layers.filter((layer) => layer.id !== shot.backgroundLayerId),
     [shot.backgroundLayerId, shot.layers],
@@ -292,8 +320,8 @@ export function BatchTimeEditPanel({
     [timedDialogues],
   );
   const activeDialogueIds = useMemo(
-    () => selectedDialogueIds.filter((id) => timedDialogueIdSet.has(id)),
-    [selectedDialogueIds, timedDialogueIdSet],
+    () => effectiveSelectedDialogueIds.filter((id) => timedDialogueIdSet.has(id)),
+    [effectiveSelectedDialogueIds, timedDialogueIdSet],
   );
 
   const actionCandidates = useMemo(() => listActionCandidates(shot), [shot]);
@@ -314,14 +342,14 @@ export function BatchTimeEditPanel({
   // Escape closes cleanly without touching Project.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !suspended) {
         event.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
+  }, [onClose, suspended]);
 
   const selectedEventIds = useMemo(
     () =>
@@ -404,7 +432,7 @@ export function BatchTimeEditPanel({
   /** Shared clip between a dialogue that moves and one that stays put. */
   const hasSharedClipAcrossInsertPoint = useMemo(() => {
     if (mode !== 'insert-gap') return false;
-    const atMs = timelineUi.currentTimeMs;
+    const atMs = gapAtMs;
     const moving = new Set(
       shot.dialogues
         .filter((dialogue) => dialogue.startMs >= atMs && dialogue.endMs > dialogue.startMs)
@@ -422,7 +450,7 @@ export function BatchTimeEditPanel({
         dialogue.audioClipId &&
         movingClipIds.has(dialogue.audioClipId),
     );
-  }, [mode, shot.dialogues, timelineUi.currentTimeMs]);
+  }, [mode, shot.dialogues, gapAtMs]);
 
   const parsedDeltaMs = parseSecondsToMs(deltaInput);
   const parsedDurationMs = parseSecondsToMs(durationInput);
@@ -442,7 +470,7 @@ export function BatchTimeEditPanel({
           ok: true,
           mode: 'insert-gap',
           plan: timelineBatchStore.planInsertGap({
-            atMs: timelineUi.currentTimeMs,
+            atMs: gapAtMs,
             durationMs: parsedGapDurationMs,
             layerIds: gapLayerIds,
             sharedClipPolicy,
@@ -589,7 +617,7 @@ export function BatchTimeEditPanel({
     parsedDurationMs,
     parsedGapDurationMs,
     gapLayerIds,
-    timelineUi.currentTimeMs,
+    gapAtMs,
     sharedClipPolicy,
   ]);
 
@@ -609,15 +637,16 @@ export function BatchTimeEditPanel({
       : null;
   const gapExtensionConfirmed =
     previewGapExtensionToMs === null ||
-    confirmedGapExtensionToMs === previewGapExtensionToMs;
+    (confirmedGapExtensionToMs === previewGapExtensionToMs &&
+      preview?.ok && preview.mode === 'insert-gap' && confirmedGapPlan.current === JSON.stringify(preview.plan));
   useEffect(() => {
     if (
       confirmedGapExtensionToMs !== null &&
-      confirmedGapExtensionToMs !== previewGapExtensionToMs
+      !gapExtensionConfirmed
     ) {
       setConfirmedGapExtensionToMs(null);
     }
-  }, [confirmedGapExtensionToMs, previewGapExtensionToMs]);
+  }, [confirmedGapExtensionToMs, gapExtensionConfirmed]);
   const canApply =
     !suspended &&
     draftCurrent &&
@@ -635,7 +664,7 @@ export function BatchTimeEditPanel({
     try {
       if (preview.mode === 'insert-gap') {
         timelineBatchStore.applyInsertGap({
-          atMs: timelineUi.currentTimeMs,
+          atMs: gapAtMs,
           durationMs: preview.plan.durationMs,
           layerIds: gapLayerIds,
           sharedClipPolicy,
@@ -852,7 +881,7 @@ export function BatchTimeEditPanel({
             />
           </div>
           <span className="batch-time-note">
-            {`从 ${formatSeconds(timelineUi.currentTimeMs)} 起插入空白`}
+            {`从 ${formatSeconds(gapAtMs)} 起插入空白`}
           </span>
         </div>
       )}
@@ -935,7 +964,7 @@ export function BatchTimeEditPanel({
       {mode === 'insert-gap' ? (
         <div className="batch-time-group" data-testid="batch-time-gap-layers">
           <div className="batch-time-group-title">参与图层</div>
-          {shot.dialogues.some(dialogue => dialogue.startMs >= timelineUi.currentTimeMs && dialogue.endMs > dialogue.startMs) ?
+          {shot.dialogues.some(dialogue => dialogue.startMs >= gapAtMs && dialogue.endMs > dialogue.startMs) ?
             <div className="batch-time-note">后续对白与绑定配音也将后移</div> : null}
           <div className="batch-time-gap-layers">
             {editableLayers.map((layer) => {
@@ -1157,17 +1186,15 @@ export function BatchTimeEditPanel({
                   >
                     <input
                       type="checkbox"
-                      checked={
-                        confirmedGapExtensionToMs ===
-                        preview.plan.extensionToMs
-                      }
-                      onChange={(event) =>
+                      checked={gapExtensionConfirmed}
+                      onChange={(event) => {
+                        confirmedGapPlan.current = event.target.checked ? JSON.stringify(preview.plan) : null;
                         setConfirmedGapExtensionToMs(
                           event.target.checked
                             ? preview.plan.extensionToMs
                             : null,
-                        )
-                      }
+                        );
+                      }}
                     />
                     <span>
                       {`镜头需延长至 ${formatSeconds(preview.plan.extensionToMs)} 才能插入`}

@@ -130,6 +130,10 @@ interface KeyDragSession {
   anchorPreviewTimeMs: number;
   previewTimesByOrigin: Map<number, number>;
   moved: boolean;
+  /** Formal context captured at pointer-down; a later render cannot re-claim it. */
+  snapshot: EditorProjectSnapshot | null;
+  instanceId: number | null;
+  isContextCurrent: () => boolean;
   /** #1506 F7: exact source-frame delta for projected source-key rows. */
   sourceDeltaFrames?: number;
   sourceAnchorFrameTimeMs?: number;
@@ -200,6 +204,8 @@ export interface MotionKeyTrackStripProps {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   /** #1506 F7: source-aware drag math when markers are Shot projections. */
   dragStrategy?: MotionKeyDragStrategy;
@@ -264,6 +270,8 @@ function prepareKeyDragSession(input: {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   dragStrategy?: MotionKeyDragStrategy;
 }):
@@ -294,9 +302,12 @@ function prepareKeyDragSession(input: {
     anchorTimeMs: input.anchorTimeMs,
     unselectedTimesMs,
   }) ?? undefined;
+  const snapshot = editorProjectStore.getSnapshot();
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  const isContextCurrent = () => input.isContextCurrent(dragGroup, sourceIdentity, snapshot, instanceId);
   if (
     !dragGroup.every((timeMs) => input.allTimesMs.includes(timeMs)) ||
-    !input.isContextCurrent(dragGroup, sourceIdentity)
+    !isContextCurrent()
   ) {
     return { kind: 'stale' };
   }
@@ -315,6 +326,9 @@ function prepareKeyDragSession(input: {
         dragGroup.map((candidate) => [candidate, candidate]),
       ),
       moved: false,
+      snapshot,
+      instanceId,
+      isContextCurrent,
       ...(sourceIdentity ? { sourceIdentity } : {}),
     },
   };
@@ -384,6 +398,8 @@ interface MotionKeyMarkerProps {
   isContextCurrent: (
     requiredTimesMs: readonly number[],
     sourceIdentity?: MotionKeyDragSourceIdentity,
+    snapshot?: EditorProjectSnapshot | null,
+    instanceId?: number | null,
   ) => boolean;
   dragStrategy?: MotionKeyDragStrategy;
   onPointerDownKeyArea?: () => void;
@@ -458,7 +474,7 @@ function MotionKeyMarker({
 
   useEffect(() => {
     const drag = dragRef.current;
-    if (!editable || (drag && !isContextCurrent(drag.fromTimesMs, drag.sourceIdentity))) {
+    if (!editable || (drag && !drag.isContextCurrent())) {
       cancelDrag(drag ? 'stale-context' : 'user');
     }
   }, [allTimesMs, editable, isContextCurrent, rowId]);
@@ -508,6 +524,10 @@ function MotionKeyMarker({
     }
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (!drag.isContextCurrent()) {
+      cancelDrag('stale-context');
+      return;
+    }
     const nextPreview = stepKeyDragSession(
       drag,
       event.clientX,
@@ -561,7 +581,7 @@ function MotionKeyMarker({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     onDragPreview(null);
-    if (!drag.moved) return;
+    if (!drag.moved && drag.isContextCurrent()) return;
     suppressClickRef.current = true;
     window.setTimeout(() => {
       suppressClickRef.current = false;
@@ -874,7 +894,7 @@ export function MotionKeyTrackStrip({
   }, [rowId]);
 
   const commitDrag = (drag: KeyDragSession): void => {
-    if (!isContextCurrent(drag.fromTimesMs, drag.sourceIdentity)) {
+    if (!drag.isContextCurrent() || !isContextCurrent(drag.fromTimesMs, drag.sourceIdentity, drag.snapshot, drag.instanceId)) {
       onError(staleErrorMessage);
       return;
     }
@@ -908,6 +928,15 @@ export function MotionKeyTrackStrip({
         : undefined,
     );
   };
+
+  useEffect(() => {
+    const session = touchKeySessionRef.current;
+    if (session?.kind === 'drag' && (!editable || !session.drag.isContextCurrent())) {
+      touchKeySessionRef.current = null;
+      suppressTouchClickRef.current = true;
+      onDragPreview(null);
+    }
+  }, [editable, isContextCurrent, onDragPreview, rowId]);
 
   const spanStart = timesMs.length >= 2 ? timesMs[0]! : null;
   const spanEnd = timesMs.length >= 2 ? timesMs[timesMs.length - 1]! : null;
@@ -999,7 +1028,8 @@ export function MotionKeyTrackStrip({
           }
           return;
         }
-        if (!editable || !isContextCurrent(session.drag.fromTimesMs, session.drag.sourceIdentity)) {
+        if (!editable || !session.drag.isContextCurrent() || !isContextCurrent(session.drag.fromTimesMs, session.drag.sourceIdentity,
+          session.drag.snapshot, session.drag.instanceId)) {
           touchKeySessionRef.current = null;
           onDragPreview(null);
           return;
@@ -1045,6 +1075,7 @@ export function MotionKeyTrackStrip({
           return;
         }
         onDragPreview(null);
+        if (!session.drag.isContextCurrent()) return;
         if (!session.drag.moved) {
           onActivateKey(session.ownerTimeMs, false);
           return;
@@ -1229,13 +1260,18 @@ export function MotionKeyLaneControl({
   const selectedEasing =
     singleSelectedKeyTime !== null ? readEasing(singleSelectedKeyTime) : null;
 
-  const isContextCurrent = (requiredTimesMs: readonly number[]): boolean =>
+  const isContextCurrent = (
+    requiredTimesMs: readonly number[],
+    _sourceIdentity?: MotionKeyDragSourceIdentity,
+    expectedSnapshot: EditorProjectSnapshot | null = snapshot,
+    expectedInstanceId: number | null = instanceId,
+  ): boolean =>
     canEditKeys && liveAuthoringContext.current === authoringContext &&
     shotStore.getCurrentShotId() === shot.id &&
     selectionStore.getSelectedLayerId() === layer.id &&
     requiredTimesMs.every((timeMs) => timesMs.includes(timeMs)) &&
-    instanceId === editorProjectStore.getProjectInstanceId() &&
-    snapshot === editorProjectStore.getSnapshot();
+    expectedInstanceId === editorProjectStore.getProjectInstanceId() &&
+    expectedSnapshot === editorProjectStore.getSnapshot();
 
   const activateKey = (timeMs: number, shiftKey = false): void => {
     setError(null);
