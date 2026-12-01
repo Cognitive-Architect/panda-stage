@@ -3,7 +3,7 @@
 ## 结论
 
 - 结果：**技术候选 PASS（私用安装候选，非公开发行，非 OWNER UAT）**。在 Windows 11 x64 本机生成可安装的 NSIS x64 安装包，完成交互式安装向导、真实安装、安装态 GUI、自动化编辑、保存重开、正式 MP4 导出、同版覆盖安装与卸载验收。
-- 覆盖范围：A（全部）、B（全部）、C（部分：自动化、持久化、FLA 解析/静态快照、正式导出）、D（技术回执与边界）。C 的完整创作链（装配/骨骼/动作/对白配音/口型/相机曲线/窄桌面/异常恢复）与 Owner UAT 仍待 #1514，见第 12 节。
+- 覆盖范围：A（全部）、B（全部）、C（部分：自动化、持久化、FLA 解析/静态快照、正式导出）、D（技术回执与边界）。C 的完整创作链（装配/骨骼/动作/对白配音/口型/相机曲线/窄桌面/异常恢复）与 Owner UAT 仍待 #1514，见「未覆盖边界与发现」与「#1514 交接」。
 - 判定时间：2026-12-01（Asia/Shanghai）
 - 施工分支：`release/windows-01`
 - 源码基线：`f8a13f86`（origin/main，2026-12-01）
@@ -36,7 +36,7 @@ pnpm dist
 ## 实际安装验证
 
 - 安装方式（自动化）：静默 NSIS 安装，目标为代表性的中文+空格路径 `D:\PandaStage-Acceptance\release-01\安装 目录\Panda Stage`；退出码 0，约 14 秒完成。
-- 安装方式（交互式，用户真实路径）：双击 `release\...` 交付副本启动 NSIS 向导 → “安装选项：仅为我安装” → 下一步 → “选定安装位置”页通过 UI 输入中文+空格目标路径 → “安装(I)” → “正在安装”进度 → 完成页“Panda Stage 已安装在你的系统” → 完成；安装完成后应用实际启动（起始页截图 `evidence\installed-06-wizard-launch.png`），随后正常关闭。桌面/开始菜单快捷方式、HKCU 卸载项与安装路径均指向该自定义目录。
+- 安装方式（交互式，用户真实路径）：启动交付副本安装器进入 NSIS 向导 → “安装选项：仅为我安装” → 下一步 → “选定安装位置”页通过 UI 输入中文+空格目标路径 → “安装(I)” → “正在安装”进度 → 完成页“Panda Stage 已安装在你的系统” → 完成；安装完成后应用实际启动（起始页截图 `evidence\installed-06-wizard-launch.png`），随后正常关闭。桌面/开始菜单快捷方式、HKCU 卸载项与安装路径均指向该自定义目录。
 - 安装结果：11 个顶层程序文件与 `Uninstall Panda Stage.exe` 齐全；`resources/media/ffmpeg.exe`（64,458,752 B）、`resources/media/ffprobe.exe`（80,995,328 B）、`resources/probe/preview-tone.wav`、`resources/automation/panda-live.cjs`、`resources/licenses/*` 均随包安装。
 - 桌面快捷方式 `%USERPROFILE%\Desktop\Panda Stage.lnk` 与开始菜单 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Panda Stage.lnk` 均创建，目标为安装目录内 `Panda Stage.exe`，工作目录与图标指向同一安装。
 - 卸载注册项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\45994d4a-8c00-594d-8c74-500b96977154` 写入 `DisplayName=Panda Stage 0.1.0`、`DisplayVersion=0.1.0`、`Publisher=Panda Stage Contributors`、`DisplayIcon`、`QuietUninstallString` 与仓库 URL 元信息。
@@ -49,10 +49,10 @@ pnpm dist
 
 - 主窗口从 `...\resources\app.asar\dist\renderer\index.html` 加载；启动日志显示 `Hidden window ready`，hidden renderer 从 asar 内 `hidden.html` 加载。运行环境 PATH 仅保留 `System32`、`WindowsPowerShell\v1.0`、`Wbem`，移除了 `PANDA_STAGE_*` 媒体路径与 `ELECTRON_RUN_AS_NODE`，未依赖全局 Node.js/pnpm/FFmpeg。
 - Renderer 合同：`window.pandaStage` 存在且暴露 `desktopAutomation/app/project/assets/recentProjects/autosave/nativeClose/recovery/export/exportPreparation/fla/projectResourceImport`；`typeof window.require === 'undefined'`、`typeof window.process === 'undefined'`，与 `contextIsolation: true`、`nodeIntegration: false`、`sandbox: true` 一致。
-- 打开隔离的真实工程副本（`demo-project` 夹具复制并补齐资源 SHA-256）后，六面板工作台、画布（熊猫角色 + 竹子背景）、时间轴与对白字幕正常显示，无“背景预览不可用/缩略图缺失”。
+- 打开隔离工程副本（`demo-project` 夹具复制并补齐资源 SHA-256）后，六面板工作台、画布（熊猫角色 + 竹子背景）、时间轴与对白字幕正常显示，无“背景预览不可用/缩略图缺失”。
 - FLA parser：通过正式 preload 合同 `window.pandaStage.fla.chooseAndInspect()` 选择 `tests/fixtures/fla-object-motion/R06-CHARACTER.fla`，返回 `ok: true` 并生成 inspection session，说明打包环境内 `fla-parser.html` 与 `fla-parser` preload 正常加载并完成真实解析。
 - FLA static snapshot：对同一 session 调用正式 `fla.staticSnapshotCatalog`，返回 `ok: true` 与 scene 渲染目标目录，说明打包环境内 `fla-static-snapshot.html` 与对应 preload 正常加载。
-- 证据截图：`D:\PandaStage-Acceptance\release-01\evidence\installed-01-launcher.png`、`installed-02b-editor-assets.png`、`installed-04-export-complete.png`、`installed-05-shortcut-launch.png`。
+- 证据截图：`D:\PandaStage-Acceptance\release-01\evidence\installed-01-launcher.png`、`installed-02b-editor-assets.png`、`installed-04-export-complete.png`、`installed-05-shortcut-launch.png`、`installed-06-wizard-launch.png`。
 
 ## 自动化、保存与恢复
 
