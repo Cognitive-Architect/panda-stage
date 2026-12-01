@@ -2,7 +2,8 @@
 
 ## 结论
 
-- 结果：**技术候选 PASS（私用安装候选，非公开发行，非 OWNER UAT）**。在 Windows 11 x64 本机生成可安装的 NSIS x64 安装包，完成真实安装、安装态 GUI、自动化编辑、保存重开、正式 MP4 导出、同版覆盖安装与卸载验收。
+- 结果：**技术候选 PASS（私用安装候选，非公开发行，非 OWNER UAT）**。在 Windows 11 x64 本机生成可安装的 NSIS x64 安装包，完成交互式安装向导、真实安装、安装态 GUI、自动化编辑、保存重开、正式 MP4 导出、同版覆盖安装与卸载验收。
+- 覆盖范围：A（全部）、B（全部）、C（部分：自动化、持久化、FLA 解析/静态快照、正式导出）、D（技术回执与边界）。C 的完整创作链（装配/骨骼/动作/对白配音/口型/相机曲线/窄桌面/异常恢复）与 Owner UAT 仍待 #1514，见第 12 节。
 - 判定时间：2026-12-01（Asia/Shanghai）
 - 施工分支：`release/windows-01`
 - 源码基线：`f8a13f86`（origin/main，2026-12-01）
@@ -15,7 +16,7 @@
 ## 配置改动（最小发行支持）
 
 - `electron-builder.yml`：为 `win` 增加 `icon: build/icon.ico`；appId、productName、NSIS x64、ASAR、自选安装目录、桌面/开始菜单快捷方式与媒体 sidecar 全部沿用原配置。
-- `build/icon.ico`：新增应用图标，由既有品牌素材 `public/probe/panda-character.png`（熊猫角色，产品 mascot）按 alpha 边界裁切、透明留白后生成 16/24/32/48/64/128/256 多尺寸 ICO。**品牌稿仍待 Owner 确认**；确认后如有正式图标，仅需替换该文件。
+- `build/icon.ico`：新增应用图标，由既有品牌素材 `public/probe/panda-character.png`（熊猫角色，产品 mascot，同时用于 demo 工程与起始页视觉）按 alpha 边界裁切、透明留白后生成 16/24/32/48/64/128/256 多尺寸 ICO。生成方式（一次性，可复现）：Pillow 打开源图 → `getchannel('A').getbbox()` 裁切 → 按最长边 ×1.16 建透明方图居中 → `resize(256,256, LANCZOS)` 后 `save(..., sizes=[...])`。**品牌稿仍待 Owner 确认**；确认后如有正式图标，仅需替换该文件并重打。
 - `package.json`：补充 `author`（Panda Stage Contributors）、`license`（Apache-2.0，与 `LICENSE` 一致）与 `repository`；产品名称、版本不变。
 - `scripts/build-distribution.cjs`：本地打包参数补充 `--publish never`，避免 electron-builder 依据 tag/环境意外选择发布通道；未新增发布凭据或发布流程。
 - 复用既有 `pnpm dist` → `scripts/build-distribution.cjs` → electron-builder 26.15.3 链，未迁移 Forge、未重建编译链。
@@ -34,7 +35,8 @@ pnpm dist
 
 ## 实际安装验证
 
-- 安装方式：静默 NSIS 安装，目标为代表性的中文+空格路径 `D:\PandaStage-Acceptance\release-01\安装 目录\Panda Stage`；退出码 0，约 14 秒完成。
+- 安装方式（自动化）：静默 NSIS 安装，目标为代表性的中文+空格路径 `D:\PandaStage-Acceptance\release-01\安装 目录\Panda Stage`；退出码 0，约 14 秒完成。
+- 安装方式（交互式，用户真实路径）：双击 `release\...` 交付副本启动 NSIS 向导 → “安装选项：仅为我安装” → 下一步 → “选定安装位置”页通过 UI 输入中文+空格目标路径 → “安装(I)” → “正在安装”进度 → 完成页“Panda Stage 已安装在你的系统” → 完成；安装完成后应用实际启动（起始页截图 `evidence\installed-06-wizard-launch.png`），随后正常关闭。桌面/开始菜单快捷方式、HKCU 卸载项与安装路径均指向该自定义目录。
 - 安装结果：11 个顶层程序文件与 `Uninstall Panda Stage.exe` 齐全；`resources/media/ffmpeg.exe`（64,458,752 B）、`resources/media/ffprobe.exe`（80,995,328 B）、`resources/probe/preview-tone.wav`、`resources/automation/panda-live.cjs`、`resources/licenses/*` 均随包安装。
 - 桌面快捷方式 `%USERPROFILE%\Desktop\Panda Stage.lnk` 与开始菜单 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Panda Stage.lnk` 均创建，目标为安装目录内 `Panda Stage.exe`，工作目录与图标指向同一安装。
 - 卸载注册项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\45994d4a-8c00-594d-8c74-500b96977154` 写入 `DisplayName=Panda Stage 0.1.0`、`DisplayVersion=0.1.0`、`Publisher=Panda Stage Contributors`、`DisplayIcon`、`QuietUninstallString` 与仓库 URL 元信息。
@@ -56,7 +58,8 @@ pnpm dist
 
 - 使用**安装版自带** `resources/automation/panda-live.cjs` 与外部 Node.js（按既有合同）连接安装态应用：`state` 返回 `appVersion=0.1.0`、当前工程与镜头；`dialogue.update` 将台词改为 `RELEASE-01 安装版台词校验`，返回 `changed=true`、`revision=1`、`dirty=true`，界面同步显示且 Undo 计数为 1；`undo` 返回 `revision=2`、`dirty=false`，界面回到原台词且 Undo 计数为 0。
 - 再次应用台词编辑后通过界面保存按钮保存：`data-save-state=saved`。关闭应用（正常窗口关闭，无未保存提示）后重新启动并打开同一工程，`project.json` 与界面均为已保存台词，`revision=0`、`undo=0`、`saved`，证明正式保存与重开链在安装态可用。
-- 开发态与安装态 userData 实测均为 `%APPDATA%\panda-stage`（应用名取自 package.json `name`），本候选未改 userData 路径、未搬运或删除既有目录；自动化会话文件位于同一 userData 目录，与文档合同一致。
+- 默认 userData：开发态与安装态实测均为 `%APPDATA%\panda-stage`（应用名取自 package.json `name`）；本候选未改 userData 路径、未搬运或删除既有目录。
+- 验收隔离：安装态工作流通过 Chromium `--user-data-dir=D:\PandaStage-Acceptance\release-01\profile-verify` 将 userData 重定向到独立目录（自动化会话文件实测写入该目录），未使用 Owner 正式 profile；一次未带该参数的点火只生成本机默认测试 profile，已清理。卸载后该隔离 userData 仍完整保留，见“卸载与用户数据边界”。
 - 布局恢复：本次未实际拖动/改版布局，仅确认工作台在重开后正常重建；Dockview 布局持久化的主动恢复未单独实测，列入未覆盖边界。
 
 ## 正式 MP4 导出（安装态）
@@ -88,7 +91,8 @@ pnpm dist
 | 单元测试 | `pnpm test:unit` | PASS，636 文件 / 5246 测试 |
 | 集成测试 | `pnpm test:integration` | PASS，73 文件 / 312 通过 / 7 skip（319） |
 | 构建+打包 | `pnpm dist` | exit 0，产出 NSIS + win-unpacked |
-| 安装 | `Panda-Stage-0.1.0-Windows-x64.exe /S /D=D:\PandaStage-Acceptance\release-01\安装 目录\Panda Stage` | exit 0 |
+| 安装（静默） | `Panda-Stage-0.1.0-Windows-x64.exe /S /D=D:\PandaStage-Acceptance\release-01\安装 目录\Panda Stage` | exit 0 |
+| 安装（交互向导） | 向导页面：仅为我安装 → 选定安装位置（中文+空格路径）→ 安装 → 完成 | PASS，应用随后启动 |
 | 安装态自动化 | `node <install>\resources\automation\panda-live.cjs --session-file <session> state\|dialogue.update\|undo` | ok |
 | 安装态导出 | 界面导出入口 + 包内 ffprobe | PASS |
 | 覆盖安装 | 同一安装包再次 `/S` | exit 0 |
@@ -96,20 +100,21 @@ pnpm dist
 
 集成测试的 7 个 skip 位于 `adaptive-parts-expression-lifecycle`（1）、`fla-shape-hit-and-transform-lifecycle`（1）、`adaptive-parts-fla-graphic-lifecycle`（1）、`fla-graphic-subtree-parts-lifecycle`（1）与 `fla-b0-structural-probe`（3），条件与影响按 #1514 原合同归集，本票不改写 skip。
 
-单测另修复一处基线遗留：`f8a13f86` 以新 AGENTS.md 2.0 替换旧文件后，`tests/unit/feedback-hygiene.test.ts` 仍断言旧 AGENTS 的英文反馈规则；因该提交走 docs-only CI 路由未触发单测，问题在 main 上潜伏。本票按现行 AGENTS.md §8 中文合同更新断言，不降低覆盖面。
+单测另修复一处基线遗留：`f8a13f86` 以新 AGENTS.md 2.0 替换旧文件后，`tests/unit/feedback-hygiene.test.ts` 仍断言旧 AGENTS 的英文反馈规则；因该提交走 docs-only CI 路由未触发单测，问题在 main 上潜伏。本票按现行 AGENTS.md §8 中文合同更新三条断言（旧英文条款已随 2.0 替换消失），同文件的状态容器/错误路径断言仍在原处保留；该修复属于让 PR 的 Core CI 可执行的基线修补，不涉及产品行为。
 
 ## 未覆盖边界与发现
 
 1. **非 clean machine**：本机存在其他开发进程与既有环境，未在独立 Windows 干净机器执行；未签名的 SmartScreen/企业策略影响未单独实测。
-2. **签名/自动更新/公开发布**：未配置代码签名、自动更新与公开 Release；electron-builder 依据 `repository` 生成 `app-update.yml`/`latest.yml`，但应用未调用 autoUpdater，且打包参数为 `--publish never`，未发生发布。
+2. **签名/自动更新/公开发布**：未配置代码签名、自动更新与公开 Release。`repository` 元信息使 electron-builder 推断出 GitHub publish provider，构建产物内含 `app-update.yml` 并在 `release/` 生成 `latest.yml`；应用未调用 `autoUpdater`，打包参数为 `--publish never`，未发生任何发布。若后续明确不保留更新元信息，可再评估 `publish: null`（本次未改，避免重打已验证候选）。
 3. **品牌确认**：图标取自现有熊猫角色素材，Owner 品牌稿确认后如有正式图标应替换 `build/icon.ico` 并重打。
 4. **版本号**：`0.2.0-rc.1` 未获 Owner 确认，候选为 `0.1.0`。
 5. **#1514 联合验收**：本次覆盖安装态打开/保存/重开、自动化编辑与撤销、FLA 解析与静态快照加载、正式 MP4 导出；完整创作链（角色装配/骨骼/动作/对白配音/口型/相机曲线/窄桌面/异常恢复/旧壳退役）与三项条件 skip 的具名证据仍由 #1514 承接，未代签 R07/OWNER PASS。
 6. **Windows PowerShell 5.1 依赖**：正式 MP4 前的卷校验通过 Windows 内置 PowerShell 5.1（`Get-Volume`）完成。在 PATH 缺少 `WindowsPowerShell\v1.0` 的极端环境下，导出会给出“仅支持 NTFS 文件夹”的可读错误而非根因提示；Windows 11 正式安装环境默认包含该组件，本次未改代码。
 7. **施工环境边界**：在受 DSH 沙箱 ACL 保护的 worktree `...\wt-1544\release\` 内直接运行安装器会静默无效（同一字节文件复制到 `Downloads`、`D:\...\delivery` 后正常安装完成）。最终交付/验收入口使用复制后的普通路径；该现象未在干净机器复现，可能是宿主沙箱对 workspace 的执行/写入限制，按环境边界记录。
 8. **布局持久化**：未做主动布局变更与恢复断言；仅验证工作台重建。见“自动化、保存与恢复”。
-9. **FLA / 真实工程**：FLA 以现有 fixture 验证打包页面与 preload；Owner 真实 FLA 工程与听感/内存压力未覆盖。
-10. **固定产物**：未在 `release/` 之外额外提供下载入口；Owner 获取方式见交付 PR 与本机路径。
+9. **FLA / 真实工程**：FLA 页面与 preload 通过正式 preload 合同（`chooseAndInspect` / `staticSnapshotCatalog`）在安装态验证，未逐步驱动“资源库 UI 导入”整链；Owner 真实 FLA 工程、真实素材与听感/内存压力未覆盖。
+10. **获取方式**：安装包保存在构建 worktree `C:\Users\22129\Documents\deepseek-harness\default-workspace\wt-1544\release\Panda-Stage-0.1.0-Windows-x64.exe`（gitignored），另有一份复制 `D:\PandaStage-Acceptance\release-01\delivery\Panda-Stage-0.1.0-Windows-x64.exe` 供直接取用；未提供远程下载入口或公开发布。
+11. **独立复审**：本候选已执行 standards/spec 双轴只读复审。Standards 轴：无文档标准硬违规，4 项判断项（品牌素材待确认、`repository` 推断更新元信息、测试断言措辞、回执重复说明）；Spec 轴指出“交互式安装未实测”“C 部分链未执行”“隔离 userData 表述”“FLA 证据入口”等，本回执已补测交互式安装并修正表述，其余按边界登记，不代签 #1514 / Owner 结论。
 
 ## #1514 交接
 
