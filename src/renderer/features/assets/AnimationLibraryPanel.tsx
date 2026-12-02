@@ -254,16 +254,16 @@ export interface AnimationLibraryCardProps {
   project: Project;
   projectRoot: string;
   selected?: boolean;
-  onSelect?(): void;
+  onSelect?(event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void;
   onActivate?(): void;
-  onContext?(): void;
+  onBrowserDragStart?(transfer: DataTransfer): boolean;
 }
 
 export function AnimationLibraryCard({
   animation,
   project,
   projectRoot,
-  selected, onSelect, onActivate, onContext,
+  selected, onSelect, onActivate, onBrowserDragStart,
 }: AnimationLibraryCardProps): React.JSX.Element {
   const [cover, setCover] = useState<AnimationCoverState>({ url: null, error: false, loading: false });
   const [open, setOpen] = useState(false);
@@ -275,6 +275,7 @@ export function AnimationLibraryCard({
   const windowScrollRef = useRef({ top: 0, left: 0 });
   const wasOpenRef = useRef(false);
   const draggedCardRef = useRef(false);
+  const interactivePointer = useRef(false);
   const [nativeMessage, setNativeMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const firstFrame = animation.frames[0];
   const nativeDefinition = isNativeFlaGraphicDefinition(animation);
@@ -484,21 +485,24 @@ export function AnimationLibraryCard({
         aria-pressed={onSelect ? Boolean(selected) : undefined}
         aria-label={`${animation.name}，${animation.frames.length} 帧，${formatDuration(animation.durationMs)}${onSelect ? "" : "，打开预览"}`}
         className={"asset-card animation-library-card" + (selected ? " asset-card-selected" : "")}
-        onDoubleClick={onActivate}
-        onContextMenu={onContext ? event => { event.preventDefault(); onContext(); } : undefined}
+        onDoubleClick={event => { if (!(event.target as Element).closest('button, input, textarea, select, a')) onActivate?.(); }}
+        data-asset-browser-target={Boolean(onSelect) || undefined}
         data-animation-id={animation.id}
         data-asset-kind="animation"
         data-category="animation"
         data-testid="animation-library-card"
         draggable
-        onClick={() => {
+        onPointerDownCapture={event => { interactivePointer.current = Boolean((event.target as Element).closest('button, input, textarea, select, a')); }}
+        onClick={event => {
           if (draggedCardRef.current) {
             draggedCardRef.current = false;
             return;
           }
-          chooseCard();
+          if (!(event.target as Element).closest('button, input, textarea, select, a')) chooseCard(event);
         }}
         onDragStart={(event) => {
+          if (interactivePointer.current || (event.target as Element).closest('button, input, textarea, select, a') ||
+            onBrowserDragStart?.(event.dataTransfer) === false) { event.preventDefault(); return; }
           draggedCardRef.current = true;
           event.dataTransfer.effectAllowed = 'copy';
           writeAssetDropPayload(event.dataTransfer, {

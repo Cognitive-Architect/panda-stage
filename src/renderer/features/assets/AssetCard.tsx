@@ -32,6 +32,7 @@ export type ThumbnailState =
   | { status: 'ready'; dataUrl: string };
 
 const draggedCards = new WeakSet<HTMLElement>();
+const cardsWithControlPointer = new WeakSet<HTMLElement>();
 
 export function formatAssetDuration(durationMs: number | undefined): string {
   if (durationMs === undefined) return '时长未知';
@@ -98,10 +99,10 @@ export interface AssetCardProps {
   selected: boolean;
   dragging: boolean;
   thumbnail: ThumbnailState;
-  onSelect: (assetId: string) => void;
+  onSelect: (assetId: string, event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => void;
   onActivate?: () => void;
-  onContext?: () => void;
   onDragStart: (assetId: string) => void;
+  onBrowserDragStart?: (transfer: DataTransfer) => boolean;
   onDragEnd: () => void;
   onRebuildThumbnail: (assetId: string) => void;
   onThumbnailError: (assetId: string) => void;
@@ -119,8 +120,8 @@ export function AssetCard({
   thumbnail,
   onSelect,
   onActivate,
-  onContext,
   onDragStart,
+  onBrowserDragStart,
   onDragEnd,
   onRebuildThumbnail,
   onThumbnailError,
@@ -164,18 +165,22 @@ export function AssetCard({
         dragging ? 'asset-card-dragging' : '',
       ].filter(Boolean).join(' ')}
       data-asset-id={asset.id}
+      data-asset-browser-target={compact || undefined}
       data-category={category}
       data-asset-kind={asset.kind}
       title={asset.name}
       draggable
-      onDoubleClick={onActivate}
-      onContextMenu={onContext ? event => { event.preventDefault(); onContext(); } : undefined}
+      onPointerDownCapture={event => {
+        if ((event.target as Element).closest('button, input, textarea, select, a')) cardsWithControlPointer.add(event.currentTarget);
+        else cardsWithControlPointer.delete(event.currentTarget);
+      }}
+      onDoubleClick={event => { if (!(event.target as Element).closest('button, input, textarea, select, a')) onActivate?.(); }}
       onClick={(event) => {
         if (draggedCards.has(event.currentTarget)) {
           draggedCards.delete(event.currentTarget);
           return;
         }
-        onSelect(asset.id);
+        if (!(event.target as Element).closest('button, input, textarea, select, a')) onSelect(asset.id, event);
       }}
       onDragEnd={(event) => {
         const card = event.currentTarget;
@@ -189,6 +194,8 @@ export function AssetCard({
         }, 0);
       }}
       onDragStart={(event) => {
+        if (cardsWithControlPointer.has(event.currentTarget) || (event.target as Element).closest('button, input, textarea, select, a') ||
+          onBrowserDragStart?.(event.dataTransfer) === false) { event.preventDefault(); return; }
         draggedCards.add(event.currentTarget);
         writeAssetDropPayload(event.dataTransfer, dropPayload);
         onDragStart(asset.id);

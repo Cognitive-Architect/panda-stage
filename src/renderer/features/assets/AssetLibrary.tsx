@@ -1,5 +1,4 @@
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
-import * as Menu from '@radix-ui/react-dropdown-menu';
 import { ActionPresetPanel } from '../actions/ActionPresetPanel';
 import { layerStore } from '../../stores/layerStore';
 import { audioClipStore } from '../../stores/audioClipStore';
@@ -35,9 +34,11 @@ import {
 } from '../../stores/assetLibrarySelectors';
 import { applyAssetDeleteResponse } from './applyAssetDeleteResponse';
 import { applyAssetMetadataResponse } from './applyAssetMetadataResponse';
-import { ASSET_DRAG_MIME } from './AssetDropPayload';
+import { ASSET_DRAG_MIME, writeAssetBrowserDropTarget } from './AssetDropPayload';
 import { AssetDetails } from './AssetDetails';
 import { AssetGrid } from './AssetGrid';
+import type { AssetObjectCommand } from './AssetObjectMenu';
+import { useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
 import {
@@ -170,8 +171,6 @@ export function AssetLibrary({
     const scroller = workbenchCategory === 'actions' ? actionContent.current : assetContent.current;
     if (scroller) scroller.scrollTop = scrollPositions.current[workbenchCategory] ?? 0;
   }, [compactImport, view, workbenchCategory]);
-  const [itemSelection, setItemSelection] = useState<{ id: string; projectIdentity: string } | null>(null);
-  const [itemMenuOpen, setItemMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [usageFilter, setUsageFilter] =
     useState<AssetLibraryUsageFilter>('all');
@@ -387,14 +386,8 @@ export function AssetLibrary({
         : visibleItems,
     [currentPage, isPortraitBrowser, visibleItems],
   );
-  const currentItem = itemSelection?.projectIdentity === projectIdentity
-    ? pageItems.find(item => item.id === itemSelection.id)
-    : undefined;
-  useEffect(() => {
-    if (view !== 'browser' || currentItem) return;
-    setItemSelection(null);
-    setItemMenuOpen(false);
-  }, [currentItem, view]);
+  const visibleItemIds = useMemo(() => pageItems.map(item => item.id), [pageItems]);
+  const browserSelection = useAssetBrowserSelection(projectIdentity, visibleItemIds);
 
   const pageEntries = useMemo(
     () => pageItems.flatMap((item) => item.kind === 'asset' ? [item.entry] : []),
@@ -465,11 +458,13 @@ export function AssetLibrary({
     const library = document.querySelector<HTMLElement>(
       '[data-testid="asset-library"]',
     );
-    const card = library
+    const browserItem = Array.from(library?.querySelectorAll<HTMLElement>('[data-asset-browser-item-id]') ?? [])
+      .find(candidate => candidate.dataset.assetBrowserItemId === assetId);
+    const card = browserItem?.querySelector<HTMLElement>('[data-asset-browser-target]') ?? (library
       ? Array.from(
           library.querySelectorAll<HTMLElement>('[data-asset-id]'),
         ).find((candidate) => candidate.dataset.assetId === assetId)
-      : null;
+      : null);
     card?.focus({ preventScroll: true });
   }, []);
 
@@ -700,22 +695,23 @@ export function AssetLibrary({
     return () => observer?.disconnect();
   }, [compactImport, entries, pageItems, selectedAssetId, snapshot, view, workbenchCategory]);
 
-  const selectAsset = (assetId: string): void => {
+  const selectAsset = (assetId: string, itemId?: string): boolean => {
     if (
       selectedDetailsOpen &&
       selectedAssetId !== assetId &&
       !closeSelectedDetails(false)
     ) {
-      return;
+      return false;
     }
     setSelectedAssetId(assetId);
     setSelectedDetailsOpen(true);
     setHasUnsavedMetadata(false);
     setAuthoritativeReferences([]);
-    lastOpenedAssetId.current = assetId;
+    lastOpenedAssetId.current = itemId ?? assetId;
     pendingFocusReturnAssetId.current = null;
     if (!hideHeading) onViewChange('details');
     else onViewChange('browser');
+    return true;
   };
 
   const playheadAtStart = useSyncExternalStore(
@@ -730,19 +726,18 @@ export function AssetLibrary({
     return current && snapshot && current.projectRoot === snapshot.projectRoot &&
       current.project.id === snapshot.project.id && editorProjectStore.getProjectInstanceId() === projectInstanceId;
   };
-  const selectItem = (item: AssetLibraryItem, openContextMenu = false) => {
-    if (view !== 'browser' || !isCurrentLibraryProject() || !pageItems.some(candidate => candidate.id === item.id)) return;
-    setItemSelection({ id: item.id, projectIdentity });
-    if (openContextMenu) setItemMenuOpen(true);
-  };
+  const findCurrentItem = (itemId: string) => view === 'browser' && isCurrentLibraryProject() && editorProjectStore.getSnapshot()?.project === snapshot?.project
+    ? pageItems.find(candidate => candidate.id === itemId) : undefined;
   const placementReason = (item: AssetLibraryItem, atStart = playheadAtStart): string | undefined => {
     if (!shotStore.getCurrentShotId()) return '请先选择镜头';
     if (item.kind === 'asset' && item.entry.asset.kind === 'video') return '视频可在素材详情中查看';
     if (item.kind === 'asset' && item.entry.asset.kind === 'image' && !atStart) return '请先将播放头移到镜头开头';
     return undefined;
   };
-  const activateItem = (item: AssetLibraryItem) => {
-    if (busy || view !== 'browser' || !isCurrentLibraryProject() || !pageItems.some(candidate => candidate.id === item.id)) return;
+  const activateItem = (target: AssetLibraryItem) => {
+    const item = findCurrentItem(target.id);
+    if (busy || !item) return;
+    if (item.kind === 'asset' && item.entry.asset.kind === 'video') { selectAsset(item.entry.asset.id, item.id); return; }
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
     const disabledReason = placementReason(item, currentTimeMs === 0);
     if (disabledReason) { setStatus(disabledReason); return; }
@@ -761,6 +756,21 @@ export function AssetLibrary({
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '无法放入镜头。');
     }
+  };
+
+  const itemCommands = (item: AssetLibraryItem): AssetObjectCommand[] => {
+    const commands: AssetObjectCommand[] = [];
+    if (item.kind !== 'asset' || item.entry.asset.kind !== 'video') {
+      commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
+    }
+    if (item.kind === 'asset') {
+      commands.push({ id: 'details', label: '素材详情', run: () => {
+        const current = findCurrentItem(item.id);
+        if (current?.kind !== 'asset') return false;
+        return selectAsset(current.entry.asset.id, current.id);
+      } });
+    }
+    return commands;
   };
 
   const refreshAssetMetadata = useCallback(async (
@@ -1372,20 +1382,39 @@ export function AssetLibrary({
               nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll}
               viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === 'grid' ? '列表' : '网格'}
-              </Button>} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}>
+              </Button>} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
+                onKeyDown={compactImport ? browserSelection.onKeyDown : undefined}
+                onClick={compactImport ? event => {
+                  if (!(event.target as Element).closest('.asset-browser-item, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
+                } : undefined}>
               {snapshot ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
                 snapshot={snapshot} images={visibleItems.flatMap((item) =>
                   item.kind === 'asset' && item.entry.asset.kind === 'image' ? [item.entry.asset] : [],
                 )} /> : null}
               {snapshot ? (
   <AssetGrid
+                key={compactImport ? projectIdentity : undefined}
                 project={snapshot.project}
                 projectRoot={snapshot.projectRoot}
                 display={compactImport ? display : undefined}
-                selectedItemId={currentItem?.id}
-                onItemSelect={compactImport ? selectItem : undefined}
+                selectedItemIds={browserSelection.selectedIds}
+                onItemSelect={compactImport ? (item, mode) => {
+                  if (findCurrentItem(item.id)) browserSelection.select(item.id, mode);
+                } : undefined}
                 onItemActivate={compactImport ? activateItem : undefined}
-                onItemContext={compactImport ? item => selectItem(item, true) : undefined}
+                onItemDragStart={compactImport ? (item, dataTransfer) => {
+                  if (!findCurrentItem(item.id)) return false;
+                  const current = editorProjectStore.getSnapshot();
+                  const targetShot = shotStore.getCurrentShotId();
+                  browserSelection.select(item.id);
+                  if (current && projectInstanceId !== null && targetShot) {
+                    writeAssetBrowserDropTarget(dataTransfer, {
+                      projectId: current.project.id, projectInstanceId, projectRevision: current.revision, shotId: targetShot,
+                    });
+                  }
+                  return Boolean(current && projectInstanceId !== null && targetShot);
+                } : undefined}
+                itemCommands={compactImport ? itemCommands : undefined}
                 draggingAssetId={draggingAssetId}
                 onDragEnd={() => {
                   setDraggingAssetId(null);
@@ -1486,15 +1515,6 @@ export function AssetLibrary({
               <Button variant="secondary" aria-label="切换素材视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === "grid" ? "列表" : "网格"}
               </Button>
-              <Menu.Root open={itemMenuOpen && Boolean(currentItem)} onOpenChange={setItemMenuOpen}>
-                <Menu.Trigger asChild><Button variant="secondary" disabled={!currentItem}>素材操作</Button></Menu.Trigger>
-                <Menu.Portal><Menu.Content className="workbench-menu">
-                  <Menu.Item disabled={!currentItem || busy || Boolean(currentItem && placementReason(currentItem))} onSelect={() => currentItem && activateItem(currentItem)}>放入镜头</Menu.Item>
-                  <Menu.Item disabled={currentItem?.kind !== "asset"} onSelect={() => currentItem?.kind === "asset" && isCurrentLibraryProject() && selectAsset(currentItem.entry.asset.id)}>素材详情</Menu.Item>
-                </Menu.Content></Menu.Portal>
-              </Menu.Root>
-              <Button disabled={!currentItem || busy || Boolean(currentItem && placementReason(currentItem))}
-                title={currentItem && placementReason(currentItem)} onClick={() => currentItem && activateItem(currentItem)}>放入镜头</Button>
             </div>}
           </div>
         </>

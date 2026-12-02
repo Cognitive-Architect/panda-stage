@@ -12,6 +12,7 @@ import {
 import {
   ASSET_DRAG_MIME,
   isCurrentAnimationDropContext,
+  isCurrentAssetBrowserDrop,
   parseAssetDropPayload,
   readAnimationDropContext,
   type AnimationDropTarget,
@@ -160,6 +161,10 @@ export function useCanvasDrop({
       onPreview(null);
       if (!payload) {
         onError('拖放载荷无效；未创建图层。');
+        return;
+      }
+      if (!isCurrentAssetBrowserDrop(event.dataTransfer, animationDropTarget)) {
+        onError('素材拖放已过期，请从当前镜头重新拖入。');
         return;
       }
       if (

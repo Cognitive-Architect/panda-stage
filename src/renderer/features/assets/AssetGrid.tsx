@@ -7,6 +7,8 @@ import {
   type ThumbnailState,
 } from './AssetCard';
 import { AnimationLibraryCard } from './AnimationLibraryPanel';
+import { AssetObjectMenu, type AssetObjectCommand } from './AssetObjectMenu';
+import { assetSelectionMode } from './useAssetBrowserSelection';
 
 export interface AssetGridProps {
   items: readonly AssetLibraryItem[];
@@ -24,10 +26,11 @@ export interface AssetGridProps {
   emptyDescription?: string;
   metadataErrors?: Readonly<Record<string, string>>;
   display?: 'grid' | 'list';
-  selectedItemId?: string | null;
-  onItemSelect?(item: AssetLibraryItem): void;
+  selectedItemIds?: ReadonlySet<string>;
+  onItemSelect?(item: AssetLibraryItem, mode?: ReturnType<typeof assetSelectionMode> | 'context'): void;
   onItemActivate?(item: AssetLibraryItem): void;
-  onItemContext?(item: AssetLibraryItem): void;
+  onItemDragStart?(item: AssetLibraryItem, dataTransfer: DataTransfer): boolean;
+  itemCommands?(item: AssetLibraryItem): readonly AssetObjectCommand[];
 }
 
 export function AssetGrid({
@@ -46,10 +49,11 @@ export function AssetGrid({
   emptyDescription,
   metadataErrors,
   display,
-  selectedItemId,
+  selectedItemIds,
   onItemSelect,
   onItemActivate,
-  onItemContext,
+  onItemDragStart,
+  itemCommands,
 }: AssetGridProps): React.JSX.Element {
   if (items.length === 0) {
     return (
@@ -70,21 +74,26 @@ export function AssetGrid({
   }
   return (
     <div
-      aria-label="素材缩略图网格"
+      aria-label={display === 'list' ? '素材列表' : '素材缩略图网格'}
       className="asset-grid"
       data-display={display}
       data-grid-count={items.length}
     >
-      {items.map((item) => item.kind === 'animation' ? (
+      {items.map((item) => {
+        const select = onItemSelect
+          ? (event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => onItemSelect(item, event ? assetSelectionMode(event) : 'single')
+          : undefined;
+        const selected = selectedItemIds?.has(item.id) ?? false;
+        const card = item.kind === 'animation' ? (
         <AnimationLibraryCard
           animation={item.animation}
           key={item.id}
           project={project}
           projectRoot={projectRoot}
-          selected={selectedItemId === item.id}
-          onSelect={onItemSelect ? () => onItemSelect(item) : undefined}
+          selected={selected}
+          onSelect={select}
           onActivate={onItemActivate ? () => onItemActivate(item) : undefined}
-          onContext={onItemContext ? () => onItemContext(item) : undefined}
+          onBrowserDragStart={onItemDragStart ? transfer => onItemDragStart(item, transfer) : undefined}
         />
       ) : (
         <AssetCard
@@ -97,16 +106,23 @@ export function AssetGrid({
           key={item.id}
           onDragEnd={onDragEnd}
           onDragStart={onDragStart}
+          onBrowserDragStart={onItemDragStart ? transfer => onItemDragStart(item, transfer) : undefined}
           onRebuildThumbnail={onRebuildThumbnail}
-          onSelect={onItemSelect ? () => onItemSelect(item) : onSelect}
+          onSelect={select ? (_assetId, event) => select(event) : (assetId) => onSelect(assetId)}
           onActivate={onItemActivate ? () => onItemActivate(item) : undefined}
-          onContext={onItemContext ? () => onItemContext(item) : undefined}
           onThumbnailError={onThumbnailError}
           metadataError={metadataErrors?.[item.entry.asset.id]}
-          selected={onItemSelect ? selectedItemId === item.id : selectedAssetId === item.entry.asset.id}
+          selected={onItemSelect ? selected : selectedAssetId === item.entry.asset.id}
           thumbnail={thumbnails[item.entry.asset.id] ?? { status: 'loading' }}
         />
-      ))}
+        );
+        if (!itemCommands) return card;
+        return <AssetObjectMenu key={item.id} itemId={item.id} commands={itemCommands(item)}
+          label={item.kind === 'animation' ? item.animation.name : item.entry.asset.name}
+          onTarget={() => onItemSelect?.(item, 'context')}>
+          {card}
+        </AssetObjectMenu>;
+      })}
     </div>
   );
 }
