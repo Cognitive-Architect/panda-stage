@@ -525,8 +525,14 @@
 }
 .workbench-asset-categories button { border-color: transparent; background: transparent; }
 .workbench-asset-categories button[aria-pressed="true"] { color: var(--ui-color-selected-border); background: var(--ui-color-selected-surface); }
-.workbench-asset-categories select { max-width: 8ch; font-size: 11px; }
 .workbench-asset-owner .asset-library-filter-controls { padding: 4px; gap: 4px; }
+.workbench-asset-owner .asset-library-search { flex: 1 1 0; min-width: 0; }
+.workbench-asset-owner .workbench-asset-sort {
+  flex: none;
+  width: 64px;
+  height: 26px;
+  font-size: 11px;
+}
 .editor-workbench .workbench-asset-owner .asset-library-search-control input {
   height: 26px;
   min-height: 26px;
@@ -548,7 +554,7 @@
   padding: 4px;
   overflow: auto;
 }
-.workbench-asset-owner .asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 88px), 1fr)); gap: 4px; }
+.workbench-asset-owner .asset-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 89px), 1fr)); gap: 6px; }
 .workbench-asset-owner .asset-grid[data-display="list"] { grid-template-columns: minmax(0, 1fr); }
 .workbench-asset-owner .asset-card {
   min-height: 0;
@@ -559,7 +565,36 @@
   color: var(--ui-color-text-primary);
 }
 .workbench-asset-owner .asset-card-selected { border-color: var(--ui-color-selected-border); background: var(--ui-color-selected-surface); }
-.workbench-asset-owner .asset-card-preview { min-height: 0; height: 54px; background-color: var(--ui-color-surface-app); }
+.workbench-asset-owner .asset-card-preview { min-height: 0; height: 56px; background-color: var(--ui-color-surface-app); }
+.workbench-asset-owner .asset-card-preview[data-media-kind='image'] {
+  background-image: conic-gradient(var(--ui-color-surface-work) 25%, transparent 0 50%, var(--ui-color-surface-work) 0 75%, transparent 0);
+  background-size: 12px 12px;
+}
+.workbench-asset-owner .asset-card[data-asset-kind='image'] .asset-card-preview img { object-fit: contain; }
+.workbench-asset-owner .asset-card-compact-icon { position: absolute; inset: 0; margin: auto; }
+.workbench-asset-owner .asset-grid[data-display='grid'] :is(.asset-card-context, .asset-card-usage),
+.workbench-asset-owner .asset-grid[data-display='grid'] [data-asset-kind='image'] .asset-card-metadata { display: none; }
+.workbench-asset-owner .asset-grid[data-display='list'] .asset-card-usage { display: none; }
+.workbench-asset-owner .asset-card-recovery {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+  color: var(--ui-color-text-secondary);
+}
+.workbench-asset-owner .asset-card-recovery small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workbench-asset-owner .asset-card-recovery button { flex: none; padding: 0 4px; font-size: 11px; }
+.workbench-asset-owner .asset-grid[data-display='grid'] .asset-card-recovery {
+  position: absolute;
+  inset-inline: 4px;
+  top: 33px;
+  min-height: 24px;
+  padding-inline: 2px;
+  background: var(--ui-color-surface-overlay);
+}
+.workbench-asset-owner .asset-grid[data-display='list'] .asset-card-recovery { grid-area: 1 / 3; max-width: 98px; }
+.workbench-asset-owner .asset-card:has(.asset-card-recovery) .asset-card-type-badge { visibility: hidden; }
 .workbench-asset-owner .asset-card-type-badge {
   top: 5px;
   right: 5px;

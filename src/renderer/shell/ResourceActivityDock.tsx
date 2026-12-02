@@ -1,3 +1,4 @@
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   useEffect,
   useImperativeHandle,
@@ -49,6 +50,7 @@ import type {
 import {
   ArrowLeft,
   Clapperboard,
+  ChevronDown,
   CirclePlus,
   FileArchive,
   FolderInput,
@@ -688,14 +690,22 @@ export function ResourceActivityDock({
                 aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
             </nav>
             <button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
-              <DecorativeIcon icon={Upload} size={15} />
+              <DecorativeIcon icon={Plus} size={15} />
             </button>
-            <button type="button" aria-label="导入 FLA" title="导入 FLA" data-testid="resource-asset-import-fla" onClick={() => startImport('fla')}>
-              <DecorativeIcon icon={FileArchive} size={15} />
-            </button>
-            <button type="button" aria-label="从其他工程导入" title="从其他工程导入" data-testid="resource-asset-import-project" onClick={() => startImport('project')}>
-              <DecorativeIcon icon={FolderInput} size={15} />
-            </button>
+            <Menu.Root>
+              <Menu.Trigger asChild>
+                <button type="button" aria-label="导入方式" title="导入方式" data-testid="resource-asset-import-menu">
+                  <DecorativeIcon icon={ChevronDown} size={15} />
+                </button>
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="workbench-menu" align="end" sideOffset={4}>
+                  <Menu.Item onSelect={() => startImport('files')}>导入素材</Menu.Item>
+                  <Menu.Item data-testid="resource-asset-import-fla" onSelect={() => startImport('fla')}>导入 FLA / XFL</Menu.Item>
+                  <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
           </div>
         ) : !collapseLandscapeCharacterDetailHeader ? (
           <div className="resource-activity-header">

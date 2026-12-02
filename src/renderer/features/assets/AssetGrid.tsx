@@ -91,6 +91,7 @@ export function AssetGrid({
           asset={item.entry.asset}
           category={item.entry.category}
           contextLabel={item.entry.contextLabel}
+          compact={Boolean(display)}
           dragging={draggingAssetId === item.entry.asset.id}
           dropPayload={item.entry.dropPayload}
           key={item.id}

@@ -7,7 +7,7 @@ import type {
 } from '../../stores/assetLibrarySelectors';
 import type { AssetThumbnailReadResponse } from '../../../shared/asset-thumbnail-api';
 import type { AssetCanvasImageReadResponse } from '../../../shared/asset-canvas-image-api';
-import { Image, ImageOff, Music2 } from 'lucide-react';
+import { Film, Image, ImageOff, Music2 } from 'lucide-react';
 import { DecorativeIcon } from '../../ui';
 import { writeAssetDropPayload } from './AssetDropPayload';
 import {
@@ -106,6 +106,7 @@ export interface AssetCardProps {
   onRebuildThumbnail: (assetId: string) => void;
   onThumbnailError: (assetId: string) => void;
   metadataError?: string;
+  compact?: boolean;
 }
 
 export function AssetCard({
@@ -124,6 +125,7 @@ export function AssetCard({
   onRebuildThumbnail,
   onThumbnailError,
   metadataError,
+  compact = false,
 }: AssetCardProps): React.JSX.Element {
   const image = asset.kind === 'image';
   const audioState = audioMetadataState(asset, metadataError);
@@ -148,6 +150,12 @@ export function AssetCard({
     : asset.durationMs === undefined
       ? '时长未知'
       : formatAssetDuration(asset.durationMs);
+  const compactStatus = image && thumbnail.status === 'missing'
+    ? sourceMissing ? '源文件缺失' : '缩略图缺失'
+    : audioState === 'error' ? '音频读取失败'
+      : audioState === 'pending' ? '正在准备…' : null;
+  const recoveryLabel = image && thumbnail.status === 'missing' && !sourceMissing
+    ? '重建' : audioState === 'error' ? '重试' : null;
   return (
     <article
       className={[
@@ -208,6 +216,8 @@ export function AssetCard({
             onError={() => onThumbnailError(asset.id)}
             src={thumbnail.dataUrl}
           />
+        ) : compact ? (
+          <DecorativeIcon className="asset-card-compact-icon" icon={image ? thumbnail.status === 'missing' ? ImageOff : Image : asset.kind === 'video' ? Film : Music2} size={18} />
         ) : image ? (
           <div
             className="asset-thumbnail-placeholder"
@@ -299,6 +309,15 @@ export function AssetCard({
         ) : null}
         <span className="asset-card-metadata">{metadata}</span>
       </div>
+      {compact && compactStatus ? (
+        <div className="asset-card-recovery">
+          <small title={audioError ?? compactStatus}>{compactStatus}</small>
+          {recoveryLabel ? <button type="button" onDoubleClick={event => event.stopPropagation()}
+            onClick={event => { event.stopPropagation(); onRebuildThumbnail(asset.id); }}>
+            {recoveryLabel}
+          </button> : null}
+        </div>
+      ) : null}
     </article>
   );
 }

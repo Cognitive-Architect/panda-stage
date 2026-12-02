@@ -1,5 +1,5 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref, type UIEventHandler } from 'react';
 import {
   ACTION_PRESETS,
   type ActionPresetId,
@@ -33,12 +33,15 @@ function presetById(id: ActionPresetId) {
  * is not a character. Application is delegated entirely to the bridge store,
  * which routes through history; this component never manipulates the stage.
  */
-export function ActionPresetPanel({ onPreview, compact = false, query = '', grid = false, viewToggle }: {
+export function ActionPresetPanel({ onPreview, compact = false, query = '', grid = false, viewToggle, nameDescending = false, contentRef, onScroll }: {
   onPreview?: (project: Project) => void;
   compact?: boolean;
   query?: string;
   grid?: boolean;
   viewToggle?: ReactNode;
+  nameDescending?: boolean;
+  contentRef?: Ref<HTMLDivElement>;
+  onScroll?: UIEventHandler<HTMLDivElement>;
 }): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -129,6 +132,10 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
   }, [activePreset, compact]);
   const normalizedQuery = query.trim().toLowerCase();
   const presets = ACTION_PRESETS.filter(preset => preset.label.toLowerCase().includes(normalizedQuery));
+  if (compact) {
+    const direction = nameDescending ? -1 : 1;
+    presets.sort((left, right) => direction * left.label.localeCompare(right.label, 'zh-CN'));
+  }
   const inactiveReason = !layer || isBackground ? '选择一个可编辑图层' : isLocked ? '图层已锁定' : undefined;
 
   return (
@@ -144,7 +151,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
         <h3>动作预设</h3>
       </div>}
       {presets.length === 0 && <span>没有匹配的动作</span>}
-      <div className="action-preset-content">
+      <div className="action-preset-content" ref={contentRef} onScroll={onScroll}>
         <div className="action-preset-grid">
           {presets.map((preset) => compact ? (
             <Menu.Root key={preset.id} open={context === preset.id} onOpenChange={open => setContext(open ? preset.id : null)}>

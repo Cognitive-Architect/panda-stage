@@ -8,6 +8,7 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -83,11 +84,14 @@ const DEFAULT_ASSET_LIBRARY_STATUS =
   '打开项目后即可分类浏览、拖动和安全删除素材。';
 
 const WORKBENCH_CATEGORIES = [
+  { id: 'all', label: '全部' },
   { id: 'character', label: '角色' }, { id: 'prop', label: '道具' },
   { id: 'scenery', label: '背景' }, { id: 'audio', label: '音频' },
-  { id: 'actions', label: '动作' },
+  { id: 'actions', label: '动作' }, { id: 'animation', label: '动画' },
 ] as const;
-type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'] | 'all' | 'animation';
+type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'];
+type BrowserDisplay = 'grid' | 'list';
+type BrowserSort = 'name' | 'name-descending' | 'type';
 
 export interface AssetLibraryProps {
   snapshot: EditorProjectSnapshot | null;
@@ -142,8 +146,30 @@ export function AssetLibrary({
   const [category, setCategory] = useState<AssetLibraryFilter>(() =>
     hideHeading ? 'all' : 'background',
   );
-  const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('character');
-  const [viewOverride, setViewOverride] = useState<'grid' | 'list' | null>(null);
+  const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('all');
+  const [browsingPreferences, setBrowsingPreferences] = useState<Partial<Record<WorkbenchAssetFilter, {
+    display?: BrowserDisplay;
+    sort?: BrowserSort;
+  }>>>({});
+  const scrollPositions = useRef<Partial<Record<WorkbenchAssetFilter, number>>>({});
+  const assetContent = useRef<HTMLDivElement>(null);
+  const actionContent = useRef<HTMLDivElement>(null);
+  const requestVisibleThumbnail = useRef<(assetId: string) => void>(() => undefined);
+  const preference = browsingPreferences[workbenchCategory];
+  const browserSort = preference?.sort ?? 'name';
+  const workbenchUsageApplies = workbenchCategory !== 'actions' && workbenchCategory !== 'audio' && workbenchCategory !== 'animation';
+  const usageApplies = compactImport ? workbenchUsageApplies : category !== 'audio' && category !== 'animation';
+  const updateBrowsingPreferences = (change: { display?: BrowserDisplay; sort?: BrowserSort }) => {
+    setBrowsingPreferences(current => ({ ...current, [workbenchCategory]: { ...current[workbenchCategory], ...change } }));
+  };
+  const rememberScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    scrollPositions.current[workbenchCategory] = event.currentTarget.scrollTop;
+  };
+  useLayoutEffect(() => {
+    if (!compactImport || view !== 'browser') return;
+    const scroller = workbenchCategory === 'actions' ? actionContent.current : assetContent.current;
+    if (scroller) scroller.scrollTop = scrollPositions.current[workbenchCategory] ?? 0;
+  }, [compactImport, view, workbenchCategory]);
   const [itemSelection, setItemSelection] = useState<{ id: string; projectIdentity: string } | null>(null);
   const [itemMenuOpen, setItemMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -205,7 +231,7 @@ export function AssetLibrary({
 
     const fallback = Array.from(
       document.querySelectorAll<HTMLElement>(
-        '[data-testid="resource-asset-import-fla"], [data-testid="asset-import-fla"]',
+        '[data-testid="resource-asset-import-menu"], [data-testid="resource-asset-import-fla"], [data-testid="asset-import-fla"]',
       ),
     ).find(
       (element) =>
@@ -263,13 +289,18 @@ export function AssetLibrary({
     };
   }, []);
 
+  const entryCategory = compactImport ? 'all' : category;
   const entries = useMemo(
     () =>
       snapshot
-        ? selectAssetLibraryEntries(snapshot.project, compactImport ? 'all' : category)
+        ? selectAssetLibraryEntries(snapshot.project, entryCategory)
         : [],
-    [category, compactImport, snapshot],
+    [entryCategory, snapshot],
   );
+  const thumbnailInputs = useMemo(() => JSON.stringify(Array.from(new Map(
+    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256] as const] : []),
+  )).sort(([left], [right]) => left.localeCompare(right))), [entries]);
+  const thumbnailProjectRoot = snapshot?.projectRoot;
   const items = useMemo(
     () => {
       if (!snapshot) return [];
@@ -300,14 +331,13 @@ export function AssetLibrary({
   const filterOptions = hideHeading
     ? ASSET_LIBRARY_FILTERS
     : ASSET_LIBRARY_CATEGORIES;
-  const visibleItems = useMemo(
-    () => filterAssetLibraryItems(
-      items,
-      searchQuery,
-      category === 'audio' || category === 'animation' ? 'all' : usageFilter,
-    ),
-    [category, items, searchQuery, usageFilter],
-  );
+  const visibleItems = useMemo(() => {
+    const filtered = filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all');
+    if (!compactImport || browserSort === 'name') return filtered;
+    if (browserSort === 'name-descending') return [...filtered].reverse();
+    const typeOf = (item: AssetLibraryItem) => item.kind === 'animation' ? 'animation' : item.entry.asset.kind;
+    return [...filtered].sort((left, right) => typeOf(left).localeCompare(typeOf(right)));
+  }, [browserSort, compactImport, items, searchQuery, usageApplies, usageFilter]);
   const saveImageMetadata = useCallback(
     (
       assetId: string,
@@ -343,7 +373,7 @@ export function AssetLibrary({
     },
     [snapshot],
   );
-  const isPortraitBrowser = (hideHeading || compactImport) && view === 'browser';
+  const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';
   const totalPages = isPortraitBrowser
     ? assetLibraryPageCount(visibleItems.length)
     : 1;
@@ -372,7 +402,7 @@ export function AssetLibrary({
   );
   const isSearchActive = searchQuery.trim().length > 0;
   const isUsageFilterActive =
-    category !== 'audio' && category !== 'animation' && usageFilter !== 'all';
+    usageApplies && usageFilter !== 'all';
   const isEntireLibraryEmpty = !isSearchActive && counts.all === 0;
   const selectedAsset = useMemo(
     () =>
@@ -456,9 +486,8 @@ export function AssetLibrary({
   const chooseWorkbenchCategory = (next: WorkbenchAssetFilter) => {
     if (!clearSelectedAsset()) return;
     setWorkbenchCategory(next);
-    setViewOverride(null);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
-    setUsageFilter('all');
+    if (next !== workbenchCategory) setUsageFilter('all');
     setUsageFilterMenuOpen(false);
     setPage(1);
   };
@@ -472,7 +501,7 @@ export function AssetLibrary({
   const updateUsageFilter = (
     nextUsage: AssetLibraryUsageFilter,
   ): void => {
-    if (category === 'audio' || category === 'animation') return;
+    if (!usageApplies) return;
     if (!clearSelectedAsset()) return;
     setUsageFilter(nextUsage);
     setUsageFilterMenuOpen(false);
@@ -607,49 +636,69 @@ export function AssetLibrary({
 
   useEffect(() => {
     let active = true;
-    const imageEntries = entries.filter(
-      (entry) => entry.asset.kind === 'image',
-    );
-    setThumbnails(
-      Object.fromEntries(
-        imageEntries.map(({ asset }) => [
-          asset.id,
-          { status: 'loading' as const },
-        ]),
-      ),
-    );
-    if (!snapshot) return () => {
-      active = false;
-    };
-    for (const { asset } of imageEntries) {
+    const imageEntries = new Map(JSON.parse(thumbnailInputs) as [string, string][]);
+    setThumbnails({});
+    if (!thumbnailProjectRoot) return;
+    const requested = new Set<string>();
+    const requestThumbnail = (assetId: string) => {
+      const sha256 = imageEntries.get(assetId);
+      if (!sha256 || requested.has(assetId)) return;
+      requested.add(assetId);
       void window.pandaStage.assets
         .readThumbnail({
-          projectRoot: snapshot.projectRoot,
-          assetId: asset.id,
-          sha256: asset.sha256,
+          projectRoot: thumbnailProjectRoot,
+          assetId,
+          sha256,
         })
         .then((response) => {
           if (!active) return;
           setThumbnails((current) => ({
             ...current,
-            [asset.id]: thumbnailStateFromResponse(response),
+            [assetId]: thumbnailStateFromResponse(response),
           }));
         })
         .catch(() => {
           if (!active) return;
           setThumbnails((current) => ({
             ...current,
-            [asset.id]: {
+            [assetId]: {
               status: 'missing',
               reason: 'error',
             },
           }));
         });
-    }
+    };
+    requestVisibleThumbnail.current = requestThumbnail;
+    if (!compactImport) imageEntries.forEach((_sha256, assetId) => requestThumbnail(assetId));
     return () => {
       active = false;
+      requestVisibleThumbnail.current = () => undefined;
     };
-  }, [entries, snapshot]);
+  }, [compactImport, projectIdentity, thumbnailInputs, thumbnailProjectRoot]);
+
+  useEffect(() => {
+    if (!compactImport) return;
+    if (selectedAssetId) requestVisibleThumbnail.current(selectedAssetId);
+    const scroller = assetContent.current;
+    if (!scroller) return;
+    const cards = scroller.querySelectorAll<HTMLElement>('[data-asset-kind="image"]');
+    const requestCardThumbnail = (card: Element) => {
+      const assetId = card.getAttribute('data-asset-id');
+      if (assetId) requestVisibleThumbnail.current(assetId);
+    };
+    const observer = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(observations => {
+          for (const observation of observations) {
+            if (!observation.isIntersecting) continue;
+            observer?.unobserve(observation.target);
+            requestCardThumbnail(observation.target);
+          }
+        }, { root: scroller, rootMargin: '96px 0px' })
+      : null;
+    if (observer) cards.forEach(card => observer.observe(card));
+    else cards.forEach(requestCardThumbnail);
+    return () => observer?.disconnect();
+  }, [compactImport, entries, pageItems, selectedAssetId, snapshot, view, workbenchCategory]);
 
   const selectAsset = (assetId: string): void => {
     if (
@@ -675,7 +724,7 @@ export function AssetLibrary({
     () => true,
   );
 
-  const display = viewOverride ?? (workbenchCategory === 'audio' || workbenchCategory === 'actions' ? 'list' : 'grid');
+  const display = preference?.display ?? (workbenchCategory === 'audio' || workbenchCategory === 'actions' ? 'list' : 'grid');
   const isCurrentLibraryProject = () => {
     const current = editorProjectStore.getSnapshot();
     return current && snapshot && current.projectRoot === snapshot.projectRoot &&
@@ -1168,10 +1217,6 @@ export function AssetLibrary({
             {compactImport ? <nav aria-label="素材分类" className="workbench-asset-categories">
               {WORKBENCH_CATEGORIES.map(tab => <Button key={tab.id} variant="secondary"
                 aria-pressed={workbenchCategory === tab.id} onClick={() => chooseWorkbenchCategory(tab.id)}>{tab.label}</Button>)}
-              <select aria-label="其他素材分类" value={workbenchCategory === 'animation' || workbenchCategory === 'all' ? workbenchCategory : ''}
-                onChange={event => chooseWorkbenchCategory(event.target.value as WorkbenchAssetFilter)}>
-                <option value="" disabled>更多</option><option value="all">全部</option><option value="animation">动画 / Graphic</option>
-              </select>
             </nav> : null}
           {snapshot && crossProjectImportSession ? (
             <ProjectResourceImportDialog
@@ -1224,7 +1269,7 @@ export function AssetLibrary({
                 ) : null}
               </div>
             </div>
-            <div className="asset-library-usage-filter">
+            {(!compactImport || usageApplies) && <div className="asset-library-usage-filter">
               <button
                 aria-expanded={category !== 'audio' && category !== 'animation' && usageFilterMenuOpen}
                 aria-haspopup="menu"
@@ -1293,7 +1338,13 @@ export function AssetLibrary({
                   ))}
                 </div>
               ) : null}
-            </div>
+            </div>}
+            {compactImport && <select aria-label="素材排序" className="workbench-asset-sort" value={browserSort}
+              onChange={event => updateBrowsingPreferences({ sort: event.target.value as BrowserSort })}>
+              <option value="name">名称 ↑</option>
+              <option value="name-descending">名称 ↓</option>
+              {workbenchCategory !== 'actions' && <option value="type">类型</option>}
+            </select>}
           </div>
           <div
             className="asset-library-browser"
@@ -1318,9 +1369,10 @@ export function AssetLibrary({
               ))}
             </nav> : null}
             {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} grid={display === 'grid'} onPreview={onPreviewDraft}
-              viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => setViewOverride(display === 'grid' ? 'list' : 'grid')}>
+              nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll}
+              viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === 'grid' ? '列表' : '网格'}
-              </Button>} /> : <div className="asset-library-content">
+              </Button>} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}>
               {snapshot ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
                 snapshot={snapshot} images={visibleItems.flatMap((item) =>
                   item.kind === 'asset' && item.entry.asset.kind === 'image' ? [item.entry.asset] : [],
@@ -1431,7 +1483,7 @@ export function AssetLibrary({
               ) : null}
             </div>}
             {compactImport && workbenchCategory !== "actions" && <div className="workbench-asset-footer">
-              <Button variant="secondary" aria-label="切换素材视图" onClick={() => setViewOverride(display === "grid" ? "list" : "grid")}>
+              <Button variant="secondary" aria-label="切换素材视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === "grid" ? "列表" : "网格"}
               </Button>
               <Menu.Root open={itemMenuOpen && Boolean(currentItem)} onOpenChange={setItemMenuOpen}>

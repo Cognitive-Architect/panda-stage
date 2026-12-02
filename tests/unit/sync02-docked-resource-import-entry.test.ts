@@ -160,13 +160,17 @@ describe('SYNC-02 docked resource bar import entries', () => {
     });
   }
 
-  function importProjectButton(): HTMLButtonElement {
-    return document.querySelector<HTMLButtonElement>(
-      '.workbench-resource-bar [data-testid="resource-asset-import-project"]',
-    )!;
+  async function openImportMenu(): Promise<HTMLElement[]> {
+    const trigger = document.querySelector<HTMLButtonElement>('[data-testid="resource-asset-import-menu"]')!;
+    await act(async () => {
+      trigger.dispatchEvent(new PointerEvent('pointerdown', {
+        bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse',
+      }));
+    });
+    return Array.from(document.querySelectorAll<HTMLElement>('.workbench-menu [role="menuitem"]'));
   }
 
-  it('exposes the cross-project import next to the other docked import entries', () => {
+  it('exposes ordinary, FLA and cross-project import in the docked split menu', async () => {
     renderDocked();
 
     const bar = document.querySelector('.workbench-resource-bar');
@@ -174,18 +178,19 @@ describe('SYNC-02 docked resource bar import entries', () => {
     const labels = Array.from(
       bar!.querySelectorAll<HTMLButtonElement>('.workbench-resource-bar > button'),
     ).map((button) => button.getAttribute('aria-label'));
-    expect(labels).toEqual(['导入素材', '导入 FLA', '从其他工程导入']);
+    expect(labels).toEqual(['导入素材', '导入方式']);
+    expect((await openImportMenu()).map(item => item.textContent)).toEqual(['导入素材', '导入 FLA / XFL', '从其他工程导入']);
   });
 
   it('opens the source-project chooser without writing to the project', async () => {
     renderDocked();
     const before = editorProjectStore.getSnapshot()!;
 
-    const button = importProjectButton();
+    const button = (await openImportMenu()).find(item => item.dataset.testid === 'resource-asset-import-project');
     expect(button).not.toBeNull();
 
     await act(async () => {
-      button.click();
+      button!.click();
       await Promise.resolve();
     });
     await act(async () => {
@@ -210,9 +215,10 @@ describe('SYNC-02 docked resource bar import entries', () => {
       items: OPTIONS,
     });
     renderDocked();
+    const item = (await openImportMenu()).find(item => item.dataset.testid === 'resource-asset-import-project');
 
     await act(async () => {
-      importProjectButton().click();
+      item!.click();
     });
     await flush();
 
