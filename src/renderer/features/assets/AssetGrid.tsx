@@ -9,6 +9,7 @@ import {
 import { AnimationLibraryCard } from './AnimationLibraryPanel';
 import { AssetObjectMenu, type AssetObjectCommand } from './AssetObjectMenu';
 import { assetSelectionMode } from './useAssetBrowserSelection';
+import type { ReactNode } from 'react';
 
 export interface AssetGridProps {
   items: readonly AssetLibraryItem[];
@@ -31,6 +32,7 @@ export interface AssetGridProps {
   onItemActivate?(item: AssetLibraryItem): void;
   onItemDragStart?(item: AssetLibraryItem, dataTransfer: DataTransfer): boolean;
   itemCommands?(item: AssetLibraryItem): readonly AssetObjectCommand[];
+  itemEditor?(item: AssetLibraryItem): ReactNode;
 }
 
 export function AssetGrid({
@@ -54,6 +56,7 @@ export function AssetGrid({
   onItemActivate,
   onItemDragStart,
   itemCommands,
+  itemEditor,
 }: AssetGridProps): React.JSX.Element {
   if (items.length === 0) {
     return (
@@ -121,6 +124,7 @@ export function AssetGrid({
           label={item.kind === 'animation' ? item.animation.name : item.entry.asset.name}
           onTarget={() => onItemSelect?.(item, 'context')}>
           {card}
+          {itemEditor?.(item)}
         </AssetObjectMenu>;
       })}
     </div>

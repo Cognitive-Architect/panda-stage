@@ -24,6 +24,7 @@ export interface AssetDetailsProps {
   asset: Asset | null;
   references: readonly { label: string; path: string }[];
   busy: boolean;
+  metadataEditingDisabled?: boolean;
   onDelete: () => void;
   thumbnail?: ThumbnailState;
   presentation?: 'default' | 'portrait' | 'landscape';
@@ -123,6 +124,7 @@ export function AssetDetails({
   asset,
   references,
   busy,
+  metadataEditingDisabled = false,
   onDelete,
   thumbnail,
   presentation = 'default',
@@ -469,6 +471,7 @@ export function AssetDetails({
             名称
             <input
               autoFocus
+              readOnly={metadataEditingDisabled}
               aria-invalid={Boolean(fieldErrors.name)}
               aria-describedby={fieldErrors.name ? 'asset-name-error' : undefined}
               maxLength={200}
@@ -485,6 +488,7 @@ export function AssetDetails({
           <label data-testid="asset-author-usage">
             用途
             <select
+              disabled={metadataEditingDisabled}
               aria-invalid={Boolean(fieldErrors.usage)}
               aria-describedby={fieldErrors.usage ? 'asset-usage-error' : undefined}
               onChange={(event) => updateDraftField('usage', event.target.value)}
@@ -505,6 +509,7 @@ export function AssetDetails({
           <label data-testid="asset-author-keywords">
             关键词
             <input
+              readOnly={metadataEditingDisabled}
               aria-invalid={Boolean(fieldErrors.keywords)}
               aria-describedby={fieldErrors.keywords ? 'asset-keywords-error' : undefined}
               onChange={(event) => updateDraftField('keywords', event.target.value)}

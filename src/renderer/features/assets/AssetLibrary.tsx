@@ -13,12 +13,12 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Check, ChevronLeft, ChevronRight, Filter, Search, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
   scanAssetReferences,
   updateImageAssetAuthorMetadata,
 } from '../../../domain';
-import type { ImageAssetAuthorMetadata } from '../../../domain';
+import type { ImageAsset, ImageAssetAuthorMetadata } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
@@ -37,6 +37,7 @@ import { applyAssetMetadataResponse } from './applyAssetMetadataResponse';
 import { ASSET_DRAG_MIME, writeAssetBrowserDropTarget } from './AssetDropPayload';
 import { AssetDetails } from './AssetDetails';
 import { AssetGrid } from './AssetGrid';
+import { AssetInlineRename } from './AssetInlineRename';
 import type { AssetObjectCommand } from './AssetObjectMenu';
 import { useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
@@ -93,6 +94,22 @@ const WORKBENCH_CATEGORIES = [
 type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'];
 type BrowserDisplay = 'grid' | 'list';
 type BrowserSort = 'name' | 'name-descending' | 'type';
+interface AssetNameDraft {
+  projectIdentity: string;
+  itemId: string;
+  assetId: string;
+  originalName: string;
+  value: string;
+}
+
+function selectedImages(items: readonly AssetLibraryItem[]): ImageAsset[] | null {
+  const unique = new Map<string, ImageAsset>();
+  for (const item of items) {
+    if (item.kind !== 'asset' || item.entry.asset.kind !== 'image') return null;
+    unique.set(item.entry.asset.id, item.entry.asset);
+  }
+  return Array.from(unique.values());
+}
 
 export interface AssetLibraryProps {
   snapshot: EditorProjectSnapshot | null;
@@ -172,13 +189,20 @@ export function AssetLibrary({
     if (scroller) scroller.scrollTop = scrollPositions.current[workbenchCategory] ?? 0;
   }, [compactImport, view, workbenchCategory]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [unusedOnly, setUnusedOnly] = useState(false);
+  const [renameDraft, setRenameDraft] = useState<AssetNameDraft | null>(null);
+  const [batchTarget, setBatchTarget] = useState<string | null>(null);
+  const batchInvoker = useRef<string | null>(null);
   const [usageFilter, setUsageFilter] =
     useState<AssetLibraryUsageFilter>('all');
   const [usageFilterMenuOpen, setUsageFilterMenuOpen] = useState(false);
   const [page, setPage] = useState(1);
   const [selectedAssetId, setSelectedAssetId] =
     useState<string | null>(null);
+  const liveDetailsAssetId = useRef(selectedAssetId);
+  useLayoutEffect(() => { liveDetailsAssetId.current = selectedAssetId; }, [selectedAssetId]);
   const [selectedDetailsOpen, setSelectedDetailsOpen] = useState(false);
+  const pendingDelete = useRef<{ assetId: string; instanceId: number | null } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
     useState<string | null>(null);
@@ -330,13 +354,19 @@ export function AssetLibrary({
   const filterOptions = hideHeading
     ? ASSET_LIBRARY_FILTERS
     : ASSET_LIBRARY_CATEGORIES;
+  const unusedFilterApplies = compactImport && workbenchCategory !== 'animation' && workbenchCategory !== 'actions';
+  const unusedAssetIds = useMemo(() => {
+    if (!snapshot || !unusedFilterApplies || !unusedOnly) return null;
+    return new Set(snapshot.project.assets.filter(asset => !scanAssetReferences(snapshot.project, asset.id).length).map(asset => asset.id));
+  }, [snapshot, unusedFilterApplies, unusedOnly]);
   const visibleItems = useMemo(() => {
-    const filtered = filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all');
+    const matches = filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all');
+    const filtered = unusedAssetIds ? matches.filter(item => item.kind === 'asset' && unusedAssetIds.has(item.entry.asset.id)) : matches;
     if (!compactImport || browserSort === 'name') return filtered;
     if (browserSort === 'name-descending') return [...filtered].reverse();
     const typeOf = (item: AssetLibraryItem) => item.kind === 'animation' ? 'animation' : item.entry.asset.kind;
     return [...filtered].sort((left, right) => typeOf(left).localeCompare(typeOf(right)));
-  }, [browserSort, compactImport, items, searchQuery, usageApplies, usageFilter]);
+  }, [browserSort, compactImport, items, searchQuery, unusedAssetIds, usageApplies, usageFilter]);
   const saveImageMetadata = useCallback(
     (
       assetId: string,
@@ -346,6 +376,7 @@ export function AssetLibrary({
       if (
         !snapshot ||
         !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
         current.projectRoot !== snapshot.projectRoot ||
         current.project.id !== snapshot.project.id
       ) {
@@ -356,7 +387,7 @@ export function AssetLibrary({
         assetId,
         metadata,
       );
-      editorProjectStore.updateProject(project, 'Edit image asset details');
+      if (project !== current.project) editorProjectStore.updateProject(project, 'Edit image asset details');
       const savedAsset = project.assets.find(
         (candidate) => candidate.id === assetId,
       );
@@ -370,7 +401,7 @@ export function AssetLibrary({
         keywords: savedAsset.keywords,
       };
     },
-    [snapshot],
+    [projectInstanceId, snapshot],
   );
   const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';
   const totalPages = isPortraitBrowser
@@ -388,6 +419,17 @@ export function AssetLibrary({
   );
   const visibleItemIds = useMemo(() => pageItems.map(item => item.id), [pageItems]);
   const browserSelection = useAssetBrowserSelection(projectIdentity, visibleItemIds);
+  const selectedItems = pageItems.filter(item => browserSelection.selectedIds.has(item.id));
+  const batchImages = selectedImages(selectedItems);
+  const batchKey = JSON.stringify([projectIdentity, selectedItems.map(item => item.id).sort()]);
+  const activeRenameDraft = renameDraft?.projectIdentity === projectIdentity ? renameDraft : null;
+  useEffect(() => {
+    setBatchTarget(current => current === batchKey ? current : null);
+  }, [batchKey]);
+  useEffect(() => {
+    setRenameDraft(current => current && current.projectIdentity === projectIdentity &&
+      snapshot?.project.assets.some(asset => asset.id === current.assetId) ? current : null);
+  }, [projectIdentity, snapshot]);
 
   const pageEntries = useMemo(
     () => pageItems.flatMap((item) => item.kind === 'asset' ? [item.entry] : []),
@@ -465,7 +507,7 @@ export function AssetLibrary({
           library.querySelectorAll<HTMLElement>('[data-asset-id]'),
         ).find((candidate) => candidate.dataset.assetId === assetId)
       : null);
-    card?.focus({ preventScroll: true });
+    (card ?? library?.querySelector<HTMLElement>('input[type="search"]'))?.focus({ preventScroll: true });
   }, []);
 
   const selectCategory = (nextCategory: AssetLibraryFilter): void => {
@@ -482,6 +524,7 @@ export function AssetLibrary({
     if (!clearSelectedAsset()) return;
     setWorkbenchCategory(next);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
+    if (next === 'animation' || next === 'actions') setUnusedOnly(false);
     if (next !== workbenchCategory) setUsageFilter('all');
     setUsageFilterMenuOpen(false);
     setPage(1);
@@ -696,6 +739,7 @@ export function AssetLibrary({
   }, [compactImport, entries, pageItems, selectedAssetId, snapshot, view, workbenchCategory]);
 
   const selectAsset = (assetId: string, itemId?: string): boolean => {
+    if (pendingDelete.current?.assetId === assetId) return false;
     if (
       selectedDetailsOpen &&
       selectedAssetId !== assetId &&
@@ -764,13 +808,59 @@ export function AssetLibrary({
       commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
     }
     if (item.kind === 'asset') {
-      commands.push({ id: 'details', label: '素材详情', run: () => {
+      commands.push({ id: 'details', label: '素材详情', reason: pendingDelete.current?.assetId === item.entry.asset.id ? '正在删除此素材' : undefined, run: () => {
         const current = findCurrentItem(item.id);
         if (current?.kind !== 'asset') return false;
         return selectAsset(current.entry.asset.id, current.id);
       } });
+      const selection = browserSelection.selectedIds.has(item.id) ? selectedItems : [item];
+      const images = selectedImages(selection);
+      if (selection.length === 1 && item.entry.asset.kind === 'image') {
+        commands.push({ id: 'rename', label: '重命名', run: () => openInlineRename(item.id) });
+      }
+      if (selection.length > 1 && images?.length) {
+        commands.push({ id: 'batch', label: '批量整理…', run: () => {
+          if (!findCurrentItem(item.id)) return false;
+          batchInvoker.current = item.id;
+          setBatchTarget(batchKey);
+          return true;
+        } });
+      }
+      if (selection.length === 1) {
+        commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy ? '等待当前操作完成' : undefined,
+          run: () => { if (findCurrentItem(item.id)) void deleteSelected(item.entry.asset.id); } });
+      }
     }
     return commands;
+  };
+
+  const openInlineRename = (itemId: string): boolean => {
+    const item = findCurrentItem(itemId);
+    if (item?.kind !== 'asset' || item.entry.asset.kind !== 'image' || selectedDetailsOpen) return false;
+    if (activeRenameDraft?.itemId === itemId) {
+      assetContent.current?.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.focus();
+      return true;
+    }
+    if (activeRenameDraft && activeRenameDraft.value !== activeRenameDraft.originalName && !window.confirm('放弃尚未保存的素材名称？')) return false;
+    const { id, name } = item.entry.asset;
+    setRenameDraft({ projectIdentity, itemId, assetId: id, originalName: name, value: name });
+    return true;
+  };
+
+  const finishInlineRename = (draft: AssetNameDraft) => {
+    setRenameDraft(null);
+    window.requestAnimationFrame(() => { if (isCurrentLibraryProject()) focusAssetCard(draft.itemId); });
+  };
+
+  const saveInlineRename = (draft: AssetNameDraft) => {
+    const item = findCurrentItem(draft.itemId);
+    if (draft.projectIdentity !== projectIdentity || item?.kind !== 'asset' || item.entry.asset.kind !== 'image' ||
+      item.entry.asset.id !== draft.assetId) throw new Error('素材已变更，请重新选择。');
+    const asset = item.entry.asset;
+    if (asset.name !== draft.originalName) throw new Error('素材名称已变更，请取消后重新编辑。');
+    if (!draft.value.trim()) throw new Error('请输入素材名称。');
+    saveImageMetadata(asset.id, { name: draft.value, usage: asset.usage, keywords: asset.keywords });
+    finishInlineRename(draft);
   };
 
   const refreshAssetMetadata = useCallback(async (
@@ -896,20 +986,28 @@ export function AssetLibrary({
     [refreshAssetMetadata],
   );
 
-  const deleteSelected = async (): Promise<void> => {
+  const deleteSelected = async (targetId = selectedAssetId): Promise<void> => {
     const current = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
     const asset = current?.project.assets.find(
-      (candidate) => candidate.id === selectedAssetId,
+      (candidate) => candidate.id === targetId,
     );
-    if (!current || !asset) return;
+    if (busy || pendingDelete.current || !current || !asset || instance !== projectInstanceId) return;
+    const knownReferences = scanAssetReferences(current.project, asset.id);
     if (
       !window.confirm(
-        `确认删除素材“${asset.name}”？${hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}Main Process 会再次检查全部项目引用。`,
+        `确认删除素材“${asset.name}”？文件删除后无法撤销。${knownReferences.length ? `当前有 ${knownReferences.length} 处使用，仍被引用时会阻止删除。` : ''}${asset.id === selectedAssetId && hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}`,
       )
     ) {
       setStatus('已取消删除，项目没有发生变化。');
       return;
     }
+    if (editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getSnapshot() !== current) {
+      setStatus('素材状态已变更，请重新确认删除。');
+      return;
+    }
+    const request = { assetId: asset.id, instanceId: instance };
+    pendingDelete.current = request;
     setBusy(true);
     setStatus('正在检查引用并执行一致性删除…');
     try {
@@ -919,22 +1017,29 @@ export function AssetLibrary({
         baseRevision: current.revision,
         assetId: asset.id,
       });
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
       const outcome = applyAssetDeleteResponse(
         response,
         editorProjectStore,
       );
-      setAuthoritativeReferences(outcome.references);
-      setStatus(outcome.status);
-      if (outcome.applied) {
+      const activeDetails = liveDetailsAssetId.current === asset.id;
+      if (activeDetails) setAuthoritativeReferences(outcome.references);
+      setStatus(outcome.references.length && !activeDetails
+        ? `${outcome.status} ${outcome.references.slice(0, 3).map(reference => reference.label).join('、')}` : outcome.status);
+      if (outcome.applied && activeDetails) {
         setSelectedAssetId(null);
         closeSelectedDetails(false, true);
       }
     } catch (error) {
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
       setStatus(
         error instanceof Error ? error.message : '素材删除失败。',
       );
     } finally {
-      setBusy(false);
+      if (pendingDelete.current === request) {
+        pendingDelete.current = null;
+        setBusy(false);
+      }
     }
   };
 
@@ -1064,6 +1169,10 @@ export function AssetLibrary({
   useEffect(() => {
     if (detailsProjectIdentity.current !== projectIdentity) {
       detailsProjectIdentity.current = projectIdentity;
+      if (pendingDelete.current && pendingDelete.current.instanceId !== projectInstanceId) {
+        pendingDelete.current = null;
+        setBusy(false);
+      }
       setCategory(hideHeading ? 'all' : 'background');
       setSearchQuery('');
       setUsageFilter('all');
@@ -1077,7 +1186,7 @@ export function AssetLibrary({
       lastOpenedAssetId.current = null;
       onViewChange('browser');
     }
-  }, [hideHeading, onViewChange, projectIdentity]);
+  }, [hideHeading, onViewChange, projectIdentity, projectInstanceId]);
 
   return (
     <section
@@ -1355,6 +1464,12 @@ export function AssetLibrary({
               <option value="name-descending">名称 ↓</option>
               {workbenchCategory !== 'actions' && <option value="type">类型</option>}
             </select>}
+            {unusedFilterApplies && <button type="button" className="asset-browser-unused-filter"
+              aria-label="仅显示未引用素材" aria-pressed={unusedOnly} title="仅显示未引用素材" onClick={() => {
+                if (clearSelectedAsset()) setUnusedOnly(value => !value);
+              }}>
+              <DecorativeIcon icon={Link2Off} size={16} />
+            </button>}
           </div>
           <div
             className="asset-library-browser"
@@ -1383,14 +1498,28 @@ export function AssetLibrary({
               viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === 'grid' ? '列表' : '网格'}
               </Button>} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
-                onKeyDown={compactImport ? browserSelection.onKeyDown : undefined}
+                onKeyDown={compactImport ? event => {
+                  const target = event.target;
+                  if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target)) return;
+                  const itemId = target.closest<HTMLElement>('[data-asset-browser-item-id]')?.dataset.assetBrowserItemId;
+                  if (!itemId) return;
+                  browserSelection.onKeyDown(event);
+                  if (event.defaultPrevented || event.key !== 'F2' || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                    target.closest('input, textarea, select, [contenteditable], [role="menu"]')) return;
+                  if (itemId && openInlineRename(itemId)) { event.preventDefault(); event.stopPropagation(); }
+                } : undefined}
                 onClick={compactImport ? event => {
-                  if (!(event.target as Element).closest('.asset-browser-item, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
+                  if (!(event.target as Element).closest('.asset-browser-item, .asset-browser-batch, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
                 } : undefined}>
-              {snapshot ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
+              {snapshot && !compactImport ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
                 snapshot={snapshot} images={visibleItems.flatMap((item) =>
                   item.kind === 'asset' && item.entry.asset.kind === 'image' ? [item.entry.asset] : [],
                 )} /> : null}
+              {snapshot && compactImport && batchTarget === batchKey && batchImages?.length ?
+                <BatchImageControls key={batchKey} snapshot={snapshot} images={batchImages} onClose={() => {
+                  setBatchTarget(null);
+                  if (batchInvoker.current) focusAssetCard(batchInvoker.current);
+                }} /> : null}
               {snapshot ? (
   <AssetGrid
                 key={compactImport ? projectIdentity : undefined}
@@ -1415,6 +1544,11 @@ export function AssetLibrary({
                   return Boolean(current && projectInstanceId !== null && targetShot);
                 } : undefined}
                 itemCommands={compactImport ? itemCommands : undefined}
+                itemEditor={activeRenameDraft ? item => item.id === activeRenameDraft.itemId ? (
+                  <AssetInlineRename key={item.id} name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
+                    onChange={value => setRenameDraft(current => current ? { ...current, value } : null)}
+                    onSave={() => saveInlineRename(activeRenameDraft)} onCancel={() => finishInlineRename(activeRenameDraft)} />
+                ) : null : undefined}
                 draggingAssetId={draggingAssetId}
                 onDragEnd={() => {
                   setDraggingAssetId(null);
@@ -1447,6 +1581,8 @@ export function AssetLibrary({
                 emptyMessage={
                   isSearchActive
                     ? '没有匹配的素材'
+                    : unusedAssetIds
+                      ? '没有未引用素材'
                     : category === 'animation'
                       ? '还没有已导入的动画'
                     : isUsageFilterActive
@@ -1542,6 +1678,7 @@ export function AssetLibrary({
               key={selectedAsset?.id ?? 'empty'}
               asset={selectedAsset}
               busy={busy}
+              metadataEditingDisabled={pendingDelete.current?.assetId === selectedAsset?.id && selectedAsset !== null}
               onCancelEdit={() => closeSelectedDetails(true, true)}
               onDelete={() => void deleteSelected()}
               metadataError={
@@ -1628,6 +1765,7 @@ export function AssetLibrary({
                 key={selectedAsset.id}
                 asset={selectedAsset}
                 busy={busy}
+                metadataEditingDisabled={pendingDelete.current?.assetId === selectedAsset.id}
                 onCancelEdit={() => closeSelectedDetails(true, true)}
                 onDelete={() => void deleteSelected()}
                 metadataError={metadataErrors[selectedAsset.id]}

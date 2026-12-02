@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
 import { scanAssetReferences, updateImageAssetsAuthorMetadata, type ImageAsset, type ImageAssetAuthorMetadata } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { BatchRenameFields } from '../properties/BatchRenameFields';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
+import { DecorativeIcon, IconButton } from '../../ui';
 
-export function BatchImageControls({ snapshot, images }: {
+export function BatchImageControls({ snapshot, images, onClose }: {
   snapshot: EditorProjectSnapshot;
   images: readonly ImageAsset[];
+  onClose?: () => void;
 }): React.JSX.Element {
   const [ids, setIds] = useState<readonly string[]>([]);
   const [usage, setUsage] = useState<ImageAssetAuthorMetadata['usage'] | ''>('');
@@ -14,7 +17,9 @@ export function BatchImageControls({ snapshot, images }: {
   const [error, setError] = useState('');
   const [scannedSnapshot, setScannedSnapshot] = useState<EditorProjectSnapshot>();
   const [unusedIds, setUnusedIds] = useState<readonly string[]>([]);
-  const selected = images.filter(({ id }) => ids.includes(id));
+  const panel = useRef<HTMLElement>(null);
+  useLayoutEffect(() => { panel.current?.querySelector<HTMLInputElement>('input')?.focus(); }, []);
+  const selected = onClose ? images : images.filter(({ id }) => ids.includes(id));
   const unused = scannedSnapshot === snapshot
     ? snapshot.project.assets.filter(({ id }) => unusedIds.includes(id))
     : undefined;
@@ -32,9 +37,8 @@ export function BatchImageControls({ snapshot, images }: {
     }
   }
 
-  return <details data-testid="batch-image-controls">
-    <summary>批量整理素材{selected.length ? `（${selected.length}）` : ''}</summary>
-    {images.length ? <ul>{images.map((asset) => <li key={asset.id}>
+  const controls = <>
+    {!onClose && images.length ? <ul>{images.map((asset) => <li key={asset.id}>
       <label><input type="checkbox" checked={ids.includes(asset.id)} onChange={(event) => {
         const checked = event.target.checked;
         setIds((current) => checked ? [...current, asset.id] : current.filter((id) => id !== asset.id));
@@ -55,7 +59,7 @@ export function BatchImageControls({ snapshot, images }: {
         keywords: [...asset.keywords, ...keywords.split(/[,，]/u)],
       }))}>确认分类</button>
     </fieldset> : null}
-    <button type="button" onClick={() => {
+    {!onClose && <button type="button" onClick={() => {
       try {
         const candidates = snapshot.project.assets
           .filter(({ id }) => !scanAssetReferences(snapshot.project, id).length);
@@ -65,9 +69,18 @@ export function BatchImageControls({ snapshot, images }: {
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : '无法扫描未引用素材。');
       }
-    }}>查看未引用素材</button>
+    }}>查看未引用素材</button>}
     {unused ? (unused.length ? <ul>{unused.map((asset) => <li key={asset.id}>{asset.name}</li>)}</ul>
       : <p>没有未引用的素材。</p>) : null}
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (onClose) return <section ref={panel} className="asset-browser-batch" data-testid="batch-image-controls" aria-label="批量整理素材">
+    <header><strong>批量整理（{selected.length}）</strong><IconButton variant="secondary" aria-label="关闭批量整理" onClick={onClose}
+      icon={<DecorativeIcon icon={X} size={15} />} /></header>
+    {controls}
+  </section>;
+  return <details data-testid="batch-image-controls">
+    <summary>批量整理素材{selected.length ? `（${selected.length}）` : ''}</summary>
+    {controls}
   </details>;
 }

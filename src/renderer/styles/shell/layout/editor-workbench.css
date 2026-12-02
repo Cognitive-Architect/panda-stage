@@ -533,6 +533,8 @@
   height: 26px;
   font-size: 11px;
 }
+.workbench-asset-owner .asset-browser-unused-filter { flex: none; width: 28px; padding: 0; }
+.workbench-asset-owner .asset-browser-unused-filter[aria-pressed='true'] { background: var(--ui-color-selected-surface); }
 .editor-workbench .workbench-asset-owner .asset-library-search-control input {
   height: 26px;
   min-height: 26px;
@@ -638,6 +640,20 @@
 .workbench-asset-owner .asset-browser-more[aria-expanded='true'] { opacity: 1; }
 .workbench-asset-owner .asset-grid[data-display='grid'] .asset-browser-item:is(:hover, :focus-within) .asset-card-type-badge { visibility: hidden; }
 .asset-object-menu [data-danger='true'] { color: var(--ui-color-error-text); }
+.workbench-asset-owner .asset-inline-rename {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 24px 24px;
+  gap: 2px;
+  margin-top: 3px;
+}
+.workbench-asset-owner .asset-inline-rename input { min-width: 0; padding: 2px 4px; }
+.workbench-asset-owner .asset-inline-rename button[data-ui-button] { min-width: 0; width: 24px; height: 24px; padding: 0; }
+.workbench-asset-owner .asset-inline-rename small { grid-column: 1 / -1; overflow-wrap: anywhere; color: var(--ui-color-error-text); }
+.workbench-asset-owner .asset-browser-batch { display: grid; gap: 6px; margin-block-end: 8px; }
+.workbench-asset-owner .asset-browser-batch > header { display: flex; align-items: center; justify-content: space-between; }
+.workbench-asset-owner .asset-browser-batch fieldset,
+.workbench-asset-owner .asset-browser-batch :is(input, select) { min-width: 0; max-width: 100%; }
+.workbench-asset-owner .asset-browser-batch ol { max-height: 96px; overflow: auto; overflow-wrap: anywhere; }
 .workbench-asset-footer {
   flex: none;
   border-top: 1px solid var(--ui-color-border);
