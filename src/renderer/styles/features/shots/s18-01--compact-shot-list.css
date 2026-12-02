@@ -221,7 +221,7 @@
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
-:is(.shot-inline-create-name, .shot-inline-create-duration, .shot-inline-input)[aria-invalid='true'] {
+.shot-manager[data-shot-presentation='docked'] :is(.shot-inline-create-name, .shot-inline-create-duration, .shot-inline-input)[aria-invalid='true'] {
   border-color: var(--ui-color-error-border);
 }
 .shot-inline-create-duration-wrap,
