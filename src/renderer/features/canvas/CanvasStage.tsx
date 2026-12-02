@@ -1,4 +1,5 @@
 import { CanvasPropertyPreviewContext } from '../properties/CanvasPropertyPreview';
+import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../properties/LayerOrderControls';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
@@ -478,7 +479,15 @@ export function CanvasStage({
   useEffect(() => {
     if (!assemblingArm) return;
     function onKey(event: KeyboardEvent): void {
-      if (event.key !== 'Escape' || event.defaultPrevented || hasVisibleModal()) return;
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasVisibleModal() ||
+        isEditableKeyboardTarget(event.target) ||
+        isMenuOrModalKeyboardTarget(event.target)
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setAssembly?.(undefined);

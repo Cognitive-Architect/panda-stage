@@ -10,10 +10,29 @@ export interface LiveShotSessionSource {
   getProjectInstanceId(): number | null;
 }
 
+export type ShotDurationParseFailureReason =
+  | 'empty'
+  | 'format'
+  | 'precision'
+  | 'overflow'
+  | 'min';
+
+export type ShotDurationParseResult =
+  | { readonly ok: true; readonly durationMs: number }
+  | {
+      readonly ok: false;
+      readonly reason: ShotDurationParseFailureReason;
+      readonly message: string;
+    };
+
+const STRICT_DECIMAL_SECONDS_PATTERN = /^\d+(?:\.\d+)?$/u;
+const MAX_SAFE_SECONDS_WHOLE = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
+
 /**
- * Commit-time guard for target-bound Shot dialogs (rename, duration, template
- * save/create/delete). Verifies against the live EditorProjectStore rather than
- * relying solely on React effects or a same-ID shot in a reopened project.
+ * Commit-time guard for target-bound Shot dialogs and inline editors (create,
+ * rename, duration, template save/create/delete). Verifies against the live
+ * EditorProjectStore rather than relying solely on React effects or a same-ID
+ * shot in a reopened project.
  */
 export function validateShotSessionCommit(
   source: LiveShotSessionSource,
@@ -39,6 +58,89 @@ export function validateShotSessionCommit(
 }
 
 /**
+ * Returns true while an IME composition session is active (including legacy
+ * Chromium/Windows keyCode 229), so Enter/Esc/shortcuts never commit or cancel
+ * mid-composition.
+ */
+export function isImeComposingEvent(event: {
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}): boolean {
+  return Boolean(
+    event.isComposing ||
+      event.keyCode === 229 ||
+      event.nativeEvent?.isComposing ||
+      event.nativeEvent?.keyCode === 229,
+  );
+}
+
+/**
+ * Strict Q25 decimal seconds parser -> safe integer milliseconds.
+ * Rejects blank, non-decimal/scientific notation, >3 fractional digits,
+ * unsafe integers, and values below SHOT_MIN_DURATION_MS with no silent
+ * rounding, truncation, or clamping.
+ */
+export function parseStrictShotDurationMs(
+  value: string,
+): ShotDurationParseResult {
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    return { ok: false, reason: 'empty', message: '请输入时长。' };
+  }
+  if (!STRICT_DECIMAL_SECONDS_PATTERN.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'format',
+      message: '请输入有效秒数（最多 3 位小数）。',
+    };
+  }
+  const [wholePart, fracPart = ''] = trimmed.split('.');
+  if (fracPart.length > 3) {
+    return {
+      ok: false,
+      reason: 'precision',
+      message: '最多支持 3 位小数（精确到毫秒）。',
+    };
+  }
+  const whole = Number(wholePart);
+  const frac = Number(fracPart.padEnd(3, '0'));
+  if (
+    !Number.isSafeInteger(whole) ||
+    whole > MAX_SAFE_SECONDS_WHOLE ||
+    whole * 1_000 > Number.MAX_SAFE_INTEGER - frac
+  ) {
+    return {
+      ok: false,
+      reason: 'overflow',
+      message: '时长超出安全范围。',
+    };
+  }
+  const durationMs = whole * 1_000 + frac;
+  if (durationMs < SHOT_MIN_DURATION_MS) {
+    return {
+      ok: false,
+      reason: 'min',
+      message: `最短 ${(SHOT_MIN_DURATION_MS / 1_000).toFixed(1)} 秒。`,
+    };
+  }
+  return { ok: true, durationMs };
+}
+
+/**
+ * Lossless compact display for docked Shot rows: strips trailing decimal zeros
+ * while keeping every non-zero millisecond digit (e.g. 3000 -> "3s", 3500 ->
+ * "3.5s", 3347 -> "3.347s"). Never rounds 3347ms down to 3.3s.
+ */
+export function formatLosslessShotDuration(durationMs: number): string {
+  const whole = Math.trunc(durationMs / 1_000);
+  const remainder = Math.abs(durationMs % 1_000);
+  if (remainder === 0) return `${whole}s`;
+  const frac = String(remainder).padStart(3, '0').replace(/0+$/u, '');
+  return `${whole}.${frac}s`;
+}
+
+/**
  * Shared duration drafting rules for every Shot object editor, so the legacy
  * action strip and the docked object menu agree on precision and validation.
  */
@@ -47,12 +149,19 @@ export function formatDurationInput(durationMs: number): string {
 }
 
 export function parseDurationInput(value: string): number {
-  const seconds = Number(value);
-  return Number.isFinite(seconds) ? Math.round(seconds * 1_000) : Number.NaN;
+  const result = parseStrictShotDurationMs(value);
+  if (result.ok) return result.durationMs;
+  if (result.reason === 'min') {
+    const [wholePart, fracPart = ''] = value.trim().split('.');
+    return Number(wholePart) * 1_000 + Number(fracPart.padEnd(3, '0'));
+  }
+  return Number.NaN;
 }
 
 export function isValidShotDuration(durationMs: number): boolean {
-  return Number.isInteger(durationMs) && durationMs >= SHOT_MIN_DURATION_MS;
+  return (
+    Number.isSafeInteger(durationMs) && durationMs >= SHOT_MIN_DURATION_MS
+  );
 }
 
 export function describeDurationInputError(
@@ -60,8 +169,6 @@ export function describeDurationInputError(
   touched: boolean,
 ): string | null {
   if (!touched) return null;
-  if (input.trim() === '') return '请输入时长。';
-  return isValidShotDuration(parseDurationInput(input))
-    ? null
-    : `最短 ${(SHOT_MIN_DURATION_MS / 1_000).toFixed(1)} 秒。`;
+  const result = parseStrictShotDurationMs(input);
+  return result.ok ? null : result.message;
 }

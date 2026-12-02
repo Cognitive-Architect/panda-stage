@@ -84,6 +84,14 @@ export function ShotObjectMenuTrigger({
           align="end"
           className="workbench-menu shot-quick-docked-menu"
           collisionPadding={8}
+          onCloseAutoFocus={(event) => {
+            if (
+              typeof document !== 'undefined' &&
+              document.querySelector('[data-shot-inline-editor="true"]')
+            ) {
+              event.preventDefault();
+            }
+          }}
           sideOffset={4}
         >
           <ShotObjectMenuItems
@@ -118,6 +126,13 @@ export function ShotObjectContextMenu({
           className="workbench-menu shot-quick-docked-menu"
           collisionPadding={8}
           onCloseAutoFocus={(event) => {
+            if (
+              typeof document !== 'undefined' &&
+              document.querySelector('[data-shot-inline-editor="true"]')
+            ) {
+              event.preventDefault();
+              return;
+            }
             if (!onReturnFocus) return;
             event.preventDefault();
             onReturnFocus();

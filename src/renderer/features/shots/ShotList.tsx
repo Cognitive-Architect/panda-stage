@@ -1,8 +1,11 @@
-import type { ReactNode } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotListItem } from './ShotListItem';
-import type { ShotObjectCommand } from './shotObjectCommands';
+import type {
+  ShotObjectCommand,
+  ShotObjectEditorKind,
+} from './shotObjectCommands';
 
 export function nextAvailableShotName(
   shots: readonly Pick<Shot, 'name'>[],
@@ -31,6 +34,23 @@ export interface ShotListProps {
   compactDuration?: boolean;
   /** Docked list: gives every row its own target-bound object commands. */
   objectCommandsFor?: (shot: Shot, index: number) => readonly ShotObjectCommand[];
+  /** Docked list: compact inline creation draft row rendered at top of list. */
+  inlineCreateSlot?: ReactNode;
+  /** Docked list: active inline row edit state, if any. */
+  inlineEdit?: {
+    shotId: string;
+    kind: ShotObjectEditorKind;
+    focusNonce: number;
+  } | null;
+  onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
+  onCommitInlineRename?: (shotId: string, name: string) => string | null;
+  onCommitInlineDuration?: (shotId: string, durationMs: number) => string | null;
+  onCancelInlineEdit?: (shotId: string) => void;
+  onRowKeyDown?: (
+    event: KeyboardEvent<HTMLElement>,
+    shot: Shot,
+    index: number,
+  ) => void;
 }
 
 export function ShotList({
@@ -48,6 +68,13 @@ export function ShotList({
   selectedActions,
   compactDuration = false,
   objectCommandsFor,
+  inlineCreateSlot,
+  inlineEdit = null,
+  onStartInlineEdit,
+  onCommitInlineRename,
+  onCommitInlineDuration,
+  onCancelInlineEdit,
+  onRowKeyDown,
 }: ShotListProps): React.JSX.Element {
   const suggestedName = nextAvailableShotName(shots);
 
@@ -55,6 +82,7 @@ export function ShotList({
     <aside
       aria-label={showHeading ? undefined : '镜头列表'}
       className="shot-list"
+      data-shot-list-keyboard-scope={objectCommandsFor ? 'true' : undefined}
       data-testid="shot-list-view"
     >
       <div
@@ -67,6 +95,7 @@ export function ShotList({
         <h3>镜头列表</h3>
         <span>{shots.length} 个镜头</span>
       </div>
+      {inlineCreateSlot}
       {shots.length === 0 ? (
         <div className="shot-list-empty">
           <strong>还没有镜头</strong>
@@ -78,9 +107,20 @@ export function ShotList({
             <ShotListItem
               disabled={disabled}
               index={index}
+              inlineEditFocusNonce={
+                inlineEdit?.shotId === shot.id ? inlineEdit.focusNonce : 0
+              }
+              inlineEditKind={
+                inlineEdit?.shotId === shot.id ? inlineEdit.kind : null
+              }
               key={shot.id}
+              onCancelInlineEdit={onCancelInlineEdit}
+              onCommitInlineDuration={onCommitInlineDuration}
+              onCommitInlineRename={onCommitInlineRename}
               onDropShot={onMove}
+              onRowKeyDown={onRowKeyDown}
               onSelect={onSelect}
+              onStartInlineEdit={onStartInlineEdit}
               selected={shot.id === selectedShotId}
               project={project}
               projectRoot={projectRoot}

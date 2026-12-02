@@ -9,13 +9,18 @@ import {
   buildShotObjectCommands,
   hasRetainableShotAudio,
 } from '../../src/renderer/features/shots/shotObjectCommands';
+import { ShotInlineCreateRow } from '../../src/renderer/features/shots/ShotInlineCreateRow';
 import {
   describeDurationInputError,
   formatDurationInput,
+  formatLosslessShotDuration,
+  isImeComposingEvent,
   isValidShotDuration,
   parseDurationInput,
+  parseStrictShotDurationMs,
   validateShotSessionCommit,
 } from '../../src/renderer/features/shots/shotObjectEditing';
+import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
@@ -391,9 +396,13 @@ describe('#1556 docked template toolbar and session commit guards', () => {
   });
 });
 
-describe('#1555 shared duration drafting', () => {
-  it('keeps millisecond precision and the existing validation copy', () => {
+describe('#1555/#1557 Q25 strict duration drafting, IME, and conflict guards', () => {
+  it('keeps millisecond precision and lossless display without silent rounding', () => {
     expect(formatDurationInput(3347)).toBe('3.347');
+    expect(formatLosslessShotDuration(3347)).toBe('3.347s');
+    expect(formatLosslessShotDuration(3000)).toBe('3s');
+    expect(formatLosslessShotDuration(3500)).toBe('3.5s');
+    expect(formatLosslessShotDuration(3340)).toBe('3.34s');
     expect(parseDurationInput('3.348')).toBe(3348);
     expect(isValidShotDuration(400)).toBe(false);
     expect(isValidShotDuration(500)).toBe(true);
@@ -401,5 +410,102 @@ describe('#1555 shared duration drafting', () => {
     expect(describeDurationInputError('', true)).toBe('请输入时长。');
     expect(describeDurationInputError('0.4', true)).toBe('最短 0.5 秒。');
     expect(describeDurationInputError('3.347', true)).toBeNull();
+
+    // Strict Q25 rejections: no silent rounding, truncation, or clamping.
+    expect(parseStrictShotDurationMs('3.347')).toEqual({ ok: true, durationMs: 3347 });
+    expect(parseStrictShotDurationMs('3.348')).toEqual({ ok: true, durationMs: 3348 });
+    expect(parseStrictShotDurationMs('0.500')).toEqual({ ok: true, durationMs: 500 });
+    expect(parseStrictShotDurationMs('0.499')).toMatchObject({ ok: false, reason: 'min' });
+    expect(parseStrictShotDurationMs('3.3474')).toMatchObject({ ok: false, reason: 'precision' });
+    expect(parseStrictShotDurationMs('3.3479')).toMatchObject({ ok: false, reason: 'precision' });
+    expect(parseStrictShotDurationMs('1e3')).toMatchObject({ ok: false, reason: 'format' });
+    expect(parseStrictShotDurationMs('NaN')).toMatchObject({ ok: false, reason: 'format' });
+    expect(parseStrictShotDurationMs('Infinity')).toMatchObject({ ok: false, reason: 'format' });
+    expect(parseStrictShotDurationMs('-2')).toMatchObject({ ok: false, reason: 'format' });
+    expect(parseStrictShotDurationMs('   ')).toMatchObject({ ok: false, reason: 'empty' });
+    expect(parseStrictShotDurationMs('9007199254741')).toMatchObject({ ok: false, reason: 'overflow' });
+  });
+
+  it('detects active IME composition via isComposing and legacy keyCode 229', () => {
+    expect(isImeComposingEvent({ isComposing: true, keyCode: 13 })).toBe(true);
+    expect(isImeComposingEvent({ isComposing: false, keyCode: 229 })).toBe(true);
+    expect(isImeComposingEvent({ nativeEvent: { isComposing: true, keyCode: 13 } })).toBe(true);
+    expect(isImeComposingEvent({ nativeEvent: { isComposing: false, keyCode: 229 } })).toBe(true);
+    expect(isImeComposingEvent({ isComposing: false, keyCode: 13 })).toBe(false);
+  });
+
+  it('renders docked rows without nested buttons and renders the inline create row with presets', () => {
+    const project = migrateProject(exampleProject);
+    const dockedMarkup = renderToStaticMarkup(
+      createElement(ShotManager, {
+        presentation: 'docked',
+        hideHeading: true,
+        snapshot: {
+          project,
+          projectRoot: 'D:\\issue1557',
+          dirty: false,
+          revision: 0,
+        },
+      }),
+    );
+    expect(dockedMarkup).toContain('data-shot-list-keyboard-scope="true"');
+    expect(dockedMarkup).toContain('data-testid="shot-inline-name-trigger"');
+    expect(dockedMarkup).toContain('data-testid="shot-inline-duration-trigger"');
+    expect(dockedMarkup).not.toMatch(/<button[^>]*class="shot-list-item-main"/u);
+
+    const createMarkup = renderToStaticMarkup(
+      createElement(ShotInlineCreateRow, {
+        focusNonce: 1,
+        onCancel: vi.fn(),
+        onCreate: vi.fn(() => null),
+        suggestedName: '镜头 4',
+      }),
+    );
+    expect(createMarkup).toContain('data-testid="shot-inline-create-row"');
+    expect(createMarkup).toContain('value="镜头 4"');
+    expect(createMarkup).toContain('data-testid="shot-inline-create-preset-1"');
+    expect(createMarkup).toContain('data-testid="shot-inline-create-preset-3"');
+    expect(createMarkup).toContain('data-testid="shot-inline-create-preset-5"');
+    expect(createMarkup).toContain('data-testid="shot-inline-create-preset-10"');
+  });
+
+  it('prevents LayerOrderControls from deleting a selected canvas layer when Delete originates in the docked shot list', () => {
+    const shotRowTarget = {
+      closest: (selector: string) =>
+        selector.includes('data-shot-list-keyboard-scope') ? ({} as Element) : null,
+    };
+    const originalElement = globalThis.Element;
+    // Simulate a DOM Element target inside the docked shot list keyboard scope.
+    class FakeElement {
+      closest(selector: string) {
+        return shotRowTarget.closest(selector);
+      }
+    }
+    Object.defineProperty(globalThis, 'Element', {
+      value: FakeElement,
+      configurable: true,
+    });
+    try {
+      const target = new FakeElement() as unknown as EventTarget;
+      expect(
+        shouldDeleteSelectedLayer(
+          { key: 'Delete', target, defaultPrevented: false },
+          'layer-1',
+          false,
+        ),
+      ).toBe(false);
+      expect(
+        shouldDeleteSelectedLayer(
+          { key: 'Backspace', target, defaultPrevented: false },
+          'layer-1',
+          false,
+        ),
+      ).toBe(false);
+    } finally {
+      Object.defineProperty(globalThis, 'Element', {
+        value: originalElement,
+        configurable: true,
+      });
+    }
   });
 });

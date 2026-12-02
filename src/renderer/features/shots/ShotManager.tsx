@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react';
 import {
   projectDurationMs,
   ShotServiceError,
@@ -14,18 +14,25 @@ import {
 } from '../../stores/shotStore';
 import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
 import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
+import {
+  isEditableKeyboardTarget,
+  isMenuOrModalKeyboardTarget,
+} from '../properties/LayerOrderControls';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
+import { ShotInlineCreateRow } from './ShotInlineCreateRow';
 import { nextAvailableShotName, ShotList } from './ShotList';
-import { ShotObjectEditDialog } from './ShotObjectEditDialog';
 import { ShotQuickActions } from './ShotQuickActions';
 import {
   buildShotObjectCommands,
   type ShotObjectCommand,
   type ShotObjectEditorKind,
 } from './shotObjectCommands';
-import { validateShotSessionCommit } from './shotObjectEditing';
+import {
+  isImeComposingEvent,
+  validateShotSessionCommit,
+} from './shotObjectEditing';
 import {
   ShotTemplateDialog,
   type ShotTemplateDialogMode,
@@ -51,15 +58,24 @@ export interface ShotManagerProps {
   panelVisible?: boolean;
   /** The formal editor playback owner is preparing or playing. */
   playbackActive?: boolean;
+  /** Monotonic request token from the docked toolbar to open inline creation. */
+  inlineCreateRequestToken?: number;
   /** Monotonic request token from the docked toolbar to open template creation. */
   templateCreateRequestToken?: number;
 }
 
-/** An open object editor, bound to the target and project it was opened on. */
+/** An open inline row editor, bound to the target and project it was opened on. */
 interface ShotObjectEditSession {
   shotId: string;
   kind: ShotObjectEditorKind;
   projectInstanceId: number | null;
+  focusNonce: number;
+}
+
+/** An open inline creation draft at the top of the docked shot list. */
+interface ShotInlineCreateSession {
+  projectInstanceId: number | null;
+  focusNonce: number;
 }
 
 /** A template dialog request, bound to the project instance and optional target Shot. */
@@ -79,6 +95,7 @@ export function ShotManager({
   active = true,
   panelVisible = true,
   playbackActive = false,
+  inlineCreateRequestToken = 0,
   templateCreateRequestToken = 0,
 }: ShotManagerProps): React.JSX.Element {
   const selectedShotId = useSyncExternalStore(
@@ -97,8 +114,11 @@ export function ShotManager({
   const [objectEdit, setObjectEdit] = useState<ShotObjectEditSession | null>(
     null,
   );
+  const [inlineCreate, setInlineCreate] =
+    useState<ShotInlineCreateSession | null>(null);
   const [templateImportSession, setTemplateImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
+  const lastInlineCreateRequestRef = useRef(inlineCreateRequestToken);
   const lastTemplateCreateRequestRef = useRef(templateCreateRequestToken);
   const project = snapshot?.project ?? null;
   const compactList = presentation === 'landscape' || presentation === 'docked';
@@ -119,7 +139,7 @@ export function ShotManager({
     ? shotById(templateRequest.shotId)
     : null;
 
-  // Target edit and template sessions never outlive their target or project instance.
+  // Target edit, inline create, and template sessions never outlive their target or project instance.
   useEffect(() => {
     if (
       objectEdit &&
@@ -129,6 +149,11 @@ export function ShotManager({
     }
   }, [objectEdit, objectEditShot, projectInstanceId]);
   useEffect(() => {
+    if (inlineCreate && inlineCreate.projectInstanceId !== projectInstanceId) {
+      setInlineCreate(null);
+    }
+  }, [inlineCreate, projectInstanceId]);
+  useEffect(() => {
     if (
       templateRequest &&
       (templateRequest.projectInstanceId !== projectInstanceId ||
@@ -137,6 +162,23 @@ export function ShotManager({
       setTemplateRequest(null);
     }
   }, [templateRequest, templateShot, projectInstanceId]);
+  useEffect(() => {
+    if (inlineCreateRequestToken === lastInlineCreateRequestRef.current) {
+      return;
+    }
+    lastInlineCreateRequestRef.current = inlineCreateRequestToken;
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    if (!editorProjectStore.getSnapshot() || liveInstanceId === null) {
+      setStatus('请先打开项目。');
+      return;
+    }
+    setStatus('');
+    setInlineCreate((current) =>
+      current && current.projectInstanceId === liveInstanceId
+        ? { ...current, focusNonce: current.focusNonce + 1 }
+        : { projectInstanceId: liveInstanceId, focusNonce: 1 },
+    );
+  }, [inlineCreateRequestToken]);
   useEffect(() => {
     if (templateCreateRequestToken === lastTemplateCreateRequestRef.current) {
       return;
@@ -206,8 +248,37 @@ export function ShotManager({
     mutate(() => shotStore.duplicate(shotId, options, selection));
   };
 
-  const removeShot = (shotId: string): void => {
-    const target = shotById(shotId);
+  const focusShotRow = (shotId: string): void => {
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(shotId)
+        : shotId;
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(
+          `.shot-list-item[data-shot-id="${escaped}"] [data-shot-row-focusable="true"]`,
+        )
+        ?.focus();
+    });
+  };
+
+  const focusCreateTrigger = (): void => {
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="resource-primary-action"]',
+        )
+        ?.focus();
+    });
+  };
+
+  const removeShot = (
+    shotId: string,
+    options: { focusNeighbor?: boolean } = {},
+  ): void => {
+    const shots = project?.shots ?? [];
+    const targetIndex = shots.findIndex((shot) => shot.id === shotId);
+    const target = targetIndex >= 0 ? shots[targetIndex] : null;
     if (!target) {
       setStatus('该镜头已不在当前项目中。');
       return;
@@ -219,7 +290,15 @@ export function ShotManager({
     ) {
       return;
     }
-    mutate(() => shotStore.remove(shotId));
+    const next = mutate(() => shotStore.remove(shotId));
+    if (next && options.focusNeighbor) {
+      const neighbor =
+        next.shots[targetIndex]?.id ??
+        next.shots[targetIndex - 1]?.id ??
+        null;
+      if (neighbor) focusShotRow(neighbor);
+      else focusCreateTrigger();
+    }
   };
 
   const renameShot = (shotId: string, name: string): boolean => {
@@ -238,10 +317,46 @@ export function ShotManager({
     return mutate(() => shotStore.setDuration(shotId, durationMs)) !== null;
   };
 
+  const commitInlineCreate = (
+    session: ShotInlineCreateSession,
+    name: string,
+    durationMs: number,
+  ): string | null => {
+    if (!active || !panelVisible || playbackActive) {
+      return '当前状态暂不可提交新建镜头。';
+    }
+    const staleError = validateShotSessionCommit(editorProjectStore, {
+      projectInstanceId: session.projectInstanceId,
+      shotId: null,
+    });
+    if (staleError !== null) {
+      setInlineCreate(null);
+      return staleError;
+    }
+    try {
+      const next = shotStore.create({ name, durationMs });
+      setStatus('');
+      setInlineCreate(null);
+      const createdId = next.shots.at(-1)?.id;
+      if (createdId) focusShotRow(createdId);
+      return null;
+    } catch (error) {
+      return shotMutationError(error);
+    }
+  };
+
+  const cancelInlineCreate = (): void => {
+    setInlineCreate(null);
+    focusCreateTrigger();
+  };
+
   const commitObjectEdit = (
     session: ShotObjectEditSession,
     action: () => Project,
   ): string | null => {
+    if (!active || !panelVisible || playbackActive) {
+      return '当前状态暂不可提交修改。';
+    }
     const staleError = validateShotSessionCommit(editorProjectStore, {
       projectInstanceId: session.projectInstanceId,
       shotId: session.shotId,
@@ -253,7 +368,7 @@ export function ShotManager({
     try {
       action();
       setStatus('');
-      closeObjectEditor();
+      closeObjectEditor(session.shotId);
       return null;
     } catch (error) {
       return shotMutationError(error);
@@ -359,20 +474,6 @@ export function ShotManager({
     }
   };
 
-  const focusRowObjectTrigger = (shotId: string): void => {
-    const escaped =
-      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-        ? CSS.escape(shotId)
-        : shotId;
-    requestAnimationFrame(() => {
-      document
-        .querySelector<HTMLButtonElement>(
-          `.shot-list-item[data-shot-id="${escaped}"] [data-testid="shot-quick-more"]`,
-        )
-        ?.focus();
-    });
-  };
-
   const openObjectEditor = (
     shotId: string,
     kind: ShotObjectEditorKind,
@@ -388,13 +489,75 @@ export function ShotManager({
       return;
     }
     setStatus('');
-    setObjectEdit({ shotId, kind, projectInstanceId: liveInstanceId });
+    setObjectEdit((current) =>
+      current &&
+      current.shotId === shotId &&
+      current.kind === kind &&
+      current.projectInstanceId === liveInstanceId
+        ? { ...current, focusNonce: current.focusNonce + 1 }
+        : { shotId, kind, projectInstanceId: liveInstanceId, focusNonce: 1 },
+    );
   };
 
-  const closeObjectEditor = (): void => {
-    const shotId = objectEdit?.shotId;
+  const closeObjectEditor = (targetShotId?: string): void => {
+    const shotId = targetShotId ?? objectEdit?.shotId;
     setObjectEdit(null);
-    if (shotId) focusRowObjectTrigger(shotId);
+    if (shotId) focusShotRow(shotId);
+  };
+
+  const handleRowKeyDown = (
+    event: KeyboardEvent<HTMLElement>,
+    shot: Shot,
+    index: number,
+  ): void => {
+    if (
+      !objectMenu ||
+      !active ||
+      !panelVisible ||
+      playbackActive ||
+      !snapshot ||
+      isImeComposingEvent(event) ||
+      isEditableKeyboardTarget(event.target) ||
+      isMenuOrModalKeyboardTarget(event.target)
+    ) {
+      return;
+    }
+    const shots = project?.shots ?? [];
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const nextIndex =
+        event.key === 'ArrowDown'
+          ? Math.min(shots.length - 1, index + 1)
+          : Math.max(0, index - 1);
+      const nextShot = shots[nextIndex];
+      if (nextShot) focusShotRow(nextShot.id);
+      return;
+    }
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      shotStore.select(shot.id);
+      return;
+    }
+    if (event.key === 'F2') {
+      event.preventDefault();
+      openObjectEditor(shot.id, 'rename');
+      return;
+    }
+    if (
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'd'
+    ) {
+      event.preventDefault();
+      duplicateShot(shot.id, {}, 'preserve-current');
+      return;
+    }
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      event.preventDefault();
+      event.stopPropagation();
+      removeShot(shot.id, { focusNeighbor: true });
+    }
   };
 
   const duplicateSelectedShot = (): void => {
@@ -439,7 +602,7 @@ export function ShotManager({
           'preserve-current',
         ),
       onSaveTemplate: () => openTemplateRequest('save', shot.id),
-      onRemove: () => removeShot(shot.id),
+      onRemove: () => removeShot(shot.id, { focusNeighbor: true }),
     });
 
   const openCrossProjectTemplateImport = async (
@@ -551,12 +714,59 @@ export function ShotManager({
         <div className="shot-workspace">
           <ShotList
             disabled={!snapshot}
+            inlineCreateSlot={
+              objectMenu &&
+              inlineCreate &&
+              inlineCreate.projectInstanceId === projectInstanceId ? (
+                <ShotInlineCreateRow
+                  disabled={!snapshot || playbackActive}
+                  focusNonce={inlineCreate.focusNonce}
+                  key={`create:${inlineCreate.projectInstanceId ?? 'none'}`}
+                  onCancel={cancelInlineCreate}
+                  onCreate={(name, durationMs) =>
+                    commitInlineCreate(inlineCreate, name, durationMs)
+                  }
+                  suggestedName={nextAvailableShotName(project?.shots ?? [])}
+                />
+              ) : undefined
+            }
+            inlineEdit={
+              objectMenu &&
+              objectEdit &&
+              objectEditShot &&
+              objectEdit.projectInstanceId === projectInstanceId
+                ? {
+                    shotId: objectEdit.shotId,
+                    kind: objectEdit.kind,
+                    focusNonce: objectEdit.focusNonce,
+                  }
+                : null
+            }
             key={project?.id ?? 'no-project'}
+            onCancelInlineEdit={(shotId) => closeObjectEditor(shotId)}
+            onCommitInlineDuration={(shotId, durationMs) => {
+              if (!objectEdit || objectEdit.shotId !== shotId) {
+                return '该镜头已不在当前项目中。';
+              }
+              return commitObjectEdit(objectEdit, () =>
+                shotStore.setDuration(shotId, durationMs),
+              );
+            }}
+            onCommitInlineRename={(shotId, name) => {
+              if (!objectEdit || objectEdit.shotId !== shotId) {
+                return '该镜头已不在当前项目中。';
+              }
+              return commitObjectEdit(objectEdit, () =>
+                shotStore.rename(shotId, name),
+              );
+            }}
             onCreate={createShot}
             onMove={(shotId, targetIndex) => {
               mutate(() => shotStore.move(shotId, targetIndex));
             }}
+            onRowKeyDown={objectMenu ? handleRowKeyDown : undefined}
             onSelect={(shotId) => shotStore.select(shotId)}
+            onStartInlineEdit={objectMenu ? openObjectEditor : undefined}
             objectCommandsFor={objectMenu ? objectCommandsFor : undefined}
             project={project}
             projectRoot={snapshot?.projectRoot}
@@ -611,27 +821,6 @@ export function ShotManager({
         <output aria-live="polite" className="shot-manager-status">
           {status}
         </output>
-      ) : null}
-      {objectEdit &&
-      objectEditShot &&
-      objectEdit.projectInstanceId === projectInstanceId ? (
-        <ShotObjectEditDialog
-          disabled={!snapshot}
-          key={`${objectEdit.kind}:${objectEdit.shotId}:${objectEdit.projectInstanceId ?? 'none'}`}
-          kind={objectEdit.kind}
-          onClose={closeObjectEditor}
-          onRename={(name) =>
-            commitObjectEdit(objectEdit, () =>
-              shotStore.rename(objectEdit.shotId, name),
-            )
-          }
-          onSetDuration={(durationMs) =>
-            commitObjectEdit(objectEdit, () =>
-              shotStore.setDuration(objectEdit.shotId, durationMs),
-            )
-          }
-          shot={objectEditShot}
-        />
       ) : null}
       {templateRequest &&
       templateRequest.projectInstanceId === projectInstanceId &&

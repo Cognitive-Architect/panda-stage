@@ -230,6 +230,7 @@ export function ResourceActivityDock({
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
   const [assetReviewCloseRequest, setAssetReviewCloseRequest] = useState(0);
+  const [shotInlineCreateRequest, setShotInlineCreateRequest] = useState(0);
   const [shotTemplateCreateRequest, setShotTemplateCreateRequest] = useState(0);
   const [pendingExternalAdaptiveCharacter, setPendingExternalAdaptiveCharacter] = useState<{
     readonly characterId: string;
@@ -521,7 +522,13 @@ export function ResourceActivityDock({
           }
         : {
             label: '新建镜头',
-            onClick: () => setShotView('create'),
+            onClick: () => {
+              if (docked) {
+                setShotInlineCreateRequest((token) => token + 1);
+              } else {
+                setShotView('create');
+              }
+            },
           }
       : activeActivity === 'assets'
         ? assetView === 'details'
@@ -952,6 +959,7 @@ export function ResourceActivityDock({
                   presentation={
                     docked ? 'docked' : landscapePresentation ? 'landscape' : 'default'
                   }
+                  inlineCreateRequestToken={shotInlineCreateRequest}
                   shotEditorPresentation={shotEditorPresentation}
                   snapshot={snapshot}
                   templateCreateRequestToken={shotTemplateCreateRequest}

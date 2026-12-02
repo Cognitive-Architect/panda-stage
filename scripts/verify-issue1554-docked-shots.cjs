@@ -2,7 +2,7 @@
 // Real production Main/preload/EditorShell/Dockview. Native pointer/key input,
 // real asset reads, formal Shot commands, History and saved project assertions.
 // Only thumbnail error is deliberately fault-injected (canvas encoder failure).
-/* global document, window, MutationObserver, HTMLCanvasElement, HTMLInputElement, DataTransfer, DragEvent, getComputedStyle */
+/* global document, window, MutationObserver, HTMLCanvasElement, HTMLInputElement, DataTransfer, DragEvent, KeyboardEvent, getComputedStyle */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -341,9 +341,19 @@ async function run() {
   await delay(80);
   assert.deepEqual(await geometry(), unselectedGeometry, 'hover does not change core geometry');
   colors.hover = await js(id => getComputedStyle(document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`)).backgroundColor, readyId);
-  await click(row(readyId) + ' .shot-list-item-main');
+  const selectRow = async (shotId) => {
+    await click(row(shotId) + ' .shot-list-item-order');
+    await wait(id => document.querySelector('.shot-list-item-selected')?.dataset.shotId === id, 'select row ' + shotId, shotId);
+  };
+  await selectRow(readyId);
   assert.equal((await state()).selected, readyId);
   assert.equal((await state()).revision, before.revision);
+  // S03: no nested interactive buttons/inputs inside buttons in docked rows.
+  assert.equal(await js(() => document.querySelectorAll('.shot-list-item button button, .shot-list-item button input').length), 0,
+    'docked rows never nest buttons or inputs inside a button');
+  // S03: lossless duration display keeps 3347ms distinct as 3.347s (never 3.3s).
+  assert.equal(await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-duration-trigger"]`).textContent.trim(), emptyId),
+    '3.347s', '3347ms renders losslessly as 3.347s');
   const baseline = await geometry();
   assert.deepEqual(baseline, unselectedGeometry, 'selection does not change core geometry');
   colors.selected = await js(id => getComputedStyle(document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`)).backgroundColor, readyId);
@@ -372,23 +382,49 @@ async function run() {
   await key('Escape');
   assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
     document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'focus returns to the row trigger');
+
+  // S03: in-place rename (no modal dialog), blur preserves draft, IME Enter/Esc ignored, cancel restores formal name.
   await command(readyId, 'rename');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'native edit dialog above clipping');
-  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头名称'), 'rename input receives keyboard focus');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'in-place rename editor');
+  assert.equal(await js(() => document.querySelectorAll('dialog[open]').length), 0, 'docked rename is in-place, not a modal dialog');
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-inline-rename-input'), 'rename input receives keyboard focus without menu stealing it');
   const beforeCancel = await state();
-  await input('[aria-label="镜头名称"]', 'Cancelled name');
+  await input('[data-testid="shot-inline-rename-input"]', 'Cancelled name');
+  // Normal blur must neither commit nor discard the valid draft.
+  await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]').blur());
+  await delay(80);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Cancelled name',
+    'normal blur preserves the inline rename draft without committing');
+  assert.deepEqual(await state(), beforeCancel, 'blur does not mutate Project or History');
+  // IME composing Enter & Escape must not submit or cancel.
+  await js(() => {
+    const el = document.querySelector('[data-testid="shot-inline-rename-input"]');
+    el.focus();
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+    const e229 = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    Object.defineProperty(e229, 'keyCode', { value: 229 });
+    el.dispatchEvent(e229);
+  });
+  await delay(60);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Cancelled name',
+    'IME composing Enter/Escape does not commit or cancel');
   await key('Escape');
-  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  assert(await js(() => !document.querySelector('[data-testid="shot-inline-rename-input"]')));
   assert.deepEqual(await state(), beforeCancel, 'cancelled edit leaves Project revision and History unchanged');
-  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
-    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'cancelled edit restores the source row trigger focus');
+  assert(await js(id => document.activeElement?.dataset.shotRowFocusable === 'true' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'cancelled edit restores focus to its source row');
   await command(readyId, 'rename');
-  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').value),
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'reopened inline rename');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]').value),
     project.shots.find(shot => shot.id === readyId).name, 'reopened rename uses the formal name, not the cancelled draft');
-  assert(await js(() => document.querySelector('[data-testid="shot-quick-rename-apply"]').disabled),
-    'unchanged reopened name cannot submit');
-  await input('[aria-label="镜头名称"]', 'Renamed real Shot');
-  await click(test('shot-quick-rename-apply'));
+  // Net-zero Enter closes cleanly without mutating Project or History.
+  await key('Enter');
+  assert(await js(() => !document.querySelector('[data-testid="shot-inline-rename-input"]')));
+  assert.deepEqual(await state(), beforeCancel, 'net-zero rename Enter does not mutate Project or History');
+  await command(readyId, 'rename');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'inline rename commit');
+  await input('[data-testid="shot-inline-rename-input"]', 'Renamed real Shot');
+  await click(test('shot-inline-rename-apply'));
   let saved = await save();
   assert.equal(saved.shots.find(s => s.id === readyId).name, 'Renamed real Shot');
   assert.equal((await state()).undo, before.undo + 1);
@@ -396,51 +432,57 @@ async function run() {
   await wait(() => document.querySelector('.shot-list-item-selected strong').textContent !== 'Renamed real Shot', 'Undo actual rename');
   await click('[aria-label="重做"]');
 
-  // #1554 follow-up: preserve exact millisecond input and reset cancelled drafts.
-  await click(row(emptyId) + ' .shot-list-item-main');
+  // S03 / Q25: exact millisecond in-place duration editing & strict decimal rejections.
+  await selectRow(emptyId);
   const beforePrecision = await state();
   assert.equal(beforePrecision.selected, emptyId);
-  const durationInputSelector = '[aria-label="镜头时长（秒）"]';
+  const durationInputSelector = '[data-testid="shot-inline-duration-input"]';
   await command(emptyId, 'duration');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'precise duration editor');
+  await wait(selector => Boolean(document.querySelector(selector)), 'in-place precise duration editor', durationInputSelector);
   assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
     '3.347', 'opening the editor preserves the formal 3347ms value');
-  assert(await js(selector => document.querySelector(selector).checkValidity(), durationInputSelector),
-    'the exact millisecond value is a valid native number input');
-  assert(await js(() => document.querySelector('[data-testid="shot-quick-duration-apply"]').disabled),
-    'unchanged duration cannot submit');
+  // Net-zero Enter closes without changing Project or History.
   await key('Enter');
+  assert(await js(selector => !document.querySelector(selector), durationInputSelector));
   assert.deepEqual(await state(), beforePrecision, 'unchanged Enter does not change Project or History');
 
-  await input(durationInputSelector, '0.4');
-  assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector),
-    'true', 'invalid duration exposes its field error');
-  await click(test('shot-quick-duration-cancel'));
-  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  // Reopen via direct click on the duration trigger and test strict Q25 rejections.
+  await click(row(emptyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await wait(selector => Boolean(document.querySelector(selector)), 'direct click opens inline duration editor', durationInputSelector);
+  for (const invalidVal of ['0.499', '3.3474', '1e3']) {
+    await input(durationInputSelector, invalidVal);
+    await click(test('shot-inline-duration-apply'));
+    assert(await js(selector => Boolean(document.querySelector(selector)), durationInputSelector),
+      'invalid duration ' + invalidVal + ' stays open');
+    assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector),
+      'true', 'invalid duration ' + invalidVal + ' exposes field error');
+    assert.deepEqual(await state(), beforePrecision, 'invalid duration ' + invalidVal + ' does not mutate Project or History');
+  }
+  await click(test('shot-inline-duration-cancel'));
+  assert(await js(selector => !document.querySelector(selector), durationInputSelector));
   assert.deepEqual(await state(), beforePrecision, 'duration cancellation does not mutate Project or History');
-  await command(emptyId, 'duration');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopened duration editor');
+  await click(row(emptyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await wait(selector => Boolean(document.querySelector(selector)), 'reopened duration editor', durationInputSelector);
   assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
     '3.347', 'reopened duration uses the formal value, not the cancelled draft');
   assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector),
     'false', 'reopening clears stale validation feedback');
-  assert(await js(() => document.querySelector('[data-testid="shot-quick-duration-apply"]').disabled));
   await input(durationInputSelector, '3.348');
-  assert(await js(selector => document.querySelector(selector).checkValidity(), durationInputSelector),
-    'a one-millisecond change is valid');
-  await click(test('shot-quick-duration-apply'));
+  await click(test('shot-inline-duration-apply'));
   assert.equal((await state()).revision, beforePrecision.revision + 1);
   assert.equal((await state()).undo, beforePrecision.undo + 1);
   saved = await save();
   assert.equal(saved.shots.find(s => s.id === emptyId).durationMs, 3348,
     'formal save preserves the exact one-millisecond change');
+  assert.equal(await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-duration-trigger"]`).textContent.trim(), emptyId),
+    '3.348s', 'updated 3348ms renders losslessly as 3.348s');
 
-  // S02 / #1556: every row owns a discoverable object entry, and operating on
-  // a foreign row B never disturbs A's full editing context (layer selection,
-  // camera selection, non-zero playhead, revision, and History).
+  // S02/S03: every row owns a discoverable object entry, and operating on
+  // a foreign row B (via menu, double-click name, or click duration) never
+  // disturbs A's full editing context (layer selection, camera selection, non-zero playhead).
   assert.equal(await js(() => document.querySelectorAll('.shot-list-item [data-testid="shot-quick-more"]').length),
     saved.shots.length, 'every docked row exposes its own more entry');
-  await click(row(firstId) + ' .shot-list-item-main');
+  await selectRow(firstId);
   await click(`[data-testid="layer-list-row-${firstCharLayerId}"] .workbench-layer-name`);
   await wait(id => document.querySelector('.workbench-layer-row[data-selected="true"]')?.dataset.layerId === id, 'A layer selected', firstCharLayerId);
   // Seek playhead to a non-zero time on A by clicking the real timeline ruler.
@@ -490,65 +532,99 @@ async function run() {
   await key('Escape');
   assert.deepEqual(await contextState(), beforeForeign, 'opening/closing more menu leaves A full context untouched');
 
-  // #1556 P2-01: formal business rejections (duplicate name & content-boundary
-  // duration) stay visible inside the modal dialog without closing, preserve
+  // S03: double-clicking B's name & clicking B's duration open B's inline editor without activating B or resetting A!
+  const bNamePoint = await js(id => {
+    const r = document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-name-trigger"]`).getBoundingClientRect();
+    return { x: Math.round(r.x + Math.min(20, r.width / 2)), y: Math.round(r.y + r.height / 2) };
+  }, readyId);
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...bNamePoint });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...bNamePoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...bNamePoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...bNamePoint, button: 'left', clickCount: 2 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...bNamePoint, button: 'left', clickCount: 2 });
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'double-click B name opens inline rename');
+  assert.deepEqual(await contextState(), beforeForeign, 'double-clicking B name never selects B or disturbs A context');
+  await key('Escape');
+  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B double-click rename');
+
+  // Local keyboard on A's row: ArrowDown moves focus to B without selecting B; F2 opens B's rename;
+  // Delete on focused row triggers shot delete (NOT canvas layer delete!).
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-shot-row-focusable="true"]`).focus(), firstId);
+  await key('Down');
+  assert(await js(id => document.activeElement?.closest('.shot-list-item')?.dataset.shotId === id, readyId),
+    'ArrowDown moves keyboard focus to B without activating B');
+  assert.deepEqual(await contextState(), beforeForeign, 'ArrowDown keeps A selected with layer & playhead intact');
+  await key('F2');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'F2 opens inline rename on focused row B');
+  assert.deepEqual(await contextState(), beforeForeign, 'F2 rename on B preserves A context');
+  await key('Escape');
+  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'Escape closes F2 rename');
+  // Delete on focused shot row B while A's canvas layer is selected must NOT delete A's layer.
+  await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
+  await key('Delete');
+  assert(await js(() => window.shotDeleteConfirmation.length === 1), 'Delete on focused shot row triggers shot delete confirmation');
+  assert.deepEqual(await contextState(), beforeForeign, 'Delete on shot row does NOT delete selected canvas layer on A');
+
+  // #1556/#1557 P2-01: formal business rejections (duplicate name & content-boundary
+  // duration) stay visible inline inside the target row without closing, preserve
   // draft/focus/target, do not duplicate into background status, and keep A intact.
   await openRowContextMenu(readyId);
   await delay(150);
   await click('.shot-quick-docked-menu[data-state="open"] [data-testid="shot-quick-rename"]');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'target-bound rename from the context menu');
-  await input('[aria-label="镜头名称"]', '真实合成与故障反馈');
-  await click(test('shot-quick-rename-apply'));
-  assert(await js(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]'))),
-    'duplicate name rejection keeps rename dialog open');
-  const duplicateNameError = await js(() => document.querySelector('[data-testid="shot-quick-rename-error"]')?.textContent?.trim() ?? '');
-  assert(duplicateNameError.length > 0, 'duplicate name rejection is visible inline in the dialog');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'target-bound inline rename from context menu');
+  await input('[data-testid="shot-inline-rename-input"]', '真实合成与故障反馈');
+  await click(test('shot-inline-rename-apply'));
+  assert(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]'))),
+    'duplicate name rejection keeps inline rename open');
+  const duplicateNameError = await js(() => document.querySelector('[data-testid="shot-inline-rename-error"]')?.textContent?.trim() ?? '');
+  assert(duplicateNameError.length > 0, 'duplicate name rejection is visible inline in the row');
   assert.equal(await js(() => document.querySelector('.shot-manager-status')?.textContent?.trim() ?? ''), '',
-    'dialog error is not duplicated into background status');
-  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').value), '真实合成与故障反馈',
+    'inline rename error is not duplicated into background status');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]').value), '真实合成与故障反馈',
     'duplicate name rejection preserves the user draft');
-  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头名称'),
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-inline-rename-input'),
     'duplicate name rejection preserves focus on the rename input');
   assert.deepEqual(await contextState(), beforeForeign, 'rejected rename does not mutate Project/History or A context');
   await key('Escape');
-  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  assert(await js(() => !document.querySelector('[data-testid="shot-inline-rename-input"]')));
   await command(readyId, 'rename');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopen rename after error');
-  assert.equal(await js(() => document.querySelector('[data-testid="shot-quick-rename-error"]')), null,
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'reopen inline rename after error');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-error"]')), null,
     'reopening after cancel clears rename session error');
-  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').getAttribute('aria-invalid')), 'false');
-  await input('[aria-label="镜头名称"]', 'Context renamed target B');
-  await click(test('shot-quick-rename-apply'));
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]').getAttribute('aria-invalid')), 'false');
+  await input('[data-testid="shot-inline-rename-input"]', 'Context renamed target B');
+  await click(test('shot-inline-rename-apply'));
   saved = await save();
   assert.equal(saved.shots.find(s => s.id === readyId).name, 'Context renamed target B');
   await assertLayerContextPreserved('renaming B');
   assert.equal((await state()).undo, beforeForeign.undo + 1);
 
-  // Content-boundary duration rejection on B (0.5s is valid >= 0.5s but shorter than B's dialogue/action).
+  // Content-boundary duration rejection on B opened by clicking B's duration trigger directly.
   const beforeDurationError = await contextState();
-  await command(readyId, 'duration');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'target B duration editor');
+  await click(row(readyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await wait(selector => Boolean(document.querySelector(selector)), 'target B inline duration editor', durationInputSelector);
+  assert.deepEqual(await contextState(), beforeDurationError, 'clicking B duration trigger never activates B');
   await input(durationInputSelector, '0.5');
-  await click(test('shot-quick-duration-apply'));
-  assert(await js(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]'))),
-    'content-boundary duration rejection keeps duration dialog open');
-  const durationBoundaryError = await js(() => document.querySelector('[data-testid="shot-quick-duration-error"]')?.textContent?.trim() ?? '');
-  assert(durationBoundaryError.length > 0, 'content-boundary duration rejection is visible inline in the dialog');
+  await click(test('shot-inline-duration-apply'));
+  assert(await js(selector => Boolean(document.querySelector(selector)), durationInputSelector),
+    'content-boundary duration rejection keeps inline duration open');
+  const durationBoundaryError = await js(() => document.querySelector('[data-testid="shot-inline-duration-error"]')?.textContent?.trim() ?? '');
+  assert(durationBoundaryError.length > 0, 'content-boundary duration rejection is visible inline in the row');
   assert.equal(await js(() => document.querySelector('.shot-manager-status')?.textContent?.trim() ?? ''), '',
-    'duration dialog error is not duplicated into background status');
+    'inline duration error is not duplicated into background status');
   assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector), '0.5',
     'content-boundary rejection preserves the duration draft');
-  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头时长（秒）'),
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-inline-duration-input'),
     'content-boundary rejection preserves focus on the duration input');
   assert.deepEqual(await contextState(), beforeDurationError, 'rejected duration does not mutate Project/History or A context');
-  await click(test('shot-quick-duration-cancel'));
+  await click(test('shot-inline-duration-cancel'));
   await command(readyId, 'duration');
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopen duration after error');
-  assert.equal(await js(() => document.querySelector('[data-testid="shot-quick-duration-error"]')), null,
+  await wait(selector => Boolean(document.querySelector(selector)), 'reopen inline duration after error', durationInputSelector);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-duration-error"]')), null,
     'reopening clears duration session error');
   assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector), 'false');
   await input(durationInputSelector, '3.500');
-  await click(test('shot-quick-duration-apply'));
+  await click(test('shot-inline-duration-apply'));
   saved = await save();
   assert.equal(saved.shots.find(s => s.id === readyId).durationMs, 3500);
   await assertLayerContextPreserved('updating B duration');
@@ -680,16 +756,51 @@ async function run() {
   assert.equal(saved.shots.length, shotsBeforeTemplateCreate + 2);
   assert(saved.shots.some(shot => shot.name === '跨工程模板 镜头' && shot.layers.length > 0));
   assert(await js(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'saved'));
+  // S03: top-of-list inline creation keeps existing rows visible, presets update draft only,
+  // re-clicking create focuses existing draft, activity switch preserves draft, and commit appends + activates.
+  const beforeInlineCreate = await state();
+  const countBeforeInlineCreate = saved.shots.length;
   await click(test('resource-primary-action'));
-  await input('.shot-create-form input:not([type="number"])', 'Created through desktop');
-  await click('.shot-create-form button[type="submit"]');
-  saved = await save(); assert(saved.shots.some(s => s.name === 'Created through desktop'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'top-of-list inline create row');
+  assert.equal(await js(() => document.querySelectorAll('.shot-list-item').length), countBeforeInlineCreate,
+    'inline create keeps the existing shot list visible underneath');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-duration"]').value), '3',
+    'inline create defaults to 3s');
+  // Clicking presets only updates the draft, never writes.
+  await click(test('shot-inline-create-preset-5'));
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-duration"]').value), '5');
+  assert.deepEqual(await state(), beforeInlineCreate, 'clicking a preset does not create a shot');
+  await input('[data-testid="shot-inline-create-name"]', 'Created through desktop');
+  // Re-clicking create focuses the existing draft instead of overwriting it.
+  await click(test('resource-primary-action'));
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]').value), 'Created through desktop',
+    're-triggering create preserves the existing draft');
+  // Switching resource activity and returning preserves the valid inline create draft.
+  await click('[data-testid="resource-activity-tabs"] [data-activity="assets"]');
+  await delay(100);
+  await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]')?.value), 'Created through desktop',
+    'activity switch preserves the valid inline create draft');
+  // Strict precision rejection on inline create (no silent rounding).
+  await input('[data-testid="shot-inline-create-duration"]', '2.3456');
+  await click(test('shot-inline-create-submit'));
+  assert(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-create-error"]'))),
+    'inline create rejects >3 decimal digits');
+  assert.deepEqual(await state(), beforeInlineCreate, 'invalid inline create does not mutate Project');
+  // Commit valid 5s duration -> appends to end and activates new shot.
+  await click(test('shot-inline-create-preset-5'));
+  await click(test('shot-inline-create-submit'));
+  await wait(() => !document.querySelector('[data-testid="shot-inline-create-row"]'), 'inline create closes on commit');
+  saved = await save();
+  assert.equal(saved.shots.at(-1).name, 'Created through desktop', 'inline create appends the new shot to the end');
+  assert.equal(saved.shots.at(-1).durationMs, 5000);
+  assert.equal((await state()).selected, saved.shots.at(-1).id, 'inline create activates the newly created shot');
   await click(test('resource-shot-auto-scene'));
   await wait(() => Boolean(document.querySelector('.auto-scene-panel')), 'Auto Scene real component');
   await click(test('resource-primary-action'));
 
   // Deleting a non-current target keeps the current Shot and the real target name.
-  await click(row(emptyId) + ' .shot-list-item-main');
+  await selectRow(emptyId);
   await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
   const beforeForeignDelete = await state();
   await command(readyId, 'delete');
@@ -713,7 +824,7 @@ async function run() {
     from.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
   }, fromId, firstId);
   saved = await save(); assert.equal(saved.shots[0].id, fromId);
-  await click(row(fromId) + ' .shot-list-item-main');
+  await selectRow(fromId);
   await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
   const beforeDelete = await state();
   await openRowMenu(fromId);
@@ -733,12 +844,26 @@ async function run() {
   // Deleting the current first Shot falls back to the next Shot.
   assert.equal((await state()).selected, saved.shots[0].id, 'deleting the current first Shot falls back to the next one');
 
-  // #1556 P2-02: zero-shot desktop/docked project still creates from saved
-  // template and enters cross-project template import from the docked toolbar.
+  // #1556/#1557: zero-shot desktop/docked project supports inline creation at top,
+  // template creation, and cross-project template import from the docked toolbar.
   for (const shot of [...saved.shots]) {
     await command(shot.id, 'delete');
   }
   await wait(() => document.querySelectorAll('.shot-list-item').length === 0 && Boolean(document.querySelector('.shot-list-empty')), 'zero-shot empty state');
+  saved = await save();
+  assert.equal(saved.shots.length, 0);
+  // Zero-shot inline creation at top of list:
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'zero-shot inline create row');
+  await input('[data-testid="shot-inline-create-name"]', '零镜头原位新建');
+  await click(test('shot-inline-create-preset-1'));
+  await click(test('shot-inline-create-submit'));
+  saved = await save();
+  assert.equal(saved.shots.length, 1, 'inline created a shot in a zero-shot project');
+  assert.equal(saved.shots[0].name, '零镜头原位新建');
+  assert.equal(saved.shots[0].durationMs, 1000);
+  await command(saved.shots[0].id, 'delete');
+  await wait(() => document.querySelectorAll('.shot-list-item').length === 0 && Boolean(document.querySelector('.shot-list-empty')), 'returned to zero-shot for template create');
   saved = await save();
   assert.equal(saved.shots.length, 0);
   await click(test('resource-shot-from-template'));
