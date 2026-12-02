@@ -55,7 +55,7 @@ describe('Issue #331 landscape resource drawers', () => {
     expect(assets).toContain('selectAssetLibraryEntries');
     expect(assets).toContain('filterAssetLibraryItems');
     expect(assets).toContain('onImportFla={openFlaReview}');
-    expect(assets).toContain('if (!hideHeading) onViewChange(\'details\');');
+    expect(assets).toContain("if (compactImport || !hideHeading) onViewChange('details');");
     expect(characters).toContain('characterStore.create');
     expect(characters).toContain('hideHeading?: boolean');
     expect(characterList).toContain('showHeading?: boolean');

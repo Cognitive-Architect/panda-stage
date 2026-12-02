@@ -96,13 +96,11 @@ describe('SYNC-04 native Graphic workbench entries', () => {
       }));
     });
 
-    const category = container.querySelector<HTMLSelectElement>(
-      'select[aria-label="其他素材分类"]',
-    );
-    expect(category).not.toBeNull();
+    const category = Array.from(container.querySelectorAll<HTMLButtonElement>('nav[aria-label="素材分类"] button'))
+      .find(button => button.textContent?.trim() === '动画');
+    expect(category).toBeDefined();
     await act(async () => {
-      category!.value = 'animation';
-      category!.dispatchEvent(new Event('change', { bubbles: true }));
+      category!.click();
     });
 
     const duplicate = byTestId<HTMLButtonElement>('native-graphic-duplicate');

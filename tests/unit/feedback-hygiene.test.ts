@@ -147,9 +147,9 @@ describe('Issue #641 feedback hierarchy', () => {
     }
     expect(design).toContain('项目级入口统一负责');
     expect(design).toContain('保存失败明确显示重试');
-    expect(agents).toContain('Before adding or changing visible status');
+    expect(agents).toContain('一个事实一个主要反馈位置');
     expect(agents).toContain('项目尚未保存');
-    expect(agents).toContain('Do not delete a status');
+    expect(agents).toContain('真实错误、结果未知、失败恢复、危险确认及有意义的等待保持清晰可执行');
     for (const phrase of ['已保存', '有未保存更改', '保存中', '保存失败']) {
       expect(saveOwner).toContain(phrase);
     }

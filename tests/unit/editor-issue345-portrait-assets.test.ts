@@ -40,9 +40,9 @@ describe('Issue #345 portrait Assets interaction and pagination', () => {
       'src/renderer/features/assets/AssetLibrary.tsx',
     );
 
-    expect(library).toMatch(
-      /filterAssetLibraryItems\([\s\S]*category === 'audio' \|\| category === 'animation' \? 'all' : usageFilter,/u,
-    );
+    expect(library).toContain("const usageApplies = compactImport ? workbenchUsageApplies : category !== 'audio' && category !== 'animation';");
+    expect(library).toContain("filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all')");
+    expect(library).toContain("const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';");
     expect(library).toContain('paginateAssetLibraryEntries(visibleItems, currentPage)');
     expect(library).toContain('items={pageItems}');
     expect(library).toContain('setPage(1)');
@@ -106,10 +106,12 @@ describe('Issue #345 portrait Assets interaction and pagination', () => {
       thumbnail: { status: 'loading' },
     });
     const props = card.props as {
-      onClick: (event: { currentTarget: HTMLElement }) => void;
+      onClick: (event: { currentTarget: HTMLElement; target: HTMLElement; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => void;
       onDragEnd: (event: { currentTarget: HTMLElement }) => void;
       onDragStart: (event: {
         currentTarget: HTMLElement;
+        target: HTMLElement;
+        preventDefault(): void;
         dataTransfer: { setData(type: string, value: string): void };
       }) => void;
       onKeyDown: (event: {
@@ -119,10 +121,11 @@ describe('Issue #345 portrait Assets interaction and pagination', () => {
         target: EventTarget;
       }) => void;
     };
-    const cardElement = {} as HTMLElement;
+    const cardElement = { closest: () => null } as unknown as HTMLElement;
+    const click = { currentTarget: cardElement, target: cardElement, ctrlKey: false, metaKey: false, shiftKey: false };
 
-    props.onClick({ currentTarget: cardElement });
-    expect(onSelect).toHaveBeenCalledWith(asset.id);
+    props.onClick(click);
+    expect(onSelect).toHaveBeenCalledWith(asset.id, click);
 
     onSelect.mockClear();
     props.onKeyDown({
@@ -142,12 +145,23 @@ describe('Issue #345 portrait Assets interaction and pagination', () => {
     });
     expect(onSelect).not.toHaveBeenCalled();
 
+    const preventControlDrag = vi.fn();
     props.onDragStart({
       currentTarget: cardElement,
+      target: { closest: () => ({}) } as unknown as HTMLElement,
+      preventDefault: preventControlDrag,
+      dataTransfer: { setData: vi.fn() },
+    });
+    expect(preventControlDrag).toHaveBeenCalled();
+    expect(onDragStart).not.toHaveBeenCalled();
+    props.onDragStart({
+      currentTarget: cardElement,
+      target: cardElement,
+      preventDefault: vi.fn(),
       dataTransfer: { setData: vi.fn() },
     });
     expect(onDragStart).toHaveBeenCalledWith(asset.id);
-    props.onClick({ currentTarget: cardElement });
+    props.onClick(click);
     expect(onSelect).not.toHaveBeenCalled();
     props.onDragEnd({ currentTarget: cardElement });
     expect(onDragEnd).toHaveBeenCalled();
