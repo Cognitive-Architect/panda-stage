@@ -997,6 +997,31 @@ async function run() {
   assert(narrowCreateBox.inputWidth >= 85, 'narrow inline create name input has usable width: ' + JSON.stringify(narrowCreateBox));
   assert(narrowCreateBox.cancelRight <= narrowCreateBox.panelRight + 1, 'narrow inline create controls stay within panel: ' + JSON.stringify(narrowCreateBox));
   assert(narrowCreateBox.overflowX <= 1, 'narrow inline create produces no horizontal overflow: ' + JSON.stringify(narrowCreateBox));
+  // #1562 F005: confirm/cancel icon buttons are square (~28x28px), presets & row duration triggers are compact (~24px), never 44px tall rectangles.
+  const f005CreateMetrics = await js(() => {
+    const box = sel => {
+      const r = document.querySelector(sel).getBoundingClientRect();
+      return { width: Math.round(r.width), height: Math.round(r.height) };
+    };
+    return {
+      input: box('[data-testid="shot-inline-create-name"]'),
+      confirm: box('[data-testid="shot-inline-create-submit"]'),
+      cancel: box('[data-testid="shot-inline-create-cancel"]'),
+      preset: box('[data-testid="shot-inline-create-preset-5"]'),
+      rowDuration: box('.shot-list-item [data-testid="shot-inline-duration-trigger"]'),
+    };
+  });
+  assert(f005CreateMetrics.confirm.width === 28 && f005CreateMetrics.confirm.height === 28,
+    '#1562 F005: inline create confirm button is 28x28 square: ' + JSON.stringify(f005CreateMetrics));
+  assert(f005CreateMetrics.cancel.width === 28 && f005CreateMetrics.cancel.height === 28,
+    '#1562 F005: inline create cancel button is 28x28 square: ' + JSON.stringify(f005CreateMetrics));
+  assert(f005CreateMetrics.input.height === 28,
+    '#1562 F005: inline create input height matches 28px icon buttons: ' + JSON.stringify(f005CreateMetrics));
+  assert(f005CreateMetrics.preset.height <= 26,
+    '#1562 F005: duration preset pill is compact (<=26px): ' + JSON.stringify(f005CreateMetrics));
+  assert(f005CreateMetrics.rowDuration.height <= 26,
+    '#1562 F005: row duration button is compact (<=26px): ' + JSON.stringify(f005CreateMetrics));
+  fs.writeFileSync(path.join(runRoot, 'f005-inline-create.png'), (await win.webContents.capturePage()).toPNG());
   await click('[data-testid="resource-activity-tabs"] [data-activity="assets"]');
   await delay(100);
   await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
@@ -1321,6 +1346,22 @@ async function run() {
     await command(orderBeforeRealMouse[0], 'rename');
     await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open rename for P2-01 drag check');
     await input('[data-testid="shot-inline-rename-input"]', 'Edit draft protected');
+    const f005RenameMetrics = await js(() => {
+      const box = sel => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { width: Math.round(r.width), height: Math.round(r.height) };
+      };
+      return {
+        input: box('[data-testid="shot-inline-rename-input"]'),
+        apply: box('[data-testid="shot-inline-rename-apply"]'),
+        cancel: box('[data-testid="shot-inline-rename-cancel"]'),
+      };
+    });
+    assert(f005RenameMetrics.apply.width === 28 && f005RenameMetrics.apply.height === 28 &&
+      f005RenameMetrics.cancel.width === 28 && f005RenameMetrics.cancel.height === 28 &&
+      f005RenameMetrics.input.height === 28,
+      '#1562 F005: inline rename confirm/cancel buttons are 28x28 aligned with input: ' + JSON.stringify(f005RenameMetrics));
+    fs.writeFileSync(path.join(runRoot, 'f005-inline-rename.png'), (await win.webContents.capturePage()).toPNG());
     const editPts = await js(() => {
       const center = sel => {
         const r = document.querySelector(sel).getBoundingClientRect();
@@ -1524,6 +1565,23 @@ async function run() {
     await command(shot.id, 'delete');
   }
   await wait(() => document.querySelectorAll('.shot-list-item').length === 0 && Boolean(document.querySelector('.shot-list-empty')), 'zero-shot empty state');
+  const f004EmptyMetrics = await js(() => {
+    const el = document.querySelector('[data-testid="shot-list-empty"]');
+    const style = getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    return {
+      text: el.textContent.trim(),
+      childElementCount: el.childElementCount,
+      textAlign: style.textAlign,
+      height: Math.round(rect.height),
+      overflowX: Math.round(el.scrollWidth - el.clientWidth),
+    };
+  });
+  assert.equal(f004EmptyMetrics.text, '暂无镜头，点击 + 新建', '#1562 F004: docked empty state uses concise single-line copy');
+  assert.equal(f004EmptyMetrics.childElementCount, 0, '#1562 F004: docked empty state has no extra heading/card children');
+  assert.equal(f004EmptyMetrics.textAlign, 'center', '#1562 F004: docked empty state is horizontally centered');
+  assert(f004EmptyMetrics.overflowX <= 1, '#1562 F004: docked empty state has no horizontal overflow: ' + JSON.stringify(f004EmptyMetrics));
+  fs.writeFileSync(path.join(runRoot, 'f004-empty-state.png'), (await win.webContents.capturePage()).toPNG());
   saved = await save();
   assert.equal(saved.shots.length, 0);
   // Zero-shot inline creation at top of list:
@@ -1636,6 +1694,7 @@ async function run() {
   const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
     audioTargetItems, silentTargetItems, duplicateNameError, durationBoundaryError,
     beforeForeign, beforeCameraForeign, longScrollMetrics, realMouseEvidence,
+    f004EmptyMetrics, f005CreateMetrics,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
     limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; real Chromium CDP mouse drag & native edge auto-scroll verified, while physical OS cursor feel and Owner UAT remain separate.' };

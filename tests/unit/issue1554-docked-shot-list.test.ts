@@ -26,7 +26,7 @@ describe('#1554 actual docked Shot consumer', () => {
     expect(markup).toContain('shot-manager-heading-visually-hidden');
     expect(markup).toContain('shot-list-heading-visually-hidden');
     expect(markup).toContain(`title="${project.shots[0]!.name}"`);
-    expect(markup).toContain('3.0 秒');
+    expect(markup).toContain('>3s<');
     expect(markup).toContain('data-thumbnail-compact="true"');
   });
 

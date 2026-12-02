@@ -171,10 +171,19 @@ export function ShotList({
       </div>
       {inlineCreateSlot}
       {shots.length === 0 ? (
-        <div className="shot-list-empty">
-          <strong>还没有镜头</strong>
-          <p>先新建一个吧。</p>
-        </div>
+        objectCommandsFor ? (
+          <p
+            className="shot-list-empty shot-list-empty-compact"
+            data-testid="shot-list-empty"
+          >
+            暂无镜头，点击 + 新建
+          </p>
+        ) : (
+          <div className="shot-list-empty">
+            <strong>还没有镜头</strong>
+            <p>先新建一个吧。</p>
+          </div>
+        )
       ) : (
         <ol
           onDragLeave={(event) => {

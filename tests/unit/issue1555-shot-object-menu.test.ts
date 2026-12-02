@@ -344,6 +344,9 @@ describe('#1556 docked template toolbar and session commit guards', () => {
     expect(markup).toContain('data-testid="resource-shot-from-template"');
     expect(markup).toContain('data-testid="resource-primary-action"');
     expect(markup).toContain('data-testid="resource-shot-auto-scene"');
+    expect(markup).toContain('data-testid="shot-list-empty"');
+    expect(markup).toContain('暂无镜头，点击 + 新建');
+    expect(markup).not.toContain('还没有镜头');
   });
 
   it('rejects stale template and object-edit commits across same-path reopen, instance change, and target removal', () => {

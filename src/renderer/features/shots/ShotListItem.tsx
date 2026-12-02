@@ -433,7 +433,7 @@ export function ShotListItem({
           >
             <strong
               data-testid="shot-inline-name-trigger"
-              title={`${shot.name}（双击重命名）`}
+              title={shot.name}
             >
               {shot.name}
             </strong>

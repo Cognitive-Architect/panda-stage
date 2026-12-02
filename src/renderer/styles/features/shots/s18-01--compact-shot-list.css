@@ -156,30 +156,35 @@
   font-weight: 500;
 }
 .shot-list-item-duration { text-align: right; }
-.shot-list-item-duration-button {
+.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
   min-width: 0;
+  height: 24px;
   min-height: 24px;
-  padding: 2px 4px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: var(--ui-radius-small);
   background: transparent;
   cursor: pointer;
 }
-.shot-list-item-duration-button:hover:not(:disabled) {
+.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button:hover:not(:disabled) {
   color: var(--ui-color-text-primary);
   border-color: var(--ui-color-border);
   background: var(--ui-color-surface-work);
 }
-.shot-list-item-duration-button:focus-visible {
+.shot-manager[data-shot-presentation='docked'] .shot-list-item-duration-button:focus-visible {
   outline: 2px solid var(--ui-color-focus-ring);
   outline-offset: -1px;
 }
 
-/* S03 / #1557: compact top-of-list inline creator and in-place row editors. */
+/* S03 / #1557 & S05 / #1562 F005: compact top-of-list inline creator and in-place row editors.
+   Scoped to docked presentation so legacy .resource-activity-panel button (44px) never stretches them. */
 .shot-inline-create-row {
   display: grid;
   gap: 6px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   padding: 6px;
   border: 1px solid var(--ui-color-selected-border);
   border-radius: var(--ui-radius-small);
@@ -188,24 +193,28 @@
 }
 .shot-inline-create-fields {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(56px, 74px);
+  grid-template-columns: minmax(0, 1fr) minmax(56px, 72px);
   gap: 4px;
   align-items: center;
   min-width: 0;
 }
-.shot-inline-create-name,
-.shot-inline-create-duration,
-.shot-inline-input {
+.shot-manager[data-shot-presentation='docked'] :is(
+  .shot-inline-create-name,
+  .shot-inline-create-duration,
+  .shot-inline-input
+) {
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
-  min-height: 26px;
-  padding: 2px 6px;
+  height: var(--ui-touch-icon);
+  min-height: var(--ui-touch-icon);
+  padding: 0 7px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: var(--ui-color-surface-app);
   color: var(--ui-color-text-primary);
   font-size: 12px;
+  line-height: 1.2;
 }
 .shot-inline-create-duration,
 .shot-inline-duration-input {
@@ -219,7 +228,7 @@
 .shot-inline-duration-input-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
   color: var(--ui-color-text-secondary);
   font-size: 11px;
@@ -228,31 +237,38 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
 }
 .shot-inline-create-presets {
   display: flex;
   flex-wrap: wrap;
-  gap: 2px;
+  align-items: center;
+  gap: 3px;
   min-width: 0;
 }
-.shot-inline-preset {
-  min-width: 26px;
+.shot-manager[data-shot-presentation='docked'] .shot-inline-preset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 24px;
   min-height: 24px;
-  padding: 1px 5px;
+  padding: 0 6px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: transparent;
   color: var(--ui-color-text-secondary);
   font-size: 11px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
-.shot-inline-preset:hover:not(:disabled) {
+.shot-manager[data-shot-presentation='docked'] .shot-inline-preset:hover:not(:disabled) {
   color: var(--ui-color-text-primary);
   background: var(--ui-color-action-hover);
 }
-.shot-inline-preset-selected {
+.shot-manager[data-shot-presentation='docked'] .shot-inline-preset-selected {
   border-color: var(--ui-color-selected-border);
   background: var(--ui-color-selected-surface);
   color: var(--ui-color-text-primary);
@@ -260,13 +276,13 @@
 .shot-inline-create-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
 }
 .shot-inline-editor-strip {
   grid-column: 1 / -1;
   min-width: 0;
-  padding: 2px 4px 4px;
+  padding: 4px 4px 6px;
 }
 .shot-inline-editor {
   display: flex;
@@ -288,27 +304,32 @@
   width: auto;
   min-width: 64px;
 }
-.shot-inline-icon-button {
+.shot-manager[data-shot-presentation='docked'] .shot-inline-icon-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
-  min-height: 24px;
+  width: var(--ui-touch-icon);
+  min-width: var(--ui-touch-icon);
+  height: var(--ui-touch-icon);
+  min-height: var(--ui-touch-icon);
   padding: 0;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: var(--ui-color-surface-panel);
-  color: var(--ui-color-text-primary);
+  color: var(--ui-color-text-secondary);
   flex-shrink: 0;
 }
-.shot-inline-icon-button:hover:not(:disabled) {
+.shot-manager[data-shot-presentation='docked'] .shot-inline-icon-button:hover:not(:disabled) {
+  color: var(--ui-color-text-primary);
   background: var(--ui-color-action-hover);
 }
-.shot-inline-confirm {
+.shot-manager[data-shot-presentation='docked'] .shot-inline-confirm {
   border-color: var(--ui-color-selected-border);
   color: var(--ui-color-action-primary);
+}
+.shot-manager[data-shot-presentation='docked'] .shot-inline-confirm:hover:not(:disabled) {
+  background: var(--ui-color-selected-surface);
+  color: var(--ui-color-accent-hover);
 }
 .shot-inline-edit-error {
   display: block;
@@ -415,47 +436,27 @@
 .shot-quick-docked-menu .shot-quick-action[data-highlighted] {
   background: var(--ui-color-action-hover);
 }
-.shot-quick-docked-editor {
-  width: min(300px, calc(100vw - 32px));
-  padding: 12px;
-  border: 1px solid var(--ui-color-border);
-  border-radius: var(--ui-radius-medium);
-  color: var(--ui-color-text-primary);
-  background: var(--ui-color-surface-overlay);
-}
-.shot-quick-docked-editor .shot-quick-edit-form { display: grid; gap: 8px; }
-.shot-quick-docked-editor .shot-quick-edit-field { display: grid; gap: 4px; }
-.shot-quick-docked-editor input { width: 100%; }
-.shot-quick-docked-editor .shot-quick-edit-buttons { display: flex; justify-content: flex-end; gap: 4px; }
-.shot-quick-docked-editor .shot-quick-edit-buttons button { min-width: 28px; min-height: 28px; }
-.shot-quick-docked-editor .shot-quick-edit-error { color: var(--ui-color-error-text); }
 
+/* S05 / #1562 F004: single-line centered low-emphasis empty state for docked shots. */
 .shot-manager[data-shot-presentation='docked'] .shot-list-empty {
-  min-height: 80px;
-  padding: 12px 4px;
+  display: flex;
+  min-height: 72px;
+  margin: 0;
+  padding: 16px 8px;
   border: 0;
   background: transparent;
   color: var(--ui-color-text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: center;
+  align-items: center;
+  justify-content: center;
+  overflow-wrap: anywhere;
 }
 .shot-manager[data-shot-presentation='docked'] .shot-manager-status {
   display: block;
   margin: 4px;
   color: var(--ui-color-text-secondary);
-}
-
-/* Keep the existing creation form usable without adding a second title/back owner. */
-.shot-manager[data-shot-presentation='docked'] .shot-create-heading { display: none; }
-.shot-manager[data-shot-presentation='docked'] .shot-create-form {
-  padding: 4px;
-  border: 0;
-}
-.shot-manager[data-shot-presentation='docked'] .shot-create-form :is(label, p) { color: var(--ui-color-text-secondary); }
-.shot-manager[data-shot-presentation='docked'] .shot-create-form input {
-  min-width: 0;
-  color: var(--ui-color-text-primary);
-  border-color: var(--ui-color-border);
-  border-radius: var(--ui-radius-small);
-  background: var(--ui-color-surface-work);
 }
 
 /* Preserve the retained landscape action strip while the desktop uses its
