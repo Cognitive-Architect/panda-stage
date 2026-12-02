@@ -18,6 +18,10 @@ import {
 
 type QuickEditor = 'rename' | 'duration' | null;
 
+function formatDurationInput(durationMs: number): string {
+  return (durationMs / 1_000).toFixed(3);
+}
+
 function parseDurationInput(value: string): number {
   const seconds = Number(value);
   return Number.isFinite(seconds) ? Math.round(seconds * 1_000) : Number.NaN;
@@ -58,7 +62,7 @@ export function ShotQuickActions({
   const [activeEditor, setActiveEditor] = useState<QuickEditor>(null);
   const [nameInput, setNameInput] = useState(shot.name);
   const [durationInput, setDurationInput] = useState(
-    (shot.durationMs / 1_000).toFixed(1),
+    formatDurationInput(shot.durationMs),
   );
   const [durationTouched, setDurationTouched] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -77,13 +81,24 @@ export function ShotQuickActions({
   useEffect(() => {
     setActiveEditor(null);
     setNameInput(shot.name);
-    setDurationInput((shot.durationMs / 1_000).toFixed(1));
+    setDurationInput(formatDurationInput(shot.durationMs));
     setDurationTouched(false);
   }, [shot.id, shot.name, shot.durationMs]);
+
+  const openEditor = (editor: NonNullable<QuickEditor>): void => {
+    if (editor === 'rename') {
+      setNameInput(shot.name);
+    } else {
+      setDurationInput(formatDurationInput(shot.durationMs));
+      setDurationTouched(false);
+    }
+    setActiveEditor(editor);
+  };
 
   const durationMs = parseDurationInput(durationInput);
   const durationValid =
     Number.isInteger(durationMs) && durationMs >= SHOT_MIN_DURATION_MS;
+  const durationChanged = durationValid && durationMs !== shot.durationMs;
   const durationError = durationTouched
     ? durationInput.trim() === ''
       ? '请输入时长。'
@@ -122,6 +137,7 @@ export function ShotQuickActions({
           onSubmit={(event) => {
             event.preventDefault();
             if (!durationValid) { setDurationTouched(true); return; }
+            if (disabled || !durationChanged) return;
             onSetDuration(durationMs);
             setActiveEditor(null);
           }}>
@@ -132,13 +148,13 @@ export function ShotQuickActions({
               aria-invalid={durationError ? 'true' : 'false'} autoFocus disabled={disabled}
               min={SHOT_MIN_DURATION_MS / 1_000} onChange={(event) => {
                 setDurationInput(event.target.value); setDurationTouched(true);
-              }} required step="0.1" type="number" value={durationInput} />
+              }} required step="0.001" type="number" value={durationInput} />
             <span>秒</span>
           </label>
           {durationError ? <span className="shot-quick-edit-error" id={`shot-quick-duration-error-${shot.id}`} role="alert">{durationError}</span> : null}
           <div className="shot-quick-edit-buttons">
             <button aria-label="应用镜头时长修改" className="shot-quick-apply" data-testid="shot-quick-duration-apply"
-              disabled={disabled || !durationValid || durationMs === shot.durationMs} title="应用" type="submit"><Check aria-hidden="true" size={16} /></button>
+              disabled={disabled || !durationChanged} title="应用" type="submit"><Check aria-hidden="true" size={16} /></button>
             <button aria-label="取消镜头时长修改" className="shot-quick-cancel" data-testid="shot-quick-duration-cancel"
               onClick={() => setActiveEditor(null)} title="取消" type="button"><X aria-hidden="true" size={16} /></button>
           </div>
@@ -180,8 +196,8 @@ export function ShotQuickActions({
       </button></Menu.Trigger>
       <Menu.Portal><Menu.Content className="workbench-menu shot-quick-docked-menu" align="end" sideOffset={4}
         collisionPadding={8} onCloseAutoFocus={(event) => { if (activeEditor) event.preventDefault(); }}>
-        {menuButton('rename', '重命名', Pencil, () => setActiveEditor('rename'))}
-        {menuButton('duration', '时长', Clock3, () => setActiveEditor('duration'))}
+        {menuButton('rename', '重命名', Pencil, () => openEditor('rename'))}
+        {menuButton('duration', '时长', Clock3, () => openEditor('duration'))}
         {moreCommands.map(command => menuButton(command.id, command.label, command.icon, command.run))}
       </Menu.Content></Menu.Portal>
     </Menu.Root>
@@ -205,7 +221,7 @@ export function ShotQuickActions({
             className="shot-quick-action"
             data-testid="shot-quick-rename"
             disabled={disabled}
-            onClick={() => setActiveEditor('rename')}
+            onClick={() => openEditor('rename')}
             type="button"
           >
             <Pencil aria-hidden="true" className="ui-icon" focusable="false" size={16} />
@@ -216,7 +232,7 @@ export function ShotQuickActions({
             className="shot-quick-action"
             data-testid="shot-quick-duration"
             disabled={disabled}
-            onClick={() => setActiveEditor('duration')}
+            onClick={() => openEditor('duration')}
             type="button"
           >
             <Clock3 aria-hidden="true" className="ui-icon" focusable="false" size={16} />

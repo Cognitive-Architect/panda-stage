@@ -33,7 +33,7 @@ project = service.duplicate(project, firstId);
 const readyId = project.shots[1].id;
 project.shots[1].name = '这是非常长的镜头名称，窄栏必须省略且可获取完整名称';
 project.shots[1].layers[1].x += 1; // distinct genuine thumbnail fingerprint
-project = service.create(project, { name: '空镜头', durationMs: 500 });
+project = service.create(project, { name: '空镜头', durationMs: 3347 });
 const emptyId = project.shots.at(-1).id;
 project = service.duplicate(project, readyId);
 const missingId = project.shots[2].id;
@@ -247,6 +247,10 @@ async function run() {
   assert.deepEqual(await state(), beforeCancel, 'cancelled edit leaves Project revision and History unchanged');
   assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'cancelled edit restores trigger focus');
   await command('rename');
+  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').value),
+    project.shots.find(shot => shot.id === readyId).name, 'reopened rename uses the formal name, not the cancelled draft');
+  assert(await js(() => document.querySelector('[data-testid="shot-quick-rename-apply"]').disabled),
+    'unchanged reopened name cannot submit');
   await input('[aria-label="镜头名称"]', 'Renamed real Shot');
   await click(test('shot-quick-rename-apply'));
   let saved = await save();
@@ -255,6 +259,47 @@ async function run() {
   await click('[aria-label="撤销"]');
   await wait(() => document.querySelector('.shot-list-item-selected strong').textContent !== 'Renamed real Shot', 'Undo actual rename');
   await click('[aria-label="重做"]');
+
+  // #1554 follow-up: preserve exact millisecond input and reset cancelled drafts.
+  await click(row(emptyId) + ' .shot-list-item-main');
+  const beforePrecision = await state();
+  assert.equal(beforePrecision.selected, emptyId);
+  const durationInputSelector = '[aria-label="镜头时长（秒）"]';
+  await command('duration');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'precise duration editor');
+  assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
+    '3.347', 'opening the editor preserves the formal 3347ms value');
+  assert(await js(selector => document.querySelector(selector).checkValidity(), durationInputSelector),
+    'the exact millisecond value is a valid native number input');
+  assert(await js(() => document.querySelector('[data-testid="shot-quick-duration-apply"]').disabled),
+    'unchanged duration cannot submit');
+  await key('Enter');
+  assert.deepEqual(await state(), beforePrecision, 'unchanged Enter does not change Project or History');
+
+  await input(durationInputSelector, '0.4');
+  assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector),
+    'true', 'invalid duration exposes its field error');
+  await click(test('shot-quick-duration-cancel'));
+  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  assert.deepEqual(await state(), beforePrecision, 'duration cancellation does not mutate Project or History');
+  await command('duration');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopened duration editor');
+  assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
+    '3.347', 'reopened duration uses the formal value, not the cancelled draft');
+  assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector),
+    'false', 'reopening clears stale validation feedback');
+  assert(await js(() => document.querySelector('[data-testid="shot-quick-duration-apply"]').disabled));
+  await input(durationInputSelector, '3.348');
+  assert(await js(selector => document.querySelector(selector).checkValidity(), durationInputSelector),
+    'a one-millisecond change is valid');
+  await click(test('shot-quick-duration-apply'));
+  assert.equal((await state()).revision, beforePrecision.revision + 1);
+  assert.equal((await state()).undo, beforePrecision.undo + 1);
+  saved = await save();
+  assert.equal(saved.shots.find(s => s.id === emptyId).durationMs, 3348,
+    'formal save preserves the exact one-millisecond change');
+
+  await click(row(readyId) + ' .shot-list-item-main');
   await command('duration');
   await input('[aria-label="镜头时长（秒）"]', '4');
   await click(test('shot-quick-duration-apply'));
