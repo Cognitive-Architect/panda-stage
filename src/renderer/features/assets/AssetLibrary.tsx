@@ -1586,7 +1586,7 @@ export function AssetLibrary({
                 previewAvailable={compactImport ? mediaPreviewAvailable : undefined}
                 onCloseAnimationPreview={compactImport ? () => setAnimationPreview(null) : undefined}
                 itemEditor={activeRenameDraft ? item => item.id === activeRenameDraft.itemId ? (
-                  <AssetInlineRename key={item.id} name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
+                  <AssetInlineRename name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
                     onChange={value => setRenameDraft(current => current ? { ...current, value } : null)}
                     onSave={() => saveInlineRename(activeRenameDraft)} onCancel={() => finishInlineRename(activeRenameDraft)} />
                 ) : null : undefined}

@@ -72,6 +72,7 @@ describe('asset object commands for shared images', () => {
     expect(command('delete')).not.toBeNull();
     expect(command('batch')).toBeNull();
     act(() => command('rename')!.click());
+    expect(first.querySelector('[data-testid="asset-inline-rename"]')).toBeNull();
     expect(second.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.value).toBe('Panda neutral');
   });
 
@@ -110,7 +111,7 @@ describe('asset object commands for shared images', () => {
     expect(after.project.assets.map(asset => asset.name)).toEqual([
       'Bamboo background', 'Panda neutral 2', 'Panda happy 1', 'Opening dialogue',
     ]);
-    expect(editorProjectStore.undo()).toBe(true);
+    act(() => { expect(editorProjectStore.undo()).toBe(true); });
     expect(editorProjectStore.getSnapshot()!.project).toEqual(before.project);
   });
 
