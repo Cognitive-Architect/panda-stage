@@ -1,9 +1,11 @@
 import { multiplyAffineMatrices, invertAffineMatrix, type AffineMatrix2D } from '../../shared/affine-matrix';
-import { characterBoneParentRestFrame, characterBoneMirroredParentSpaceOffset, characterBoneParentSpaceOffset,
+import { characterBoneOffsetBasis, characterBoneParentRestFrame,
   characterBoneWorldRestTransforms, resolveCharacterBoneTree } from '../character-bone-pose';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
-import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
+import { evaluateAnimationTrackAtTime, extractEquivalentCubicBezier, sliceAnimationCurve } from '../evaluate-animation-core';
+import type { AnimationKey } from '../models/animationCore';
 import type { AdaptivePartsCharacter, CharacterBoneMotionMappingRule, LayeredCharacterAction } from '../models/character';
+import { frameTimeMs, lastValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
 import type { CharacterBoneMotionMappingWarning } from './CharacterBoneMotionMappingService';
 
 function rotationOf(matrix: AffineMatrix2D): number {
@@ -12,6 +14,94 @@ function rotationOf(matrix: AffineMatrix2D): number {
 
 function identityMatrix(): AffineMatrix2D {
   return { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+}
+
+type BoneTrack = NonNullable<LayeredCharacterAction['boneTracks']>[number];
+type Easing = Pick<AnimationKey, 'interpolationToNext' | 'curveToNext'>;
+const LINEAR = { interpolationToNext: 'linear' } as const;
+const STEP = { interpolationToNext: 'step' } as const;
+
+function segmentEasing(keys: AnimationKey[], start: number, end: number): Easing | undefined {
+  const [from, to] = keys;
+  if (!from || !to || from.value === to.value) return undefined;
+  const { interpolationToNext, curveToNext } = from;
+  if (!curveToNext?.bezier) {
+    if (interpolationToNext === 'step') return end === to.timeMs ? STEP : undefined;
+    if (interpolationToNext === 'linear') return LINEAR;
+  }
+  if (start === from.timeMs && end === to.timeMs) {
+    return { interpolationToNext, ...(curveToNext ? { curveToNext } : {}) };
+  }
+  const span = to.timeMs - from.timeMs;
+  return { interpolationToNext, curveToNext: sliceAnimationCurve(
+    curveToNext, (start - from.timeMs) / span, (end - from.timeMs) / span,
+  ) };
+}
+
+function sharedCubicEasing(x: Easing, y: Easing, deltaX: number, deltaY: number): Easing | undefined {
+  const a = extractEquivalentCubicBezier(x.interpolationToNext, x.curveToNext);
+  const b = extractEquivalentCubicBezier(y.interpolationToNext, y.curveToNext);
+  const delta = deltaX + deltaY;
+  // A common Bézier time parameter lets us sum the value handles directly.
+  if (!a || !b || Math.abs(a.x1 - b.x1) > 1e-12 || Math.abs(a.x2 - b.x2) > 1e-12 || delta === 0) {
+    return undefined;
+  }
+  const y1 = (a.y1 * deltaX + b.y1 * deltaY) / delta;
+  const y2 = (a.y2 * deltaX + b.y2 * deltaY) / delta;
+  if (!(y1 >= 0 && y1 <= 1 && y2 >= 0 && y2 <= 1)) return undefined;
+  return { ...LINEAR, curveToNext: { bezier: { x1: a.x1, x2: a.x2, y1, y2 } } };
+}
+
+/** Sum two source tracks in one target channel, retaining editable source-time keys. */
+function mixOffsetKeys(x: BoneTrack, y: BoneTrack, scaleX: number, scaleY: number): AnimationKey[] {
+  const times = [...new Set([...x.keys, ...y.keys].map(key => key.timeMs))].sort((a, b) => a - b);
+  const keys: AnimationKey[] = [];
+  let xIndex = 0;
+  let yIndex = 0;
+  for (let index = 0; index < times.length - 1; index += 1) {
+    const start = times[index]!;
+    const end = times[index + 1]!;
+    while (x.keys[xIndex + 1] && x.keys[xIndex + 1]!.timeMs <= start) xIndex += 1;
+    while (y.keys[yIndex + 1] && y.keys[yIndex + 1]!.timeMs <= start) yIndex += 1;
+    const xSegment = x.keys.slice(xIndex, xIndex + 2);
+    const ySegment = y.keys.slice(yIndex, yIndex + 2);
+    const xAt = (timeMs: number) => scaleX * evaluateAnimationTrackAtTime({ keys: xSegment }, timeMs);
+    const yAt = (timeMs: number) => scaleY * evaluateAnimationTrackAtTime({ keys: ySegment }, timeMs);
+    const write = (timeMs: number, easing: Easing) => keys.push({ timeMs, ...easing, value: xAt(timeMs) + yAt(timeMs) });
+    const xEase = segmentEasing(xSegment, start, end);
+    const yEase = segmentEasing(ySegment, start, end);
+    if (!xEase || !yEase || JSON.stringify(xEase) === JSON.stringify(yEase)) {
+      write(start, xEase ?? yEase ?? LINEAR);
+    } else if (xEase.interpolationToNext === 'step' && !xEase.curveToNext ||
+      yEase.interpolationToNext === 'step' && !yEase.curveToNext) {
+      // Preserve the jump at its exact boundary. A single editable track
+      // holds the previous frame's value in the final interval before it.
+      const beforeJump = lastValidFrameTime(end - 1);
+      if (beforeJump > start) {
+        write(start, segmentEasing(xSegment, start, beforeJump) ??
+          segmentEasing(ySegment, start, beforeJump) ?? LINEAR);
+      }
+      write(beforeJump, STEP);
+    } else {
+      const cubic = sharedCubicEasing(xEase, yEase, xAt(end) - xAt(start), yAt(end) - yAt(start));
+      if (cubic) {
+        write(start, cubic);
+        continue;
+      }
+      // Independent curves in the same channel: exact at project source
+      // frames, with linear approximation between those frames.
+      const firstFrame = Math.round(start * TIMELINE_FPS / 1000);
+      for (let frame = firstFrame; frameTimeMs(frame) < end; frame += 1) {
+        write(frameTimeMs(frame), LINEAR);
+      }
+    }
+  }
+  keys.push({
+    timeMs: times.at(-1)!,
+    value: scaleX * x.keys.at(-1)!.value + scaleY * y.keys.at(-1)!.value,
+    ...LINEAR,
+  });
+  return keys;
 }
 
 /** Rebuild the Bone half from current source tracks and rules in either save direction. */
@@ -55,44 +145,18 @@ export function mapCharacterActionBoneTracks(
       const track = sourceBones.get(`${boneId}:${property}`);
       if (!track) continue;
       if (property === 'transform.offsetX' || property === 'transform.offsetY') {
-        // The pair is converted as one 2D vector, so both channels are written
-        // at the union of their own key times (the minimum exact resampling).
         if (translated) continue;
         translated = true;
-        const times = [...new Set([
-          ...(sourceOffsetX?.keys.map((key) => key.timeMs) ?? []),
-          ...(sourceOffsetY?.keys.map((key) => key.timeMs) ?? []),
-        ])].sort((left, right) => left - right);
-        const interpolationAt = (timeMs: number) =>
-          sourceOffsetX?.keys.find((key) => key.timeMs === timeMs)?.interpolationToNext ??
-          sourceOffsetY?.keys.find((key) => key.timeMs === timeMs)?.interpolationToNext ?? 'linear';
-        const curveAt = (timeMs: number) =>
-          sourceOffsetX?.keys.find((key) => key.timeMs === timeMs)?.curveToNext ??
-          sourceOffsetY?.keys.find((key) => key.timeMs === timeMs)?.curveToNext;
-        const converted = times.map((timeMs) => {
-          const x = sourceOffsetX ? evaluateAnimationTrackAtTime(sourceOffsetX, timeMs) : 0;
-          const y = sourceOffsetY ? evaluateAnimationTrackAtTime(sourceOffsetY, timeMs) : 0;
-          // The proportion is a length ratio, so it commutes with the rotation
-          // conversion; mirroring does not, and must happen in Character space.
-          const scaled = { x: x * ratio, y: y * ratio };
-          return mirror
-            ? characterBoneMirroredParentSpaceOffset(sourceParentRest, targetParentRest, scaled)
-            : characterBoneParentSpaceOffset(sourceParentRest, targetParentRest, scaled);
-        });
-        for (const channel of ['transform.offsetX', 'transform.offsetY'] as const) {
-          boneTracks.push({
-            boneId: rule.targetBoneId,
-            property: channel,
-            keys: times.map((timeMs, index) => {
-              const curve = curveAt(timeMs);
-              return {
-                timeMs,
-                value: channel === 'transform.offsetX' ? converted[index]!.x : converted[index]!.y,
-                interpolationToNext: interpolationAt(timeMs),
-                ...(curve ? { curveToNext: curve } : {}),
-              };
-            }),
-          });
+        const basis = characterBoneOffsetBasis(sourceParentRest, targetParentRest, mirror);
+        for (const [axis, channel] of [['x', 'transform.offsetX'], ['y', 'transform.offsetY']] as const) {
+          const x = basis.x[axis] !== 0 ? sourceOffsetX : undefined;
+          const y = basis.y[axis] !== 0 ? sourceOffsetY : undefined;
+          if (!x && !y) continue;
+          const keys = x && y ? mixOffsetKeys(x, y, basis.x[axis] * ratio, basis.y[axis] * ratio)
+            : (x ?? y)!.keys.map(key => ({ ...key,
+              value: key.value * (x ? basis.x[axis] : basis.y[axis]) * ratio,
+            }));
+          boneTracks.push({ boneId: rule.targetBoneId, property: channel, keys });
         }
         continue;
       }

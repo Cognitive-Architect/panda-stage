@@ -14,6 +14,8 @@ import {
   type LayeredCharacterAction,
   type Project,
 } from '../../src/domain';
+import { evaluateAnimationTrackAtTime } from '../../src/domain/evaluate-animation-core';
+import { frameTimeMs } from '../../src/domain/timeline/frame-grid';
 import {
   ACTION, SOURCE_ARM, SOURCE_FORE, SOURCE_ROOT, TARGET_ARM, TARGET_FORE, TARGET_MIRROR_ARM,
   TARGET_ROOT, adaptive, retargetRig, type RetargetRig,
@@ -351,16 +353,104 @@ describe('formal Bone retarget transactions (#1539 R04–R07)', () => {
           return { x: pose.world.tx - pose.restWorld.tx, y: pose.world.ty - pose.restWorld.ty };
         };
         const expected = fk(rig.sourceId, SOURCE_ARM, x, y);
-        const offset = (property: string) => targetBoneTrack(mapped.project, rig.targetId, mapped.actionId, TARGET_ARM, property)!.keys.at(-1)!.value / 2;
+        const expectedAxes = properties.length === 2 || targetInherits
+          ? ['transform.offsetX', 'transform.offsetY']
+          : sourceInherits
+            ? [properties[0] === 'transform.offsetX' ? 'transform.offsetY' : 'transform.offsetX']
+            : properties;
+        const offsets = ['transform.offsetX', 'transform.offsetY'].map(property =>
+          targetBoneTrack(mapped.project, rig.targetId, mapped.actionId, TARGET_ARM, property));
+        expect(offsets.flatMap(track => track ? [track.property] : [])).toEqual(expectedAxes);
+        const offset = (property: string) => (offsets.find(track => track?.property === property)?.keys.at(-1)?.value ?? 0) / 2;
         const actual = fk(rig.targetId, TARGET_ARM, offset('transform.offsetX'), offset('transform.offsetY'));
         expect(actual.x).toBeCloseTo(expected.x * 3 * (mirror ? -1 : 1), 6);
         expect(actual.y).toBeCloseTo(expected.y * 3, 6);
         // The generated action also evaluates in the formal Shot path.
         const evaluated = evaluateShotAtTime(mapped.project.shots[0]!, 500, mapped.project).layers.find(layer => layer.id === rig.targetLayerId)!;
-        expect(evaluated.characterBonePose?.find(pose => pose.boneId === TARGET_ARM)).toBeDefined();
+        const formal = evaluated.characterBonePose!.find(pose => pose.boneId === TARGET_ARM)!;
+        expect(formal.world.tx - formal.restWorld.tx).toBeCloseTo(actual.x, 6);
+        expect(formal.world.ty - formal.restWorld.ty).toBeCloseTo(actual.y, 6);
       }
     }
   });
+
+  it.each(['aligned', 'mixed', 'shared-cubic', 'single', 'swapped'] as const)(
+    'preserves formal displacement at source frames with %s axes (#1569 F02)', scenario => {
+      const rig = retargetRig();
+      const x = 'transform.offsetX';
+      const y = 'transform.offsetY';
+      const sourceAngle = scenario === 'aligned' ? 0 : scenario === 'swapped' ? 90 : 35;
+      const mirror = scenario !== 'aligned';
+      const scale = mirror ? 2 : 1;
+      const sourceAction: LayeredCharacterAction = { ...rig.sourceAction, boneTracks: [
+        { boneId: SOURCE_ARM, property: x, keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'step' },
+          { timeMs: 1000, value: 10, interpolationToNext: 'linear' },
+          { timeMs: 1500, value: 18, interpolationToNext: 'linear' },
+        ] },
+        { boneId: SOURCE_ARM, property: y, keys: [
+          { timeMs: 0, value: 0, interpolationToNext: 'linear',
+            ...(mirror ? { curveToNext: { bezier: { x1: 0.4, y1: 0, x2: 0.8, y2: 0.3 } } } : {}) },
+          { timeMs: mirror ? 750 : 1000, value: 10,
+            interpolationToNext: scenario === 'mixed' ? 'ease-in-out' : 'ease-out' },
+          { timeMs: 1500, value: 20, interpolationToNext: 'linear' },
+        ] },
+      ] };
+      const rotated = withRotatedRoots(rig, sourceAngle, 0);
+      const project = ProjectSchema.parse({ ...rotated, characters: rotated.characters.map(character =>
+        character.id === rig.sourceId ? { ...character, actions: [sourceAction] } : character) });
+      const properties: AnimationProperty[] = scenario === 'single' || scenario === 'swapped' ? [y] : [x, y];
+      const mapped = planMappedCharacterBoneMotion(project, IDS.shot, rig.targetLayerId, 0, 1, {
+        sourceCharacterId: rig.sourceId, sourceActionId: ACTION,
+        boneRules: [rule({ properties, mirror, translationScaleMode: 'explicit', translationScale: scale })],
+      });
+      expect(mapped.endMs).toBe(1500);
+      const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(mapped.project)));
+      const xTrack = targetBoneTrack(reopened, rig.targetId, mapped.actionId, TARGET_ARM, x);
+      const yTrack = targetBoneTrack(reopened, rig.targetId, mapped.actionId, TARGET_ARM, y);
+      const shape = (keys: NonNullable<typeof xTrack>['keys']) => keys.map(
+        ({ timeMs, interpolationToNext, curveToNext }) => ({ timeMs, interpolationToNext, curveToNext }),
+      );
+      if (scenario === 'aligned') {
+        expect(xTrack?.keys).toEqual(sourceAction.boneTracks![0]!.keys);
+        expect(yTrack?.keys).toEqual(sourceAction.boneTracks![1]!.keys);
+      } else if (scenario === 'single' || scenario === 'swapped') {
+        expect(shape(xTrack!.keys)).toEqual(shape(sourceAction.boneTracks![1]!.keys));
+        if (scenario === 'single') expect(shape(yTrack!.keys)).toEqual(shape(xTrack!.keys));
+        else expect(yTrack).toBeUndefined();
+      } else {
+        // The first interval only has Y motion. Keep its custom curve intact.
+        expect(xTrack?.keys[0]?.curveToNext).toEqual(sourceAction.boneTracks![1]!.keys[0]!.curveToNext);
+        expect(xTrack?.keys[1]?.timeMs).toBe(750);
+        expect(yTrack?.keys.filter(key => key.timeMs > 1000 && key.timeMs < 1500))
+          .toHaveLength(scenario === 'mixed' ? 11 : 0);
+        if (scenario === 'shared-cubic') {
+          expect(yTrack?.keys.find(key => key.timeMs === 1000)?.curveToNext?.bezier).toBeDefined();
+        }
+      }
+      const sampleTimes = Array.from({ length: 36 }, (_, frame) => frameTimeMs(frame));
+      if (scenario === 'aligned') sampleTimes.push(999, 1001);
+      for (const timeMs of sampleTimes) {
+        const expected = evaluateCharacterBonePose({ character: adaptive(project, rig.sourceId),
+          values: sourceAction.boneTracks!.filter(track => properties.includes(track.property)).map(track => ({
+            target: { kind: 'character-bone', layerId: rig.targetLayerId, boneId: SOURCE_ARM },
+            property: track.property, value: evaluateAnimationTrackAtTime(track, timeMs),
+          })),
+        }).get(SOURCE_ARM)!;
+        const actual = evaluateShotAtTime(reopened.shots[0]!, timeMs, reopened).layers
+          .find(layer => layer.id === rig.targetLayerId)!.characterBonePose!.find(pose => pose.boneId === TARGET_ARM)!;
+        expect(actual.world.tx - actual.restWorld.tx).toBeCloseTo(
+          (expected.world.tx - expected.restWorld.tx) * scale * (mirror ? -1 : 1), 5);
+        expect(actual.world.ty - actual.restWorld.ty).toBeCloseTo(
+          (expected.world.ty - expected.restWorld.ty) * scale, 5);
+        if (scenario === 'aligned' && timeMs === 500) {
+          expect(actual.values.offsetX).toBe(0);
+          expect(actual.values.offsetY).toBe(5);
+        }
+      }
+      expect(adaptive(reopened, rig.sourceId)).toEqual(adaptive(project, rig.sourceId));
+    },
+  );
 
   it('sizes the formal event from the mapped content and clamps it to the Shot', () => {
     const rig = retargetRig();
