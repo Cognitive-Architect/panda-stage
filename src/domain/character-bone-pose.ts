@@ -291,6 +291,20 @@ export function characterBoneMirroredParentSpaceOffset(
   };
 }
 
+/** Project each selected source axis independently. Suppress rest-frame
+ * roundoff in the basis so it cannot create a spurious target channel. */
+export function characterBoneOffsetBasis(
+  sourceParentRest: AffineMatrix2D,
+  targetParentRest: AffineMatrix2D,
+  mirror: boolean,
+) {
+  const convert = mirror ? characterBoneMirroredParentSpaceOffset : characterBoneParentSpaceOffset;
+  const x = convert(sourceParentRest, targetParentRest, { x: 1, y: 0 });
+  const y = convert(sourceParentRest, targetParentRest, { x: 0, y: 1 });
+  const clean = (coefficient: number) => Math.abs(coefficient) <= 1e-12 ? 0 : coefficient;
+  return { x: { x: clean(x.x), y: clean(x.y) }, y: { x: clean(y.x), y: clean(y.y) } };
+}
+
 /** Character-space rest world matrix of every Bone, or `null` for an invalid tree. */
 export function characterBoneWorldRestTransforms(
   character: CharacterBoneTreeSource,

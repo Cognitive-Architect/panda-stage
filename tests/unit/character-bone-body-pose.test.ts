@@ -7,6 +7,7 @@ import {
   ProjectSchema,
   deleteCharacterBodyPose,
   duplicateCharacterActionForInstance,
+  duplicateCharacterBodyPoseMirrored,
   evaluateShotAtTime,
   evaluateCharacterBonePose,
   characterBodyPoseMirrorAmbiguousBoneIds,
@@ -236,6 +237,41 @@ describe('Bone body-pose library (#1536)', () => {
 });
 
 describe('bone-only pose scope (#1539 R08)', () => {
+  it.each([
+    { 'transform.offsetX': 0 },
+    { 'transform.offsetX': 1e-13 },
+    { 'transform.offsetX': 10, 'transform.offsetY': 0 },
+  ])('keeps the selected axes when mirroring and saving %j (#1569 F01)', properties => {
+    const rig = poseRig();
+    const character = adaptive(rig.project, rig.characterId);
+    const pose: CharacterBodyPose = { id: EVENT_A, name: 'Offset', parts: [],
+      bones: [{ boneId: UPPER_L, properties }] };
+    const project = ProjectSchema.parse({ ...rig.project, characters: rig.project.characters.map(entry =>
+      entry.id === rig.characterId ? { ...entry, bodyPoses: [pose] } : entry) });
+    const result = duplicateCharacterBodyPoseMirrored(project,
+      { shotId: IDS.shot, layerId: rig.layerId, timeMs: 500 }, pose.id, 'Mirror');
+    const mirrored = poseOf(result.project, rig.characterId, result.poseId);
+    expect(mirrored.bones).toEqual(mirrorCharacterBodyPose(character, pose).bones);
+    expect(mirrored.bones).toEqual([{ boneId: UPPER_R, properties: {
+      'transform.offsetX': 0 - properties['transform.offsetX'],
+      ...(properties['transform.offsetY'] === undefined ? {} : { 'transform.offsetY': 0 }),
+    } }]);
+  });
+
+  it('uses both necessary target axes for a single source axis in different FK frames (#1569 F01)', () => {
+    const rig = poseRig();
+    const character = adaptive(rig.project, rig.characterId);
+    const differentFrames = { ...character, bones: character.bones!.map(bone => bone.id === ROOT
+      ? { ...bone, restLocal: { ...bone.restLocal, rotationDeg: 30 } }
+      : bone.id === UPPER_R ? { ...bone, inheritRotation: false } : bone) };
+    const pose: CharacterBodyPose = { id: EVENT_A, name: 'Offset', parts: [],
+      bones: [{ boneId: UPPER_L, properties: { 'transform.offsetX': 10 } }] };
+    const mirrored = mirrorCharacterBodyPose(differentFrames, pose).bones![0]!;
+    expect(mirrored.boneId).toBe(UPPER_R);
+    expect(mirrored.properties['transform.offsetX']).toBeCloseTo(-10 * Math.cos(Math.PI / 6), 8);
+    expect(mirrored.properties['transform.offsetY']).toBeCloseTo(5, 8);
+  });
+
   it.each([true, false])('mirrors translation in FK space using each Bone inheritance rule (%s, #1541 R03)', (inheritRotation) => {
     const rig = poseRig();
     const character = adaptive(rig.project, rig.characterId);

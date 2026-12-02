@@ -18,11 +18,72 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { adaptivePartsFixture } from '../helpers/adaptivePartsFixtures';
 import { buildProject, IDS } from './domain/testProject';
-import { retargetRig, TARGET_ARM, TARGET_ROOT } from '../helpers/characterBoneRetargetFixtures';
+import { retargetRig, TARGET_ARM, TARGET_MIRROR_ARM, TARGET_ROOT } from '../helpers/characterBoneRetargetFixtures';
 
 const BONE_ROOT = '75000000-0000-4000-8000-000000000201';
 const BONE_ARM = '75000000-0000-4000-8000-000000000202';
 const BONE_OTHER = '75000000-0000-4000-8000-000000000203';
+
+it.each(['X', 'Y'] as const)('preserves the other axis through mirrored %s preview, apply and History (#1569 F01)', async axis => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('IntersectionObserver', class { observe() {} disconnect() {} });
+  const rig = retargetRig();
+  const selected = axis === 'X' ? 'transform.offsetX' : 'transform.offsetY';
+  const untouched = axis === 'X' ? 'transform.offsetY' : 'transform.offsetX';
+  const target = { shotId: IDS.shot, layerId: rig.targetLayerId, boneId: TARGET_MIRROR_ARM, actionEdit: null };
+  const service = new CharacterBoneService();
+  const first = service.applyBonePose(rig.project, { ...target, timeMs: 0 }, { [untouched]: 10 });
+  const keyed = service.applyBonePose(first, { ...target, timeMs: 1000 }, { [untouched]: 30 });
+  const project = ProjectSchema.parse({ ...keyed, characters: keyed.characters.map(character =>
+    character.id === rig.targetId ? { ...character, bodyPoses: [{ id: BONE_ARM, name: 'Offset', parts: [],
+      bones: [{ boneId: TARGET_ARM, properties: { [selected]: 10 } }],
+    }] } : character) });
+  editorProjectStore.open('D:/mirror-offset-pose', project);
+  const snapshot = editorProjectStore.getSnapshot()!;
+  const shot = snapshot.project.shots[0]!;
+  const layer = shot.layers.find(entry => entry.id === rig.targetLayerId)!;
+  timelineUiStore.seek(500, shot.durationMs);
+  selectionStore.select(layer.id);
+  selectionStore.selectBone(TARGET_MIRROR_ARM);
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const draft = vi.fn();
+  try {
+    await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, { value: draft },
+      createElement(CharacterBodyPoseControl, { snapshot, shot, layer }))));
+    await act(async () => {
+      const section = host.querySelector('details')!;
+      section.open = true;
+      section.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => host.querySelector<HTMLInputElement>('[aria-label="仅作用于已选骨骼"]')!.click());
+    await act(async () => host.querySelector<HTMLInputElement>('[aria-label="镜像预览姿势"]')!.click());
+    const preview = (draft.mock.lastCall![0] as AnimationCurveDraft).project;
+    const pose = (current: typeof project) => evaluateShotAtTime(current.shots[0]!, 500, current).layers
+      .find(entry => entry.id === rig.targetLayerId)!.characterBonePose!
+      .find(entry => entry.boneId === TARGET_MIRROR_ARM)!.values;
+    expect(pose(preview)).toMatchObject(axis === 'X' ? { offsetX: -10, offsetY: 20 } : { offsetX: 20, offsetY: 10 });
+    const track = (clip: typeof layer.animationClip) => clip?.version === 1
+      ? clip.tracks.find(entry => entry.target.kind === 'character-bone' &&
+        entry.target.boneId === TARGET_MIRROR_ARM && entry.property === untouched) : undefined;
+    expect(track(layer.animationClip)?.keys.map(key => key.timeMs)).toEqual([0, 1000]);
+    expect(track(preview.shots[0]!.layers.find(entry => entry.id === layer.id)?.animationClip))
+      .toEqual(track(layer.animationClip));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === '应用并落键')!.click());
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(preview);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await act(async () => editorProjectStore.undo());
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(snapshot.project);
+    await act(async () => editorProjectStore.redo());
+    expect(editorProjectStore.getSnapshot()!.project).toEqual(preview);
+  } finally {
+    await act(async () => root.unmount());
+    selectionStore.clear();
+    editorProjectStore.clear();
+    vi.unstubAllGlobals();
+  }
+});
 
 it('shows the local in-place result for an ambiguous mirror destination (#1541 R04)', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);

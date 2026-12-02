@@ -1,7 +1,7 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import { characterActionEffectiveBoneChannels, characterActionEffectiveChannels } from '../character-action-mix';
 import {
-  characterBoneMirroredParentSpaceOffset, characterBoneParentRestFrame,
+  characterBoneOffsetBasis, characterBoneParentRestFrame,
   characterBoneWorldRestTransforms, resolveCharacterBoneTree,
 } from '../character-bone-pose';
 import {
@@ -291,12 +291,18 @@ function mirrorBodyPoseBones(
       // #1539 R06: mirror about the vertical axis in Character space, then
       // express the result in the destination Bone's parent space — the same
       // contract cross-skeleton retarget uses.
-      const mirrored = characterBoneMirroredParentSpaceOffset(sourceParent, targetParent, {
-        x: offsetX ?? 0,
-        y: offsetY ?? 0,
-      });
-      properties['transform.offsetX'] = mirrored.x;
-      properties['transform.offsetY'] = mirrored.y;
+      const basis = characterBoneOffsetBasis(sourceParent, targetParent, true);
+      // Missing axes contribute no property. An explicit zero still owns its
+      // mapped axes, as does a zero produced by cancellation of selected axes.
+      delete properties['transform.offsetX'];
+      delete properties['transform.offsetY'];
+      for (const [axis, property] of [['x', 'transform.offsetX'], ['y', 'transform.offsetY']] as const) {
+        const fromX = offsetX !== undefined && basis.x[axis] !== 0;
+        const fromY = offsetY !== undefined && basis.y[axis] !== 0;
+        if (fromX || fromY) {
+          properties[property] = basis.x[axis] * (offsetX ?? 0) + basis.y[axis] * (offsetY ?? 0);
+        }
+      }
     }
     return { boneId: targetBoneId, properties };
   });
