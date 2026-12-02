@@ -38,6 +38,8 @@ import {
 import {
   formatDurationInput,
   isImeComposingEvent,
+  isShotInlineEditDirty,
+  reconcileShotInlineEditWithFormalValue,
   validateShotSessionCommit,
 } from './shotObjectEditing';
 import {
@@ -77,6 +79,7 @@ interface ShotObjectEditSession {
   kind: ShotObjectEditorKind;
   projectInstanceId: number | null;
   focusNonce: number;
+  initialValue: string;
   value: string;
   touched: boolean;
   error: string | null;
@@ -149,13 +152,26 @@ export function ShotManager({
     ? shotById(templateRequest.shotId)
     : null;
 
+  const formalFieldValueFor = (
+    shot: Shot,
+    kind: ShotObjectEditorKind,
+  ): string =>
+    kind === 'rename' ? shot.name : formatDurationInput(shot.durationMs);
+
   // Target edit, inline create, and template sessions never outlive their target or project instance.
   useEffect(() => {
-    if (
-      objectEdit &&
-      (!objectEditShot || objectEdit.projectInstanceId !== projectInstanceId)
-    ) {
+    if (!objectEdit) return;
+    if (!objectEditShot || objectEdit.projectInstanceId !== projectInstanceId) {
       setObjectEdit(null);
+      return;
+    }
+    const formalValue = formalFieldValueFor(objectEditShot, objectEdit.kind);
+    const reconciled = reconcileShotInlineEditWithFormalValue(
+      objectEdit,
+      formalValue,
+    );
+    if (reconciled !== objectEdit) {
+      setObjectEdit(reconciled);
     }
   }, [objectEdit, objectEditShot, projectInstanceId]);
   useEffect(() => {
@@ -507,24 +523,10 @@ export function ShotManager({
     }
   };
 
-  const isObjectEditDraftDirty = (
-    session: ShotObjectEditSession,
-    shots: readonly Shot[],
-  ): boolean => {
-    const existingShot = shots.find((shot) => shot.id === session.shotId);
-    if (!existingShot) return false;
-    if (session.error !== null) return true;
-    const formalValue =
-      session.kind === 'rename'
-        ? existingShot.name
-        : formatDurationInput(existingShot.durationMs);
-    return session.value !== formalValue;
-  };
-
   const openObjectEditor = (
     shotId: string,
     kind: ShotObjectEditorKind,
-  ): void => {
+  ): boolean => {
     const liveSnapshot = editorProjectStore.getSnapshot();
     const liveInstanceId = editorProjectStore.getProjectInstanceId();
     const targetShot = liveSnapshot?.project.shots.find(
@@ -532,8 +534,9 @@ export function ShotManager({
     );
     if (!liveSnapshot || liveInstanceId === null || !targetShot) {
       setStatus('该镜头已不在当前项目中。');
-      return;
+      return false;
     }
+    const formalValue = formalFieldValueFor(targetShot, kind);
     setStatus('');
     setObjectEdit((current) => {
       if (
@@ -542,11 +545,18 @@ export function ShotManager({
         liveSnapshot.project.shots.some((shot) => shot.id === current.shotId)
       ) {
         const sameTarget = current.shotId === shotId && current.kind === kind;
-        if (
-          sameTarget ||
-          isObjectEditDraftDirty(current, liveSnapshot.project.shots)
-        ) {
+        if (isShotInlineEditDirty(current)) {
           return { ...current, focusNonce: current.focusNonce + 1 };
+        }
+        if (sameTarget) {
+          return {
+            ...current,
+            initialValue: formalValue,
+            value: formalValue,
+            touched: false,
+            error: null,
+            focusNonce: current.focusNonce + 1,
+          };
         }
       }
       return {
@@ -554,14 +564,13 @@ export function ShotManager({
         kind,
         projectInstanceId: liveInstanceId,
         focusNonce: 1,
-        value:
-          kind === 'rename'
-            ? targetShot.name
-            : formatDurationInput(targetShot.durationMs),
+        initialValue: formalValue,
+        value: formalValue,
         touched: false,
         error: null,
       };
     });
+    return true;
   };
 
   const closeObjectEditor = (targetShotId?: string): void => {

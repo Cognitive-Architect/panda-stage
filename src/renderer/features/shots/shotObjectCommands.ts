@@ -23,11 +23,12 @@ export interface ShotObjectCommand {
   readonly danger?: boolean;
   /** True when this command hands keyboard focus to an in-place editor. */
   readonly transfersFocus?: boolean;
-  readonly run: () => void;
+  /** Returns false if the request was rejected (e.g. stale target/project). */
+  readonly run: () => boolean | void;
 }
 
 export interface ShotObjectCommandHandlers {
-  onEdit: (kind: ShotObjectEditorKind) => void;
+  onEdit: (kind: ShotObjectEditorKind) => boolean;
   onDuplicate: () => void;
   onDuplicateStructure: (includeNonDialogueAudio: boolean) => void;
   onSaveTemplate: () => void;

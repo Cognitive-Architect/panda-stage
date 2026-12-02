@@ -15,9 +15,11 @@ import {
   formatDurationInput,
   formatLosslessShotDuration,
   isImeComposingEvent,
+  isShotInlineEditDirty,
   isValidShotDuration,
   parseDurationInput,
   parseStrictShotDurationMs,
+  reconcileShotInlineEditWithFormalValue,
   validateShotSessionCommit,
 } from '../../src/renderer/features/shots/shotObjectEditing';
 import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
@@ -29,9 +31,9 @@ function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
-function handlers() {
+function handlers(onEditResult = true) {
   return {
-    onEdit: vi.fn(),
+    onEdit: vi.fn(() => onEditResult),
     onDuplicate: vi.fn(),
     onDuplicateStructure: vi.fn(),
     onSaveTemplate: vi.fn(),
@@ -514,5 +516,83 @@ describe('#1555/#1557 Q25 strict duration drafting, IME, and conflict guards', (
         configurable: true,
       });
     }
+  });
+
+  it('tracks inline edit dirty state against the open-time baseline and refreshes untouched drafts on Undo/Redo', () => {
+    const cleanRename = {
+      initialValue: '镜头 B',
+      value: '镜头 B',
+      touched: false,
+      error: null,
+    };
+    expect(isShotInlineEditDirty(cleanRename)).toBe(false);
+    // External Undo/Redo changes formal name: untouched draft refreshes to new formal value.
+    const refreshedRename = reconcileShotInlineEditWithFormalValue(
+      cleanRename,
+      '镜头 B（已撤销）',
+    );
+    expect(refreshedRename).toEqual({
+      initialValue: '镜头 B（已撤销）',
+      value: '镜头 B（已撤销）',
+      touched: false,
+      error: null,
+    });
+    expect(isShotInlineEditDirty(refreshedRename)).toBe(false);
+
+    // Same baseline refresh for untouched duration editor.
+    const cleanDuration = {
+      initialValue: '3.500',
+      value: '3.500',
+      touched: false,
+      error: null,
+    };
+    const refreshedDuration = reconcileShotInlineEditWithFormalValue(
+      cleanDuration,
+      '3.000',
+    );
+    expect(refreshedDuration.initialValue).toBe('3.000');
+    expect(refreshedDuration.value).toBe('3.000');
+    expect(isShotInlineEditDirty(refreshedDuration)).toBe(false);
+
+    // Genuine user edit or unresolved business error remains protected as dirty.
+    const dirtyEdit = {
+      initialValue: '镜头 B',
+      value: '用户修改草稿',
+      touched: true,
+      error: null,
+    };
+    expect(isShotInlineEditDirty(dirtyEdit)).toBe(true);
+    expect(
+      reconcileShotInlineEditWithFormalValue(dirtyEdit, '镜头 B（已撤销）'),
+    ).toBe(dirtyEdit);
+
+    const erroredEdit = {
+      initialValue: '3.500',
+      value: '0.5',
+      touched: true,
+      error: '镜头时长不能短于已有内容。',
+    };
+    expect(isShotInlineEditDirty(erroredEdit)).toBe(true);
+    expect(reconcileShotInlineEditWithFormalValue(erroredEdit, '3.000')).toBe(
+      erroredEdit,
+    );
+  });
+
+  it('propagates edit acceptance so menus only suppress default focus return when the edit session accepts', () => {
+    const project = migrateProject(exampleProject);
+    const shot = project.shots[0]!;
+    const acceptedCommands = buildShotObjectCommands(shot, handlers(true));
+    expect(acceptedCommands.find((c) => c.id === 'rename')!.run()).toBe(true);
+    expect(acceptedCommands.find((c) => c.id === 'duration')!.run()).toBe(true);
+
+    const rejectedCommands = buildShotObjectCommands(shot, handlers(false));
+    expect(rejectedCommands.find((c) => c.id === 'rename')!.run()).toBe(false);
+    expect(rejectedCommands.find((c) => c.id === 'duration')!.run()).toBe(false);
+
+    const menu = source('src/renderer/features/shots/ShotObjectMenu.tsx');
+    expect(menu).toContain('const accepted = command.run();');
+    expect(menu).toContain(
+      'Boolean(command.transfersFocus) && accepted !== false',
+    );
   });
 });

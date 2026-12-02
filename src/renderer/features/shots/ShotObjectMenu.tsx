@@ -104,8 +104,9 @@ export function ShotObjectMenuTrigger({
             disabled={disabled}
             Item={DropdownMenuItem}
             onSelectCommand={(command) => {
-              handedOffToEditorRef.current = Boolean(command.transfersFocus);
-              command.run();
+              const accepted = command.run();
+              handedOffToEditorRef.current =
+                Boolean(command.transfersFocus) && accepted !== false;
             }}
           />
         </DropdownMenu.Content>
@@ -151,8 +152,9 @@ export function ShotObjectContextMenu({
             disabled={disabled}
             Item={ContextMenuItem}
             onSelectCommand={(command) => {
-              handedOffToEditorRef.current = Boolean(command.transfersFocus);
-              command.run();
+              const accepted = command.run();
+              handedOffToEditorRef.current =
+                Boolean(command.transfersFocus) && accepted !== false;
             }}
           />
         </ContextMenu.Content>

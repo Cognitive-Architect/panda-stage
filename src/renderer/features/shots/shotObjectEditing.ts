@@ -28,6 +28,43 @@ export type ShotDurationParseResult =
 const STRICT_DECIMAL_SECONDS_PATTERN = /^\d+(?:\.\d+)?$/u;
 const MAX_SAFE_SECONDS_WHOLE = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
 
+export interface ShotInlineEditBaseline {
+  readonly initialValue: string;
+  readonly value: string;
+  readonly error: string | null;
+}
+
+/**
+ * Returns true only when the user actually changed the draft relative to the
+ * baseline captured when the editor opened, or when an unresolved error is
+ * displayed. External formal updates (e.g. Undo/Redo) never mark an untouched
+ * draft dirty.
+ */
+export function isShotInlineEditDirty(
+  session: ShotInlineEditBaseline,
+): boolean {
+  return session.error !== null || session.value !== session.initialValue;
+}
+
+/**
+ * Keeps an untouched inline edit session aligned with external formal value
+ * changes (e.g. Undo/Redo), while preserving genuine user drafts or errors.
+ */
+export function reconcileShotInlineEditWithFormalValue<
+  T extends ShotInlineEditBaseline & { readonly touched: boolean },
+>(session: T, formalValue: string): T {
+  if (isShotInlineEditDirty(session) || session.initialValue === formalValue) {
+    return session;
+  }
+  return {
+    ...session,
+    initialValue: formalValue,
+    value: formalValue,
+    touched: false,
+    error: null,
+  };
+}
+
 /**
  * Commit-time guard for target-bound Shot dialogs and inline editors (create,
  * rename, duration, template save/create/delete). Verifies against the live

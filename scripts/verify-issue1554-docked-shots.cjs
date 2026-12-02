@@ -463,9 +463,20 @@ async function run() {
   let saved = await save();
   assert.equal(saved.shots.find(s => s.id === readyId).name, 'Renamed real Shot');
   assert.equal((await state()).undo, before.undo + 1);
+  // #1559 P2-01: untouched open rename editor must NOT be misclassified as dirty after Undo/Redo;
+  // it refreshes to the latest formal value and allows switching to another target.
+  await command(readyId, 'rename');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open untouched rename before Undo');
   await click('[aria-label="撤销"]');
-  await wait(() => document.querySelector('.shot-list-item-selected strong').textContent !== 'Renamed real Shot', 'Undo actual rename');
+  await wait(expected => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value === expected,
+    'untouched rename refreshes after Undo', project.shots.find(s => s.id === readyId).name);
+  await command(emptyId, 'rename');
+  await wait(id => document.querySelector('.shot-list-item[data-shot-editing="rename"]')?.dataset.shotId === id,
+    'untouched rename after Undo allows switching target to C', emptyId);
+  await key('Escape');
+  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close C rename');
   await click('[aria-label="重做"]');
+  await wait(() => document.querySelector('.shot-list-item-selected strong').textContent === 'Renamed real Shot', 'Redo actual rename');
 
   // S03 / Q25: exact millisecond in-place duration editing & strict decimal rejections.
   await selectRow(emptyId);
@@ -519,6 +530,19 @@ async function run() {
     'formal save preserves the exact one-millisecond change');
   assert.equal(await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-duration-trigger"]`).textContent.trim(), emptyId),
     '3.348s', 'updated 3348ms renders losslessly as 3.348s');
+  // #1559 P2-01: untouched open duration editor refreshes after Undo and allows switching target.
+  await click(row(emptyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await wait(selector => Boolean(document.querySelector(selector)), 'open untouched duration before Undo', durationInputSelector);
+  await click('[aria-label="撤销"]');
+  await wait(selector => document.querySelector(selector)?.value === '3.347', 'untouched duration refreshes to 3.347 after Undo', durationInputSelector);
+  await click(row(readyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await wait(id => document.querySelector('.shot-list-item[data-shot-editing="duration"]')?.dataset.shotId === id,
+    'untouched duration after Undo allows switching target to B', readyId);
+  await key('Escape');
+  await wait(selector => !document.querySelector(selector), 'close B duration', durationInputSelector);
+  await click('[aria-label="重做"]');
+  await wait(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-duration-trigger"]`)?.textContent.trim() === '3.348s',
+    'Redo duration back to 3.348s', emptyId);
 
   // S02/S03: every row owns a discoverable object entry, and operating on
   // a foreign row B (via menu, double-click name, or click duration) never
@@ -631,8 +655,50 @@ async function run() {
   assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
     '#1558 P2-01: B inline rename draft survives Auto Scene round-trip');
   assert.deepEqual(await contextState(), beforeForeign, 'draft survival round-trip leaves A full context & Project unchanged');
+
+  // #1559 P3-02: real Dockview resource panel close/hide & reopen preserves B draft without stealing focus or mutating Project.
+  await click(test('workbench-window-menu'));
+  await wait(() => Boolean(document.querySelector('[data-panel="assets"]')), 'window menu open to hide resource panel');
+  await click('[data-panel="assets"]');
+  await wait(() => !document.querySelector('.workbench-dock [data-testid="shot-list-view"]'), 'resource panel closed/parked');
+  assert.equal((await state()).revision, beforeForeign.revision, 'hiding resource panel does not mutate Project');
+  await click(test('workbench-window-menu'));
+  await wait(() => Boolean(document.querySelector('[data-panel="assets"]')), 'window menu open to reopen resource panel');
+  await click('[data-panel="assets"]');
+  await wait(() => Boolean(document.querySelector('.workbench-dock [data-testid="shot-list-view"]')), 'resource panel restored');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    '#1559 P3-02: B inline rename draft survives Dockview panel hide/reopen');
+  assert.notEqual(await js(() => document.activeElement?.dataset.testid), 'shot-inline-rename-input',
+    '#1559 P3-02: restoring panel does not unexpectedly steal focus to the edit input');
+  assert.deepEqual(await contextState(), beforeForeign, 'panel hide/reopen preserves A full context & Project');
+
+  // #1559 P3-02: real playback start/stop preserves B draft and blocks accidental mutation.
+  await click(test('quick-action-play'));
+  await delay(150);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    '#1559 P3-02: B inline rename draft remains intact during playback');
+  await click(test('quick-action-play'));
+  await wait(() => document.querySelector('[data-testid="quick-action-play"]')?.dataset.playbackStatus === 'idle', 'playback stopped');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    '#1559 P3-02: B inline rename draft survives playback stop');
+  assert.equal((await state()).revision, beforeForeign.revision, 'playback toggle does not commit draft');
+  assert.equal((await state()).undo, beforeForeign.undo, 'playback toggle does not add History');
+  // Restore A playhead back to beforeForeign for subsequent checks (playback moved playhead).
   await click(test('shot-inline-rename-cancel'));
   await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B protected rename');
+  // Re-establish non-zero playhead on A after playback stop for the Tab/Enter/Space & foreign checks.
+  await js(() => {
+    const spacer = document.querySelector('.timeline-ruler-label-spacer')?.getBoundingClientRect();
+    const ruler = document.querySelector('[data-testid="timeline-ruler"]')?.getBoundingClientRect();
+    return Boolean(spacer && ruler);
+  });
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...rulerPoint });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...rulerPoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...rulerPoint, button: 'left', clickCount: 1 });
+  await delay(120);
+  await wait(() => Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime ?? 0) > 0, 'A playhead restored after playback');
+  const afterPlaybackContext = await contextState();
+  beforeForeign.playheadMs = afterPlaybackContext.playheadMs;
 
   // #1558 P2-03: Tabbing to B's duration button and pressing Enter/Space opens B's duration editor,
   // NEVER activates B or resets A's layer/playhead!
@@ -823,12 +889,23 @@ async function run() {
   assert.equal(saved.shotTemplates[1].snapshot.durationMs, 3348, 'the template snapshot carries the target Shot data');
   await assertCameraContextPreserved('saving template from emptyId');
 
+  // #1559 P3-02: deleting an editing target clears its draft and Undo never resurrects the stale draft.
+  await command(missingId, 'rename');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open rename draft on missingId before delete');
+  await input('[data-testid="shot-inline-rename-input"]', 'Stale missingId draft');
   // Deleting a non-current Shot while A has camera override + non-zero playhead preserves A's context.
   await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
   await command(missingId, 'delete');
   await assertCameraContextPreserved('cancelling delete of missingId');
   await js(() => { window.confirm = message => { window.shotDeleteConfirmation.push(message); return true; }; });
   await command(missingId, 'delete');
+  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'deleting target clears its inline edit draft');
+  await click('[aria-label="撤销"]');
+  await wait(id => Boolean(document.querySelector(`.shot-list-item[data-shot-id="${id}"]`)), 'Undo restores missingId', missingId);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')), null,
+    '#1559 P3-02: Undo restoring deleted target never resurrects stale draft');
+  await click('[aria-label="重做"]');
+  await wait(id => !document.querySelector(`.shot-list-item[data-shot-id="${id}"]`), 'Redo removes missingId again', missingId);
   saved = await save();
   assert(!saved.shots.some(shot => shot.id === missingId));
   await assertCameraContextPreserved('deleting non-current missingId');
@@ -1016,6 +1093,49 @@ async function run() {
   saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
   assert.equal(saved.shots.length, 1, 'imported a shot from cross-project template in a zero-shot project');
   assert.equal(saved.shots[0].name, '跨工程模板 镜头');
+
+  // #1559 P3-02: switching project / reopening same path mints a new projectInstanceId and clears open drafts.
+  const remainingShotId = saved.shots[0].id;
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'open create draft before project switch');
+  await input('[data-testid="shot-inline-create-name"]', 'Stale create draft');
+  await command(remainingShotId, 'rename');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open rename draft before project switch');
+  await input('[data-testid="shot-inline-rename-input"]', 'Stale rename draft');
+  const openProjectViaFileMenu = async (targetRoot) => {
+    chosenRoot = targetRoot;
+    await click(test('workbench-file-menu'));
+    await wait(() => [...document.querySelectorAll('[role="menuitem"]')].some(n => n.textContent.includes('打开项目')), 'file menu open');
+    const openItemPoint = await js(() => {
+      const item = [...document.querySelectorAll('[role="menuitem"]')].find(n => n.textContent.includes('打开项目'));
+      if (!item) return null;
+      const r = item.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    });
+    assert(openItemPoint, 'reachable File -> Open Project menu item');
+    win.webContents.sendInputEvent({ type: 'mouseMove', ...openItemPoint });
+    win.webContents.sendInputEvent({ type: 'mouseDown', ...openItemPoint, button: 'left', clickCount: 1 });
+    win.webContents.sendInputEvent({ type: 'mouseUp', ...openItemPoint, button: 'left', clickCount: 1 });
+  };
+  await openProjectViaFileMenu(sourceRoot);
+  await wait(() => Number(document.querySelector('[data-testid="editor-layout"]')?.dataset.projectRevision) === 0,
+    'switched to sourceRoot with fresh revision 0');
+  await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
+  await wait(() => document.querySelectorAll('.shot-list-item').length >= 1, 'sourceRoot shots visible');
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]'))), false,
+    '#1559 P3-02: switching project clears stale inline create draft');
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]'))), false,
+    '#1559 P3-02: switching project clears stale inline rename draft');
+  // Reopen the original projectRoot (same path & same shot ID, new projectInstanceId): drafts never resurrect.
+  await openProjectViaFileMenu(projectRoot);
+  await wait(() => document.querySelector('[data-testid="resource-activity-tabs"] [data-activity="shots"]')?.getAttribute('aria-pressed') === 'false',
+    'resource dock remounted after reopening projectRoot');
+  await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
+  await wait(id => Boolean(document.querySelector(`.shot-list-item[data-shot-id="${id}"]`)), 'same-path reopen shows same shot ID', remainingShotId);
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]'))), false,
+    '#1559 P3-02: same-path reopen never resurrects stale inline create draft');
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]'))), false,
+    '#1559 P3-02: same-path reopen never resurrects stale inline rename draft even with identical shot ID');
 
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
   const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
