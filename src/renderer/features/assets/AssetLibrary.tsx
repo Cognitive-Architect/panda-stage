@@ -851,10 +851,11 @@ export function AssetLibrary({
       } });
       const selection = browserSelection.selectedIds.has(item.id) ? selectedItems : [item];
       const images = selectedImages(selection);
-      if (selection.length === 1 && item.entry.asset.kind === 'image') {
+      const targetCount = images?.length ?? selection.length;
+      if (targetCount === 1 && item.entry.asset.kind === 'image') {
         commands.push({ id: 'rename', label: '重命名', run: () => openInlineRename(item.id) });
       }
-      if (selection.length > 1 && images?.length) {
+      if (images && targetCount > 1) {
         commands.push({ id: 'batch', label: '批量整理…', run: () => {
           if (!findCurrentItem(item.id)) return false;
           batchInvoker.current = item.id;
@@ -862,7 +863,7 @@ export function AssetLibrary({
           return true;
         } });
       }
-      if (selection.length === 1) {
+      if (targetCount === 1) {
         commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy ? '等待当前操作完成' : undefined,
           run: () => { if (findCurrentItem(item.id)) void deleteSelected(item.entry.asset.id); } });
       }
