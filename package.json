@@ -170,6 +170,7 @@
     "verify:r06-preview-audio": "pnpm build && electron scripts/verify-r06-preview-audio.cjs"
   },
   "dependencies": {
+    "@radix-ui/react-context-menu": "2.2.16",
     "@radix-ui/react-dropdown-menu": "2.1.16",
     "dockview-react": "8.10.0",
     "jszip": "3.10.1",

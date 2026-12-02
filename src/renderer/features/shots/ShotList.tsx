@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotListItem } from './ShotListItem';
+import type { ShotObjectCommand } from './shotObjectCommands';
 
 export function nextAvailableShotName(
   shots: readonly Pick<Shot, 'name'>[],
@@ -28,6 +29,8 @@ export interface ShotListProps {
   showHeading?: boolean;
   selectedActions?: ReactNode;
   compactDuration?: boolean;
+  /** Docked list: gives every row its own target-bound object commands. */
+  objectCommandsFor?: (shot: Shot, index: number) => readonly ShotObjectCommand[];
 }
 
 export function ShotList({
@@ -44,6 +47,7 @@ export function ShotList({
   showHeading = true,
   selectedActions,
   compactDuration = false,
+  objectCommandsFor,
 }: ShotListProps): React.JSX.Element {
   const suggestedName = nextAvailableShotName(shots);
 
@@ -85,6 +89,7 @@ export function ShotList({
               }
               shot={shot}
               compactDuration={compactDuration}
+              objectCommands={objectCommandsFor?.(shot, index)}
             />
           ))}
         </ol>

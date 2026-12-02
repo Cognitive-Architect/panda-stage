@@ -52,7 +52,13 @@ dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosenRoot] 
 require('../dist-electron/main/index.js');
 let win;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const js = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, true);
+const js = async (fn, ...args) => {
+  try {
+    return await win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, true);
+  } catch (error) {
+    throw new Error(`Renderer script failed (${fn.toString().slice(0, 160)}): ${error.message}`, { cause: error });
+  }
+};
 async function wait(fn, label, ...args) {
   for (let i = 0; i < 200; i++) {
     const result = await js(fn, ...args);
@@ -100,10 +106,31 @@ async function save() {
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'formal save');
   return JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
 }
-async function command(id) {
-  await click(test('shot-quick-more'));
-  await wait(() => Boolean(document.querySelector('.shot-quick-docked-menu')), 'portal menu');
-  await click(test('shot-quick-' + id));
+async function openRowMenu(shotId) {
+  await click(row(shotId) + ' [data-testid="shot-quick-more"]');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-menu[data-state="open"]')), 'row more menu ' + shotId);
+}
+// S02: every command is addressed by the real target row, never by "the
+// globally selected row", so A/B isolation is observable in the result.
+async function command(shotId, name) {
+  await openRowMenu(shotId);
+  // Let the real portal settle before a synthetic pointer aims at an item.
+  await delay(150);
+  await click(`.shot-quick-docked-menu[data-state="open"] [data-testid="shot-quick-${name}"]`);
+  await delay(120);
+}
+async function openRowContextMenu(shotId) {
+  const point = await js(id => {
+    const r = document.querySelector(`.shot-list-item[data-shot-id="${id}"]`).getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  }, shotId);
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'right', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'right', clickCount: 1 });
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-menu[data-state="open"]')), 'row context menu ' + shotId);
+}
+function menuItems() {
+  return js(() => [...document.querySelectorAll('.shot-quick-docked-menu[data-state="open"] [data-testid^="shot-quick-"]')]
+    .map(node => node.dataset.testid));
 }
 async function geometry() {
   return js(() => [...document.querySelectorAll('.shot-list-item')].map(row => {
@@ -169,6 +196,17 @@ async function run() {
   assert(await js(() => [...document.querySelectorAll('.shot-thumbnail-placeholder')].every(node => !/^\d\d$/u.test(node.textContent.trim()))));
   assert(await js(() => { const img = document.querySelector('[data-thumbnail-status="ready"] img'); return img.complete && img.naturalWidth > 0 && getComputedStyle(img).objectFit === 'contain'; }));
 
+  // S02: the object menu is reachable and unclipped at the default dock width.
+  await click(row(readyId) + ' [data-testid="shot-quick-more"]');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-menu[data-state="open"]')), 'default width object menu');
+  const wideRect = await js(() => {
+    const r = document.querySelector('.shot-quick-docked-menu').getBoundingClientRect();
+    return { x: r.x, right: r.right, bottom: r.bottom, windowWidth: window.innerWidth, windowHeight: window.innerHeight };
+  });
+  assert(wideRect.x >= 0 && wideRect.right <= wideRect.windowWidth && wideRect.bottom <= wideRect.windowHeight,
+    'default width portal is not clipped: ' + JSON.stringify(wideRect));
+  await key('Escape');
+
   // Narrow the real Dockview group by dragging its actual sash in a wide window.
   const sash = await js(() => {
     const panel = document.querySelector('.left-workspace').getBoundingClientRect();
@@ -228,7 +266,7 @@ async function run() {
   }, readyId);
   assert.equal(focus.color, 'rgb(84, 205, 243)'); assert.equal(focus.width, '2px');
   assert.deepEqual(await geometry(), baseline, 'keyboard focus does not change core geometry');
-  await click(test('shot-quick-more'));
+  await click(row(readyId) + ' [data-testid="shot-quick-more"]');
   const menuRect = await js(() => {
     const r = document.querySelector('.shot-quick-docked-menu').getBoundingClientRect();
     return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, windowHeight: window.innerHeight, windowWidth: window.innerWidth };
@@ -236,8 +274,9 @@ async function run() {
   assert(menuRect.x >= 0 && menuRect.bottom <= menuRect.windowHeight && menuRect.right <= menuRect.windowWidth);
   assert.deepEqual(await geometry(), baseline, 'focus/menu-open do not change core geometry');
   await key('Escape');
-  assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'focus returns to trigger');
-  await command('rename');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'focus returns to the row trigger');
+  await command(readyId, 'rename');
   await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'native edit dialog above clipping');
   assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头名称'), 'rename input receives keyboard focus');
   const beforeCancel = await state();
@@ -245,8 +284,9 @@ async function run() {
   await key('Escape');
   assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
   assert.deepEqual(await state(), beforeCancel, 'cancelled edit leaves Project revision and History unchanged');
-  assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'cancelled edit restores trigger focus');
-  await command('rename');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'cancelled edit restores the source row trigger focus');
+  await command(readyId, 'rename');
   assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').value),
     project.shots.find(shot => shot.id === readyId).name, 'reopened rename uses the formal name, not the cancelled draft');
   assert(await js(() => document.querySelector('[data-testid="shot-quick-rename-apply"]').disabled),
@@ -265,7 +305,7 @@ async function run() {
   const beforePrecision = await state();
   assert.equal(beforePrecision.selected, emptyId);
   const durationInputSelector = '[aria-label="镜头时长（秒）"]';
-  await command('duration');
+  await command(emptyId, 'duration');
   await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'precise duration editor');
   assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
     '3.347', 'opening the editor preserves the formal 3347ms value');
@@ -282,7 +322,7 @@ async function run() {
   await click(test('shot-quick-duration-cancel'));
   assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
   assert.deepEqual(await state(), beforePrecision, 'duration cancellation does not mutate Project or History');
-  await command('duration');
+  await command(emptyId, 'duration');
   await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopened duration editor');
   assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector),
     '3.347', 'reopened duration uses the formal value, not the cancelled draft');
@@ -299,31 +339,93 @@ async function run() {
   assert.equal(saved.shots.find(s => s.id === emptyId).durationMs, 3348,
     'formal save preserves the exact one-millisecond change');
 
-  await click(row(readyId) + ' .shot-list-item-main');
-  await command('duration');
-  await input('[aria-label="镜头时长（秒）"]', '4');
-  await click(test('shot-quick-duration-apply'));
-  saved = await save(); assert.equal(saved.shots.find(s => s.id === readyId).durationMs, 4000);
-  const count = saved.shots.length;
-  await command('duplicate'); saved = await save();
-  assert.equal(saved.shots.length, count + 1);
-  const fullCopyId = (await state()).selected;
-  assert.equal(saved.shots.find(s => s.id === fullCopyId)?.dialogues.length, project.shots[1].dialogues.length);
-  await click(row(readyId) + ' .shot-list-item-main');
-  await command('duplicate-structure'); saved = await save();
-  let selected = (await state()).selected;
-  assert.equal(saved.shots.find(s => s.id === selected).dialogues.length, 0);
-  assert.equal(saved.shots.find(s => s.id === selected).audioClips.length, 0);
-  await click(row(readyId) + ' .shot-list-item-main');
-  await command('duplicate-structure-with-audio'); saved = await save(); selected = (await state()).selected;
-  assert(saved.shots.find(s => s.id === selected).audioClips.every(c => c.role !== 'dialogue'));
-  assert(saved.shots.find(s => s.id === selected).audioClips.length > 0);
-  await command('save-template'); await click(test('shot-template-save-submit'));
-  saved = await save(); assert.equal(saved.shotTemplates.length, 1);
-  await command('create-from-template'); await click(test('shot-template-create-submit'));
-  saved = await save(); assert.equal(saved.shots.length, count + 4);
+  // S02: every row owns a discoverable object entry, and right-clicking a
+  // foreign row never activates it or disturbs the editing context.
+  assert.equal(await js(() => document.querySelectorAll('.shot-list-item [data-testid="shot-quick-more"]').length),
+    saved.shots.length, 'every docked row exposes its own more entry');
+  await click(row(firstId) + ' .shot-list-item-main');
+  const beforeForeign = await state();
+  assert.equal(beforeForeign.selected, firstId);
+  const foreignGeometry = await geometry();
+  await openRowContextMenu(readyId);
+  assert.deepEqual(await geometry(), foreignGeometry, 'a foreign context menu changes no core geometry');
+  assert.deepEqual(await state(), beforeForeign, 'right-clicking another row neither activates nor mutates it');
+  const audioTargetItems = await menuItems();
+  assert(audioTargetItems.includes('shot-quick-duplicate-structure-with-audio'),
+    'audio retention is offered for a target that has non-dialogue audio');
+  await key('Escape');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId),
+    'context menu returns focus to its own row trigger');
+  assert.deepEqual(await state(), beforeForeign, 'closing the foreign menu leaves the editing context untouched');
+  await openRowMenu(emptyId);
+  const silentTargetItems = await menuItems();
+  assert(!silentTargetItems.includes('shot-quick-duplicate-structure-with-audio'),
+    'audio retention is not offered for a target without non-dialogue audio');
+  assert.deepEqual(silentTargetItems, audioTargetItems.filter(id => id !== 'shot-quick-duplicate-structure-with-audio'),
+    'both entries share one applicable command set');
+  await key('Escape');
+
+  // Rename a non-current target through its context menu: A stays the editor.
+  await openRowContextMenu(readyId);
+  await delay(150);
+  await click('.shot-quick-docked-menu[data-state="open"] [data-testid="shot-quick-rename"]');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'target-bound rename from the context menu');
+  await input('[aria-label="镜头名称"]', 'Context renamed target B');
+  await click(test('shot-quick-rename-apply'));
+  saved = await save();
+  assert.equal(saved.shots.find(s => s.id === readyId).name, 'Context renamed target B');
+  assert.equal((await state()).selected, firstId, 'renaming B keeps A as the editing Shot');
+  assert.equal((await state()).undo, beforeForeign.undo + 1);
+
+  // The docked copy is inserted after its source and keeps the current Shot.
+  const idsBeforeCopy = new Set(saved.shots.map(shot => shot.id));
+  await command(readyId, 'duplicate');
+  saved = await save();
+  const fullCopy = saved.shots.filter(shot => !idsBeforeCopy.has(shot.id));
+  assert.equal(fullCopy.length, 1);
+  assert.equal(saved.shots.findIndex(shot => shot.id === fullCopy[0].id),
+    saved.shots.findIndex(shot => shot.id === readyId) + 1, 'the copy is inserted directly after its source');
+  assert.equal((await state()).selected, firstId, 'the docked copy keeps the current editing Shot');
+  assert.equal(fullCopy[0].dialogues.length, project.shots[1].dialogues.length, 'a full copy keeps its real dialogue content');
+
+  const idsBeforeStructure = new Set(saved.shots.map(shot => shot.id));
+  await command(readyId, 'duplicate-structure');
+  saved = await save();
+  const structureCopy = saved.shots.filter(shot => !idsBeforeStructure.has(shot.id));
+  assert.equal(structureCopy.length, 1);
+  assert.equal(saved.shots.findIndex(shot => shot.id === structureCopy[0].id),
+    saved.shots.findIndex(shot => shot.id === readyId) + 1);
+  assert.equal(structureCopy[0].dialogues.length, 0);
+  assert.equal(structureCopy[0].audioClips.length, 0);
+  assert.equal((await state()).selected, firstId);
+
+  const idsBeforeAudioCopy = new Set(saved.shots.map(shot => shot.id));
+  await command(readyId, 'duplicate-structure-with-audio');
+  saved = await save();
+  const audioCopy = saved.shots.filter(shot => !idsBeforeAudioCopy.has(shot.id));
+  assert.equal(audioCopy.length, 1);
+  assert(audioCopy[0].audioClips.length > 0 && audioCopy[0].audioClips.every(clip => clip.role !== 'dialogue'));
+  assert.equal(audioCopy[0].dialogues.length, 0);
+  assert.equal((await state()).selected, firstId);
+
+  // Template saving reads the target Shot, never the current one.
+  await command(emptyId, 'save-template');
+  await click(test('shot-template-save-submit'));
+  saved = await save();
+  assert.equal(saved.shotTemplates.length, 1);
+  assert(saved.shotTemplates[0].name.startsWith('空镜头'), 'the template name defaults from the target Shot');
+  assert.equal(saved.shotTemplates[0].snapshot.durationMs, 3348, 'the template snapshot carries the target Shot data');
+  assert.equal((await state()).selected, firstId, 'saving a template never activates its target');
+
+  const shotsBeforeTemplateCreate = saved.shots.length;
+  await command(emptyId, 'create-from-template');
+  await click(test('shot-template-create-submit'));
+  saved = await save();
+  assert.equal(saved.shots.length, shotsBeforeTemplateCreate + 1);
   chosenRoot = sourceRoot;
-  await command('create-from-template'); await click(test('shot-template-import-cross-project'));
+  await command(emptyId, 'create-from-template');
+  await click(test('shot-template-import-cross-project'));
   await wait(() => Boolean(document.querySelector('[data-testid="project-resource-import-dialog"]')), 'real cross-project template chooser');
   // Reuse the actual import-dialog workflow, including its real dependency preview.
   await js(() => {
@@ -339,7 +441,7 @@ async function run() {
   // It instantiates the template as a Shot, not as another local template.
   saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
   assert.equal(saved.shotTemplates.length, 1);
-  assert.equal(saved.shots.length, count + 5);
+  assert.equal(saved.shots.length, shotsBeforeTemplateCreate + 2);
   assert(saved.shots.some(shot => shot.name === '跨工程模板 镜头' && shot.layers.length > 0));
   assert(await js(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'saved'));
   await click(test('resource-primary-action'));
@@ -349,6 +451,20 @@ async function run() {
   await click(test('resource-shot-auto-scene'));
   await wait(() => Boolean(document.querySelector('.auto-scene-panel')), 'Auto Scene real component');
   await click(test('resource-primary-action'));
+
+  // Deleting a non-current target keeps the current Shot and the real target name.
+  await click(row(emptyId) + ' .shot-list-item-main');
+  await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
+  const beforeForeignDelete = await state();
+  await command(readyId, 'delete');
+  assert.deepEqual(await state(), beforeForeignDelete, 'cancelling a foreign delete is a no-op');
+  assert(await js(() => window.shotDeleteConfirmation[0].includes('Context renamed target B')),
+    'the confirmation names the actual target Shot');
+  await js(() => { window.confirm = message => { window.shotDeleteConfirmation.push(message); return true; }; });
+  await command(readyId, 'delete');
+  saved = await save();
+  assert(!saved.shots.some(shot => shot.id === readyId));
+  assert.equal((await state()).selected, emptyId, 'deleting a non-current Shot keeps the editing Shot');
 
   // Keep the existing drop-to-index algorithm: only verify current event wiring.
   const fromId = saved.shots.at(-1).id;
@@ -363,19 +479,32 @@ async function run() {
   saved = await save(); assert.equal(saved.shots[0].id, fromId);
   await click(row(fromId) + ' .shot-list-item-main');
   await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
-  const beforeDelete = await state(); await command('delete');
+  const beforeDelete = await state();
+  await openRowMenu(fromId);
+  // A real Dockview sash sits above the portal layer unless the menu clears it.
+  assert(await js(() => {
+    const item = document.querySelector('.shot-quick-docked-menu[data-state="open"] [data-testid="shot-quick-delete"]');
+    const box = item.getBoundingClientRect();
+    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+    return Boolean(hit && (hit === item || item.contains(hit)));
+  }), 'workbench chrome never covers a portalled menu item');
+  await key('Escape');
+  await command(fromId, 'delete');
   assert.deepEqual(await state(), beforeDelete, 'cancel deletion is a no-op');
   assert(await js(() => window.shotDeleteConfirmation[0].includes('Created through desktop')));
   await js(() => { window.confirm = message => { window.shotDeleteConfirmation.push(message); return true; }; });
-  await command('delete'); saved = await save(); assert(!saved.shots.some(s => s.id === fromId));
+  await command(fromId, 'delete'); saved = await save(); assert(!saved.shots.some(s => s.id === fromId));
+  // Deleting the current first Shot falls back to the next Shot.
+  assert.equal((await state()).selected, saved.shots[0].id, 'deleting the current first Shot falls back to the next one');
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
-  const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect,
+  const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
+    audioTargetItems, silentTargetItems,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
     limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native DnD cursor feel and Owner UAT are not claimed.' };
   fs.writeFileSync(path.join(runRoot, 'results.json'), JSON.stringify(evidence, null, 2));
   fs.writeFileSync(path.join(runRoot, 'desktop-shots.png'), (await win.webContents.capturePage()).toPNG());
-  console.log('PASS #1554 desktop/docked shots: ' + path.join(runRoot, 'results.json'));
+  console.log('PASS #1554/#1555 desktop/docked shots: ' + path.join(runRoot, 'results.json'));
   assert(emptyId && missingId);
 }
 run().then(() => app.exit(0)).catch(async error => {
@@ -383,6 +512,14 @@ run().then(() => app.exit(0)).catch(async error => {
   if (win) {
     fs.writeFileSync(path.join(runRoot, 'failure.png'), (await win.webContents.capturePage()).toPNG());
     fs.writeFileSync(path.join(runRoot, 'failure.txt'), await js(() => document.body.innerText));
+    fs.writeFileSync(path.join(runRoot, 'failure-state.json'), JSON.stringify(await js(() => ({
+      status: document.querySelector('.shot-manager-status')?.textContent ?? null,
+      confirmation: window.shotDeleteConfirmation ?? null,
+      menuOpen: Boolean(document.querySelector('.shot-quick-docked-menu')),
+      selected: document.querySelector('.shot-list-item-selected')?.dataset.shotId ?? null,
+      rows: [...document.querySelectorAll('.shot-list-item')].map(row => row.dataset.shotId),
+      active: document.activeElement?.dataset.testid ?? document.activeElement?.tagName ?? null,
+    })), null, 2));
   }
   console.error('Evidence: ' + runRoot);
   app.exit(1);

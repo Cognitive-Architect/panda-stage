@@ -1,19 +1,30 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   projectDurationMs,
   ShotServiceError,
+  type DuplicateShotOptions,
   type Project,
+  type Shot,
 } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
-import { shotStore } from '../../stores/shotStore';
+import {
+  shotStore,
+  type ShotDuplicateSelection,
+} from '../../stores/shotStore';
 import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } from '../assets/ProjectResourceImportDialog';
 import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
 import { AutoScenePanel } from './AutoScenePanel';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
 import { nextAvailableShotName, ShotList } from './ShotList';
+import { ShotObjectEditDialog } from './ShotObjectEditDialog';
 import { ShotQuickActions } from './ShotQuickActions';
+import {
+  buildShotObjectCommands,
+  type ShotObjectCommand,
+  type ShotObjectEditorKind,
+} from './shotObjectCommands';
 import {
   ShotTemplateDialog,
   type ShotTemplateDialogMode,
@@ -41,6 +52,19 @@ export interface ShotManagerProps {
   playbackActive?: boolean;
 }
 
+/** An open object editor, bound to the target and project it was opened on. */
+interface ShotObjectEditSession {
+  shotId: string;
+  kind: ShotObjectEditorKind;
+  projectInstanceId: number | null;
+}
+
+/** A template dialog request, carrying the target Shot it was opened from. */
+interface ShotTemplateRequest {
+  mode: ShotTemplateDialogMode;
+  shotId: string | null;
+}
+
 export function ShotManager({
   snapshot,
   view = 'list',
@@ -57,13 +81,22 @@ export function ShotManager({
     shotStore.getCurrentShotId,
     shotStore.getCurrentShotId,
   );
+  const projectInstanceId = useSyncExternalStore(
+    editorProjectStore.subscribe,
+    editorProjectStore.getProjectInstanceId,
+    editorProjectStore.getProjectInstanceId,
+  );
   const [status, setStatus] = useState('');
-  const [templateDialog, setTemplateDialog] =
-    useState<ShotTemplateDialogMode | null>(null);
+  const [templateRequest, setTemplateRequest] =
+    useState<ShotTemplateRequest | null>(null);
+  const [objectEdit, setObjectEdit] = useState<ShotObjectEditSession | null>(
+    null,
+  );
   const [templateImportSession, setTemplateImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
   const project = snapshot?.project ?? null;
   const compactList = presentation === 'landscape' || presentation === 'docked';
+  const objectMenu = presentation === 'docked';
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
       ? selectedShotId
@@ -73,15 +106,43 @@ export function ShotManager({
     -1;
   const selectedShot =
     selectedIndex >= 0 ? project?.shots[selectedIndex] ?? null : null;
-  const hasPrivateActions = templateDialog === 'save' && selectedShot?.timelineEvents.some((event) => {
-    if (event.type !== 'character-action') return false;
-    const layer = selectedShot.layers.find(({ id }) => id === event.layerId);
-    if (layer?.source.kind !== 'character') return false;
-    const characterId = layer.source.characterId;
-    const action = project?.characters.find(({ id }) => id === characterId)
-      ?.actions?.find(({ id }) => id === event.actionId);
-    return action && 'instanceScope' in action && action.instanceScope !== undefined;
-  });
+  const shotById = (shotId: string | null | undefined): Shot | null =>
+    (shotId && project?.shots.find((shot) => shot.id === shotId)) || null;
+  const objectEditShot = objectEdit ? shotById(objectEdit.shotId) : null;
+  const templateShot = templateRequest
+    ? shotById(templateRequest.shotId)
+    : null;
+
+  // A target edit session never outlives its target or its project identity.
+  useEffect(() => {
+    if (
+      objectEdit &&
+      (!objectEditShot || objectEdit.projectInstanceId !== projectInstanceId)
+    ) {
+      setObjectEdit(null);
+    }
+  }, [objectEdit, objectEditShot, projectInstanceId]);
+  useEffect(() => {
+    if (templateRequest?.shotId && !templateShot) setTemplateRequest(null);
+  }, [templateRequest, templateShot]);
+
+  const shotHasPrivateActions = (shot: Shot | null): boolean =>
+    Boolean(
+      shot?.timelineEvents.some((event) => {
+        if (event.type !== 'character-action') return false;
+        const layer = shot.layers.find(({ id }) => id === event.layerId);
+        if (layer?.source.kind !== 'character') return false;
+        const characterId = layer.source.characterId;
+        const action = project?.characters
+          .find(({ id }) => id === characterId)
+          ?.actions?.find(({ id }) => id === event.actionId);
+        return (
+          action &&
+          'instanceScope' in action &&
+          action.instanceScope !== undefined
+        );
+      }),
+    );
 
   const mutate = (action: () => Project): Project | null => {
     try {
@@ -103,43 +164,48 @@ export function ShotManager({
     return next !== null;
   };
 
-  const duplicateSelectedShot = (): void => {
-    if (!selectedShot) return;
-    mutate(() => shotStore.duplicate(selectedShot.id));
-  };
-
-  const duplicateSelectedShotStructure = (
-    includeNonDialogueAudio = false,
+  const duplicateShot = (
+    shotId: string,
+    options: DuplicateShotOptions = {},
+    selection: ShotDuplicateSelection = 'duplicate',
   ): void => {
-    if (!selectedShot) return;
-    mutate(() =>
-      shotStore.duplicate(selectedShot.id, {
-        mode: 'structure-only',
-        includeNonDialogueAudio,
-      }),
-    );
+    if (!shotById(shotId)) {
+      setStatus('该镜头已不在当前项目中。');
+      return;
+    }
+    mutate(() => shotStore.duplicate(shotId, options, selection));
   };
 
-  const removeSelectedShot = (): void => {
+  const removeShot = (shotId: string): void => {
+    const target = shotById(shotId);
+    if (!target) {
+      setStatus('该镜头已不在当前项目中。');
+      return;
+    }
     if (
-      !selectedShot ||
       !window.confirm(
-        `确认移除镜头“${selectedShot.name}”？项目素材和角色不会被删除。`,
+        `确认移除镜头“${target.name}”？项目素材和角色不会被删除。`,
       )
     ) {
       return;
     }
-    mutate(() => shotStore.remove(selectedShot.id));
+    mutate(() => shotStore.remove(shotId));
   };
 
-  const renameSelectedShot = (name: string): void => {
-    if (!selectedShot) return;
-    mutate(() => shotStore.rename(selectedShot.id, name));
+  const renameShot = (shotId: string, name: string): boolean => {
+    if (!shotById(shotId)) {
+      setStatus('该镜头已不在当前项目中。');
+      return false;
+    }
+    return mutate(() => shotStore.rename(shotId, name)) !== null;
   };
 
-  const setSelectedShotDuration = (durationMs: number): void => {
-    if (!selectedShot) return;
-    mutate(() => shotStore.setDuration(selectedShot.id, durationMs));
+  const setShotDuration = (shotId: string, durationMs: number): boolean => {
+    if (!shotById(shotId)) {
+      setStatus('该镜头已不在当前项目中。');
+      return false;
+    }
+    return mutate(() => shotStore.setDuration(shotId, durationMs)) !== null;
   };
 
   const shotTemplateError = (error: unknown): string =>
@@ -147,17 +213,14 @@ export function ShotManager({
       ? error.message
       : '镜头模板操作失败。';
 
-  const saveSelectedShotTemplate = (
+  const saveShotTemplate = (
+    shotId: string,
     name: string,
     includeNonDialogueAudio: boolean,
   ): string | null => {
-    if (!selectedShot) return '请先选择镜头。';
+    if (!shotById(shotId)) return '该镜头已不在当前项目中。';
     try {
-      shotStore.saveShotTemplate(
-        selectedShot.id,
-        name,
-        includeNonDialogueAudio,
-      );
+      shotStore.saveShotTemplate(shotId, name, includeNonDialogueAudio);
       return null;
     } catch (error) {
       return shotTemplateError(error);
@@ -185,6 +248,86 @@ export function ShotManager({
     }
   };
 
+  const focusRowObjectTrigger = (shotId: string): void => {
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(shotId)
+        : shotId;
+    requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLButtonElement>(
+          `.shot-list-item[data-shot-id="${escaped}"] [data-testid="shot-quick-more"]`,
+        )
+        ?.focus();
+    });
+  };
+
+  const openObjectEditor = (
+    shotId: string,
+    kind: ShotObjectEditorKind,
+  ): void => {
+    if (!shotById(shotId)) {
+      setStatus('该镜头已不在当前项目中。');
+      return;
+    }
+    setStatus('');
+    setObjectEdit({ shotId, kind, projectInstanceId });
+  };
+
+  const closeObjectEditor = (): void => {
+    const shotId = objectEdit?.shotId;
+    setObjectEdit(null);
+    if (shotId) focusRowObjectTrigger(shotId);
+  };
+
+  const duplicateSelectedShot = (): void => {
+    if (selectedShot) duplicateShot(selectedShot.id);
+  };
+
+  const duplicateSelectedShotStructure = (
+    includeNonDialogueAudio = false,
+  ): void => {
+    if (!selectedShot) return;
+    duplicateShot(selectedShot.id, {
+      mode: 'structure-only',
+      includeNonDialogueAudio,
+    });
+  };
+
+  const removeSelectedShot = (): void => {
+    if (selectedShot) removeShot(selectedShot.id);
+  };
+
+  const renameSelectedShot = (name: string): void => {
+    if (selectedShot) renameShot(selectedShot.id, name);
+  };
+
+  const setSelectedShotDuration = (durationMs: number): void => {
+    if (selectedShot) setShotDuration(selectedShot.id, durationMs);
+  };
+
+  /**
+   * One command list per row. The same instance feeds the row's more menu and
+   * its right-click menu, and every handler carries the real target Shot.
+   * The docked list keeps the current Shot selected after a copy.
+   */
+  const objectCommandsFor = (shot: Shot): readonly ShotObjectCommand[] =>
+    buildShotObjectCommands(shot, {
+      onEdit: (kind) => openObjectEditor(shot.id, kind),
+      onDuplicate: () => duplicateShot(shot.id, {}, 'preserve-current'),
+      onDuplicateStructure: (includeNonDialogueAudio) =>
+        duplicateShot(
+          shot.id,
+          { mode: 'structure-only', includeNonDialogueAudio },
+          'preserve-current',
+        ),
+      onSaveTemplate: () =>
+        setTemplateRequest({ mode: 'save', shotId: shot.id }),
+      onCreateFromTemplate: () =>
+        setTemplateRequest({ mode: 'create', shotId: null }),
+      onRemove: () => removeShot(shot.id),
+    });
+
   const openCrossProjectTemplateImport = async (): Promise<void> => {
     const current = editorProjectStore.getSnapshot();
     const openInstanceId = editorProjectStore.getProjectInstanceId();
@@ -192,7 +335,7 @@ export function ShotManager({
       setStatus('请先打开项目。');
       return;
     }
-    setTemplateDialog(null);
+    setTemplateRequest(null);
     try {
       const response = await window.pandaStage.projectResourceImport.chooseSource({
         projectRoot: current.projectRoot,
@@ -283,21 +426,28 @@ export function ShotManager({
               mutate(() => shotStore.move(shotId, targetIndex));
             }}
             onSelect={(shotId) => shotStore.select(shotId)}
+            objectCommandsFor={objectMenu ? objectCommandsFor : undefined}
             project={project}
             projectRoot={snapshot?.projectRoot}
             selectedShotId={effectiveSelectedId}
             selectedActions={
-              compactList && selectedShot ? (
+              presentation === 'landscape' && selectedShot ? (
                 <ShotQuickActions
-                  compact={presentation === 'docked'}
                   disabled={!snapshot}
                   index={selectedIndex}
                   onDuplicate={duplicateSelectedShot}
                   onDuplicateStructure={duplicateSelectedShotStructure}
-                  onCreateFromTemplate={() => setTemplateDialog('create')}
+                  onCreateFromTemplate={() =>
+                    setTemplateRequest({ mode: 'create', shotId: null })
+                  }
                   onRemove={removeSelectedShot}
                   onRename={renameSelectedShot}
-                  onSaveTemplate={() => setTemplateDialog('save')}
+                  onSaveTemplate={() =>
+                    setTemplateRequest({
+                      mode: 'save',
+                      shotId: selectedShot.id,
+                    })
+                  }
                   onSetDuration={setSelectedShotDuration}
                   shot={selectedShot}
                 />
@@ -315,10 +465,17 @@ export function ShotManager({
               key={selectedShot?.id ?? 'empty'}
               onDuplicate={duplicateSelectedShot}
               onDuplicateStructure={duplicateSelectedShotStructure}
-              onCreateFromTemplate={() => setTemplateDialog('create')}
+              onCreateFromTemplate={() =>
+                setTemplateRequest({ mode: 'create', shotId: null })
+              }
               onRemove={removeSelectedShot}
               onRename={renameSelectedShot}
-              onSaveTemplate={() => setTemplateDialog('save')}
+              onSaveTemplate={() =>
+                setTemplateRequest({
+                  mode: 'save',
+                  shotId: selectedShot?.id ?? null,
+                })
+              }
               onSetDuration={setSelectedShotDuration}
               project={project}
               projectRoot={snapshot?.projectRoot}
@@ -332,18 +489,47 @@ export function ShotManager({
           {status}
         </output>
       ) : null}
-      {templateDialog ? (
+      {objectEdit && objectEditShot ? (
+        <ShotObjectEditDialog
+          disabled={!snapshot}
+          key={`${objectEdit.kind}:${objectEdit.shotId}`}
+          kind={objectEdit.kind}
+          onClose={closeObjectEditor}
+          onRename={(name) => {
+            if (renameShot(objectEdit.shotId, name)) closeObjectEditor();
+          }}
+          onSetDuration={(durationMs) => {
+            if (setShotDuration(objectEdit.shotId, durationMs)) {
+              closeObjectEditor();
+            }
+          }}
+          shot={objectEditShot}
+        />
+      ) : null}
+      {templateRequest &&
+      (templateRequest.mode === 'create' || templateShot) ? (
         <ShotTemplateDialog
-          hasPrivateActions={Boolean(hasPrivateActions)}
-          mode={templateDialog}
-          onClose={() => setTemplateDialog(null)}
+          hasPrivateActions={
+            templateRequest.mode === 'save' &&
+            shotHasPrivateActions(templateShot)
+          }
+          mode={templateRequest.mode}
+          onClose={() => setTemplateRequest(null)}
           onCreate={createShotFromTemplate}
           onDelete={deleteShotTemplate}
           onOpenCrossProjectImport={() => {
             void openCrossProjectTemplateImport();
           }}
-          onSave={saveSelectedShotTemplate}
-          shot={selectedShot}
+          onSave={(name, includeNonDialogueAudio) =>
+            templateRequest.shotId
+              ? saveShotTemplate(
+                  templateRequest.shotId,
+                  name,
+                  includeNonDialogueAudio,
+                )
+              : '该镜头已不在当前项目中。'
+          }
+          shot={templateRequest.mode === 'save' ? templateShot : null}
           templates={project?.shotTemplates ?? []}
         />
       ) : null}

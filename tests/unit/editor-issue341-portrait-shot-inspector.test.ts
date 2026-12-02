@@ -77,10 +77,12 @@ describe('Issue #341 Cloud Touch portrait Shot inspector', () => {
     );
     expect(manager).toContain('shotEditorPresentation?: ShotEditorPresentation');
     expect(manager).toContain('data-shot-editor-presentation={shotEditorPresentation}');
-    expect(manager).toContain('shotStore.duplicate(selectedShot.id)');
-    expect(manager).toContain('shotStore.remove(selectedShot.id)');
-    expect(manager).toContain('shotStore.rename(selectedShot.id, name)');
-    expect(manager).toContain('shotStore.setDuration(selectedShot.id, durationMs)');
+    // S02 (#1555) keeps the same shotStore mutation owner, now addressed by an
+    // explicit target id instead of the implicit selected Shot.
+    expect(manager).toContain('shotStore.duplicate(shotId, options, selection)');
+    expect(manager).toContain('shotStore.remove(shotId)');
+    expect(manager).toContain('shotStore.rename(shotId, name)');
+    expect(manager).toContain('shotStore.setDuration(shotId, durationMs)');
     expect(dock).toContain(
       "const shotEditorPresentation: ShotEditorPresentation =",
     );

@@ -1,6 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import * as Menu from '@radix-ui/react-dropdown-menu';
+import { useEffect, useState } from 'react';
 import { SHOT_MIN_DURATION_MS, type Shot } from '../../../domain';
 import {
   Check,
@@ -15,21 +13,16 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  describeDurationInputError,
+  formatDurationInput,
+  isValidShotDuration,
+  parseDurationInput,
+} from './shotObjectEditing';
 
 type QuickEditor = 'rename' | 'duration' | null;
 
-function formatDurationInput(durationMs: number): string {
-  return (durationMs / 1_000).toFixed(3);
-}
-
-function parseDurationInput(value: string): number {
-  const seconds = Number(value);
-  return Number.isFinite(seconds) ? Math.round(seconds * 1_000) : Number.NaN;
-}
-
 export interface ShotQuickActionsProps {
-  /** The desktop dock reserves one button, not a second action toolbar. */
-  compact?: boolean;
   disabled?: boolean;
   index: number;
   shot: Shot;
@@ -44,10 +37,10 @@ export interface ShotQuickActionsProps {
 
 /**
  * A presentation-only selected-Shot action strip for the landscape drawer.
- * Mutations stay in ShotManager and continue through shotStore.
+ * Mutations stay in ShotManager and continue through shotStore. The docked
+ * list owns its own per-row object menu instead.
  */
 export function ShotQuickActions({
-  compact = false,
   disabled = false,
   index,
   shot,
@@ -65,18 +58,6 @@ export function ShotQuickActions({
     formatDurationInput(shot.durationMs),
   );
   const [durationTouched, setDurationTouched] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const dialog = useRef<HTMLDialogElement>(null);
-
-  useEffect(() => {
-    if (!compact || !activeEditor) return;
-    const surface = dialog.current;
-    surface?.showModal();
-    return () => {
-      surface?.close();
-      trigger.current?.focus();
-    };
-  }, [compact, activeEditor]);
 
   useEffect(() => {
     setActiveEditor(null);
@@ -96,16 +77,12 @@ export function ShotQuickActions({
   };
 
   const durationMs = parseDurationInput(durationInput);
-  const durationValid =
-    Number.isInteger(durationMs) && durationMs >= SHOT_MIN_DURATION_MS;
+  const durationValid = isValidShotDuration(durationMs);
   const durationChanged = durationValid && durationMs !== shot.durationMs;
-  const durationError = durationTouched
-    ? durationInput.trim() === ''
-      ? '请输入时长。'
-      : durationValid
-        ? null
-        : `最短 ${(SHOT_MIN_DURATION_MS / 1_000).toFixed(1)} 秒。`
-    : null;
+  const durationError = describeDurationInputError(
+    durationInput,
+    durationTouched,
+  );
   const nameValid =
     Boolean(nameInput.trim()) && nameInput.trim() !== shot.name;
 
@@ -163,8 +140,7 @@ export function ShotQuickActions({
     </>
   );
 
-  // The same selected-Shot commands serve the old strip and the docked menu.
-  // No right-click targeting or changed duplicate selection policy (S02).
+  // The landed landscape strip keeps its own selected-Shot command list.
   const moreCommands = [
     { id: 'duplicate', label: '复制镜头', icon: Copy, run: onDuplicate },
     ...(onDuplicateStructure ? [
@@ -177,35 +153,6 @@ export function ShotQuickActions({
     ...(onCreateFromTemplate ? [{ id: 'create-from-template', label: '从模板新建镜头…', icon: FilePlus2, run: onCreateFromTemplate }] : []),
     { id: 'delete', label: '移除镜头', icon: Trash2, run: onRemove },
   ];
-  const menuButton = (id: string, label: string, icon: typeof Pencil, run: () => void): ReactNode => {
-    const Icon = icon;
-    return <Menu.Item asChild key={id} disabled={disabled} onSelect={run}>
-      <button className={`shot-quick-action${id === 'delete' ? ' shot-quick-delete' : ''}`}
-        data-testid={`shot-quick-${id}`} disabled={disabled} type="button">
-        <Icon aria-hidden="true" size={16} /><span>{label}</span>
-      </button>
-    </Menu.Item>;
-  };
-
-  if (compact) return <section aria-label={`镜头 ${index + 1} 快捷操作`} className="shot-quick-actions"
-    data-shot-id={shot.id} data-testid="shot-quick-actions">
-    <Menu.Root modal={false}>
-      <Menu.Trigger asChild><button ref={trigger} type="button" aria-label="更多镜头操作" title="更多镜头操作"
-        className="shot-quick-action shot-quick-trigger" data-testid="shot-quick-more" disabled={disabled}>
-        <MoreHorizontal aria-hidden="true" size={16} />
-      </button></Menu.Trigger>
-      <Menu.Portal><Menu.Content className="workbench-menu shot-quick-docked-menu" align="end" sideOffset={4}
-        collisionPadding={8} onCloseAutoFocus={(event) => { if (activeEditor) event.preventDefault(); }}>
-        {menuButton('rename', '重命名', Pencil, () => openEditor('rename'))}
-        {menuButton('duration', '时长', Clock3, () => openEditor('duration'))}
-        {moreCommands.map(command => menuButton(command.id, command.label, command.icon, command.run))}
-      </Menu.Content></Menu.Portal>
-    </Menu.Root>
-    {activeEditor && typeof document !== 'undefined' ? createPortal(
-      <dialog ref={dialog} className="shot-quick-docked-editor" aria-label={activeEditor === 'rename' ? '重命名镜头' : '修改镜头时长'}
-        onCancel={() => setActiveEditor(null)}>{editForm}</dialog>, document.body,
-    ) : null}
-  </section>;
 
   return (
     <section

@@ -150,11 +150,38 @@
   min-height: 28px;
   color: var(--ui-color-text-secondary);
 }
-.shot-list-item-actions-slot:has(.shot-list-item-actions) > .shot-drag-handle {
+.shot-list-item-actions-slot:not([data-shot-object-menu]):has(.shot-list-item-actions) > .shot-drag-handle {
   display: none;
 }
 .shot-list-item-actions,
 .shot-quick-actions { min-width: 0; }
+
+/* S02: every docked row keeps the reserved 28px object entry. The drag handle
+   yields on hover/focus, so the trigger is reachable without selecting a row. */
+.shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions {
+  display: flex;
+  position: absolute;
+  align-items: center;
+  justify-content: center;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions > .shot-quick-actions {
+  width: 28px;
+}
+.shot-list-item:hover > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions,
+.shot-list-item:focus-within > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions,
+.shot-list-item-selected > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions,
+.shot-list-item-actions-slot[data-shot-object-menu] > .shot-list-item-actions:has([data-state='open']) {
+  opacity: 1;
+  pointer-events: auto;
+}
+.shot-list-item:hover > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-drag-handle,
+.shot-list-item:focus-within > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-drag-handle,
+.shot-list-item-selected > .shot-list-item-actions-slot[data-shot-object-menu] > .shot-drag-handle {
+  visibility: hidden;
+}
 
 .shot-manager[data-shot-presentation='docked'] .shot-quick-trigger {
   display: inline-flex;
@@ -175,6 +202,9 @@
 }
 
 .shot-quick-docked-menu {
+  /* The menu is portalled, so it must clear Dockview's sash layer (99); a real
+     group sash otherwise swallows clicks on the last items of a tall menu. */
+  z-index: 200;
   max-width: calc(100vw - 16px);
   max-height: var(--radix-dropdown-menu-content-available-height);
   overflow-y: auto;
@@ -191,6 +221,11 @@
   font-size: 12px;
 }
 .shot-quick-docked-menu .shot-quick-delete { color: var(--ui-color-error-text); }
+.shot-quick-docked-menu .shot-quick-menu-separator {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--ui-color-border);
+}
 .shot-quick-docked-menu .shot-quick-action[data-highlighted] {
   background: var(--ui-color-action-hover);
 }

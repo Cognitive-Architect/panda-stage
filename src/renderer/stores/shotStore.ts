@@ -13,6 +13,13 @@ import {
 
 type Listener = () => void;
 
+/**
+ * Renderer-only selection policy after a Shot duplicate. It never changes the
+ * duplicated content, so it stays out of the domain `DuplicateShotOptions`.
+ * `'duplicate'` keeps the pre-existing behaviour for older consumers.
+ */
+export type ShotDuplicateSelection = 'duplicate' | 'preserve-current';
+
 export function resolveSelectedCameraOverride(
   shot: Shot | null | undefined,
   selectedOverrideId: string | null,
@@ -98,7 +105,11 @@ export class ShotStore {
     return project;
   }
 
-  duplicate(shotId: string, options?: DuplicateShotOptions): Project {
+  duplicate(
+    shotId: string,
+    options?: DuplicateShotOptions,
+    selection: ShotDuplicateSelection = 'duplicate',
+  ): Project {
     const sourceIndex = this.project().shots.findIndex(
       (shot) => shot.id === shotId,
     );
@@ -110,7 +121,9 @@ export class ShotStore {
       (current) => this.service.duplicate(current, shotId, options),
       label,
     );
-    this.setCurrentShotId(project.shots[sourceIndex + 1]!.id);
+    if (selection === 'duplicate') {
+      this.setCurrentShotId(project.shots[sourceIndex + 1]!.id);
+    }
     return project;
   }
 
@@ -180,15 +193,18 @@ export class ShotStore {
     const removedIndex = current.shots.findIndex(
       (shot) => shot.id === shotId,
     );
+    // Domain validation runs before the formal project update, so a rejected
+    // removal can no longer leave the selection on a Shot that still exists.
     const next = this.service.remove(current, shotId);
-    if (this.currentShotId === shotId) {
+    const removedCurrent = this.currentShotId === shotId;
+    this.editorStore.updateProject(next, 'Delete shot');
+    if (removedCurrent) {
       this.setCurrentShotId(
         next.shots[removedIndex]?.id ??
           next.shots[removedIndex - 1]?.id ??
           null,
       );
     }
-    this.editorStore.updateProject(next, 'Delete shot');
     return next;
   }
 
