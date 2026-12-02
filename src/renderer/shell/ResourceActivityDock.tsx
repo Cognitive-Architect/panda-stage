@@ -53,6 +53,7 @@ import {
   FileArchive,
   FolderInput,
   Images,
+  LayoutTemplate,
   Plus,
   Smile,
   Upload,
@@ -229,6 +230,7 @@ export function ResourceActivityDock({
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
   const [assetReviewCloseRequest, setAssetReviewCloseRequest] = useState(0);
+  const [shotTemplateCreateRequest, setShotTemplateCreateRequest] = useState(0);
   const [pendingExternalAdaptiveCharacter, setPendingExternalAdaptiveCharacter] = useState<{
     readonly characterId: string;
     readonly notice?: string;
@@ -658,6 +660,15 @@ export function ResourceActivityDock({
               data-testid="resource-primary-action" onClick={primaryAction.onClick}>
               <DecorativeIcon icon={shotView === 'list' ? CirclePlus : ArrowLeft} size={16} />
             </button>
+            {shotView === 'list' ? <button type="button" aria-label="从模板新建镜头" title="从模板新建镜头"
+              data-testid="resource-shot-from-template" disabled={flaCharacterImportCommitting}
+              onClick={() => {
+                if (!flaCharacterImportCommittingRef.current) {
+                  setShotTemplateCreateRequest((token) => token + 1);
+                }
+              }}>
+              <DecorativeIcon icon={LayoutTemplate} size={16} />
+            </button> : null}
             {shotView === 'list' ? <button type="button" aria-label="自动布景" title="自动布景"
               data-testid="resource-shot-auto-scene" onClick={() => setShotView('auto-scene')}>
               <DecorativeIcon icon={WandSparkles} size={16} />
@@ -943,6 +954,7 @@ export function ResourceActivityDock({
                   }
                   shotEditorPresentation={shotEditorPresentation}
                   snapshot={snapshot}
+                  templateCreateRequestToken={shotTemplateCreateRequest}
                   view={shotView}
                 />
               </div>

@@ -40,6 +40,10 @@ export class ShotStore {
   private projectInstanceId: number | null = null;
   private selectedCameraKeyTimeMs: number | null = null;
   private selectedCameraOverrideId: string | null = null;
+  private pendingRemovalFallback: {
+    removedShotId: string;
+    fallbackShotId: string | null;
+  } | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeEditor: () => void;
 
@@ -197,13 +201,18 @@ export class ShotStore {
     // removal can no longer leave the selection on a Shot that still exists.
     const next = this.service.remove(current, shotId);
     const removedCurrent = this.currentShotId === shotId;
-    this.editorStore.updateProject(next, 'Delete shot');
-    if (removedCurrent) {
-      this.setCurrentShotId(
-        next.shots[removedIndex]?.id ??
-          next.shots[removedIndex - 1]?.id ??
-          null,
-      );
+    const fallbackShotId = removedCurrent
+      ? next.shots[removedIndex]?.id ??
+        next.shots[removedIndex - 1]?.id ??
+        null
+      : null;
+    this.pendingRemovalFallback = removedCurrent
+      ? { removedShotId: shotId, fallbackShotId }
+      : null;
+    try {
+      this.editorStore.updateProject(next, 'Delete shot');
+    } finally {
+      this.pendingRemovalFallback = null;
     }
     return next;
   }
@@ -237,11 +246,29 @@ export class ShotStore {
     const projectChanged = projectRoot !== this.currentProjectRoot || instance !== this.projectInstanceId;
     this.projectInstanceId = instance;
     this.currentProjectRoot = projectRoot;
-    const nextId =
+    const pendingFallback =
+      !projectChanged &&
+      this.pendingRemovalFallback &&
+      this.pendingRemovalFallback.removedShotId === this.currentShotId
+        ? this.pendingRemovalFallback
+        : null;
+    let nextId: string | null;
+    if (
       !projectChanged &&
       project?.shots.some((shot) => shot.id === this.currentShotId)
-        ? this.currentShotId
-        : project?.shots[0]?.id ?? null;
+    ) {
+      nextId = this.currentShotId;
+    } else if (
+      pendingFallback &&
+      (pendingFallback.fallbackShotId === null ||
+        project?.shots.some(
+          (shot) => shot.id === pendingFallback.fallbackShotId,
+        ))
+    ) {
+      nextId = pendingFallback.fallbackShotId;
+    } else {
+      nextId = project?.shots[0]?.id ?? null;
+    }
     const shotChanged = nextId !== this.currentShotId;
     const nextShot = nextId ? project?.shots.find((shot) => shot.id === nextId) : undefined;
     const nextOverrideId =

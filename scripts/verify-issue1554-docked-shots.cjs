@@ -19,20 +19,108 @@ fs.mkdirSync(projectRoot);
 fs.mkdirSync(sourceRoot);
 process.env.VITE_DEV_SERVER_URL = '';
 app.setPath('userData', path.join(runRoot, 'profile'));
-const { migrateProject, ShotService, ProjectSchema } = require('../dist-electron/domain');
+const { migrateProject, ShotService, CharacterService, LayerService, ProjectSchema } = require('../dist-electron/domain');
 const service = new ShotService();
+const characterService = new CharacterService();
+const layerService = new LayerService();
 let project = migrateProject(require('../demo-project/project-v1.example.json'));
 project.name = 'S01-FIX actual desktop shots';
 project.assets = project.assets.map(asset => ({ ...asset,
   sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
 }));
 const firstId = project.shots[0].id;
+const firstCharLayerId = project.shots[0].layers[1].id;
+const cameraOverrideId = randomUUID();
+const partId = randomUUID();
+const sharedActionId = randomUUID();
+const privateActionId = randomUUID();
 project.shots[0].name = '真实合成与故障反馈';
-project.shots[0].audioClips.push({ ...project.shots[0].audioClips[0], id: randomUUID(), name: 'BGM', role: 'bgm' });
+// Shot A has a real hybrid camera override at non-zero frame-grid time (500ms = 12f @ 24fps) and no BGM/private action.
+project.shots[0].camera = {
+  mode: 'hybrid',
+  keys: [
+    { timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' },
+    { timeMs: 500, centerX: 980, centerY: 530, zoom: 1.1, rotationDeg: 0, interpolationToNext: 'linear' },
+  ],
+  overrides: [
+    { id: cameraOverrideId, startMs: 500, endMs: 1500, blendInMs: 100, blendOutMs: 100 },
+  ],
+};
 project = service.duplicate(project, firstId);
 const readyId = project.shots[1].id;
 project.shots[1].name = '这是非常长的镜头名称，窄栏必须省略且可获取完整名称';
 project.shots[1].layers[1].x += 1; // distinct genuine thumbnail fingerprint
+// Shot B has non-dialogue BGM AND an instance-scoped private action (opposite of A).
+project.shots[1].audioClips.push({ ...project.shots[1].audioClips[0], id: randomUUID(), name: 'BGM', role: 'bgm' });
+project = characterService.createAdaptiveParts(project, {
+  name: 'Layered Panda',
+  parts: [
+    {
+      partId,
+      assetId: project.characters[0].baseAssetId,
+      source: { kind: 'manual', sourceId: 'body' },
+      restTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+      imageMapping: {
+        sourceWidth: 640,
+        sourceHeight: 640,
+        crop: { x: 0, y: 0, width: 640, height: 640 },
+        exportScale: 1,
+      },
+      drawOrder: 0,
+      visible: true,
+      displayName: 'Body',
+    },
+  ],
+});
+const layeredCharId = project.characters.at(-1).id;
+const placedLayered = layerService.createFromAdaptiveCharacter(project, readyId, layeredCharId, { x: 650, y: 450 });
+project = placedLayered.project;
+const readyLayeredId = placedLayered.layer.id;
+project.characters = project.characters.map(character => character.id !== layeredCharId ? character : {
+  ...character,
+  actions: [
+    {
+      id: sharedActionId,
+      name: '点头',
+      kind: 'layered',
+      tracks: [
+        {
+          partId,
+          property: 'transform.rotationDeg',
+          keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+            { timeMs: 500, value: 12, interpolationToNext: 'linear' },
+          ],
+        },
+      ],
+    },
+    {
+      id: privateActionId,
+      name: '点头 副本',
+      kind: 'layered',
+      originActionId: sharedActionId,
+      instanceScope: { layerId: readyLayeredId },
+      tracks: [
+        {
+          partId,
+          property: 'transform.rotationDeg',
+          keys: [
+            { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+            { timeMs: 500, value: 24, interpolationToNext: 'linear' },
+          ],
+        },
+      ],
+    },
+  ],
+});
+project.shots.find(s => s.id === readyId).timelineEvents.push({
+  id: randomUUID(),
+  type: 'character-action',
+  layerId: readyLayeredId,
+  actionId: privateActionId,
+  startMs: 500,
+  endMs: 1500,
+});
 project = service.create(project, { name: '空镜头', durationMs: 3347 });
 const emptyId = project.shots.at(-1).id;
 project = service.duplicate(project, readyId);
@@ -99,7 +187,15 @@ const row = id => `.shot-list-item[data-shot-id="${id}"]`;
 const state = () => js(() => ({
   revision: Number(document.querySelector('[data-testid="editor-layout"]').dataset.projectRevision),
   undo: Number(document.querySelector('[data-testid="history-controls"]').dataset.undoCount),
-  selected: document.querySelector('.shot-list-item-selected')?.dataset.shotId,
+  selected: document.querySelector('.shot-list-item-selected')?.dataset.shotId ?? null,
+}));
+const contextState = () => js(() => ({
+  revision: Number(document.querySelector('[data-testid="editor-layout"]').dataset.projectRevision),
+  undo: Number(document.querySelector('[data-testid="history-controls"]').dataset.undoCount),
+  selected: document.querySelector('.shot-list-item-selected')?.dataset.shotId ?? null,
+  selectedLayerId: document.querySelector('.workbench-layer-row[data-selected="true"]')?.dataset.layerId ?? null,
+  selectedCameraOverrideId: document.querySelector('[data-testid="shot-camera-override"][data-selected="true"]')?.dataset.overrideId ?? null,
+  playheadMs: Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime ?? 0),
 }));
 async function save() {
   await click(test('quick-action-save'));
@@ -339,25 +435,52 @@ async function run() {
   assert.equal(saved.shots.find(s => s.id === emptyId).durationMs, 3348,
     'formal save preserves the exact one-millisecond change');
 
-  // S02: every row owns a discoverable object entry, and right-clicking a
-  // foreign row never activates it or disturbs the editing context.
+  // S02 / #1556: every row owns a discoverable object entry, and operating on
+  // a foreign row B never disturbs A's full editing context (layer selection,
+  // camera selection, non-zero playhead, revision, and History).
   assert.equal(await js(() => document.querySelectorAll('.shot-list-item [data-testid="shot-quick-more"]').length),
     saved.shots.length, 'every docked row exposes its own more entry');
   await click(row(firstId) + ' .shot-list-item-main');
-  const beforeForeign = await state();
+  await click(`[data-testid="layer-list-row-${firstCharLayerId}"] .workbench-layer-name`);
+  await wait(id => document.querySelector('.workbench-layer-row[data-selected="true"]')?.dataset.layerId === id, 'A layer selected', firstCharLayerId);
+  // Seek playhead to a non-zero time on A by clicking the real timeline ruler.
+  const rulerPoint = await js(() => {
+    const spacer = document.querySelector('.timeline-ruler-label-spacer')?.getBoundingClientRect();
+    const ruler = document.querySelector('[data-testid="timeline-ruler"]')?.getBoundingClientRect();
+    if (!ruler) return null;
+    const minX = spacer ? spacer.right + 120 : ruler.x + 120;
+    return { x: Math.round(Math.min(window.innerWidth - 40, minX)), y: Math.round(ruler.y + ruler.height / 2) };
+  });
+  assert(rulerPoint, 'reachable timeline ruler');
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...rulerPoint });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...rulerPoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...rulerPoint, button: 'left', clickCount: 1 });
+  await delay(120);
+  await wait(() => Number(document.querySelector('[data-testid="timeline-timecode"]')?.dataset.currentTime ?? 0) > 0, 'A non-zero playhead');
+  const beforeForeign = await contextState();
   assert.equal(beforeForeign.selected, firstId);
+  assert.equal(beforeForeign.selectedLayerId, firstCharLayerId);
+  assert(beforeForeign.playheadMs > 0, 'A has a real non-zero playhead: ' + JSON.stringify(beforeForeign));
+  const assertLayerContextPreserved = async (stepLabel) => {
+    const current = await contextState();
+    assert.equal(current.selected, firstId, stepLabel + ': A shot preserved');
+    assert.equal(current.selectedLayerId, firstCharLayerId, stepLabel + ': A layer selection preserved');
+    assert.equal(current.playheadMs, beforeForeign.playheadMs, stepLabel + ': A playhead preserved');
+  };
   const foreignGeometry = await geometry();
   await openRowContextMenu(readyId);
   assert.deepEqual(await geometry(), foreignGeometry, 'a foreign context menu changes no core geometry');
-  assert.deepEqual(await state(), beforeForeign, 'right-clicking another row neither activates nor mutates it');
+  assert.deepEqual(await contextState(), beforeForeign, 'right-clicking another row neither activates nor mutates it');
   const audioTargetItems = await menuItems();
+  assert(!audioTargetItems.includes('shot-quick-create-from-template'),
+    '#1556: row menu no longer carries the duplicate high-level create-from-template entry');
   assert(audioTargetItems.includes('shot-quick-duplicate-structure-with-audio'),
     'audio retention is offered for a target that has non-dialogue audio');
   await key('Escape');
   assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
     document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId),
     'context menu returns focus to its own row trigger');
-  assert.deepEqual(await state(), beforeForeign, 'closing the foreign menu leaves the editing context untouched');
+  assert.deepEqual(await contextState(), beforeForeign, 'closing the foreign menu leaves A full context untouched');
   await openRowMenu(emptyId);
   const silentTargetItems = await menuItems();
   assert(!silentTargetItems.includes('shot-quick-duplicate-structure-with-audio'),
@@ -365,20 +488,92 @@ async function run() {
   assert.deepEqual(silentTargetItems, audioTargetItems.filter(id => id !== 'shot-quick-duplicate-structure-with-audio'),
     'both entries share one applicable command set');
   await key('Escape');
+  assert.deepEqual(await contextState(), beforeForeign, 'opening/closing more menu leaves A full context untouched');
 
-  // Rename a non-current target through its context menu: A stays the editor.
+  // #1556 P2-01: formal business rejections (duplicate name & content-boundary
+  // duration) stay visible inside the modal dialog without closing, preserve
+  // draft/focus/target, do not duplicate into background status, and keep A intact.
   await openRowContextMenu(readyId);
   await delay(150);
   await click('.shot-quick-docked-menu[data-state="open"] [data-testid="shot-quick-rename"]');
   await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'target-bound rename from the context menu');
+  await input('[aria-label="镜头名称"]', '真实合成与故障反馈');
+  await click(test('shot-quick-rename-apply'));
+  assert(await js(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]'))),
+    'duplicate name rejection keeps rename dialog open');
+  const duplicateNameError = await js(() => document.querySelector('[data-testid="shot-quick-rename-error"]')?.textContent?.trim() ?? '');
+  assert(duplicateNameError.length > 0, 'duplicate name rejection is visible inline in the dialog');
+  assert.equal(await js(() => document.querySelector('.shot-manager-status')?.textContent?.trim() ?? ''), '',
+    'dialog error is not duplicated into background status');
+  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').value), '真实合成与故障反馈',
+    'duplicate name rejection preserves the user draft');
+  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头名称'),
+    'duplicate name rejection preserves focus on the rename input');
+  assert.deepEqual(await contextState(), beforeForeign, 'rejected rename does not mutate Project/History or A context');
+  await key('Escape');
+  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  await command(readyId, 'rename');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopen rename after error');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-quick-rename-error"]')), null,
+    'reopening after cancel clears rename session error');
+  assert.equal(await js(() => document.querySelector('[aria-label="镜头名称"]').getAttribute('aria-invalid')), 'false');
   await input('[aria-label="镜头名称"]', 'Context renamed target B');
   await click(test('shot-quick-rename-apply'));
   saved = await save();
   assert.equal(saved.shots.find(s => s.id === readyId).name, 'Context renamed target B');
-  assert.equal((await state()).selected, firstId, 'renaming B keeps A as the editing Shot');
+  await assertLayerContextPreserved('renaming B');
   assert.equal((await state()).undo, beforeForeign.undo + 1);
 
-  // The docked copy is inserted after its source and keeps the current Shot.
+  // Content-boundary duration rejection on B (0.5s is valid >= 0.5s but shorter than B's dialogue/action).
+  const beforeDurationError = await contextState();
+  await command(readyId, 'duration');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'target B duration editor');
+  await input(durationInputSelector, '0.5');
+  await click(test('shot-quick-duration-apply'));
+  assert(await js(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]'))),
+    'content-boundary duration rejection keeps duration dialog open');
+  const durationBoundaryError = await js(() => document.querySelector('[data-testid="shot-quick-duration-error"]')?.textContent?.trim() ?? '');
+  assert(durationBoundaryError.length > 0, 'content-boundary duration rejection is visible inline in the dialog');
+  assert.equal(await js(() => document.querySelector('.shot-manager-status')?.textContent?.trim() ?? ''), '',
+    'duration dialog error is not duplicated into background status');
+  assert.equal(await js(selector => document.querySelector(selector).value, durationInputSelector), '0.5',
+    'content-boundary rejection preserves the duration draft');
+  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头时长（秒）'),
+    'content-boundary rejection preserves focus on the duration input');
+  assert.deepEqual(await contextState(), beforeDurationError, 'rejected duration does not mutate Project/History or A context');
+  await click(test('shot-quick-duration-cancel'));
+  await command(readyId, 'duration');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'reopen duration after error');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-quick-duration-error"]')), null,
+    'reopening clears duration session error');
+  assert.equal(await js(selector => document.querySelector(selector).getAttribute('aria-invalid'), durationInputSelector), 'false');
+  await input(durationInputSelector, '3.500');
+  await click(test('shot-quick-duration-apply'));
+  saved = await save();
+  assert.equal(saved.shots.find(s => s.id === readyId).durationMs, 3500);
+  await assertLayerContextPreserved('updating B duration');
+
+  // Switch A to real camera override selection + non-zero playhead (400ms), then
+  // verify B copy, template save, cancel, and non-current delete preserve A's camera context.
+  await js(id => {
+    const bar = document.querySelector(`[data-testid="shot-camera-override"][data-override-id="${id}"]`);
+    if (!bar) throw new Error('Camera override bar not found on A');
+    bar.click();
+  }, cameraOverrideId);
+  await wait(id => document.querySelector('[data-testid="shot-camera-override"][data-selected="true"]')?.dataset.overrideId === id,
+    'A camera override selected', cameraOverrideId);
+  const beforeCameraForeign = await contextState();
+  assert.equal(beforeCameraForeign.selected, firstId);
+  assert.equal(beforeCameraForeign.selectedCameraOverrideId, cameraOverrideId);
+  assert.equal(beforeCameraForeign.playheadMs, 500);
+  const assertCameraContextPreserved = async (stepLabel) => {
+    const current = await contextState();
+    assert.equal(current.selected, firstId, stepLabel + ': A shot preserved');
+    assert.equal(current.selectedCameraOverrideId, cameraOverrideId, stepLabel + ': A camera override preserved');
+    assert.equal(current.playheadMs, 500, stepLabel + ': A non-zero camera playhead preserved');
+  };
+
+  // The docked copy is inserted after its source and keeps the current Shot & camera context.
   const idsBeforeCopy = new Set(saved.shots.map(shot => shot.id));
   await command(readyId, 'duplicate');
   saved = await save();
@@ -386,7 +581,7 @@ async function run() {
   assert.equal(fullCopy.length, 1);
   assert.equal(saved.shots.findIndex(shot => shot.id === fullCopy[0].id),
     saved.shots.findIndex(shot => shot.id === readyId) + 1, 'the copy is inserted directly after its source');
-  assert.equal((await state()).selected, firstId, 'the docked copy keeps the current editing Shot');
+  await assertCameraContextPreserved('full copy of B');
   assert.equal(fullCopy[0].dialogues.length, project.shots[1].dialogues.length, 'a full copy keeps its real dialogue content');
 
   const idsBeforeStructure = new Set(saved.shots.map(shot => shot.id));
@@ -398,7 +593,7 @@ async function run() {
     saved.shots.findIndex(shot => shot.id === readyId) + 1);
   assert.equal(structureCopy[0].dialogues.length, 0);
   assert.equal(structureCopy[0].audioClips.length, 0);
-  assert.equal((await state()).selected, firstId);
+  await assertCameraContextPreserved('structure copy of B');
 
   const idsBeforeAudioCopy = new Set(saved.shots.map(shot => shot.id));
   await command(readyId, 'duplicate-structure-with-audio');
@@ -407,24 +602,65 @@ async function run() {
   assert.equal(audioCopy.length, 1);
   assert(audioCopy[0].audioClips.length > 0 && audioCopy[0].audioClips.every(clip => clip.role !== 'dialogue'));
   assert.equal(audioCopy[0].dialogues.length, 0);
-  assert.equal((await state()).selected, firstId);
+  await assertCameraContextPreserved('structure-with-audio copy of B');
 
-  // Template saving reads the target Shot, never the current one.
-  await command(emptyId, 'save-template');
+  // #1556 P2-03: A has no private action & no BGM, while B has BOTH.
+  // Saving a template from B must show B's private-action warning, B's keep-audio checkbox,
+  // B's default name, and save B's snapshot without touching A.
+  await command(readyId, 'save-template');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'template save dialog for B');
+  assert(await js(() => document.querySelector('[data-testid="shot-template-dialog"] [role="status"]')?.textContent?.includes('共享动作')),
+    'template save dialog shows B private-action warning even though A has no private actions');
+  assert(await js(() => Boolean(document.querySelector('[data-testid="shot-template-keep-audio"]'))),
+    'template save dialog shows B non-dialogue audio option even though A has none');
+  assert(await js(() => document.querySelector('[data-testid="shot-template-name-input"]').value.startsWith('Context renamed target B')),
+    'template save default name comes from target B');
+  await click(test('shot-template-keep-audio'));
   await click(test('shot-template-save-submit'));
   saved = await save();
   assert.equal(saved.shotTemplates.length, 1);
-  assert(saved.shotTemplates[0].name.startsWith('空镜头'), 'the template name defaults from the target Shot');
-  assert.equal(saved.shotTemplates[0].snapshot.durationMs, 3348, 'the template snapshot carries the target Shot data');
-  assert.equal((await state()).selected, firstId, 'saving a template never activates its target');
+  assert(saved.shotTemplates[0].name.startsWith('Context renamed target B'));
+  assert.equal(saved.shotTemplates[0].snapshot.durationMs, 3500);
+  assert.equal(saved.shotTemplates[0].includeNonDialogueAudio, true);
+  assert(saved.shotTemplates[0].snapshot.timelineEvents.some(event => event.type === 'character-action' && event.actionId === sharedActionId),
+    'saved template from B downgrades B private action to its shared origin');
+  await assertCameraContextPreserved('saving template from B');
 
+  // Template saving from emptyId (no private actions, no BGM) reflects emptyId, not A or B.
+  await command(emptyId, 'save-template');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'template save dialog for emptyId');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-template-dialog"] [role="status"]')), null,
+    'emptyId template dialog has no private-action warning');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-template-keep-audio"]')), null,
+    'emptyId template dialog has no non-dialogue audio checkbox');
+  await click(test('shot-template-save-submit'));
+  saved = await save();
+  assert.equal(saved.shotTemplates.length, 2);
+  assert(saved.shotTemplates[1].name.startsWith('空镜头'), 'the template name defaults from the target Shot');
+  assert.equal(saved.shotTemplates[1].snapshot.durationMs, 3348, 'the template snapshot carries the target Shot data');
+  await assertCameraContextPreserved('saving template from emptyId');
+
+  // Deleting a non-current Shot while A has camera override + non-zero playhead preserves A's context.
+  await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
+  await command(missingId, 'delete');
+  await assertCameraContextPreserved('cancelling delete of missingId');
+  await js(() => { window.confirm = message => { window.shotDeleteConfirmation.push(message); return true; }; });
+  await command(missingId, 'delete');
+  saved = await save();
+  assert(!saved.shots.some(shot => shot.id === missingId));
+  await assertCameraContextPreserved('deleting non-current missingId');
+
+  // #1556 P2-02: create from template and cross-project template import use the
+  // high-level docked toolbar entry (not row menus).
   const shotsBeforeTemplateCreate = saved.shots.length;
-  await command(emptyId, 'create-from-template');
+  await click(test('resource-shot-from-template'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'toolbar template create dialog');
   await click(test('shot-template-create-submit'));
   saved = await save();
   assert.equal(saved.shots.length, shotsBeforeTemplateCreate + 1);
   chosenRoot = sourceRoot;
-  await command(emptyId, 'create-from-template');
+  await click(test('resource-shot-from-template'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'toolbar template cross-project dialog');
   await click(test('shot-template-import-cross-project'));
   await wait(() => Boolean(document.querySelector('[data-testid="project-resource-import-dialog"]')), 'real cross-project template chooser');
   // Reuse the actual import-dialog workflow, including its real dependency preview.
@@ -440,7 +676,7 @@ async function run() {
   // Cross-project import already settles persistence via its Main-owned lease.
   // It instantiates the template as a Shot, not as another local template.
   saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
-  assert.equal(saved.shotTemplates.length, 1);
+  assert.equal(saved.shotTemplates.length, 2);
   assert.equal(saved.shots.length, shotsBeforeTemplateCreate + 2);
   assert(saved.shots.some(shot => shot.name === '跨工程模板 镜头' && shot.layers.length > 0));
   assert(await js(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'saved'));
@@ -496,15 +732,53 @@ async function run() {
   await command(fromId, 'delete'); saved = await save(); assert(!saved.shots.some(s => s.id === fromId));
   // Deleting the current first Shot falls back to the next Shot.
   assert.equal((await state()).selected, saved.shots[0].id, 'deleting the current first Shot falls back to the next one');
+
+  // #1556 P2-02: zero-shot desktop/docked project still creates from saved
+  // template and enters cross-project template import from the docked toolbar.
+  for (const shot of [...saved.shots]) {
+    await command(shot.id, 'delete');
+  }
+  await wait(() => document.querySelectorAll('.shot-list-item').length === 0 && Boolean(document.querySelector('.shot-list-empty')), 'zero-shot empty state');
+  saved = await save();
+  assert.equal(saved.shots.length, 0);
+  await click(test('resource-shot-from-template'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'zero-shot template create dialog');
+  await click(test('shot-template-create-submit'));
+  saved = await save();
+  assert.equal(saved.shots.length, 1, 'created a shot from saved template in a zero-shot project');
+  // Delete back to zero shots and verify cross-project template import from zero shots.
+  await command(saved.shots[0].id, 'delete');
+  await wait(() => document.querySelectorAll('.shot-list-item').length === 0 && Boolean(document.querySelector('.shot-list-empty')), 'returned to zero-shot empty state');
+  saved = await save();
+  assert.equal(saved.shots.length, 0);
+  chosenRoot = sourceRoot;
+  await click(test('resource-shot-from-template'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-template-dialog"]')), 'zero-shot cross-project template dialog');
+  await click(test('shot-template-import-cross-project'));
+  await wait(() => Boolean(document.querySelector('[data-testid="project-resource-import-dialog"]')), 'zero-shot cross-project import chooser');
+  await js(() => {
+    const item = [...document.querySelectorAll('.project-resource-import-item')].find(node => node.textContent.includes('跨工程模板'));
+    const checkbox = item?.querySelector('input[type="checkbox"]');
+    if (!checkbox) throw new Error('Source Shot template must be available in zero-shot chooser');
+    if (!checkbox.checked) checkbox.click();
+  });
+  await wait(() => { const button = document.querySelector('[data-testid="project-resource-import-confirm"]'); return button && !button.disabled; }, 'zero-shot real import preview');
+  await click(test('project-resource-import-confirm'));
+  await wait(() => !document.querySelector('[data-testid="project-resource-import-dialog"]'), 'zero-shot formal template import complete');
+  saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
+  assert.equal(saved.shots.length, 1, 'imported a shot from cross-project template in a zero-shot project');
+  assert.equal(saved.shots[0].name, '跨工程模板 镜头');
+
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
   const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
-    audioTargetItems, silentTargetItems,
+    audioTargetItems, silentTargetItems, duplicateNameError, durationBoundaryError,
+    beforeForeign, beforeCameraForeign,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
     limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native DnD cursor feel and Owner UAT are not claimed.' };
   fs.writeFileSync(path.join(runRoot, 'results.json'), JSON.stringify(evidence, null, 2));
   fs.writeFileSync(path.join(runRoot, 'desktop-shots.png'), (await win.webContents.capturePage()).toPNG());
-  console.log('PASS #1554/#1555 desktop/docked shots: ' + path.join(runRoot, 'results.json'));
+  console.log('PASS #1554/#1555/#1556 desktop/docked shots: ' + path.join(runRoot, 'results.json'));
   assert(emptyId && missingId);
 }
 run().then(() => app.exit(0)).catch(async error => {

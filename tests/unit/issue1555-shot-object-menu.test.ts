@@ -14,7 +14,9 @@ import {
   formatDurationInput,
   isValidShotDuration,
   parseDurationInput,
+  validateShotSessionCommit,
 } from '../../src/renderer/features/shots/shotObjectEditing';
+import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
 
@@ -28,7 +30,6 @@ function handlers() {
     onDuplicate: vi.fn(),
     onDuplicateStructure: vi.fn(),
     onSaveTemplate: vi.fn(),
-    onCreateFromTemplate: vi.fn(),
     onRemove: vi.fn(),
   };
 }
@@ -62,7 +63,6 @@ describe('#1555 Shot object commands', () => {
       'duplicate',
       'duplicate-structure',
       'save-template',
-      'create-from-template',
       'delete',
     ]);
     expect(commands.find((command) => command.danger)?.id).toBe('delete');
@@ -74,7 +74,6 @@ describe('#1555 Shot object commands', () => {
     expect(calls.onDuplicate).toHaveBeenCalledOnce();
     expect(calls.onDuplicateStructure).toHaveBeenCalledWith(false);
     expect(calls.onSaveTemplate).toHaveBeenCalledOnce();
-    expect(calls.onCreateFromTemplate).toHaveBeenCalledOnce();
     expect(calls.onRemove).toHaveBeenCalledOnce();
   });
 
@@ -175,28 +174,57 @@ describe('#1555 Shot store selection policy', () => {
     expect(editor.getSnapshot()!.project.shots).toHaveLength(ids.length + 2);
   });
 
-  it('falls back to the next Shot when the current Shot is removed', () => {
+  it('falls back to the next Shot when the current Shot is removed without emitting intermediate shots', () => {
     const { editor, shots, ids } = storeWithProject();
     expect(ids).toHaveLength(3);
     shots.select(ids[1]!);
-    shots.remove(ids[1]!);
+
+    const observed: Array<string | null> = [];
+    const unsubscribe = shots.subscribe(() => {
+      observed.push(shots.getCurrentShotId());
+    });
+    try {
+      shots.remove(ids[1]!);
+    } finally {
+      unsubscribe();
+    }
+
+    expect(observed).toEqual([ids[2]]);
     expect(shots.getCurrentShotId()).toBe(ids[2]);
     expect(
       editor.getSnapshot()!.project.shots.some((shot) => shot.id === ids[1]),
     ).toBe(false);
   });
 
-  it('falls back to the previous Shot when the removed current Shot was last', () => {
+  it('falls back to the previous Shot when the removed current Shot was last in one notification', () => {
     const { shots, ids } = storeWithProject();
     shots.select(ids[2]!);
-    shots.remove(ids[2]!);
+    const observed: Array<string | null> = [];
+    const unsubscribe = shots.subscribe(() => {
+      observed.push(shots.getCurrentShotId());
+    });
+    try {
+      shots.remove(ids[2]!);
+    } finally {
+      unsubscribe();
+    }
+    expect(observed).toEqual([ids[1]]);
     expect(shots.getCurrentShotId()).toBe(ids[1]);
   });
 
-  it('keeps the editing Shot when another Shot is removed', () => {
+  it('keeps the editing Shot when another Shot is removed with zero selection notifications', () => {
     const { editor, shots, ids } = storeWithProject();
     shots.select(ids[2]!);
-    shots.remove(ids[0]!);
+    const observed: Array<string | null> = [];
+    const unsubscribe = shots.subscribe(() => {
+      observed.push(shots.getCurrentShotId());
+    });
+    try {
+      shots.remove(ids[0]!);
+    } finally {
+      unsubscribe();
+    }
+    expect(observed).toEqual([]);
     expect(shots.getCurrentShotId()).toBe(ids[2]);
     expect(editor.getSnapshot()!.project.shots.map((shot) => shot.id)).toEqual([
       ids[1],
@@ -204,25 +232,162 @@ describe('#1555 Shot store selection policy', () => {
     ]);
   });
 
-  it('falls back to no selection when the last Shot is removed', () => {
+  it('falls back to no selection when the last Shot is removed in one notification', () => {
     const { editor, shots, ids } = storeWithProject();
-    for (const id of ids) {
-      shots.select(id);
-      shots.remove(id);
+    shots.select(ids[0]!);
+    shots.remove(ids[2]!);
+    shots.remove(ids[1]!);
+    const observed: Array<string | null> = [];
+    const unsubscribe = shots.subscribe(() => {
+      observed.push(shots.getCurrentShotId());
+    });
+    try {
+      shots.remove(ids[0]!);
+    } finally {
+      unsubscribe();
     }
+    expect(observed).toEqual([null]);
     expect(editor.getSnapshot()!.project.shots).toHaveLength(0);
     expect(shots.getCurrentShotId()).toBeNull();
   });
 
-  it('does not move the selection when the formal removal is rejected', () => {
+  it('does not move the selection when domain removal is rejected', () => {
     const { editor, shots, ids } = storeWithProject();
     shots.select(ids[2]!);
     const revision = editor.getSnapshot()!.revision;
-    expect(() =>
-      shots.remove('e15550000-0000-4000-8000-0000000000ff'),
-    ).toThrow();
+    const observed: Array<string | null> = [];
+    const unsubscribe = shots.subscribe(() => {
+      observed.push(shots.getCurrentShotId());
+    });
+    try {
+      expect(() =>
+        shots.remove('e15550000-0000-4000-8000-0000000000ff'),
+      ).toThrow();
+    } finally {
+      unsubscribe();
+    }
+    expect(observed).toEqual([]);
     expect(shots.getCurrentShotId()).toBe(ids[2]);
     expect(editor.getSnapshot()!.revision).toBe(revision);
+  });
+
+  it('does not move selection or leak fallback state when EditorProjectStore rejects updateProject under an operation lease', () => {
+    const { editor, shots, ids } = storeWithProject();
+    shots.select(ids[1]!);
+    const snapshot = editor.getSnapshot()!;
+    const openInstanceId = editor.getProjectInstanceId()!;
+    const lease = editor.acquireProjectOperationLease({
+      projectRoot: snapshot.projectRoot,
+      projectId: snapshot.project.id,
+      revision: snapshot.revision,
+      openInstanceId,
+    });
+
+    const rejectedObserved: Array<string | null> = [];
+    const unsubRejected = shots.subscribe(() => {
+      rejectedObserved.push(shots.getCurrentShotId());
+    });
+    try {
+      expect(() => shots.remove(ids[1]!)).toThrow(/busy/iu);
+    } finally {
+      unsubRejected();
+    }
+    expect(rejectedObserved).toEqual([]);
+    expect(shots.getCurrentShotId()).toBe(ids[1]);
+    expect(editor.getSnapshot()!.revision).toBe(snapshot.revision);
+
+    editor.releaseProjectOperationLease(lease);
+    const afterReleaseObserved: Array<string | null> = [];
+    const unsubAfter = shots.subscribe(() => {
+      afterReleaseObserved.push(shots.getCurrentShotId());
+    });
+    try {
+      shots.remove(ids[1]!);
+    } finally {
+      unsubAfter();
+    }
+    expect(afterReleaseObserved).toEqual([ids[2]]);
+    expect(shots.getCurrentShotId()).toBe(ids[2]);
+  });
+});
+
+describe('#1556 docked template toolbar and session commit guards', () => {
+  it('exposes the docked template creation entry even when the project has zero shots', () => {
+    const emptyProject = { ...migrateProject(exampleProject), shots: [] };
+    const markup = renderToStaticMarkup(
+      createElement(ResourceActivityDock, {
+        activeActivity: 'shots',
+        docked: true,
+        drawerOpen: true,
+        snapshot: {
+          project: emptyProject,
+          projectRoot: 'D:\\issue1556-empty',
+          dirty: false,
+          revision: 0,
+        },
+      }),
+    );
+    expect(markup).toContain('data-testid="resource-shot-from-template"');
+    expect(markup).toContain('data-testid="resource-primary-action"');
+    expect(markup).toContain('data-testid="resource-shot-auto-scene"');
+  });
+
+  it('rejects stale template and object-edit commits across same-path reopen, instance change, and target removal', () => {
+    const { editor, shots, ids } = storeWithProject();
+    const initialSnapshot = editor.getSnapshot()!;
+    const firstInstanceId = editor.getProjectInstanceId()!;
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: ids[1]!,
+      }),
+    ).toBeNull();
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: null,
+      }),
+    ).toBeNull();
+
+    // Deleting target B rejects a B-bound save/edit session, while a create session still matches instance.
+    shots.remove(ids[1]!);
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: ids[1]!,
+      }),
+    ).toContain('不在当前项目中');
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: null,
+      }),
+    ).toBeNull();
+
+    // Reopening the exact same path with the exact same Shot IDs mints a new projectInstanceId.
+    editor.open(initialSnapshot.projectRoot, initialSnapshot.project);
+    expect(editor.getProjectInstanceId()).not.toBe(firstInstanceId);
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: ids[1]!,
+      }),
+    ).toContain('重新打开');
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: null,
+      }),
+    ).toContain('重新打开');
+
+    // Closing the project rejects any pending session commit.
+    editor.clear();
+    expect(
+      validateShotSessionCommit(editor, {
+        projectInstanceId: firstInstanceId,
+        shotId: null,
+      }),
+    ).toContain('重新打开');
   });
 });
 

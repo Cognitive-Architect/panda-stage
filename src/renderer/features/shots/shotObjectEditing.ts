@@ -1,4 +1,42 @@
-import { SHOT_MIN_DURATION_MS } from '../../../domain';
+import { SHOT_MIN_DURATION_MS, type Shot } from '../../../domain';
+
+export interface ShotSessionBinding {
+  projectInstanceId: number | null;
+  shotId: string | null;
+}
+
+export interface LiveShotSessionSource {
+  getSnapshot(): { project: { shots: readonly Pick<Shot, 'id'>[] } } | null;
+  getProjectInstanceId(): number | null;
+}
+
+/**
+ * Commit-time guard for target-bound Shot dialogs (rename, duration, template
+ * save/create/delete). Verifies against the live EditorProjectStore rather than
+ * relying solely on React effects or a same-ID shot in a reopened project.
+ */
+export function validateShotSessionCommit(
+  source: LiveShotSessionSource,
+  binding: ShotSessionBinding,
+): string | null {
+  const snapshot = source.getSnapshot();
+  const liveInstanceId = source.getProjectInstanceId();
+  if (
+    !snapshot ||
+    liveInstanceId === null ||
+    binding.projectInstanceId === null ||
+    liveInstanceId !== binding.projectInstanceId
+  ) {
+    return '当前项目已切换或重新打开，请重新操作。';
+  }
+  if (
+    binding.shotId !== null &&
+    !snapshot.project.shots.some((shot) => shot.id === binding.shotId)
+  ) {
+    return '该镜头已不在当前项目中。';
+  }
+  return null;
+}
 
 /**
  * Shared duration drafting rules for every Shot object editor, so the legacy

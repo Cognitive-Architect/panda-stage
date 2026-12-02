@@ -2,7 +2,6 @@ import type { Shot } from '../../../domain';
 import {
   Copy,
   Clock3,
-  FilePlus2,
   Layers3,
   LayoutTemplate,
   Music2,
@@ -30,7 +29,6 @@ export interface ShotObjectCommandHandlers {
   onDuplicate: () => void;
   onDuplicateStructure: (includeNonDialogueAudio: boolean) => void;
   onSaveTemplate: () => void;
-  onCreateFromTemplate: () => void;
   onRemove: () => void;
 }
 
@@ -95,13 +93,6 @@ export function buildShotObjectCommands(
       icon: LayoutTemplate,
       group: 'template',
       run: handlers.onSaveTemplate,
-    },
-    {
-      id: 'create-from-template',
-      label: '从模板新建镜头…',
-      icon: FilePlus2,
-      group: 'template',
-      run: handlers.onCreateFromTemplate,
     },
     {
       id: 'delete',
