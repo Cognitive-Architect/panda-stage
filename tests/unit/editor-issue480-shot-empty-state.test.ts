@@ -23,32 +23,22 @@ function emptyProject() {
 }
 
 describe('Issue #480 landscape Shot empty-state visual pass', () => {
-  it('renders a compact, decorative three-frame storyboard cue with final copy', () => {
+  it('renders a compact empty state without decorative storyboard filler', () => {
     const project = emptyProject();
     const markup = renderToStaticMarkup(
       createElement(ShotList, {
-        compactDuration: true,
         onCreate: () => false,
         onMove: noop,
         onSelect: noop,
         selectedShotId: null,
         shots: project.shots,
         showCreateForm: false,
-        inlineEmptyCopy: true,
-        showStoryboardCue: true,
       }),
     );
 
-    expect(markup).toContain('data-testid="shot-empty-storyboard"');
-    expect(markup).toContain('data-shot-empty-frame="1"');
-    expect(markup).toContain('data-shot-empty-frame="2"');
-    expect(markup).toContain('data-shot-empty-frame="3"');
-    expect(markup).toContain('镜头 1');
-    expect(markup).toContain('镜头 2');
-    expect(markup).toContain('镜头 3');
-    expect(markup).toContain('aria-hidden="true"');
     expect(markup).toContain('还没有镜头');
     expect(markup).toContain('先新建一个吧。');
+    expect(markup).not.toContain('shot-empty-storyboard');
     expect(markup).not.toContain('先新建一个，我们从第一幕开始。');
   });
 
@@ -80,7 +70,7 @@ describe('Issue #480 landscape Shot empty-state visual pass', () => {
     );
     expect(markup).toContain('data-resource-action="shots-新建镜头"');
     expect(markup).toContain('data-testid="resource-activity-close"');
-    expect(markup).toContain('data-testid="shot-empty-storyboard"');
+    expect(markup).not.toContain('data-testid="shot-empty-storyboard"');
   });
 
   it('keeps visible Shot success quiet without silencing errors or the empty state', () => {
@@ -100,8 +90,8 @@ describe('Issue #480 landscape Shot empty-state visual pass', () => {
     expect(manager).not.toContain('镜头名称已更新');
     expect(manager).not.toContain('镜头顺序已写回项目');
     expect(manager).not.toContain('最后一个镜头已移除，请创建新镜头。');
-    expect(styles).toContain('.shot-empty-storyboard');
-    expect(styles).toContain('shot-empty-storyboard-card-muted');
-    expect(styles).toContain('shot-empty-storyboard-card-faded');
+    expect(styles).toContain(
+      "@import './styles/features/shots/s18-01--compact-shot-list.css';",
+    );
   });
 });

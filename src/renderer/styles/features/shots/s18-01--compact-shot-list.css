@@ -1,0 +1,281 @@
+/* Issue #1549 / S01: keep every Shot row on one stable grid. */
+.shot-list-item {
+  display: grid;
+  position: relative;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+}
+
+.shot-list-item-main {
+  min-width: 0;
+  min-height: 64px;
+  border-radius: 9px;
+  transition: border-color 120ms ease, background-color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.shot-list-item > .shot-list-item-main {
+  display: grid;
+  width: 100%;
+  min-height: 64px;
+  padding: 6px 8px;
+  grid-template-columns: 22px 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+}
+
+.shot-list-item-main:hover:not(:disabled) {
+  border-color: rgb(131 211 154 / 38%);
+  background: rgb(255 255 255 / 6%);
+}
+
+.shot-list-item-main:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid rgb(142 217 162 / 78%);
+  outline-offset: 2px;
+}
+
+.shot-list-item-selected > .shot-list-item-main {
+  border-color: rgb(131 211 154 / 60%);
+  background: rgb(45 104 62 / 28%);
+  box-shadow: inset 0 0 0 1px rgb(131 211 154 / 10%);
+}
+
+.shot-list-item-dragging > .shot-list-item-main {
+  border-color: rgb(142 217 162 / 80%);
+  opacity: 0.62;
+}
+
+.shot-list-item-order {
+  min-width: 0;
+  color: #8fa096;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.shot-list-item-main > .shot-thumbnail,
+.shot-list-item-main > .shot-thumbnail-placeholder {
+  width: 52px;
+  min-width: 0;
+  min-height: 0;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.shot-list-item-main > .shot-thumbnail-placeholder {
+  border-style: solid;
+}
+
+.shot-list-item-main > .shot-thumbnail img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.shot-list-item-details {
+  min-width: 0;
+}
+
+.shot-list-item-details strong {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shot-list-item-duration {
+  min-width: 38px;
+  color: #9aa9a0;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.shot-list-item-actions-slot {
+  display: flex;
+  position: relative;
+  z-index: 2;
+  width: 32px;
+  min-width: 32px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.shot-list-item-actions {
+  min-width: 0;
+}
+
+.shot-list-item-actions-slot > .shot-drag-handle {
+  flex: 0 0 28px;
+  min-width: 28px;
+  min-height: 36px;
+}
+
+.shot-list-item-actions-slot:focus-within,
+.shot-list-item:has(.shot-quick-more[open]) .shot-list-item-actions-slot {
+  z-index: 5;
+}
+
+/* The landscape drawer keeps the existing working actions in the reserved
+   slot. Their labels remain available to assistive technology while the row
+   uses the same compact icon geometry at every selection state. */
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item
+  > .shot-list-item-main {
+  min-height: 64px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  grid-template-columns: 22px 52px minmax(0, 1fr) auto;
+  gap: 7px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-selected
+  > .shot-list-item-main {
+  color: #e6f7ea;
+  background: transparent;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-main
+  > .shot-thumbnail,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-main
+  > .shot-thumbnail-placeholder {
+  width: 52px;
+  min-height: 0;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-actions-slot {
+  width: 116px;
+  min-width: 116px;
+  align-items: center;
+  gap: 2px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item
+  > .shot-list-item-actions-slot
+  > .shot-list-item-actions {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-bar,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons {
+  min-width: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-action,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-more > summary {
+  position: relative;
+  display: inline-flex;
+  width: 28px;
+  min-width: 28px;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons
+  > .shot-quick-action
+  > span,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-more
+  > summary
+  > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-edit-form {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 5px);
+  right: 0;
+  width: min(230px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid rgb(127 199 148 / 38%);
+  border-radius: 9px;
+  background: #122018;
+  box-shadow: 0 14px 30px rgb(0 0 0 / 38%);
+}
+
+@media (max-width: 320px) {
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-list-item-actions-slot {
+    width: 96px;
+    min-width: 96px;
+  }
+
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-quick-action,
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-quick-more > summary {
+    width: 24px;
+    min-width: 24px;
+  }
+}
