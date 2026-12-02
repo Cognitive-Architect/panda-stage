@@ -8,6 +8,7 @@ import { AssetLibrary } from '../../src/renderer/features/assets/AssetLibrary';
 import { ASSET_DRAG_MIME } from '../../src/renderer/features/assets/AssetDropPayload';
 import { useCanvasDrop } from '../../src/renderer/features/canvas/useCanvasDrop';
 import { StandaloneAudioLane } from '../../src/renderer/features/timeline/StandaloneAudioLane';
+import { WorkbenchCommandBar } from '../../src/renderer/shell/WorkbenchCommandBar';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { layerStore } from '../../src/renderer/stores/layerStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -44,7 +45,7 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function Harness() {
+function Harness({ showHistory }: { showHistory?: boolean }) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
   const viewportRef = useRef<HTMLDivElement>(null);
   const [canvasError, setCanvasError] = useState('');
@@ -64,7 +65,16 @@ function Harness() {
       }
     },
   });
+  const noop = () => undefined;
   return createElement(Fragment, null,
+    showHistory ? createElement(WorkbenchCommandBar, {
+      windowMenu: null, snapshot, shotId, busy: false, navigationBlocked: false,
+      modalOpen: false, previewOpen: false, exportBusy: false, exportOpen: false,
+      saveState: snapshot.dirty ? 'dirty' : 'saved', status: 'Ready',
+      onShotChange: noop, onNew: noop, onOpen: noop, onSave: noop, onClose: noop,
+      onProjectCenter: noop, onFolder: noop, onImport: noop, onPreview: noop,
+      onExport: noop, onExportSettings: noop, onCanvasView: noop,
+    }) : null,
     createElement(AssetLibrary, { snapshot, compactImport: true }),
     createElement('div', { ref: viewportRef, 'data-testid': 'test-canvas', onDrop: canvas.onDrop }, canvasError),
     createElement(StandaloneAudioLane, {
@@ -97,7 +107,7 @@ describe('#1571 added asset browser fixes', () => {
   const canvas = () => container.querySelector('[data-testid="test-canvas"]')!;
   const audioLane = () => container.querySelector('[data-testid="timeline-sfx-track"] .timeline-lane-content')!;
   const ready = (assetId: string) => ({ ok: true, status: 'ready', assetId, dataUrl: 'data:image/png;base64,cG5n' } as const);
-  const mount = async () => act(async () => root.render(createElement(Harness)));
+  const mount = async (showHistory = false) => act(async () => root.render(createElement(Harness, { showHistory })));
   const missing = (assetId: string) => ({ ok: true, status: 'missing', assetId } as const);
   const refreshed = (request: AssetMetadataRequest): AssetMetadataResponse => ({
     ok: true, project: request.project, baseRevision: request.baseRevision, savedRevision: request.baseRevision + 1,
@@ -181,6 +191,73 @@ describe('#1571 added asset browser fixes', () => {
     } }));
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(rows.map(row => drag(row, 'dragstart').prevented)).toEqual([false, false]);
+  });
+
+  it.each([
+    ['undo', 'toolbar'],
+    ['undo', 'menu'],
+    ['redo', 'shortcut'],
+  ] as const)('#1572 reports a rejected %s from the %s without changing Project or History', async (direction, source) => {
+    const reply = deferred<AssetDeleteResponse>();
+    vi.stubGlobal('confirm', vi.fn(() => true));
+    window.pandaStage.assets.delete = vi.fn(() => reply.promise);
+    await mount(true);
+    drag(canvas(), 'drop', drag(card(imageId), 'dragstart').transfer);
+    expect(scanAssetReferences(editorProjectStore.getSnapshot()!.project, imageId)).toHaveLength(1);
+
+    const toolbar = (label: string) => click(`[data-testid="history-controls"] button[aria-label="${label}"]`);
+    if (direction === 'undo') {
+      await act(async () => editorProjectStore.updateProject(project, '移除图片图层'));
+    } else {
+      await toolbar('撤销');
+    }
+    expect(scanAssetReferences(editorProjectStore.getSnapshot()!.project, imageId)).toHaveLength(0);
+    await deleteFromMenu(imageId);
+
+    const feedback = () => container.querySelector('[data-testid="editor-action-status"]');
+    if (source === 'toolbar') {
+      drag(audioLane(), 'drop', drag(card(audioId), 'dragstart').transfer);
+      await toolbar('撤销');
+      expect(scanAssetReferences(editorProjectStore.getSnapshot()!.project, audioId)).toHaveLength(0);
+      await toolbar('重做');
+      expect(scanAssetReferences(editorProjectStore.getSnapshot()!.project, audioId)).toHaveLength(1);
+      await toolbar('撤销');
+      expect(feedback()).toBeNull();
+    }
+
+    const before = editorProjectStore.getSnapshot();
+    const history = editorProjectStore.history.getSnapshot();
+    const run = async () => {
+      if (source === 'toolbar') return toolbar('撤销');
+      if (source === 'shortcut') {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, cancelable: true }));
+        });
+        return;
+      }
+      const trigger = [...container.querySelectorAll('button')].find(button => button.textContent === '编辑')!;
+      await act(async () => {
+        trigger.focus();
+        trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      });
+      const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(row => row.textContent?.startsWith('撤销'))!;
+      await act(async () => item.click());
+    };
+
+    await run();
+    expect(feedback()?.textContent).toBe('正在删除此素材，请等待删除完成。');
+    expect(container.querySelectorAll('[data-testid="editor-action-status"]')).toHaveLength(1);
+    expect(container.querySelector('[data-testid="history-status"]')?.textContent).not.toContain('正在删除');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+
+    await act(async () => reply.resolve({ ok: false, error: {
+      code: 'ASSET_DELETE_REFERENCED', message: 'Referenced', projectRoot: rootPath, assetId: imageId, references: [],
+    } }));
+    await run();
+    expect(scanAssetReferences(editorProjectStore.getSnapshot()!.project, imageId)).toHaveLength(1);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before!.revision + 1);
+    expect(feedback()).toBeNull();
   });
 
   it.each(['read', 'decode'] as const)('recovers only the rebuilt thumbnail after a %s failure with the same hash', async failure => {

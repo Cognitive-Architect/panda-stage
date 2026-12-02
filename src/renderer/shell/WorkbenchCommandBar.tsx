@@ -79,14 +79,18 @@ export function WorkbenchCommandBar({
   const preparing = playbackStatus === 'preparing';
   const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
-  const { history, undo, redo, status: historyStatus } = useHistoryCommands(blocked);
+  const {
+    history, undo, redo, status: historyStatus, error: historyError, clearError: clearHistoryError,
+  } = useHistoryCommands(blocked);
   const { currentTimeMs } = useTimelineUi();
   const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
     mp4: '导出视频', webm: '导出 WebM', gif: '导出 GIF',
     'png-sequence': '导出 PNG 序列', 'sprite-sheet': '导出精灵图',
   })[snapshot.project.exportPreferences?.format ?? 'mp4'];
-  const feedback = status.trim();
+  // Let later workbench feedback replace a previous history rejection in the same slot.
+  useEffect(clearHistoryError, [clearHistoryError, status, saveState, snapshot.projectRoot]);
+  const feedback = historyError ?? status.trim();
   const feedbackVisible = saveState === 'failed' || (Boolean(feedback) && !QUIET_STATUS_MESSAGES.has(feedback));
 
   useEffect(() => {
