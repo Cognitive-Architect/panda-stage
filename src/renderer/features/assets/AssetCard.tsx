@@ -95,6 +95,7 @@ export interface AssetCardProps {
   asset: Asset;
   category: AssetLibraryCategory;
   contextLabel: string;
+  contextName?: string;
   dropPayload: AssetDropPayload;
   selected: boolean;
   dragging: boolean;
@@ -105,7 +106,7 @@ export interface AssetCardProps {
   onBrowserDragStart?: (transfer: DataTransfer) => boolean;
   onDragEnd: () => void;
   onRebuildThumbnail: (assetId: string) => void;
-  onThumbnailError: (assetId: string) => void;
+  onThumbnailError: (assetId: string, attempted: ThumbnailState) => void;
   metadataError?: string;
   compact?: boolean;
 }
@@ -114,6 +115,7 @@ export function AssetCard({
   asset,
   category,
   contextLabel,
+  contextName,
   dropPayload,
   selected,
   dragging,
@@ -168,7 +170,8 @@ export function AssetCard({
       data-asset-browser-target={compact || undefined}
       data-category={category}
       data-asset-kind={asset.kind}
-      title={asset.name}
+      title={contextName ?? asset.name}
+      aria-label={contextName}
       draggable
       onPointerDownCapture={event => {
         if ((event.target as Element).closest('button, input, textarea, select, a')) cardsWithControlPointer.add(event.currentTarget);
@@ -220,7 +223,7 @@ export function AssetCard({
             alt=""
             decoding="async"
             loading="lazy"
-            onError={() => onThumbnailError(asset.id)}
+            onError={() => onThumbnailError(asset.id, thumbnail)}
             src={thumbnail.dataUrl}
           />
         ) : compact ? (
@@ -305,7 +308,7 @@ export function AssetCard({
         <strong className="asset-card-name" title={asset.name}>
           {asset.name}
         </strong>
-        <span className="asset-card-context">{contextLabel}</span>
+        <span className="asset-card-context" data-shared-image-context={contextName ? true : undefined}>{contextLabel}</span>
         {image ? (
           <span
             className="asset-card-usage"

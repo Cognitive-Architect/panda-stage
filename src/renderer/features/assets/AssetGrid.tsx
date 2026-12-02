@@ -22,11 +22,13 @@ export interface AssetGridProps {
   onDragStart: (assetId: string) => void;
   onDragEnd: () => void;
   onRebuildThumbnail: (assetId: string) => void;
-  onThumbnailError: (assetId: string) => void;
+  onThumbnailError: (assetId: string, attempted: ThumbnailState) => void;
   emptyMessage?: string;
   emptyDescription?: string;
   metadataErrors?: Readonly<Record<string, string>>;
   display?: 'grid' | 'list';
+  sharedImageIds?: ReadonlySet<string>;
+  canDragAsset?(assetId: string): boolean;
   selectedItemIds?: ReadonlySet<string>;
   onItemSelect?(item: AssetLibraryItem, mode?: ReturnType<typeof assetSelectionMode> | 'context'): void;
   onItemActivate?(item: AssetLibraryItem): void;
@@ -54,6 +56,8 @@ export function AssetGrid({
   emptyDescription,
   metadataErrors,
   display,
+  sharedImageIds,
+  canDragAsset,
   selectedItemIds,
   onItemSelect,
   onItemActivate,
@@ -93,6 +97,9 @@ export function AssetGrid({
           ? (event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => onItemSelect(item, event ? assetSelectionMode(event) : 'single')
           : undefined;
         const selected = selectedItemIds?.has(item.id) ?? false;
+        const showContext = Boolean(display && item.kind === 'asset' && sharedImageIds?.has(item.entry.asset.id));
+        const label = item.kind === 'animation' ? item.animation.name
+          : showContext ? `${item.entry.asset.name}（${item.entry.contextLabel}）` : item.entry.asset.name;
         const card = item.kind === 'animation' ? (
         <AnimationLibraryCard
           animation={item.animation}
@@ -112,13 +119,15 @@ export function AssetGrid({
           asset={item.entry.asset}
           category={item.entry.category}
           contextLabel={item.entry.contextLabel}
+          contextName={showContext ? label : undefined}
           compact={Boolean(display)}
           dragging={draggingAssetId === item.entry.asset.id}
           dropPayload={item.entry.dropPayload}
           key={item.id}
           onDragEnd={onDragEnd}
           onDragStart={onDragStart}
-          onBrowserDragStart={onItemDragStart ? transfer => onItemDragStart(item, transfer) : undefined}
+          onBrowserDragStart={transfer =>
+            canDragAsset?.(item.entry.asset.id) !== false && onItemDragStart?.(item, transfer) !== false}
           onRebuildThumbnail={onRebuildThumbnail}
           onSelect={select ? (_assetId, event) => select(event) : (assetId) => onSelect(assetId)}
           onActivate={onItemActivate ? () => onItemActivate(item) : undefined}
@@ -130,7 +139,7 @@ export function AssetGrid({
         );
         if (!itemCommands) return card;
         return <AssetObjectMenu key={item.id} itemId={item.id} commands={itemCommands(item)}
-          label={item.kind === 'animation' ? item.animation.name : item.entry.asset.name}
+          label={label}
           onTarget={() => onItemSelect?.(item, 'context')}>
           {card}
           {itemEditor?.(item)}

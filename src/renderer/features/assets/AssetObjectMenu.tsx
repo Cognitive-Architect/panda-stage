@@ -64,7 +64,7 @@ export function AssetObjectMenu({ label, itemId, commands, onTarget, children }:
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
-        <ContextMenu.Content className="workbench-menu asset-object-menu" collisionPadding={8} onCloseAutoFocus={returnFocus}
+        <ContextMenu.Content aria-label={label} className="workbench-menu asset-object-menu" collisionPadding={8} onCloseAutoFocus={returnFocus}
           onInteractOutside={markOutsideInteraction}>
           {renderCommands(ContextMenu.Item)}
         </ContextMenu.Content>

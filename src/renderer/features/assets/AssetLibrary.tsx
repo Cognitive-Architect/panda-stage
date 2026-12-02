@@ -43,6 +43,7 @@ import { useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
 import {
+  thumbnailStateAfterDecodeError,
   thumbnailStateFromResponse,
   type ThumbnailState,
 } from './AssetCard';
@@ -92,6 +93,8 @@ const WORKBENCH_CATEGORIES = [
   { id: 'actions', label: '动作' }, { id: 'animation', label: '动画' },
 ] as const;
 type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'];
+const supportsWorkbenchUsageFilter = (filter: WorkbenchAssetFilter) =>
+  filter !== 'actions' && filter !== 'audio' && filter !== 'animation';
 type BrowserDisplay = 'grid' | 'list';
 type BrowserSort = 'name' | 'name-descending' | 'type';
 interface AssetNameDraft {
@@ -174,10 +177,13 @@ export function AssetLibrary({
   const scrollPositions = useRef<Partial<Record<WorkbenchAssetFilter, number>>>({});
   const assetContent = useRef<HTMLDivElement>(null);
   const actionContent = useRef<HTMLDivElement>(null);
-  const requestVisibleThumbnail = useRef<(assetId: string) => void>(() => undefined);
+  const requestVisibleThumbnail = useRef<
+    (assetId: string, sha256: string | undefined, force?: boolean) => Promise<ThumbnailState | undefined>
+  >(async () => undefined);
+  const metadataRefreshes = useRef(new Map<string, { instanceId: number | null }>());
   const preference = browsingPreferences[workbenchCategory];
   const browserSort = preference?.sort ?? 'name';
-  const workbenchUsageApplies = workbenchCategory !== 'actions' && workbenchCategory !== 'audio' && workbenchCategory !== 'animation';
+  const workbenchUsageApplies = supportsWorkbenchUsageFilter(workbenchCategory);
   const usageApplies = compactImport ? workbenchUsageApplies : category !== 'audio' && category !== 'animation';
   const updateBrowsingPreferences = (change: { display?: BrowserDisplay; sort?: BrowserSort }) => {
     setBrowsingPreferences(current => ({ ...current, [workbenchCategory]: { ...current[workbenchCategory], ...change } }));
@@ -206,7 +212,6 @@ export function AssetLibrary({
   const [selectedDetailsOpen, setSelectedDetailsOpen] = useState(false);
   const [requestedAssetPreview, setRequestedAssetPreview] = useState<string | null>(null);
   const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
-  const pendingDelete = useRef<{ assetId: string; instanceId: number | null } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
     useState<string | null>(null);
@@ -330,10 +335,21 @@ export function AssetLibrary({
         : [],
     [entryCategory, snapshot],
   );
-  const thumbnailInputs = useMemo(() => JSON.stringify(Array.from(new Map(
-    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256 ?? null] as const] : []),
-  )).sort(([left], [right]) => left.localeCompare(right))), [entries]);
+  const sharedImageIds = useMemo(() => {
+    const seen = new Set<string>();
+    const shared = new Set<string>();
+    for (const { asset } of entries) {
+      if (asset.kind !== 'image') continue;
+      if (seen.has(asset.id)) shared.add(asset.id);
+      seen.add(asset.id);
+    }
+    return shared;
+  }, [entries]);
+  const thumbnailInputs = useMemo(() => new Map(
+    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256] as const] : []),
+  ), [entries]);
   const thumbnailProjectRoot = snapshot?.projectRoot;
+  const thumbnailProjectId = snapshot?.project.id;
   const items = useMemo(
     () => {
       if (!snapshot) return [];
@@ -540,7 +556,7 @@ export function AssetLibrary({
     setWorkbenchCategory(next);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
     if (next === 'animation' || next === 'actions') setUnusedOnly(false);
-    if (next !== workbenchCategory) setUsageFilter('all');
+    if (!supportsWorkbenchUsageFilter(next)) setUsageFilter('all');
     setUsageFilterMenuOpen(false);
     setPage(1);
   };
@@ -691,55 +707,55 @@ export function AssetLibrary({
 
   useEffect(() => {
     let active = true;
-    const imageEntries = new Map(JSON.parse(thumbnailInputs) as [string, string | null][]);
     setThumbnails({});
     if (!thumbnailProjectRoot) return;
-    const requested = new Set<string>();
-    const requestThumbnail = (assetId: string) => {
-      if (!imageEntries.has(assetId) || requested.has(assetId)) return;
-      const sha256 = imageEntries.get(assetId) ?? undefined;
-      requested.add(assetId);
-      void window.pandaStage.assets
-        .readThumbnail({
-          projectRoot: thumbnailProjectRoot,
-          assetId,
-          sha256,
-        })
-        .then((response) => {
-          if (!active) return;
-          setThumbnails((current) => ({
-            ...current,
-            [assetId]: thumbnailStateFromResponse(response),
-          }));
-        })
-        .catch(() => {
-          if (!active) return;
-          setThumbnails((current) => ({
-            ...current,
-            [assetId]: {
-              status: 'missing',
-              reason: 'error',
-            },
-          }));
-        });
+    const requested = new Map<string, { sha256: string | undefined }>();
+    const isCurrentInput = (assetId: string, sha256: string | undefined) => {
+      if (!active || editorProjectStore.getProjectInstanceId() !== projectInstanceId) return false;
+      const current = editorProjectStore.getSnapshot();
+      return current?.projectRoot !== thumbnailProjectRoot || current.project.id !== thumbnailProjectId ||
+        current.project.assets.some(asset => asset.id === assetId && asset.sha256 === sha256);
     };
-    requestVisibleThumbnail.current = requestThumbnail;
-    if (!compactImport) imageEntries.forEach((_sha256, assetId) => requestThumbnail(assetId));
+    requestVisibleThumbnail.current = async (assetId, sha256, force) => {
+      if (!isCurrentInput(assetId, sha256)) return;
+      const previous = requested.get(assetId);
+      if (!force && previous && previous.sha256 === sha256) return;
+      const request = { sha256 };
+      requested.set(assetId, request);
+      setThumbnails(current => ({ ...current, [assetId]: { status: 'loading' } }));
+      let thumbnail: ThumbnailState;
+      try {
+        thumbnail = thumbnailStateFromResponse(await window.pandaStage.assets.readThumbnail({
+          projectRoot: thumbnailProjectRoot, assetId, sha256,
+        }));
+      } catch {
+        thumbnail = { status: 'missing', reason: 'error' };
+      }
+      if (requested.get(assetId) !== request || !isCurrentInput(assetId, sha256)) return;
+      setThumbnails(existing => ({ ...existing, [assetId]: thumbnail }));
+      return thumbnail;
+    };
     return () => {
       active = false;
-      requestVisibleThumbnail.current = () => undefined;
+      requestVisibleThumbnail.current = async () => undefined;
     };
-  }, [compactImport, projectIdentity, thumbnailInputs, thumbnailProjectRoot]);
+  }, [projectIdentity, projectInstanceId, thumbnailProjectId, thumbnailProjectRoot]);
 
   useEffect(() => {
-    if (!compactImport) return;
-    if (selectedAssetId) requestVisibleThumbnail.current(selectedAssetId);
+    const requestThumbnail = (assetId: string) => {
+      if (thumbnailInputs.has(assetId)) void requestVisibleThumbnail.current(assetId, thumbnailInputs.get(assetId));
+    };
+    if (!compactImport) {
+      thumbnailInputs.forEach((_hash, assetId) => requestThumbnail(assetId));
+      return;
+    }
+    if (selectedAssetId) requestThumbnail(selectedAssetId);
     const scroller = assetContent.current;
     if (!scroller) return;
     const cards = scroller.querySelectorAll<HTMLElement>('[data-asset-kind="image"]');
     const requestCardThumbnail = (card: Element) => {
       const assetId = card.getAttribute('data-asset-id');
-      if (assetId) requestVisibleThumbnail.current(assetId);
+      if (assetId) requestThumbnail(assetId);
     };
     const observer = typeof IntersectionObserver !== 'undefined'
       ? new IntersectionObserver(observations => {
@@ -753,10 +769,10 @@ export function AssetLibrary({
     if (observer) cards.forEach(card => observer.observe(card));
     else cards.forEach(requestCardThumbnail);
     return () => observer?.disconnect();
-  }, [compactImport, entries, pageItems, selectedAssetId, snapshot, view, workbenchCategory]);
+  }, [compactImport, pageItems, projectIdentity, selectedAssetId, snapshot, thumbnailInputs, view]);
 
   const selectAsset = (assetId: string, itemId?: string, requestPreview = false): boolean => {
-    if (pendingDelete.current?.assetId === assetId) return false;
+    if (editorProjectStore.isAssetDeletePending(assetId)) return false;
     if (
       selectedDetailsOpen &&
       selectedAssetId !== assetId &&
@@ -792,6 +808,7 @@ export function AssetLibrary({
   const findCurrentItem = (itemId: string) => view === 'browser' && isCurrentLibraryProject() && editorProjectStore.getSnapshot()?.project === snapshot?.project
     ? pageItems.find(candidate => candidate.id === itemId) : undefined;
   const placementReason = (item: AssetLibraryItem, atStart = playheadAtStart): string | undefined => {
+    if (item.kind === 'asset' && editorProjectStore.isAssetDeletePending(item.entry.asset.id)) return '正在删除此素材';
     if (!shotStore.getCurrentShotId()) return '请先选择镜头';
     if (item.kind === 'asset' && item.entry.asset.kind === 'video') return '视频可在素材详情中查看';
     if (item.kind === 'asset' && item.entry.asset.kind === 'image' && !atStart) return '请先将播放头移到镜头开头';
@@ -834,7 +851,7 @@ export function AssetLibrary({
       const asset = item.entry.asset;
       commands.push({ id: 'preview-media', label: item.entry.asset.kind === 'audio' ? '试听' : '查看原图',
         reason: !asset.sha256 ? '缺少文件校验信息，请先在素材详情中恢复' :
-          mediaPreviewAvailable && pendingDelete.current?.assetId !== asset.id ? undefined : '暂时无法预览此素材',
+          mediaPreviewAvailable && !editorProjectStore.isAssetDeletePending(asset.id) ? undefined : '暂时无法预览此素材',
         run: () => {
           const current = findCurrentItem(item.id);
           return current?.kind === 'asset' && mediaPreviewAvailable ? selectAsset(current.entry.asset.id, current.id, true) : false;
@@ -844,7 +861,7 @@ export function AssetLibrary({
       commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
     }
     if (item.kind === 'asset') {
-      commands.push({ id: 'details', label: '素材详情', reason: pendingDelete.current?.assetId === item.entry.asset.id ? '正在删除此素材' : undefined, run: () => {
+      commands.push({ id: 'details', label: '素材详情', reason: editorProjectStore.isAssetDeletePending(item.entry.asset.id) ? '正在删除此素材' : undefined, run: () => {
         const current = findCurrentItem(item.id);
         if (current?.kind !== 'asset') return false;
         return selectAsset(current.entry.asset.id, current.id);
@@ -852,8 +869,9 @@ export function AssetLibrary({
       const selection = browserSelection.selectedIds.has(item.id) ? selectedItems : [item];
       const images = selectedImages(selection);
       const targetCount = images?.length ?? selection.length;
+      const deleting = editorProjectStore.isAssetDeletePending(item.entry.asset.id);
       if (targetCount === 1 && item.entry.asset.kind === 'image') {
-        commands.push({ id: 'rename', label: '重命名', run: () => openInlineRename(item.id) });
+        commands.push({ id: 'rename', label: '重命名', reason: deleting ? '正在删除此素材' : undefined, run: () => openInlineRename(item.id) });
       }
       if (images && targetCount > 1) {
         commands.push({ id: 'batch', label: '批量整理…', run: () => {
@@ -864,7 +882,7 @@ export function AssetLibrary({
         } });
       }
       if (targetCount === 1) {
-        commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy ? '等待当前操作完成' : undefined,
+        commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy || editorProjectStore.getPendingAssetDeleteId() !== null ? '等待当前操作完成' : undefined,
           run: () => { if (findCurrentItem(item.id)) void deleteSelected(item.entry.asset.id); } });
       }
     }
@@ -873,7 +891,8 @@ export function AssetLibrary({
 
   const openInlineRename = (itemId: string): boolean => {
     const item = findCurrentItem(itemId);
-    if (item?.kind !== 'asset' || item.entry.asset.kind !== 'image' || selectedDetailsOpen) return false;
+    if (item?.kind !== 'asset' || item.entry.asset.kind !== 'image' || selectedDetailsOpen ||
+      editorProjectStore.isAssetDeletePending(item.entry.asset.id)) return false;
     if (activeRenameDraft?.itemId === itemId) {
       assetContent.current?.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.focus();
       return true;
@@ -916,7 +935,15 @@ export function AssetLibrary({
     const asset = current.project.assets.find(
       (candidate) => candidate.id === assetId,
     );
-    if (!asset) return { status: 'stopped', applied: false };
+    if (!asset || editorProjectStore.isAssetDeletePending(assetId)) return { status: 'stopped', applied: false };
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    if (metadataRefreshes.current.get(assetId)?.instanceId === instanceId) {
+      return { status: 'stopped', applied: false };
+    }
+    const request = { instanceId };
+    metadataRefreshes.current.set(assetId, request);
+    const isCurrent = () => editorProjectStore.getProjectInstanceId() === instanceId &&
+      metadataRefreshes.current.get(assetId) === request;
     setBusy(true);
     setMetadataErrors((existing) => {
       if (!(assetId in existing)) return existing;
@@ -938,12 +965,7 @@ export function AssetLibrary({
           assetId,
           requestId: crypto.randomUUID(),
         });
-      const latest = editorProjectStore.getSnapshot();
-      if (
-        !latest ||
-        latest.projectRoot !== current.projectRoot ||
-        latest.project.id !== current.project.id
-      ) {
+      if (!isCurrent()) {
         return { status: 'stopped', applied: false };
       }
       if (!response.ok && asset.kind === 'image') {
@@ -982,19 +1004,23 @@ export function AssetLibrary({
           return { ...existing, [assetId]: outcome.status };
         });
       }
-      setStatus(
-        ready
-          ? asset.kind === 'audio'
-            ? '配音已准备好。'
-            : '缩略图已重新生成。'
-          : outcome.status,
-      );
+      if (ready && asset.kind === 'image') {
+        const refreshed = editorProjectStore.getSnapshot()?.project.assets.find(candidate => candidate.id === assetId);
+        if (!refreshed) return { status: 'stopped', applied: false };
+        const thumbnail = await requestVisibleThumbnail.current(assetId, refreshed.sha256, true);
+        if (!isCurrent()) return { status: 'stopped', applied: false };
+        setStatus(thumbnail?.status === 'ready' ? '' : thumbnail?.status === 'missing'
+          ? thumbnail.message ?? '无法读取重建后的缩略图。' : '');
+      } else {
+        setStatus(ready ? '配音已准备好。' : outcome.status);
+      }
       return {
         status: ready ? 'ready' : 'error',
         applied: outcome.applied,
         ...(ready ? {} : { message: outcome.status }),
       };
     } catch (error) {
+      if (!isCurrent()) return { status: 'stopped', applied: false };
       const message =
         error instanceof Error
           ? error.message
@@ -1010,7 +1036,13 @@ export function AssetLibrary({
       setStatus(message);
       return { status: 'error', applied: false, message };
     } finally {
-      setBusy(false);
+      if (metadataRefreshes.current.get(assetId) === request) {
+        metadataRefreshes.current.delete(assetId);
+        if (editorProjectStore.getProjectInstanceId() === instanceId &&
+          !Array.from(metadataRefreshes.current.values()).some(operation => operation.instanceId === instanceId)) {
+          setBusy(false);
+        }
+      }
     }
   }, []);
 
@@ -1029,7 +1061,7 @@ export function AssetLibrary({
     const asset = current?.project.assets.find(
       (candidate) => candidate.id === targetId,
     );
-    if (busy || pendingDelete.current || !current || !asset || instance !== projectInstanceId) return;
+    if (busy || editorProjectStore.getPendingAssetDeleteId() !== null || !current || !asset || instance !== projectInstanceId) return;
     const knownReferences = scanAssetReferences(current.project, asset.id);
     if (
       !window.confirm(
@@ -1043,11 +1075,10 @@ export function AssetLibrary({
       setStatus('素材状态已变更，请重新确认删除。');
       return;
     }
-    const request = { assetId: asset.id, instanceId: instance };
-    pendingDelete.current = request;
-    setBusy(true);
-    setStatus('正在检查引用并执行一致性删除…');
+    let release: (() => void) | undefined;
     try {
+      release = editorProjectStore.beginAssetDelete(asset.id);
+      setStatus('正在检查引用并执行一致性删除…');
       const response = await window.pandaStage.assets.delete({
         projectRoot: current.projectRoot,
         project: current.project,
@@ -1073,10 +1104,7 @@ export function AssetLibrary({
         error instanceof Error ? error.message : '素材删除失败。',
       );
     } finally {
-      if (pendingDelete.current === request) {
-        pendingDelete.current = null;
-        setBusy(false);
-      }
+      release?.();
     }
   };
 
@@ -1206,10 +1234,7 @@ export function AssetLibrary({
   useEffect(() => {
     if (detailsProjectIdentity.current !== projectIdentity) {
       detailsProjectIdentity.current = projectIdentity;
-      if (pendingDelete.current && pendingDelete.current.instanceId !== projectInstanceId) {
-        pendingDelete.current = null;
-        setBusy(false);
-      }
+      setBusy(false);
       setCategory(hideHeading ? 'all' : 'background');
       setSearchQuery('');
       setUsageFilter('all');
@@ -1569,6 +1594,8 @@ export function AssetLibrary({
                   if (findCurrentItem(item.id)) browserSelection.select(item.id, mode);
                 } : undefined}
                 onItemActivate={compactImport ? activateItem : undefined}
+                sharedImageIds={sharedImageIds}
+                canDragAsset={assetId => !editorProjectStore.isAssetDeletePending(assetId)}
                 onItemDragStart={compactImport ? (item, dataTransfer) => {
                   if (!findCurrentItem(item.id)) return false;
                   const current = editorProjectStore.getSnapshot();
@@ -1606,18 +1633,10 @@ export function AssetLibrary({
                   void refreshAssetMetadata(assetId)
                 }
                 onSelect={selectAsset}
-                onThumbnailError={(assetId) => {
-                  setThumbnails((current) =>
-                    current[assetId]?.status === 'missing'
-                      ? current
-                      : {
-                          ...current,
-                          [assetId]: {
-                            status: 'missing',
-                            reason: 'error',
-                          },
-                        },
-                  );
+                onThumbnailError={(assetId, attempted) => {
+                  setThumbnails(current => current[assetId] === attempted
+                    ? { ...current, [assetId]: thumbnailStateAfterDecodeError(attempted) }
+                    : current);
                 }}
                 emptyMessage={
                   isSearchActive
@@ -1720,8 +1739,8 @@ export function AssetLibrary({
             <AssetDetails
               key={`${projectIdentity}:${selectedAsset?.id ?? 'empty'}`}
               asset={selectedAsset}
-              busy={busy}
-              metadataEditingDisabled={pendingDelete.current?.assetId === selectedAsset?.id && selectedAsset !== null}
+              busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
+              metadataEditingDisabled={selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id)}
               onCancelEdit={() => closeSelectedDetails(true, true)}
               onDelete={() => void deleteSelected()}
               metadataError={
@@ -1811,8 +1830,8 @@ export function AssetLibrary({
               <AssetDetails
                 key={selectedAsset.id}
                 asset={selectedAsset}
-                busy={busy}
-                metadataEditingDisabled={pendingDelete.current?.assetId === selectedAsset.id}
+                busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
+                metadataEditingDisabled={editorProjectStore.isAssetDeletePending(selectedAsset.id)}
                 onCancelEdit={() => closeSelectedDetails(true, true)}
                 onDelete={() => void deleteSelected()}
                 metadataError={metadataErrors[selectedAsset.id]}

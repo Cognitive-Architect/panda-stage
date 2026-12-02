@@ -121,6 +121,7 @@ export class EditorProjectStore {
   private nextProjectInstanceId = 0;
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
+  private assetDeletion: { assetId: string } | null = null;
   private readonly listeners = new Set<Listener>();
 
   constructor(readonly history = new HistoryStore()) {}
@@ -161,6 +162,7 @@ export class EditorProjectStore {
     this.assertNoProjectOperation();
     this.history.clear();
     const project = ProjectSchema.parse(rawProject);
+    this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
     this.savedProjectJson = JSON.stringify(project);
     this.snapshot = {
@@ -202,6 +204,7 @@ export class EditorProjectStore {
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
+    this.assertAssetDeleteCompatible(current.project, project);
     this.history.clear();
     this.snapshot = {
       ...current,
@@ -220,6 +223,33 @@ export class EditorProjectStore {
   redo(): boolean {
     this.assertNoProjectOperation();
     return this.history.redo();
+  }
+
+  beginAssetDelete(assetId: string): () => void {
+    this.assertNoProjectOperation();
+    if (!this.requireSnapshot().project.assets.some(asset => asset.id === assetId)) {
+      throw new Error('找不到要删除的素材。');
+    }
+    if (this.getPendingAssetDeleteId() !== null) {
+      throw new Error('正在删除素材，请等待当前删除完成。');
+    }
+    const operation = { assetId };
+    this.assetDeletion = operation;
+    return () => {
+      if (this.assetDeletion === operation) this.assetDeletion = null;
+    };
+  }
+
+  getPendingAssetDeleteId(): string | null {
+    return this.assetDeletion?.assetId ?? null;
+  }
+
+  isAssetDeletePending(assetId: string): boolean {
+    return this.getPendingAssetDeleteId() === assetId;
+  }
+
+  assertAssetNotDeleting(assetId: string): void {
+    if (this.isAssetDeletePending(assetId)) throw new Error('正在删除此素材，请等待删除完成。');
   }
 
   acquireProjectOperationLease(input: {
@@ -436,8 +466,8 @@ export class EditorProjectStore {
         `Asset delete base revision ${baseRevision} is ahead of current editor revision ${current.revision}.`,
       );
     }
-    this.history.clear();
     if (current.revision === baseRevision) {
+      this.history.clear();
       this.savedProjectJson = JSON.stringify(savedProject);
       this.snapshot = {
         ...current,
@@ -462,6 +492,7 @@ export class EditorProjectStore {
         (asset) => asset.id !== deletedAssetId,
       ),
     });
+    this.history.clear();
     this.snapshot = {
       ...current,
       project,
@@ -516,6 +547,7 @@ export class EditorProjectStore {
     this.cachedSavedProjectJson = null;
     this.cachedSavedProject = null;
     this.snapshot = null;
+    this.assetDeletion = null;
     this.activeProjectInstanceId = null;
     this.emit();
   }
@@ -539,9 +571,22 @@ export class EditorProjectStore {
     }
   }
 
+  private assertAssetDeleteCompatible(current: Project, next: Project): void {
+    const assetId = this.getPendingAssetDeleteId();
+    if (assetId === null) return;
+    const before = current.assets.find((asset) => asset.id === assetId);
+    const after = next.assets.find((asset) => asset.id === assetId);
+    // Rollback or undo may restore a reference while a delete receipt is in flight.
+    if (JSON.stringify(before) !== JSON.stringify(after) ||
+      scanAssetReferences(next, assetId).length > scanAssetReferences(current, assetId).length) {
+      this.assertAssetNotDeleting(assetId);
+    }
+  }
+
   private applyHistoryProject(project: Project): void {
     const current = this.requireSnapshot();
     this.assertSameProject(current.project, project);
+    this.assertAssetDeleteCompatible(current.project, project);
     this.snapshot = {
       ...current,
       project,
