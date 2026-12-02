@@ -176,7 +176,7 @@ export function AssetDetails({
   const previewCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const wasPreviewOpenRef = useRef(false);
   const previewProjectRoot = mediaPreview?.projectRoot;
-  const previewEnabled = mediaPreview?.enabled ?? true;
+  const previewEnabled = mediaPreview ? mediaPreview.enabled && Boolean(asset?.sha256) : true;
   const requestImagePreview = asset?.kind === 'image' && mediaPreview?.requested === true && previewEnabled;
   const imagePreviewOpen = previewOpen && previewEnabled;
   const imageAssetId = asset?.kind === 'image' ? asset.id : undefined;
@@ -469,6 +469,8 @@ export function AssetDetails({
             enabled={mediaPreview.enabled} startRequested={mediaPreview.requested} />}
           {asset.kind === 'image' && mediaPreview && thumbnail?.status !== 'ready' && previewEnabled &&
             <button type="button" onClick={showPreview} ref={previewTriggerRef}>查看原图</button>}
+          {asset.kind === 'image' && mediaPreview && thumbnail?.status === 'missing' && thumbnail.reason !== 'source' && onRefreshMetadata &&
+            <button type="button" disabled={busy} onClick={onRefreshMetadata}>重建缩略图</button>}
           {references.length > 0 ? (
             <details
               className="asset-details-disclosure"

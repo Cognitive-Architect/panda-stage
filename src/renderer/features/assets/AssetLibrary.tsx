@@ -331,7 +331,7 @@ export function AssetLibrary({
     [entryCategory, snapshot],
   );
   const thumbnailInputs = useMemo(() => JSON.stringify(Array.from(new Map(
-    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256] as const] : []),
+    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256 ?? null] as const] : []),
   )).sort(([left], [right]) => left.localeCompare(right))), [entries]);
   const thumbnailProjectRoot = snapshot?.projectRoot;
   const items = useMemo(
@@ -691,13 +691,13 @@ export function AssetLibrary({
 
   useEffect(() => {
     let active = true;
-    const imageEntries = new Map(JSON.parse(thumbnailInputs) as [string, string][]);
+    const imageEntries = new Map(JSON.parse(thumbnailInputs) as [string, string | null][]);
     setThumbnails({});
     if (!thumbnailProjectRoot) return;
     const requested = new Set<string>();
     const requestThumbnail = (assetId: string) => {
-      const sha256 = imageEntries.get(assetId);
-      if (!sha256 || requested.has(assetId)) return;
+      if (!imageEntries.has(assetId) || requested.has(assetId)) return;
+      const sha256 = imageEntries.get(assetId) ?? undefined;
       requested.add(assetId);
       void window.pandaStage.assets
         .readThumbnail({
@@ -831,8 +831,10 @@ export function AssetLibrary({
           return true;
         } });
     } else if (item.entry.asset.kind !== 'video') {
+      const asset = item.entry.asset;
       commands.push({ id: 'preview-media', label: item.entry.asset.kind === 'audio' ? '试听' : '查看原图',
-        reason: mediaPreviewAvailable && pendingDelete.current?.assetId !== item.entry.asset.id ? undefined : '暂时无法预览此素材',
+        reason: !asset.sha256 ? '缺少文件校验信息，请先在素材详情中恢复' :
+          mediaPreviewAvailable && pendingDelete.current?.assetId !== asset.id ? undefined : '暂时无法预览此素材',
         run: () => {
           const current = findCurrentItem(item.id);
           return current?.kind === 'asset' && mediaPreviewAvailable ? selectAsset(current.entry.asset.id, current.id, true) : false;
