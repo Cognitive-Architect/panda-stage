@@ -43,6 +43,14 @@ import {
   validateShotSessionCommit,
 } from './shotObjectEditing';
 import {
+  resolveShotReorderPlan,
+  sameShotOrder,
+  validateShotReorderCommit,
+  type ShotDragPreview,
+  type ShotDragSession,
+  type ShotDropEdge,
+} from './shotReorder';
+import {
   ShotTemplateDialog,
   type ShotTemplateDialogMode,
 } from './ShotTemplateDialog';
@@ -131,9 +139,14 @@ export function ShotManager({
     useState<ShotInlineCreateSession | null>(null);
   const [templateImportSession, setTemplateImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
+  const dragSessionRef = useRef<ShotDragSession | null>(null);
+  const [dragPreview, setDragPreview] = useState<ShotDragPreview | null>(null);
   const lastInlineCreateRequestRef = useRef(inlineCreateRequestToken);
   const lastTemplateCreateRequestRef = useRef(templateCreateRequestToken);
   const project = snapshot?.project ?? null;
+  const shotOrderSignature = (project?.shots ?? [])
+    .map((shot) => shot.id)
+    .join('\u0000');
   const compactList = presentation === 'landscape' || presentation === 'docked';
   const objectMenu = presentation === 'docked';
   const effectiveSelectedId =
@@ -202,6 +215,53 @@ export function ShotManager({
       );
     }
   }, [view, active, panelVisible]);
+
+  const clearDragSession = (): void => {
+    dragSessionRef.current = null;
+    setDragPreview((current) => (current === null ? current : null));
+  };
+
+  // Drag previews are strictly ephemeral: invalidate on host lifecycle changes,
+  // playback start, project switch/reopen, or any Shot order mutation.
+  useEffect(() => {
+    const session = dragSessionRef.current;
+    if (!session) return;
+    const currentOrder = (project?.shots ?? []).map((shot) => shot.id);
+    if (
+      !objectMenu ||
+      view !== 'list' ||
+      !active ||
+      !panelVisible ||
+      playbackActive ||
+      projectInstanceId === null ||
+      session.projectInstanceId !== projectInstanceId ||
+      !sameShotOrder(session.initialShotOrder, currentOrder)
+    ) {
+      clearDragSession();
+    }
+  }, [
+    objectMenu,
+    view,
+    active,
+    panelVisible,
+    playbackActive,
+    projectInstanceId,
+    shotOrderSignature,
+    project,
+  ]);
+
+  const dragActive = dragPreview !== null;
+  useEffect(() => {
+    if (!dragActive) return undefined;
+    const handleEscape = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearDragSession();
+    };
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [dragActive]);
   useEffect(() => {
     if (inlineCreateRequestToken === lastInlineCreateRequestRef.current) {
       return;
@@ -579,6 +639,119 @@ export function ShotManager({
     if (shotId) focusShotRow(shotId);
   };
 
+  const handleDragStartShot = (shotId: string): boolean => {
+    if (!objectMenu || view !== 'list' || !active || !panelVisible || playbackActive) {
+      clearDragSession();
+      return false;
+    }
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    if (
+      !liveSnapshot ||
+      liveInstanceId === null ||
+      !liveSnapshot.project.shots.some((shot) => shot.id === shotId)
+    ) {
+      clearDragSession();
+      return false;
+    }
+    dragSessionRef.current = {
+      sourceId: shotId,
+      projectInstanceId: liveInstanceId,
+      initialShotOrder: liveSnapshot.project.shots.map((shot) => shot.id),
+    };
+    setDragPreview({ sourceId: shotId, targetId: null, edge: null });
+    return true;
+  };
+
+  const handleDragOverShot = (
+    targetId: string,
+    edge: ShotDropEdge,
+  ): boolean => {
+    const session = dragSessionRef.current;
+    if (
+      !session ||
+      !objectMenu ||
+      view !== 'list' ||
+      !active ||
+      !panelVisible ||
+      playbackActive
+    ) {
+      clearDragSession();
+      return false;
+    }
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    if (
+      !liveSnapshot ||
+      liveInstanceId === null ||
+      liveInstanceId !== session.projectInstanceId ||
+      !sameShotOrder(
+        session.initialShotOrder,
+        liveSnapshot.project.shots.map((shot) => shot.id),
+      )
+    ) {
+      clearDragSession();
+      return false;
+    }
+    const plan = resolveShotReorderPlan(
+      liveSnapshot.project.shots,
+      session.sourceId,
+      targetId,
+      edge,
+    );
+    if (!plan) {
+      clearDragSession();
+      return false;
+    }
+    const nextTargetId = plan.isNoOp ? null : targetId;
+    const nextEdge = plan.isNoOp ? null : edge;
+    setDragPreview((current) => {
+      if (
+        current &&
+        current.sourceId === session.sourceId &&
+        current.targetId === nextTargetId &&
+        current.edge === nextEdge
+      ) {
+        return current;
+      }
+      return {
+        sourceId: session.sourceId,
+        targetId: nextTargetId,
+        edge: nextEdge,
+      };
+    });
+    return true;
+  };
+
+  const handleDragLeaveList = (): void => {
+    setDragPreview((current) =>
+      current && (current.targetId !== null || current.edge !== null)
+        ? { ...current, targetId: null, edge: null }
+        : current,
+    );
+  };
+
+  const handleDropShotEdge = (
+    targetId: string,
+    edge: ShotDropEdge,
+    transferredSourceId: string,
+  ): void => {
+    const session = dragSessionRef.current;
+    clearDragSession();
+    if (!objectMenu || view !== 'list' || !active || !panelVisible || playbackActive) {
+      return;
+    }
+    const plan = validateShotReorderCommit(
+      editorProjectStore,
+      session,
+      targetId,
+      edge,
+      transferredSourceId,
+    );
+    if (!plan) return;
+    mutate(() => shotStore.move(plan.sourceId, plan.destinationIndex));
+  };
+
   const handleRowKeyDown = (
     event: KeyboardEvent<HTMLElement>,
     shot: Shot,
@@ -846,6 +1019,13 @@ export function ShotManager({
               );
             }}
             onCreate={createShot}
+            dragDisabled={objectMenu ? !snapshot || playbackActive : false}
+            dragPreview={objectMenu ? dragPreview : null}
+            onDragEndShot={objectMenu ? clearDragSession : undefined}
+            onDragLeaveList={objectMenu ? handleDragLeaveList : undefined}
+            onDragOverShot={objectMenu ? handleDragOverShot : undefined}
+            onDragStartShot={objectMenu ? handleDragStartShot : undefined}
+            onDropShotEdge={objectMenu ? handleDropShotEdge : undefined}
             onInlineEditDraftChange={(shotId, patch) => {
               setObjectEdit((current) =>
                 current && current.shotId === shotId

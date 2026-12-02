@@ -6,6 +6,7 @@ import type {
   ShotObjectCommand,
   ShotObjectEditorKind,
 } from './shotObjectCommands';
+import type { ShotDragPreview, ShotDropEdge } from './shotReorder';
 
 export function nextAvailableShotName(
   shots: readonly Pick<Shot, 'name'>[],
@@ -38,6 +39,18 @@ export interface ShotListProps {
   inlineCreateSlot?: ReactNode;
   /** Docked list: active inline row edit state, owned by ShotManager. */
   inlineEdit?: (ShotInlineEditDraft & { readonly shotId: string }) | null;
+  /** Docked list: local drag preview and lifecycle callbacks owned by ShotManager. */
+  dragDisabled?: boolean;
+  dragPreview?: ShotDragPreview | null;
+  onDragStartShot?: (shotId: string) => boolean;
+  onDragOverShot?: (targetId: string, edge: ShotDropEdge) => boolean;
+  onDragLeaveList?: () => void;
+  onDropShotEdge?: (
+    targetId: string,
+    edge: ShotDropEdge,
+    transferredSourceId: string,
+  ) => void;
+  onDragEndShot?: () => void;
   onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
   onInlineEditDraftChange?: (
     shotId: string,
@@ -70,6 +83,13 @@ export function ShotList({
   objectCommandsFor,
   inlineCreateSlot,
   inlineEdit = null,
+  dragDisabled = false,
+  dragPreview = null,
+  onDragStartShot,
+  onDragOverShot,
+  onDragLeaveList,
+  onDropShotEdge,
+  onDragEndShot,
   onStartInlineEdit,
   onInlineEditDraftChange,
   onCommitInlineRename,
@@ -103,19 +123,38 @@ export function ShotList({
           <p>先新建一个吧。</p>
         </div>
       ) : (
-        <ol>
+        <ol
+          onDragLeave={(event) => {
+            if (!onDragLeaveList) return;
+            const related = event.relatedTarget as Node | null;
+            if (!related || !event.currentTarget.contains(related)) {
+              onDragLeaveList();
+            }
+          }}
+        >
           {shots.map((shot, index) => (
             <ShotListItem
               disabled={disabled}
+              dragDisabled={dragDisabled}
+              dropEdge={
+                dragPreview && dragPreview.targetId === shot.id
+                  ? dragPreview.edge
+                  : null
+              }
               index={index}
               inlineEditDraft={
                 inlineEdit?.shotId === shot.id ? inlineEdit : null
               }
+              isDragging={dragPreview?.sourceId === shot.id}
               key={shot.id}
               onCancelInlineEdit={onCancelInlineEdit}
               onCommitInlineDuration={onCommitInlineDuration}
               onCommitInlineRename={onCommitInlineRename}
+              onDragEndShot={onDragEndShot}
+              onDragOverShot={onDragOverShot}
+              onDragStartShot={onDragStartShot}
               onDropShot={onMove}
+              onDropShotEdge={onDropShotEdge}
               onInlineEditDraftChange={onInlineEditDraftChange}
               onRowKeyDown={onRowKeyDown}
               onSelect={onSelect}

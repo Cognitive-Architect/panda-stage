@@ -672,11 +672,40 @@ async function run() {
     '#1559 P3-02: restoring panel does not unexpectedly steal focus to the edit input');
   assert.deepEqual(await contextState(), beforeForeign, 'panel hide/reopen preserves A full context & Project');
 
-  // #1559 P3-02: real playback start/stop preserves B draft and blocks accidental mutation.
+  // #1559/#1560: real playback entering 'playing' preserves B draft, blocks draft commit,
+  // clears any active drag preview, and rejects starting/dropping a drag while playing.
+  await js((sourceId, targetId) => {
+    const transfer = new DataTransfer();
+    const from = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"]`);
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    const r = target.getBoundingClientRect();
+    from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: r.top + r.height * 0.25 }));
+  }, emptyId, firstId);
+  await wait(id => Boolean(document.querySelector(`.shot-list-item[data-shot-id="${id}"][data-shot-drop-edge="before"]`)), 'drag preview active before playback', firstId);
   await click(test('quick-action-play'));
-  await delay(150);
+  await wait(() => document.querySelector('[data-testid="quick-action-play"]')?.dataset.playbackStatus === 'playing', 'playback actually entered playing');
+  assert.equal(await js(() => document.querySelector('[data-shot-drop-edge]')), null,
+    '#1560: entering playing immediately clears active drag insertion preview');
+  assert.equal(await js(() => document.querySelector('[data-shot-dragging="true"]')), null,
+    '#1560: entering playing immediately clears active dragging state');
+  // Attempting to commit the open S03 draft or start a new drag while playing must not mutate Project.
+  await click(test('shot-inline-rename-apply'));
+  await delay(80);
+  await js((sourceId, targetId) => {
+    const transfer = new DataTransfer();
+    const from = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"]`);
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    const r = target.getBoundingClientRect();
+    from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: r.top + r.height * 0.25 }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: r.top + r.height * 0.25 }));
+    from.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
+  }, emptyId, firstId);
+  await delay(80);
   assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
-    '#1559 P3-02: B inline rename draft remains intact during playback');
+    '#1559/#1560: B inline rename draft remains intact during actual playing');
+  assert.equal((await state()).revision, beforeForeign.revision, '#1560: draft apply & drag attempt during playing do not mutate Project');
   await click(test('quick-action-play'));
   await wait(() => document.querySelector('[data-testid="quick-action-play"]')?.dataset.playbackStatus === 'idle', 'playback stopped');
   assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
@@ -1013,17 +1042,259 @@ async function run() {
   assert(!saved.shots.some(shot => shot.id === readyId));
   assert.equal((await state()).selected, emptyId, 'deleting a non-current Shot keeps the editing Shot');
 
-  // Keep the existing drop-to-index algorithm: only verify current event wiring.
-  const fromId = saved.shots.at(-1).id;
-  await js((fromId, targetId) => {
-    const transfer = new DataTransfer(); transfer.setData('application/x-panda-stage-shot', fromId);
-    const from = document.querySelector(`.shot-list-item[data-shot-id="${fromId}"]`);
+  // S04 / #1560: production insertion-style drag-and-drop reorder verification.
+  const shotIdsOrder = () => js(() => [...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId));
+  const shotOrderBadges = () => js(() => [...document.querySelectorAll('.shot-list-item .shot-list-item-order')].map(el => el.textContent.trim()));
+  const startDragOver = async (sourceId, targetId, edge) => {
+    await js((sourceId, targetId, edge) => {
+      const transfer = new DataTransfer();
+      window.__shotDragTransfer = transfer;
+      const from = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"]`);
+      const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+      const r = target.getBoundingClientRect();
+      const clientY = edge === 'before' ? r.top + r.height * 0.25 : r.top + r.height * 0.75;
+      from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+      target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY }));
+    }, sourceId, targetId, edge);
+    await delay(50);
+    return js((sourceId, targetId, edge) => {
+      const from = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"]`);
+      const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+      return {
+        sourceDragging: from?.dataset.shotDragging ?? null,
+        targetEdge: target?.dataset.shotDropEdge ?? null,
+        pseudoHeight: target
+          ? (edge === 'before'
+              ? getComputedStyle(target, '::before').height
+              : getComputedStyle(target, '::after').height)
+          : null,
+      };
+    }, sourceId, targetId, edge);
+  };
+  const finishDragDrop = (sourceId, targetId, edge, doDrop = true) => js((sourceId, targetId, edge, doDrop) => {
+    const transfer = window.__shotDragTransfer ?? new DataTransfer();
+    const from = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"]`);
     const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
-    from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
-    target.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }));
-    from.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
-  }, fromId, firstId);
-  saved = await save(); assert.equal(saved.shots[0].id, fromId);
+    if (doDrop && target) {
+      const r = target.getBoundingClientRect();
+      const clientY = edge === 'before' ? r.top + r.height * 0.25 : r.top + r.height * 0.75;
+      target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY }));
+    }
+    if (from) {
+      from.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
+    }
+    delete window.__shotDragTransfer;
+  }, sourceId, targetId, edge, doDrop);
+
+  const initialOrder = await shotIdsOrder();
+  assert(initialOrder.length >= 4, 'S04 reorder requires at least 4 shots: ' + JSON.stringify(initialOrder));
+  const [s0, s1, s2, ...restShots] = initialOrder;
+  const sLast = initialOrder.at(-1);
+  assert.equal((await state()).selected, emptyId, 'current shot before S04 reorder is emptyId');
+
+  // Open an S03 inline create draft on top of list to prove valid drafts survive reordering.
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'open create draft during S04 reorder');
+  await input('[data-testid="shot-inline-create-name"]', 'Draft kept across reorder');
+  const beforeReorder = await state();
+  const geometryBeforeDrag = await geometry();
+
+  // 1) Insertion line visibility & zero geometry shift on valid hover, cleared on dragleave & dragend.
+  const hoverBefore = await startDragOver(sLast, s0, 'before');
+  assert.equal(hoverBefore.sourceDragging, 'true', 'dragged row receives dragging state');
+  assert.equal(hoverBefore.targetEdge, 'before', 'upper half of target row shows before insertion line');
+  assert.equal(hoverBefore.pseudoHeight, '2px', 'before insertion line renders 2px overlay bar');
+  assert.deepEqual(await geometry(), geometryBeforeDrag, 'insertion line never shifts row geometry');
+  // Move across midpoint to lower half -> updates immediately to 'after'.
+  await js((targetId) => {
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    const r = target.getBoundingClientRect();
+    target.dispatchEvent(new DragEvent('dragover', {
+      bubbles: true, cancelable: true, dataTransfer: window.__shotDragTransfer, clientY: r.top + r.height * 0.75,
+    }));
+  }, s0);
+  await delay(50);
+  const hoverAfter = await js((targetId) => {
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    return {
+      targetEdge: target.dataset.shotDropEdge ?? null,
+      pseudoHeight: getComputedStyle(target, '::after').height,
+    };
+  }, s0);
+  assert.equal(hoverAfter.targetEdge, 'after', 'lower half of target row shows after insertion line');
+  assert.equal(hoverAfter.pseudoHeight, '2px', 'after insertion line renders 2px overlay bar');
+  assert.deepEqual(await geometry(), geometryBeforeDrag, 'after insertion line never shifts row geometry');
+  // dragleave outside <ol> clears insertion line; dragend without drop is a no-op.
+  await js(() => {
+    const list = document.querySelector('.shot-list ol');
+    list.dispatchEvent(new DragEvent('dragleave', { bubbles: true, relatedTarget: document.body }));
+  });
+  await delay(60);
+  assert.equal(await js(() => document.querySelector('[data-shot-drop-edge]')), null, 'dragleave outside list clears insertion line');
+  await finishDragDrop(sLast, s0, 'before', false);
+  await delay(60);
+  assert.deepEqual(await state(), beforeReorder, 'dragend without drop never mutates Project/History');
+
+  // 2) Escape cancellation during drag clears preview and blocks subsequent drop.
+  await startDragOver(sLast, s0, 'before');
+  await key('Escape');
+  assert.equal(await js(() => document.querySelector('[data-shot-drop-edge]')), null, 'Escape clears insertion line');
+  assert.equal(await js(() => document.querySelector('[data-shot-dragging="true"]')), null, 'Escape clears dragging state');
+  await finishDragDrop(sLast, s0, 'before', true);
+  await delay(60);
+  assert.deepEqual(await state(), beforeReorder, 'drop after Escape cancel is rejected as no-op');
+
+  // 3) Same-row & adjacent net-zero drops show no insertion line and never write.
+  const selfHover = await startDragOver(s0, s0, 'before');
+  assert.equal(selfHover.targetEdge, null, 'same-row hover shows no insertion line');
+  await finishDragDrop(s0, s0, 'before', true);
+  assert.deepEqual(await state(), beforeReorder, 'same-row drop is net-zero');
+
+  const adjDownNoOp = await startDragOver(s0, s1, 'before');
+  assert.equal(adjDownNoOp.targetEdge, null, 'adjacent down-before net-zero shows no insertion line');
+  await finishDragDrop(s0, s1, 'before', true);
+  assert.deepEqual(await state(), beforeReorder, 'adjacent down-before drop is net-zero');
+
+  const adjUpNoOp = await startDragOver(s1, s0, 'after');
+  assert.equal(adjUpNoOp.targetEdge, null, 'adjacent up-after net-zero shows no insertion line');
+  await finishDragDrop(s1, s0, 'after', true);
+  assert.deepEqual(await state(), beforeReorder, 'adjacent up-after drop is net-zero');
+
+  // 4) External drop (no internal dragstart) & drag from disallowed editing control are ignored.
+  await js((sourceId, targetId) => {
+    const transfer = new DataTransfer();
+    transfer.setData('text/plain', 'external-payload');
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    const r = target.getBoundingClientRect();
+    target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: r.top + r.height * 0.25 }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer, clientY: r.top + r.height * 0.25 }));
+    // Drag started on duration button must be prevented.
+    const durationBtn = document.querySelector(`.shot-list-item[data-shot-id="${sourceId}"] [data-testid="shot-inline-duration-trigger"]`);
+    const dragEvt = new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: new DataTransfer() });
+    durationBtn.dispatchEvent(dragEvt);
+    if (!dragEvt.defaultPrevented) throw new Error('dragstart from duration button was not prevented');
+  }, sLast, s0);
+  await delay(60);
+  assert.deepEqual(await state(), beforeReorder, 'external drop and disallowed control drag are inert');
+
+  // 5) Move last -> before first (upward to start): single formal move, single History, order badges updated, S03 draft & selection preserved.
+  await startDragOver(sLast, s0, 'before');
+  await finishDragDrop(sLast, s0, 'before', true);
+  await wait(id => document.querySelector('.shot-list-item')?.dataset.shotId === id, 'last shot moved to first', sLast);
+  const afterUpToStart = await state();
+  assert.equal(afterUpToStart.revision, beforeReorder.revision + 1, 'valid reorder bumps revision once');
+  assert.equal(afterUpToStart.undo, beforeReorder.undo + 1, 'valid reorder creates one History entry');
+  assert.equal(afterUpToStart.selected, emptyId, 'reordering never changes current selected Shot');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]')?.value), 'Draft kept across reorder',
+    'reordering preserves open S03 inline create draft');
+  assert.deepEqual(await shotOrderBadges(), initialOrder.map((_, idx) => String(idx + 1).padStart(2, '0')),
+    'order badges reflect new formal order');
+
+  // 6) Move first (sLast) -> after s2 (downward): verify exact order, Undo/Redo, and save persistence.
+  await startDragOver(sLast, s2, 'after');
+  await finishDragDrop(sLast, s2, 'after', true);
+  const expectedAfterDown = [s0, s1, s2, sLast, ...restShots.filter(id => id !== sLast)];
+  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+    'downward after reorder settled', JSON.stringify(expectedAfterDown));
+  assert.equal((await state()).undo, beforeReorder.undo + 2, 'downward reorder adds one History entry');
+
+  // Order invalidation mid-drag (Undo changes shot order while dragging -> stale drop rejected).
+  await startDragOver(s0, s2, 'after');
+  await click('[aria-label="撤销"]');
+  const expectedAfterUndo1 = [sLast, s0, s1, s2, ...restShots.filter(id => id !== sLast)];
+  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+    'Undo restored previous shot order', JSON.stringify(expectedAfterUndo1));
+  assert.equal(await js(() => document.querySelector('[data-shot-drop-edge]')), null,
+    'order mutation mid-drag clears insertion preview');
+  const stateAfterUndo1 = await state();
+  await finishDragDrop(s0, s2, 'after', true);
+  await delay(60);
+  assert.deepEqual(await state(), stateAfterUndo1, 'stale drop after mid-drag order change is rejected');
+  // Redo reapplies exact downward order, then Undo back to [sLast, ...] so sLast is at index 0 for subsequent S02 delete test.
+  await click('[aria-label="重做"]');
+  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+    'Redo reapplied downward shot order', JSON.stringify(expectedAfterDown));
+  await click('[aria-label="撤销"]');
+  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+    'Undo back to sLast at index 0', JSON.stringify(expectedAfterUndo1));
+
+  // Cancel the temporary create draft before saving & testing long-list scroll.
+  await click(test('shot-inline-create-cancel'));
+  saved = await save();
+  assert.equal(saved.shots[0].id, sLast, 'saved project.json persists reordered first shot');
+
+  // 7) Long-list scroll verification in real Electron: duplicate until the shot list's
+  // real scroll container overflows, scroll to bottom, drag last item before a visible
+  // upper item, verify order, then Undo all temp shots cleanly.
+  const findShotScroller = () => js(() => {
+    let el = document.querySelector('.shot-list');
+    while (el && el !== document.body) {
+      const style = getComputedStyle(el);
+      if (
+        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+        el.scrollHeight > el.clientHeight + 80
+      ) {
+        return {
+          className: el.className,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+        };
+      }
+      el = el.parentElement;
+    }
+    return null;
+  });
+  let longListAdded = 0;
+  while (longListAdded < 14) {
+    if (await findShotScroller()) break;
+    await command(sLast, 'duplicate');
+    longListAdded += 1;
+  }
+  const longScrollMetrics = await js(() => {
+    let el = document.querySelector('.shot-list');
+    while (el && el !== document.body) {
+      const style = getComputedStyle(el);
+      if (
+        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+        el.scrollHeight > el.clientHeight + 8
+      ) {
+        el.scrollTop = el.scrollHeight;
+        return {
+          className: el.className,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          scrollTop: el.scrollTop,
+        };
+      }
+      el = el.parentElement;
+    }
+    return null;
+  });
+  assert(longScrollMetrics && longScrollMetrics.scrollHeight > longScrollMetrics.clientHeight && longScrollMetrics.scrollTop > 0,
+    'S04 long-list actually overflows and scrolls: ' + JSON.stringify(longScrollMetrics));
+  const longOrderBefore = await shotIdsOrder();
+  const bottomId = longOrderBefore.at(-1);
+  const targetVisibleId = longOrderBefore.at(-3);
+  await startDragOver(bottomId, targetVisibleId, 'before');
+  await finishDragDrop(bottomId, targetVisibleId, 'before', true);
+  await wait((movedId, targetId) => {
+    const ids = [...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId);
+    return ids.indexOf(movedId) === ids.indexOf(targetId) - 1;
+  }, 'long-list bottom shot reordered before target', bottomId, targetVisibleId);
+  // Undo the long-list reorder + temporary duplicates cleanly.
+  for (let u = 0; u < longListAdded + 1; u += 1) {
+    await click('[aria-label="撤销"]');
+  }
+  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+    'Undo restored pre-long-list order', JSON.stringify(expectedAfterUndo1));
+  // After Undoing all temporary long-list duplicates + reorder, we are back at the saved state.
+  if (await js(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState !== 'saved')) {
+    saved = await save();
+  } else {
+    saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
+  }
+  const fromId = sLast;
+  assert.equal(saved.shots[0].id, fromId);
   await selectRow(fromId);
   await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
   const beforeDelete = await state();
@@ -1137,13 +1408,34 @@ async function run() {
   assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]'))), false,
     '#1559 P3-02: same-path reopen never resurrects stale inline rename draft even with identical shot ID');
 
+  // #1560 evidence boundary: direct close + reopen of the exact same projectRoot (without switching to another project).
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'open create draft before direct close+reopen');
+  await input('[data-testid="shot-inline-create-name"]', 'Direct close stale create');
+  await command(remainingShotId, 'rename');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open rename draft before direct close+reopen');
+  await input('[data-testid="shot-inline-rename-input"]', 'Direct close stale rename');
+  await click(test('workbench-file-menu'));
+  await wait(() => Boolean(document.querySelector('[data-testid="quick-action-close"]')), 'file menu open for direct close');
+  await click(test('quick-action-close'));
+  await wait(() => Boolean(document.querySelector('[data-testid="open-project"]')), 'returned to launcher after direct close');
+  chosenRoot = projectRoot;
+  await click(test('open-project'));
+  await wait(() => Boolean(document.querySelector('[data-testid="workbench-dock"]')), 'directly reopened same projectRoot');
+  await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
+  await wait(id => Boolean(document.querySelector(`.shot-list-item[data-shot-id="${id}"]`)), 'direct same-path reopen shows same shot ID', remainingShotId);
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]'))), false,
+    '#1560: direct close+reopen of same path never resurrects inline create draft');
+  assert.equal(await js(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]'))), false,
+    '#1560: direct close+reopen of same path never resurrects inline rename draft');
+
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
   const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
     audioTargetItems, silentTargetItems, duplicateNameError, durationBoundaryError,
-    beforeForeign, beforeCameraForeign,
+    beforeForeign, beforeCameraForeign, longScrollMetrics,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
-    limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native DnD cursor feel and Owner UAT are not claimed.' };
+    limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native OS DnD cursor feel and Owner UAT are not claimed.' };
   fs.writeFileSync(path.join(runRoot, 'results.json'), JSON.stringify(evidence, null, 2));
   fs.writeFileSync(path.join(runRoot, 'desktop-shots.png'), (await win.webContents.capturePage()).toPNG());
   console.log('PASS #1554/#1555/#1556 desktop/docked shots: ' + path.join(runRoot, 'results.json'));

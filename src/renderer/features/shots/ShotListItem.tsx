@@ -20,9 +20,13 @@ import {
   isImeComposingEvent,
   parseStrictShotDurationMs,
 } from './shotObjectEditing';
+import {
+  isShotDragDisallowedTarget,
+  resolveShotDropEdge,
+  SHOT_DRAG_TYPE,
+  type ShotDropEdge,
+} from './shotReorder';
 import { Check, GripVertical, X } from 'lucide-react';
-
-const SHOT_DRAG_TYPE = 'application/x-panda-stage-shot';
 
 export interface ShotInlineEditDraft {
   readonly kind: ShotObjectEditorKind;
@@ -47,6 +51,18 @@ export interface ShotListItemProps {
   objectCommands?: readonly ShotObjectCommand[];
   /** Docked list: active in-place editor draft for this row, owned by ShotManager. */
   inlineEditDraft?: ShotInlineEditDraft | null;
+  /** Docked list: local drag state & insertion-edge preview owned by ShotManager. */
+  dragDisabled?: boolean;
+  isDragging?: boolean;
+  dropEdge?: ShotDropEdge | null;
+  onDragStartShot?: (shotId: string) => boolean;
+  onDragOverShot?: (targetId: string, edge: ShotDropEdge) => boolean;
+  onDropShotEdge?: (
+    targetId: string,
+    edge: ShotDropEdge,
+    transferredSourceId: string,
+  ) => void;
+  onDragEndShot?: () => void;
   onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
   onInlineEditDraftChange?: (
     shotId: string,
@@ -278,6 +294,13 @@ export function ShotListItem({
   compactDuration = false,
   objectCommands,
   inlineEditDraft = null,
+  dragDisabled = false,
+  isDragging,
+  dropEdge = null,
+  onDragStartShot,
+  onDragOverShot,
+  onDropShotEdge,
+  onDragEndShot,
   onStartInlineEdit,
   onInlineEditDraftChange,
   onCommitInlineRename,
@@ -285,28 +308,78 @@ export function ShotListItem({
   onCancelInlineEdit,
   onRowKeyDown,
 }: ShotListItemProps): React.JSX.Element {
-  const [dragging, setDragging] = useState(false);
+  const [localDragging, setLocalDragging] = useState(false);
   const rowElement = useRef<HTMLLIElement>(null);
   const focusableRowRef = useRef<HTMLDivElement>(null);
 
   const isDocked = Boolean(objectCommands);
   const isEditing = isDocked && inlineEditDraft !== null;
   const inlineError = isEditing ? inlineEditDraft.error : null;
+  const controlledDrag = Boolean(
+    onDragStartShot && onDragOverShot && onDropShotEdge && onDragEndShot,
+  );
+  const dragging = controlledDrag ? Boolean(isDragging) : localDragging;
 
   const startDrag = (event: DragEvent<HTMLLIElement>): void => {
-    if (isEditing) {
+    if (
+      disabled ||
+      dragDisabled ||
+      isEditing ||
+      isShotDragDisallowedTarget(event.target)
+    ) {
       event.preventDefault();
       return;
     }
-    setDragging(true);
+    if (controlledDrag) {
+      if (!onDragStartShot?.(shot.id)) {
+        event.preventDefault();
+        return;
+      }
+    } else {
+      setLocalDragging(true);
+    }
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData(SHOT_DRAG_TYPE, shot.id);
   };
-  const drop = (event: DragEvent<HTMLLIElement>): void => {
+  const dragOver = (event: DragEvent<HTMLLIElement>): void => {
+    if (!controlledDrag) {
+      event.preventDefault();
+      return;
+    }
+    const edge = resolveShotDropEdge(
+      event.clientY,
+      event.currentTarget.getBoundingClientRect(),
+    );
+    if (!onDragOverShot?.(shot.id, edge)) {
+      return;
+    }
     event.preventDefault();
-    setDragging(false);
+    event.dataTransfer.dropEffect = 'move';
+  };
+  const drop = (event: DragEvent<HTMLLIElement>): void => {
+    if (controlledDrag) {
+      const transferredSourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
+      if (transferredSourceId) {
+        event.preventDefault();
+      }
+      const edge = resolveShotDropEdge(
+        event.clientY,
+        event.currentTarget.getBoundingClientRect(),
+      );
+      onDropShotEdge?.(shot.id, edge, transferredSourceId);
+      return;
+    }
+    event.preventDefault();
+    setLocalDragging(false);
     const sourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
     if (sourceId) onDropShot(sourceId, index);
+  };
+  const endDrag = (): void => {
+    if (controlledDrag) {
+      onDragEndShot?.();
+    } else {
+      setLocalDragging(false);
+    }
   };
 
   const durationText = isDocked
@@ -318,13 +391,14 @@ export function ShotListItem({
   const row = (
     <li
       className={`${selected ? 'shot-list-item shot-list-item-selected' : 'shot-list-item'}${dragging ? ' shot-list-item-dragging' : ''}${isEditing ? ' shot-list-item-editing' : ''}`}
+      data-shot-drop-edge={dropEdge ?? undefined}
       data-shot-editing={inlineEditDraft?.kind ?? undefined}
       data-shot-id={shot.id}
       data-shot-dragging={dragging ? 'true' : undefined}
-      draggable={!disabled && !isEditing}
-      onDragOver={(event) => event.preventDefault()}
+      draggable={!disabled && !dragDisabled && !isEditing}
+      onDragOver={dragOver}
       onDragStart={startDrag}
-      onDragEnd={() => setDragging(false)}
+      onDragEnd={endDrag}
       onDrop={drop}
       ref={rowElement}
     >

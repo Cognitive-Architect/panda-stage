@@ -78,6 +78,27 @@
   opacity: 0.62;
 }
 
+/* S04 / #1560: non-shifting insertion-line overlay positioned in the 2px gap. */
+.shot-list-item[data-shot-drop-edge='before']::before,
+.shot-list-item[data-shot-drop-edge='after']::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-color-action-primary);
+  box-shadow: 0 0 0 1px var(--ui-color-surface-panel);
+  pointer-events: none;
+  z-index: 4;
+}
+.shot-list-item[data-shot-drop-edge='before']::before {
+  top: -2px;
+}
+.shot-list-item[data-shot-drop-edge='after']::after {
+  bottom: -2px;
+}
+
 .shot-list-item-order,
 .shot-list-item-duration {
   color: var(--ui-color-text-secondary);
