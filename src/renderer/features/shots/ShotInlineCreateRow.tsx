@@ -9,10 +9,21 @@ import {
   parseStrictShotDurationMs,
 } from './shotObjectEditing';
 
+export interface ShotInlineCreateDraft {
+  name: string;
+  nameEdited: boolean;
+  durationInput: string;
+  durationTouched: boolean;
+  error: string | null;
+}
+
 export interface ShotInlineCreateRowProps {
   disabled?: boolean;
   focusNonce: number;
   suggestedName: string;
+  /** Controlled draft owned by ShotManager so view/activity switches preserve it. */
+  draft?: ShotInlineCreateDraft;
+  onDraftChange?: (patch: Partial<ShotInlineCreateDraft>) => void;
   /** Returns a formal error message on rejection, or null on success. */
   onCreate: (name: string, durationMs: number) => string | null;
   onCancel: () => void;
@@ -20,60 +31,70 @@ export interface ShotInlineCreateRowProps {
 
 /**
  * Compact top-of-list inline Shot creator for the docked desktop shot list.
- * Keeps the existing shot list visible underneath, owns only local draft state,
- * never commits on blur or preset click, and routes formal creation through
- * ShotManager + shotStore.
+ * Keeps the existing shot list visible underneath, never commits on blur or
+ * preset click, and routes formal creation through ShotManager + shotStore.
  */
 export function ShotInlineCreateRow({
   disabled = false,
   focusNonce,
   suggestedName,
+  draft,
+  onDraftChange,
   onCreate,
   onCancel,
 }: ShotInlineCreateRowProps): React.JSX.Element {
   const nameInputRef = useRef<HTMLInputElement>(null);
   const durationInputRef = useRef<HTMLInputElement>(null);
-  const [name, setName] = useState(suggestedName);
-  const [nameEdited, setNameEdited] = useState(false);
-  const [durationInput, setDurationInput] = useState(
-    String(SHOT_CREATE_DEFAULT_DURATION_MS / 1_000),
-  );
-  const [durationTouched, setDurationTouched] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [localDraft, setLocalDraft] = useState<ShotInlineCreateDraft>(() => ({
+    name: suggestedName,
+    nameEdited: false,
+    durationInput: String(SHOT_CREATE_DEFAULT_DURATION_MS / 1_000),
+    durationTouched: false,
+    error: null,
+  }));
+  const current = draft ?? localDraft;
+  const updateDraft = (patch: Partial<ShotInlineCreateDraft>): void => {
+    if (onDraftChange) onDraftChange(patch);
+    else setLocalDraft((prev) => ({ ...prev, ...patch }));
+  };
 
   useEffect(() => {
-    if (!nameEdited) setName(suggestedName);
-  }, [nameEdited, suggestedName]);
+    if (!current.nameEdited && current.name !== suggestedName) {
+      updateDraft({ name: suggestedName });
+    }
+  }, [current.nameEdited, current.name, suggestedName]);
 
   useEffect(() => {
+    if (focusNonce <= 0) return;
     const input = nameInputRef.current;
     if (!input) return;
     input.focus();
     input.select();
   }, [focusNonce]);
 
-  const parsedDuration = parseStrictShotDurationMs(durationInput);
+  const parsedDuration = parseStrictShotDurationMs(current.durationInput);
   const durationValidationError =
-    durationTouched && !parsedDuration.ok ? parsedDuration.message : null;
-  const trimmedName = name.trim();
-  const displayError = durationValidationError ?? submitError;
+    current.durationTouched && !parsedDuration.ok
+      ? parsedDuration.message
+      : null;
+  const trimmedName = current.name.trim();
+  const displayError = durationValidationError ?? current.error;
 
   const submit = (): void => {
     if (disabled) return;
     if (!trimmedName) {
-      setSubmitError('镜头名称不能为空。');
+      updateDraft({ error: '镜头名称不能为空。' });
       nameInputRef.current?.focus();
       return;
     }
     if (!parsedDuration.ok) {
-      setDurationTouched(true);
-      setSubmitError(parsedDuration.message);
+      updateDraft({ durationTouched: true, error: parsedDuration.message });
       durationInputRef.current?.focus();
       return;
     }
     const failure = onCreate(trimmedName, parsedDuration.durationMs);
     if (failure !== null) {
-      setSubmitError(failure);
+      updateDraft({ error: failure });
       nameInputRef.current?.focus();
     }
   };
@@ -121,9 +142,11 @@ export function ShotInlineCreateRow({
           disabled={disabled}
           maxLength={200}
           onChange={(event) => {
-            setName(event.target.value);
-            setNameEdited(true);
-            setSubmitError(null);
+            updateDraft({
+              name: event.target.value,
+              nameEdited: true,
+              error: null,
+            });
           }}
           onKeyDown={(event) => {
             if (isImeComposingEvent(event)) {
@@ -134,7 +157,7 @@ export function ShotInlineCreateRow({
           placeholder="镜头名称"
           ref={nameInputRef}
           type="text"
-          value={name}
+          value={current.name}
         />
         <label className="shot-inline-create-duration-wrap">
           <input
@@ -148,9 +171,11 @@ export function ShotInlineCreateRow({
             disabled={disabled}
             inputMode="decimal"
             onChange={(event) => {
-              setDurationInput(event.target.value);
-              setDurationTouched(true);
-              setSubmitError(null);
+              updateDraft({
+                durationInput: event.target.value,
+                durationTouched: true,
+                error: null,
+              });
             }}
             onKeyDown={(event) => {
               if (isImeComposingEvent(event)) {
@@ -160,7 +185,7 @@ export function ShotInlineCreateRow({
             }}
             ref={durationInputRef}
             type="text"
-            value={durationInput}
+            value={current.durationInput}
           />
           <span aria-hidden="true">s</span>
         </label>
@@ -187,9 +212,11 @@ export function ShotInlineCreateRow({
                 disabled={disabled}
                 key={presetMs}
                 onClick={() => {
-                  setDurationInput(String(seconds));
-                  setDurationTouched(false);
-                  setSubmitError(null);
+                  updateDraft({
+                    durationInput: String(seconds),
+                    durationTouched: false,
+                    error: null,
+                  });
                 }}
                 type="button"
               >

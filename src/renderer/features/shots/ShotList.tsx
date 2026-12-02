@@ -1,7 +1,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { ShotCreateForm } from './ShotCreateForm';
-import { ShotListItem } from './ShotListItem';
+import { ShotListItem, type ShotInlineEditDraft } from './ShotListItem';
 import type {
   ShotObjectCommand,
   ShotObjectEditorKind,
@@ -36,13 +36,13 @@ export interface ShotListProps {
   objectCommandsFor?: (shot: Shot, index: number) => readonly ShotObjectCommand[];
   /** Docked list: compact inline creation draft row rendered at top of list. */
   inlineCreateSlot?: ReactNode;
-  /** Docked list: active inline row edit state, if any. */
-  inlineEdit?: {
-    shotId: string;
-    kind: ShotObjectEditorKind;
-    focusNonce: number;
-  } | null;
+  /** Docked list: active inline row edit state, owned by ShotManager. */
+  inlineEdit?: (ShotInlineEditDraft & { readonly shotId: string }) | null;
   onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
+  onInlineEditDraftChange?: (
+    shotId: string,
+    patch: Partial<Pick<ShotInlineEditDraft, 'value' | 'touched' | 'error'>>,
+  ) => void;
   onCommitInlineRename?: (shotId: string, name: string) => string | null;
   onCommitInlineDuration?: (shotId: string, durationMs: number) => string | null;
   onCancelInlineEdit?: (shotId: string) => void;
@@ -71,6 +71,7 @@ export function ShotList({
   inlineCreateSlot,
   inlineEdit = null,
   onStartInlineEdit,
+  onInlineEditDraftChange,
   onCommitInlineRename,
   onCommitInlineDuration,
   onCancelInlineEdit,
@@ -107,17 +108,15 @@ export function ShotList({
             <ShotListItem
               disabled={disabled}
               index={index}
-              inlineEditFocusNonce={
-                inlineEdit?.shotId === shot.id ? inlineEdit.focusNonce : 0
-              }
-              inlineEditKind={
-                inlineEdit?.shotId === shot.id ? inlineEdit.kind : null
+              inlineEditDraft={
+                inlineEdit?.shotId === shot.id ? inlineEdit : null
               }
               key={shot.id}
               onCancelInlineEdit={onCancelInlineEdit}
               onCommitInlineDuration={onCommitInlineDuration}
               onCommitInlineRename={onCommitInlineRename}
               onDropShot={onMove}
+              onInlineEditDraftChange={onInlineEditDraftChange}
               onRowKeyDown={onRowKeyDown}
               onSelect={onSelect}
               onStartInlineEdit={onStartInlineEdit}

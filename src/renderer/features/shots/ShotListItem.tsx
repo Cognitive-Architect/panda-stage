@@ -23,7 +23,14 @@ import {
 import { Check, GripVertical, X } from 'lucide-react';
 
 const SHOT_DRAG_TYPE = 'application/x-panda-stage-shot';
-const NAME_DOUBLE_CLICK_DELAY_MS = 160;
+
+export interface ShotInlineEditDraft {
+  readonly kind: ShotObjectEditorKind;
+  readonly value: string;
+  readonly touched: boolean;
+  readonly error: string | null;
+  readonly focusNonce: number;
+}
 
 export interface ShotListItemProps {
   disabled?: boolean;
@@ -38,11 +45,13 @@ export interface ShotListItemProps {
   compactDuration?: boolean;
   /** Docked list: every row owns the shared object commands, more and right-click. */
   objectCommands?: readonly ShotObjectCommand[];
-  /** Docked list: active in-place editor kind for this row, if any. */
-  inlineEditKind?: ShotObjectEditorKind | null;
-  /** Monotonic nonce to re-focus an already-open inline draft without resetting it. */
-  inlineEditFocusNonce?: number;
+  /** Docked list: active in-place editor draft for this row, owned by ShotManager. */
+  inlineEditDraft?: ShotInlineEditDraft | null;
   onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
+  onInlineEditDraftChange?: (
+    shotId: string,
+    patch: Partial<Pick<ShotInlineEditDraft, 'value' | 'touched' | 'error'>>,
+  ) => void;
   onCommitInlineRename?: (shotId: string, name: string) => string | null;
   onCommitInlineDuration?: (shotId: string, durationMs: number) => string | null;
   onCancelInlineEdit?: (shotId: string) => void;
@@ -55,35 +64,30 @@ export interface ShotListItemProps {
 
 interface InlineEditDraftProps {
   disabled: boolean;
-  focusNonce: number;
-  kind: ShotObjectEditorKind;
+  draft: ShotInlineEditDraft;
   shot: Shot;
+  onDraftChange: (
+    patch: Partial<Pick<ShotInlineEditDraft, 'value' | 'touched' | 'error'>>,
+  ) => void;
   onCommitRename: (name: string) => string | null;
   onCommitDuration: (durationMs: number) => string | null;
   onCancel: () => void;
-  onErrorChange: (error: string | null) => void;
-  error: string | null;
 }
 
 function ShotInlineFieldEditor({
   disabled,
-  focusNonce,
-  kind,
+  draft,
   shot,
+  onDraftChange,
   onCommitRename,
   onCommitDuration,
   onCancel,
-  onErrorChange,
-  error,
 }: InlineEditDraftProps): React.JSX.Element {
   const inputRef = useRef<HTMLInputElement>(null);
-  const [nameInput, setNameInput] = useState(shot.name);
-  const [durationInput, setDurationInput] = useState(
-    formatDurationInput(shot.durationMs),
-  );
-  const [durationTouched, setDurationTouched] = useState(false);
+  const { kind, value, touched, error, focusNonce } = draft;
 
   useEffect(() => {
+    if (focusNonce <= 0) return;
     const focusInput = (): void => {
       const input = inputRef.current;
       if (!input) return;
@@ -95,48 +99,47 @@ function ShotInlineFieldEditor({
     return () => cancelAnimationFrame(frame);
   }, [focusNonce, kind, shot.id]);
 
-  const parsedDuration = parseStrictShotDurationMs(durationInput);
+  const parsedDuration = parseStrictShotDurationMs(value);
   const durationValidationError =
-    kind === 'duration' && durationTouched && !parsedDuration.ok
+    kind === 'duration' && touched && !parsedDuration.ok
       ? parsedDuration.message
       : null;
 
   const submit = (): void => {
     if (disabled) return;
     if (kind === 'rename') {
-      const trimmed = nameInput.trim();
+      const trimmed = value.trim();
       if (!trimmed) {
-        onErrorChange('镜头名称不能为空。');
+        onDraftChange({ error: '镜头名称不能为空。' });
         inputRef.current?.focus();
         return;
       }
       if (trimmed === shot.name) {
-        onErrorChange(null);
+        onDraftChange({ error: null });
         onCancel();
         return;
       }
-      const failure = onCommitRename(nameInput);
+      const failure = onCommitRename(value);
       if (failure !== null) {
-        onErrorChange(failure);
+        onDraftChange({ error: failure });
         inputRef.current?.focus();
       }
       return;
     }
 
     if (!parsedDuration.ok) {
-      setDurationTouched(true);
-      onErrorChange(parsedDuration.message);
+      onDraftChange({ touched: true, error: parsedDuration.message });
       inputRef.current?.focus();
       return;
     }
     if (parsedDuration.durationMs === shot.durationMs) {
-      onErrorChange(null);
+      onDraftChange({ error: null });
       onCancel();
       return;
     }
     const failure = onCommitDuration(parsedDuration.durationMs);
     if (failure !== null) {
-      onErrorChange(failure);
+      onDraftChange({ error: failure });
       inputRef.current?.focus();
     }
   };
@@ -176,7 +179,6 @@ function ShotInlineFieldEditor({
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
-          onErrorChange(null);
           onCancel();
         }
       }}
@@ -195,12 +197,11 @@ function ShotInlineFieldEditor({
           disabled={disabled}
           maxLength={200}
           onChange={(event) => {
-            setNameInput(event.target.value);
-            onErrorChange(null);
+            onDraftChange({ value: event.target.value, error: null });
           }}
           ref={inputRef}
           type="text"
-          value={nameInput}
+          value={value}
         />
       ) : (
         <span className="shot-inline-duration-input-wrap">
@@ -214,14 +215,16 @@ function ShotInlineFieldEditor({
             inputMode="decimal"
             onChange={(event) => {
               const nextValue = event.target.value;
-              setDurationInput(nextValue);
-              setDurationTouched(true);
               const nextParsed = parseStrictShotDurationMs(nextValue);
-              onErrorChange(nextParsed.ok ? null : nextParsed.message);
+              onDraftChange({
+                value: nextValue,
+                touched: true,
+                error: nextParsed.ok ? null : nextParsed.message,
+              });
             }}
             ref={inputRef}
             type="text"
-            value={durationInput}
+            value={value}
           />
           <span aria-hidden="true">s</span>
         </span>
@@ -252,10 +255,7 @@ function ShotInlineFieldEditor({
             ? 'shot-inline-rename-cancel'
             : 'shot-inline-duration-cancel'
         }
-        onClick={() => {
-          onErrorChange(null);
-          onCancel();
-        }}
+        onClick={() => onCancel()}
         title="取消"
         type="button"
       >
@@ -277,41 +277,21 @@ export function ShotListItem({
   selectedActions,
   compactDuration = false,
   objectCommands,
-  inlineEditKind = null,
-  inlineEditFocusNonce = 0,
+  inlineEditDraft = null,
   onStartInlineEdit,
+  onInlineEditDraftChange,
   onCommitInlineRename,
   onCommitInlineDuration,
   onCancelInlineEdit,
   onRowKeyDown,
 }: ShotListItemProps): React.JSX.Element {
   const [dragging, setDragging] = useState(false);
-  const [inlineError, setInlineError] = useState<string | null>(null);
   const rowElement = useRef<HTMLLIElement>(null);
-  const pendingSelectTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!inlineEditKind) setInlineError(null);
-  }, [inlineEditKind]);
-
-  useEffect(
-    () => () => {
-      if (pendingSelectTimerRef.current !== null) {
-        window.clearTimeout(pendingSelectTimerRef.current);
-      }
-    },
-    [],
-  );
-
-  const cancelPendingSelect = (): void => {
-    if (pendingSelectTimerRef.current !== null) {
-      window.clearTimeout(pendingSelectTimerRef.current);
-      pendingSelectTimerRef.current = null;
-    }
-  };
+  const focusableRowRef = useRef<HTMLDivElement>(null);
 
   const isDocked = Boolean(objectCommands);
-  const isEditing = isDocked && inlineEditKind !== null;
+  const isEditing = isDocked && inlineEditDraft !== null;
+  const inlineError = isEditing ? inlineEditDraft.error : null;
 
   const startDrag = (event: DragEvent<HTMLLIElement>): void => {
     if (isEditing) {
@@ -338,7 +318,7 @@ export function ShotListItem({
   const row = (
     <li
       className={`${selected ? 'shot-list-item shot-list-item-selected' : 'shot-list-item'}${dragging ? ' shot-list-item-dragging' : ''}${isEditing ? ' shot-list-item-editing' : ''}`}
-      data-shot-editing={inlineEditKind ?? undefined}
+      data-shot-editing={inlineEditDraft?.kind ?? undefined}
       data-shot-id={shot.id}
       data-shot-dragging={dragging ? 'true' : undefined}
       draggable={!disabled && !isEditing}
@@ -359,18 +339,18 @@ export function ShotListItem({
             const target = event.target as HTMLElement | null;
             if (
               target?.closest(
-                'button, input, form, [data-shot-inline-editor="true"]',
+                'button, input, form, [data-shot-inline-editor="true"], [data-shot-name-edit-zone="true"]',
               )
             ) {
               return;
             }
-            cancelPendingSelect();
             onSelect(shot.id);
           }}
           onKeyDown={(event) => {
             if (isEditing) return;
             onRowKeyDown?.(event, shot, index);
           }}
+          ref={focusableRowRef}
           role="group"
           tabIndex={disabled ? -1 : 0}
         >
@@ -385,89 +365,42 @@ export function ShotListItem({
             projectRoot={projectRoot}
             shot={shot}
           />
-          {inlineEditKind === 'rename' ? (
-            <div className="shot-list-item-details shot-list-item-details-editing">
-              <ShotInlineFieldEditor
-                disabled={disabled}
-                error={inlineError}
-                focusNonce={inlineEditFocusNonce}
-                key={`rename:${shot.id}`}
-                kind="rename"
-                onCancel={() => onCancelInlineEdit?.(shot.id)}
-                onCommitDuration={(durationMs) =>
-                  onCommitInlineDuration?.(shot.id, durationMs) ?? null
-                }
-                onCommitRename={(name) =>
-                  onCommitInlineRename?.(shot.id, name) ?? null
-                }
-                onErrorChange={setInlineError}
-                shot={shot}
-              />
-            </div>
-          ) : (
-            <span
-              className="shot-list-item-details"
-              onClick={(event) => {
-                if (disabled || isEditing) return;
-                event.stopPropagation();
-                if (event.detail >= 2) {
-                  cancelPendingSelect();
-                  return;
-                }
-                if (selected) return;
-                cancelPendingSelect();
-                pendingSelectTimerRef.current = window.setTimeout(() => {
-                  pendingSelectTimerRef.current = null;
-                  onSelect(shot.id);
-                }, NAME_DOUBLE_CLICK_DELAY_MS);
-              }}
-              onDoubleClick={(event) => {
-                if (disabled) return;
-                event.stopPropagation();
-                cancelPendingSelect();
-                onStartInlineEdit?.(shot.id, 'rename');
-              }}
+          <span
+            className="shot-list-item-details"
+            data-shot-name-edit-zone="true"
+            onClick={(event) => {
+              if (disabled || isEditing) return;
+              event.stopPropagation();
+              focusableRowRef.current?.focus();
+            }}
+            onDoubleClick={(event) => {
+              if (disabled) return;
+              event.stopPropagation();
+              onStartInlineEdit?.(shot.id, 'rename');
+            }}
+          >
+            <strong
+              data-testid="shot-inline-name-trigger"
+              title={`${shot.name}（双击重命名）`}
             >
-              <strong data-testid="shot-inline-name-trigger" title={shot.name}>
-                {shot.name}
-              </strong>
-            </span>
-          )}
-          {inlineEditKind === 'duration' ? (
-            <ShotInlineFieldEditor
-              disabled={disabled}
-              error={inlineError}
-              focusNonce={inlineEditFocusNonce}
-              key={`duration:${shot.id}`}
-              kind="duration"
-              onCancel={() => onCancelInlineEdit?.(shot.id)}
-              onCommitDuration={(durationMs) =>
-                onCommitInlineDuration?.(shot.id, durationMs) ?? null
-              }
-              onCommitRename={(name) =>
-                onCommitInlineRename?.(shot.id, name) ?? null
-              }
-              onErrorChange={setInlineError}
-              shot={shot}
-            />
-          ) : (
-            <button
-              aria-label={`修改镜头 ${shot.name} 时长（${durationText}）`}
-              className="shot-list-item-duration shot-list-item-duration-button"
-              data-testid="shot-inline-duration-trigger"
-              disabled={disabled}
-              onClick={(event) => {
-                event.stopPropagation();
-                cancelPendingSelect();
-                onStartInlineEdit?.(shot.id, 'duration');
-              }}
-              onDoubleClick={(event) => event.stopPropagation()}
-              title={`点击编辑时长（${durationText}）`}
-              type="button"
-            >
-              {durationText}
-            </button>
-          )}
+              {shot.name}
+            </strong>
+          </span>
+          <button
+            aria-label={`修改镜头 ${shot.name} 时长（${durationText}）`}
+            className="shot-list-item-duration shot-list-item-duration-button"
+            data-testid="shot-inline-duration-trigger"
+            disabled={disabled}
+            onClick={(event) => {
+              event.stopPropagation();
+              onStartInlineEdit?.(shot.id, 'duration');
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            title={`点击编辑时长（${durationText}）`}
+            type="button"
+          >
+            {durationText}
+          </button>
         </div>
       ) : (
         <button
@@ -514,16 +447,34 @@ export function ShotListItem({
           </div>
         ) : null}
       </div>
+      {isEditing ? (
+        <div className="shot-inline-editor-strip">
+          <ShotInlineFieldEditor
+            disabled={disabled}
+            draft={inlineEditDraft}
+            key={`${inlineEditDraft.kind}:${shot.id}`}
+            onCancel={() => onCancelInlineEdit?.(shot.id)}
+            onCommitDuration={(durationMs) =>
+              onCommitInlineDuration?.(shot.id, durationMs) ?? null
+            }
+            onCommitRename={(name) =>
+              onCommitInlineRename?.(shot.id, name) ?? null
+            }
+            onDraftChange={(patch) => onInlineEditDraftChange?.(shot.id, patch)}
+            shot={shot}
+          />
+        </div>
+      ) : null}
       {isEditing && inlineError ? (
         <span
           className="shot-inline-edit-error shot-inline-row-error"
           data-testid={
-            inlineEditKind === 'rename'
+            inlineEditDraft.kind === 'rename'
               ? 'shot-inline-rename-error'
               : 'shot-inline-duration-error'
           }
           id={
-            inlineEditKind === 'rename'
+            inlineEditDraft.kind === 'rename'
               ? `shot-inline-rename-error-${shot.id}`
               : `shot-inline-duration-error-${shot.id}`
           }
@@ -551,3 +502,5 @@ export function ShotListItem({
     </ShotObjectContextMenu>
   );
 }
+
+export { formatDurationInput };

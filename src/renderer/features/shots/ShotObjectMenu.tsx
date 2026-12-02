@@ -1,4 +1,4 @@
-import { Fragment, type ComponentType, type ReactNode } from 'react';
+import { Fragment, useRef, type ComponentType, type ReactNode } from 'react';
 import * as ContextMenu from '@radix-ui/react-context-menu';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { MoreHorizontal } from 'lucide-react';
@@ -20,12 +20,14 @@ interface ShotObjectMenuItemsProps {
   commands: readonly ShotObjectCommand[];
   disabled?: boolean;
   Item: ComponentType<ShotObjectMenuItemProps>;
+  onSelectCommand: (command: ShotObjectCommand) => void;
 }
 
 function ShotObjectMenuItems({
   commands,
   disabled = false,
   Item,
+  onSelectCommand,
 }: ShotObjectMenuItemsProps): React.JSX.Element {
   return (
     <>
@@ -37,7 +39,11 @@ function ShotObjectMenuItems({
             {previous && previous.group !== command.group ? (
               <div className="shot-quick-menu-separator" role="separator" />
             ) : null}
-            <Item asChild disabled={disabled} onSelect={command.run}>
+            <Item
+              asChild
+              disabled={disabled}
+              onSelect={() => onSelectCommand(command)}
+            >
               <button
                 className={`shot-quick-action${command.danger ? ' shot-quick-delete' : ''}`}
                 data-testid={`shot-quick-${command.id}`}
@@ -65,6 +71,7 @@ export function ShotObjectMenuTrigger({
   commands,
   disabled = false,
 }: ShotObjectMenuTriggerProps): React.JSX.Element {
+  const handedOffToEditorRef = useRef(false);
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
@@ -85,10 +92,8 @@ export function ShotObjectMenuTrigger({
           className="workbench-menu shot-quick-docked-menu"
           collisionPadding={8}
           onCloseAutoFocus={(event) => {
-            if (
-              typeof document !== 'undefined' &&
-              document.querySelector('[data-shot-inline-editor="true"]')
-            ) {
+            if (handedOffToEditorRef.current) {
+              handedOffToEditorRef.current = false;
               event.preventDefault();
             }
           }}
@@ -98,6 +103,10 @@ export function ShotObjectMenuTrigger({
             commands={commands}
             disabled={disabled}
             Item={DropdownMenuItem}
+            onSelectCommand={(command) => {
+              handedOffToEditorRef.current = Boolean(command.transfersFocus);
+              command.run();
+            }}
           />
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
@@ -118,6 +127,7 @@ export function ShotObjectContextMenu({
   disabled = false,
   onReturnFocus,
 }: ShotObjectContextMenuProps): React.JSX.Element {
+  const handedOffToEditorRef = useRef(false);
   return (
     <ContextMenu.Root modal={false}>
       <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
@@ -126,10 +136,8 @@ export function ShotObjectContextMenu({
           className="workbench-menu shot-quick-docked-menu"
           collisionPadding={8}
           onCloseAutoFocus={(event) => {
-            if (
-              typeof document !== 'undefined' &&
-              document.querySelector('[data-shot-inline-editor="true"]')
-            ) {
+            if (handedOffToEditorRef.current) {
+              handedOffToEditorRef.current = false;
               event.preventDefault();
               return;
             }
@@ -142,6 +150,10 @@ export function ShotObjectContextMenu({
             commands={commands}
             disabled={disabled}
             Item={ContextMenuItem}
+            onSelectCommand={(command) => {
+              handedOffToEditorRef.current = Boolean(command.transfersFocus);
+              command.run();
+            }}
           />
         </ContextMenu.Content>
       </ContextMenu.Portal>

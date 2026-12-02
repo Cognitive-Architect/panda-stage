@@ -72,6 +72,11 @@ describe('#1555 Shot object commands', () => {
     ]);
     expect(commands.find((command) => command.danger)?.id).toBe('delete');
     expect(commands.at(-1)?.id).toBe('delete');
+    expect(
+      commands
+        .filter((command) => command.transfersFocus)
+        .map((command) => command.id),
+    ).toEqual(['rename', 'duration']);
 
     for (const command of commands) command.run();
     expect(calls.onEdit).toHaveBeenCalledWith('rename');
@@ -117,6 +122,8 @@ describe('#1555 Shot object commands', () => {
     expect(item).toContain('<ShotObjectContextMenu');
     expect(item).toContain('commands={objectCommands}');
     expect(menu.match(/commands=\{commands\}/gu)).toHaveLength(2);
+    expect(menu).not.toContain('querySelector(\'[data-shot-inline-editor="true"]\')');
+    expect(item).not.toContain('setTimeout');
   });
 
   it('renders one more entry per docked row without impersonating the selected strip', () => {

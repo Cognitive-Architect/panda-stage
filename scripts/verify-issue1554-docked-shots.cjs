@@ -171,6 +171,11 @@ async function click(selector) {
 }
 async function key(keyCode) {
   win.webContents.sendInputEvent({ type: 'keyDown', keyCode });
+  if (keyCode === 'Enter') {
+    win.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
+  } else if (keyCode === 'Space') {
+    win.webContents.sendInputEvent({ type: 'char', keyCode: ' ' });
+  }
   win.webContents.sendInputEvent({ type: 'keyUp', keyCode });
   await delay(100);
 }
@@ -383,11 +388,41 @@ async function run() {
   assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
     document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId), 'focus returns to the row trigger');
 
-  // S03: in-place rename (no modal dialog), blur preserves draft, IME Enter/Esc ignored, cancel restores formal name.
+  // S03 / #1558: verify narrow (~220px) dock editing geometry & zero horizontal overflow
+  // for inline rename, inline duration, and inline create.
+  const measureInlineEditBox = (inputSel, applySel, cancelSel) => js((inputSel, applySel, cancelSel) => {
+    const panel = document.querySelector('.left-workspace').getBoundingClientRect();
+    const list = document.querySelector('[data-testid="shot-list-view"]');
+    const inputEl = document.querySelector(inputSel);
+    const applyEl = document.querySelector(applySel);
+    const cancelEl = document.querySelector(cancelSel);
+    const ir = inputEl.getBoundingClientRect();
+    const ar = applyEl.getBoundingClientRect();
+    const cr = cancelEl.getBoundingClientRect();
+    return {
+      panelWidth: panel.width,
+      inputWidth: ir.width,
+      applyRight: ar.right,
+      cancelRight: cr.right,
+      panelRight: panel.right,
+      overflowX: list.scrollWidth - list.clientWidth,
+    };
+  }, inputSel, applySel, cancelSel);
+
+  // S03: in-place rename (no modal dialog), narrow width geometry, blur preserves draft,
+  // IME Enter/Esc ignored, cancel restores formal name.
   await command(readyId, 'rename');
   await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'in-place rename editor');
   assert.equal(await js(() => document.querySelectorAll('dialog[open]').length), 0, 'docked rename is in-place, not a modal dialog');
   assert(await js(() => document.activeElement?.dataset.testid === 'shot-inline-rename-input'), 'rename input receives keyboard focus without menu stealing it');
+  const narrowRenameEdit = await measureInlineEditBox(
+    '[data-testid="shot-inline-rename-input"]',
+    '[data-testid="shot-inline-rename-apply"]',
+    '[data-testid="shot-inline-rename-cancel"]',
+  );
+  assert(narrowRenameEdit.inputWidth >= 100, 'narrow rename input has usable width: ' + JSON.stringify(narrowRenameEdit));
+  assert(narrowRenameEdit.cancelRight <= narrowRenameEdit.panelRight + 1, 'narrow rename controls stay within panel: ' + JSON.stringify(narrowRenameEdit));
+  assert(narrowRenameEdit.overflowX <= 1, 'narrow rename creates no horizontal overflow: ' + JSON.stringify(narrowRenameEdit));
   const beforeCancel = await state();
   await input('[data-testid="shot-inline-rename-input"]', 'Cancelled name');
   // Normal blur must neither commit nor discard the valid draft.
@@ -446,9 +481,17 @@ async function run() {
   assert(await js(selector => !document.querySelector(selector), durationInputSelector));
   assert.deepEqual(await state(), beforePrecision, 'unchanged Enter does not change Project or History');
 
-  // Reopen via direct click on the duration trigger and test strict Q25 rejections.
+  // Reopen via direct click on the duration trigger and test strict Q25 rejections + narrow geometry.
   await click(row(emptyId) + ' [data-testid="shot-inline-duration-trigger"]');
   await wait(selector => Boolean(document.querySelector(selector)), 'direct click opens inline duration editor', durationInputSelector);
+  const narrowDurationEdit = await measureInlineEditBox(
+    durationInputSelector,
+    '[data-testid="shot-inline-duration-apply"]',
+    '[data-testid="shot-inline-duration-cancel"]',
+  );
+  assert(narrowDurationEdit.inputWidth >= 80, 'narrow duration input has usable width: ' + JSON.stringify(narrowDurationEdit));
+  assert(narrowDurationEdit.cancelRight <= narrowDurationEdit.panelRight + 1, 'narrow duration controls stay within panel: ' + JSON.stringify(narrowDurationEdit));
+  assert(narrowDurationEdit.overflowX <= 1, 'narrow duration creates no horizontal overflow: ' + JSON.stringify(narrowDurationEdit));
   for (const invalidVal of ['0.499', '3.3474', '1e3']) {
     await input(durationInputSelector, invalidVal);
     await click(test('shot-inline-duration-apply'));
@@ -532,7 +575,8 @@ async function run() {
   await key('Escape');
   assert.deepEqual(await contextState(), beforeForeign, 'opening/closing more menu leaves A full context untouched');
 
-  // S03: double-clicking B's name & clicking B's duration open B's inline editor without activating B or resetting A!
+  // S03 / #1558 P2-02: single-clicking B's name and waiting >160ms (260ms) never
+  // late-selects B; slow (>160ms) double-click opens B rename without ever selecting B.
   const bNamePoint = await js(id => {
     const r = document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-testid="shot-inline-name-trigger"]`).getBoundingClientRect();
     return { x: Math.round(r.x + Math.min(20, r.width / 2)), y: Math.round(r.y + r.height / 2) };
@@ -540,12 +584,75 @@ async function run() {
   win.webContents.sendInputEvent({ type: 'mouseMove', ...bNamePoint });
   win.webContents.sendInputEvent({ type: 'mouseDown', ...bNamePoint, button: 'left', clickCount: 1 });
   win.webContents.sendInputEvent({ type: 'mouseUp', ...bNamePoint, button: 'left', clickCount: 1 });
+  await delay(260);
+  assert.deepEqual(await contextState(), beforeForeign, 'single-clicking B name + waiting 260ms never late-selects B');
+  // Slow (>160ms) valid double-click sequence: click 1, wait 200ms, click 2 (dblclick).
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...bNamePoint, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...bNamePoint, button: 'left', clickCount: 1 });
+  await delay(200);
   win.webContents.sendInputEvent({ type: 'mouseDown', ...bNamePoint, button: 'left', clickCount: 2 });
   win.webContents.sendInputEvent({ type: 'mouseUp', ...bNamePoint, button: 'left', clickCount: 2 });
-  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'double-click B name opens inline rename');
-  assert.deepEqual(await contextState(), beforeForeign, 'double-clicking B name never selects B or disturbs A context');
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'slow double-click B name opens inline rename');
+  assert.deepEqual(await contextState(), beforeForeign, 'slow double-clicking B name never selects B or disturbs A context');
+
+  // #1558 P2-01 & P3-01: while B has an uncommitted rename draft:
+  // 1. Requesting B duration or C rename does NOT overwrite B's draft; it re-focuses B's draft.
+  // 2. Opening & Esc-closing C's more menu and context menu returns focus to C's trigger (NOT suppressed by B's draft!).
+  // 3. Entering Auto Scene and returning preserves B's rename draft intact!
+  await input('[data-testid="shot-inline-rename-input"]', 'Protected B draft');
+  await click(row(readyId) + ' [data-testid="shot-inline-duration-trigger"]');
+  await delay(100);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    'clicking B duration while B rename is dirty keeps B rename draft');
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-inline-rename-input'),
+    'dirty B rename draft is re-focused when another edit entry is requested');
+  // Open C (emptyId) more menu -> Esc -> focus returns to C's trigger!
+  await openRowMenu(emptyId);
   await key('Escape');
-  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B double-click rename');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, emptyId),
+    '#1558 P3-01: Esc-closing C more menu returns focus to C trigger even while B has an open draft');
+  // Open C context menu -> Esc -> focus returns to C's trigger!
+  await openRowContextMenu(emptyId);
+  await key('Escape');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-quick-more' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, emptyId),
+    '#1558 P3-01: Esc-closing C context menu returns focus to C trigger even while B has an open draft');
+  // Choose C rename from C's menu while B rename draft is dirty -> B's draft is preserved & focused!
+  await command(emptyId, 'rename');
+  await delay(100);
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    'requesting C rename from menu does not overwrite dirty B draft');
+  // Enter Auto Scene and return -> B's rename draft survives view switch!
+  await click(test('resource-shot-auto-scene'));
+  await wait(() => Boolean(document.querySelector('.auto-scene-panel')), 'enter Auto Scene while B draft open');
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'return from Auto Scene restores B draft');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Protected B draft',
+    '#1558 P2-01: B inline rename draft survives Auto Scene round-trip');
+  assert.deepEqual(await contextState(), beforeForeign, 'draft survival round-trip leaves A full context & Project unchanged');
+  await click(test('shot-inline-rename-cancel'));
+  await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close B protected rename');
+
+  // #1558 P2-03: Tabbing to B's duration button and pressing Enter/Space opens B's duration editor,
+  // NEVER activates B or resets A's layer/playhead!
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-shot-row-focusable="true"]`).focus(), readyId);
+  await key('Tab');
+  assert(await js(id => document.activeElement?.dataset.testid === 'shot-inline-duration-trigger' &&
+    document.activeElement.closest('.shot-list-item')?.dataset.shotId === id, readyId),
+    'Tab from B row focuses B duration button');
+  await key('Enter');
+  await wait(selector => Boolean(document.querySelector(selector)), 'Enter on B duration button opens B inline duration editor', durationInputSelector);
+  assert.deepEqual(await contextState(), beforeForeign, '#1558 P2-03: Enter on B duration button opens B duration editor without selecting B');
+  await key('Escape');
+  await wait(selector => !document.querySelector(selector), 'close B duration editor after Enter test', durationInputSelector);
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] [data-shot-row-focusable="true"]`).focus(), readyId);
+  await key('Tab');
+  await key('Space');
+  await wait(selector => Boolean(document.querySelector(selector)), 'Space on B duration button opens B inline duration editor', durationInputSelector);
+  assert.deepEqual(await contextState(), beforeForeign, '#1558 P2-03: Space on B duration button opens B duration editor without selecting B');
+  await key('Escape');
+  await wait(selector => !document.querySelector(selector), 'close B duration editor after Space test', durationInputSelector);
 
   // Local keyboard on A's row: ArrowDown moves focus to B without selecting B; F2 opens B's rename;
   // Delete on focused row triggers shot delete (NOT canvas layer delete!).
@@ -775,12 +882,28 @@ async function run() {
   await click(test('resource-primary-action'));
   assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]').value), 'Created through desktop',
     're-triggering create preserves the existing draft');
-  // Switching resource activity and returning preserves the valid inline create draft.
+  // Switching resource activity AND entering Auto Scene preserve the valid inline create draft.
+  const narrowCreateBox = await measureInlineEditBox(
+    '[data-testid="shot-inline-create-name"]',
+    '[data-testid="shot-inline-create-submit"]',
+    '[data-testid="shot-inline-create-cancel"]',
+  );
+  assert(narrowCreateBox.inputWidth >= 85, 'narrow inline create name input has usable width: ' + JSON.stringify(narrowCreateBox));
+  assert(narrowCreateBox.cancelRight <= narrowCreateBox.panelRight + 1, 'narrow inline create controls stay within panel: ' + JSON.stringify(narrowCreateBox));
+  assert(narrowCreateBox.overflowX <= 1, 'narrow inline create produces no horizontal overflow: ' + JSON.stringify(narrowCreateBox));
   await click('[data-testid="resource-activity-tabs"] [data-activity="assets"]');
   await delay(100);
   await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
   assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]')?.value), 'Created through desktop',
     'activity switch preserves the valid inline create draft');
+  await click(test('resource-shot-auto-scene'));
+  await wait(() => Boolean(document.querySelector('.auto-scene-panel')), 'enter Auto Scene while create draft open');
+  await click(test('resource-primary-action'));
+  await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-create-row"]')), 'return from Auto Scene restores inline create draft');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-name"]')?.value), 'Created through desktop',
+    '#1558 P2-01: inline create draft survives Auto Scene round-trip');
+  assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-create-duration"]')?.value), '5',
+    '#1558 P2-01: inline create duration preset survives Auto Scene round-trip');
   // Strict precision rejection on inline create (no silent rounding).
   await input('[data-testid="shot-inline-create-duration"]', '2.3456');
   await click(test('shot-inline-create-submit'));

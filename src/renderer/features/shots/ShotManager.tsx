@@ -19,9 +19,15 @@ import {
   isMenuOrModalKeyboardTarget,
 } from '../properties/LayerOrderControls';
 import { AutoScenePanel } from './AutoScenePanel';
-import { ShotCreateForm } from './ShotCreateForm';
+import {
+  SHOT_CREATE_DEFAULT_DURATION_MS,
+  ShotCreateForm,
+} from './ShotCreateForm';
 import { ShotEditor } from './ShotEditor';
-import { ShotInlineCreateRow } from './ShotInlineCreateRow';
+import {
+  ShotInlineCreateRow,
+  type ShotInlineCreateDraft,
+} from './ShotInlineCreateRow';
 import { nextAvailableShotName, ShotList } from './ShotList';
 import { ShotQuickActions } from './ShotQuickActions';
 import {
@@ -30,6 +36,7 @@ import {
   type ShotObjectEditorKind,
 } from './shotObjectCommands';
 import {
+  formatDurationInput,
   isImeComposingEvent,
   validateShotSessionCommit,
 } from './shotObjectEditing';
@@ -70,10 +77,13 @@ interface ShotObjectEditSession {
   kind: ShotObjectEditorKind;
   projectInstanceId: number | null;
   focusNonce: number;
+  value: string;
+  touched: boolean;
+  error: string | null;
 }
 
 /** An open inline creation draft at the top of the docked shot list. */
-interface ShotInlineCreateSession {
+interface ShotInlineCreateSession extends ShotInlineCreateDraft {
   projectInstanceId: number | null;
   focusNonce: number;
 }
@@ -163,12 +173,27 @@ export function ShotManager({
     }
   }, [templateRequest, templateShot, projectInstanceId]);
   useEffect(() => {
+    if (view !== 'list' || !active || !panelVisible) {
+      setInlineCreate((current) =>
+        current && current.focusNonce !== 0
+          ? { ...current, focusNonce: 0 }
+          : current,
+      );
+      setObjectEdit((current) =>
+        current && current.focusNonce !== 0
+          ? { ...current, focusNonce: 0 }
+          : current,
+      );
+    }
+  }, [view, active, panelVisible]);
+  useEffect(() => {
     if (inlineCreateRequestToken === lastInlineCreateRequestRef.current) {
       return;
     }
     lastInlineCreateRequestRef.current = inlineCreateRequestToken;
+    const liveSnapshot = editorProjectStore.getSnapshot();
     const liveInstanceId = editorProjectStore.getProjectInstanceId();
-    if (!editorProjectStore.getSnapshot() || liveInstanceId === null) {
+    if (!liveSnapshot || liveInstanceId === null) {
       setStatus('请先打开项目。');
       return;
     }
@@ -176,7 +201,15 @@ export function ShotManager({
     setInlineCreate((current) =>
       current && current.projectInstanceId === liveInstanceId
         ? { ...current, focusNonce: current.focusNonce + 1 }
-        : { projectInstanceId: liveInstanceId, focusNonce: 1 },
+        : {
+            projectInstanceId: liveInstanceId,
+            focusNonce: 1,
+            name: nextAvailableShotName(liveSnapshot.project.shots),
+            nameEdited: false,
+            durationInput: String(SHOT_CREATE_DEFAULT_DURATION_MS / 1_000),
+            durationTouched: false,
+            error: null,
+          },
     );
   }, [inlineCreateRequestToken]);
   useEffect(() => {
@@ -474,29 +507,61 @@ export function ShotManager({
     }
   };
 
+  const isObjectEditDraftDirty = (
+    session: ShotObjectEditSession,
+    shots: readonly Shot[],
+  ): boolean => {
+    const existingShot = shots.find((shot) => shot.id === session.shotId);
+    if (!existingShot) return false;
+    if (session.error !== null) return true;
+    const formalValue =
+      session.kind === 'rename'
+        ? existingShot.name
+        : formatDurationInput(existingShot.durationMs);
+    return session.value !== formalValue;
+  };
+
   const openObjectEditor = (
     shotId: string,
     kind: ShotObjectEditorKind,
   ): void => {
     const liveSnapshot = editorProjectStore.getSnapshot();
     const liveInstanceId = editorProjectStore.getProjectInstanceId();
-    if (
-      !liveSnapshot ||
-      liveInstanceId === null ||
-      !liveSnapshot.project.shots.some((shot) => shot.id === shotId)
-    ) {
+    const targetShot = liveSnapshot?.project.shots.find(
+      (shot) => shot.id === shotId,
+    );
+    if (!liveSnapshot || liveInstanceId === null || !targetShot) {
       setStatus('该镜头已不在当前项目中。');
       return;
     }
     setStatus('');
-    setObjectEdit((current) =>
-      current &&
-      current.shotId === shotId &&
-      current.kind === kind &&
-      current.projectInstanceId === liveInstanceId
-        ? { ...current, focusNonce: current.focusNonce + 1 }
-        : { shotId, kind, projectInstanceId: liveInstanceId, focusNonce: 1 },
-    );
+    setObjectEdit((current) => {
+      if (
+        current &&
+        current.projectInstanceId === liveInstanceId &&
+        liveSnapshot.project.shots.some((shot) => shot.id === current.shotId)
+      ) {
+        const sameTarget = current.shotId === shotId && current.kind === kind;
+        if (
+          sameTarget ||
+          isObjectEditDraftDirty(current, liveSnapshot.project.shots)
+        ) {
+          return { ...current, focusNonce: current.focusNonce + 1 };
+        }
+      }
+      return {
+        shotId,
+        kind,
+        projectInstanceId: liveInstanceId,
+        focusNonce: 1,
+        value:
+          kind === 'rename'
+            ? targetShot.name
+            : formatDurationInput(targetShot.durationMs),
+        touched: false,
+        error: null,
+      };
+    });
   };
 
   const closeObjectEditor = (targetShotId?: string): void => {
@@ -516,6 +581,8 @@ export function ShotManager({
       !panelVisible ||
       playbackActive ||
       !snapshot ||
+      event.defaultPrevented ||
+      event.target !== event.currentTarget ||
       isImeComposingEvent(event) ||
       isEditableKeyboardTarget(event.target) ||
       isMenuOrModalKeyboardTarget(event.target)
@@ -720,12 +787,18 @@ export function ShotManager({
               inlineCreate.projectInstanceId === projectInstanceId ? (
                 <ShotInlineCreateRow
                   disabled={!snapshot || playbackActive}
+                  draft={inlineCreate}
                   focusNonce={inlineCreate.focusNonce}
                   key={`create:${inlineCreate.projectInstanceId ?? 'none'}`}
                   onCancel={cancelInlineCreate}
                   onCreate={(name, durationMs) =>
                     commitInlineCreate(inlineCreate, name, durationMs)
                   }
+                  onDraftChange={(patch) => {
+                    setInlineCreate((current) =>
+                      current ? { ...current, ...patch } : null,
+                    );
+                  }}
                   suggestedName={nextAvailableShotName(project?.shots ?? [])}
                 />
               ) : undefined
@@ -738,6 +811,9 @@ export function ShotManager({
                 ? {
                     shotId: objectEdit.shotId,
                     kind: objectEdit.kind,
+                    value: objectEdit.value,
+                    touched: objectEdit.touched,
+                    error: objectEdit.error,
                     focusNonce: objectEdit.focusNonce,
                   }
                 : null
@@ -761,6 +837,13 @@ export function ShotManager({
               );
             }}
             onCreate={createShot}
+            onInlineEditDraftChange={(shotId, patch) => {
+              setObjectEdit((current) =>
+                current && current.shotId === shotId
+                  ? { ...current, ...patch }
+                  : current,
+              );
+            }}
             onMove={(shotId, targetIndex) => {
               mutate(() => shotStore.move(shotId, targetIndex));
             }}

@@ -21,6 +21,8 @@ export interface ShotObjectCommand {
   readonly icon: typeof Pencil;
   readonly group: ShotObjectCommandGroup;
   readonly danger?: boolean;
+  /** True when this command hands keyboard focus to an in-place editor. */
+  readonly transfersFocus?: boolean;
   readonly run: () => void;
 }
 
@@ -53,6 +55,7 @@ export function buildShotObjectCommands(
       label: '重命名',
       icon: Pencil,
       group: 'edit',
+      transfersFocus: true,
       run: () => handlers.onEdit('rename'),
     },
     {
@@ -60,6 +63,7 @@ export function buildShotObjectCommands(
       label: '时长',
       icon: Clock3,
       group: 'edit',
+      transfersFocus: true,
       run: () => handlers.onEdit('duration'),
     },
     {
