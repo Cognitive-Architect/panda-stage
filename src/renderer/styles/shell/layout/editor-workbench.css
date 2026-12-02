@@ -654,6 +654,23 @@
 .workbench-asset-owner .asset-browser-batch fieldset,
 .workbench-asset-owner .asset-browser-batch :is(input, select) { min-width: 0; max-width: 100%; }
 .workbench-asset-owner .asset-browser-batch ol { max-height: 96px; overflow: auto; overflow-wrap: anywhere; }
+.workbench-asset-owner .asset-details-view-compact { padding: 6px 8px; gap: 6px; }
+.workbench-asset-owner .asset-details-view-compact .asset-details { border: 0; }
+.workbench-asset-owner .asset-details-view-compact .asset-details-view-heading button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 2px 4px;
+  border-color: transparent;
+  background: transparent;
+}
+.workbench-asset-owner .asset-details-view-compact .asset-details-header h2 { overflow-wrap: anywhere; }
+.workbench-asset-owner .asset-details-view-compact .asset-details-summary { grid-template-columns: 56px minmax(0, 1fr); min-height: 0; }
+.workbench-asset-owner .asset-details-view-compact [data-detail-asset-kind='audio'] .asset-details-summary { grid-template-columns: minmax(0, 1fr); }
+.workbench-asset-owner .asset-details-view-compact .asset-details-preview { width: 56px; min-width: 0; height: 56px; min-height: 0; }
+.workbench-asset-owner .asset-audio-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.workbench-asset-owner .asset-audio-preview small { flex-basis: 100%; color: var(--ui-color-error-text); }
 .workbench-asset-footer {
   flex: none;
   border-top: 1px solid var(--ui-color-border);

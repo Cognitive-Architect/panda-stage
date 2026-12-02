@@ -257,16 +257,21 @@ export interface AnimationLibraryCardProps {
   onSelect?(event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void;
   onActivate?(): void;
   onBrowserDragStart?(transfer: DataTransfer): boolean;
+  previewOpen?: boolean;
+  previewAvailable?: boolean;
+  onClosePreview?(): void;
 }
 
 export function AnimationLibraryCard({
   animation,
   project,
   projectRoot,
-  selected, onSelect, onActivate, onBrowserDragStart,
+  selected, onSelect, onActivate, onBrowserDragStart, previewOpen, previewAvailable = true, onClosePreview,
 }: AnimationLibraryCardProps): React.JSX.Element {
   const [cover, setCover] = useState<AnimationCoverState>({ url: null, error: false, loading: false });
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = previewAvailable && (previewOpen ?? localOpen);
+  const closePreview = onClosePreview ?? (() => setLocalOpen(false));
   const coverStageRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -378,6 +383,14 @@ export function AnimationLibraryCard({
   useEffect(() => {
     if (open) {
       wasOpenRef.current = true;
+      const card = cardRef.current;
+      scrollPositionsRef.current = [];
+      for (let element = card?.parentElement ?? null; element; element = element.parentElement) {
+        if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
+          scrollPositionsRef.current.push({ element, top: element.scrollTop, left: element.scrollLeft });
+        }
+      }
+      windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
       const previousOverflow = document.body.style.overflow;
       document.body.style.overflow = 'hidden';
       closeButtonRef.current?.focus();
@@ -387,6 +400,7 @@ export function AnimationLibraryCard({
     }
     if (!wasOpenRef.current) return undefined;
     wasOpenRef.current = false;
+    if (!previewAvailable) return undefined;
     const frame = window.requestAnimationFrame(() => {
       cardRef.current?.focus({ preventScroll: true });
       for (const position of scrollPositionsRef.current) {
@@ -396,29 +410,15 @@ export function AnimationLibraryCard({
       window.scrollTo(windowScrollRef.current.left, windowScrollRef.current.top);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [open]);
+  }, [open, previewAvailable]);
 
-  const openPreview = (): void => {
-    const card = cardRef.current;
-    scrollPositionsRef.current = [];
-    for (let element = card?.parentElement ?? null; element; element = element.parentElement) {
-      if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
-        scrollPositionsRef.current.push({
-          element,
-          top: element.scrollTop,
-          left: element.scrollLeft,
-        });
-      }
-    }
-    windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
-    setOpen(true);
-  };
+  const openPreview = (): void => setLocalOpen(true);
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      setOpen(false);
+      closePreview();
       return;
     }
     if (event.key !== 'Tab') return;
@@ -444,7 +444,7 @@ export function AnimationLibraryCard({
       className="animation-preview-backdrop"
       data-testid="animation-preview-backdrop"
       onClick={(event) => {
-        if (event.target === event.currentTarget) setOpen(false);
+        if (event.target === event.currentTarget) closePreview();
       }}
     >
       <div
@@ -461,7 +461,7 @@ export function AnimationLibraryCard({
           aria-label="关闭动画预览"
           className="animation-preview-close"
           data-testid="animation-preview-close"
-          onClick={() => setOpen(false)}
+          onClick={closePreview}
           ref={closeButtonRef}
           type="button"
         >
@@ -619,7 +619,6 @@ export function AnimationLibraryCard({
           </p>
         ) : null}
       </article>
-      {selected && onSelect && <button type="button" className="workbench-animation-preview" onClick={openPreview}>预览动画</button>}
       {dialog && typeof document !== 'undefined' ? createPortal(dialog, document.body) : null}
     </>
   );

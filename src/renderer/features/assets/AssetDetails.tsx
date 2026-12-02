@@ -1,9 +1,11 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ZodError } from 'zod';
 import type { Asset, ImageAssetAuthorMetadata } from '../../../domain';
 import {
   ChevronRight,
   Ellipsis,
+  Film,
   Image,
   ImageOff,
   Music2,
@@ -19,12 +21,14 @@ import {
   audioMetadataState,
 } from './assetMetadataState';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
+import { AssetAudioPreview } from './AssetAudioPreview';
 
 export interface AssetDetailsProps {
   asset: Asset | null;
   references: readonly { label: string; path: string }[];
   busy: boolean;
   metadataEditingDisabled?: boolean;
+  mediaPreview?: { projectRoot: string; enabled: boolean; requested: boolean };
   onDelete: () => void;
   thumbnail?: ThumbnailState;
   presentation?: 'default' | 'portrait' | 'landscape';
@@ -62,13 +66,14 @@ function preview(
   thumbnail: ThumbnailState | undefined,
   onPreview: () => void,
   previewButtonRef: React.RefObject<HTMLButtonElement | null>,
+  originalPreviewEnabled?: boolean,
 ): React.JSX.Element {
-  if (asset.kind === 'audio') {
+  if (asset.kind !== 'image') {
     return (
       <div className="asset-details-preview-audio">
         <DecorativeIcon
           className="asset-details-preview-icon"
-          icon={Music2}
+          icon={asset.kind === 'audio' ? Music2 : Film}
           size={26}
         />
       </div>
@@ -81,11 +86,13 @@ function preview(
       <button
         aria-haspopup="dialog"
         aria-label="放大查看图片预览"
+        disabled={originalPreviewEnabled === false}
         className="asset-details-thumbnail-button"
         data-testid="asset-details-thumbnail"
         onClick={onPreview}
         ref={previewButtonRef}
         type="button"
+        title={originalPreviewEnabled === undefined ? undefined : '缩略图，点击查看原图'}
       >
         <img alt="" src={thumbnail.dataUrl} />
       </button>
@@ -125,6 +132,7 @@ export function AssetDetails({
   references,
   busy,
   metadataEditingDisabled = false,
+  mediaPreview,
   onDelete,
   thumbnail,
   presentation = 'default',
@@ -148,6 +156,7 @@ export function AssetDetails({
   const [formError, setFormError] = useState('');
   const [metadataConflict, setMetadataConflict] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [originalImage, setOriginalImage] = useState<{ url?: string; error?: string }>({});
   const [moreOpen, setMoreOpen] = useState(false);
   const [referencesExpanded, setReferencesExpanded] = useState(false);
   const referencesListId = useId();
@@ -166,6 +175,12 @@ export function AssetDetails({
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const previewCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const wasPreviewOpenRef = useRef(false);
+  const previewProjectRoot = mediaPreview?.projectRoot;
+  const previewEnabled = mediaPreview?.enabled ?? true;
+  const requestImagePreview = asset?.kind === 'image' && mediaPreview?.requested === true && previewEnabled;
+  const imagePreviewOpen = previewOpen && previewEnabled;
+  const imageAssetId = asset?.kind === 'image' ? asset.id : undefined;
+  const imageHash = asset?.kind === 'image' ? asset.sha256 : undefined;
 
   const imageDraftIsDirty =
     asset?.kind === 'image' &&
@@ -190,6 +205,29 @@ export function AssetDetails({
     setMoreOpen(false);
     setReferencesExpanded(false);
   }, [asset?.id]);
+
+  useEffect(() => {
+    if (requestImagePreview) setPreviewOpen(true);
+    if (!previewEnabled) setPreviewOpen(false);
+  }, [previewEnabled, requestImagePreview]);
+
+  useLayoutEffect(() => {
+    setOriginalImage({});
+    if (!imagePreviewOpen || !previewProjectRoot || !imageAssetId || !imageHash) return;
+    let active = true;
+    let url: string | undefined;
+    void window.pandaStage.assets.readCanvasImage({ projectRoot: previewProjectRoot, assetId: imageAssetId, sha256: imageHash })
+      .then(response => {
+        if (!active) return;
+        if (!response.ok) { setOriginalImage({ error: '无法读取原图，请检查源文件是否存在。' }); return; }
+        url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
+        setOriginalImage({ url });
+      }).catch(() => { if (active) setOriginalImage({ error: '无法读取原图，请重试。' }); });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [imageAssetId, imageHash, imagePreviewOpen, previewProjectRoot]);
 
   useEffect(() => {
     if (asset?.kind !== 'image') {
@@ -254,13 +292,13 @@ export function AssetDetails({
   }, [asset?.id, asset?.kind, imageDraftIsDirty, onDraftChange]);
 
   useEffect(() => {
-    if (previewOpen) {
+    if (imagePreviewOpen) {
       previewCloseButtonRef.current?.focus();
-    } else if (wasPreviewOpenRef.current) {
+    } else if (wasPreviewOpenRef.current && previewEnabled) {
       previewTriggerRef.current?.focus();
     }
-    wasPreviewOpenRef.current = previewOpen;
-  }, [previewOpen]);
+    wasPreviewOpenRef.current = imagePreviewOpen;
+  }, [imagePreviewOpen, previewEnabled]);
 
   if (!asset) {
     return (
@@ -349,7 +387,7 @@ export function AssetDetails({
     onCancelEdit?.();
   };
   const showPreview = (): void => {
-    if (asset.kind === 'image' && thumbnail?.status === 'ready') {
+    if (asset.kind === 'image' && previewEnabled && (previewProjectRoot || thumbnail?.status === 'ready')) {
       setPreviewOpen(true);
     }
   };
@@ -377,10 +415,12 @@ export function AssetDetails({
     <aside
       className={`asset-details asset-details-compact${presentation === 'portrait' ? ' asset-details-portrait' : ''}${presentation === 'landscape' ? ' asset-details-landscape' : ''}`}
       data-testid="asset-details"
+      data-docked-media={Boolean(mediaPreview) || undefined}
+      data-detail-asset-kind={asset.kind}
     >
       <header className="asset-details-header">
         <h2 id="asset-details-title">
-          {asset.kind === 'image' ? '编辑素材' : '素材信息'}
+          {mediaPreview ? asset.name : asset.kind === 'image' ? '编辑素材' : '素材信息'}
         </h2>
         <div className="asset-details-header-actions">
           <details
@@ -417,12 +457,18 @@ export function AssetDetails({
       </header>
 
       <div className="asset-details-summary">
-        <div className="asset-details-preview">
-          {preview(asset, thumbnail, showPreview, previewTriggerRef)}
-        </div>
+        {!(asset.kind === 'audio' && mediaPreview) && <div className="asset-details-preview">
+          {preview(asset, thumbnail, showPreview, previewTriggerRef, mediaPreview?.enabled)}
+        </div>}
         <div className="asset-details-summary-copy">
-          <span>{asset.kind === 'image' ? '图片' : '音频'}</span>
+          <span>{asset.kind === 'image' ? '图片' : asset.kind === 'video' ? '视频'
+            : mediaPreview && asset.mimeType === 'audio/wav' ? 'WAV' : mediaPreview && asset.mimeType === 'audio/mpeg' ? 'MP3' : '音频'}</span>
           <span>{dimensions(asset)}</span>
+          {asset.kind === 'audio' && mediaPreview && <AssetAudioPreview
+            projectRoot={mediaPreview.projectRoot} assetId={asset.id} sha256={asset.sha256}
+            enabled={mediaPreview.enabled} startRequested={mediaPreview.requested} />}
+          {asset.kind === 'image' && mediaPreview && thumbnail?.status !== 'ready' && previewEnabled &&
+            <button type="button" onClick={showPreview} ref={previewTriggerRef}>查看原图</button>}
           {references.length > 0 ? (
             <details
               className="asset-details-disclosure"
@@ -454,7 +500,7 @@ export function AssetDetails({
               </ul>
             </details>
           ) : null}
-          {asset.kind === 'audio' ? (
+          {asset.kind === 'audio' && !mediaPreview ? (
             <strong title={asset.name}>{asset.name}</strong>
           ) : null}
         </div>
@@ -550,7 +596,7 @@ export function AssetDetails({
         <strong className="asset-details-readonly-name">{asset.name}</strong>
       ) : null}
 
-      {metadataState ? (
+      {metadataState && (!mediaPreview || metadataState !== 'ready') ? (
         <div className="asset-details-audio-status">
           <span>音频分析</span>
           <span
@@ -582,7 +628,7 @@ export function AssetDetails({
         </p>
       ) : null}
 
-      {previewOpen && asset.kind === 'image' && thumbnail?.status === 'ready' ? (
+      {imagePreviewOpen && asset.kind === 'image' && (previewProjectRoot || thumbnail?.status === 'ready') ? createPortal(
         <div
           className="asset-thumbnail-preview-overlay"
           data-testid="asset-thumbnail-preview-overlay"
@@ -617,9 +663,12 @@ export function AssetDetails({
             >
               <DecorativeIcon icon={X} size={18} />
             </button>
-            <img alt={asset.name} src={thumbnail.dataUrl} />
+            {previewProjectRoot ? originalImage.error ? <p role="alert">{originalImage.error}</p>
+              : originalImage.url ? <img alt={asset.name} src={originalImage.url}
+                onError={() => setOriginalImage({ error: '无法显示原图。' })} /> : <p role="status">正在读取原图…</p>
+              : thumbnail?.status === 'ready' && <img alt={asset.name} src={thumbnail.dataUrl} />}
           </div>
-        </div>
+        </div>, document.body,
       ) : null}
     </aside>
   );

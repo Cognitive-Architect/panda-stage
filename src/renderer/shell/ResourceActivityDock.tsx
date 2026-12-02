@@ -578,7 +578,7 @@ export function ResourceActivityDock({
         setInternalActivity('assets');
         onActiveActivityChange?.('assets');
       }
-      setAssetView('browser');
+      if (!docked) setAssetView('browser');
       startImport(kind);
     },
   }));
@@ -683,13 +683,13 @@ export function ResourceActivityDock({
               <DecorativeIcon icon={WandSparkles} size={16} />
             </button> : null}
           </div>
-        ) : docked && activeActivity === 'assets' && assetView === 'browser' ? (
+        ) : docked && activeActivity === 'assets' ? (
           <div className="workbench-resource-bar">
             <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
               {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
                 aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
             </nav>
-            <button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
+            {assetView === 'browser' && <><button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
               <DecorativeIcon icon={Plus} size={15} />
             </button>
             <Menu.Root>
@@ -705,7 +705,7 @@ export function ResourceActivityDock({
                   <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
                 </Menu.Content>
               </Menu.Portal>
-            </Menu.Root>
+            </Menu.Root></>}
           </div>
         ) : !collapseLandscapeCharacterDetailHeader ? (
           <div className="resource-activity-header">
@@ -930,6 +930,7 @@ export function ResourceActivityDock({
               <AssetLibrary
                 closeRequestToken={assetReviewCloseRequest}
                 compactImport={docked}
+                mediaPreviewAvailable={activeActivity === 'assets' && surfaceOpen && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}

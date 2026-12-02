@@ -33,6 +33,9 @@ export interface AssetGridProps {
   onItemDragStart?(item: AssetLibraryItem, dataTransfer: DataTransfer): boolean;
   itemCommands?(item: AssetLibraryItem): readonly AssetObjectCommand[];
   itemEditor?(item: AssetLibraryItem): ReactNode;
+  animationPreviewItemId?: string | null;
+  previewAvailable?: boolean;
+  onCloseAnimationPreview?(): void;
 }
 
 export function AssetGrid({
@@ -57,6 +60,9 @@ export function AssetGrid({
   onItemDragStart,
   itemCommands,
   itemEditor,
+  animationPreviewItemId,
+  previewAvailable,
+  onCloseAnimationPreview,
 }: AssetGridProps): React.JSX.Element {
   if (items.length === 0) {
     return (
@@ -97,6 +103,9 @@ export function AssetGrid({
           onSelect={select}
           onActivate={onItemActivate ? () => onItemActivate(item) : undefined}
           onBrowserDragStart={onItemDragStart ? transfer => onItemDragStart(item, transfer) : undefined}
+          previewOpen={onCloseAnimationPreview ? animationPreviewItemId === item.id : undefined}
+          previewAvailable={previewAvailable}
+          onClosePreview={onCloseAnimationPreview}
         />
       ) : (
         <AssetCard

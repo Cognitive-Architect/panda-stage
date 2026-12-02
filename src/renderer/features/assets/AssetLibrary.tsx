@@ -13,7 +13,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
   scanAssetReferences,
   updateImageAssetAuthorMetadata,
@@ -124,6 +124,7 @@ export interface AssetLibraryProps {
   hideHeading?: boolean;
   showFlaAction?: boolean;
   compactImport?: boolean;
+  mediaPreviewAvailable?: boolean;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onGraphicCharacterCreated?(
@@ -144,6 +145,7 @@ export function AssetLibrary({
   hideHeading = false,
   showFlaAction = true,
   compactImport = false,
+  mediaPreviewAvailable = true,
   onImportGraphicInstance,
   onCreateCharacterFromGraphic,
   onGraphicCharacterCreated,
@@ -202,6 +204,8 @@ export function AssetLibrary({
   const liveDetailsAssetId = useRef(selectedAssetId);
   useLayoutEffect(() => { liveDetailsAssetId.current = selectedAssetId; }, [selectedAssetId]);
   const [selectedDetailsOpen, setSelectedDetailsOpen] = useState(false);
+  const [requestedAssetPreview, setRequestedAssetPreview] = useState<string | null>(null);
+  const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
   const pendingDelete = useRef<{ assetId: string; instanceId: number | null } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
@@ -289,6 +293,12 @@ export function AssetLibrary({
   const projectIdentity = JSON.stringify([
     liveSnapshot?.projectRoot, liveSnapshot?.project.id, projectInstanceId,
   ]);
+  useLayoutEffect(() => {
+    if (!mediaPreviewAvailable) {
+      setRequestedAssetPreview(null);
+      setAnimationPreview(null);
+    }
+  }, [mediaPreviewAvailable]);
   const previousProjectIdentity = useRef(projectIdentity);
   useEffect(() => {
     if (previousProjectIdentity.current !== projectIdentity) closeFlaReview();
@@ -419,6 +429,10 @@ export function AssetLibrary({
   );
   const visibleItemIds = useMemo(() => pageItems.map(item => item.id), [pageItems]);
   const browserSelection = useAssetBrowserSelection(projectIdentity, visibleItemIds);
+  useLayoutEffect(() => {
+    setAnimationPreview(current => current && current.projectIdentity === projectIdentity && view === 'browser' &&
+      !flaReviewOpen && visibleItemIds.includes(current.itemId) ? current : null);
+  }, [flaReviewOpen, projectIdentity, view, visibleItemIds]);
   const selectedItems = pageItems.filter(item => browserSelection.selectedIds.has(item.id));
   const batchImages = selectedImages(selectedItems);
   const batchKey = JSON.stringify([projectIdentity, selectedItems.map(item => item.id).sort()]);
@@ -472,6 +486,7 @@ export function AssetLibrary({
         ? lastOpenedAssetId.current ?? selectedAssetId
         : null;
       setSelectedDetailsOpen(false);
+      setRequestedAssetPreview(null);
       onViewChange('browser');
       return true;
     },
@@ -627,6 +642,7 @@ export function AssetLibrary({
   useEffect(() => {
     if (
       selectedAssetId &&
+      (!compactImport || view !== 'details' || !snapshot?.project.assets.some(asset => asset.id === selectedAssetId)) &&
       !pageEntries.some((entry) => entry.asset.id === selectedAssetId)
     ) {
       if (!closeSelectedDetails(false)) return;
@@ -635,7 +651,7 @@ export function AssetLibrary({
       setHasUnsavedMetadata(false);
       setAuthoritativeReferences([]);
     }
-  }, [closeSelectedDetails, pageEntries, selectedAssetId]);
+  }, [closeSelectedDetails, compactImport, pageEntries, selectedAssetId, snapshot, view]);
 
   useEffect(() => {
     if (page <= totalPages) return;
@@ -643,7 +659,7 @@ export function AssetLibrary({
   }, [page, totalPages]);
 
   useEffect(() => {
-    if (!selectedDetailsOpen) return;
+    if (!selectedDetailsOpen || (compactImport && view !== 'details')) return;
     const firstInput = detailsDialogRef.current?.querySelector<HTMLElement>(
       'input:not(:disabled), select:not(:disabled)',
     );
@@ -651,19 +667,20 @@ export function AssetLibrary({
       'button:not(:disabled), summary',
     );
     (firstInput ?? firstButton ?? detailsDialogRef.current)?.focus();
-  }, [selectedAssetId, selectedDetailsOpen]);
+  }, [compactImport, selectedAssetId, selectedDetailsOpen, view]);
 
   useEffect(() => {
-    if (!selectedDetailsOpen) return;
+    if (!selectedDetailsOpen || (compactImport && view !== 'details')) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.key !== 'Escape' || event.isComposing || (compactImport &&
+        (!(event.target instanceof Node) || !detailsDialogRef.current?.contains(event.target)))) return;
       event.preventDefault();
       event.stopPropagation();
       closeSelectedDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [closeSelectedDetails, selectedDetailsOpen]);
+  }, [closeSelectedDetails, compactImport, selectedDetailsOpen, view]);
 
   useEffect(() => {
     if (selectedDetailsOpen || !pendingFocusReturnAssetId.current) return;
@@ -738,7 +755,7 @@ export function AssetLibrary({
     return () => observer?.disconnect();
   }, [compactImport, entries, pageItems, selectedAssetId, snapshot, view, workbenchCategory]);
 
-  const selectAsset = (assetId: string, itemId?: string): boolean => {
+  const selectAsset = (assetId: string, itemId?: string, requestPreview = false): boolean => {
     if (pendingDelete.current?.assetId === assetId) return false;
     if (
       selectedDetailsOpen &&
@@ -748,12 +765,14 @@ export function AssetLibrary({
       return false;
     }
     setSelectedAssetId(assetId);
+    setRequestedAssetPreview(requestPreview ? assetId : null);
+    setAnimationPreview(null);
     setSelectedDetailsOpen(true);
     setHasUnsavedMetadata(false);
     setAuthoritativeReferences([]);
     lastOpenedAssetId.current = itemId ?? assetId;
     pendingFocusReturnAssetId.current = null;
-    if (!hideHeading) onViewChange('details');
+    if (compactImport || !hideHeading) onViewChange('details');
     else onViewChange('browser');
     return true;
   };
@@ -804,6 +823,21 @@ export function AssetLibrary({
 
   const itemCommands = (item: AssetLibraryItem): AssetObjectCommand[] => {
     const commands: AssetObjectCommand[] = [];
+    if (item.kind === 'animation') {
+      commands.push({ id: 'preview-animation', label: '预览动画', reason: mediaPreviewAvailable ? undefined : '请先停止舞台播放',
+        run: () => {
+          if (!mediaPreviewAvailable || !findCurrentItem(item.id)) return false;
+          setAnimationPreview({ projectIdentity, itemId: item.id });
+          return true;
+        } });
+    } else if (item.entry.asset.kind !== 'video') {
+      commands.push({ id: 'preview-media', label: item.entry.asset.kind === 'audio' ? '试听' : '查看原图',
+        reason: mediaPreviewAvailable && pendingDelete.current?.assetId !== item.entry.asset.id ? undefined : '暂时无法预览此素材',
+        run: () => {
+          const current = findCurrentItem(item.id);
+          return current?.kind === 'asset' && mediaPreviewAvailable ? selectAsset(current.entry.asset.id, current.id, true) : false;
+        } });
+    }
     if (item.kind !== 'asset' || item.entry.asset.kind !== 'video') {
       commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
     }
@@ -1138,8 +1172,8 @@ export function AssetLibrary({
   }, [flaReviewRequestToken, openFlaReview]);
 
   useEffect(() => {
-    if (view !== 'browser' && flaReviewOpen) closeFlaReview();
-  }, [closeFlaReview, flaReviewOpen, view]);
+    if (!compactImport && view !== 'browser' && flaReviewOpen) closeFlaReview();
+  }, [closeFlaReview, compactImport, flaReviewOpen, view]);
 
   // Portrait Assets keeps operation results and errors visible, but does not
   // reserve a row for the generic steady-state guidance copy.
@@ -1180,6 +1214,8 @@ export function AssetLibrary({
       pendingFocusReturnAssetId.current = null;
       setSelectedAssetId(null);
       setSelectedDetailsOpen(false);
+      setRequestedAssetPreview(null);
+      setAnimationPreview(null);
       setAuthoritativeReferences([]);
       setHasUnsavedMetadata(false);
       setMetadataErrors({});
@@ -1259,7 +1295,7 @@ export function AssetLibrary({
         snapshot={snapshot}
       />
       ) : null}
-      {view === 'browser' ? flaReviewOpen && flaInspection ? (
+      {flaReviewOpen && flaInspection ? (
         <FlaCompatibilityReviewSession
           inspection={flaInspection}
           onClose={closeFlaReview}
@@ -1330,28 +1366,27 @@ export function AssetLibrary({
             setStatus(response.ok ? '' : outcome.status);
           }}
         />
-      ) : (
+      ) : null}
+      {snapshot && crossProjectImportSession ? (
+        <ProjectResourceImportDialog
+          onClose={() => setCrossProjectImportSession(null)}
+          onImported={(result) => {
+            setCrossProjectImportSession(null);
+            const firstCreatedShotId = result.createdShotIds[0];
+            if (firstCreatedShotId) shotStore.select(firstCreatedShotId);
+            setStatus(describeCrossProjectImportResult(result));
+          }}
+          session={crossProjectImportSession}
+          snapshot={snapshot}
+        />
+      ) : null}
+      {view === 'browser' ? !flaReviewOpen && (
         <>
 
             {compactImport ? <nav aria-label="素材分类" className="workbench-asset-categories">
               {WORKBENCH_CATEGORIES.map(tab => <Button key={tab.id} variant="secondary"
                 aria-pressed={workbenchCategory === tab.id} onClick={() => chooseWorkbenchCategory(tab.id)}>{tab.label}</Button>)}
             </nav> : null}
-          {snapshot && crossProjectImportSession ? (
-            <ProjectResourceImportDialog
-              onClose={() => setCrossProjectImportSession(null)}
-              onImported={(result) => {
-                setCrossProjectImportSession(null);
-                const firstCreatedShotId = result.createdShotIds[0];
-                if (firstCreatedShotId) {
-                  shotStore.select(firstCreatedShotId);
-                }
-                setStatus(describeCrossProjectImportResult(result));
-              }}
-              session={crossProjectImportSession}
-              snapshot={snapshot}
-            />
-          ) : null}
           <div
             className="asset-library-filter-controls"
             data-testid="asset-library-filter-controls"
@@ -1544,6 +1579,9 @@ export function AssetLibrary({
                   return Boolean(current && projectInstanceId !== null && targetShot);
                 } : undefined}
                 itemCommands={compactImport ? itemCommands : undefined}
+                animationPreviewItemId={animationPreview?.projectIdentity === projectIdentity ? animationPreview.itemId : null}
+                previewAvailable={compactImport ? mediaPreviewAvailable : undefined}
+                onCloseAnimationPreview={compactImport ? () => setAnimationPreview(null) : undefined}
                 itemEditor={activeRenameDraft ? item => item.id === activeRenameDraft.itemId ? (
                   <AssetInlineRename key={item.id} name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
                     onChange={value => setRenameDraft(current => current ? { ...current, value } : null)}
@@ -1657,25 +1695,27 @@ export function AssetLibrary({
       ) : (
         <section
           aria-labelledby="asset-details-view-heading"
-          className="asset-details-view"
+          className={`asset-details-view${compactImport ? ' asset-details-view-compact' : ''}`}
           data-testid="asset-details-view"
+          ref={compactImport ? detailsDialogRef : undefined}
         >
           <div className="asset-details-view-heading">
-            <div>
+            {compactImport ? <h3 id="asset-details-view-heading" className="asset-library-heading-visually-hidden">素材详情</h3> : <div>
               <p className="eyebrow">素材浏览</p>
               <h3 id="asset-details-view-heading">素材详情</h3>
-            </div>
+            </div>}
             <button
               data-testid="asset-details-back"
-              onClick={() => onViewChange('browser')}
+              onClick={() => compactImport ? closeSelectedDetails() : onViewChange('browser')}
               type="button"
             >
+              {compactImport && <DecorativeIcon icon={ArrowLeft} size={16} />}
               返回素材库
             </button>
           </div>
-          {!selectedDetailsOpen ? (
+          {compactImport || !selectedDetailsOpen ? (
             <AssetDetails
-              key={selectedAsset?.id ?? 'empty'}
+              key={`${projectIdentity}:${selectedAsset?.id ?? 'empty'}`}
               asset={selectedAsset}
               busy={busy}
               metadataEditingDisabled={pendingDelete.current?.assetId === selectedAsset?.id && selectedAsset !== null}
@@ -1685,7 +1725,11 @@ export function AssetLibrary({
                 selectedAsset ? metadataErrors[selectedAsset.id] : undefined
               }
               onDraftChange={reportMetadataDraftChange}
-              onRequestClose={() => closeSelectedDetails()}
+              onRequestClose={compactImport ? undefined : () => closeSelectedDetails()}
+              mediaPreview={compactImport && snapshot && selectedAsset ? {
+                projectRoot: snapshot.projectRoot, enabled: mediaPreviewAvailable,
+                requested: requestedAssetPreview === selectedAsset.id,
+              } : undefined}
               onSaveImageMetadata={saveImageMetadata}
               onRefreshMetadata={
                 selectedAsset
@@ -1698,7 +1742,7 @@ export function AssetLibrary({
           ) : null}
         </section>
       )}
-      {selectedAsset && selectedDetailsOpen ? (
+      {!compactImport && selectedAsset && selectedDetailsOpen ? (
         <section
           role="presentation"
           className="asset-details-overlay"
