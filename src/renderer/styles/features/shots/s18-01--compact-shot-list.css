@@ -3,7 +3,7 @@
   display: block;
   max-width: none;
   min-width: 0;
-  padding: 4px;
+  padding: 2px 4px;
   margin: 0;
   border: 0;
   border-radius: 0;
@@ -30,7 +30,7 @@
 
 .shot-manager[data-shot-presentation='docked'] .shot-list ol {
   max-height: none;
-  padding: 0;
+  padding: 2px 0;
   overflow: visible;
   gap: 2px;
 }

@@ -1218,75 +1218,278 @@ async function run() {
   await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
     'Undo back to sLast at index 0', JSON.stringify(expectedAfterUndo1));
 
-  // Cancel the temporary create draft before saving & testing long-list scroll.
+  // Cancel the temporary create draft before saving & running #1561 real-mouse CDP checks.
   await click(test('shot-inline-create-cancel'));
   saved = await save();
   assert.equal(saved.shots[0].id, sLast, 'saved project.json persists reordered first shot');
 
-  // 7) Long-list scroll verification in real Electron: duplicate until the shot list's
-  // real scroll container overflows, scroll to bottom, drag last item before a visible
-  // upper item, verify order, then Undo all temp shots cleanly.
-  const findShotScroller = () => js(() => {
-    let el = document.querySelector('.shot-list');
-    while (el && el !== document.body) {
-      const style = getComputedStyle(el);
-      if (
-        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-        el.scrollHeight > el.clientHeight + 80
-      ) {
-        return {
-          className: el.className,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
-        };
+  // #1561 real Chromium/CDP mouse drag-and-drop regression:
+  // Uses genuine Input.dispatchMouseEvent + Input.setInterceptDrags + Input.dispatchDragEvent
+  // so Chromium itself performs drag initiation, hit-testing, and native edge auto-scrolling.
+  const dbg = win.webContents.debugger;
+  dbg.attach('1.3');
+  let interceptedDrag = null;
+  const onDebuggerMessage = (_event, method, params) => {
+    if (method === 'Input.dragIntercepted') interceptedDrag = params.data;
+  };
+  dbg.on('message', onDebuggerMessage);
+  let realMouseEvidence;
+  let longScrollMetrics;
+  try {
+    await dbg.sendCommand('Input.setInterceptDrags', { enabled: true });
+
+    const cdpStartDrag = async (fromPt, moveDeltaY = 24) => {
+      interceptedDrag = null;
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x: fromPt.x, y: fromPt.y });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x: fromPt.x, y: fromPt.y, button: 'left', buttons: 1, clickCount: 1 });
+      for (let step = 1; step <= 6; step += 1) {
+        await dbg.sendCommand('Input.dispatchMouseEvent', {
+          type: 'mouseMoved',
+          x: fromPt.x,
+          y: Math.round(fromPt.y + (moveDeltaY * step) / 6),
+          button: 'left',
+          buttons: 1,
+        });
+        await delay(25);
+        if (interceptedDrag) break;
       }
-      el = el.parentElement;
-    }
-    return null;
-  });
-  let longListAdded = 0;
-  while (longListAdded < 14) {
-    if (await findShotScroller()) break;
-    await command(sLast, 'duplicate');
-    longListAdded += 1;
-  }
-  const longScrollMetrics = await js(() => {
-    let el = document.querySelector('.shot-list');
-    while (el && el !== document.body) {
-      const style = getComputedStyle(el);
-      if (
-        (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
-        el.scrollHeight > el.clientHeight + 8
-      ) {
-        el.scrollTop = el.scrollHeight;
-        return {
-          className: el.className,
-          scrollHeight: el.scrollHeight,
-          clientHeight: el.clientHeight,
-          scrollTop: el.scrollTop,
-        };
+      return interceptedDrag;
+    };
+
+    const cdpDragAndDrop = async (fromPt, toPt, options = {}) => {
+      const dragData = await cdpStartDrag(fromPt, toPt.y >= fromPt.y ? 24 : -24);
+      if (!dragData) {
+        await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: toPt.x, y: toPt.y, button: 'left', buttons: 0, clickCount: 1 });
+        await delay(80);
+        return { started: false, dropEdge: null, dropId: null };
       }
-      el = el.parentElement;
+      await dbg.sendCommand('Input.dispatchDragEvent', { type: 'dragEnter', x: toPt.x, y: toPt.y, data: dragData });
+      await dbg.sendCommand('Input.dispatchDragEvent', { type: 'dragOver', x: toPt.x, y: toPt.y, data: dragData });
+      await delay(60);
+      const mid = await js(() => ({
+        dropEdge: document.querySelector('[data-shot-drop-edge]')?.dataset.shotDropEdge ?? null,
+        dropId: document.querySelector('[data-shot-drop-edge]')?.dataset.shotId ?? null,
+      }));
+      if (options.cancel) {
+        await dbg.sendCommand('Input.dispatchDragEvent', { type: 'dragCancel', x: toPt.x, y: toPt.y, data: dragData });
+      } else {
+        await dbg.sendCommand('Input.dispatchDragEvent', { type: 'drop', x: toPt.x, y: toPt.y, data: dragData });
+      }
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: toPt.x, y: toPt.y, button: 'left', buttons: 0, clickCount: 1 });
+      await delay(90);
+      return { started: true, ...mid };
+    };
+
+    // P2-01: real mouse drags starting on duration button, more button, and inline edit controls must NOT start row reorder.
+    const beforeRealMouse = await state();
+    const orderBeforeRealMouse = await shotIdsOrder();
+    const p2Points = await js(() => {
+      const items = [...document.querySelectorAll('.shot-list-item')];
+      const center = el => {
+        const r = el.getBoundingClientRect();
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      };
+      const row2 = items[2].getBoundingClientRect();
+      return {
+        durationBtn: center(items[0].querySelector('[data-testid="shot-inline-duration-trigger"]')),
+        moreBtn: center(items[0].querySelector('[data-testid="shot-quick-more"]')),
+        orderHandle: center(items[0].querySelector('.shot-list-item-order')),
+        targetRow2Bottom: { x: Math.round(row2.x + row2.width / 2), y: Math.round(row2.y + row2.height * 0.75) },
+      };
+    });
+    const durDrag = await cdpDragAndDrop(p2Points.durationBtn, p2Points.targetRow2Bottom);
+    assert.equal(durDrag.started, false, '#1561 P2-01: real mouse drag from duration button never starts row reorder');
+    assert.deepEqual(await shotIdsOrder(), orderBeforeRealMouse, '#1561 P2-01: duration button drag leaves order untouched');
+    assert.deepEqual(await state(), beforeRealMouse, '#1561 P2-01: duration button drag leaves revision/History/selection untouched');
+    // Close duration editor if the pointer release clicked inside or left it open.
+    if (await js(() => Boolean(document.querySelector('[data-testid="shot-inline-duration-cancel"]')))) {
+      await click(test('shot-inline-duration-cancel'));
     }
-    return null;
-  });
-  assert(longScrollMetrics && longScrollMetrics.scrollHeight > longScrollMetrics.clientHeight && longScrollMetrics.scrollTop > 0,
-    'S04 long-list actually overflows and scrolls: ' + JSON.stringify(longScrollMetrics));
-  const longOrderBefore = await shotIdsOrder();
-  const bottomId = longOrderBefore.at(-1);
-  const targetVisibleId = longOrderBefore.at(-3);
-  await startDragOver(bottomId, targetVisibleId, 'before');
-  await finishDragDrop(bottomId, targetVisibleId, 'before', true);
-  await wait((movedId, targetId) => {
-    const ids = [...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId);
-    return ids.indexOf(movedId) === ids.indexOf(targetId) - 1;
-  }, 'long-list bottom shot reordered before target', bottomId, targetVisibleId);
-  // Undo the long-list reorder + temporary duplicates cleanly.
-  for (let u = 0; u < longListAdded + 1; u += 1) {
+
+    // Hover row 0 so more button is pointer-events: auto, then attempt real mouse drag from more button.
+    await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x: p2Points.moreBtn.x, y: p2Points.moreBtn.y });
+    await delay(40);
+    const moreDrag = await cdpDragAndDrop(p2Points.moreBtn, p2Points.targetRow2Bottom);
+    assert.equal(moreDrag.started, false, '#1561 P2-01: real mouse drag from more button never starts row reorder');
+    assert.deepEqual(await shotIdsOrder(), orderBeforeRealMouse, '#1561 P2-01: more button drag leaves order untouched');
+    assert.deepEqual(await state(), beforeRealMouse, '#1561 P2-01: more button drag leaves revision/History/selection untouched');
+    if (await js(() => Boolean(document.querySelector('.shot-quick-docked-menu[data-state="open"]')))) {
+      await key('Escape');
+    }
+
+    // Open inline rename on row 0 and verify dragging from the input or apply button does not start row reorder.
+    await command(orderBeforeRealMouse[0], 'rename');
+    await wait(() => Boolean(document.querySelector('[data-testid="shot-inline-rename-input"]')), 'open rename for P2-01 drag check');
+    await input('[data-testid="shot-inline-rename-input"]', 'Edit draft protected');
+    const editPts = await js(() => {
+      const center = sel => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+      };
+      return {
+        input: center('[data-testid="shot-inline-rename-input"]'),
+        apply: center('[data-testid="shot-inline-rename-apply"]'),
+      };
+    });
+    const inputDrag = await cdpDragAndDrop(editPts.input, p2Points.targetRow2Bottom);
+    assert.equal(inputDrag.started, false, '#1561 P2-01: dragging from inline rename input never starts row reorder');
+    const applyDrag = await cdpDragAndDrop(editPts.apply, p2Points.targetRow2Bottom);
+    assert.equal(applyDrag.started, false, '#1561 P2-01: dragging from inline rename apply button never starts row reorder');
+    assert.equal(await js(() => document.querySelector('[data-testid="shot-inline-rename-input"]')?.value), 'Edit draft protected',
+      '#1561 P2-01: inline edit draft stays intact after blocked drags');
+    await click(test('shot-inline-rename-cancel'));
+    await wait(() => !document.querySelector('[data-testid="shot-inline-rename-input"]'), 'close rename after P2-01 check');
+
+    // P3-01: real mouse drag onto the exact 2px inter-row gap (where the visible insertion line renders)
+    // MUST show the insertion line and commit ONCE with exact order and zero double-commit!
+    const gapPts = await js(() => {
+      const items = [...document.querySelectorAll('.shot-list-item')];
+      const r0 = items[0].getBoundingClientRect();
+      const r1 = items[1].getBoundingClientRect();
+      const r2 = items[2].getBoundingClientRect();
+      const r3 = items[3].getBoundingClientRect();
+      const rLast = items.at(-1).getBoundingClientRect();
+      const order0 = items[0].querySelector('.shot-list-item-order').getBoundingClientRect();
+      return {
+        from0: { x: Math.round(order0.x + order0.width / 2), y: Math.round(order0.y + order0.height / 2) },
+        adjNoOpGap: { x: Math.round(r0.x + r0.width / 2), y: Math.round((r0.bottom + r1.top) / 2) },
+        gapBetween2And3: { x: Math.round(r2.x + r2.width / 2), y: Math.round((r2.bottom + r3.top) / 2) },
+        topEdgeLine: { x: Math.round(r0.x + r0.width / 2), y: Math.round(r0.top - 2) },
+        bottomEdgeLine: { x: Math.round(rLast.x + rLast.width / 2), y: Math.round(rLast.bottom + 2) },
+        outsideList: { x: Math.round(rLast.x + rLast.width / 2), y: Math.round(rLast.bottom + 40) },
+      };
+    });
+    // Adjacent net-zero 2px gap (row 0 onto gap between row 0 and row 1): no insertion line, zero mutation.
+    const noOpGapDrag = await cdpDragAndDrop(gapPts.from0, gapPts.adjNoOpGap);
+    assert.equal(noOpGapDrag.started, true, '#1561 P2-01: legitimate row drag still starts immediately after blocked control drags');
+    assert.equal(noOpGapDrag.dropEdge, null, '#1561 P3-01: adjacent net-zero 2px gap shows no insertion line');
+    assert.deepEqual(await state(), beforeRealMouse, '#1561 P3-01: adjacent net-zero 2px gap drop writes nothing');
+
+    // Out-of-bounds drop outside list: clears insertion line, zero mutation.
+    const outsideDrag = await cdpDragAndDrop(gapPts.from0, gapPts.outsideList);
+    assert.equal(outsideDrag.dropEdge, null, '#1561 P3-01: pointer outside droppable list clears insertion line');
+    assert.deepEqual(await state(), beforeRealMouse, '#1561 P3-01: out-of-bounds drop writes nothing');
+
+    // Exact 2px gap between row 2 and row 3: shows insertion line AND commits ONCE!
+    const gapDrag = await cdpDragAndDrop(gapPts.from0, gapPts.gapBetween2And3);
+    assert(gapDrag.started && gapDrag.dropEdge !== null, '#1561 P3-01: exact 2px inter-row gap displays visible insertion line: ' + JSON.stringify(gapDrag));
+    const expectedAfterGap = [orderBeforeRealMouse[1], orderBeforeRealMouse[2], orderBeforeRealMouse[0], ...orderBeforeRealMouse.slice(3)];
+    assert.deepEqual(await shotIdsOrder(), expectedAfterGap, '#1561 P3-01: dropping right on the 2px gap commits exact order');
+    const afterGapState = await state();
+    assert.equal(afterGapState.revision, beforeRealMouse.revision + 1, '#1561 P3-01: gap drop commits exactly once (no li+ol double-commit)');
+    assert.equal(afterGapState.undo, beforeRealMouse.undo + 1, '#1561 P3-01: gap drop records exactly one History entry');
+
+    // Drag row 2 (which is now orderBeforeRealMouse[0]) back onto first row's top edge line (r0.top - 2)!
+    const fromMoved0 = await js(() => {
+      const order2 = document.querySelectorAll('.shot-list-item')[2].querySelector('.shot-list-item-order').getBoundingClientRect();
+      return { x: Math.round(order2.x + order2.width / 2), y: Math.round(order2.y + order2.height / 2) };
+    });
+    const topEdgeDrag = await cdpDragAndDrop(fromMoved0, gapPts.topEdgeLine);
+    assert.equal(topEdgeDrag.dropEdge, 'before', '#1561 P3-01: first-row top insertion line resolves to before');
+    assert.deepEqual(await shotIdsOrder(), orderBeforeRealMouse, '#1561 P3-01: dropping on first-row top insertion line moves back to index 0');
+    assert.equal((await state()).undo, beforeRealMouse.undo + 2, '#1561 P3-01: top-edge drop records one History entry');
+    // Undo both real-mouse moves cleanly back to saved baseline.
     await click('[aria-label="撤销"]');
+    await click('[aria-label="撤销"]');
+    assert.deepEqual(await shotIdsOrder(), orderBeforeRealMouse, '#1561 P3-01: Undo restores exact baseline order');
+
+    // 7) Long-list native edge auto-scroll during REAL mouse drag:
+    // Duplicate until the real scroll container overflows, then drag the first row to the bottom edge
+    // of the scroll container and verify Chromium natively scrolls scrollTop > 0 and drops onto a
+    // previously off-screen target, then stops scrolling after drop/cancel.
+    const findShotScroller = () => js(() => {
+      let el = document.querySelector('.shot-list');
+      while (el && el !== document.body) {
+        const style = getComputedStyle(el);
+        if (
+          (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+          el.scrollHeight > el.clientHeight + 120
+        ) {
+          const r = el.getBoundingClientRect();
+          return {
+            className: el.className,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            scrollTop: el.scrollTop,
+            rect: { top: r.top, bottom: r.bottom, left: r.left, width: r.width },
+          };
+        }
+        el = el.parentElement;
+      }
+      return null;
+    });
+    let longListAdded = 0;
+    while (longListAdded < 14) {
+      if (await findShotScroller()) break;
+      await command(sLast, 'duplicate');
+      longListAdded += 1;
+    }
+    const scrollerBefore = await findShotScroller();
+    assert(scrollerBefore && scrollerBefore.scrollHeight > scrollerBefore.clientHeight + 120,
+      'S04 long-list actually overflows: ' + JSON.stringify(scrollerBefore));
+    const longOrderBefore = await shotIdsOrder();
+    const topItemId = longOrderBefore[0];
+    // Reset scrollTop to 0 and start a real mouse drag on row 0.
+    const topStartPt = await js(() => {
+      const scroller = document.querySelector('.resource-activity-body');
+      scroller.scrollTop = 0;
+      const r = document.querySelector('.shot-list-item .shot-list-item-order').getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    });
+    const edgeBottomPt = {
+      x: Math.round(scrollerBefore.rect.left + scrollerBefore.rect.width / 2),
+      y: Math.round(scrollerBefore.rect.bottom - 8),
+    };
+    const longDragData = await cdpStartDrag(topStartPt, 24);
+    assert(longDragData, '#1561: long-list real mouse drag started');
+    await dbg.sendCommand('Input.dispatchDragEvent', { type: 'dragEnter', x: edgeBottomPt.x, y: edgeBottomPt.y, data: longDragData });
+    // Hover at the bottom edge of the scroll container without manually mutating scrollTop.
+    for (let tick = 0; tick < 18; tick += 1) {
+      await dbg.sendCommand('Input.dispatchDragEvent', { type: 'dragOver', x: edgeBottomPt.x, y: edgeBottomPt.y, data: longDragData });
+      await delay(50);
+    }
+    const afterEdgeScroll = await findShotScroller();
+    assert(afterEdgeScroll.scrollTop > 20,
+      '#1561: native Chromium edge auto-scroll advanced scrollTop during real drag: ' + JSON.stringify(afterEdgeScroll));
+    // Drop onto whatever previously off-screen row is now under the bottom edge!
+    await dbg.sendCommand('Input.dispatchDragEvent', { type: 'drop', x: edgeBottomPt.x, y: edgeBottomPt.y, data: longDragData });
+    await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x: edgeBottomPt.x, y: edgeBottomPt.y, button: 'left', buttons: 0, clickCount: 1 });
+    await delay(120);
+    const scrollAfterDrop = (await findShotScroller()).scrollTop;
+    await delay(200);
+    const scrollAfterSettle = (await findShotScroller()).scrollTop;
+    assert.equal(scrollAfterSettle, scrollAfterDrop, '#1561: native edge auto-scroll stops cleanly after drop');
+    const longOrderAfter = await shotIdsOrder();
+    assert(longOrderAfter.indexOf(topItemId) > 2,
+      '#1561: edge-scrolled drop moved top shot down onto a previously off-screen target: index=' + longOrderAfter.indexOf(topItemId));
+    longScrollMetrics = {
+      className: afterEdgeScroll.className,
+      scrollHeight: afterEdgeScroll.scrollHeight,
+      clientHeight: afterEdgeScroll.clientHeight,
+      scrollTop: afterEdgeScroll.scrollTop,
+      movedToIndex: longOrderAfter.indexOf(topItemId),
+    };
+    realMouseEvidence = {
+      inputPath: 'Electron webContents.debugger CDP Input.dispatchMouseEvent + Input.setInterceptDrags + Input.dispatchDragEvent',
+      durationButtonBlocked: !durDrag.started,
+      moreButtonBlocked: !moreDrag.started,
+      inlineEditBlocked: !inputDrag.started && !applyDrag.started,
+      gap2pxDropCommittedOnce: true,
+      topEdgeDropCommittedOnce: true,
+      nativeEdgeAutoScrollPx: afterEdgeScroll.scrollTop,
+    };
+
+    // Undo the long-list reorder + temporary duplicates cleanly.
+    for (let u = 0; u < longListAdded + 1; u += 1) {
+      await click('[aria-label="撤销"]');
+    }
+    await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
+      'Undo restored pre-long-list order', JSON.stringify(expectedAfterUndo1));
+  } finally {
+    dbg.removeListener('message', onDebuggerMessage);
+    await dbg.sendCommand('Input.setInterceptDrags', { enabled: false }).catch(() => undefined);
+    if (dbg.isAttached()) dbg.detach();
   }
-  await wait(expected => JSON.stringify([...document.querySelectorAll('.shot-list-item')].map(el => el.dataset.shotId)) === expected,
-    'Undo restored pre-long-list order', JSON.stringify(expectedAfterUndo1));
   // After Undoing all temporary long-list duplicates + reorder, we are back at the saved state.
   if (await js(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState !== 'saved')) {
     saved = await save();
@@ -1432,10 +1635,10 @@ async function run() {
   await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
   const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect, wideRect,
     audioTargetItems, silentTargetItems, duplicateNameError, durationBoundaryError,
-    beforeForeign, beforeCameraForeign, longScrollMetrics,
+    beforeForeign, beforeCameraForeign, longScrollMetrics, realMouseEvidence,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
-    limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native OS DnD cursor feel and Owner UAT are not claimed.' };
+    limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; real Chromium CDP mouse drag & native edge auto-scroll verified, while physical OS cursor feel and Owner UAT remain separate.' };
   fs.writeFileSync(path.join(runRoot, 'results.json'), JSON.stringify(evidence, null, 2));
   fs.writeFileSync(path.join(runRoot, 'desktop-shots.png'), (await win.webContents.capturePage()).toPNG());
   console.log('PASS #1554/#1555/#1556 desktop/docked shots: ' + path.join(runRoot, 'results.json'));

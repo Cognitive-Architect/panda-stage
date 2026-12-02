@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { DragEvent, KeyboardEvent, ReactNode } from 'react';
 import type { Project, Shot } from '../../../domain';
 import { ShotCreateForm } from './ShotCreateForm';
 import { ShotListItem, type ShotInlineEditDraft } from './ShotListItem';
@@ -6,7 +6,26 @@ import type {
   ShotObjectCommand,
   ShotObjectEditorKind,
 } from './shotObjectCommands';
-import type { ShotDragPreview, ShotDropEdge } from './shotReorder';
+import {
+  resolveShotListDropTarget,
+  SHOT_DRAG_TYPE,
+  type ShotDragPreview,
+  type ShotDropEdge,
+  type ShotListRowBounds,
+} from './shotReorder';
+
+function measureShotListRows(listElement: HTMLOListElement): ShotListRowBounds[] {
+  const rows: ShotListRowBounds[] = [];
+  for (const element of listElement.querySelectorAll<HTMLLIElement>(
+    ':scope > .shot-list-item[data-shot-id]',
+  )) {
+    const id = element.dataset.shotId;
+    if (!id) continue;
+    const rect = element.getBoundingClientRect();
+    rows.push({ id, top: rect.top, bottom: rect.bottom });
+  }
+  return rows;
+}
 
 export function nextAvailableShotName(
   shots: readonly Pick<Shot, 'name'>[],
@@ -99,6 +118,40 @@ export function ShotList({
 }: ShotListProps): React.JSX.Element {
   const suggestedName = nextAvailableShotName(shots);
 
+  const handleListDragOver = (event: DragEvent<HTMLOListElement>): void => {
+    if (!onDragOverShot) return;
+    const hit = resolveShotListDropTarget(
+      event.clientY,
+      measureShotListRows(event.currentTarget),
+    );
+    if (!hit) {
+      onDragLeaveList?.();
+      return;
+    }
+    if (!onDragOverShot(hit.targetId, hit.edge)) {
+      return;
+    }
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'move';
+  };
+
+  const handleListDrop = (event: DragEvent<HTMLOListElement>): void => {
+    if (!onDropShotEdge) return;
+    const hit = resolveShotListDropTarget(
+      event.clientY,
+      measureShotListRows(event.currentTarget),
+    );
+    if (!hit) {
+      onDragEndShot?.();
+      return;
+    }
+    const transferredSourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
+    if (transferredSourceId) {
+      event.preventDefault();
+    }
+    onDropShotEdge(hit.targetId, hit.edge, transferredSourceId);
+  };
+
   return (
     <aside
       aria-label={showHeading ? undefined : '镜头列表'}
@@ -131,6 +184,8 @@ export function ShotList({
               onDragLeaveList();
             }
           }}
+          onDragOver={onDragOverShot ? handleListDragOver : undefined}
+          onDrop={onDropShotEdge ? handleListDrop : undefined}
         >
           {shots.map((shot, index) => (
             <ShotListItem
@@ -151,10 +206,8 @@ export function ShotList({
               onCommitInlineDuration={onCommitInlineDuration}
               onCommitInlineRename={onCommitInlineRename}
               onDragEndShot={onDragEndShot}
-              onDragOverShot={onDragOverShot}
               onDragStartShot={onDragStartShot}
               onDropShot={onMove}
-              onDropShotEdge={onDropShotEdge}
               onInlineEditDraftChange={onInlineEditDraftChange}
               onRowKeyDown={onRowKeyDown}
               onSelect={onSelect}

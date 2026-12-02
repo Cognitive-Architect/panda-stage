@@ -8,6 +8,7 @@ import {
   computeShotReorderDestinationIndex,
   isShotDragDisallowedTarget,
   resolveShotDropEdge,
+  resolveShotListDropTarget,
   resolveShotReorderPlan,
   SHOT_DRAG_TYPE,
   validateShotReorderCommit,
@@ -52,12 +53,36 @@ describe('#1560 Shot insertion-style reorder math & ShotService.move integration
     expect(computeShotReorderDestinationIndex(3, 0, 'after')).toBe(1);
   });
 
-  it('resolves drop edge using the row vertical midpoint', () => {
+  it('resolves drop edge using the row vertical midpoint and covers inter-row gaps & list edges without dead zones', () => {
     const rect = { top: 100, height: 44 }; // midpoint = 122
     expect(resolveShotDropEdge(100, rect)).toBe('before');
     expect(resolveShotDropEdge(121.9, rect)).toBe('before');
     expect(resolveShotDropEdge(122, rect)).toBe('after');
     expect(resolveShotDropEdge(143, rect)).toBe('after');
+
+    const rows = [
+      { id: 'A', top: 100, bottom: 144 },
+      { id: 'B', top: 146, bottom: 190 }, // 2px gap: 144..146
+      { id: 'C', top: 192, bottom: 236 }, // 2px gap: 190..192
+    ];
+    // Top edge insertion line band (100 - 6 .. 100)
+    expect(resolveShotListDropTarget(98, rows)).toEqual({ targetId: 'A', edge: 'before' });
+    expect(resolveShotListDropTarget(90, rows)).toBeNull();
+    // Row interior
+    expect(resolveShotListDropTarget(110, rows)).toEqual({ targetId: 'A', edge: 'before' });
+    expect(resolveShotListDropTarget(135, rows)).toEqual({ targetId: 'A', edge: 'after' });
+    // Exact 2px gap between A and B (144..146)
+    expect(resolveShotListDropTarget(144.5, rows)).toEqual({ targetId: 'A', edge: 'after' });
+    expect(resolveShotListDropTarget(145, rows)).toEqual({ targetId: 'B', edge: 'before' });
+    expect(resolveShotListDropTarget(145.5, rows)).toEqual({ targetId: 'B', edge: 'before' });
+    // Exact 2px gap between B and C (190..192)
+    expect(resolveShotListDropTarget(191, rows)).toEqual({ targetId: 'C', edge: 'before' });
+    // Bottom edge insertion line band (236 .. 236 + 6)
+    expect(resolveShotListDropTarget(238, rows)).toEqual({ targetId: 'C', edge: 'after' });
+    expect(resolveShotListDropTarget(250, rows)).toBeNull();
+    // Empty list or non-finite Y
+    expect(resolveShotListDropTarget(120, [])).toBeNull();
+    expect(resolveShotListDropTarget(Number.NaN, rows)).toBeNull();
   });
 
   it('produces exact Shot ID sequences when applied through ShotService.move', () => {
@@ -240,6 +265,7 @@ describe('#1560 Shot drag session lifecycle & commit guard', () => {
       }) as unknown as EventTarget;
     expect(isShotDragDisallowedTarget(match('input'))).toBe(true);
     expect(isShotDragDisallowedTarget(match('[data-shot-inline-editor="true"]'))).toBe(true);
+    expect(isShotDragDisallowedTarget(match('.shot-inline-editor-strip'))).toBe(true);
     expect(isShotDragDisallowedTarget(match('[data-testid="shot-inline-duration-trigger"]'))).toBe(true);
     expect(isShotDragDisallowedTarget(match('[data-testid="shot-quick-more"]'))).toBe(true);
     expect(isShotDragDisallowedTarget(null)).toBe(false);

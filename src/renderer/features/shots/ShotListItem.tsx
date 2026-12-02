@@ -22,7 +22,6 @@ import {
 } from './shotObjectEditing';
 import {
   isShotDragDisallowedTarget,
-  resolveShotDropEdge,
   SHOT_DRAG_TYPE,
   type ShotDropEdge,
 } from './shotReorder';
@@ -56,12 +55,6 @@ export interface ShotListItemProps {
   isDragging?: boolean;
   dropEdge?: ShotDropEdge | null;
   onDragStartShot?: (shotId: string) => boolean;
-  onDragOverShot?: (targetId: string, edge: ShotDropEdge) => boolean;
-  onDropShotEdge?: (
-    targetId: string,
-    edge: ShotDropEdge,
-    transferredSourceId: string,
-  ) => void;
   onDragEndShot?: () => void;
   onStartInlineEdit?: (shotId: string, kind: ShotObjectEditorKind) => void;
   onInlineEditDraftChange?: (
@@ -298,8 +291,6 @@ export function ShotListItem({
   isDragging,
   dropEdge = null,
   onDragStartShot,
-  onDragOverShot,
-  onDropShotEdge,
   onDragEndShot,
   onStartInlineEdit,
   onInlineEditDraftChange,
@@ -311,22 +302,30 @@ export function ShotListItem({
   const [localDragging, setLocalDragging] = useState(false);
   const rowElement = useRef<HTMLLIElement>(null);
   const focusableRowRef = useRef<HTMLDivElement>(null);
+  const dragStartBlockedRef = useRef(false);
 
   const isDocked = Boolean(objectCommands);
   const isEditing = isDocked && inlineEditDraft !== null;
   const inlineError = isEditing ? inlineEditDraft.error : null;
-  const controlledDrag = Boolean(
-    onDragStartShot && onDragOverShot && onDropShotEdge && onDragEndShot,
-  );
+  const controlledDrag = Boolean(onDragStartShot && onDragEndShot);
   const dragging = controlledDrag ? Boolean(isDragging) : localDragging;
 
+  useEffect(() => {
+    dragStartBlockedRef.current = false;
+  }, [shot.id, disabled, dragDisabled, isEditing]);
+
+  const recordPointerOrigin = (target: EventTarget | null): void => {
+    dragStartBlockedRef.current = isShotDragDisallowedTarget(target);
+  };
+  const clearPointerOrigin = (): void => {
+    dragStartBlockedRef.current = false;
+  };
+
   const startDrag = (event: DragEvent<HTMLLIElement>): void => {
-    if (
-      disabled ||
-      dragDisabled ||
-      isEditing ||
-      isShotDragDisallowedTarget(event.target)
-    ) {
+    const blockedByOrigin =
+      dragStartBlockedRef.current || isShotDragDisallowedTarget(event.target);
+    dragStartBlockedRef.current = false;
+    if (disabled || dragDisabled || isEditing || blockedByOrigin) {
       event.preventDefault();
       return;
     }
@@ -341,40 +340,14 @@ export function ShotListItem({
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData(SHOT_DRAG_TYPE, shot.id);
   };
-  const dragOver = (event: DragEvent<HTMLLIElement>): void => {
-    if (!controlledDrag) {
-      event.preventDefault();
-      return;
-    }
-    const edge = resolveShotDropEdge(
-      event.clientY,
-      event.currentTarget.getBoundingClientRect(),
-    );
-    if (!onDragOverShot?.(shot.id, edge)) {
-      return;
-    }
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'move';
-  };
-  const drop = (event: DragEvent<HTMLLIElement>): void => {
-    if (controlledDrag) {
-      const transferredSourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
-      if (transferredSourceId) {
-        event.preventDefault();
-      }
-      const edge = resolveShotDropEdge(
-        event.clientY,
-        event.currentTarget.getBoundingClientRect(),
-      );
-      onDropShotEdge?.(shot.id, edge, transferredSourceId);
-      return;
-    }
+  const legacyDrop = (event: DragEvent<HTMLLIElement>): void => {
     event.preventDefault();
     setLocalDragging(false);
     const sourceId = event.dataTransfer.getData(SHOT_DRAG_TYPE);
     if (sourceId) onDropShot(sourceId, index);
   };
   const endDrag = (): void => {
+    dragStartBlockedRef.current = false;
     if (controlledDrag) {
       onDragEndShot?.();
     } else {
@@ -396,10 +369,15 @@ export function ShotListItem({
       data-shot-id={shot.id}
       data-shot-dragging={dragging ? 'true' : undefined}
       draggable={!disabled && !dragDisabled && !isEditing}
-      onDragOver={dragOver}
+      onDragOver={controlledDrag ? undefined : (event) => event.preventDefault()}
       onDragStart={startDrag}
       onDragEnd={endDrag}
-      onDrop={drop}
+      onDrop={controlledDrag ? undefined : legacyDrop}
+      onMouseDownCapture={(event) => recordPointerOrigin(event.target)}
+      onMouseUpCapture={clearPointerOrigin}
+      onPointerCancelCapture={clearPointerOrigin}
+      onPointerDownCapture={(event) => recordPointerOrigin(event.target)}
+      onPointerUpCapture={clearPointerOrigin}
       ref={rowElement}
     >
       {isDocked ? (

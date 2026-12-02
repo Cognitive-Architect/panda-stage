@@ -33,6 +33,17 @@ export interface ShotReorderPlan {
   readonly isNoOp: boolean;
 }
 
+export interface ShotListRowBounds {
+  readonly id: string;
+  readonly top: number;
+  readonly bottom: number;
+}
+
+export interface ShotListDropHit {
+  readonly targetId: string;
+  readonly edge: ShotDropEdge;
+}
+
 /**
  * Computes the final post-removal insertion index expected by `ShotService.move`
  * (`shots.splice(sourceIndex, 1); shots.splice(destinationIndex, 0, shot)`).
@@ -60,6 +71,51 @@ export function resolveShotDropEdge(
 ): ShotDropEdge {
   const midpoint = rect.top + rect.height / 2;
   return clientY < midpoint ? 'before' : 'after';
+}
+
+/**
+ * Resolves a vertical pointer coordinate against the ordered visible rows of
+ * the Shot list. Covers row interiors (by midpoint), inter-row gaps (where the
+ * 2px insertion line renders), and the small top/bottom edge bands of the first
+ * and last rows. Returns `null` outside droppable bounds so preview and drop
+ * never diverge.
+ */
+export function resolveShotListDropTarget(
+  clientY: number,
+  rows: readonly ShotListRowBounds[],
+  edgeTolerancePx = 6,
+): ShotListDropHit | null {
+  if (rows.length === 0 || !Number.isFinite(clientY)) return null;
+  const first = rows[0]!;
+  if (clientY < first.top) {
+    return clientY >= first.top - edgeTolerancePx
+      ? { targetId: first.id, edge: 'before' }
+      : null;
+  }
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (clientY <= row.bottom) {
+      return {
+        targetId: row.id,
+        edge: resolveShotDropEdge(clientY, {
+          top: row.top,
+          height: row.bottom - row.top,
+        }),
+      };
+    }
+    const next = rows[index + 1];
+    if (next && clientY < next.top) {
+      const gapMidpoint = (row.bottom + next.top) / 2;
+      return clientY < gapMidpoint
+        ? { targetId: row.id, edge: 'after' }
+        : { targetId: next.id, edge: 'before' };
+    }
+  }
+  const last = rows[rows.length - 1]!;
+  if (clientY <= last.bottom + edgeTolerancePx) {
+    return { targetId: last.id, edge: 'after' };
+  }
+  return null;
 }
 
 export function sameShotOrder(
@@ -148,6 +204,7 @@ const DISALLOWED_DRAG_START_SELECTOR = [
   'select',
   '[contenteditable="true"]',
   '[data-shot-inline-editor="true"]',
+  '.shot-inline-editor-strip',
   '[data-testid="shot-inline-duration-trigger"]',
   '[data-testid="shot-quick-more"]',
 ].join(', ');
