@@ -180,17 +180,16 @@ async function run() {
     return;
   }
   await js(() => { document.querySelector('[data-testid="resource-activity-tabs"] button[data-activity="assets"]')?.click(); return true; });
-  await waitFor(() => Boolean(document.querySelector('[data-testid="resource-asset-import-fla"]')), 'asset workspace');
+  await waitFor(() => Boolean(document.querySelector('[data-testid="resource-asset-import-menu"]')), 'asset workspace');
   await delay(300);
   const before = await state();
   const assetsBefore = new Set(fs.readdirSync(path.join(projectRoot, 'assets')));
 
-  await js(() => {
-    const buttons = [...document.querySelectorAll('[data-testid="resource-asset-import-fla"]')];
-    const button = buttons.find(node => node.getBoundingClientRect().height > 0 && !node.disabled);
-    button?.click();
-    return Boolean(button);
-  });
+  await js(() => document.querySelector('[data-testid="resource-asset-import-menu"]').dispatchEvent(
+    new window.PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }),
+  ));
+  await waitFor(() => Boolean(document.querySelector('[data-testid="resource-asset-import-fla"]')), 'FLA import menu item');
+  await js(() => document.querySelector('[data-testid="resource-asset-import-fla"]').click());
   await waitFor(() => Boolean(document.querySelector('[data-testid="fla-review-session"]')), 'FLA review');
   await waitFor(() => [...document.querySelectorAll('[data-testid^="fla-snapshot-candidate-"]')]
     .some(node => !node.dataset.testid.startsWith('fla-snapshot-candidate-group-')), 'FLA candidates');
