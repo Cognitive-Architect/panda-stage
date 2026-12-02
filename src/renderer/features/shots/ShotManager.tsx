@@ -20,7 +20,7 @@ import {
 } from './ShotTemplateDialog';
 
 export type ShotWorkspaceView = 'list' | 'create' | 'auto-scene';
-export type ShotManagerPresentation = 'default' | 'landscape';
+export type ShotManagerPresentation = 'default' | 'landscape' | 'docked';
 export type ShotEditorPresentation = 'default' | 'portrait';
 
 export interface ShotManagerProps {
@@ -29,7 +29,7 @@ export interface ShotManagerProps {
   onViewChange?: (view: ShotWorkspaceView) => void;
   /** Portrait shell keeps the dock's concise 镜头 heading as the visible identity. */
   hideHeading?: boolean;
-  /** Keep the landscape drawer focused on the existing Shot list owner. */
+  /** Compact list in the desktop dock; legacy presentations retain their consumers. */
   presentation?: ShotManagerPresentation;
   /** Presentation-only seam for the selected Shot detail surface. */
   shotEditorPresentation?: ShotEditorPresentation;
@@ -63,6 +63,7 @@ export function ShotManager({
   const [templateImportSession, setTemplateImportSession] =
     useState<ProjectResourceImportSessionState | null>(null);
   const project = snapshot?.project ?? null;
+  const compactList = presentation === 'landscape' || presentation === 'docked';
   const effectiveSelectedId =
     project?.shots.some((shot) => shot.id === selectedShotId)
       ? selectedShotId
@@ -230,8 +231,9 @@ export function ShotManager({
     <section
       className="shot-manager"
       aria-label={hideHeading ? '镜头' : undefined}
-      aria-labelledby="shot-manager-heading"
+      aria-labelledby={hideHeading ? undefined : 'shot-manager-heading'}
       data-shot-editor-presentation={shotEditorPresentation}
+      data-shot-presentation={presentation}
       data-testid="shot-manager"
     >
       <div
@@ -260,7 +262,7 @@ export function ShotManager({
           disabled={!snapshot}
           onBack={() => onViewChange('list')}
           onCreate={createShot}
-          presentation={presentation}
+          presentation={presentation === 'docked' ? 'default' : presentation}
           suggestedName={nextAvailableShotName(project?.shots ?? [])}
         />
       ) : view === 'auto-scene' ? (
@@ -285,8 +287,9 @@ export function ShotManager({
             projectRoot={snapshot?.projectRoot}
             selectedShotId={effectiveSelectedId}
             selectedActions={
-              presentation === 'landscape' && selectedShot ? (
+              compactList && selectedShot ? (
                 <ShotQuickActions
+                  compact={presentation === 'docked'}
                   disabled={!snapshot}
                   index={selectedIndex}
                   onDuplicate={duplicateSelectedShot}
@@ -300,12 +303,12 @@ export function ShotManager({
                 />
               ) : undefined
             }
-            compactDuration={presentation === 'landscape'}
+            compactDuration={compactList}
             showHeading={!hideHeading}
             showCreateForm={false}
             shots={project?.shots ?? []}
           />
-          {presentation === 'landscape' ? null : (
+          {compactList ? null : (
             <ShotEditor
               disabled={!snapshot}
               index={selectedIndex}

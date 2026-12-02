@@ -1,0 +1,296 @@
+// Run after pnpm build: pnpm exec electron scripts/verify-issue1554-docked-shots.cjs
+// Real production Main/preload/EditorShell/Dockview. Native pointer/key input,
+// real asset reads, formal Shot commands, History and saved project assertions.
+// Only thumbnail error is deliberately fault-injected (canvas encoder failure).
+/* global document, window, MutationObserver, HTMLCanvasElement, HTMLInputElement, Event, DataTransfer, DragEvent, getComputedStyle */
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { createHash, randomUUID } = require('node:crypto');
+const { app, BrowserWindow, dialog } = require('electron');
+const root = path.resolve(__dirname, '..');
+const base = 'D:/PandaStage-Acceptance/issue1554-docked-shots';
+fs.mkdirSync(base, { recursive: true });
+const runRoot = fs.mkdtempSync(path.join(base, 'run-'));
+const projectRoot = path.join(runRoot, 'shots.pandastage');
+const sourceRoot = path.join(runRoot, 'source.pandastage');
+fs.mkdirSync(projectRoot);
+fs.mkdirSync(sourceRoot);
+process.env.VITE_DEV_SERVER_URL = '';
+app.setPath('userData', path.join(runRoot, 'profile'));
+const { migrateProject, ShotService, ProjectSchema } = require('../dist-electron/domain');
+const service = new ShotService();
+let project = migrateProject(require('../demo-project/project-v1.example.json'));
+project.name = 'S01-FIX actual desktop shots';
+project.assets = project.assets.map(asset => ({ ...asset,
+  sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
+}));
+const firstId = project.shots[0].id;
+project.shots[0].name = '真实合成与故障反馈';
+project.shots[0].audioClips.push({ ...project.shots[0].audioClips[0], id: randomUUID(), name: 'BGM', role: 'bgm' });
+project = service.duplicate(project, firstId);
+const readyId = project.shots[1].id;
+project.shots[1].name = '这是非常长的镜头名称，窄栏必须省略且可获取完整名称';
+project.shots[1].layers[1].x += 1; // distinct genuine thumbnail fingerprint
+project = service.create(project, { name: '空镜头', durationMs: 500 });
+const emptyId = project.shots.at(-1).id;
+project = service.duplicate(project, readyId);
+const missingId = project.shots[2].id;
+project.shots[2].name = '缺失画面';
+const missingAsset = { ...project.assets.find(asset => asset.kind === 'image'), id: randomUUID(), name: 'Missing', relativePath: 'assets/missing.png' };
+project.assets.push(missingAsset);
+project.shots[2].layers[0].source = { kind: 'asset', assetId: missingAsset.id };
+project = ProjectSchema.parse(project);
+fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
+fs.writeFileSync(path.join(projectRoot, 'project.json'), JSON.stringify(project));
+const source = service.saveShotTemplate(project, readyId, { name: '跨工程模板', includeNonDialogueAudio: false });
+fs.cpSync(path.join(projectRoot, 'assets'), path.join(sourceRoot, 'assets'), { recursive: true });
+fs.writeFileSync(path.join(sourceRoot, 'project.json'), JSON.stringify(source));
+let chosenRoot = projectRoot;
+dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [chosenRoot] });
+require('../dist-electron/main/index.js');
+let win;
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const js = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, true);
+async function wait(fn, label, ...args) {
+  for (let i = 0; i < 200; i++) {
+    const result = await js(fn, ...args);
+    if (result) return result;
+    await delay(100);
+  }
+  throw new Error('Timed out: ' + label);
+}
+async function click(selector) {
+  const point = await js(selector => {
+    const element = document.querySelector(selector);
+    if (!element || element.disabled) return null;
+    element.scrollIntoView({ block: 'nearest' });
+    const r = element.getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  }, selector);
+  assert(point, 'Reachable control ' + selector);
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...point });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1 });
+  win.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 });
+  await delay(120);
+}
+async function key(keyCode) {
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode });
+  await delay(100);
+}
+async function input(selector, value) {
+  await js((selector, value) => {
+    const element = document.querySelector(selector);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value);
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+  }, selector, value);
+  await delay(80);
+}
+const test = id => `[data-testid="${id}"]`;
+const row = id => `.shot-list-item[data-shot-id="${id}"]`;
+const state = () => js(() => ({
+  revision: Number(document.querySelector('[data-testid="editor-layout"]').dataset.projectRevision),
+  undo: Number(document.querySelector('[data-testid="history-controls"]').dataset.undoCount),
+  selected: document.querySelector('.shot-list-item-selected')?.dataset.shotId,
+}));
+async function save() {
+  await click(test('quick-action-save'));
+  await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'formal save');
+  return JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
+}
+async function command(id) {
+  await click(test('shot-quick-more'));
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-menu')), 'portal menu');
+  await click(test('shot-quick-' + id));
+}
+async function geometry() {
+  return js(() => [...document.querySelectorAll('.shot-list-item')].map(row => {
+    const box = element => {
+      const r = element.getBoundingClientRect();
+      return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right };
+    };
+    const thumb = row.querySelector('[data-shot-thumbnail]');
+    return { id: row.dataset.shotId, row: box(row), main: box(row.querySelector('.shot-list-item-main')),
+      thumb: box(thumb), name: box(row.querySelector('strong')), duration: box(row.querySelector('.shot-list-item-duration')),
+      slot: box(row.querySelector('.shot-list-item-actions-slot')), status: thumb.dataset.thumbnailStatus };
+  }));
+}
+async function run() {
+  await app.whenReady();
+  for (let i = 0; i < 100 && !win; i++) { win = BrowserWindow.getAllWindows()[0]; if (!win) await delay(100); }
+  assert(win);
+  await wait(() => Boolean(document.querySelector('[data-testid="open-project"]')), 'launcher');
+  win.setSize(1440, 900); win.show(); win.focus();
+  await click(test('open-project'));
+  await wait(() => Boolean(document.querySelector('[data-testid="workbench-dock"]')), 'desktop workbench');
+  await js(() => {
+    // A real renderer failure, not a substituted thumbnail result or fake IPC.
+    const original = HTMLCanvasElement.prototype.toDataURL;
+    let pending = true;
+    HTMLCanvasElement.prototype.toDataURL = function (...args) {
+      if (pending && this.width === 256 && this.height === 144) {
+        pending = false; throw new Error('S01-FIX deliberate encoder failure');
+      }
+      return original.apply(this, args);
+    };
+    window.shotLoadingEvidence = [];
+    new MutationObserver(() => {
+      for (const thumb of document.querySelectorAll('[data-thumbnail-status="loading"]')) {
+        const r = thumb.getBoundingClientRect();
+        if (r.width) window.shotLoadingEvidence.push({ id: thumb.dataset.thumbnailShotId, width: r.width, height: r.height });
+      }
+    }).observe(document.body, { subtree: true, childList: true, attributes: true });
+  });
+  await click('[data-testid="resource-activity-tabs"] [data-activity="shots"]');
+  await wait(() => document.querySelectorAll('.shot-list-item').length === 4 &&
+    !document.querySelector('.shot-list-item [data-thumbnail-status="loading"]'), 'thumbnail terminal states');
+  const host = await js(() => ({
+    shell: document.querySelector('[data-testid="editor-layout"]').dataset.shellMode,
+    docked: document.querySelector('[data-testid="resource-activity-dock"]').dataset.resourceDocked,
+    presentation: document.querySelector('[data-testid="shot-manager"]').dataset.shotPresentation,
+    width: document.querySelector('.left-workspace').getBoundingClientRect().width,
+    duplicateHeadings: [...document.querySelectorAll('.shot-manager-heading, .shot-list-heading')].filter(node => node.getBoundingClientRect().height > 0).length,
+  }));
+  assert.equal(host.shell, 'desktop'); assert.equal(host.docked, 'true'); assert.equal(host.presentation, 'docked');
+  assert.equal(host.duplicateHeadings, 0); assert(Math.abs(host.width - 260) < 10, JSON.stringify(host));
+  const defaultGeometry = await geometry();
+  const statuses = new Set(defaultGeometry.map(r => r.status));
+  for (const status of ['ready', 'empty', 'missing', 'error']) assert(statuses.has(status), JSON.stringify(defaultGeometry));
+  const loading = await js(() => window.shotLoadingEvidence);
+  assert(loading.length > 0, 'observed real loading before the thumbnail request settled');
+  for (const r of defaultGeometry) {
+    assert(r.name.width >= 75, 'readable default name: ' + JSON.stringify(r));
+    assert.equal(r.thumb.width, 40); assert(Math.abs(r.thumb.height - 22.5) < 0.1);
+  }
+  for (const r of loading) { assert.equal(r.width, 40); assert(Math.abs(r.height - 22.5) < 0.1); }
+  assert(await js(() => document.querySelector('[data-thumbnail-status="error"]').title.includes('encoder failure')));
+  assert(await js(() => [...document.querySelectorAll('.shot-thumbnail-placeholder')].every(node => !/^\d\d$/u.test(node.textContent.trim()))));
+  assert(await js(() => { const img = document.querySelector('[data-thumbnail-status="ready"] img'); return img.complete && img.naturalWidth > 0 && getComputedStyle(img).objectFit === 'contain'; }));
+
+  // Narrow the real Dockview group by dragging its actual sash in a wide window.
+  const sash = await js(() => {
+    const panel = document.querySelector('.left-workspace').getBoundingClientRect();
+    return [...document.querySelectorAll('.dv-sash')].map(node => node.getBoundingClientRect())
+      .filter(r => r.height > 100 && Math.abs(r.x - panel.right) < 10)
+      .map(r => ({ x: Math.round(r.x + r.width / 2), y: Math.round(r.y + 30) }))[0];
+  });
+  assert(sash, 'actual resource group sash');
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...sash });
+  win.webContents.sendInputEvent({ type: 'mouseDown', ...sash, button: 'left', clickCount: 1 });
+  for (let step = 1; step <= 8; step++) {
+    win.webContents.sendInputEvent({ type: 'mouseMove', x: sash.x - step * 5, y: sash.y, button: 'left', modifiers: ['leftButtonDown'] });
+    await delay(20);
+  }
+  win.webContents.sendInputEvent({ type: 'mouseUp', x: sash.x - 40, y: sash.y, button: 'left', clickCount: 1 });
+  await delay(250);
+  const narrowGeometry = await geometry();
+  assert(narrowGeometry[0].row.width < defaultGeometry[0].row.width - 25, 'panel resized independently of window');
+  for (const r of narrowGeometry) {
+    assert(r.name.width >= 40, 'readable narrow name: ' + JSON.stringify(r));
+    assert(r.duration.right <= r.slot.x + 0.1); assert(r.slot.right <= r.row.right + 0.1);
+  }
+
+  const before = await state();
+  await click(row(readyId) + ' .shot-list-item-main');
+  assert.equal((await state()).selected, readyId);
+  assert.equal((await state()).revision, before.revision);
+  const baseline = await geometry();
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`).focus(), readyId);
+  await click(test('shot-quick-more'));
+  const menuRect = await js(() => {
+    const r = document.querySelector('.shot-quick-docked-menu').getBoundingClientRect();
+    return { x: r.x, y: r.y, right: r.right, bottom: r.bottom, windowHeight: window.innerHeight, windowWidth: window.innerWidth };
+  });
+  assert(menuRect.x >= 0 && menuRect.bottom <= menuRect.windowHeight && menuRect.right <= menuRect.windowWidth);
+  assert.deepEqual(await geometry(), baseline, 'focus/menu-open do not change core geometry');
+  await key('Escape');
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'focus returns to trigger');
+  await command('rename');
+  await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'native edit dialog above clipping');
+  await input('[aria-label="镜头名称"]', 'Renamed real Shot');
+  await click(test('shot-quick-rename-apply'));
+  let saved = await save();
+  assert.equal(saved.shots.find(s => s.id === readyId).name, 'Renamed real Shot');
+  assert.equal((await state()).undo, before.undo + 1);
+  await click('[aria-label="撤销"]');
+  await wait(() => document.querySelector('.shot-list-item-selected strong').textContent !== 'Renamed real Shot', 'Undo actual rename');
+  await click('[aria-label="重做"]');
+  await command('duration');
+  await input('[aria-label="镜头时长（秒）"]', '4');
+  await click(test('shot-quick-duration-apply'));
+  saved = await save(); assert.equal(saved.shots.find(s => s.id === readyId).durationMs, 4000);
+  const count = saved.shots.length;
+  await command('duplicate'); saved = await save();
+  assert.equal(saved.shots.length, count + 1);
+  const fullCopyId = (await state()).selected;
+  assert.equal(saved.shots.find(s => s.id === fullCopyId)?.dialogues.length, project.shots[1].dialogues.length);
+  await click(row(readyId) + ' .shot-list-item-main');
+  await command('duplicate-structure'); saved = await save();
+  let selected = (await state()).selected;
+  assert.equal(saved.shots.find(s => s.id === selected).dialogues.length, 0);
+  assert.equal(saved.shots.find(s => s.id === selected).audioClips.length, 0);
+  await click(row(readyId) + ' .shot-list-item-main');
+  await command('duplicate-structure-with-audio'); saved = await save(); selected = (await state()).selected;
+  assert(saved.shots.find(s => s.id === selected).audioClips.every(c => c.role !== 'dialogue'));
+  assert(saved.shots.find(s => s.id === selected).audioClips.length > 0);
+  await command('save-template'); await click(test('shot-template-save-submit'));
+  saved = await save(); assert.equal(saved.shotTemplates.length, 1);
+  await command('create-from-template'); await click(test('shot-template-create-submit'));
+  saved = await save(); assert.equal(saved.shots.length, count + 4);
+  chosenRoot = sourceRoot;
+  await command('create-from-template'); await click(test('shot-template-import-cross-project'));
+  await wait(() => Boolean(document.querySelector('[data-testid="project-resource-import-dialog"]')), 'real cross-project template chooser');
+  // Reuse the actual import-dialog workflow, including its real dependency preview.
+  await js(() => {
+    const checkbox = document.querySelector('[data-testid="project-resource-import-dialog"] input[type="checkbox"]');
+    if (checkbox && !checkbox.checked) checkbox.click();
+  });
+  await wait(() => { const button = document.querySelector('[data-testid="project-resource-import-confirm"]'); return button && !button.disabled; }, 'real import preview');
+  await click(test('project-resource-import-confirm'));
+  await wait(() => !document.querySelector('[data-testid="project-resource-import-dialog"]'), 'formal template import complete');
+  saved = await save(); assert.equal(saved.shotTemplates.length, 2);
+  await click(test('resource-primary-action'));
+  await input('.shot-create-form input:not([type="number"])', 'Created through desktop');
+  await click('.shot-create-form button[type="submit"]');
+  saved = await save(); assert(saved.shots.some(s => s.name === 'Created through desktop'));
+  await click(test('resource-shot-auto-scene'));
+  await wait(() => Boolean(document.querySelector('.auto-scene-panel')), 'Auto Scene real component');
+  await click(test('resource-primary-action'));
+
+  // Keep the existing drop-to-index algorithm: only verify current event wiring.
+  const fromId = saved.shots.at(-1).id;
+  await js((fromId, targetId) => {
+    const transfer = new DataTransfer(); transfer.setData('application/x-panda-stage-shot', fromId);
+    const from = document.querySelector(`.shot-list-item[data-shot-id="${fromId}"]`);
+    const target = document.querySelector(`.shot-list-item[data-shot-id="${targetId}"]`);
+    from.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: transfer }));
+    target.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: transfer }));
+    from.dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: transfer }));
+  }, fromId, firstId);
+  saved = await save(); assert.equal(saved.shots[0].id, fromId);
+  await click(row(fromId) + ' .shot-list-item-main');
+  await js(() => { window.confirm = () => false; });
+  const beforeDelete = await state(); await command('delete');
+  assert.deepEqual(await state(), beforeDelete, 'cancel deletion is a no-op');
+  await js(() => { window.confirm = () => true; });
+  await command('delete'); saved = await save(); assert(!saved.shots.some(s => s.id === fromId));
+  const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, menuRect,
+    savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
+    templates: saved.shotTemplates.map(t => t.name), history: await state(),
+    limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native DnD cursor feel and Owner UAT are not claimed.' };
+  fs.writeFileSync(path.join(runRoot, 'results.json'), JSON.stringify(evidence, null, 2));
+  fs.writeFileSync(path.join(runRoot, 'desktop-shots.png'), (await win.webContents.capturePage()).toPNG());
+  console.log('PASS #1554 desktop/docked shots: ' + path.join(runRoot, 'results.json'));
+  assert(emptyId && missingId);
+}
+run().then(() => app.exit(0)).catch(async error => {
+  console.error(error);
+  if (win) {
+    fs.writeFileSync(path.join(runRoot, 'failure.png'), (await win.webContents.capturePage()).toPNG());
+    fs.writeFileSync(path.join(runRoot, 'failure.txt'), await js(() => document.body.innerText));
+  }
+  console.error('Evidence: ' + runRoot);
+  app.exit(1);
+});

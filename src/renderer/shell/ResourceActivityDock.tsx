@@ -47,6 +47,7 @@ import type {
   ShotWorkspaceView,
 } from '../features/shots/ShotManager';
 import {
+  ArrowLeft,
   Clapperboard,
   CirclePlus,
   FileArchive,
@@ -55,6 +56,7 @@ import {
   Plus,
   Smile,
   Upload,
+  WandSparkles,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
@@ -594,6 +596,7 @@ export function ResourceActivityDock({
       data-resource-drawer-open={drawerOpen}
       data-resource-mode={narrow ? 'narrow' : 'wide'}
       data-resource-presentation={presentation}
+      data-resource-docked={docked}
       data-resource-shot-view={activeActivity === 'shots' ? shotView : undefined}
       data-active-activity={activeActivity}
       data-testid="resource-activity-dock"
@@ -645,7 +648,22 @@ export function ResourceActivityDock({
         data-testid="resource-activity-drawer"
         id="resource-activity-drawer"
       >
-        {docked && activeActivity === 'assets' && assetView === 'browser' ? (
+        {docked && activeActivity === 'shots' ? (
+          <div className="workbench-resource-bar workbench-shot-bar">
+            <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
+              {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
+                aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
+            </nav>
+            <button type="button" aria-label={primaryAction.label} title={primaryAction.label}
+              data-testid="resource-primary-action" onClick={primaryAction.onClick}>
+              <DecorativeIcon icon={shotView === 'list' ? CirclePlus : ArrowLeft} size={16} />
+            </button>
+            {shotView === 'list' ? <button type="button" aria-label="自动布景" title="自动布景"
+              data-testid="resource-shot-auto-scene" onClick={() => setShotView('auto-scene')}>
+              <DecorativeIcon icon={WandSparkles} size={16} />
+            </button> : null}
+          </div>
+        ) : docked && activeActivity === 'assets' && assetView === 'browser' ? (
           <div className="workbench-resource-bar">
             <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
               {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
@@ -916,12 +934,12 @@ export function ResourceActivityDock({
               >
                 <ShotManager
                   active={activeActivity === 'shots'}
-                  hideHeading={hideLocalActivityTabs}
+                  hideHeading={docked || hideLocalActivityTabs}
                   onViewChange={setShotView}
                   panelVisible={panelVisible}
                   playbackActive={playbackActive}
                   presentation={
-                    landscapePresentation ? 'landscape' : 'default'
+                    docked ? 'docked' : landscapePresentation ? 'landscape' : 'default'
                   }
                   shotEditorPresentation={shotEditorPresentation}
                   snapshot={snapshot}

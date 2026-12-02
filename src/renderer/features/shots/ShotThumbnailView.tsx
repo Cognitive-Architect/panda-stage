@@ -14,6 +14,7 @@ import {
 } from './ShotThumbnailPlaceholder';
 
 export interface ShotThumbnailProps {
+  showIndex?: boolean;
   index: number;
   name: string;
   project?: Project | null;
@@ -109,6 +110,7 @@ export function useShotThumbnail(
 }
 
 export function ShotThumbnail({
+  showIndex = true,
   index,
   name,
   project,
@@ -122,6 +124,7 @@ export function ShotThumbnail({
     const message = 'message' in state ? state.message : undefined;
     return (
       <ShotThumbnailPlaceholder
+        showIndex={showIndex}
         fingerprint={state.fingerprint ?? undefined}
         index={index}
         message={placeholderMessage(status, message)}

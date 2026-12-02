@@ -88,7 +88,8 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
     ]) {
       expect(manager).toContain(mutation);
     }
-    expect(manager).toContain("presentation === 'landscape' ? null");
+    expect(manager).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
+    expect(manager).toContain('{compactList ? null');
     expect(manager).toContain('<ShotEditor');
     expect(quickActions).toContain('onRename(nameInput)');
     expect(quickActions).toContain('onSetDuration(durationMs)');

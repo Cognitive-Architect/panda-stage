@@ -66,6 +66,7 @@ export function ShotListItem({
           {String(index + 1).padStart(2, '0')}
         </span>
         <ShotThumbnail
+          showIndex={false}
           index={index}
           name={shot.name}
           project={project}
