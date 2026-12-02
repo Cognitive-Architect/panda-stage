@@ -392,7 +392,8 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(dock).not.toContain('resource-activity-auxiliary');
     expect(dock).not.toContain('resource-activity-secondary-tools');
     expect(shots).toContain('<ShotQuickActions');
-    expect(shots).toContain("presentation === 'landscape' ? null");
+    expect(shots).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
+    expect(shots).toContain('{compactList ? null : (');
     expect(shots).toContain('shotStore.rename');
     expect(shots).toContain('shotStore.setDuration');
     expect(quickActions).not.toContain('editorProjectStore');

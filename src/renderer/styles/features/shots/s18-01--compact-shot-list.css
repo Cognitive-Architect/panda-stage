@@ -68,7 +68,7 @@
   outline-offset: -2px;
 }
 
-.shot-list-item-selected > .shot-list-item-main {
+.shot-list-item.shot-list-item-selected > .shot-list-item-main {
   border-color: var(--ui-color-selected-border);
   background: var(--ui-color-selected-surface);
 }
@@ -219,7 +219,7 @@
 .shot-manager[data-shot-presentation='docked'] .shot-manager-status {
   display: block;
   margin: 4px;
-  color: var(--ui-color-error-text);
+  color: var(--ui-color-text-secondary);
 }
 
 /* Keep the existing creation form usable without adding a second title/back owner. */
@@ -235,4 +235,156 @@
   border-color: var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: var(--ui-color-surface-work);
+}
+
+/* Preserve the retained landscape action strip while the desktop uses its
+   single docked trigger. Do not squeeze three legacy controls into 28px. */
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item
+  > .shot-list-item-main {
+  min-height: 64px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  grid-template-columns: 22px 52px minmax(0, 1fr) auto;
+  gap: 7px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-selected
+  > .shot-list-item-main {
+  color: var(--ui-color-text-primary);
+  background: transparent;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-main
+  > .shot-thumbnail,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-main
+  > .shot-thumbnail-placeholder {
+  width: 52px;
+  min-height: 0;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  padding: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item-actions-slot {
+  width: 116px;
+  min-width: 116px;
+  align-items: center;
+  gap: 2px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-list-item
+  > .shot-list-item-actions-slot
+  > .shot-list-item-actions {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  justify-content: flex-end;
+  padding: 0;
+  border: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-bar,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons {
+  min-width: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-action,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-more > summary {
+  position: relative;
+  display: inline-flex;
+  width: 28px;
+  min-width: 28px;
+  min-height: 32px;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-actions-buttons
+  > .shot-quick-action
+  > span,
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-more
+  > summary
+  > span {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.editor-layout[data-shell-mode='landscape']
+  .resource-activity-dock-landscape
+  .shot-quick-edit-form {
+  position: absolute;
+  z-index: 10;
+  top: calc(100% + 5px);
+  right: 0;
+  width: min(230px, calc(100vw - 24px));
+  padding: 8px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: 9px;
+  background: var(--ui-color-surface-overlay);
+  box-shadow: 0 14px 30px rgb(0 0 0 / 38%);
+}
+
+@media (max-width: 320px) {
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-list-item-actions-slot {
+    width: 96px;
+    min-width: 96px;
+  }
+
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-quick-action,
+  .editor-layout[data-shell-mode='landscape']
+    .resource-activity-dock-landscape
+    .shot-quick-more > summary {
+    width: 24px;
+    min-width: 24px;
+  }
 }

@@ -2,7 +2,7 @@
 // Real production Main/preload/EditorShell/Dockview. Native pointer/key input,
 // real asset reads, formal Shot commands, History and saved project assertions.
 // Only thumbnail error is deliberately fault-injected (canvas encoder failure).
-/* global document, window, MutationObserver, HTMLCanvasElement, HTMLInputElement, Event, DataTransfer, DragEvent, getComputedStyle */
+/* global document, window, MutationObserver, HTMLCanvasElement, HTMLInputElement, DataTransfer, DragEvent, getComputedStyle */
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -137,7 +137,7 @@ async function run() {
     };
     window.shotLoadingEvidence = [];
     new MutationObserver(() => {
-      for (const thumb of document.querySelectorAll('[data-thumbnail-status="loading"]')) {
+      for (const thumb of document.querySelectorAll('.shot-list-item [data-thumbnail-status="loading"]')) {
         const r = thumb.getBoundingClientRect();
         if (r.width) window.shotLoadingEvidence.push({ id: thumb.dataset.thumbnailShotId, width: r.width, height: r.height });
       }
@@ -193,11 +193,41 @@ async function run() {
   }
 
   const before = await state();
+  const unselectedGeometry = await geometry();
+  const colors = await js(id => {
+    const main = document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`);
+    const style = getComputedStyle(main);
+    return { normal: style.backgroundColor, primary: style.color };
+  }, readyId);
+  const hoverPoint = await js(id => {
+    const r = document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`).getBoundingClientRect();
+    return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+  }, readyId);
+  win.webContents.sendInputEvent({ type: 'mouseMove', ...hoverPoint });
+  await delay(80);
+  assert.deepEqual(await geometry(), unselectedGeometry, 'hover does not change core geometry');
+  colors.hover = await js(id => getComputedStyle(document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`)).backgroundColor, readyId);
   await click(row(readyId) + ' .shot-list-item-main');
   assert.equal((await state()).selected, readyId);
   assert.equal((await state()).revision, before.revision);
   const baseline = await geometry();
+  assert.deepEqual(baseline, unselectedGeometry, 'selection does not change core geometry');
+  colors.selected = await js(id => getComputedStyle(document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`)).backgroundColor, readyId);
+  assert.equal(colors.hover, 'rgb(44, 51, 61)');
+  assert.equal(colors.selected, 'rgb(35, 52, 62)');
+  assert.equal(colors.primary, 'rgb(227, 231, 237)');
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"]`).dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: new DataTransfer() })), readyId);
+  assert(await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"]`).dataset.shotDragging === 'true', readyId));
+  assert.deepEqual(await geometry(), baseline, 'existing dragging feedback does not change core geometry');
+  await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"]`).dispatchEvent(new DragEvent('dragend', { bubbles: true, dataTransfer: new DataTransfer() })), readyId);
+  await key('Tab');
   await js(id => document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`).focus(), readyId);
+  const focus = await js(id => {
+    const style = getComputedStyle(document.querySelector(`.shot-list-item[data-shot-id="${id}"] .shot-list-item-main`));
+    return { color: style.outlineColor, width: style.outlineWidth };
+  }, readyId);
+  assert.equal(focus.color, 'rgb(84, 205, 243)'); assert.equal(focus.width, '2px');
+  assert.deepEqual(await geometry(), baseline, 'keyboard focus does not change core geometry');
   await click(test('shot-quick-more'));
   const menuRect = await js(() => {
     const r = document.querySelector('.shot-quick-docked-menu').getBoundingClientRect();
@@ -209,6 +239,14 @@ async function run() {
   assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'focus returns to trigger');
   await command('rename');
   await wait(() => Boolean(document.querySelector('.shot-quick-docked-editor[open]')), 'native edit dialog above clipping');
+  assert(await js(() => document.activeElement?.getAttribute('aria-label') === '镜头名称'), 'rename input receives keyboard focus');
+  const beforeCancel = await state();
+  await input('[aria-label="镜头名称"]', 'Cancelled name');
+  await key('Escape');
+  assert(await js(() => !document.querySelector('.shot-quick-docked-editor[open]')));
+  assert.deepEqual(await state(), beforeCancel, 'cancelled edit leaves Project revision and History unchanged');
+  assert(await js(() => document.activeElement?.dataset.testid === 'shot-quick-more'), 'cancelled edit restores trigger focus');
+  await command('rename');
   await input('[aria-label="镜头名称"]', 'Renamed real Shot');
   await click(test('shot-quick-rename-apply'));
   let saved = await save();
@@ -244,13 +282,21 @@ async function run() {
   await wait(() => Boolean(document.querySelector('[data-testid="project-resource-import-dialog"]')), 'real cross-project template chooser');
   // Reuse the actual import-dialog workflow, including its real dependency preview.
   await js(() => {
-    const checkbox = document.querySelector('[data-testid="project-resource-import-dialog"] input[type="checkbox"]');
-    if (checkbox && !checkbox.checked) checkbox.click();
+    const item = [...document.querySelectorAll('.project-resource-import-item')].find(node => node.textContent.includes('跨工程模板'));
+    const checkbox = item?.querySelector('input[type="checkbox"]');
+    if (!checkbox) throw new Error('Source Shot template must be available in the real chooser');
+    if (!checkbox.checked) checkbox.click();
   });
   await wait(() => { const button = document.querySelector('[data-testid="project-resource-import-confirm"]'); return button && !button.disabled; }, 'real import preview');
   await click(test('project-resource-import-confirm'));
   await wait(() => !document.querySelector('[data-testid="project-resource-import-dialog"]'), 'formal template import complete');
-  saved = await save(); assert.equal(saved.shotTemplates.length, 2);
+  // Cross-project import already settles persistence via its Main-owned lease.
+  // It instantiates the template as a Shot, not as another local template.
+  saved = JSON.parse(fs.readFileSync(path.join(projectRoot, 'project.json'), 'utf8'));
+  assert.equal(saved.shotTemplates.length, 1);
+  assert.equal(saved.shots.length, count + 5);
+  assert(saved.shots.some(shot => shot.name === '跨工程模板 镜头' && shot.layers.length > 0));
+  assert(await js(() => document.querySelector('[data-testid="quick-action-save"]').dataset.saveState === 'saved'));
   await click(test('resource-primary-action'));
   await input('.shot-create-form input:not([type="number"])', 'Created through desktop');
   await click('.shot-create-form button[type="submit"]');
@@ -271,12 +317,14 @@ async function run() {
   }, fromId, firstId);
   saved = await save(); assert.equal(saved.shots[0].id, fromId);
   await click(row(fromId) + ' .shot-list-item-main');
-  await js(() => { window.confirm = () => false; });
+  await js(() => { window.shotDeleteConfirmation = []; window.confirm = message => { window.shotDeleteConfirmation.push(message); return false; }; });
   const beforeDelete = await state(); await command('delete');
   assert.deepEqual(await state(), beforeDelete, 'cancel deletion is a no-op');
-  await js(() => { window.confirm = () => true; });
+  assert(await js(() => window.shotDeleteConfirmation[0].includes('Created through desktop')));
+  await js(() => { window.confirm = message => { window.shotDeleteConfirmation.push(message); return true; }; });
   await command('delete'); saved = await save(); assert(!saved.shots.some(s => s.id === fromId));
-  const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, menuRect,
+  await wait(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'saved', 'final settled save');
+  const evidence = { runRoot, host, defaultGeometry, narrowGeometry, loading, colors, focus, menuRect,
     savedShots: saved.shots.map(s => ({ id: s.id, name: s.name, durationMs: s.durationMs })),
     templates: saved.shotTemplates.map(t => t.name), history: await state(),
     limits: 'Generated representative project with real bundled assets. Encoder error is an explicit injected failure; native DnD cursor feel and Owner UAT are not claimed.' };

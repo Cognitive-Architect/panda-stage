@@ -50,7 +50,8 @@ describe('Issue #331 landscape resource drawers', () => {
     expect(shots).toContain('shotStore.create');
     expect(shots).toContain('shotStore.select');
     expect(shots).toContain('presentation?: ShotManagerPresentation');
-    expect(shots).toContain("presentation === 'landscape' ? null");
+    expect(shots).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
+    expect(shots).toContain('{compactList ? null : (');
     expect(assets).toContain('selectAssetLibraryEntries');
     expect(assets).toContain('filterAssetLibraryItems');
     expect(assets).toContain('onImportFla={openFlaReview}');
