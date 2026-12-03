@@ -90,7 +90,7 @@ const DEFAULT_ASSET_LIBRARY_STATUS =
 
 const WORKBENCH_CATEGORIES = [
   { id: 'all', label: '全部' },
-  { id: 'character', label: '角色' }, { id: 'prop', label: '道具' },
+  { id: 'character', label: '角色' }, { id: 'prop', label: '其他' },
   { id: 'scenery', label: '背景' }, { id: 'audio', label: '音频' },
   { id: 'actions', label: '动作' }, { id: 'animation', label: '动画' },
 ] as const;
