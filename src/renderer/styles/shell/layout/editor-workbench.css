@@ -673,6 +673,34 @@
 .workbench-asset-owner .asset-details-view-compact .asset-details-summary { grid-template-columns: 56px minmax(0, 1fr); min-height: 0; }
 .workbench-asset-owner .asset-details-view-compact [data-detail-asset-kind='audio'] .asset-details-summary { grid-template-columns: minmax(0, 1fr); }
 .workbench-asset-owner .asset-details-view-compact .asset-details-preview { width: 56px; min-width: 0; height: 56px; min-height: 0; }
+.workbench-asset-owner [data-definition-details-open] > :is(.workbench-asset-categories, .asset-library-filter-controls, .asset-library-browser) {
+  display: none;
+}
+.workbench-asset-owner .asset-definition-details {
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+}
+.asset-definition-details .asset-details-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.asset-definition-facts {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+.asset-definition-facts > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 6px;
+}
+.asset-definition-facts dt { color: var(--ui-color-text-secondary); }
+.asset-definition-facts dd { margin: 0; overflow-wrap: anywhere; }
+.asset-definition-details .asset-details-disclosure { overflow-wrap: anywhere; }
+.asset-definition-details > button { justify-self: start; }
+
 .workbench-asset-owner .asset-audio-preview {
   display: flex;
   flex-wrap: wrap;
