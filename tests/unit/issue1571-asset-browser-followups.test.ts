@@ -351,7 +351,7 @@ describe('#1571 added asset browser fixes', () => {
     await click('[data-testid="asset-library-usage-filter"]');
     await click('[data-usage-filter-value="prop"]');
     expect(container.querySelector('[data-testid="asset-library-usage-filter"]')?.getAttribute('aria-pressed')).toBe('true');
-    await category('道具');
+    await category('其他');
     expect(container.querySelector('[data-testid="asset-library-usage-filter"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(search.value).toBe('Target');
     await category('音频');

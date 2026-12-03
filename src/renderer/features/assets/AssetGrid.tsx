@@ -18,6 +18,7 @@ export interface AssetGridProps {
   selectedAssetId: string | null;
   draggingAssetId: string | null;
   thumbnails: Readonly<Record<string, ThumbnailState>>;
+  rebuildingThumbnails?: ReadonlySet<string>;
   onSelect: (assetId: string) => void;
   onDragStart: (assetId: string) => void;
   onDragEnd: () => void;
@@ -47,6 +48,7 @@ export function AssetGrid({
   selectedAssetId,
   draggingAssetId,
   thumbnails,
+  rebuildingThumbnails,
   onSelect,
   onDragStart,
   onDragEnd,
@@ -121,6 +123,7 @@ export function AssetGrid({
           contextLabel={item.entry.contextLabel}
           contextName={showContext ? label : undefined}
           compact={Boolean(display)}
+          rebuilding={rebuildingThumbnails?.has(item.entry.asset.id)}
           dragging={draggingAssetId === item.entry.asset.id}
           dropPayload={item.entry.dropPayload}
           key={item.id}

@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ZodError } from 'zod';
 import type { Asset, ImageAssetAuthorMetadata } from '../../../domain';
 import {
+  ArrowLeft,
   ChevronRight,
   Ellipsis,
   Film,
@@ -10,7 +11,7 @@ import {
   Music2,
   X,
 } from 'lucide-react';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, IconButton } from '../../ui';
 import {
   formatAssetDuration,
   type ThumbnailState,
@@ -30,16 +31,18 @@ export interface AssetDetailsProps {
   mediaPreview?: { projectRoot: string; enabled: boolean; onPlayAudio(): void; onOpenImage(): void };
   onDelete: () => void;
   thumbnail?: ThumbnailState;
+  thumbnailRebuilding?: boolean;
   presentation?: 'default' | 'portrait' | 'landscape';
   metadataError?: string;
   onRefreshMetadata?: () => void;
   onRequestClose?: () => void;
+  onBack?: () => void;
   onCancelEdit?: () => void;
   onDraftChange?: (assetId: string, dirty: boolean) => void;
   onSaveImageMetadata?: (
     assetId: string,
     metadata: ImageAssetAuthorMetadata,
-  ) => ImageAssetAuthorMetadata | void;
+  ) => { metadata: ImageAssetAuthorMetadata; changed: boolean } | void;
 }
 
 type ImageMetadataField = 'name' | 'usage' | 'keywords';
@@ -134,10 +137,12 @@ export function AssetDetails({
   mediaPreview,
   onDelete,
   thumbnail,
+  thumbnailRebuilding,
   presentation = 'default',
   metadataError,
   onRefreshMetadata,
   onRequestClose,
+  onBack,
   onCancelEdit,
   onDraftChange,
   onSaveImageMetadata,
@@ -153,6 +158,7 @@ export function AssetDetails({
   );
   const [fieldErrors, setFieldErrors] = useState<ImageMetadataFieldErrors>({});
   const [formError, setFormError] = useState('');
+  const [savedFeedback, setSavedFeedback] = useState(false);
   const [metadataConflict, setMetadataConflict] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -175,6 +181,12 @@ export function AssetDetails({
   const previewProjectRoot = mediaPreview?.projectRoot;
   const previewEnabled = mediaPreview ? mediaPreview.enabled && Boolean(asset?.sha256) : true;
   const imagePreviewOpen = previewOpen && previewEnabled;
+
+  useEffect(() => {
+    if (!savedFeedback) return;
+    const timer = window.setTimeout(() => setSavedFeedback(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [savedFeedback]);
 
   const imageDraftIsDirty =
     asset?.kind === 'image' &&
@@ -303,13 +315,16 @@ export function AssetDetails({
     if (asset.kind !== 'image' || !onSaveImageMetadata) return;
     setFieldErrors({});
     setFormError('');
+    setSavedFeedback(false);
     try {
-      const saved = onSaveImageMetadata(asset.id, {
+      const result = onSaveImageMetadata(asset.id, {
         name: imageNameDraft,
         usage: imageUsageDraft,
         keywords: keywordsDraft.split(/[,，\n]/u),
       });
-      if (saved) {
+      if (result) {
+        const { metadata: saved, changed } = result;
+        setSavedFeedback(changed);
         metadataBaseline.current = { assetId: asset.id, values: saved };
         setImageNameDraft(saved.name);
         setImageUsageDraft(saved.usage);
@@ -369,6 +384,7 @@ export function AssetDetails({
     field: ImageMetadataField,
     value: string,
   ): void => {
+    setSavedFeedback(false);
     if (field === 'name') setImageNameDraft(value);
     if (field === 'usage') {
       setImageUsageDraft(
@@ -393,8 +409,10 @@ export function AssetDetails({
       data-detail-asset-kind={asset.kind}
     >
       <header className="asset-details-header">
-        <h2 id="asset-details-title">
-          {mediaPreview ? asset.name : asset.kind === 'image' ? '编辑素材' : '素材信息'}
+        {onBack && <IconButton data-testid="asset-details-back" aria-label="返回素材库" title="返回素材库"
+          variant="secondary" icon={<DecorativeIcon icon={ArrowLeft} size={16} />} onClick={onBack} />}
+        <h2 id="asset-details-title" className={onBack && isImageEditable ? 'asset-library-heading-visually-hidden' : undefined}>
+          {onBack && isImageEditable ? '图片详情' : mediaPreview ? asset.name : asset.kind === 'image' ? '编辑素材' : '素材信息'}
         </h2>
         <div className="asset-details-header-actions">
           <details
@@ -409,7 +427,7 @@ export function AssetDetails({
               <button
                 className="asset-details-delete-action"
                 disabled={busy}
-                onClick={onDelete}
+                onClick={() => { setMoreOpen(false); onDelete(); }}
                 type="button"
               >
                 {busy ? '正在删除…' : '删除素材'}
@@ -446,8 +464,10 @@ export function AssetDetails({
           )}
           {asset.kind === 'image' && mediaPreview && thumbnail?.status !== 'ready' && previewEnabled &&
             <button type="button" onClick={showPreview} ref={previewTriggerRef}>查看原图</button>}
-          {asset.kind === 'image' && mediaPreview && thumbnail?.status === 'missing' && thumbnail.reason !== 'source' && onRefreshMetadata &&
-            <button type="button" disabled={busy} onClick={onRefreshMetadata}>重建缩略图</button>}
+          {asset.kind === 'image' && mediaPreview && (thumbnailRebuilding
+            ? <span role="status">正在重建缩略图…</span>
+            : thumbnail?.status === 'missing' && thumbnail.reason !== 'source' && onRefreshMetadata &&
+              <button type="button" disabled={busy} onClick={onRefreshMetadata}>重建缩略图</button>)}
           {references.length > 0 ? (
             <details
               className="asset-details-disclosure"
@@ -567,8 +587,9 @@ export function AssetDetails({
               取消
             </button>
             <button className="asset-metadata-save" disabled={busy} type="submit">
-              {busy ? '正在保存…' : '保存'}
+              {savedFeedback ? '已保存属性' : '保存'}
             </button>
+            <span className="asset-library-heading-visually-hidden" role="status">{savedFeedback ? '素材属性已保存' : ''}</span>
           </div>
         </form>
       ) : asset.kind === 'image' ? (

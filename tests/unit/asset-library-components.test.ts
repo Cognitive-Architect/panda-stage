@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
+  Children,
   createElement,
+  isValidElement,
   type ReactElement,
   type ReactNode,
 } from 'react';
@@ -590,10 +592,11 @@ describe('asset library components', () => {
       readyCard.props as { children: ReactNode[] }
     ).children;
     const preview = articleChildren[0] as ReactElement<{
-      children: ReactElement<{ onError: () => void }>;
+      children: ReactNode;
     }>;
-
-    preview.props.children.props.onError();
+    const image = Children.toArray(preview.props.children).find(child => isValidElement(child) && child.type === 'img');
+    expect(image).toBeDefined();
+    (image as ReactElement<{ onError: () => void }>).props.onError();
 
     const markup = renderToStaticMarkup(
       createElement(AssetGrid, {
