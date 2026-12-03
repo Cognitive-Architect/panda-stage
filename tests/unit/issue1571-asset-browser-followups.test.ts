@@ -305,6 +305,10 @@ describe('#1571 added asset browser fixes', () => {
     expect(container.textContent).toContain('Temporary rebuild failure');
     await click(rebuild);
     expect(refresh).toHaveBeenCalledTimes(2);
+    expect(card(imageId).querySelector('[data-thumbnail-state="rebuilding"]')).not.toBeNull();
+    expect(container.querySelector<HTMLButtonElement>(rebuild)?.disabled).toBe(true);
+    await click(rebuild);
+    expect(refresh).toHaveBeenCalledTimes(2);
     await act(async () => editorProjectStore.open(rootPath, project));
     const current = editorProjectStore.getSnapshot();
     const readsAfterReopen = read.mock.calls.length;

@@ -76,7 +76,7 @@ describe('asset object commands for shared images', () => {
     expect(second.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.value).toBe('Panda neutral');
   });
 
-  it('passes the shared image to the existing reference-aware delete confirmation', () => {
+  it('confirms irreversible file deletion once for the shared image and preserves the project on cancel', () => {
     const confirm = vi.fn(() => false);
     vi.stubGlobal('confirm', confirm);
     select(sharedRows[0]!);
@@ -84,7 +84,7 @@ describe('asset object commands for shared images', () => {
     contextMenu(sharedRows[1]!);
     const before = editorProjectStore.getSnapshot();
     act(() => command('delete')!.click());
-    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Panda neutral.*仍被引用时会阻止删除/u));
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/Panda neutral.*文件删除后无法撤销/u));
     expect(editorProjectStore.getSnapshot()).toBe(before);
   });
 
