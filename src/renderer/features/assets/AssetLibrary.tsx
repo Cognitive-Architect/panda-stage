@@ -18,7 +18,7 @@ import {
   scanAssetReferences,
   updateImageAssetAuthorMetadata,
 } from '../../../domain';
-import type { ImageAsset, ImageAssetAuthorMetadata } from '../../../domain';
+import type { Asset, ImageAsset, ImageAssetAuthorMetadata } from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
@@ -35,6 +35,8 @@ import {
 import { applyAssetDeleteResponse } from './applyAssetDeleteResponse';
 import { applyAssetMetadataResponse } from './applyAssetMetadataResponse';
 import { ASSET_DRAG_MIME, writeAssetBrowserDropTarget } from './AssetDropPayload';
+import { AssetAudioPreview } from './AssetAudioPreview';
+import { AssetImagePreview } from './AssetImagePreview';
 import { AssetDetails } from './AssetDetails';
 import { AssetGrid } from './AssetGrid';
 import { AssetInlineRename } from './AssetInlineRename';
@@ -210,7 +212,10 @@ export function AssetLibrary({
   const liveDetailsAssetId = useRef(selectedAssetId);
   useLayoutEffect(() => { liveDetailsAssetId.current = selectedAssetId; }, [selectedAssetId]);
   const [selectedDetailsOpen, setSelectedDetailsOpen] = useState(false);
-  const [requestedAssetPreview, setRequestedAssetPreview] = useState<string | null>(null);
+  const [imagePreview, setImagePreview] = useState<{ projectIdentity: string; assetId: string; itemId: string } | null>(null);
+  const [audioPreview, setAudioPreview] = useState<{ projectIdentity: string; assetId: string; sha256: string; requestId: number } | null>(null);
+  const nextAudioRequest = useRef(0);
+  const closeAudioPreview = useCallback(() => setAudioPreview(null), []);
   const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
@@ -300,7 +305,8 @@ export function AssetLibrary({
   ]);
   useLayoutEffect(() => {
     if (!mediaPreviewAvailable) {
-      setRequestedAssetPreview(null);
+      setImagePreview(null);
+      setAudioPreview(null);
       setAnimationPreview(null);
     }
   }, [mediaPreviewAvailable]);
@@ -348,6 +354,25 @@ export function AssetLibrary({
   const thumbnailInputs = useMemo(() => new Map(
     entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256] as const] : []),
   ), [entries]);
+  const audioAsset = mediaPreviewAvailable && audioPreview?.projectIdentity === projectIdentity
+    ? liveSnapshot?.project.assets.find(asset => asset.id === audioPreview.assetId &&
+        asset.kind === 'audio' && asset.sha256 === audioPreview.sha256 &&
+        !editorProjectStore.isAssetDeletePending(asset.id)) : undefined;
+  const imageAsset = mediaPreviewAvailable && imagePreview?.projectIdentity === projectIdentity && view === 'browser'
+    ? liveSnapshot?.project.assets.find((asset): asset is ImageAsset => asset.id === imagePreview.assetId &&
+        asset.kind === 'image' && Boolean(asset.sha256) && !editorProjectStore.isAssetDeletePending(asset.id)) : undefined;
+  useLayoutEffect(() => {
+    if (audioPreview && !audioAsset) setAudioPreview(null);
+    if (imagePreview && !imageAsset) setImagePreview(null);
+  }, [audioAsset, audioPreview, imageAsset, imagePreview]);
+
+  const startAudioPreview = (asset: Asset) => {
+    if (!mediaPreviewAvailable || asset.kind !== 'audio' || !asset.sha256 ||
+      editorProjectStore.isAssetDeletePending(asset.id)) return;
+    setAnimationPreview(null);
+    setAudioPreview({ projectIdentity, assetId: asset.id, sha256: asset.sha256, requestId: ++nextAudioRequest.current });
+  };
+
   const thumbnailProjectRoot = snapshot?.projectRoot;
   const thumbnailProjectId = snapshot?.project.id;
   const items = useMemo(
@@ -502,7 +527,6 @@ export function AssetLibrary({
         ? lastOpenedAssetId.current ?? selectedAssetId
         : null;
       setSelectedDetailsOpen(false);
-      setRequestedAssetPreview(null);
       onViewChange('browser');
       return true;
     },
@@ -771,7 +795,7 @@ export function AssetLibrary({
     return () => observer?.disconnect();
   }, [compactImport, pageItems, projectIdentity, selectedAssetId, snapshot, thumbnailInputs, view]);
 
-  const selectAsset = (assetId: string, itemId?: string, requestPreview = false): boolean => {
+  const selectAsset = (assetId: string, itemId?: string): boolean => {
     if (editorProjectStore.isAssetDeletePending(assetId)) return false;
     if (
       selectedDetailsOpen &&
@@ -781,7 +805,6 @@ export function AssetLibrary({
       return false;
     }
     setSelectedAssetId(assetId);
-    setRequestedAssetPreview(requestPreview ? assetId : null);
     setAnimationPreview(null);
     setSelectedDetailsOpen(true);
     setHasUnsavedMetadata(false);
@@ -844,6 +867,7 @@ export function AssetLibrary({
       commands.push({ id: 'preview-animation', label: '预览动画', reason: mediaPreviewAvailable ? undefined : '请先停止舞台播放',
         run: () => {
           if (!mediaPreviewAvailable || !findCurrentItem(item.id)) return false;
+          closeAudioPreview();
           setAnimationPreview({ projectIdentity, itemId: item.id });
           return true;
         } });
@@ -854,7 +878,18 @@ export function AssetLibrary({
           mediaPreviewAvailable && !editorProjectStore.isAssetDeletePending(asset.id) ? undefined : '暂时无法预览此素材',
         run: () => {
           const current = findCurrentItem(item.id);
-          return current?.kind === 'asset' && mediaPreviewAvailable ? selectAsset(current.entry.asset.id, current.id, true) : false;
+          if (current?.kind !== 'asset' || !mediaPreviewAvailable) return false;
+          const target = current.entry.asset;
+          if (!target.sha256 || editorProjectStore.isAssetDeletePending(target.id)) return false;
+          if (target.kind === 'audio') {
+            startAudioPreview(target);
+            return false;
+          }
+          if (target.kind !== 'image') return false;
+          closeAudioPreview();
+          setAnimationPreview(null);
+          setImagePreview({ projectIdentity, assetId: target.id, itemId: current.id });
+          return true;
         } });
     }
     if (item.kind !== 'asset' || item.entry.asset.kind !== 'video') {
@@ -1242,7 +1277,6 @@ export function AssetLibrary({
       pendingFocusReturnAssetId.current = null;
       setSelectedAssetId(null);
       setSelectedDetailsOpen(false);
-      setRequestedAssetPreview(null);
       setAnimationPreview(null);
       setAuthoritativeReferences([]);
       setHasUnsavedMetadata(false);
@@ -1750,7 +1784,8 @@ export function AssetLibrary({
               onRequestClose={compactImport ? undefined : () => closeSelectedDetails()}
               mediaPreview={compactImport && snapshot && selectedAsset ? {
                 projectRoot: snapshot.projectRoot, enabled: mediaPreviewAvailable,
-                requested: requestedAssetPreview === selectedAsset.id,
+                onPlayAudio: () => { if (isCurrentLibraryProject()) startAudioPreview(selectedAsset); },
+                onOpenImage: closeAudioPreview,
               } : undefined}
               onSaveImageMetadata={saveImageMetadata}
               onRefreshMetadata={
@@ -1849,6 +1884,16 @@ export function AssetLibrary({
           </div>
         </section>
       ) : null}
+      {imagePreview && imageAsset && liveSnapshot && (
+        <AssetImagePreview asset={imageAsset} projectRoot={liveSnapshot.projectRoot} onClose={() => {
+          setImagePreview(null);
+          focusAssetCard(imagePreview.itemId);
+        }} />
+      )}
+      {audioPreview && audioAsset && liveSnapshot && (
+        <AssetAudioPreview key={audioPreview.requestId} projectRoot={liveSnapshot.projectRoot}
+          assetId={audioAsset.id} sha256={audioPreview.sha256} name={audioAsset.name} onClose={closeAudioPreview} />
+      )}
       {status ? <output className="asset-library-status">{status}</output> : null}
     </section>
   );

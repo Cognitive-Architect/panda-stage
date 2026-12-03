@@ -1,5 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ZodError } from 'zod';
 import type { Asset, ImageAssetAuthorMetadata } from '../../../domain';
 import {
@@ -21,14 +20,14 @@ import {
   audioMetadataState,
 } from './assetMetadataState';
 import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
-import { AssetAudioPreview } from './AssetAudioPreview';
+import { AssetImagePreview } from './AssetImagePreview';
 
 export interface AssetDetailsProps {
   asset: Asset | null;
   references: readonly { label: string; path: string }[];
   busy: boolean;
   metadataEditingDisabled?: boolean;
-  mediaPreview?: { projectRoot: string; enabled: boolean; requested: boolean };
+  mediaPreview?: { projectRoot: string; enabled: boolean; onPlayAudio(): void; onOpenImage(): void };
   onDelete: () => void;
   thumbnail?: ThumbnailState;
   presentation?: 'default' | 'portrait' | 'landscape';
@@ -156,7 +155,6 @@ export function AssetDetails({
   const [formError, setFormError] = useState('');
   const [metadataConflict, setMetadataConflict] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [originalImage, setOriginalImage] = useState<{ url?: string; error?: string }>({});
   const [moreOpen, setMoreOpen] = useState(false);
   const [referencesExpanded, setReferencesExpanded] = useState(false);
   const referencesListId = useId();
@@ -173,14 +171,10 @@ export function AssetDetails({
       : null,
   );
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const previewCloseButtonRef = useRef<HTMLButtonElement | null>(null);
   const wasPreviewOpenRef = useRef(false);
   const previewProjectRoot = mediaPreview?.projectRoot;
   const previewEnabled = mediaPreview ? mediaPreview.enabled && Boolean(asset?.sha256) : true;
-  const requestImagePreview = asset?.kind === 'image' && mediaPreview?.requested === true && previewEnabled;
   const imagePreviewOpen = previewOpen && previewEnabled;
-  const imageAssetId = asset?.kind === 'image' ? asset.id : undefined;
-  const imageHash = asset?.kind === 'image' ? asset.sha256 : undefined;
 
   const imageDraftIsDirty =
     asset?.kind === 'image' &&
@@ -207,27 +201,8 @@ export function AssetDetails({
   }, [asset?.id]);
 
   useEffect(() => {
-    if (requestImagePreview) setPreviewOpen(true);
     if (!previewEnabled) setPreviewOpen(false);
-  }, [previewEnabled, requestImagePreview]);
-
-  useLayoutEffect(() => {
-    setOriginalImage({});
-    if (!imagePreviewOpen || !previewProjectRoot || !imageAssetId || !imageHash) return;
-    let active = true;
-    let url: string | undefined;
-    void window.pandaStage.assets.readCanvasImage({ projectRoot: previewProjectRoot, assetId: imageAssetId, sha256: imageHash })
-      .then(response => {
-        if (!active) return;
-        if (!response.ok) { setOriginalImage({ error: '无法读取原图，请检查源文件是否存在。' }); return; }
-        url = URL.createObjectURL(new Blob([new Uint8Array(response.bytes)], { type: response.mimeType }));
-        setOriginalImage({ url });
-      }).catch(() => { if (active) setOriginalImage({ error: '无法读取原图，请重试。' }); });
-    return () => {
-      active = false;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [imageAssetId, imageHash, imagePreviewOpen, previewProjectRoot]);
+  }, [previewEnabled]);
 
   useEffect(() => {
     if (asset?.kind !== 'image') {
@@ -292,9 +267,7 @@ export function AssetDetails({
   }, [asset?.id, asset?.kind, imageDraftIsDirty, onDraftChange]);
 
   useEffect(() => {
-    if (imagePreviewOpen) {
-      previewCloseButtonRef.current?.focus();
-    } else if (wasPreviewOpenRef.current && previewEnabled) {
+    if (!imagePreviewOpen && wasPreviewOpenRef.current && previewEnabled) {
       previewTriggerRef.current?.focus();
     }
     wasPreviewOpenRef.current = imagePreviewOpen;
@@ -388,6 +361,7 @@ export function AssetDetails({
   };
   const showPreview = (): void => {
     if (asset.kind === 'image' && previewEnabled && (previewProjectRoot || thumbnail?.status === 'ready')) {
+      mediaPreview?.onOpenImage();
       setPreviewOpen(true);
     }
   };
@@ -458,15 +432,18 @@ export function AssetDetails({
 
       <div className="asset-details-summary">
         {!(asset.kind === 'audio' && mediaPreview) && <div className="asset-details-preview">
-          {preview(asset, thumbnail, showPreview, previewTriggerRef, mediaPreview?.enabled)}
+          {preview(asset, thumbnail, showPreview, previewTriggerRef, mediaPreview ? previewEnabled : undefined)}
         </div>}
         <div className="asset-details-summary-copy">
           <span>{asset.kind === 'image' ? '图片' : asset.kind === 'video' ? '视频'
             : mediaPreview && asset.mimeType === 'audio/wav' ? 'WAV' : mediaPreview && asset.mimeType === 'audio/mpeg' ? 'MP3' : '音频'}</span>
           <span>{dimensions(asset)}</span>
-          {asset.kind === 'audio' && mediaPreview && <AssetAudioPreview
-            projectRoot={mediaPreview.projectRoot} assetId={asset.id} sha256={asset.sha256}
-            enabled={mediaPreview.enabled} startRequested={mediaPreview.requested} />}
+          {asset.kind === 'audio' && mediaPreview && (
+            <button type="button" disabled={!previewEnabled} onClick={mediaPreview.onPlayAudio}
+              title={!asset.sha256 ? '缺少文件校验信息，请重新导入' : !mediaPreview.enabled ? '请先停止舞台播放' : undefined}>
+              试听
+            </button>
+          )}
           {asset.kind === 'image' && mediaPreview && thumbnail?.status !== 'ready' && previewEnabled &&
             <button type="button" onClick={showPreview} ref={previewTriggerRef}>查看原图</button>}
           {asset.kind === 'image' && mediaPreview && thumbnail?.status === 'missing' && thumbnail.reason !== 'source' && onRefreshMetadata &&
@@ -630,48 +607,10 @@ export function AssetDetails({
         </p>
       ) : null}
 
-      {imagePreviewOpen && asset.kind === 'image' && (previewProjectRoot || thumbnail?.status === 'ready') ? createPortal(
-        <div
-          className="asset-thumbnail-preview-overlay"
-          data-testid="asset-thumbnail-preview-overlay"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) closePreview();
-          }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.preventDefault();
-              event.stopPropagation();
-              closePreview();
-            } else if (event.key === 'Tab') {
-              event.preventDefault();
-              previewCloseButtonRef.current?.focus();
-            }
-          }}
-          role="presentation"
-        >
-          <div
-            aria-label="图片预览"
-            aria-modal="true"
-            className="asset-thumbnail-preview-dialog"
-            onClick={(event) => event.stopPropagation()}
-            role="dialog"
-          >
-            <button
-              aria-label="关闭图片预览"
-              className="asset-thumbnail-preview-close"
-              onClick={closePreview}
-              ref={previewCloseButtonRef}
-              type="button"
-            >
-              <DecorativeIcon icon={X} size={18} />
-            </button>
-            {previewProjectRoot ? originalImage.error ? <p role="alert">{originalImage.error}</p>
-              : originalImage.url ? <img alt={asset.name} src={originalImage.url}
-                onError={() => setOriginalImage({ error: '无法显示原图。' })} /> : <p role="status">正在读取原图…</p>
-              : thumbnail?.status === 'ready' && <img alt={asset.name} src={thumbnail.dataUrl} />}
-          </div>
-        </div>, document.body,
-      ) : null}
+      {imagePreviewOpen && asset.kind === 'image' && (previewProjectRoot || thumbnail?.status === 'ready') && (
+        <AssetImagePreview asset={asset} projectRoot={previewProjectRoot}
+          fallbackUrl={thumbnail?.status === 'ready' ? thumbnail.dataUrl : undefined} onClose={closePreview} />
+      )}
     </aside>
   );
 }

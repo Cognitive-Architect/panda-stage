@@ -809,8 +809,10 @@
   position: relative;
   display: grid;
   box-sizing: border-box;
-  width: min(900px, calc(100vw - 32px));
-  height: min(720px, calc(100vh - 32px));
+  width: fit-content;
+  min-width: 80px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
   padding: 52px 16px 16px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-medium);
@@ -818,18 +820,12 @@
   place-items: center;
 }
 
-@supports (height: 100dvh) {
-  .asset-thumbnail-preview-dialog {
-    height: min(720px, calc(100dvh - 32px));
-  }
-}
-
 .asset-thumbnail-preview-dialog > img {
   display: block;
   width: auto;
   height: auto;
   max-width: 100%;
-  max-height: 100%;
+  max-height: max(1px, calc(100dvh - 102px));
   object-fit: contain;
 }
 

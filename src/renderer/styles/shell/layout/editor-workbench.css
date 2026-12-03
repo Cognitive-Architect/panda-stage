@@ -673,7 +673,26 @@
 .workbench-asset-owner .asset-details-view-compact .asset-details-summary { grid-template-columns: 56px minmax(0, 1fr); min-height: 0; }
 .workbench-asset-owner .asset-details-view-compact [data-detail-asset-kind='audio'] .asset-details-summary { grid-template-columns: minmax(0, 1fr); }
 .workbench-asset-owner .asset-details-view-compact .asset-details-preview { width: 56px; min-width: 0; height: 56px; min-height: 0; }
-.workbench-asset-owner .asset-audio-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.workbench-asset-owner .asset-audio-preview {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-block-start: 1px solid var(--ui-color-border);
+}
+.workbench-asset-owner .asset-audio-preview-name {
+  flex: 1 1 48px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workbench-asset-owner .asset-audio-preview-time {
+  color: var(--ui-color-text-secondary);
+  white-space: nowrap;
+}
 .workbench-asset-owner .asset-audio-preview small { flex-basis: 100%; color: var(--ui-color-error-text); }
 .workbench-asset-footer {
   flex: none;
