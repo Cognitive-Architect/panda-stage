@@ -13,7 +13,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
+import { ArrowDownWideNarrow, Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
   scanAssetReferences,
   updateImageAssetAuthorMetadata,
@@ -1620,12 +1620,17 @@ export function AssetLibrary({
                 </div>
               ) : null}
             </div>}
-            {compactImport && <select aria-label="素材排序" className="workbench-asset-sort" value={browserSort}
-              onChange={event => updateBrowsingPreferences({ sort: event.target.value as BrowserSort })}>
-              <option value="name">名称 ↑</option>
-              <option value="name-descending">名称 ↓</option>
-              {workbenchCategory !== 'actions' && <option value="type">类型</option>}
-            </select>}
+            {compactImport && (
+              <div className="workbench-asset-sort-control">
+                <DecorativeIcon className="workbench-asset-sort-icon" icon={ArrowDownWideNarrow} size={16} />
+                <select aria-label="素材排序" title="素材排序" className="workbench-asset-sort" value={browserSort}
+                  onChange={event => updateBrowsingPreferences({ sort: event.target.value as BrowserSort })}>
+                  <option value="name">名称 ↑</option>
+                  <option value="name-descending">名称 ↓</option>
+                  {workbenchCategory !== 'actions' && <option value="type">类型</option>}
+                </select>
+              </div>
+            )}
             {unusedFilterApplies && <button type="button" className="asset-browser-unused-filter"
               aria-label="仅显示未引用素材" aria-pressed={unusedOnly} title="仅显示未引用素材" onClick={() => {
                 if (clearSelectedAsset()) setUnusedOnly(value => !value);
