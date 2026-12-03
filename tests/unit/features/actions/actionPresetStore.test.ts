@@ -83,6 +83,20 @@ describe('T08 actionPresetStore (bridge)', () => {
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   });
 
+  it('prepares a preview through the same preset validation without changing the editor', () => {
+    selectionStore.select(IDS.layerChar);
+    const before = editorProjectStore.getSnapshot()!;
+    const timeline = before.project.shots[0]!.timelineEvents;
+    const history = editorProjectStore.history.getSnapshot();
+
+    const preview = actionPresetStore.preview('fade-in');
+    expect(preview.ok).toBe(true);
+    if (!preview.ok) throw new Error(preview.errors?.join(', '));
+    expect(preview.project.shots[0]!.timelineEvents).toHaveLength(timeline.length + 1);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot()).toEqual(history);
+  });
+
   it('invalid duration does not crash the bridge (returns errors)', () => {
     selectionStore.select(IDS.layerChar);
     const result = actionPresetStore.apply('fade-in', { durationMs: -5 });

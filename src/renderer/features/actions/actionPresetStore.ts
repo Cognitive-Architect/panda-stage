@@ -5,6 +5,7 @@ import {
   validatePresetApplication,
   type ActionPresetId,
   type CreatePresetEventsParams,
+  type Project,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -23,10 +24,15 @@ export interface ApplyPresetResult {
  * rejected without producing a revision.
  */
 export class ActionPresetStore {
-  apply(
-    presetId: ActionPresetId,
-    params: CreatePresetEventsParams = {},
-  ): ApplyPresetResult {
+  apply(presetId: ActionPresetId, params: CreatePresetEventsParams = {}): ApplyPresetResult {
+    const result = this.preview(presetId, params);
+    if (!result.ok) return result;
+    editorProjectStore.updateProject(result.project, `应用动作预设：${ACTION_PRESET_BY_ID[presetId].label}`);
+    return { ok: true };
+  }
+
+  preview(presetId: ActionPresetId, params: CreatePresetEventsParams = {}):
+    { ok: true; project: Project } | { ok: false; errors?: string[] } {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) {
       return { ok: false, errors: ['尚未打开项目。'] };
@@ -70,15 +76,10 @@ export class ActionPresetStore {
       events,
     );
     if (!validation.ok) {
-      return validation;
+      return { ok: false, errors: validation.errors };
     }
 
-    const next = applyPresetEvents(project, shotId, events);
-    editorProjectStore.updateProject(
-      next,
-      `应用动作预设：${ACTION_PRESET_BY_ID[presetId].label}`,
-    );
-    return { ok: true };
+    return { ok: true, project: applyPresetEvents(project, shotId, events) };
   }
 }
 

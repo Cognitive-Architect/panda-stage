@@ -1590,11 +1590,11 @@ export function AssetLibrary({
                 </button>
               ))}
             </nav> : null}
-            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} grid={display === 'grid'} onPreview={onPreviewDraft}
-              nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll}
-              viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
-                {display === 'grid' ? '列表' : '网格'}
-              </Button>} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
+            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft) => {
+              closeAudioPreview();
+              onPreviewDraft(draft);
+            } : undefined}
+              nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
                 onKeyDown={compactImport ? event => {
                   const target = event.target;
                   if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target)) return;
