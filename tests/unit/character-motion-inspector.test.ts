@@ -395,7 +395,7 @@ it('follows the formal Part and Bone targets and returns to the same Character',
   const onPreview = vi.fn();
   try {
     await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, {
-      value: onPreview, children: createElement(RightInspector, { embedded: true, shellMode: 'landscape' }),
+      value: onPreview, children: createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
     })));
     const bonePanel = element.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
     expect(element.querySelector('[data-testid="character-part-transform-panel"]')).not.toBeNull();

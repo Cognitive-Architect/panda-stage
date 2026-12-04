@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { AudioClipService, ProjectSchema } from '../../src/domain';
-import { RightInspector } from '../../src/renderer/shell/RightInspector';
+import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { audioClipSelectionStore } from '../../src/renderer/stores/audioClipSelectionStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -28,7 +28,7 @@ it('trims the selected audio clip through the docked inspector and undoes it', a
     editorProjectStore.open('D:/test-audio-properties', project);
     shotStore.select(IDS.shot);
     audioClipSelectionStore.select(clipId);
-    await act(async () => root.render(createElement(RightInspector, { embedded: true, shellMode: 'landscape' })));
+    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' })));
     const input = container.querySelector<HTMLInputElement>('[aria-label="裁剪入点（ms）"]')!;
     await act(async () => {
       input.closest('details')!.open = true;
