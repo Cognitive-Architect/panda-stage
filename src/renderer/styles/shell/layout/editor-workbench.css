@@ -1178,3 +1178,21 @@
     min-height: 0;
   }
 }
+
+.standalone-audio-properties .standalone-audio-property {
+  display: grid;
+  grid-template-columns: minmax(3.5em, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.standalone-audio-properties .ui-numeric-field {
+  min-height: 29px;
+}
+
+.standalone-audio-properties > .right-inspector-section {
+  border: 0;
+  border-block-start: 1px solid var(--ui-color-separator);
+  background: transparent;
+}

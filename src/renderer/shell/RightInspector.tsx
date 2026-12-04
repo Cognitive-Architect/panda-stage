@@ -418,7 +418,7 @@ export interface RightInspectorProps {
   /** Render only the existing Inspector content inside RightWorkspace. */
   embedded?: boolean;
   layerListDocked?: boolean;
-  imageEditingSuspended?: boolean;
+  editingSuspended?: boolean;
 }
 
 export function RightInspector({
@@ -429,7 +429,7 @@ export function RightInspector({
   onDrawerOpenChange,
   embedded = false,
   layerListDocked = false,
-  imageEditingSuspended = false,
+  editingSuspended = false,
 }: RightInspectorProps = {}): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -875,7 +875,7 @@ export function RightInspector({
       {!characterSelected && motionSection}
       {currentShot && snapshot ? (
         <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-          project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={imageEditingSuspended} />
+          project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
       ) : null}
       {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
         <FlaGraphicStructureTree />
@@ -903,9 +903,9 @@ export function RightInspector({
               imageGroups={ordinaryImage ? imageGroups : undefined}
               imageKeyControl={ordinaryImage && snapshot && currentShot && selection.layer ? (
                 <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
-                  timeMs={motionUi.currentTimeMs} suspended={imageEditingSuspended} />
+                  timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
               ) : null}
-              editingSuspended={ordinaryImage && imageEditingSuspended}
+              editingSuspended={ordinaryImage && editingSuspended}
               onImageGroupToggle={ordinaryImage ? rememberImageGroup : undefined}
               parentControl={parentControl && <>
                 {parentControl}
@@ -1019,13 +1019,13 @@ export function RightInspector({
   ) : audioClip && snapshot && currentShot ? (
     <>
       {inspectorHeading}
-      <StandaloneAudioInspector key={currentShot.id + ':' + audioClip.id} clip={audioClip} snapshot={snapshot} shotId={currentShot.id}
+      <StandaloneAudioInspector key={currentShot.id + ':' + audioClip.id} clip={audioClip} snapshot={snapshot} shotId={currentShot.id} suspended={editingSuspended}
         title={snapshot.project.assets.find(asset => asset.id === audioClip.assetId)?.name ?? audioClip.name} />
     </>
   ) : currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId) ? (
     <>
       {inspectorHeading}
-      <ShotCameraControls embedded key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
     </>
   ) : inspectorBody;
 
