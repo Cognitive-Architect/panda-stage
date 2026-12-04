@@ -168,6 +168,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   const selectedOverride = embedded && !selectedOverrideId ? undefined : resolveSelectedCameraOverride(shot, selectedOverrideId, time);
   const overrideChoice = selectedOverride?.id ?? '';
+  const inspectedTarget = selectedOverride ? 'override' : key ? 'key' : 'evaluated';
+  const inspectedTargetLabel = selectedOverride ? '相机接管段' : key ? '相机关键帧' : '相机';
+  const inspectedTimeLabel = selectedOverride
+    ? formatTimecode(selectedOverride.startMs) + ' – ' + formatTimecode(selectedOverride.endMs)
+    : formatTimecode(time);
   const keyChoice = embedded && selectedOverrideId ? '' : key?.timeMs ?? '';
   const newOverrideBounds = mode === 'hybrid' ? resolveNewOverrideBounds(shot, time, overrides) : null;
   const targetableLayers = shot.layers.filter((layer) => layer.cameraSpace !== 'screen');
@@ -405,6 +410,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   return <details
     className="shot-camera-control"
     data-embedded={embedded || undefined}
+    data-camera-context={embedded ? inspectedTarget : undefined}
     data-playback-locked={readOnly || undefined}
     inert={readOnly || undefined}
     open={embedded || undefined}
@@ -417,7 +423,13 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
       }
     }}
   >
-    <summary title="镜头相机" aria-label="镜头相机"><Camera aria-hidden="true" size={17} /></summary>
+    <summary title={embedded ? undefined : '镜头相机'} aria-label={embedded ? inspectedTargetLabel : '镜头相机'}>
+      <Camera aria-hidden="true" size={17} />
+      {embedded && <span className="shot-camera-context" data-testid="camera-inspector-context">
+        <strong>{inspectedTargetLabel}</strong>
+        <span>{inspectedTimeLabel}</span>
+      </span>}
+    </summary>
     <div className="shot-camera-panel" data-canvas-interactive-chrome="true">
       <label>相机<select aria-label="相机模式" value={mode ?? 'default'} onChange={(event) => {
         cancelCurveDrag();
