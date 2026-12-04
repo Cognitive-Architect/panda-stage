@@ -19,6 +19,7 @@ export interface PortraitPropertiesSectionsProps {
   parentControl?: ReactNode;
   effectsControl?: ReactNode;
   imageGroups?: ImagePropertyGroups;
+  imageKeyControl?: ReactNode;
   editingSuspended?: boolean;
   onImageGroupToggle?: (group: ImagePropertyGroup, open: boolean) => void;
   layerListDocked?: boolean;
@@ -34,6 +35,7 @@ export function PortraitPropertiesSections({
   parentControl,
   effectsControl,
   imageGroups,
+  imageKeyControl,
   editingSuspended,
   onImageGroupToggle,
   layerListDocked = false,
@@ -67,6 +69,7 @@ export function PortraitPropertiesSections({
           showLockControl={false}
           showResetTransform
         />
+        {imageKeyControl}
         <AnimationPlaybackControls />
       </details>
       {parentControl && <details className="right-inspector-section" data-testid="right-inspector-parent-section"

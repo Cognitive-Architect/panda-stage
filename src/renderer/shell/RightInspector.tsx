@@ -35,6 +35,7 @@ import { layerStore } from '../stores/layerStore';
 import { LayerDepthControl } from '../features/properties/LayerDepthControl';
 import { LayerParentControl } from '../features/properties/LayerParentControl';
 import { LayerTransformPanel } from '../features/properties/LayerTransformPanel';
+import { ImageTransformKeyControl } from '../features/properties/ImageTransformKeyControl';
 import { CharacterPartTransformPanel } from '../features/properties/CharacterPartTransformPanel';
 import { CharacterMotionInspectorSection } from '../features/properties/CharacterMotionInspectorSection';
 import {
@@ -862,6 +863,10 @@ export function RightInspector({
               backgroundLayerSelected={selection.state === 'background'}
               effectsControl={ordinaryImage ? <>{effectsControl}{layerToolControls}</> : effectsControl}
               imageGroups={ordinaryImage ? imageGroups : undefined}
+              imageKeyControl={ordinaryImage && snapshot && currentShot && selection.layer ? (
+                <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
+                  timeMs={motionUi.currentTimeMs} suspended={imageEditingSuspended} />
+              ) : null}
               editingSuspended={ordinaryImage && imageEditingSuspended}
               onImageGroupToggle={ordinaryImage ? rememberImageGroup : undefined}
               parentControl={parentControl && <>
