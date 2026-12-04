@@ -1532,6 +1532,7 @@ function LayerTransformPanelSelection(
       <LayerTransformPanelView
         compact={props.compact}
         controller={props.controller}
+        directNumericEditing={props.directNumericEditing}
         showLockControl={props.showLockControl}
         showResetTransform={props.showResetTransform}
       />
