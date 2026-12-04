@@ -63,6 +63,11 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     timelineUiStore.seek(0, 3_000);
     const before = editorProjectStore.getSnapshot()!;
     await act(async () => render(true));
+    const instanceInspector = element.querySelector('[data-graphic-instance]')!;
+    const playback = instanceInspector.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-playback-section"]')!;
+    expect(playback.open).toBe(true);
+    expect(playback.querySelector('[data-testid="animation-playback-controls"]')).not.toBeNull();
+    expect(instanceInspector.querySelector('[data-testid="right-inspector-transform-section"] [data-testid="animation-playback-controls"]')).toBeNull();
     await act(async () => button('选择显示帧').click());
     expect(frame(0).dataset.thumbnailStatus).toBe('failed');
     expect(frame(2).disabled).toBe(true);

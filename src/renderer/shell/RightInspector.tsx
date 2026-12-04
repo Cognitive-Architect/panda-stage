@@ -13,6 +13,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  isFlaGraphicDefinition,
   isLegacyCharacterImageLayer,
   resolveCharacterPartVisualSource,
   type Asset,
@@ -69,7 +70,7 @@ import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { DecorativeIcon, IconButton } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
-import { PortraitPropertiesSections, type ImagePropertyGroups } from './PortraitPropertiesSections';
+import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
 import type { EditorShellLayoutMode } from './shellMode';
 import {
   ArrowLeft,
@@ -511,11 +512,23 @@ export function RightInspector({
   const structuredSelection = useStructuredGraphicSelection();
   const ordinaryImage = embedded && compactPresentation && selection.state !== 'background' &&
     selection.layer?.source.kind === 'asset' && layerSummary.asset?.kind === 'image';
-  const [imageGroups, setImageGroups] = useState<ImagePropertyGroups>({
-    transform: true, appearance: true, parent: false, effects: false, layers: false,
+  const source = selection.layer?.source;
+  const graphicDefinition = source?.kind === 'animation'
+    ? snapshot?.project.animations.find(animation => animation.id === source.animationId)
+    : undefined;
+  const graphicInstance = Boolean(embedded && compactPresentation && !structuredSelection.scope
+    && graphicDefinition && isFlaGraphicDefinition(graphicDefinition));
+  const compactTarget = ordinaryImage ? 'image' : graphicInstance ? 'graphic' : null;
+  const [groupsByTarget, setGroupsByTarget] = useState<Record<'image' | 'graphic', InspectorPropertyGroups>>({
+    image: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: false },
+    graphic: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: true },
   });
-  const rememberImageGroup = (group: keyof ImagePropertyGroups, open: boolean) => {
-    setImageGroups(previous => previous[group] === open ? previous : { ...previous, [group]: open });
+  const rememberGroup = (group: keyof InspectorPropertyGroups, open: boolean) => {
+    if (!compactTarget) return;
+    setGroupsByTarget(previous => {
+      const groups = previous[compactTarget];
+      return groups[group] === open ? previous : { ...previous, [compactTarget]: { ...groups, [group]: open } };
+    });
   };
   const selectionTypeLabel = compact
     ? getPortraitLayerTypeLabel(layerSummary.typeLabel)
@@ -556,10 +569,10 @@ export function RightInspector({
 
   const railRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
-  const imageScrollTop = useRef(0);
+  const propertiesScrollTop = useRef({ image: 0, graphic: 0 });
   useLayoutEffect(() => {
-    if (ordinaryImage && drawerRef.current) drawerRef.current.scrollTop = imageScrollTop.current;
-  }, [ordinaryImage]);
+    if (compactTarget && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[compactTarget];
+  }, [compactTarget]);
   const prevDrawerOpenRef = useRef(drawerOpen);
 
   useEffect(() => {
@@ -702,7 +715,7 @@ export function RightInspector({
           </span>
         </>
       )}
-      {selection.layer && !structuredSelection.target && selection.message && (!ordinaryImage || selection.state !== 'selected') ? (
+      {selection.layer && !structuredSelection.target && selection.message && (!compactTarget || selection.state !== 'selected') ? (
         <span
           className="right-inspector-selection-message"
           data-testid="right-inspector-selection-message"
@@ -899,14 +912,16 @@ export function RightInspector({
           {!portraitEmptyState && compactPresentation ? (
             <PortraitPropertiesSections
               backgroundLayerSelected={selection.state === 'background'}
-              effectsControl={ordinaryImage ? <>{effectsControl}{layerToolControls}</> : effectsControl}
-              imageGroups={ordinaryImage ? imageGroups : undefined}
+              effectsControl={compactTarget ? <>{effectsControl}{layerToolControls}</> : effectsControl}
+              groups={compactTarget ? groupsByTarget[compactTarget] : undefined}
+              separatePlayback={graphicInstance}
+              imagePropertyMenu={ordinaryImage}
               imageKeyControl={ordinaryImage && snapshot && currentShot && selection.layer ? (
                 <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
                   timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
               ) : null}
-              editingSuspended={ordinaryImage && editingSuspended}
-              onImageGroupToggle={ordinaryImage ? rememberImageGroup : undefined}
+              editingSuspended={Boolean(compactTarget) && editingSuspended}
+              onGroupToggle={compactTarget ? rememberGroup : undefined}
               parentControl={parentControl && <>
                 {parentControl}
                 {snapshot && currentShot && selection.layer && <LayerDepthControl
@@ -955,7 +970,7 @@ export function RightInspector({
         )
       )}
       {dockedCharacter && boneControl}
-      {!ordinaryImage && layerToolControls}
+      {!compactTarget && layerToolControls}
       {characterSelected && !selectedBone && motionSection}
       {snapshot &&
       currentShot &&
@@ -1050,8 +1065,9 @@ export function RightInspector({
         <div
           className="right-inspector-drawer right-inspector-drawer-embedded"
           data-ordinary-image={ordinaryImage || undefined}
+          data-graphic-instance={graphicInstance || undefined}
           ref={drawerRef}
-          onScroll={ordinaryImage ? event => { imageScrollTop.current = event.currentTarget.scrollTop; } : undefined}
+          onScroll={compactTarget ? event => { propertiesScrollTop.current[compactTarget] = event.currentTarget.scrollTop; } : undefined}
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >

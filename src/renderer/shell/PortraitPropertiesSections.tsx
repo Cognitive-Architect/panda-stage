@@ -11,17 +11,19 @@ import {
   useLayerTransformController,
 } from '../features/properties/LayerTransformPanel';
 
-export type ImagePropertyGroup = "transform" | "appearance" | "parent" | "effects" | "layers";
-export type ImagePropertyGroups = Record<ImagePropertyGroup, boolean>;
+export type InspectorPropertyGroup = 'transform' | 'appearance' | 'parent' | 'effects' | 'layers' | 'playback';
+export type InspectorPropertyGroups = Record<InspectorPropertyGroup, boolean>;
 
 export interface PortraitPropertiesSectionsProps {
   backgroundLayerSelected: boolean;
   parentControl?: ReactNode;
   effectsControl?: ReactNode;
-  imageGroups?: ImagePropertyGroups;
+  groups?: InspectorPropertyGroups;
+  separatePlayback?: boolean;
+  imagePropertyMenu?: boolean;
   imageKeyControl?: ReactNode;
   editingSuspended?: boolean;
-  onImageGroupToggle?: (group: ImagePropertyGroup, open: boolean) => void;
+  onGroupToggle?: (group: InspectorPropertyGroup, open: boolean) => void;
   layerListDocked?: boolean;
   presentation?: LayerBackgroundControlProps['presentation'];
 }
@@ -34,10 +36,12 @@ export function PortraitPropertiesSections({
   backgroundLayerSelected,
   parentControl,
   effectsControl,
-  imageGroups,
+  groups,
+  separatePlayback = false,
+  imagePropertyMenu = false,
   imageKeyControl,
   editingSuspended,
-  onImageGroupToggle,
+  onGroupToggle,
   layerListDocked = false,
   presentation = 'portrait',
 }: PortraitPropertiesSectionsProps): React.JSX.Element {
@@ -58,23 +62,30 @@ export function PortraitPropertiesSections({
       <details
         className="right-inspector-section right-inspector-transform-section"
         data-testid="right-inspector-transform-section"
-        open={imageGroups?.transform ?? true}
-        onToggle={event => onImageGroupToggle?.('transform', event.currentTarget.open)}
+        open={groups?.transform ?? true}
+        onToggle={event => onGroupToggle?.('transform', event.currentTarget.open)}
       >
         <summary>变换</summary>
         <LayerTransformPanel
           compact
           controller={transformController}
-          directNumericEditing={Boolean(imageGroups)}
+          directNumericEditing={imagePropertyMenu}
           showLockControl={false}
           showResetTransform
         />
         {imageKeyControl}
-        <AnimationPlaybackControls />
+        {!separatePlayback && <AnimationPlaybackControls />}
       </details>
+      {separatePlayback && <details className="right-inspector-section" data-testid="right-inspector-playback-section"
+        open={groups?.playback}
+        onToggle={event => onGroupToggle?.('playback', event.currentTarget.open)}
+      >
+        <summary>播放</summary>
+        <AnimationPlaybackControls />
+      </details>}
       {parentControl && <details className="right-inspector-section" data-testid="right-inspector-parent-section"
-        open={imageGroups?.parent}
-        onToggle={event => onImageGroupToggle?.('parent', event.currentTarget.open)}
+        open={groups?.parent}
+        onToggle={event => onGroupToggle?.('parent', event.currentTarget.open)}
       >
         <summary>父级与景深</summary>
         {parentControl}
@@ -82,22 +93,22 @@ export function PortraitPropertiesSections({
       <details
         className="right-inspector-section right-inspector-appearance-section"
         data-testid="right-inspector-appearance-section"
-        open={imageGroups?.appearance}
-        onToggle={event => onImageGroupToggle?.('appearance', event.currentTarget.open)}
+        open={groups?.appearance}
+        onToggle={event => onGroupToggle?.('appearance', event.currentTarget.open)}
       >
         <summary>外观</summary>
         <LayerBackgroundControl
           presentation={presentation}
           compact
           transformController={transformController}
-          imagePropertyMenu={Boolean(imageGroups)}
+          imagePropertyMenu={imagePropertyMenu}
         />
-        {imageGroups ? null : effectsControl}
+        {groups ? null : effectsControl}
       </details>
-      {imageGroups && effectsControl && (
+      {groups && effectsControl && (
         <details className="right-inspector-section" data-testid="right-inspector-effects-section"
-          open={imageGroups.effects}
-          onToggle={event => onImageGroupToggle?.('effects', event.currentTarget.open)}
+          open={groups.effects}
+          onToggle={event => onGroupToggle?.('effects', event.currentTarget.open)}
         >
           <summary>特效与变形</summary>
           {effectsControl}
@@ -106,8 +117,8 @@ export function PortraitPropertiesSections({
       <details
         className="right-inspector-section right-inspector-layer-section"
         data-testid="right-inspector-layer-section"
-        open={imageGroups?.layers}
-        onToggle={event => onImageGroupToggle?.('layers', event.currentTarget.open)}
+        open={groups?.layers}
+        onToggle={event => onGroupToggle?.('layers', event.currentTarget.open)}
       >
         <summary>{layerListDocked ? '图层操作' : '图层'}</summary>
         {!layerListDocked && <ShotLayerListPanel />}
