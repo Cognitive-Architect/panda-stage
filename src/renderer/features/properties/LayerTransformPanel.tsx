@@ -81,6 +81,7 @@ export interface LayerTransformPanelProps {
   compact?: boolean;
   /** Reuse one transform draft when Appearance renders opacity beside this panel. */
   controller?: LayerTransformController;
+  directNumericEditing?: boolean;
   /** Optional boundary that includes the portrait Appearance controls. */
   commitBoundaryRef?: RefObject<HTMLElement | null>;
   /** Landscape contextual inspector exposes the real neutral-transform action. */
@@ -1123,6 +1124,7 @@ function LayerTransformPanelView({
   compact = false,
   showResetTransform = compact,
   showLockControl = !compact,
+  directNumericEditing = false,
   controller,
 }: LayerTransformPanelViewProps): React.JSX.Element {
   const {
@@ -1176,7 +1178,7 @@ function LayerTransformPanelView({
       min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
       committedValue={controller.numericCommittedValue?.(key)}
       scrubStartValue={controller.numericScrubStartValue?.(key)}
-      onTextChange={text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
+      onTextChange={directNumericEditing ? undefined : text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
       onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />
   );

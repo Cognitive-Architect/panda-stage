@@ -42,6 +42,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   const errorId = useId();
   const [error, setError] = useState('');
   const composing = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
@@ -69,7 +70,14 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     const close = (event: Event) => {
       const parent = event.target;
       const active = scrub.current;
-      if (active && parent instanceof HTMLDetailsElement && !parent.open && parent.contains(active.element)) finishScrub(false);
+      if (!(parent instanceof HTMLDetailsElement) || parent.open) return;
+      if (active && parent.contains(active.element)) finishScrub(false);
+      if (inputRef.current && parent.contains(inputRef.current)) {
+        lastTextCommit.current = null;
+        composing.current = false;
+        setText(null);
+        setError('');
+      }
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !scrub.current) return;
@@ -150,7 +158,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
     </button>
-    <input id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+    <input ref={inputRef} id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={() => { composing.current = false; }}
@@ -162,7 +170,16 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
         if (onTextChange) onTextChange(event.target.value);
         else setText(event.target.value);
       }}
-      onBlur={event => { if (!onTextChange) commitText(event.currentTarget); }}
+      onBlur={event => {
+        const section = event.currentTarget.closest('details');
+        if (section && event.relatedTarget instanceof Element &&
+          event.relatedTarget.closest('summary')?.parentElement === section) {
+          setText(null);
+          setError('');
+          return;
+        }
+        if (!onTextChange) commitText(event.currentTarget);
+      }}
       onKeyDown={event => {
         if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') {

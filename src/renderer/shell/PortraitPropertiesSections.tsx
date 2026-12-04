@@ -60,6 +60,7 @@ export function PortraitPropertiesSections({
         <LayerTransformPanel
           compact
           controller={transformController}
+          directNumericEditing={Boolean(imageGroups)}
           showLockControl={false}
           showResetTransform
         />
