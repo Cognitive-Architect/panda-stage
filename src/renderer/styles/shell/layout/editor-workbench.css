@@ -1045,3 +1045,97 @@
     inset 12px 0 0 rgb(127 199 148 / 24%),
     inset -12px 0 0 rgb(127 199 148 / 24%);
 }
+
+.workbench-properties .right-inspector-docked-empty {
+  margin: 8px 0;
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-selection {
+  padding: 4px 0 8px;
+  border: 0;
+  background: transparent;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-selection-thumbnail {
+  flex-basis: 28px;
+  width: 28px;
+  height: 28px;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-selection-copy > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-compact-sections {
+  container-type: inline-size;
+  display: grid;
+  gap: 0;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-compact-sections > .right-inspector-section {
+  min-width: 0;
+  border: 0;
+  border-block-start: 1px solid var(--ui-color-separator);
+  border-radius: 0;
+  background: transparent;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-section > summary {
+  min-height: 28px;
+  padding: 4px;
+  font-size: 12px;
+}
+
+.workbench-properties [data-ordinary-image] .right-inspector-section > :is(
+  .layer-transform-panel, .layer-background-control, .layer-order-controls
+) {
+  min-width: 0;
+  padding: 4px 0 8px;
+  border: 0;
+  background: transparent;
+}
+
+.workbench-properties [data-ordinary-image] .layer-transform-panel-heading {
+  display: none;
+}
+
+.workbench-properties [data-ordinary-image] .layer-transform-panel form {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.workbench-properties [data-ordinary-image] :is(.layer-transform-control-row, .layer-opacity-label-row) {
+  display: grid;
+  grid-template-columns: 5em minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+}
+
+.workbench-properties [data-ordinary-image] .layer-transform-position-row {
+  grid-template-columns: 5em repeat(2, minmax(0, 1fr));
+}
+
+.workbench-properties [data-ordinary-image] .layer-transform-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.workbench-properties [data-ordinary-image] .ui-numeric-field {
+  min-height: 29px;
+}
+
+@container (max-width: 188px) {
+  .workbench-properties [data-ordinary-image] .layer-transform-position-row {
+    grid-template-columns: 5em minmax(0, 1fr);
+  }
+
+  .workbench-properties [data-ordinary-image] .layer-transform-position-row > .ui-numeric-field {
+    grid-column: 2;
+  }
+}

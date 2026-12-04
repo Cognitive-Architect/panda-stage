@@ -65,9 +65,10 @@ import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { DecorativeIcon } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
-import { PortraitPropertiesSections } from './PortraitPropertiesSections';
+import { PortraitPropertiesSections, type ImagePropertyGroups } from './PortraitPropertiesSections';
 import type { EditorShellLayoutMode } from './shellMode';
 import {
+  ImageIcon,
   Layers3,
   Move,
   Palette,
@@ -499,6 +500,14 @@ export function RightInspector({
     selectedNodeId,
   );
   const structuredSelection = useStructuredGraphicSelection();
+  const ordinaryImage = embedded && compactPresentation && selection.state !== 'background' &&
+    selection.layer?.source.kind === 'asset' && layerSummary.asset?.kind === 'image';
+  const [imageGroups, setImageGroups] = useState<ImagePropertyGroups>({
+    transform: true, appearance: true, parent: false, effects: false, layers: false,
+  });
+  const rememberImageGroup = (group: keyof ImagePropertyGroups, open: boolean) => {
+    setImageGroups(previous => previous[group] === open ? previous : { ...previous, [group]: open });
+  };
   const selectionTypeLabel = compact
     ? getPortraitLayerTypeLabel(layerSummary.typeLabel)
     : landscapePresentation
@@ -627,7 +636,11 @@ export function RightInspector({
     </div>
   );
 
-  const inspectorSelection = portraitEmptyState ? (
+  const inspectorSelection = embedded && selection.state === 'empty' ? (
+    <p className="right-inspector-docked-empty" data-testid="right-inspector-empty-state">
+      在画布或图层列表中选择对象。
+    </p>
+  ) : portraitEmptyState ? (
     <RightInspectorEmptyState />
   ) : landscapeEmptyState ? (
     <RightInspectorEmptyState presentation="landscape" />
@@ -648,6 +661,8 @@ export function RightInspector({
               <GraphicFacePreview source={layerSummary.graphicSource} label={selection.layer.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               <img alt="" src={selectionThumbnail.dataUrl} />
+            ) : ordinaryImage ? (
+              <DecorativeIcon icon={ImageIcon} size={16} />
             ) : (
               <span aria-hidden="true">
                 {selectionThumbnail?.status === 'loading'
@@ -674,7 +689,7 @@ export function RightInspector({
           </span>
         </>
       )}
-      {selection.layer && !structuredSelection.target && selection.message ? (
+      {selection.layer && !structuredSelection.target && selection.message && (!ordinaryImage || selection.state !== 'selected') ? (
         <span
           className="right-inspector-selection-message"
           data-testid="right-inspector-selection-message"
@@ -771,6 +786,21 @@ export function RightInspector({
         .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} />
   ) : null;
 
+  const layerToolControls = !showMotionInspector && currentShot && selection.layer ? (
+    <>
+      <LayerCoverageMaskControl
+        key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        layer={selection.layer}
+        shot={currentShot}
+      />
+      <PinWarpControl
+        key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        layer={selection.layer}
+        shot={currentShot}
+      />
+    </>
+  ) : null;
+
   const inspectorBody = (
     <>
       {inspectorHeading}
@@ -823,7 +853,9 @@ export function RightInspector({
           {!portraitEmptyState && compactPresentation ? (
             <PortraitPropertiesSections
               backgroundLayerSelected={selection.state === 'background'}
-              effectsControl={effectsControl}
+              effectsControl={ordinaryImage ? <>{effectsControl}{layerToolControls}</> : effectsControl}
+              imageGroups={ordinaryImage ? imageGroups : undefined}
+              onImageGroupToggle={ordinaryImage ? rememberImageGroup : undefined}
               parentControl={parentControl && <>
                 {parentControl}
                 {snapshot && currentShot && selection.layer && <LayerDepthControl
@@ -871,20 +903,7 @@ export function RightInspector({
         </>
         )
       )}
-      {!showMotionInspector && currentShot && selection.layer ? (
-        <>
-          <LayerCoverageMaskControl
-            key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-            layer={selection.layer}
-            shot={currentShot}
-          />
-          <PinWarpControl
-            key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-            layer={selection.layer}
-            shot={currentShot}
-          />
-        </>
-      ) : null}
+      {!ordinaryImage && layerToolControls}
       {characterSelected && motionSection}
       {snapshot &&
       currentShot &&
@@ -978,6 +997,7 @@ export function RightInspector({
         />
         <div
           className="right-inspector-drawer right-inspector-drawer-embedded"
+          data-ordinary-image={ordinaryImage || undefined}
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >
