@@ -66,18 +66,22 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     composing.current = false;
     setError('');
     setText(null);
-    const blur = () => finishScrub(false);
+    const discardText = () => {
+      lastTextCommit.current = null;
+      composing.current = false;
+      setText(null);
+      setError('');
+    };
+    const blur = () => {
+      finishScrub(false);
+      discardText();
+    };
     const close = (event: Event) => {
       const parent = event.target;
       const active = scrub.current;
       if (!(parent instanceof HTMLDetailsElement) || parent.open) return;
       if (active && parent.contains(active.element)) finishScrub(false);
-      if (inputRef.current && parent.contains(inputRef.current)) {
-        lastTextCommit.current = null;
-        composing.current = false;
-        setText(null);
-        setError('');
-      }
+      if (inputRef.current && parent.contains(inputRef.current)) discardText();
     };
     const escape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || !scrub.current) return;

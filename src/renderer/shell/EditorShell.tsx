@@ -3098,7 +3098,8 @@ export function EditorShell({
                         panelVisible={panelVisibility.props !== false}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
-                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />
+                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
+                          imageEditingSuspended={panelVisibility.props === false || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />
                       </RightWorkspace>
                     </div>,
                     curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>

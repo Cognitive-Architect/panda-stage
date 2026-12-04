@@ -91,6 +91,7 @@ export interface LayerTransformPanelProps {
 }
 
 export interface LayerTransformController {
+  editingSuspended?: boolean;
   numericScope?: string;
   numericScrubStartValue?: (key: keyof LayerTransformDraft) => number | undefined;
   numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
@@ -135,6 +136,7 @@ export interface LayerTransformController {
 }
 
 export interface LayerTransformControllerOptions {
+  editingSuspended?: boolean;
   backgroundLayerSelected?: boolean;
   compact?: boolean;
   commitBoundaryRef?: RefObject<HTMLElement | null>;
@@ -229,6 +231,7 @@ export function useLayerTransformController({
   backgroundLayerSelected,
   compact = false,
   commitBoundaryRef,
+  editingSuspended = false,
 }: LayerTransformControllerOptions = {}): LayerTransformController {
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const positionPreviewStart = useRef<{ previous: Point; session: NonNullable<ReturnType<typeof positionAuthoringSessionStore.getActiveSessionHandle>> } | null>(null);
@@ -475,6 +478,7 @@ export function useLayerTransformController({
     }
   }, [
     compact,
+    editingSuspended,
     isBackgroundLayer,
     animationBaseTransformEditable,
     motionEditableLayer,
@@ -533,7 +537,11 @@ export function useLayerTransformController({
     setDraft(nextDraft);
   };
 
+  const isEditingSurfaceAvailable = (): boolean => !editingSuspended &&
+    !commitBoundaryRef?.current?.closest('[inert], [hidden]');
+
   const isOpacityContextCurrent = (): boolean => {
+    if (!isEditingSurfaceAvailable()) return false;
     const current = editorProjectStore.getSnapshot();
     return Boolean(
       layer &&
@@ -772,9 +780,9 @@ export function useLayerTransformController({
     }
   };
 
-  const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id,
+  const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id, editingSuspended,
     timelineUi.currentTimeMs, timelineUi.layerMotionAutoKey, positionAuthoringSnapshot?.sessionId]);
-  const currentNumericTarget = () => Boolean(layer && !layer.locked && snapshot &&
+  const currentNumericTarget = () => Boolean(isEditingSurfaceAvailable() && layer && !layer.locked && snapshot &&
     editorProjectStore.getProjectInstanceId() === projectInstanceId &&
     editorProjectStore.getSnapshot()?.revision === snapshot.revision &&
     shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === layer.id &&
@@ -1093,6 +1101,7 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    editingSuspended,
     numericScrubStartValue,
     numericCommittedValue,
     commitNumeric,
@@ -1175,7 +1184,7 @@ function LayerTransformPanelView({
   const numericField = (key: keyof LayerTransformDraft, label: string, scrubLabel: string, value: string,
     step: number, disabled: boolean, testId?: string, min?: number, max?: number) => (
     <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
-      min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
+      min={min} max={max} disabled={disabled || isBackgroundLayer || controller.editingSuspended} scope={controller.numericScope ?? ''} testId={testId}
       committedValue={controller.numericCommittedValue?.(key)}
       scrubStartValue={controller.numericScrubStartValue?.(key)}
       onTextChange={directNumericEditing ? undefined : text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}

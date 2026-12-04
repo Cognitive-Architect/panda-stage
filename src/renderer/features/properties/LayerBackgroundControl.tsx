@@ -65,7 +65,7 @@ export function LayerOpacityControl({
   controller: LayerTransformController;
 }): React.JSX.Element {
   const opacityPercent = formatOpacityPercent(Number(controller.draft.opacity));
-  const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection;
+  const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection || controller.editingSuspended;
   return (
     <div className="layer-opacity-control" data-testid="layer-opacity-control">
       <div className="layer-opacity-label-row">

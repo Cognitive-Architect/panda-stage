@@ -19,6 +19,7 @@ export interface PortraitPropertiesSectionsProps {
   parentControl?: ReactNode;
   effectsControl?: ReactNode;
   imageGroups?: ImagePropertyGroups;
+  editingSuspended?: boolean;
   onImageGroupToggle?: (group: ImagePropertyGroup, open: boolean) => void;
   layerListDocked?: boolean;
   presentation?: LayerBackgroundControlProps['presentation'];
@@ -33,6 +34,7 @@ export function PortraitPropertiesSections({
   parentControl,
   effectsControl,
   imageGroups,
+  editingSuspended,
   onImageGroupToggle,
   layerListDocked = false,
   presentation = 'portrait',
@@ -42,6 +44,7 @@ export function PortraitPropertiesSections({
     backgroundLayerSelected,
     compact: true,
     commitBoundaryRef: sectionsRef,
+    editingSuspended,
   });
 
   return (

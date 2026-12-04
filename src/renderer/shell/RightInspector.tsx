@@ -413,6 +413,7 @@ export interface RightInspectorProps {
   /** Render only the existing Inspector content inside RightWorkspace. */
   embedded?: boolean;
   layerListDocked?: boolean;
+  imageEditingSuspended?: boolean;
 }
 
 export function RightInspector({
@@ -423,6 +424,7 @@ export function RightInspector({
   onDrawerOpenChange,
   embedded = false,
   layerListDocked = false,
+  imageEditingSuspended = false,
 }: RightInspectorProps = {}): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -860,6 +862,7 @@ export function RightInspector({
               backgroundLayerSelected={selection.state === 'background'}
               effectsControl={ordinaryImage ? <>{effectsControl}{layerToolControls}</> : effectsControl}
               imageGroups={ordinaryImage ? imageGroups : undefined}
+              editingSuspended={ordinaryImage && imageEditingSuspended}
               onImageGroupToggle={ordinaryImage ? rememberImageGroup : undefined}
               parentControl={parentControl && <>
                 {parentControl}
