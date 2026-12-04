@@ -275,9 +275,10 @@
 .animation-preview-dialog {
   position: relative;
   display: grid;
-  width: min(720px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
-  min-height: min(500px, calc(100vh - 32px));
+  width: fit-content;
+  min-width: min(320px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: calc(100dvh - 32px);
   overflow: auto;
   border: 1px solid var(--ui-color-border, rgb(127 199 148 / 28%));
   border-radius: var(--ui-radius-large, 16px);
@@ -289,11 +290,11 @@
 .animation-preview-close {
   position: absolute;
   z-index: 2;
-  top: 12px;
-  right: 12px;
+  top: 10px;
+  right: 10px;
   display: grid;
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   border: 1px solid var(--ui-color-border, rgb(127 199 148 / 28%));
   border-radius: var(--ui-radius-medium, 10px);
   place-items: center;
@@ -313,33 +314,45 @@
 }
 
 .animation-preview-dialog .animation-preview {
-  min-height: min(500px, calc(100vh - 32px));
+  min-width: 0;
+  min-height: 0;
   border: 0;
   border-radius: inherit;
   background: transparent;
 }
 
 .animation-preview-dialog .animation-preview-header {
-  padding: 20px 64px 14px 20px;
+  min-width: 0;
+  padding: 14px 54px 10px 16px;
+}
+
+.animation-preview-dialog .animation-preview-header > div {
+  min-width: 0;
 }
 
 .animation-preview-dialog .animation-preview-header strong {
+  display: block;
+  overflow: hidden;
   color: var(--ui-color-text-primary, #eef6f0);
-  font-size: 16px;
+  font-size: 15px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .animation-preview-dialog .animation-preview-stage {
-  min-height: 240px;
-  padding: 20px;
+  min-width: 0;
+  min-height: 96px;
+  padding: 14px;
   background-color: #101713;
 }
 
 .animation-preview-dialog .animation-preview-canvas {
+  max-width: 100%;
   max-height: 100%;
 }
 
 .animation-preview-dialog .animation-preview-controls {
-  padding: 14px 20px 20px;
+  padding: 12px 16px 14px;
 }
 
 @media (max-width: 600px) {

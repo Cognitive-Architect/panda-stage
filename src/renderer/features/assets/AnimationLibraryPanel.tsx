@@ -26,6 +26,13 @@ import {
   writeAnimationDropContext,
   writeAssetDropPayload,
 } from './AssetDropPayload';
+import {
+  computeAnimationPreviewDisplaySize,
+  computePreviewFramePlacement,
+  rasterRectToCanvasCoords,
+  resolveAnimationPreviewSessionViewport,
+  type PreviewRect,
+} from './animationPreviewGeometry';
 
 export interface AnimationLibraryPanelProps {
   animations: readonly ProjectAnimationDefinition[];
@@ -99,7 +106,13 @@ async function readFlaGraphicFramePreview(
   projectRoot: string,
   frameOrdinal: number,
   internalTimeMs?: number,
-): Promise<{ bytes: Uint8Array; mimeType: string; structured: boolean }> {
+): Promise<{
+  bytes: Uint8Array;
+  mimeType: string;
+  structured: boolean;
+  rasterRect?: PreviewRect;
+  visibleRect?: PreviewRect | null;
+}> {
   const frame = animation.frames.find((candidate) => candidate.ordinal === frameOrdinal);
   if (!frame) throw new Error('The selected FLA Graphic frame is unavailable.');
   const visual = evaluateFlaGraphicVisual({
@@ -154,7 +167,13 @@ async function readFlaGraphicFramePreview(
   }
   const canvas = renderFlaGraphicCanvas(visual, images);
   if (!canvas) throw new Error('FLA Graphic structure could not be rendered.');
-  return { bytes: await canvasPngBytes(canvas.canvas), mimeType: 'image/png', structured: true };
+  return {
+    bytes: await canvasPngBytes(canvas.canvas),
+    mimeType: 'image/png',
+    structured: true,
+    rasterRect: canvas.rect,
+    visibleRect: canvas.visibleRect,
+  };
 }
 
 interface AnimationCoverState {
@@ -832,6 +851,14 @@ export function AnimationPreview({
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [frameRasterBounds, setFrameRasterBounds] = useState<{
+    rect: PreviewRect;
+    visibleRect: PreviewRect | null;
+  } | null>(null);
+  const [windowSize, setWindowSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window === 'undefined' ? 1280 : window.innerWidth,
+    height: typeof window === 'undefined' ? 800 : window.innerHeight,
+  }));
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -849,6 +876,15 @@ export function AnimationPreview({
   const repeats = playback?.mode === 'loop' || playback?.mode === 'loop reverse';
   const displayedSourceFrame = previewSourceFrame(frameIndex, previewTimelineSpec.totalFrames, playback, stillFrame);
   const lastFrameIndex = Math.max(0, totalPreviewFrames - 1);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleResize = (): void => {
+      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
 
   const replaceFrameUrl = useCallback((nextUrl: string | null): void => {
     if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -882,6 +918,7 @@ export function AnimationPreview({
       }
       let previewBytes: Uint8Array;
       let previewMimeType: string;
+      let nextRasterBounds: { rect: PreviewRect; visibleRect: PreviewRect | null } | null = null;
       if ('kind' in animation && animation.kind === 'fla-graphic') {
         const preview = await readFlaGraphicFramePreview(
           animation,
@@ -892,6 +929,12 @@ export function AnimationPreview({
         );
         previewBytes = preview.bytes;
         previewMimeType = preview.mimeType;
+        if (preview.structured && preview.rasterRect) {
+          nextRasterBounds = {
+            rect: preview.rasterRect,
+            visibleRect: preview.visibleRect ?? null,
+          };
+        }
       } else {
         if (!frame.assetId) throw new Error('项目中的帧图片缺失或哈希不匹配。');
         const response = await window.pandaStage.assets.readCanvasImage({
@@ -912,6 +955,7 @@ export function AnimationPreview({
       }
       const nextUrl = blobUrl(previewBytes, previewMimeType);
       replaceFrameUrl(nextUrl);
+      setFrameRasterBounds(nextRasterBounds);
       frameIndexRef.current = requestedIndex;
       setFrameIndex(requestedIndex);
       setLoading(false);
@@ -919,6 +963,7 @@ export function AnimationPreview({
     } catch (loadError) {
       if (requestId !== loadRequestRef.current) return 'stale';
       replaceFrameUrl(null);
+      setFrameRasterBounds(null);
       setLoading(false);
       setError(
         `第 ${requestedIndex + 1} 帧缺失或损坏，预览已停止：${
@@ -927,7 +972,7 @@ export function AnimationPreview({
       );
       return 'error';
     }
-  }, [animation, project.assets, projectRoot, replaceFrameUrl, playback, stillFrame, configured]);
+  }, [animation, project, projectRoot, replaceFrameUrl, playback, stillFrame, configured]);
 
   useEffect(() => {
     playingRef.current = false;
@@ -1067,38 +1112,63 @@ export function AnimationPreview({
       (candidate) => candidate.ordinal === displayedFrame.ordinal,
     ),
   );
+  const sessionViewport = useMemo(
+    () =>
+      resolveAnimationPreviewSessionViewport({
+        animation,
+        assets: project.assets,
+        playback,
+        stillFrame,
+        singleFrameRasterBounds: totalPreviewFrames === 1 ? frameRasterBounds : null,
+      }),
+    [animation, project.assets, playback, stillFrame, totalPreviewFrames, frameRasterBounds],
+  );
+  const displaySize = useMemo(
+    () => computeAnimationPreviewDisplaySize(sessionViewport.viewport, windowSize),
+    [sessionViewport.viewport, windowSize],
+  );
+  const frameImageRect: PreviewRect =
+    displayedFrameIsStructured && frameRasterBounds
+      ? rasterRectToCanvasCoords(frameRasterBounds.rect, animation.source.canvas)
+      : displayedFrame
+        ? {
+            x: displayedFrame.offset.x,
+            y: displayedFrame.offset.y,
+            width: displayedFrame.sourceViewport.width,
+            height: displayedFrame.sourceViewport.height,
+          }
+        : sessionViewport.viewport;
+  const framePlacement = computePreviewFramePlacement(frameImageRect, sessionViewport.viewport);
 
   return (
     <section className="animation-preview" data-animation-id={animation.id} data-testid="animation-preview">
       <header className="animation-preview-header">
-        <div>
+        <div title={animation.name}>
           <strong id={titleId}>{animation.name}</strong>
         </div>
       </header>
       <div
         aria-busy={loading}
         className="animation-preview-stage"
+        data-fit-mode={sessionViewport.mode}
         data-frame-index={displayedSourceFrame}
         data-testid="animation-preview-stage"
       >
         {frameUrl ? (
           <div
             className="animation-preview-canvas"
+            data-fit-mode={sessionViewport.mode}
             data-testid="animation-preview-canvas"
             style={{
-              aspectRatio: `${animation.source.canvas.width} / ${animation.source.canvas.height}`,
-              width: `min(100%, ${640 * animation.source.canvas.width / animation.source.canvas.height}px)`,
+              aspectRatio: `${sessionViewport.viewport.width} / ${sessionViewport.viewport.height}`,
+              width: `${displaySize.width}px`,
+              height: `${displaySize.height}px`,
             }}
           >
             <img
               alt={`${animation.name}，第 ${displayedSourceFrame + 1} 帧`}
               src={frameUrl}
-              style={{
-                left: displayedFrameIsStructured ? '0%' : `${displayedFrame!.offset.x / animation.source.canvas.width * 100}%`,
-                top: displayedFrameIsStructured ? '0%' : `${displayedFrame!.offset.y / animation.source.canvas.height * 100}%`,
-                width: displayedFrameIsStructured ? '100%' : `${displayedFrame!.sourceViewport.width / animation.source.canvas.width * 100}%`,
-                height: displayedFrameIsStructured ? '100%' : `${displayedFrame!.sourceViewport.height / animation.source.canvas.height * 100}%`,
-              }}
+              style={framePlacement}
             />
           </div>
         ) : loading ? (
