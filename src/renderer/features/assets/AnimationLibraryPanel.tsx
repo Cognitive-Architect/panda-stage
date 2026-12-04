@@ -243,6 +243,206 @@ export function createAnimationCoverLoader(options: {
   };
 }
 
+export interface AnimationCoverDependencySnapshot {
+  key: string;
+  valid: boolean;
+  structured: boolean;
+}
+
+export function resolveAnimationCoverDependency(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  projectInstanceId?: number | string | null;
+}): AnimationCoverDependencySnapshot {
+  const { animation, project, projectRoot } = input;
+  const instanceKey =
+    input.projectInstanceId ??
+    editorProjectStore.getProjectInstanceId() ??
+    project.id;
+  const firstFrame = animation.frames[0];
+  const kind = 'kind' in animation ? animation.kind : 'frame-sequence';
+
+  if (!firstFrame) {
+    return {
+      key: JSON.stringify({
+        v: 1,
+        instanceKey,
+        projectRoot,
+        id: animation.id,
+        kind,
+        missing: true,
+      }),
+      valid: false,
+      structured: false,
+    };
+  }
+
+  if (kind === 'fla-graphic') {
+    const flaAnimation = animation as Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>;
+    const visual = evaluateFlaGraphicVisual({
+      definition: flaAnimation,
+      frameOrdinal: firstFrame.ordinal,
+      mode: 'definition',
+    });
+    if (visual?.structureFrame) {
+      const resourceStates = visual.resourceAssetIds.map((assetId) => {
+        const asset = project.assets.find(
+          (candidate) => candidate.id === assetId && candidate.kind === 'image',
+        );
+        return asset
+          ? [asset.id, asset.sha256 ?? '', asset.metadata?.status ?? null, asset.mimeType]
+          : [assetId, null];
+      });
+      return {
+        key: JSON.stringify({
+          v: 1,
+          instanceKey,
+          projectRoot,
+          id: animation.id,
+          kind,
+          structured: true,
+          visual,
+          resourceStates,
+        }),
+        valid: true,
+        structured: true,
+      };
+    }
+  }
+
+  if (!firstFrame.assetId) {
+    return {
+      key: JSON.stringify({
+        v: 1,
+        instanceKey,
+        projectRoot,
+        id: animation.id,
+        kind,
+        structured: false,
+        frameOrdinal: firstFrame.ordinal,
+        missingAssetId: true,
+      }),
+      valid: false,
+      structured: false,
+    };
+  }
+
+  const asset = project.assets.find((candidate) => candidate.id === firstFrame.assetId);
+  const assetValid = Boolean(
+    asset && asset.kind === 'image' && asset.sha256 === firstFrame.sha256,
+  );
+  return {
+    key: JSON.stringify({
+      v: 1,
+      instanceKey,
+      projectRoot,
+      id: animation.id,
+      kind,
+      structured: false,
+      frameOrdinal: firstFrame.ordinal,
+      assetId: firstFrame.assetId,
+      sha256: firstFrame.sha256 ?? '',
+      assetState: asset
+        ? [asset.id, asset.kind, asset.sha256 ?? '', asset.metadata?.status ?? null, asset.mimeType]
+        : null,
+    }),
+    valid: assetValid,
+    structured: false,
+  };
+}
+
+export async function readAnimationCoverFrame(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+}): Promise<AnimationCoverReadResult> {
+  const { animation, project, projectRoot } = input;
+  const firstFrame = animation.frames[0];
+  if (!firstFrame) return { ok: false };
+  if ('kind' in animation && animation.kind === 'fla-graphic') {
+    try {
+      const preview = await readFlaGraphicFramePreview(
+        animation,
+        project,
+        projectRoot,
+        firstFrame.ordinal,
+      );
+      return { ok: true, mimeType: preview.mimeType, bytes: preview.bytes };
+    } catch {
+      return { ok: false };
+    }
+  }
+  if (!firstFrame.assetId || !firstFrame.sha256) return { ok: false };
+  return window.pandaStage.assets.readCanvasImage({
+    projectRoot,
+    assetId: firstFrame.assetId,
+    sha256: firstFrame.sha256,
+  });
+}
+
+export function useAnimationCover(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  projectInstanceId?: number | string | null;
+  stageRef?: React.RefObject<HTMLDivElement | null>;
+  lazy?: boolean;
+}): { cover: AnimationCoverState; structured: boolean } {
+  const { animation, project, projectRoot, projectInstanceId, stageRef, lazy = true } = input;
+  const [cover, setCover] = useState<AnimationCoverState>({
+    url: null,
+    error: false,
+    loading: false,
+  });
+  const dependency = useMemo(
+    () =>
+      resolveAnimationCoverDependency({
+        animation,
+        project,
+        projectRoot,
+        projectInstanceId,
+      }),
+    [animation, project, projectRoot, projectInstanceId],
+  );
+  const latestInputsRef = useRef({ animation, project, projectRoot });
+  latestInputsRef.current = { animation, project, projectRoot };
+
+  useEffect(() => {
+    setCover({ url: null, error: false, loading: false });
+    if (!dependency.valid) {
+      setCover({ url: null, error: true, loading: false });
+      return undefined;
+    }
+    const stage = lazy ? stageRef?.current ?? null : null;
+    if (lazy && !stage) return undefined;
+    const loader = createAnimationCoverLoader({
+      read: () => readAnimationCoverFrame(latestInputsRef.current),
+      createUrl: blobUrl,
+      revokeUrl: (url) => URL.revokeObjectURL(url),
+      onStateChange: setCover,
+    });
+    const observer =
+      lazy && stage && typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries.find((candidate) => candidate.target === stage);
+              if (entry) loader.setVisible(entry.isIntersecting);
+            },
+            { rootMargin: '64px 0px' },
+          )
+        : null;
+    if (observer && stage) observer.observe(stage);
+    else loader.setVisible(true);
+    return () => {
+      observer?.disconnect();
+      loader.dispose();
+    };
+  }, [dependency.key, dependency.valid, lazy, stageRef]);
+
+  return { cover, structured: dependency.structured };
+}
+
 interface AnimationCardScrollPosition {
   element: HTMLElement;
   top: number;
@@ -253,6 +453,7 @@ export interface AnimationLibraryCardProps {
   animation: ProjectAnimationDefinition;
   project: Project;
   projectRoot: string;
+  projectInstanceId?: number | string;
   selected?: boolean;
   onSelect?(event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void;
   onActivate?(): void;
@@ -266,9 +467,9 @@ export function AnimationLibraryCard({
   animation,
   project,
   projectRoot,
+  projectInstanceId,
   selected, onSelect, onActivate, onBrowserDragStart, previewOpen, previewAvailable = true, onClosePreview,
 }: AnimationLibraryCardProps): React.JSX.Element {
-  const [cover, setCover] = useState<AnimationCoverState>({ url: null, error: false, loading: false });
   const [localOpen, setLocalOpen] = useState(false);
   const open = previewAvailable && (previewOpen ?? localOpen);
   const closePreview = onClosePreview ?? (() => setLocalOpen(false));
@@ -284,11 +485,14 @@ export function AnimationLibraryCard({
   const [nativeMessage, setNativeMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const firstFrame = animation.frames[0];
   const nativeDefinition = isNativeFlaGraphicDefinition(animation);
-  const hasStructuredCover = Boolean(
-    'kind' in animation && animation.kind === 'fla-graphic' &&
-    firstFrame &&
-    animation.structure?.frames.some((frame) => frame.ordinal === firstFrame.ordinal),
-  );
+  const { cover, structured: hasStructuredCover } = useAnimationCover({
+    animation,
+    project,
+    projectRoot,
+    projectInstanceId,
+    stageRef: coverStageRef,
+    lazy: true,
+  });
   const duplicateNativeDefinition = (): void => {
     try {
       const result = layerStore.duplicateNativeGraphicDefinition(animation.id);
@@ -316,69 +520,6 @@ export function AnimationLibraryCard({
       });
     }
   };
-
-  useEffect(() => {
-    setCover({ url: null, error: false, loading: false });
-    if (!firstFrame) {
-      setCover({ url: null, error: true, loading: false });
-      return undefined;
-    }
-    const structuredFrame = 'kind' in animation && animation.kind === 'fla-graphic' &&
-      Boolean(animation.structure?.frames.some((frame) => frame.ordinal === firstFrame.ordinal));
-    // A structured frame renders from the Definition structure; only a
-    // source-backed baked frame needs its SVG asset to exist.
-    if (!structuredFrame) {
-      if (!firstFrame.assetId) {
-        setCover({ url: null, error: true, loading: false });
-        return undefined;
-      }
-      const asset = project.assets.find((candidate) => candidate.id === firstFrame.assetId);
-      if (!asset || asset.kind !== 'image' || asset.sha256 !== firstFrame.sha256) {
-        setCover({ url: null, error: true, loading: false });
-        return undefined;
-      }
-    }
-    const stage = coverStageRef.current;
-    if (!stage) return undefined;
-    const loader = createAnimationCoverLoader({
-      read: async () => {
-        if ('kind' in animation && animation.kind === 'fla-graphic') {
-          try {
-            const preview = await readFlaGraphicFramePreview(
-              animation,
-              project,
-              projectRoot,
-              firstFrame.ordinal,
-            );
-            return { ok: true, mimeType: preview.mimeType, bytes: preview.bytes };
-          } catch {
-            return { ok: false };
-          }
-        }
-        if (!firstFrame.assetId || !firstFrame.sha256) return { ok: false };
-        return window.pandaStage.assets.readCanvasImage({
-          projectRoot,
-          assetId: firstFrame.assetId,
-          sha256: firstFrame.sha256,
-        });
-      },
-      createUrl: blobUrl,
-      revokeUrl: (url) => URL.revokeObjectURL(url),
-      onStateChange: setCover,
-    });
-    const observer = typeof IntersectionObserver === 'undefined'
-      ? null
-      : new IntersectionObserver((entries) => {
-          const entry = entries.find((candidate) => candidate.target === stage);
-          if (entry) loader.setVisible(entry.isIntersecting);
-        }, { rootMargin: '64px 0px' });
-    if (observer) observer.observe(stage);
-    else loader.setVisible(true);
-    return () => {
-      observer?.disconnect();
-      loader.dispose();
-    };
-  }, [animation, firstFrame, project, projectRoot]);
 
   useEffect(() => {
     if (open) {
