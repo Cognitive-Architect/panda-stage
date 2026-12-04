@@ -2169,7 +2169,6 @@ export function AssetLibrary({
               return { ok: true };
             } catch (error) {
               const message = error instanceof Error ? error.message : '删除原生元件失败。';
-              setStatus(message);
               return { ok: false, message };
             }
           }}
