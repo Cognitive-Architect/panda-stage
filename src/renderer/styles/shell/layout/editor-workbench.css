@@ -695,9 +695,8 @@
 }
 .workbench-asset-owner .asset-card[data-asset-kind='image'] .asset-card-preview img { object-fit: contain; }
 .workbench-asset-owner .asset-card-compact-icon { position: absolute; inset: 0; margin: auto; }
-.workbench-asset-owner .asset-grid[data-display='grid'] :is(.asset-card-context:not([data-shared-image-context]), .asset-card-usage),
+.workbench-asset-owner .asset-grid[data-display='grid'] .asset-card-context:not([data-shared-image-context]),
 .workbench-asset-owner .asset-grid[data-display='grid'] [data-asset-kind='image'] .asset-card-metadata { display: none; }
-.workbench-asset-owner .asset-grid[data-display='list'] .asset-card-usage { display: none; }
 .workbench-asset-owner .asset-card-recovery {
   position: absolute;
   inset-block-start: 2px;

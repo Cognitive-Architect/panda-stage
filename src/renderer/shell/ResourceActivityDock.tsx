@@ -700,7 +700,6 @@ export function ResourceActivityDock({
               </Menu.Trigger>
               <Menu.Portal>
                 <Menu.Content className="workbench-menu" align="end" sideOffset={4}>
-                  <Menu.Item onSelect={() => startImport('files')}>导入素材</Menu.Item>
                   <Menu.Item data-testid="resource-asset-import-fla" onSelect={() => startImport('fla')}>导入 FLA / XFL</Menu.Item>
                   <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
                 </Menu.Content>

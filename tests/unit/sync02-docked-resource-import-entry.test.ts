@@ -104,6 +104,7 @@ describe('SYNC-02 docked resource bar import entries', () => {
   >(async () => ({ ok: true, status: 'cancelled' }));
   const preview = vi.fn(async () => previewResponse());
   const apply = vi.fn(async () => applyResponse());
+  const chooseFiles = vi.fn(async () => ({ ok: true as const, status: 'cancelled' as const }));
 
   beforeEach(() => {
     container = document.createElement('div');
@@ -116,6 +117,7 @@ describe('SYNC-02 docked resource bar import entries', () => {
     (window as unknown as Record<string, unknown>).pandaStage = {
       projectResourceImport: { chooseSource, preview, apply },
       assets: {
+        choose: chooseFiles,
         readThumbnail: vi.fn(async () => ({
           ok: false,
           error: { message: 'no thumbnail in this test' },
@@ -129,6 +131,7 @@ describe('SYNC-02 docked resource bar import entries', () => {
       root.unmount();
     });
     container.remove();
+    chooseFiles.mockClear();
     chooseSource.mockClear();
     preview.mockClear();
     apply.mockClear();
@@ -170,7 +173,7 @@ describe('SYNC-02 docked resource bar import entries', () => {
     return Array.from(document.querySelectorAll<HTMLElement>('.workbench-menu [role="menuitem"]'));
   }
 
-  it('exposes ordinary, FLA and cross-project import in the docked split menu', async () => {
+  it('uses the primary button for files and the docked menu for the other import paths', async () => {
     renderDocked();
 
     const bar = document.querySelector('.workbench-resource-bar');
@@ -179,7 +182,10 @@ describe('SYNC-02 docked resource bar import entries', () => {
       bar!.querySelectorAll<HTMLButtonElement>('.workbench-resource-bar > button'),
     ).map((button) => button.getAttribute('aria-label'));
     expect(labels).toEqual(['导入素材', '导入方式']);
-    expect((await openImportMenu()).map(item => item.textContent)).toEqual(['导入素材', '导入 FLA / XFL', '从其他工程导入']);
+    const primary = bar!.querySelector<HTMLButtonElement>('[data-testid="resource-primary-action"]')!;
+    await act(async () => primary.click());
+    expect(chooseFiles).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ projectRoot: PROJECT_ROOT }));
+    expect((await openImportMenu()).map(item => item.textContent)).toEqual(['导入 FLA / XFL', '从其他工程导入']);
   });
 
   it('opens the source-project chooser without writing to the project', async () => {

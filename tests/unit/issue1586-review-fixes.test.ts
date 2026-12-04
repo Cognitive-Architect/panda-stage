@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectSchema, migrateProject, type ProjectAnimationDefinition } from '../../src/domain';
 import * as previewGeometry from '../../src/renderer/features/assets/animationPreviewGeometry';
 import { AnimationPreview } from '../../src/renderer/features/assets/AnimationLibraryPanel';
+import * as flaRaster from '../../src/renderer/features/canvas/flaGraphicCanvasRenderer';
 import { AnimationDefinitionDetails } from '../../src/renderer/features/assets/AnimationDefinitionDetails';
 import { buildNativeBitmapOnlyProject } from '../helpers/nativeGraphicProject';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -20,6 +21,7 @@ afterEach(() => {
     container.remove();
   }
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 function makeMultiFrameTextGraphic() {
@@ -194,96 +196,83 @@ describe('Issue #1586 review fixes R01, R02, R04, R05, R06', () => {
     expect(top + height).toBeLessThanOrEqual(100.01);
   });
 
-  it('R01: does not recompute multi-frame session viewport when seeking between frames', async () => {
-    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-    const base = migrateProject(exampleProject);
-    const img = base.assets.find((a) => a.kind === 'image')!;
-    const sha = 'e'.repeat(64);
-    const frameDurationMs = 1000 / 12;
-    const project = ProjectSchema.parse({
-      ...base,
-      assets: base.assets.map((a) => (a.id === img.id ? { ...a, sha256: sha } : a)),
-      animations: [
-        {
-          id: '70000000-0000-4000-8000-000000000862',
-          name: 'MultiFrame Seq',
-          source: {
-            basename: 'seq.fla',
-            sha256: 'f'.repeat(64),
-            renderTargetId: 'fla-render-target-seq-r01',
-            targetKind: 'graphic-symbol',
-            targetName: 'SeqR01',
-            startFrameIndex: 0,
-            endFrameIndex: 2,
-            sourceFps: 12,
-            canvas: { width: 400, height: 300 },
-            documentCanvas: { width: 400, height: 300 },
-            anchor: { x: 200, y: 150 },
-          },
-          durationMs: 3 * frameDurationMs,
-          frames: [0, 1, 2].map((ordinal) => ({
-            ordinal,
-            sourceFrameIndex: ordinal,
-            assetId: img.id,
-            sha256: sha,
-            sourceViewport: { x: 200, y: 150, width: 400, height: 300 },
-            offset: { x: 0, y: 0 },
-            startMs: ordinal * frameDurationMs,
-            durationMs: frameDurationMs,
-            createdBySequenceImport: true,
-          })),
-        },
-      ],
+  it('R01: seeks across structured rasters without recomputing the session viewport', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const { project, animation } = makeMultiFrameTextGraphic();
+    const viewport = vi.spyOn(previewGeometry, 'resolveAnimationPreviewSessionViewport');
+    const frameRects = [
+      { x: -30, y: 10, width: 120, height: 40 },
+      { x: 220, y: 80, width: 140, height: 40 },
+    ];
+    const rasterCanvas = document.createElement('canvas');
+    vi.spyOn(rasterCanvas, 'toBlob').mockImplementation((callback) => {
+      callback(new Blob(['frame'], { type: 'image/png' }));
     });
-
-    const spy = vi.spyOn(previewGeometry, 'resolveAnimationPreviewSessionViewport');
-    vi.stubGlobal('URL', {
-      ...URL,
-      createObjectURL: vi.fn().mockReturnValue('blob:frame'),
-      revokeObjectURL: vi.fn(),
+    const raster = vi.spyOn(flaRaster, 'renderFlaGraphicCanvas').mockImplementation((visual) => {
+      const rect = frameRects[visual.frameOrdinal]!;
+      return { canvas: rasterCanvas, rect, visibleRect: rect };
     });
-    Object.defineProperty(window, 'pandaStage', {
-      configurable: true,
-      value: {
-        assets: {
-          readCanvasImage: vi.fn().mockResolvedValue({
-            ok: true,
-            mimeType: 'image/png',
-            bytes: new Uint8Array([137, 80, 78, 71]),
-          }),
-        },
+    let urlIndex = 0;
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:frame-${++urlIndex}`);
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    vi.stubGlobal('Image', class {
+      complete = true;
+      naturalWidth = 1;
+    });
+    vi.stubGlobal('pandaStage', {
+      assets: {
+        readCanvasImage: vi.fn().mockResolvedValue({
+          ok: true,
+          mimeType: 'image/png',
+          bytes: new Uint8Array([137, 80, 78, 71]),
+        }),
       },
     });
 
-    const container = document.createElement('div');
-    document.body.appendChild(container);
+    const container = document.body.appendChild(document.createElement('div'));
     containers.push(container);
     const root = createRoot(container);
     roots.push(root);
 
     await act(async () => {
-      root.render(
-        createElement(AnimationPreview, {
-          animation: project.animations[0]!,
-          project,
-          projectRoot: 'D:\\demo.pandastage',
-          titleId: 'r01-title',
-        }),
-      );
-      await Promise.resolve();
+      root.render(createElement(AnimationPreview, {
+        animation,
+        project,
+        projectRoot: 'D:/demo.pandastage',
+        titleId: 'r01-title',
+      }));
     });
-    expect(spy).toHaveBeenCalledTimes(1);
+    const stage = container.querySelector<HTMLElement>('[data-testid="animation-preview-stage"]')!;
+    const canvas = stage.querySelector<HTMLElement>('[data-testid="animation-preview-canvas"]')!;
+    const readFrame = () => {
+      const image = canvas.querySelector('img')!;
+      return { frame: stage.dataset.frameIndex, src: image.src, left: image.style.left };
+    };
+    const first = readFrame();
+    const initialViewport = [canvas.style.width, canvas.style.height, canvas.style.aspectRatio];
+    expect(first.frame).toBe('0');
+    expect(first.left).not.toBe('');
+    expect(viewport).toHaveBeenCalledTimes(1);
 
-    // Seek to frame 1 and frame 2 -> session viewport MUST NOT recompute!
     const seek = container.querySelector<HTMLInputElement>('[data-testid="animation-preview-seek"]')!;
-    for (const nextVal of ['1', '2', '0']) {
+    const seekTo = async (index: string) => {
       await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(seek, nextVal);
-        seek.dispatchEvent(new Event('change', { bubbles: true }));
-        await Promise.resolve();
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(seek, index);
+        seek.dispatchEvent(new Event('input', { bubbles: true }));
       });
-    }
-    expect(spy).toHaveBeenCalledTimes(1);
+    };
+
+    await seekTo('1');
+    const second = readFrame();
+    expect(second.frame).toBe('1');
+    expect(second.src).not.toBe(first.src);
+    expect(Number.parseFloat(second.left)).toBeGreaterThan(Number.parseFloat(first.left));
+    expect([canvas.style.width, canvas.style.height, canvas.style.aspectRatio]).toEqual(initialViewport);
+
+    await seekTo('0');
+    expect(readFrame()).toMatchObject({ frame: '0', left: first.left });
+    expect(raster.mock.calls.map(([visual]) => visual.frameOrdinal)).toEqual([0, 1, 0]);
+    expect(viewport).toHaveBeenCalledTimes(1);
   });
 
   it('R02 + R05 + R06: details preview stops audio, traps Tab focus, preserves draft, and guards native delete', async () => {

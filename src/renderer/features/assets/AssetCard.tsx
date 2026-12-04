@@ -331,7 +331,7 @@ export function AssetCard({
         </strong>
         {(!compact || contextName || contextLabel !== typeLabel) &&
           <span className="asset-card-context" data-shared-image-context={contextName ? true : undefined}>{contextLabel}</span>}
-        {image ? (
+        {image && !compact ? (
           <span
             className="asset-card-usage"
             data-asset-usage={asset.usage}
