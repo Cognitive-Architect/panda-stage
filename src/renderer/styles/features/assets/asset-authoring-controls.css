@@ -611,6 +611,41 @@
   place-items: center;
 }
 
+.asset-details-compact[data-docked-media][data-detail-asset-kind='audio'] .asset-details-preview-audio {
+  min-width: 0;
+  min-height: 0;
+  align-content: center;
+  gap: 0;
+}
+
+.asset-details-compact[data-docked-media][data-detail-asset-kind='audio'] .asset-details-preview-icon {
+  display: block;
+  width: 26px;
+  height: 26px;
+}
+
+.asset-details-audio-meta {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px var(--ui-space-2);
+}
+
+.asset-details-summary-copy .asset-details-audio-play[data-ui-button] {
+  display: inline-flex;
+  width: fit-content;
+  max-width: 100%;
+  min-height: var(--ui-touch-icon);
+  padding: 3px var(--ui-space-2);
+  align-items: center;
+  justify-content: center;
+  justify-self: start;
+  gap: var(--ui-space-1);
+  font: var(--ui-font-secondary);
+  white-space: nowrap;
+}
+
 .asset-details-summary-copy {
   display: grid;
   min-width: 0;
@@ -673,13 +708,10 @@
   position: sticky;
   z-index: 1;
   bottom: -14px;
+  flex-wrap: wrap;
   justify-content: flex-end;
   padding: var(--ui-space-2) 0 2px;
-  background: linear-gradient(
-    180deg,
-    rgb(13 21 18 / 88%),
-    rgb(13 21 18 / 100%) 28%
-  );
+  background: var(--ui-color-surface-panel);
 }
 
 .asset-details-compact .asset-author-metadata-actions button {

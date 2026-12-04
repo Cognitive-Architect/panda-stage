@@ -789,7 +789,6 @@
 }
 .workbench-asset-owner .asset-details-view-compact .asset-details-header h2 { min-width: 0; overflow-wrap: anywhere; }
 .workbench-asset-owner .asset-details-view-compact .asset-details-summary { grid-template-columns: 56px minmax(0, 1fr); min-height: 0; }
-.workbench-asset-owner .asset-details-view-compact [data-detail-asset-kind='audio'] .asset-details-summary { grid-template-columns: minmax(0, 1fr); }
 .workbench-asset-owner .asset-details-view-compact .asset-details-preview { width: 56px; min-width: 0; height: 56px; min-height: 0; }
 .workbench-asset-owner [data-definition-details-open] > :is(.workbench-asset-categories, .asset-library-filter-controls, .asset-library-browser) {
   display: none;

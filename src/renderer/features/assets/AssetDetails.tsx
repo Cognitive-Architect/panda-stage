@@ -15,9 +15,10 @@ import {
   Image,
   ImageOff,
   Music2,
+  Play,
   X,
 } from 'lucide-react';
-import { DecorativeIcon, IconButton } from '../../ui';
+import { Button, DecorativeIcon, IconButton } from '../../ui';
 import {
   formatAssetDuration,
   thumbnailDiagnosticTitle,
@@ -497,14 +498,29 @@ export function AssetDetails({
           {preview(asset, thumbnail, showPreview, previewTriggerRef, mediaPreview ? previewEnabled : undefined)}
         </div>
         <div className="asset-details-summary-copy">
-          <span>{asset.kind === 'image' ? '图片' : asset.kind === 'video' ? '视频'
-            : mediaPreview && asset.mimeType === 'audio/wav' ? 'WAV' : mediaPreview && asset.mimeType === 'audio/mpeg' ? 'MP3' : '音频'}</span>
-          <span>{dimensions(asset)}</span>
-          {asset.kind === 'audio' && mediaPreview && (
-            <button type="button" disabled={!previewEnabled} onClick={mediaPreview.onPlayAudio}
-              title={!asset.sha256 ? '缺少文件校验信息，请重新导入' : !mediaPreview.enabled ? '请先停止舞台播放' : undefined}>
-              试听
-            </button>
+          {asset.kind === 'audio' && mediaPreview ? (
+            <>
+              <div className="asset-details-audio-meta">
+                <span>{asset.mimeType === 'audio/wav' ? 'WAV' : asset.mimeType === 'audio/mpeg' ? 'MP3' : '音频'}</span>
+                <span>{dimensions(asset)}</span>
+              </div>
+              <Button
+                className="asset-details-audio-play"
+                variant="secondary"
+                disabled={!previewEnabled}
+                onClick={mediaPreview.onPlayAudio}
+                title={!asset.sha256 ? '缺少文件校验信息，请重新导入' : !mediaPreview.enabled ? '请先停止舞台播放' : undefined}
+                type="button"
+              >
+                <DecorativeIcon icon={Play} size={14} />
+                试听
+              </Button>
+            </>
+          ) : (
+            <>
+              <span>{asset.kind === 'image' ? '图片' : asset.kind === 'video' ? '视频' : '音频'}</span>
+              <span>{dimensions(asset)}</span>
+            </>
           )}
           {asset.kind === 'image' && mediaPreview && thumbnail?.status !== 'ready' && previewEnabled &&
             <button type="button" onClick={showPreview} ref={previewTriggerRef}>查看原图</button>}
