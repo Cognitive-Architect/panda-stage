@@ -1,5 +1,5 @@
 import './numericField.css';
-import { useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactElement, type ReactNode } from 'react';
 
 interface NumericFieldProps {
   label: string;
@@ -14,6 +14,7 @@ interface NumericFieldProps {
   id?: string;
   fallbackValue?: number;
   scrubStartValue?: number;
+  wrapScrubControl?: (control: ReactElement) => ReactNode;
   placeholder?: string;
   onEmptyCommit?: () => void;
   onInvalid?: () => void;
@@ -37,7 +38,7 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
   return event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
 }
 
-export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, placeholder, onEmptyCommit,
+export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, wrapScrubControl = control => control, placeholder, onEmptyCommit,
   onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const errorId = useId();
   const [error, setError] = useState('');
@@ -153,7 +154,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   };
 
   return <div className="ui-numeric-field" data-invalid={Boolean(error) || undefined}>
-    <button type="button" aria-label={label + '拖动调值'} disabled={disabled}
+    {wrapScrubControl(<button type="button" aria-label={label + '拖动调值'} disabled={disabled}
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
         if (event.pointerId !== scrub.current?.pointer) return;
@@ -161,7 +162,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
-    </button>
+    </button>)}
     <input ref={inputRef} id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }}

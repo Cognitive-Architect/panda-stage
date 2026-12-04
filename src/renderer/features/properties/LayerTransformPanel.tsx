@@ -33,6 +33,7 @@ import {
 } from '../../stores/positionAuthoringSessionStore';
 import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
 import { NumericField } from '../../ui/NumericField';
+import { InspectorPropertyMenu } from './InspectorPropertyMenu';
 import { Button, DecorativeIcon } from '../../ui';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { FlaGraphicChildTransform } from './FlaGraphicChildTransform';
@@ -93,6 +94,7 @@ export interface LayerTransformPanelProps {
 export interface LayerTransformController {
   editingSuspended?: boolean;
   numericScope?: string;
+  isCurrentNumericTarget?: () => boolean;
   numericScrubStartValue?: (key: keyof LayerTransformDraft) => number | undefined;
   numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
   previewNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
@@ -1101,6 +1103,7 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    isCurrentNumericTarget: currentNumericTarget,
     editingSuspended,
     numericScrubStartValue,
     numericCommittedValue,
@@ -1182,16 +1185,41 @@ function LayerTransformPanelView({
         : temporalInspection && !positionAuthoringActive),
   );
 
+  const propertyReset = {
+    x: PROJECT_WIDTH / 2,
+    y: PROJECT_HEIGHT / 2,
+    scale: 100,
+    rotationDeg: 0,
+    opacity: 100,
+  };
   const numericField = (key: keyof LayerTransformDraft, label: string, scrubLabel: string, value: string,
-    step: number, disabled: boolean, testId?: string, min?: number, max?: number) => (
-    <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
+    step: number, disabled: boolean, testId?: string, min?: number, max?: number) => {
+    const editable = !disabled && !isBackgroundLayer && !controller.editingSuspended;
+    const position = key === 'x' || key === 'y';
+    const hasLocalSpace = Boolean(layer?.parentLayerId || layer?.parentSpaceOffset || layer?.parentKeys?.length);
+    const positionSpace = position
+      ? [editorProjectStore.getProjectInstanceId(), shotStore.getCurrentShotId(),
+        layer?.cameraSpace ?? 'world', hasLocalSpace ? layer?.id : null,
+        layer?.parentLayerId, layer?.parentAttachment, layer?.parentSpaceOffset, layer?.parentKeys]
+      : null;
+    const showPropertyMenu = directNumericEditing && editable && !temporalInspection;
+    return <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
       min={min} max={max} disabled={disabled || isBackgroundLayer || controller.editingSuspended} scope={controller.numericScope ?? ''} testId={testId}
+      wrapScrubControl={showPropertyMenu ? control => (
+        <InspectorPropertyMenu scope={controller.numericScope ?? ''} clipboardKey={JSON.stringify([key, positionSpace])}
+          resetValue={position && hasLocalSpace ? undefined : propertyReset[key]} min={min} max={max}
+          isCurrent={() => controller.isCurrentNumericTarget?.() === true}
+          read={() => controller.numericScrubStartValue?.(key)}
+          commit={next => controller.commitNumeric?.(key, next)}>
+          {control}
+        </InspectorPropertyMenu>
+      ) : undefined}
       committedValue={controller.numericCommittedValue?.(key)}
       scrubStartValue={controller.numericScrubStartValue?.(key)}
       onTextChange={directNumericEditing ? undefined : text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
-      onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />
-  );
+      onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />;
+  };
 
   const resetButton = layer && showResetTransform ? (
     <button

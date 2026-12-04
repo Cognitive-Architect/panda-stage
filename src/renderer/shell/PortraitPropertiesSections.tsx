@@ -87,6 +87,7 @@ export function PortraitPropertiesSections({
           presentation={presentation}
           compact
           transformController={transformController}
+          imagePropertyMenu={Boolean(imageGroups)}
         />
         {imageGroups ? null : effectsControl}
       </details>
