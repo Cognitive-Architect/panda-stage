@@ -23,6 +23,7 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterBoneControlProps {
   revealSelectedBone?: boolean;
+  suspended?: boolean;
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
@@ -83,7 +84,7 @@ function boneDisplayName(bone: CharacterBone, index: number): string {
   return bone.name?.trim() || `骨骼 ${index + 1}`;
 }
 
-function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBone }: CharacterBoneControlProps & {
+function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBone, suspended = false }: CharacterBoneControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -163,7 +164,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBon
     }
   }, [revision, selected?.id, timeMs]);
 
-  const editable = !layer.locked;
+  const editable = !layer.locked && !suspended;
   const activeSettings = settings?.revision === revision && settings.boneId === selected?.id
     ? settings
     : selected ? draftFromBone(revision, selected) : undefined;

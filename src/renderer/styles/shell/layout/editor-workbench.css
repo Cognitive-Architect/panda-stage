@@ -1051,31 +1051,31 @@
   font-size: 12px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-selection {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-selection {
   padding: 4px 0 8px;
   border: 0;
   background: transparent;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-selection-thumbnail {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-selection-thumbnail {
   flex-basis: 28px;
   width: 28px;
   height: 28px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-selection-copy > strong {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-selection-copy > strong {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-compact-sections {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-compact-sections {
   container-type: inline-size;
   display: grid;
   gap: 0;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-compact-sections > .right-inspector-section {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-compact-sections > .right-inspector-section {
   min-width: 0;
   border: 0;
   border-block-start: 1px solid var(--ui-color-separator);
@@ -1083,13 +1083,13 @@
   background: transparent;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-section > summary {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-section > summary {
   min-height: 28px;
   padding: 4px;
   font-size: 12px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .right-inspector-section > :is(
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-section > :is(
   .layer-transform-panel, .layer-background-control, .layer-order-controls
 ) {
   min-width: 0;
@@ -1098,66 +1098,66 @@
   background: transparent;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-panel-heading {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-panel-heading {
   display: none;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-panel form {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-panel form {
   display: grid;
   min-width: 0;
   gap: 4px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) :is(.layer-transform-control-row, .layer-opacity-label-row) {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) :is(.layer-transform-control-row, .layer-opacity-label-row) {
   display: grid;
   grid-template-columns: 5em minmax(0, 1fr);
   align-items: center;
   gap: 4px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-position-row {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-position-row {
   grid-template-columns: 5em repeat(2, minmax(0, 1fr));
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-action-row {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-action-row {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .ui-numeric-field {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .ui-numeric-field {
   min-height: 29px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-appearance-group-heading {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-appearance-group-heading {
   display: none;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-opacity-label-row {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-opacity-label-row {
   grid-template-columns: 6em minmax(0, 1fr);
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-opacity-label {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-opacity-label {
   white-space: nowrap;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-opacity-control input[type='range'] {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-opacity-control input[type='range'] {
   width: 100%;
   margin-inline: 0;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-opacity-scale {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-opacity-scale {
   display: flex;
   justify-content: space-between;
   color: var(--ui-color-text-secondary);
   font-size: 11px;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-position-row {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-position-row {
   align-items: start;
 }
 
-.workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-position-row > .layer-transform-control-label {
+.workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-position-row > .layer-transform-control-label {
   display: flex;
   min-height: 29px;
   align-items: center;
@@ -1165,15 +1165,15 @@
 }
 
 @container (max-width: 188px) {
-  .workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-stepper-row {
+  .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-stepper-row {
     grid-template-columns: 3em minmax(0, 1fr);
   }
 
-  .workbench-properties :is([data-ordinary-image], [data-graphic-instance]) :is(.layer-transform-position-row, .layer-opacity-label-row) {
+  .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) :is(.layer-transform-position-row, .layer-opacity-label-row) {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .workbench-properties :is([data-ordinary-image], [data-graphic-instance]) .layer-transform-position-row > .layer-transform-control-label {
+  .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-position-row > .layer-transform-control-label {
     min-height: 0;
   }
 }
@@ -1235,4 +1235,95 @@
 
 .dialogue-inspector[data-docked] > details[open] .dialogue-docked-speaker {
   display: none;
+}
+
+.workbench-properties .character-professional-tools {
+  margin-block-start: 6px;
+  padding-block-start: 6px;
+  border: 0;
+  border-block-start: 1px solid var(--ui-color-separator);
+  border-radius: 0;
+  background: transparent;
+}
+
+.workbench-properties .character-professional-launcher-heading {
+  padding: 2px 4px 4px;
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.workbench-properties .character-professional-launcher-list {
+  display: grid;
+  gap: 2px;
+}
+
+.workbench-properties .character-professional-launcher-row {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto 14px;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-small);
+  background: transparent;
+  color: var(--ui-color-text-primary);
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.workbench-properties .character-professional-launcher-row:hover:not(:disabled) {
+  background: var(--ui-color-action-hover);
+}
+
+.workbench-properties .character-professional-launcher-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-properties .character-professional-launcher-summary {
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.workbench-properties .character-professional-task-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding-block-end: 6px;
+  margin-block-end: 6px;
+  border-block-end: 1px solid var(--ui-color-separator);
+}
+
+.workbench-properties .character-professional-task-copy {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.workbench-properties .character-professional-task-copy > strong,
+.workbench-properties .character-professional-task-copy > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-properties .character-professional-task-copy > strong {
+  font-size: 12px;
+}
+
+.workbench-properties .character-professional-task-copy > span {
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+}
+
+.workbench-properties .character-professional-task-footer {
+  margin-block-start: 6px;
 }

@@ -1,6 +1,6 @@
 import { NumericField } from '../../ui/NumericField';
 import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
-import { useLayoutEffect, useContext, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useContext, useRef, useState } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
 import {
   CHARACTER_NODE_MOTION_CAPABILITIES,
@@ -43,11 +43,13 @@ export function CharacterPartTransformPanel({
   input,
   capabilities = CHARACTER_NODE_MOTION_CAPABILITIES,
   locked,
+  suspended = false,
   revision,
 }: {
   input: CharacterMotionGestureInput;
   capabilities?: CharacterNodeTransformCapabilities;
   locked: boolean;
+  suspended?: boolean;
   revision: number;
 }) {
   const instance = editorProjectStore.getProjectInstanceId();
@@ -93,8 +95,13 @@ export function CharacterPartTransformPanel({
   const fields = useRef(new Set<keyof Draft>());
   const seenRevision = useRef(revision);
   const [error, setError] = useState(context.error);
-  const disabled = locked || !isValidFrameTime(input.timeMs) || !context.values;
+  const disabled = locked || suspended || !isValidFrameTime(input.timeMs) || !context.values;
   const setDraftValue = (next: Draft) => { draftRef.current = next; setDraft(next); };
+  useEffect(() => {
+    if (!suspended) return;
+    setCanvasPreview?.(null);
+    gesture.current = null;
+  }, [setCanvasPreview, suspended]);
   useLayoutEffect(() => {
     if (seenRevision.current === revision) return;
     seenRevision.current = revision;
@@ -129,7 +136,7 @@ export function CharacterPartTransformPanel({
       fields.current.clear(); setDraftValue(current); setError('');
     } catch (error) { setError(error instanceof Error ? error.message : '部件编辑失败。'); }
   };
-  const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey]);
+  const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey, suspended]);
   const preview = (key: keyof Draft, value: number) => {
     try {
       const session = gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);
@@ -145,11 +152,21 @@ export function CharacterPartTransformPanel({
     setCanvasPreview?.(null);
     gesture.current = null;
   };
+  const scrubStartFor = (key: keyof Draft): number | undefined => {
+    if (!context.values) return undefined;
+    switch (key) {
+      case 'x': return context.values['transform.offsetX'];
+      case 'y': return context.values['transform.offsetY'];
+      case 'scale': return context.values['transform.scaleX'] * 100;
+      case 'rotation': return context.values['transform.rotationDeg'];
+    }
+  };
   const field = (key: keyof Draft, label: string, unit: string, fieldDisabled = false) => (
     <NumericField label={label} scrubLabel={unit} disabled={disabled || fieldDisabled} value={draft[key]} scope={scope}
       step={1} min={key === 'scale' ? context.minScale * 100 : undefined}
       max={key === 'scale' ? context.maxScale * 100 : undefined}
       committedValue={committed[key]}
+      scrubStartValue={scrubStartFor(key)}
       onTextChange={text => {
         if (text === committed[key]) fields.current.delete(key);
         else fields.current.add(key);
