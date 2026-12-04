@@ -1130,16 +1130,6 @@
   min-height: 29px;
 }
 
-@container (max-width: 188px) {
-  .workbench-properties [data-ordinary-image] .layer-transform-position-row {
-    grid-template-columns: 5em minmax(0, 1fr);
-  }
-
-  .workbench-properties [data-ordinary-image] .layer-transform-position-row > .ui-numeric-field {
-    grid-column: 2;
-  }
-}
-
 .workbench-properties [data-ordinary-image] .layer-appearance-group-heading {
   display: none;
 }
@@ -1173,4 +1163,18 @@
   min-height: 29px;
   align-items: center;
   align-self: start;
+}
+
+@container (max-width: 188px) {
+  .workbench-properties [data-ordinary-image] .layer-transform-stepper-row {
+    grid-template-columns: 3em minmax(0, 1fr);
+  }
+
+  .workbench-properties [data-ordinary-image] :is(.layer-transform-position-row, .layer-opacity-label-row) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workbench-properties [data-ordinary-image] .layer-transform-position-row > .layer-transform-control-label {
+    min-height: 0;
+  }
 }
