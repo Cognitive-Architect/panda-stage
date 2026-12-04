@@ -1,6 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { ZodError } from 'zod';
-import type { Asset, ImageAssetAuthorMetadata } from '../../../domain';
+import type {
+  Asset,
+  AudioAssetAuthorMetadata,
+  AudioAssetUsage,
+  ImageAssetAuthorMetadata,
+  ImageAssetUsage,
+} from '../../../domain';
 import {
   ArrowLeft,
   ChevronRight,
@@ -22,7 +28,10 @@ import {
   audioMetadataError,
   audioMetadataState,
 } from './assetMetadataState';
-import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
+import {
+  AUDIO_ASSET_USAGE_OPTIONS,
+  IMAGE_ASSET_USAGE_OPTIONS,
+} from './assetUsage';
 import { AssetImagePreview } from './AssetImagePreview';
 
 export interface AssetDetailsProps {
@@ -45,17 +54,42 @@ export interface AssetDetailsProps {
     assetId: string,
     metadata: ImageAssetAuthorMetadata,
   ) => { metadata: ImageAssetAuthorMetadata; changed: boolean } | void;
+  onSaveAudioMetadata?: (
+    assetId: string,
+    metadata: AudioAssetAuthorMetadata,
+  ) => { metadata: AudioAssetAuthorMetadata; changed: boolean } | void;
 }
 
-type ImageMetadataField = 'name' | 'usage' | 'keywords';
+type AuthorMetadataField = 'name' | 'usage' | 'keywords';
 
-type ImageMetadataFieldErrors = Partial<
-  Record<ImageMetadataField, string>
+type AuthorMetadataFieldErrors = Partial<
+  Record<AuthorMetadataField, string>
 >;
 
-interface ImageMetadataBaseline {
+interface AuthorMetadataValues {
+  readonly name: string;
+  readonly usage: ImageAssetUsage | AudioAssetUsage;
+  readonly keywords: readonly string[];
+}
+
+interface AuthorMetadataBaseline {
   assetId: string;
-  values: ImageAssetAuthorMetadata;
+  values: AuthorMetadataValues;
+}
+
+function readAssetAuthorMetadata(asset: Asset | null): AuthorMetadataValues | null {
+  if (!asset) return null;
+  if (asset.kind === 'image') {
+    return { name: asset.name, usage: asset.usage, keywords: asset.keywords };
+  }
+  if (asset.kind === 'audio') {
+    return {
+      name: asset.name,
+      usage: asset.usage ?? 'uncategorized',
+      keywords: asset.keywords ?? [],
+    };
+  }
+  return null;
 }
 
 function dimensions(asset: Asset): string {
@@ -144,17 +178,17 @@ export function AssetDetails({
   onCancelEdit,
   onDraftChange,
   onSaveImageMetadata,
+  onSaveAudioMetadata,
 }: AssetDetailsProps): React.JSX.Element {
-  const [imageNameDraft, setImageNameDraft] = useState(
-    asset?.kind === 'image' ? asset.name : '',
+  const initialAuthor = readAssetAuthorMetadata(asset);
+  const [nameDraft, setNameDraft] = useState(initialAuthor?.name ?? '');
+  const [usageDraft, setUsageDraft] = useState<ImageAssetUsage | AudioAssetUsage>(
+    initialAuthor?.usage ?? 'uncategorized',
   );
-  const [imageUsageDraft, setImageUsageDraft] = useState<
-    NonNullable<Extract<Asset, { kind: 'image' }>['usage']>
-  >(asset?.kind === 'image' ? asset.usage : 'uncategorized');
   const [keywordsDraft, setKeywordsDraft] = useState(
-    asset?.kind === 'image' ? asset.keywords.join(', ') : '',
+    initialAuthor ? initialAuthor.keywords.join(', ') : '',
   );
-  const [fieldErrors, setFieldErrors] = useState<ImageMetadataFieldErrors>({});
+  const [fieldErrors, setFieldErrors] = useState<AuthorMetadataFieldErrors>({});
   const [formError, setFormError] = useState('');
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [metadataConflict, setMetadataConflict] = useState(false);
@@ -162,15 +196,11 @@ export function AssetDetails({
   const [moreOpen, setMoreOpen] = useState(false);
   const [referencesExpanded, setReferencesExpanded] = useState(false);
   const referencesListId = useId();
-  const metadataBaseline = useRef<ImageMetadataBaseline | null>(
-    asset?.kind === 'image'
+  const metadataBaseline = useRef<AuthorMetadataBaseline | null>(
+    asset && initialAuthor
       ? {
           assetId: asset.id,
-          values: {
-            name: asset.name,
-            usage: asset.usage,
-            keywords: asset.keywords,
-          },
+          values: initialAuthor,
         }
       : null,
   );
@@ -186,20 +216,22 @@ export function AssetDetails({
     return () => window.clearTimeout(timer);
   }, [savedFeedback]);
 
-  const imageDraftIsDirty =
-    asset?.kind === 'image' &&
-    (imageNameDraft !== asset.name ||
-      imageUsageDraft !== asset.usage ||
-      keywordsDraft !== asset.keywords.join(', '));
+  const currentAuthor = readAssetAuthorMetadata(asset);
+  const authorDraftIsDirty =
+    currentAuthor !== null &&
+    (nameDraft !== currentAuthor.name ||
+      usageDraft !== currentAuthor.usage ||
+      keywordsDraft !== currentAuthor.keywords.join(', '));
 
   useEffect(() => {
-    if (asset?.kind === 'image') {
-      setImageNameDraft(asset.name);
-      setImageUsageDraft(asset.usage);
-      setKeywordsDraft(asset.keywords.join(', '));
+    const next = readAssetAuthorMetadata(asset);
+    if (next) {
+      setNameDraft(next.name);
+      setUsageDraft(next.usage);
+      setKeywordsDraft(next.keywords.join(', '));
     } else {
-      setImageNameDraft('');
-      setImageUsageDraft('uncategorized');
+      setNameDraft('');
+      setUsageDraft('uncategorized');
       setKeywordsDraft('');
     }
     setFieldErrors({});
@@ -215,17 +247,13 @@ export function AssetDetails({
   }, [previewEnabled]);
 
   useEffect(() => {
-    if (asset?.kind !== 'image') {
+    const nextValues = readAssetAuthorMetadata(asset);
+    if (!asset || !nextValues) {
       metadataBaseline.current = null;
       setMetadataConflict(false);
       return;
     }
 
-    const nextValues: ImageAssetAuthorMetadata = {
-      name: asset.name,
-      usage: asset.usage,
-      keywords: asset.keywords,
-    };
     const previous = metadataBaseline.current;
     if (!previous || previous.assetId !== asset.id) {
       metadataBaseline.current = { assetId: asset.id, values: nextValues };
@@ -240,14 +268,14 @@ export function AssetDetails({
     if (!metadataChanged) return;
 
     const draftMatchesPrevious =
-      imageNameDraft === previous.values.name &&
-      imageUsageDraft === previous.values.usage &&
+      nameDraft === previous.values.name &&
+      usageDraft === previous.values.usage &&
       keywordsDraft === previous.values.keywords.join(', ');
     metadataBaseline.current = { assetId: asset.id, values: nextValues };
 
     if (draftMatchesPrevious) {
-      setImageNameDraft(nextValues.name);
-      setImageUsageDraft(nextValues.usage);
+      setNameDraft(nextValues.name);
+      setUsageDraft(nextValues.usage);
       setKeywordsDraft(nextValues.keywords.join(', '));
       setMetadataConflict(false);
     } else {
@@ -256,25 +284,25 @@ export function AssetDetails({
   }, [
     asset?.id,
     asset?.kind,
-    asset?.kind === 'image' ? asset.name : undefined,
-    asset?.kind === 'image' ? asset.usage : undefined,
-    asset?.kind === 'image' ? asset.keywords : undefined,
-    imageNameDraft,
-    imageUsageDraft,
+    currentAuthor?.name,
+    currentAuthor?.usage,
+    currentAuthor?.keywords,
+    nameDraft,
+    usageDraft,
     keywordsDraft,
   ]);
 
   useEffect(() => {
-    if (metadataConflict && !imageDraftIsDirty) {
+    if (metadataConflict && !authorDraftIsDirty) {
       setMetadataConflict(false);
     }
-  }, [imageDraftIsDirty, metadataConflict]);
+  }, [authorDraftIsDirty, metadataConflict]);
 
   useEffect(() => {
-    if (asset?.kind === 'image') {
-      onDraftChange?.(asset.id, imageDraftIsDirty);
+    if (asset && (asset.kind === 'image' || asset.kind === 'audio')) {
+      onDraftChange?.(asset.id, authorDraftIsDirty);
     }
-  }, [asset?.id, asset?.kind, imageDraftIsDirty, onDraftChange]);
+  }, [asset?.id, asset?.kind, authorDraftIsDirty, onDraftChange]);
 
   useEffect(() => {
     if (!imagePreviewOpen && wasPreviewOpenRef.current && previewEnabled) {
@@ -305,34 +333,48 @@ export function AssetDetails({
           : 'checking';
   const metadataState = audioMetadataState(asset, metadataError);
   const metadataErrorMessage = audioMetadataError(asset, metadataError);
-  const isImageEditable = asset.kind === 'image' && Boolean(onSaveImageMetadata);
+  const isAuthorEditable =
+    (asset.kind === 'image' && Boolean(onSaveImageMetadata)) ||
+    (asset.kind === 'audio' && Boolean(onSaveAudioMetadata));
+  const usageOptions =
+    asset.kind === 'audio' ? AUDIO_ASSET_USAGE_OPTIONS : IMAGE_ASSET_USAGE_OPTIONS;
   const closePreview = (): void => setPreviewOpen(false);
-  const saveImageMetadata = (
+  const saveAuthorMetadata = (
     event: React.FormEvent<HTMLFormElement>,
   ): void => {
     event.preventDefault();
-    if (asset.kind !== 'image' || !onSaveImageMetadata) return;
+    if (!isAuthorEditable) return;
     setFieldErrors({});
     setFormError('');
     setSavedFeedback(false);
     try {
-      const result = onSaveImageMetadata(asset.id, {
-        name: imageNameDraft,
-        usage: imageUsageDraft,
-        keywords: keywordsDraft.split(/[,，\n]/u),
-      });
+      const keywords = keywordsDraft.split(/[,，\n]/u);
+      const result =
+        asset.kind === 'image'
+          ? onSaveImageMetadata?.(asset.id, {
+              name: nameDraft,
+              usage: usageDraft as ImageAssetUsage,
+              keywords,
+            })
+          : asset.kind === 'audio'
+            ? onSaveAudioMetadata?.(asset.id, {
+                name: nameDraft,
+                usage: usageDraft as AudioAssetUsage,
+                keywords,
+              })
+            : undefined;
       if (result) {
         const { metadata: saved, changed } = result;
         setSavedFeedback(changed);
         metadataBaseline.current = { assetId: asset.id, values: saved };
-        setImageNameDraft(saved.name);
-        setImageUsageDraft(saved.usage);
+        setNameDraft(saved.name);
+        setUsageDraft(saved.usage);
         setKeywordsDraft(saved.keywords.join(', '));
         setMetadataConflict(false);
       }
     } catch (error) {
       if (error instanceof ZodError) {
-        const nextFieldErrors: ImageMetadataFieldErrors = {};
+        const nextFieldErrors: AuthorMetadataFieldErrors = {};
         for (const issue of error.issues) {
           const field = issue.path[0];
           if (field === 'name') {
@@ -354,18 +396,15 @@ export function AssetDetails({
       );
     }
   };
-  const cancelImageMetadata = (): void => {
-    setImageNameDraft(asset.kind === 'image' ? asset.name : '');
-    setImageUsageDraft(asset.kind === 'image' ? asset.usage : 'uncategorized');
-    setKeywordsDraft(asset.kind === 'image' ? asset.keywords.join(', ') : '');
-    if (asset.kind === 'image') {
+  const cancelAuthorMetadata = (): void => {
+    const baseline = readAssetAuthorMetadata(asset);
+    setNameDraft(baseline?.name ?? '');
+    setUsageDraft(baseline?.usage ?? 'uncategorized');
+    setKeywordsDraft(baseline ? baseline.keywords.join(', ') : '');
+    if (baseline) {
       metadataBaseline.current = {
         assetId: asset.id,
-        values: {
-          name: asset.name,
-          usage: asset.usage,
-          keywords: asset.keywords,
-        },
+        values: baseline,
       };
     }
     setMetadataConflict(false);
@@ -380,15 +419,13 @@ export function AssetDetails({
     }
   };
   const updateDraftField = (
-    field: ImageMetadataField,
+    field: AuthorMetadataField,
     value: string,
   ): void => {
     setSavedFeedback(false);
-    if (field === 'name') setImageNameDraft(value);
+    if (field === 'name') setNameDraft(value);
     if (field === 'usage') {
-      setImageUsageDraft(
-        value as NonNullable<Extract<Asset, { kind: 'image' }>['usage']>,
-      );
+      setUsageDraft(value as ImageAssetUsage | AudioAssetUsage);
     }
     if (field === 'keywords') setKeywordsDraft(value);
     setFieldErrors((current) => {
@@ -410,8 +447,16 @@ export function AssetDetails({
       <header className="asset-details-header">
         {onBack && <IconButton data-testid="asset-details-back" aria-label="返回素材库" title="返回素材库"
           variant="secondary" icon={<DecorativeIcon icon={ArrowLeft} size={16} />} onClick={onBack} />}
-        <h2 id="asset-details-title" className={onBack && isImageEditable ? 'asset-library-heading-visually-hidden' : undefined}>
-          {onBack && isImageEditable ? '图片详情' : mediaPreview ? asset.name : asset.kind === 'image' ? '编辑素材' : '素材信息'}
+        <h2 id="asset-details-title" className={onBack && isAuthorEditable ? 'asset-library-heading-visually-hidden' : undefined}>
+          {onBack && isAuthorEditable
+            ? asset.kind === 'audio'
+              ? '音频详情'
+              : '图片详情'
+            : mediaPreview
+              ? asset.name
+              : isAuthorEditable
+                ? '编辑素材'
+                : '素材信息'}
         </h2>
         <div className="asset-details-header-actions">
           <details
@@ -448,9 +493,9 @@ export function AssetDetails({
       </header>
 
       <div className="asset-details-summary">
-        {!(asset.kind === 'audio' && mediaPreview) && <div className="asset-details-preview">
+        <div className="asset-details-preview">
           {preview(asset, thumbnail, showPreview, previewTriggerRef, mediaPreview ? previewEnabled : undefined)}
-        </div>}
+        </div>
         <div className="asset-details-summary-copy">
           <span>{asset.kind === 'image' ? '图片' : asset.kind === 'video' ? '视频'
             : mediaPreview && asset.mimeType === 'audio/wav' ? 'WAV' : mediaPreview && asset.mimeType === 'audio/mpeg' ? 'MP3' : '音频'}</span>
@@ -498,18 +543,18 @@ export function AssetDetails({
               </ul>
             </details>
           ) : null}
-          {asset.kind === 'audio' && !mediaPreview ? (
+          {asset.kind === 'audio' && !isAuthorEditable && !mediaPreview ? (
             <strong title={asset.name}>{asset.name}</strong>
           ) : null}
         </div>
       </div>
 
-      {asset.kind === 'image' && isImageEditable ? (
+      {isAuthorEditable ? (
         <form
           className="asset-author-metadata-form"
           data-testid="asset-author-metadata-form"
           noValidate
-          onSubmit={saveImageMetadata}
+          onSubmit={saveAuthorMetadata}
         >
           <label data-testid="asset-author-name">
             名称
@@ -521,7 +566,7 @@ export function AssetDetails({
               maxLength={200}
               onChange={(event) => updateDraftField('name', event.target.value)}
               required
-              value={imageNameDraft}
+              value={nameDraft}
             />
             {fieldErrors.name ? (
               <small className="asset-metadata-field-error" id="asset-name-error" role="alert">
@@ -536,9 +581,9 @@ export function AssetDetails({
               aria-invalid={Boolean(fieldErrors.usage)}
               aria-describedby={fieldErrors.usage ? 'asset-usage-error' : undefined}
               onChange={(event) => updateDraftField('usage', event.target.value)}
-              value={imageUsageDraft}
+              value={usageDraft}
             >
-              {IMAGE_ASSET_USAGE_OPTIONS.map((option) => (
+              {usageOptions.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>
@@ -580,7 +625,7 @@ export function AssetDetails({
             <button
               className="asset-metadata-cancel"
               disabled={busy}
-              onClick={cancelImageMetadata}
+              onClick={cancelAuthorMetadata}
               type="button"
             >
               取消

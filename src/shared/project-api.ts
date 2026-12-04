@@ -252,6 +252,7 @@ export const ProjectDocumentSchema = z
       z.literal(45),
       z.literal(46),
       z.literal(47),
+      z.literal(48),
       z.literal(PROJECT_SCHEMA_VERSION),
     ]),
   })

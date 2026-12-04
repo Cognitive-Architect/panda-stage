@@ -13,6 +13,7 @@ import {
   ProjectAnimationDefinitionLegacyCapacitySchema,
   ProjectAnimationDefinitionSchema,
   ProjectAnimationDefinitionV28Schema,
+  ProjectAnimationDefinitionV48Schema,
   ProjectAnimationDefinitionV22Schema,
 } from './animation';
 import { validateProjectReferences } from '../validators/projectReferences';
@@ -161,7 +162,7 @@ const ProjectDataSchema = z
   .object({
     schemaVersion: z.literal(22),
     ...ProjectIdentityShape,
-    assets: z.array(AssetSchema),
+    assets: z.array(AssetV22Schema),
     animations: z.array(ProjectAnimationDefinitionLegacyCapacitySchema),
     characters: z.array(CharacterV34Schema),
     voiceProfiles: z.array(VoiceProfileSchema),
@@ -698,7 +699,7 @@ export const ProjectV22Schema = z.object({
 
 const ProjectV29DataSchema = ProjectDataSchema.extend({
   schemaVersion: z.literal(29),
-  animations: z.array(ProjectAnimationDefinitionSchema),
+  animations: z.array(ProjectAnimationDefinitionV48Schema),
   shots: z.array(ShotV30Schema),
 });
 
@@ -834,12 +835,23 @@ const ProjectV47DataSchema = ProjectV40DataSchema.extend({
   shots: z.array(ShotSchema),
 });
 
-const CurrentProjectDataSchema = ProjectV47DataSchema.extend({
-  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+const ProjectV48DataSchema = ProjectV47DataSchema.extend({
+  schemaVersion: z.literal(48),
   shotTemplates: z.array(ShotTemplateSchema).refine(
     (entries) => new Set(entries.map(({ id }) => id)).size === entries.length,
     'Shot template IDs must be unique.',
   ).optional(),
+});
+
+/** Frozen v48 envelope before audio and animation author usage/keywords. */
+export const ProjectV48Schema = ProjectV48DataSchema.superRefine(validateProjectReferences)
+  .superRefine(validateAdaptiveClipOwnership)
+  .superRefine(validateLayerClipOwnership);
+
+const CurrentProjectDataSchema = ProjectV48DataSchema.extend({
+  schemaVersion: z.literal(PROJECT_SCHEMA_VERSION),
+  assets: z.array(AssetSchema),
+  animations: z.array(ProjectAnimationDefinitionSchema),
 });
 
 /** Frozen v47 envelope before named in-project Shot templates. */

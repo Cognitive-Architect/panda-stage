@@ -317,7 +317,8 @@ describe('asset library components', () => {
       expect(assetLibrarySource).toContain(
         'data-usage-filter-value={option.value}',
       );
-      expect(assetLibrarySource).toContain('...IMAGE_ASSET_USAGE_OPTIONS');
+      expect(assetLibrarySource).toContain('IMAGE_ASSET_USAGE_OPTIONS');
+      expect(assetLibrarySource).toContain('AUDIO_ASSET_USAGE_OPTIONS');
       expect(IMAGE_ASSET_USAGE_OPTIONS.map(({ value }) => value)).toEqual([
         'uncategorized',
         'background',

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
+import { AssetKeywordsSchema, ImageAssetUsageSchema } from './asset';
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicStructureV1Schema } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
@@ -361,11 +362,22 @@ export const ProjectAnimationDefinitionV22Schema = z.union([
 ]);
 
 export const AnimationFrameSchema = AnimationFrameV22Schema;
+const AnimationDefinitionV48Schema = z
+  .object({
+    ...AnimationDefinitionShape,
+    frames: z.array(AnimationFrameSchema).min(1).max(ANIMATION_MAX_FRAMES),
+    importProvenance: ResourceImportProvenanceSchema.optional(),
+  })
+  .strict()
+  .superRefine(validateAnimationDefinition);
+/** v49 frame-sequence animation definition with optional persistent author usage & keywords. */
 export const AnimationDefinitionSchema = z
   .object({
     ...AnimationDefinitionShape,
     frames: z.array(AnimationFrameSchema).min(1).max(ANIMATION_MAX_FRAMES),
     importProvenance: ResourceImportProvenanceSchema.optional(),
+    usage: ImageAssetUsageSchema.optional(),
+    keywords: AssetKeywordsSchema.optional(),
   })
   .strict()
   .superRefine(validateAnimationDefinition);
@@ -375,8 +387,7 @@ const FlaGraphicDefinitionV28Schema = FlaGraphicDefinitionBaseObject
   })
   .strict()
   .superRefine(validateFlaGraphicDefinition);
-/** Latest readable FLA Graphic Definition: V28 shape plus optional native provenance. */
-export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
+const FlaGraphicDefinitionV48Object = FlaGraphicDefinitionNativeBaseObject
   .extend({
     flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
@@ -384,21 +395,38 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
       sourceFrameIndex: z.number().int().nonnegative(),
       text: z.string().trim().min(1).max(120),
     }).strict()).max(FLA_GRAPHIC_MAX_FRAMES).optional(),
+  });
+function validateFlaGraphicDefinitionWithLabels(
+  definition: z.infer<typeof FlaGraphicDefinitionV48Object>,
+  context: z.RefinementCtx,
+): void {
+  validateLatestFlaGraphicDefinition(definition, context);
+  const seen = new Set<number>();
+  for (const [index, label] of (definition.sourceFrameLabels ?? []).entries()) {
+    if (seen.has(label.sourceFrameIndex) || label.sourceFrameIndex < definition.source.startFrameIndex ||
+        label.sourceFrameIndex > definition.source.endFrameIndex) {
+      context.addIssue({ code: 'custom', path: ['sourceFrameLabels', index], message: 'Graphic label must identify a unique source frame.' });
+    }
+    seen.add(label.sourceFrameIndex);
+  }
+}
+const FlaGraphicDefinitionV48Schema = FlaGraphicDefinitionV48Object
+  .strict()
+  .superRefine(validateFlaGraphicDefinitionWithLabels);
+/** Latest readable FLA Graphic Definition: v49 adds optional persistent author usage & keywords. */
+export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionV48Object
+  .extend({
+    usage: ImageAssetUsageSchema.optional(),
+    keywords: AssetKeywordsSchema.optional(),
   })
   .strict()
-  .superRefine((definition, context) => {
-    validateLatestFlaGraphicDefinition(definition, context);
-    const seen = new Set<number>();
-    for (const [index, label] of (definition.sourceFrameLabels ?? []).entries()) {
-      if (seen.has(label.sourceFrameIndex) || label.sourceFrameIndex < definition.source.startFrameIndex ||
-          label.sourceFrameIndex > definition.source.endFrameIndex) {
-        context.addIssue({ code: 'custom', path: ['sourceFrameLabels', index], message: 'Graphic label must identify a unique source frame.' });
-      }
-      seen.add(label.sourceFrameIndex);
-    }
-  });
+  .superRefine(validateFlaGraphicDefinitionWithLabels);
 export const ProjectAnimationDefinitionV28Schema = z.union([
-  AnimationDefinitionSchema, FlaGraphicDefinitionV28Schema,
+  AnimationDefinitionV48Schema, FlaGraphicDefinitionV28Schema,
+]);
+export const ProjectAnimationDefinitionV48Schema = z.union([
+  AnimationDefinitionV48Schema,
+  FlaGraphicDefinitionV48Schema,
 ]);
 export const ProjectAnimationDefinitionLegacyCapacitySchema = z.union([
   AnimationDefinitionV22Schema,

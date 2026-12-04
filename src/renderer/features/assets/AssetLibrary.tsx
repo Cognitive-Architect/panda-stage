@@ -16,9 +16,17 @@ import {
 import { ArrowDownWideNarrow, Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
   scanAssetReferences,
+  updateAnimationDefinitionAuthorMetadata,
+  updateAudioAssetAuthorMetadata,
   updateImageAssetAuthorMetadata,
 } from '../../../domain';
-import type { Asset, ImageAsset, ImageAssetAuthorMetadata } from '../../../domain';
+import type {
+  AnimationDefinitionAuthorMetadata,
+  Asset,
+  AudioAssetAuthorMetadata,
+  ImageAsset,
+  ImageAssetAuthorMetadata,
+} from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
@@ -45,7 +53,10 @@ import type { AssetObjectCommand } from './AssetObjectMenu';
 import { useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
 import { useImportFeedbackDismiss } from './useImportFeedbackDismiss';
-import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
+import {
+  AUDIO_ASSET_USAGE_OPTIONS,
+  IMAGE_ASSET_USAGE_OPTIONS,
+} from './assetUsage';
 import {
   thumbnailStateAfterDecodeError,
   thumbnailStateFromResponse,
@@ -98,7 +109,33 @@ const WORKBENCH_CATEGORIES = [
 ] as const;
 type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'];
 const supportsWorkbenchUsageFilter = (filter: WorkbenchAssetFilter) =>
-  filter !== 'actions' && filter !== 'audio' && filter !== 'animation';
+  filter !== 'actions';
+const VISUAL_USAGE_FILTER_OPTIONS = IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
+  option.value === 'character' ? { ...option, label: '人物' } : option,
+);
+const AUDIO_USAGE_FILTER_OPTIONS = AUDIO_ASSET_USAGE_OPTIONS.map((option) => ({
+  value: `audio:${option.value}` as AssetLibraryUsageFilter,
+  label: option.label,
+}));
+function usageFilterOptionsForScope(
+  scope: 'all' | 'visual' | 'audio' | 'none',
+): readonly { value: AssetLibraryUsageFilter; label: string }[] {
+  if (scope === 'none') return [];
+  if (scope === 'audio') {
+    return [{ value: 'all', label: '全部' }, ...AUDIO_USAGE_FILTER_OPTIONS];
+  }
+  if (scope === 'visual') {
+    return [{ value: 'all', label: '全部' }, ...VISUAL_USAGE_FILTER_OPTIONS];
+  }
+  return [
+    { value: 'all', label: '全部' },
+    ...VISUAL_USAGE_FILTER_OPTIONS,
+    ...AUDIO_ASSET_USAGE_OPTIONS.map((option) => ({
+      value: `audio:${option.value}` as AssetLibraryUsageFilter,
+      label: `音频 · ${option.label}`,
+    })),
+  ];
+}
 type BrowserDisplay = 'grid' | 'list';
 type BrowserSort = 'name' | 'name-descending' | 'type';
 interface AssetNameDraft {
@@ -188,7 +225,24 @@ export function AssetLibrary({
   const preference = browsingPreferences[workbenchCategory];
   const browserSort = preference?.sort ?? 'name';
   const workbenchUsageApplies = supportsWorkbenchUsageFilter(workbenchCategory);
-  const usageApplies = compactImport ? workbenchUsageApplies : category !== 'audio' && category !== 'animation';
+  const usageFilterScope: 'all' | 'visual' | 'audio' | 'none' = compactImport
+    ? workbenchCategory === 'actions'
+      ? 'none'
+      : workbenchCategory === 'all'
+        ? 'all'
+        : workbenchCategory === 'audio'
+          ? 'audio'
+          : 'visual'
+    : category === 'all'
+      ? 'all'
+      : category === 'audio'
+        ? 'audio'
+        : 'visual';
+  const usageApplies = compactImport ? workbenchUsageApplies : true;
+  const usageFilterOptions = useMemo(
+    () => usageFilterOptionsForScope(usageFilterScope),
+    [usageFilterScope],
+  );
   const updateBrowsingPreferences = (change: { display?: BrowserDisplay; sort?: BrowserSort }) => {
     setBrowsingPreferences(current => ({ ...current, [workbenchCategory]: { ...current[workbenchCategory], ...change } }));
   };
@@ -220,7 +274,12 @@ export function AssetLibrary({
   const [audioPreview, setAudioPreview] = useState<{ projectIdentity: string; assetId: string; sha256: string; requestId: number } | null>(null);
   const nextAudioRequest = useRef(0);
   const closeAudioPreview = useCallback(() => setAudioPreview(null), []);
-  const [animationDetails, setAnimationDetails] = useState<{ projectIdentity: string; itemId: string; scrollTop: number } | null>(null);
+  const [animationDetails, setAnimationDetails] = useState<{
+    projectIdentity: string;
+    itemId: string;
+    definitionId: string;
+    scrollTop: number;
+  } | null>(null);
   const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
@@ -468,6 +527,86 @@ export function AssetLibrary({
     },
     [projectInstanceId, snapshot],
   );
+  const saveAudioMetadata = useCallback(
+    (
+      assetId: string,
+      metadata: AudioAssetAuthorMetadata,
+    ): { metadata: AudioAssetAuthorMetadata; changed: boolean } => {
+      const current = editorProjectStore.getSnapshot();
+      if (
+        !snapshot ||
+        !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        current.projectRoot !== snapshot.projectRoot ||
+        current.project.id !== snapshot.project.id
+      ) {
+        throw new Error('项目已切换，请重新选择素材后再编辑。');
+      }
+      const project = updateAudioAssetAuthorMetadata(
+        current.project,
+        assetId,
+        metadata,
+      );
+      const changed = project !== current.project;
+      if (changed) editorProjectStore.updateProject(project, 'Edit audio asset details');
+      const savedAsset = project.assets.find(
+        (candidate) => candidate.id === assetId,
+      );
+      if (!savedAsset || savedAsset.kind !== 'audio') {
+        throw new Error('找不到已更新的音频素材。');
+      }
+      setHasUnsavedMetadata(false);
+      return {
+        metadata: {
+          name: savedAsset.name,
+          usage: savedAsset.usage ?? 'uncategorized',
+          keywords: savedAsset.keywords ?? [],
+        },
+        changed,
+      };
+    },
+    [projectInstanceId, snapshot],
+  );
+  const saveAnimationMetadata = useCallback(
+    (
+      definitionId: string,
+      metadata: AnimationDefinitionAuthorMetadata,
+    ): { metadata: AnimationDefinitionAuthorMetadata; changed: boolean } => {
+      const current = editorProjectStore.getSnapshot();
+      if (
+        !snapshot ||
+        !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        current.projectRoot !== snapshot.projectRoot ||
+        current.project.id !== snapshot.project.id
+      ) {
+        throw new Error('项目已切换，请重新选择动画后再编辑。');
+      }
+      const project = updateAnimationDefinitionAuthorMetadata(
+        current.project,
+        definitionId,
+        metadata,
+      );
+      const changed = project !== current.project;
+      if (changed) editorProjectStore.updateProject(project, 'Edit animation definition details');
+      const savedAnimation = project.animations.find(
+        (candidate) => candidate.id === definitionId,
+      );
+      if (!savedAnimation) {
+        throw new Error('找不到已更新的动画定义。');
+      }
+      setHasUnsavedMetadata(false);
+      return {
+        metadata: {
+          name: savedAnimation.name,
+          usage: savedAnimation.usage ?? 'uncategorized',
+          keywords: savedAnimation.keywords ?? [],
+        },
+        changed,
+      };
+    },
+    [projectInstanceId, snapshot],
+  );
   const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';
   const totalPages = isPortraitBrowser
     ? assetLibraryPageCount(visibleItems.length)
@@ -488,11 +627,15 @@ export function AssetLibrary({
     setAnimationPreview(current => current && current.projectIdentity === projectIdentity && view === 'browser' &&
       !flaReviewOpen && visibleItemIds.includes(current.itemId) ? current : null);
   }, [flaReviewOpen, projectIdentity, view, visibleItemIds]);
-  const definitionDetailsItem = animationDetails?.projectIdentity === projectIdentity && view === 'browser'
-    ? pageItems.find(item => item.id === animationDetails.itemId && item.kind === 'animation') : undefined;
+  const definitionDetailsAnimation =
+    animationDetails?.projectIdentity === projectIdentity && view === 'browser'
+      ? snapshot?.project.animations.find(
+          (candidate) => candidate.id === animationDetails.definitionId,
+        ) ?? null
+      : null;
   useLayoutEffect(() => {
-    if (animationDetails && !definitionDetailsItem) setAnimationDetails(null);
-  }, [animationDetails, definitionDetailsItem]);
+    if (animationDetails && !definitionDetailsAnimation) setAnimationDetails(null);
+  }, [animationDetails, definitionDetailsAnimation]);
   const selectedItems = pageItems.filter(item => browserSelection.selectedIds.has(item.id));
   const batchImages = selectedImages(selectedItems);
   const batchKey = JSON.stringify([projectIdentity, selectedItems.map(item => item.id).sort()]);
@@ -594,7 +737,7 @@ export function AssetLibrary({
   };
   const closeAnimationPreview = () => {
     setAnimationPreview(null);
-    if (definitionDetailsItem) {
+    if (definitionDetailsAnimation) {
       window.requestAnimationFrame(() => {
         document.querySelector<HTMLElement>('[data-testid="animation-definition-preview"]')?.focus({ preventScroll: true });
       });
@@ -605,7 +748,10 @@ export function AssetLibrary({
     if (!clearSelectedAsset()) return;
     dismissBriefStatus();
     setCategory(nextCategory);
-    if ((nextCategory === 'audio' || nextCategory === 'animation') && usageFilter !== 'all') {
+    const nextScope =
+      nextCategory === 'all' ? 'all' : nextCategory === 'audio' ? 'audio' : 'visual';
+    const nextAllowed = usageFilterOptionsForScope(nextScope);
+    if (usageFilter !== 'all' && !nextAllowed.some((option) => option.value === usageFilter)) {
       setUsageFilter('all');
     }
     setUsageFilterMenuOpen(false);
@@ -618,7 +764,18 @@ export function AssetLibrary({
     setWorkbenchCategory(next);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
     if (next === 'animation' || next === 'actions') setUnusedOnly(false);
-    if (!supportsWorkbenchUsageFilter(next)) setUsageFilter('all');
+    const nextScope =
+      next === 'actions'
+        ? 'none'
+        : next === 'all'
+          ? 'all'
+          : next === 'audio'
+            ? 'audio'
+            : 'visual';
+    const nextAllowed = usageFilterOptionsForScope(nextScope);
+    if (usageFilter !== 'all' && !nextAllowed.some((option) => option.value === usageFilter)) {
+      setUsageFilter('all');
+    }
     setUsageFilterMenuOpen(false);
     setPage(1);
   };
@@ -912,7 +1069,12 @@ export function AssetLibrary({
       commands.push({ id: 'details', label: '动画详情', run: () => {
         if (!findCurrentItem(item.id)) return false;
         setAnimationPreview(null);
-        setAnimationDetails({ projectIdentity, itemId: item.id, scrollTop: assetContent.current?.scrollTop ?? 0 });
+        setAnimationDetails({
+          projectIdentity,
+          itemId: item.id,
+          definitionId: item.animation.id,
+          scrollTop: assetContent.current?.scrollTop ?? 0,
+        });
         return true;
       } });
     } else if (item.entry.asset.kind !== 'video') {
@@ -1354,7 +1516,7 @@ export function AssetLibrary({
       aria-labelledby="asset-library-heading"
       data-testid="asset-library"
       data-asset-library-presentation={resolvedPresentation}
-      data-definition-details-open={Boolean(definitionDetailsItem) || undefined}
+      data-definition-details-open={Boolean(definitionDetailsAnimation) || undefined}
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node)) {
           setDragOver(false);
@@ -1552,27 +1714,20 @@ export function AssetLibrary({
             </div>
             {(!compactImport || usageApplies) && <div className="asset-library-usage-filter">
               <button
-                aria-expanded={category !== 'audio' && category !== 'animation' && usageFilterMenuOpen}
+                aria-expanded={usageApplies && usageFilterMenuOpen}
                 aria-haspopup="menu"
-                aria-label={
-                  category === 'audio' || category === 'animation'
-                    ? '按用途筛选（仅图片素材）'
-                    : '按用途筛选'
-                }
+                aria-label="按用途筛选"
                 aria-pressed={usageFilter !== 'all'}
                 className="asset-library-usage-filter-trigger"
                 data-active={usageFilter !== 'all'}
                 data-testid="asset-library-usage-filter"
-                disabled={category === 'audio' || category === 'animation'}
+                disabled={!usageApplies}
                 onClick={() => {
-                  if (category !== 'audio' && category !== 'animation') {
+                  if (usageApplies) {
                     setUsageFilterMenuOpen((open) => !open);
                   }
                 }}
                 ref={usageFilterTriggerRef}
-                title={
-                  category === 'audio' ? '用途筛选仅适用于图片素材' : undefined
-                }
                 type="button"
               >
                 <Filter aria-hidden="true" size={18} />
@@ -1580,7 +1735,7 @@ export function AssetLibrary({
                   <span aria-hidden="true" className="asset-library-usage-filter-active-dot" />
                 ) : null}
               </button>
-              {usageFilterMenuOpen && category !== 'audio' && category !== 'animation' ? (
+              {usageFilterMenuOpen && usageApplies ? (
                 <div
                   aria-label="按用途筛选"
                   className="asset-library-usage-filter-menu"
@@ -1589,14 +1744,7 @@ export function AssetLibrary({
                   ref={usageFilterMenuRef}
                   role="menu"
                 >
-                  {[
-                    { value: 'all' as const, label: '全部' },
-                    ...IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
-                      option.value === 'character'
-                        ? { ...option, label: '人物' }
-                        : option,
-                    ),
-                  ].map((option) => (
+                  {usageFilterOptions.map((option) => (
                     <button
                       aria-checked={usageFilter === option.value}
                       className="asset-library-usage-filter-option"
@@ -1857,6 +2005,7 @@ export function AssetLibrary({
                 onOpenImage: closeAudioPreview,
               } : undefined}
               onSaveImageMetadata={saveImageMetadata}
+              onSaveAudioMetadata={saveAudioMetadata}
               onRefreshMetadata={
                 selectedAsset
                   ? () => void refreshAssetMetadata(selectedAsset.id)
@@ -1943,6 +2092,7 @@ export function AssetLibrary({
                 onDraftChange={reportMetadataDraftChange}
                 onRequestClose={() => closeSelectedDetails()}
                 onSaveImageMetadata={saveImageMetadata}
+                onSaveAudioMetadata={saveAudioMetadata}
                 onRefreshMetadata={() =>
                   void refreshAssetMetadata(selectedAsset.id)
                 }
@@ -1954,14 +2104,39 @@ export function AssetLibrary({
           </div>
         </section>
       ) : null}
-      {definitionDetailsItem?.kind === 'animation' && (
-        <AnimationDefinitionDetails animation={definitionDetailsItem.animation} previewAvailable={mediaPreviewAvailable}
-          onClose={() => closeAnimationDetails(definitionDetailsItem.id)}
-          onPreview={() => {
-            if (!mediaPreviewAvailable || !findCurrentItem(definitionDetailsItem.id)) return;
-            closeAudioPreview();
-            setAnimationPreview({ projectIdentity, itemId: definitionDetailsItem.id });
-          }} />
+      {definitionDetailsAnimation && animationDetails && snapshot && (
+        <AnimationDefinitionDetails
+          key={`${projectIdentity}:${definitionDetailsAnimation.id}`}
+          animation={definitionDetailsAnimation}
+          project={snapshot.project}
+          projectRoot={snapshot.projectRoot}
+          projectInstanceId={projectInstanceId}
+          previewAvailable={mediaPreviewAvailable}
+          onClose={() => closeAnimationDetails(animationDetails.itemId)}
+          onDraftChange={reportMetadataDraftChange}
+          onSaveMetadata={saveAnimationMetadata}
+          onDuplicateNative={(definitionId) => {
+            try {
+              const duplicated = layerStore.duplicateNativeGraphicDefinition(definitionId);
+              showBriefStatus(`已创建独立副本“${duplicated.name}”`);
+            } catch (error) {
+              setStatus(error instanceof Error ? error.message : '创建独立副本失败。');
+            }
+          }}
+          onDeleteNative={(definitionId) => {
+            try {
+              const released = layerStore.deleteNativeGraphicDefinition(definitionId);
+              setAnimationDetails(null);
+              showBriefStatus(
+                released.length > 0
+                  ? `已删除原生元件；${released.length} 个素材仍保留在素材库。`
+                  : '已删除原生元件。',
+              );
+            } catch (error) {
+              setStatus(error instanceof Error ? error.message : '删除原生元件失败。');
+            }
+          }}
+        />
       )}
       {imagePreview && imageAsset && liveSnapshot && (
         <AssetImagePreview asset={imageAsset} projectRoot={liveSnapshot.projectRoot} onClose={() => {

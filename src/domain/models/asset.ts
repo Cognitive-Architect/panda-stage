@@ -14,6 +14,13 @@ const ImageAssetUsageV22Schema = z.enum([
   'effect',
 ]);
 
+export const AudioAssetUsageSchema = z.enum([
+  'uncategorized',
+  'dialogue',
+  'bgm',
+  'sfx',
+]);
+
 const AssetKeywordsV22Schema = z
   .array(z.string().trim().min(1).max(32))
   .max(8)
@@ -156,6 +163,17 @@ const AudioAssetV22Schema = z
   })
   .strict();
 
+/** v49 audio asset with optional persistent author usage & keywords. */
+const AudioAssetV49Schema = z
+  .object({
+    ...AssetBaseShape,
+    kind: z.literal('audio'),
+    durationMs: PositiveMillisecondsSchema.optional(),
+    usage: AudioAssetUsageSchema.optional(),
+    keywords: AssetKeywordsV22Schema.optional(),
+  })
+  .strict();
+
 export const VideoTimingMetadataSchema = z
   .object({
     codec: z.enum(['h264', 'vp9', 'vp8', 'mpeg4']),
@@ -215,6 +233,12 @@ export const AssetV22Schema = z.discriminatedUnion('kind', [
   VideoAssetSchema,
 ]);
 
+export const AssetV49Schema = z.discriminatedUnion('kind', [
+  ImageAssetV22Schema,
+  AudioAssetV49Schema,
+  VideoAssetSchema,
+]);
+
 export const AssetV16Schema = z.discriminatedUnion('kind', [
   ImageAssetV16Schema,
   AudioAssetV22Schema,
@@ -223,8 +247,8 @@ export const AssetV16Schema = z.discriminatedUnion('kind', [
 export const ImageAssetUsageSchema = ImageAssetUsageV22Schema;
 export const AssetKeywordsSchema = AssetKeywordsV22Schema;
 export const ImageAssetSchema = ImageAssetV22Schema;
-export const AudioAssetSchema = AudioAssetV22Schema;
-export const AssetSchema = AssetV22Schema;
+export const AudioAssetSchema = AudioAssetV49Schema;
+export const AssetSchema = AssetV49Schema;
 
 export type ImageAsset = z.infer<typeof ImageAssetSchema>;
 export type AudioAsset = z.infer<typeof AudioAssetSchema>;
@@ -234,3 +258,4 @@ export type ImageAssetV12 = z.infer<typeof ImageAssetV12Schema>;
 export type AudioAssetV12 = z.infer<typeof AudioAssetV12Schema>;
 export type AssetV12 = z.infer<typeof AssetV12Schema>;
 export type ImageAssetUsage = z.infer<typeof ImageAssetUsageSchema>;
+export type AudioAssetUsage = z.infer<typeof AudioAssetUsageSchema>;

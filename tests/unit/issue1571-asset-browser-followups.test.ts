@@ -365,6 +365,8 @@ describe('#1571 added asset browser fixes', () => {
     expect(container.querySelector('[data-testid="asset-library-usage-filter"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(search.value).toBe('Target');
     await category('音频');
+    expect(container.querySelector('[data-testid="asset-library-usage-filter"]')?.getAttribute('aria-pressed')).toBe('false');
+    await category('动作');
     expect(container.querySelector('[data-testid="asset-library-usage-filter"]')).toBeNull();
     await category('全部');
     expect(container.querySelector('[data-testid="asset-library-usage-filter"]')?.getAttribute('aria-pressed')).toBe('false');
