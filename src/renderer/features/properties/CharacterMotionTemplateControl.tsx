@@ -34,10 +34,11 @@ type Preview = {
   endFrame: number;
 };
 
-export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
+export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActive = true }: {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const onDraft = useContext(AnimationCurveDraftDispatch);
@@ -77,15 +78,18 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
   const backdrop = kind === 'backdrop';
   const backdropAssets = snapshot.project.assets.filter((asset) => asset.kind === 'image');
   const head = !appearance && !gait && !backdrop && isHeadMotionTemplate(kind);
-  const currentPreview = preview?.snapshot === snapshot && preview.instance === instance && preview.startMs === startMs
+  const currentPreview = taskActive && preview?.snapshot === snapshot && preview.instance === instance && preview.startMs === startMs
     ? preview : undefined;
 
-  useEffect(() => () => {
-    if (active.current) {
-      onDraft?.(null);
-      active.current = false;
-    }
-  }, [instance, layer.id, onDraft, shot.id, snapshot, startMs]);
+  useEffect(() => {
+    if (!taskActive) setPreview(undefined);
+    return () => {
+      if (active.current) {
+        onDraft?.(null);
+        active.current = false;
+      }
+    };
+  }, [instance, layer.id, onDraft, shot.id, snapshot, startMs, taskActive]);
 
   if (!character) return null;
 
@@ -97,7 +101,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
   }
 
   function stillCurrent(): boolean {
-    return editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
+    return taskActive && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
       shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
       resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) === startMs;
   }

@@ -12,6 +12,7 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { AnimationCurveDraftDispatch } from '../../src/renderer/features/timeline/AnimationCurveDraft';
 import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { buildProject, IDS } from './domain/testProject';
@@ -385,13 +386,17 @@ it('follows the formal Part and Bone targets and returns to the same Character',
   const data = buildLegPairFixture();
   editorProjectStore.open('D:/test-inspector-bone-context', data.project);
   shotStore.select(data.shotId);
+  timelineUiStore.seek(0, data.project.shots[0]!.durationMs);
   selectionStore.select(data.layerId);
   selectionStore.selectCharacterPart(data.partIds[2]!);
   const element = document.createElement('div');
   document.body.append(element);
   const root = createRoot(element);
+  const onPreview = vi.fn();
   try {
-    await act(async () => root.render(createElement(RightInspector, { embedded: true, shellMode: 'landscape' })));
+    await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, {
+      value: onPreview, children: createElement(RightInspector, { embedded: true, shellMode: 'landscape' }),
+    })));
     const bonePanel = element.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
     expect(element.querySelector('[data-testid="character-part-transform-panel"]')).not.toBeNull();
     await act(async () => selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot));
@@ -406,6 +411,27 @@ it('follows the formal Part and Bone targets and returns to the same Character',
     expect(selectionStore.getSelectedBoneId()).toBeNull();
     expect(selectionStore.getSelectedLayerId()).toBe(data.layerId);
     expect(element.querySelector('[data-testid="layer-transform-panel"]')).not.toBeNull();
+    const tools = element.querySelector<HTMLDetailsElement>('[data-testid="character-professional-tools"]')!;
+    expect(tools.open).toBe(false);
+    const template = tools.querySelector<HTMLDetailsElement>('[data-testid="character-motion-templates"]')!;
+    await act(async () => {
+      tools.open = true;
+      tools.dispatchEvent(new Event('toggle'));
+      template.open = true;
+    });
+    const amplitude = template.querySelector<HTMLInputElement>('input[type="number"]')!;
+    await act(async () => props(amplitude).onChange!({ target: { value: '155' } }));
+    const preview = [...template.querySelectorAll('button')].find(button => button.textContent === '预览')!;
+    await act(async () => preview.click());
+    expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: data.layerId }));
+    const back = [...tools.querySelectorAll('button')].find(button => button.textContent === '返回角色属性')!;
+    await act(async () => {
+      back.click();
+      tools.dispatchEvent(new Event('toggle'));
+    });
+    expect(tools.open).toBe(false);
+    expect(onPreview).toHaveBeenLastCalledWith(null);
+    expect(amplitude.value).toBe('155');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
   } finally {
     await act(async () => root.unmount());

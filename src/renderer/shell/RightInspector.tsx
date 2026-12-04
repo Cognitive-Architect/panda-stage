@@ -60,12 +60,8 @@ import { BatchLayerControls } from '../features/properties/BatchLayerControls';
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
-import { CharacterMotionTemplateControl } from '../features/properties/CharacterMotionTemplateControl';
-import { CharacterBodyPoseControl } from '../features/properties/CharacterBodyPoseControl';
-import { CharacterArmChainControl } from '../features/properties/CharacterArmChainControl';
+import { CharacterProfessionalTools } from '../features/properties/CharacterProfessionalTools';
 import { CharacterBoneControl } from '../features/properties/CharacterBoneControl';
-import { CharacterVectorSkinControl } from '../features/properties/CharacterVectorSkinControl';
-import { CharacterMotionMappingControl } from '../features/properties/CharacterMotionMappingControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
 import { DecorativeIcon, IconButton } from '../ui';
@@ -995,18 +991,9 @@ export function RightInspector({
           shot={currentShot}
           layer={selection.layer}
         />
-        <CharacterMotionTemplateControl
-          key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterBodyPoseControl key={`body-pose:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterArmChainControl key={`arm-chain:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
         {!dockedCharacter && boneControl}
-        <CharacterVectorSkinControl key={`vector-skin:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterMotionMappingControl key={`motion-mapping:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} docked={dockedCharacter} suspended={editingSuspended} />
         </>
       ) : null}
       {characterSelected && !selectedBone && batchLayerControls}

@@ -14,6 +14,7 @@ interface CharacterBodyPoseControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
 }
 
 export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): React.JSX.Element | null {
@@ -24,7 +25,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
     : null;
 }
 
-function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseControlProps & {
+function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -46,7 +47,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const protectedParts = characterFaceAndMouthPartIds(character);
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
     (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(({ target, visible }) => visible && target.partId === partId)));
-  const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
+  const currentPreview = taskActive && !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
     preview.timeMs === timeMs && preview.poseId === pose?.id ? preview : undefined;
 
   useLayoutEffect(() => {
@@ -57,7 +58,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         onDraft?.(null);
       }
     };
-  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs]);
+  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs, taskActive]);
 
   function cancelPreview(): void {
     if (draftActive.current) onDraft?.(null);
@@ -88,7 +89,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   }
 
   function previewPose(selected: CharacterBodyPose): void {
-    if (assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
+    if (!taskActive || assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
     cancelPreview();
     setActivePoseId(selected.id);
     try {
