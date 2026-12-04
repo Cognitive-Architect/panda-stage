@@ -21,7 +21,8 @@ import { characterStore } from '../../stores/characterStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { DecorativeIcon, IconButton } from '../../ui';
+import { shotStore } from '../../stores/shotStore';
+import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import {
   getFlaGraphicNodeAtPath,
@@ -169,6 +170,8 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   // The independent-copy confirmation describes a Definition switch that the
   // target/session reset below would otherwise clear immediately.
   const [instanceCopyNotice, setInstanceCopyNotice] = useState<string | null>(null);
+  const [copyRequest, setCopyRequest] = useState<{ targetKey: string; revision: number; instance: number | null } | null>(null);
+  const copyTrigger = useRef<HTMLButtonElement>(null);
   const [nativePicker, setNativePicker] = useState<NativePickerState | null>(null);
   const [nativePickerError, setNativePickerError] = useState<string | null>(null);
   const [targetLayerIndex, setTargetLayerIndex] = useState<number | null>(null);
@@ -186,6 +189,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     setNativePicker(null);
     setNativePickerError(null);
     setTargetLayerIndex(null);
+    setCopyRequest(null);
   }, [target?.sessionKey, target?.frameOrdinal]);
   useEffect(() => {
     // A different instance/layer no longer owns the last copy notice.
@@ -509,7 +513,16 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
    * scope/selection is re-resolved onto the private copy and shared editing is
    * then safe because the copy is no longer shared with other instances.
    */
+  const confirmingCopy = copyRequest?.targetKey === target.key &&
+    copyRequest.revision === snapshot?.revision && copyRequest.instance === editorProjectStore.getProjectInstanceId() &&
+    scope?.editMode !== 'definition' && !target.layer.locked;
   const handleMakeInstanceDefinitionIndependent = (): void => {
+    if (!confirmingCopy || !copyTrigger.current?.isConnected || copyTrigger.current.closest('[inert], [hidden]') ||
+      editorProjectStore.getSnapshot() !== snapshot ||
+      shotStore.getCurrentShotId() !== target.shotId ||
+      selectionStore.getSelectedLayerId() !== target.layerId ||
+      selectionStore.getStructuredEditScope() !== scope) return;
+    setCopyRequest(null);
     setExtractError(null);
     setNativeNotice(null);
     setNativePickerError(null);
@@ -1050,7 +1063,13 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
             <button
               className="fla-subtree-stage-button"
               data-testid="native-definition-copy-for-instance"
-              onClick={handleMakeInstanceDefinitionIndependent}
+              ref={copyTrigger}
+              aria-expanded={confirmingCopy}
+              disabled={target.layer.locked}
+              onClick={() => {
+                if (!snapshot) return;
+                setCopyRequest({ targetKey: target.key, revision: snapshot.revision, instance: editorProjectStore.getProjectInstanceId() });
+              }}
               title="复制当前共享元件为一个只属于此实例的独立副本，之后可安全添加或替换内容"
               type="button"
             >
@@ -1058,6 +1077,16 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
               为此实例建立独立副本
             </button>
           </div>
+          {confirmingCopy && <div className="fla-subtree-note" role="group" aria-label="确认建立独立副本">
+            <p>仅将「{target.layer.name}」改为引用新副本。其他实例继续使用原定义。</p>
+            <div className="fla-subtree-action-row">
+              <Button type="button" data-testid="native-definition-confirm-copy" onClick={handleMakeInstanceDefinitionIndependent}>建立副本</Button>
+              <Button type="button" variant="secondary" data-testid="native-definition-cancel-copy" onClick={() => {
+                setCopyRequest(null);
+                copyTrigger.current?.focus();
+              }}>取消</Button>
+            </div>
+          </div>}
         </div>
       )
     ) : null}
