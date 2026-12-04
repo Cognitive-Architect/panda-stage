@@ -38,3 +38,14 @@
 .editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field > :is(button, input) {
   min-height: 44px;
 }
+
+.ui-numeric-field[data-invalid] {
+  border-color: var(--ui-color-error-border);
+}
+
+.ui-numeric-field-error {
+  grid-column: 1 / -1;
+  padding: 0 4px 4px;
+  color: var(--ui-color-error-text);
+  font-size: 11px;
+}

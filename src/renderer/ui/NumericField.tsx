@@ -1,5 +1,5 @@
 import './numericField.css';
-import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { useId, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
 
 interface NumericFieldProps {
   label: string;
@@ -13,6 +13,7 @@ interface NumericFieldProps {
   testId?: string;
   id?: string;
   fallbackValue?: number;
+  scrubStartValue?: number;
   placeholder?: string;
   onEmptyCommit?: () => void;
   onInvalid?: () => void;
@@ -35,8 +36,11 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
   return event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
 }
 
-export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, placeholder, onEmptyCommit,
+export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, placeholder, onEmptyCommit,
   onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  const errorId = useId();
+  const [error, setError] = useState('');
+  const composing = useRef(false);
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
@@ -57,6 +61,8 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   };
   useLayoutEffect(() => {
     lastTextCommit.current = null;
+    composing.current = false;
+    setError('');
     setText(null);
     const blur = () => finishScrub(false);
     const close = (event: Event) => {
@@ -83,7 +89,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
 
   const begin = (event: PointerEvent<HTMLButtonElement>) => {
     if (disabled || !event.isPrimary || event.button !== 0 || scrub.current) return;
-    const initial = value.trim() ? Number(value) : fallbackValue;
+    const initial = scrubStartValue ?? (value.trim() ? Number(value) : fallbackValue);
     if (initial === undefined) return;
     if (!Number.isFinite(initial)) return;
     event.preventDefault();
@@ -104,23 +110,33 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     onPreview?.(next);
   };
 
+  const isAvailable = (input: HTMLElement) =>
+    !disabled && !input.closest('[inert], [hidden], details:not([open])');
+
   const commitText = (input: HTMLInputElement) => {
+    if (composing.current || !isAvailable(input)) return;
     const raw = input.value;
     const baseline = committedValue;
     if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
     if (!onTextChange) lastTextCommit.current = raw;
     setText(null);
     if (!onTextChange) input.value = value;
-    if (!raw.trim()) { (onEmptyCommit ?? onInvalid)?.(); return; }
+    if (!raw.trim()) {
+      if (!onEmptyCommit && baseline.trim()) setError('请输入数值。');
+      (onEmptyCommit ?? onInvalid)?.();
+      return;
+    }
     const next = Number(raw);
     if (!Number.isFinite(next) || next < (min ?? -Infinity) || next > (max ?? Infinity)) {
+      setError(Number.isFinite(next) ? '数值超出允许范围。' : '请输入有效数值。');
       onInvalid?.();
       return;
     }
+    setError('');
     if (!baseline.trim() || next !== Number(baseline)) onCommit(next);
   };
 
-  return <div className="ui-numeric-field">
+  return <div className="ui-numeric-field" data-invalid={Boolean(error) || undefined}>
     <button type="button" aria-label={label + '拖动调值'} disabled={disabled}
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
@@ -131,19 +147,25 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       {scrubLabel}
     </button>
     <input id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+      aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
       value={scrubValue !== null ? String(scrubValue) : text ?? value}
       onFocus={event => { lastTextCommit.current = null; event.currentTarget.select(); }}
       onChange={event => {
         lastTextCommit.current = null;
+        setError('');
         if (onTextChange) onTextChange(event.target.value);
         else setText(event.target.value);
       }}
       onBlur={event => { if (!onTextChange) commitText(event.currentTarget); }}
       onKeyDown={event => {
+        if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
           lastTextCommit.current = null;
+          setError('');
           setText(null);
           event.currentTarget.value = committedValue;
           onTextChange?.(committedValue);
@@ -162,5 +184,6 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           if (next !== current) onCommit(next);
         }
       }} />
+    {error && <span id={errorId} className="ui-numeric-field-error" role="status">{error}</span>}
   </div>;
 }
