@@ -14,6 +14,8 @@ import {
 import { DecorativeIcon, IconButton } from '../../ui';
 import {
   formatAssetDuration,
+  thumbnailDiagnosticTitle,
+  thumbnailStatusLabel,
   type ThumbnailState,
 } from './AssetCard';
 import {
@@ -117,13 +119,9 @@ function preview(
         size={24}
       />
       <span>
-        {status === 'loading'
-          ? '加载缩略图'
-          : thumbnail?.status === 'missing' && thumbnail.reason === 'source'
-            ? '无法预览'
-            : thumbnail?.status === 'missing' && thumbnail.reason === 'error'
-              ? thumbnail.message ?? '无法读取缩略图'
-              : '缩略图缺失'}
+        {thumbnail?.status === 'missing' && thumbnail.reason === 'source'
+          ? '无法预览'
+          : thumbnailStatusLabel(thumbnail ?? { status: 'loading' })}
       </span>
     </div>
   );
@@ -294,6 +292,7 @@ export function AssetDetails({
     );
   }
 
+  const thumbnailDiagnostic = asset.kind === 'image' ? thumbnailDiagnosticTitle(thumbnail) : undefined;
   const sourceStatus =
     asset.kind === 'audio'
       ? 'unknown'
@@ -626,6 +625,16 @@ export function AssetDetails({
         <p className="asset-details-source-error" role="alert">
           源文件缺失，无法读取或重建缩略图。
         </p>
+      ) : null}
+
+      {thumbnailDiagnostic ? (
+        <details className="asset-details-disclosure">
+          <summary>
+            缩略图诊断
+            <DecorativeIcon className="asset-details-disclosure-chevron" icon={ChevronRight} size={16} />
+          </summary>
+          <pre className="asset-details-thumbnail-diagnostic">{thumbnailDiagnostic}</pre>
+        </details>
       ) : null}
 
       {imagePreviewOpen && asset.kind === 'image' && (previewProjectRoot || thumbnail?.status === 'ready') && (

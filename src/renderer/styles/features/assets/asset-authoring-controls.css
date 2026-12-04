@@ -741,6 +741,12 @@
   min-width: 0;
 }
 
+.asset-details-thumbnail-diagnostic {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .asset-details-disclosure > summary {
   display: flex;
   min-width: 0;

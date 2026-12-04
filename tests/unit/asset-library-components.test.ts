@@ -208,7 +208,7 @@ describe('asset library components', () => {
       }),
     );
     expect(sourceMissingMarkup).toContain('源文件缺失');
-    expect(sourceMissingMarkup).toContain('assets/panda-happy.png');
+    expect(sourceMissingMarkup).not.toContain('assets/panda-happy.png');
     expect(sourceMissingMarkup).not.toContain('<button');
     expect(sourceMissingMarkup).toContain(
       'data-thumbnail-source-status="missing"',
@@ -358,6 +358,33 @@ describe('asset library components', () => {
     expect(markup).not.toContain('神女-cilisucai.com/神女-cilisucai.com809');
     expect(markup).not.toContain('详细信息');
     expect(markup).not.toContain('项目内路径');
+  });
+
+  it('shows a readable thumbnail error and keeps the exact diagnostics collapsed', () => {
+    const image = migrateProject(exampleProject).assets.find(asset => asset.kind === 'image')!;
+    const markup = renderToStaticMarkup(createElement(AssetDetails, {
+      asset: image,
+      references: [],
+      busy: false,
+      onDelete: noop,
+      thumbnail: {
+        status: 'missing',
+        reason: 'error',
+        failureLayer: 'renderer-decode',
+        errorCode: 'RENDERER_THUMBNAIL_DECODE_FAILED',
+        message: 'Original diagnostic message',
+        relativePath: 'assets/target.png',
+      },
+    }));
+
+    expect(markup).toContain('role="alert"');
+    expect(markup).toContain('缩略图无法显示');
+    const disclosure = markup.match(/<details class="asset-details-disclosure">.*?<\/details>/su)?.[0];
+    expect(disclosure).toContain('缩略图诊断');
+    expect(disclosure).toContain('renderer-decode');
+    expect(disclosure).toContain('RENDERER_THUMBNAIL_DECODE_FAILED');
+    expect(disclosure).toContain('Original diagnostic message');
+    expect(disclosure).toContain('assets/target.png');
   });
 
   it('opens images directly in the compact authoring form without duplicate read-only metadata', () => {

@@ -274,7 +274,12 @@ describe('#1571 added asset browser fixes', () => {
     if (failure === 'decode') await act(async () => card(imageId).querySelector('img')!.dispatchEvent(new Event('error')));
     const initialReads = read.mock.calls.length;
     const rebuild = `${cardSelector(imageId)} .asset-card-recovery button`;
-    expect(container.querySelector(rebuild)).not.toBeNull();
+    const asset = card(imageId);
+    const status = failure === 'read' ? '缩略图读取失败' : '缩略图无法显示';
+    expect(asset.title).toContain(status);
+    expect(asset.getAttribute('aria-description')).toBe(status);
+    expect(container.querySelector<HTMLElement>(rebuild)?.title).toBe(`${status}，可重建缩略图`);
+    expect(asset.outerHTML).not.toMatch(/Main returned|Renderer|<img>|Initial thumbnail read failed/);
     await click(rebuild);
 
     expect(card(imageId).querySelector('img')?.src).toBe(ready(imageId).dataUrl);
@@ -288,7 +293,7 @@ describe('#1571 added asset browser fixes', () => {
     const rebuild = `${cardSelector(imageId)} .asset-card-recovery button`;
     await click(rebuild);
     expect(container.querySelector(rebuild)).not.toBeNull();
-    expect(container.textContent).toContain('无法读取重建后的缩略图');
+    expect(card(imageId).title).toContain('缩略图读取失败');
   });
 
   it('keeps rebuild failure retryable and ignores a late response after reopening the same project', async () => {
@@ -302,7 +307,8 @@ describe('#1571 added asset browser fixes', () => {
     await mount();
     const rebuild = `${cardSelector(imageId)} .asset-card-recovery button`;
     await click(rebuild);
-    expect(container.textContent).toContain('Temporary rebuild failure');
+    expect(card(imageId).title).toContain('缩略图读取失败');
+    expect(card(imageId).outerHTML).not.toContain('Temporary rebuild failure');
     await click(rebuild);
     expect(refresh).toHaveBeenCalledTimes(2);
     expect(card(imageId).querySelector('[data-thumbnail-state="rebuilding"]')).not.toBeNull();

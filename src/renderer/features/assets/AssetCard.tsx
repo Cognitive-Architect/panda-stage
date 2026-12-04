@@ -85,6 +85,15 @@ export function thumbnailStateAfterDecodeError(
   };
 }
 
+export function thumbnailStatusLabel(thumbnail: ThumbnailState): string | null {
+  if (thumbnail.status === 'ready') return null;
+  if (thumbnail.status === 'loading') return '加载缩略图';
+  if (thumbnail.reason === 'source') return '源文件缺失';
+  if (thumbnail.failureLayer === 'renderer-decode') return '缩略图无法显示';
+  if (thumbnail.reason === 'error') return '缩略图读取失败';
+  return '缩略图缺失';
+}
+
 export function thumbnailDiagnosticTitle(thumbnail?: ThumbnailState): string | undefined {
   if (thumbnail?.status !== 'missing') return undefined;
   return [thumbnail.failureLayer, thumbnail.errorCode, thumbnail.message, thumbnail.relativePath]
@@ -156,8 +165,7 @@ export function AssetCard({
       ? '时长未知'
       : formatAssetDuration(asset.durationMs);
   const compactStatus = rebuilding ? '正在重建缩略图…'
-    : image && thumbnail.status === 'missing'
-      ? sourceMissing ? '源文件缺失' : thumbnail.message ?? '缩略图缺失'
+    : image ? thumbnailStatusLabel(thumbnail)
     : audioState === 'error' ? '音频读取失败'
       : audioState === 'pending' ? '正在准备…' : null;
   const recoveryLabel = rebuilding ? '正在重建缩略图'
@@ -176,6 +184,7 @@ export function AssetCard({
       data-asset-kind={asset.kind}
       title={[contextName ?? asset.name, compact && compactStatus].filter(Boolean).join(' · ')}
       aria-label={contextName}
+      aria-description={compact && image ? compactStatus ?? undefined : undefined}
       draggable
       onPointerDownCapture={event => {
         if ((event.target as Element).closest('button, input, textarea, select, a')) cardsWithControlPointer.add(event.currentTarget);
@@ -245,15 +254,8 @@ export function AssetCard({
               size={24}
             />
             <small>
-              {thumbnail.status === 'loading'
-                ? '加载缩略图'
-                : sourceMissing
-                  ? '源文件缺失，无法重建缩略图'
-                  : '缩略图缺失'}
+              {sourceMissing ? '源文件缺失，无法重建缩略图' : thumbnailStatusLabel(thumbnail)}
             </small>
-            {sourceMissing && thumbnail.relativePath ? (
-              <code>{thumbnail.relativePath}</code>
-            ) : null}
             {thumbnail.status === 'missing' && !sourceMissing ? (
               <button
                 onClick={(event) => {
@@ -308,7 +310,8 @@ export function AssetCard({
             {recoveryLabel && (
               <IconButton variant="secondary" disabled={rebuilding}
                 aria-label={recoveryLabel}
-                title={rebuilding ? compactStatus : `${recoveryLabel} · ${audioError ?? compactStatus}`}
+                aria-description={image && !rebuilding ? compactStatus ?? undefined : undefined}
+                title={rebuilding ? compactStatus : image ? `${compactStatus}，可重建缩略图` : `${recoveryLabel} · ${audioError ?? compactStatus}`}
                 icon={<DecorativeIcon icon={rebuilding ? LoaderCircle : RotateCw} size={13} />}
                 onDoubleClick={event => event.stopPropagation()}
                 onClick={event => { event.stopPropagation(); onRebuildThumbnail(asset.id); }} />

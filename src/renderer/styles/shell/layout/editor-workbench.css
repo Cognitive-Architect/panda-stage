@@ -469,6 +469,9 @@
   gap: 2px;
 }
 .workbench-resource-bar {
+  container-type: inline-size;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   padding: 3px 4px;
   border-bottom: 1px solid var(--ui-color-border);
 }
@@ -486,6 +489,16 @@
 }
 .workbench-resource-bar button:hover { color: var(--ui-color-text-primary); background: var(--ui-color-action-hover); }
 .workbench-resource-views button[aria-pressed='true'] { color: var(--ui-color-selected-border); background: var(--ui-color-selected-surface); }
+
+@container (max-width: 190px) {
+  .workbench-resource-bar .workbench-resource-views { flex-basis: 100%; }
+}
+@container (max-width: 114px) {
+  .workbench-resource-bar .workbench-resource-views button {
+    flex: 1 1 0;
+    padding-inline: 0;
+  }
+}
 .editor-workbench :is(.left-workspace, .resource-activity-dock, .resource-activity-body):has(.workbench-asset-owner:not([hidden]) .asset-library-browser) {
   grid-template-rows: minmax(0, 1fr);
   align-content: stretch;

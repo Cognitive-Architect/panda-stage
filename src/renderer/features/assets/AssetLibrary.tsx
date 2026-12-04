@@ -1085,8 +1085,8 @@ export function AssetLibrary({
         if (!refreshed) return { status: 'stopped', applied: false };
         const thumbnail = await requestVisibleThumbnail.current(assetId, refreshed.sha256, true);
         if (!isCurrent()) return { status: 'stopped', applied: false };
-        if (thumbnail?.status === 'missing' && !thumbnail.message) {
-          setThumbnails(existing => ({ ...existing, [assetId]: { ...thumbnail, message: '无法读取重建后的缩略图。' } }));
+        if (thumbnail?.status === 'missing' && thumbnail.reason === 'cache') {
+          setThumbnails(existing => ({ ...existing, [assetId]: { ...thumbnail, reason: 'error', message: '无法读取重建后的缩略图。' } }));
         }
       } else if (asset.kind === 'audio') {
         setStatus(ready ? '' : outcome.status);
