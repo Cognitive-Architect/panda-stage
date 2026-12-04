@@ -184,6 +184,14 @@ describe('SYNC-04 native Graphic workbench entries', () => {
       definitionOf(editorProjectStore.getSnapshot()!.project, fixture.animationId)
         .structure!.frames,
     ).toHaveLength(frameCount);
+    const context = byTestId('graphic-structure-context')!;
+    expect(context.textContent).toContain('共享定义');
+    await act(async () => context.querySelector<HTMLButtonElement>('button')!.click());
+    expect(selectionStore.getStructuredEditScope()).toBeNull();
+    expect(selectionStore.getSelectedLayerId()).toBe(fixture.layerId);
+    expect(byTestId('native-content-add')).toBeNull();
+    expect(byTestId('native-content-instance-note')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revisionBefore);
 
     // Creating a new native Definition from two staged real nodes is a single
     // formal write, and it stays in the same structure-tree workflow.

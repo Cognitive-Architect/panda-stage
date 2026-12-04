@@ -101,7 +101,13 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     expect(events()).toHaveLength(2);
     await act(async () => { editorProjectStore.undo(); });
     expect(findButton('清除这次切换')).toBeDefined();
-    await act(async () => button(`取消固定 · ${first.layer.name}`).click());
+    const beforeUnpin = editorProjectStore.getSnapshot()!;
+    await act(async () => {
+      const formerTargetChoice = frame(0);
+      button(`取消固定 · ${first.layer.name}`).click();
+      formerTargetChoice.click();
+    });
+    expect(editorProjectStore.getSnapshot()).toBe(beforeUnpin);
     await act(async () => button('选择显示帧').click());
     expect(findButton('清除这次切换')).toBeUndefined();
     await decode();

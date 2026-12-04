@@ -875,7 +875,7 @@ export function RightInspector({
       {!characterSelected && motionSection}
       {currentShot && snapshot ? (
         <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-          project={snapshot.project} shot={currentShot} selection={selection.layer} />
+          project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={imageEditingSuspended} />
       ) : null}
       {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
         <FlaGraphicStructureTree />

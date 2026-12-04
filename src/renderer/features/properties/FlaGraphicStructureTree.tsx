@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
 import {
   assessFlaGraphicSubtreeCandidate,
   buildAdaptivePartsFromFlaGraphicSubtrees,
@@ -21,7 +21,7 @@ import { characterStore } from '../../stores/characterStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { DecorativeIcon } from '../../ui';
+import { DecorativeIcon, IconButton } from '../../ui';
 import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import {
   getFlaGraphicNodeAtPath,
@@ -330,6 +330,16 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
       editMode: scope?.editMode ?? 'instance', frameOrdinal: target.frameOrdinal, path: scopePath });
     selectionStore.setSelectedStructuredNodeSelection(selectedPath, selectedRegion);
   };
+  const returnToParentScope = (): void => {
+    if (!scope || selectionStore.getStructuredEditScope() !== scope) return;
+    const next = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
+    if (next.nextScopePath) setScope(next.nextScopePath, next.nextSelectedNodePath);
+    else {
+      selectionStore.setStructuredEditScope(null);
+      selectionStore.setSelectedStructuredNodeSelection(null, null);
+      setNativeNotice(null);
+    }
+  };
   const renderRow = (row: StructureTreeRow, depth: number): React.JSX.Element => {
     const open = expanded.has(row.key);
     const selected = selectedKey === row.key;
@@ -365,9 +375,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
           if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.currentTarget.click(); }
           if (event.key === 'Escape' && scope) {
             event.stopPropagation();
-            const next = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
-            if (next.nextScopePath) setScope(next.nextScopePath, next.nextSelectedNodePath);
-            else { selectionStore.setStructuredEditScope(null); selectionStore.setSelectedStructuredNodeSelection(null, null); }
+            returnToParentScope();
           }
         }}>
         {row.children.length ? <button type="button" tabIndex={-1} aria-label={`${open ? '收起' : '展开'}${row.label}`}
@@ -951,6 +959,14 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
 
   return <details className="right-inspector-section fla-structure-section" open data-testid="fla-structure-inspector">
     <summary>结构</summary>
+    {scope && <div className="fla-subtree-action-row" data-testid="graphic-structure-context">
+      <IconButton aria-label={scope.path.length ? '返回上一级元件结构' : '返回元件实例属性'}
+        icon={<DecorativeIcon icon={ArrowLeft} size={14} />} variant="secondary" onClick={returnToParentScope} />
+      <span>{isDefinitionEditing ? '共享定义' : '实例内部'}</span>
+      <span>{target.heldExposure
+        ? `显示第 ${target.exposureFrameOrdinal + 1} 帧 · 编辑第 ${target.frameOrdinal + 1} 帧`
+        : `第 ${target.frameOrdinal + 1} 帧`}</span>
+    </div>}
     {scope && scope.path.length > 0 ? <nav aria-label="元件层级" className="fla-structure-breadcrumb">
       <button type="button" onClick={() => setScope([], null)}>{target.animation.name}</button>
       {scope.path.map((_, index) => { const ancestor = scope.path.slice(0, index + 1); return <span key={JSON.stringify(ancestor)}> › <button type="button"
@@ -1039,7 +1055,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
               type="button"
             >
               <Copy aria-hidden="true" size={14} />
-              独立此实例的 Definition 副本
+              为此实例建立独立副本
             </button>
           </div>
         </div>

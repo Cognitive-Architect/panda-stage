@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createContext, useContext, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { clearGraphicFrameAtTime, findGraphicFrameKey, getGraphicPlaybackSyncContext, isFlaGraphicDefinition, setGraphicFrameAtTime,
   syncGraphicPlaybackForward, type AnimationPlayback, type FlaGraphicDefinition, type Layer, type Project, type Shot } from '../../../domain';
 import { findGraphicPlaybackAtTime } from '../../../domain/evaluate-shot-at-time';
@@ -17,12 +17,14 @@ type GraphicTarget = { layerId: string; animationId: string };
 const GraphicTargetContext = createContext<{
   fixed?: GraphicTarget;
   setFixed: (target?: GraphicTarget) => void;
-}>({ setFixed: () => {} });
+  getFixedVersion: () => number;
+}>({ setFixed: () => {}, getFixedVersion: () => 0 });
 
 export function GraphicFrameTargetProvider({ children }: { children: ReactNode }): React.JSX.Element {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
+  const fixedVersion = useRef(0);
   const [pin, setPin] = useState<{ projectInstanceId: number | null; shotId: string | null; target: GraphicTarget }>();
   const shot = snapshot?.project.shots.find((entry) => entry.id === shotId);
   const fixedLayer = pin && shot?.layers.find((entry) => entry.id === pin.target.layerId);
@@ -33,17 +35,22 @@ export function GraphicFrameTargetProvider({ children }: { children: ReactNode }
     ? pin.target : undefined;
   if (pin && !fixed) setPin(undefined);
   return <GraphicTargetContext.Provider value={{ fixed,
-    setFixed: (target) => setPin(target ? { projectInstanceId, shotId, target } : undefined) }}>
+    getFixedVersion: () => fixedVersion.current,
+    setFixed: (target) => {
+      fixedVersion.current += 1;
+      setPin(target ? { projectInstanceId, shotId, target } : undefined);
+    } }}>
     {children}
   </GraphicTargetContext.Provider>;
 }
 
-export function GraphicFrameAtTimeControl({ project, shot, selection }: {
+export function GraphicFrameAtTimeControl({ project, shot, selection, suspended = false }: {
   project: Project;
   shot: Shot;
   selection: Layer | null;
+  suspended?: boolean;
 }): React.JSX.Element | null {
-  const { fixed, setFixed } = useContext(GraphicTargetContext);
+  const { fixed, setFixed, getFixedVersion } = useContext(GraphicTargetContext);
   const layer = fixed ? shot.layers.find((entry) => entry.id === fixed.layerId) : selection;
   const source = layer?.source;
   const definition = source?.kind === 'animation'
@@ -52,19 +59,25 @@ export function GraphicFrameAtTimeControl({ project, shot, selection }: {
   if (!layer || !definition || !isFlaGraphicDefinition(definition)) return null;
 
   return <GraphicFrameEditor key={JSON.stringify([layer.id, definition.id])}
-    project={project} definition={definition} shot={shot} layer={layer} fixed={Boolean(fixed)}
+    project={project} definition={definition} shot={shot} layer={layer} fixed={Boolean(fixed)} suspended={suspended}
+    getFixedVersion={getFixedVersion}
     onToggleFixed={() => setFixed(fixed ? undefined : { layerId: layer.id, animationId: definition.id })} />;
 }
 
-function GraphicFrameEditor({ project, definition, shot, layer, fixed, onToggleFixed }: {
+function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended, getFixedVersion, onToggleFixed }: {
   project: Project;
   definition: FlaGraphicDefinition;
   shot: Shot;
   layer: Layer;
   fixed: boolean;
+  suspended: boolean;
+  getFixedVersion: () => number;
   onToggleFixed: () => void;
 }): React.JSX.Element {
   const { id: layerId, locked } = layer;
+  const disabled = locked || suspended;
+  const frameEditorRef = useRef<HTMLElement>(null);
+  const fixedVersion = getFixedVersion();
   const instance = editorProjectStore.getProjectInstanceId();
   const { currentTimeMs } = useTimelineUi();
   const [open, setOpen] = useState(fixed);
@@ -74,7 +87,8 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, onToggleF
 
   const edit = (description: string, change: (project: Project, timeMs: number) => Project): void => {
     const snapshot = editorProjectStore.getSnapshot();
-    if (locked || !snapshot ||
+    if (disabled || !snapshot || !frameEditorRef.current?.isConnected ||
+        frameEditorRef.current.closest('[inert], [hidden]') || fixedVersion !== getFixedVersion() ||
         instance !== editorProjectStore.getProjectInstanceId() ||
         shotStore.getCurrentShotId() !== shot.id || (!fixed && selectionStore.getSelectedLayerId() !== layerId)) return;
     const liveLayer = snapshot.project.shots.find((entry) => entry.id === shot.id)?.layers.find((entry) => entry.id === layerId);
@@ -89,10 +103,11 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, onToggleF
     }
   };
 
-  return <section className="graphic-face-picker" data-testid="graphic-frame-at-time">
+  return <section ref={frameEditorRef} className="graphic-face-picker" data-testid="graphic-frame-at-time"
+    inert={suspended || undefined} data-graphic-target={fixed ? 'fixed' : 'selection'} aria-label="元件实例显示帧">
     <div className="graphic-face-pagination">
-      <Button variant="secondary" aria-expanded={open} disabled={locked} onClick={() => setOpen(!open)}>选择显示帧</Button>
-      {open || fixed ? <Button variant="secondary" aria-pressed={fixed} disabled={locked} onClick={onToggleFixed}>
+      <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>选择显示帧</Button>
+      {open || fixed ? <Button variant="secondary" aria-pressed={fixed} disabled={disabled} onClick={onToggleFixed}>
         {fixed ? `取消固定 · ${layer.name}` : '固定目标'}
       </Button> : null}
     </div>
@@ -100,10 +115,10 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, onToggleF
       <GraphicFrameChoices definition={definition} selectedIndex={key ? key.sourceFrameIndex - definition.source.startFrameIndex : -1}
         onSelect={(_, index) => edit('设置元件显示帧', (project, time) => setGraphicFrameAtTime(project, shot.id, layerId,
           definition.id, definition.source.startFrameIndex + index, time))}
-        disabled={locked} requireReady includeInternalFrames sourceAddresses testId="graphic-instance" />
+        disabled={disabled} requireReady includeInternalFrames sourceAddresses testId="graphic-instance" />
       <div className="graphic-face-pagination">
         <time>{formatTimecode(currentTimeMs)}</time>
-        {key ? <Button variant="secondary" disabled={locked} onClick={() =>
+        {key ? <Button variant="secondary" disabled={disabled} onClick={() =>
           edit('清除元件显示帧切换', (project, time) =>
             clearGraphicFrameAtTime(project, shot.id, layerId, definition.id, time, key.id))
         }>清除这次切换</Button> : null}
