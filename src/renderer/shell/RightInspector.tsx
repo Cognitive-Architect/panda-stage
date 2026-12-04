@@ -1008,7 +1008,10 @@ export function RightInspector({
     <>
       {landscapePresentation ? inspectorHeading : null}
       <DialogueInspector
+        key={JSON.stringify([projectInstance, currentShotId, selectedDialogueId])}
         dialogueId={selectedDialogueId!}
+        docked={embedded && landscapePresentation}
+        readOnly={editingSuspended}
         presentation={
           landscapePresentation
             ? 'landscape'

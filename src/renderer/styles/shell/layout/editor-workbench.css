@@ -1209,3 +1209,31 @@
 .image-property-animation-status[data-animation-state='draft'] {
   color: var(--ui-color-action-primary);
 }
+
+.dialogue-inspector[data-docked] > details {
+  min-width: 0;
+  border: 0;
+  border-block-start: 1px solid var(--ui-color-separator);
+  border-radius: 0;
+  background: transparent;
+}
+
+.dialogue-inspector[data-docked] > details > summary {
+  display: flex;
+  min-height: 28px;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.dialogue-docked-speaker {
+  margin-inline-start: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ui-color-text-secondary);
+}
+
+.dialogue-inspector[data-docked] > details[open] .dialogue-docked-speaker {
+  display: none;
+}
