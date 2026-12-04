@@ -22,6 +22,7 @@ import { Button } from '../../ui/Button';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterBoneControlProps {
+  revealSelectedBone?: boolean;
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
@@ -82,7 +83,7 @@ function boneDisplayName(bone: CharacterBone, index: number): string {
   return bone.name?.trim() || `骨骼 ${index + 1}`;
 }
 
-function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneControlProps & {
+function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBone }: CharacterBoneControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -475,7 +476,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
     </details>;
   }
 
-  return <details className="animation-key-selection" data-testid="character-bone">
+  return <details className="animation-key-selection" data-testid="character-bone" open={revealSelectedBone && canvasBoneMode ? true : undefined}>
     <summary>骨骼</summary>
     {bones.length ? <div className="animation-curve-fields">
       <label>当前骨骼<select value={selected?.id ?? ''} disabled={!editable}

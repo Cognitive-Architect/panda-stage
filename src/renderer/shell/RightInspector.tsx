@@ -40,6 +40,8 @@ import { CharacterPartTransformPanel } from '../features/properties/CharacterPar
 import { CharacterMotionInspectorSection } from '../features/properties/CharacterMotionInspectorSection';
 import {
   adaptivePartIdForNodeId,
+  characterBoneDisplayName,
+  resolveCharacterBoneList,
   isCharacterNodeMotionEditable,
   resolveCharacterView,
   type CharacterNodeId,
@@ -65,11 +67,13 @@ import { CharacterVectorSkinControl } from '../features/properties/CharacterVect
 import { CharacterMotionMappingControl } from '../features/properties/CharacterMotionMappingControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
-import { DecorativeIcon } from '../ui';
+import { DecorativeIcon, IconButton } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
 import { PortraitPropertiesSections, type ImagePropertyGroups } from './PortraitPropertiesSections';
 import type { EditorShellLayoutMode } from './shellMode';
 import {
+  ArrowLeft,
+  Bone,
   ImageIcon,
   Layers3,
   Move,
@@ -458,6 +462,7 @@ export function RightInspector({
   const landscapePresentation = shellMode === 'landscape';
   const selectedNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedPartId = adaptivePartIdForNodeId(selectedNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const motionUi = useTimelineUi();
   const compactPresentation = compact === true || landscapePresentation;
   const compactSections = compactPresentation;
@@ -787,6 +792,19 @@ export function RightInspector({
     motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot,
   );
   const characterSelected = selection.layer?.source.kind === 'character';
+  const dockedCharacter = embedded && characterSelected;
+  const bones = dockedCharacter && selectedBoneId && snapshot
+    ? resolveCharacterBoneList(snapshot.project, selection.layer ?? undefined)
+    : [];
+  const selectedBoneIndex = bones.findIndex(bone => bone.id === selectedBoneId);
+  const selectedBone = bones[selectedBoneIndex];
+  const boneParentIndex = bones.findIndex(bone => bone.id === selectedBone?.parentBoneId);
+  const boneParent = bones[boneParentIndex];
+  const bonePath = boneParent
+    ? [selection.layer?.name, characterBoneDisplayName(boneParent, boneParentIndex)].join(' / ')
+    : selection.layer?.name;
+  const dockedPart = dockedCharacter && selectedNode?.role !== 'root' ? selectedNode : undefined;
+  const partIdentity = dockedPart ?? (showMotionInspector ? motionNode : undefined);
   const projectInstance = editorProjectStore.getProjectInstanceId();
   const batchLayerControls = snapshot && currentShot && currentShot.layers.some(({ id }) => id !== currentShot.backgroundLayerId) ? (
     <BatchLayerControls key={String(projectInstance) + currentShot.id}
@@ -794,7 +812,11 @@ export function RightInspector({
         .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} />
   ) : null;
 
-  const layerToolControls = !showMotionInspector && currentShot && selection.layer ? (
+  const boneControl = snapshot && currentShot && characterSelected && selection.layer ? (
+    <CharacterBoneControl key={JSON.stringify(['bone', projectInstance, currentShot.id, selection.layer.id])}
+      snapshot={snapshot} shot={currentShot} layer={selection.layer} revealSelectedBone={dockedCharacter} />
+  ) : null;
+  const layerToolControls = !showMotionInspector && !selectedBone && currentShot && selection.layer ? (
     <>
       <LayerCoverageMaskControl
         key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
@@ -812,11 +834,24 @@ export function RightInspector({
   const inspectorBody = (
     <>
       {inspectorHeading}
-      {showMotionInspector && motionNode && selection.layer ? (
+      {selectedBone ? (
+        <section className="character-part-identity" data-testid="right-inspector-bone-context">
+          <div className="character-part-identity-thumbnail" aria-hidden="true">
+            <DecorativeIcon icon={Bone} size={20} />
+          </div>
+          <div className="character-part-identity-copy">
+            <strong>{characterBoneDisplayName(selectedBone, selectedBoneIndex)}</strong>
+            <span title={bonePath}>{bonePath}</span>
+            {selection.layer?.locked && <span>已锁定</span>}
+          </div>
+          <IconButton aria-label="返回角色属性" icon={<DecorativeIcon icon={ArrowLeft} size={14} />}
+            variant="secondary" onClick={() => selectionStore.selectBone(null)} />
+        </section>
+      ) : partIdentity && selection.layer ? (
         <section className="character-part-identity" data-testid="right-inspector-part-context">
           <div className="character-part-identity-thumbnail" aria-hidden="true">
             {layerSummary.graphicSource ? (
-              <GraphicFacePreview source={layerSummary.graphicSource} label={motionNode.name} />
+              <GraphicFacePreview source={layerSummary.graphicSource} label={partIdentity.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               layerSummary.partVisualKind === 'image' ? (
                 <VisibleBoundsThumbnail key={selectionThumbnail.dataUrl} cacheKey={selectionThumbnail.dataUrl} src={selectionThumbnail.dataUrl} alt="" />
@@ -824,9 +859,12 @@ export function RightInspector({
             ) : <DecorativeIcon icon={Layers3} size={24} />}
           </div>
           <div className="character-part-identity-copy">
-            <strong title={motionNode.name}>{motionNode.name}</strong>
+            <strong title={partIdentity.name}>{partIdentity.name}</strong>
             <span title={selection.layer.name}>{selection.layer.name}</span>
+            {selection.layer.locked && <span>已锁定</span>}
           </div>
+          {dockedPart && <IconButton aria-label="返回角色属性" icon={<DecorativeIcon icon={ArrowLeft} size={14} />}
+            variant="secondary" onClick={() => selectionStore.selectCharacterNode(null)} />}
         </section>
       ) : (
         <>
@@ -844,7 +882,7 @@ export function RightInspector({
       )}
       {!characterSelected && batchLayerControls}
       {!compactPresentation ? effectsControl : null}
-      {landscapeEmptyState ? null : (
+      {landscapeEmptyState || selectedBone ? null : (
         showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
           <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
             <summary>变换</summary>
@@ -916,11 +954,13 @@ export function RightInspector({
         </>
         )
       )}
+      {dockedCharacter && boneControl}
       {!ordinaryImage && layerToolControls}
-      {characterSelected && motionSection}
+      {characterSelected && !selectedBone && motionSection}
       {snapshot &&
       currentShot &&
       selection.layer?.source.kind === 'character' &&
+      !selectedBone &&
       motionNode?.motion !== 'character-clip-v1' ? (
         <ExpressionAtTimeControl
           key={`expression:${currentShot.id}:${selection.layer.id}`}
@@ -932,7 +972,7 @@ export function RightInspector({
       ) : null}
       {snapshot &&
       currentShot &&
-      selection.layer?.source.kind === 'character' ? (
+      selection.layer?.source.kind === 'character' && !selectedBone ? (
         <>
         <CharacterActionAtTimeControl
           key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
@@ -947,15 +987,14 @@ export function RightInspector({
           snapshot={snapshot} shot={currentShot} layer={selection.layer} />
         <CharacterArmChainControl key={`arm-chain:${currentShot.id}:${selection.layer.id}`}
           snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterBoneControl key={`bone:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        {!dockedCharacter && boneControl}
         <CharacterVectorSkinControl key={`vector-skin:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
           snapshot={snapshot} shot={currentShot} layer={selection.layer} />
         <CharacterMotionMappingControl key={`motion-mapping:${currentShot.id}:${selection.layer.id}`}
           snapshot={snapshot} shot={currentShot} layer={selection.layer} />
         </>
       ) : null}
-      {characterSelected && batchLayerControls}
+      {characterSelected && !selectedBone && batchLayerControls}
     </>
   );
 

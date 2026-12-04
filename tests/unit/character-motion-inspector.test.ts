@@ -12,6 +12,7 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -378,4 +379,36 @@ it('submits a field on blur and clamps numeric scale steps without duplicate or 
     expect(scale().value).toBe('2000');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
   } finally { await act(async () => root.unmount()); element.remove(); }
+});
+
+it('follows the formal Part and Bone targets and returns to the same Character', async () => {
+  const data = buildLegPairFixture();
+  editorProjectStore.open('D:/test-inspector-bone-context', data.project);
+  shotStore.select(data.shotId);
+  selectionStore.select(data.layerId);
+  selectionStore.selectCharacterPart(data.partIds[2]!);
+  const element = document.createElement('div');
+  document.body.append(element);
+  const root = createRoot(element);
+  try {
+    await act(async () => root.render(createElement(RightInspector, { embedded: true, shellMode: 'landscape' })));
+    const bonePanel = element.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
+    expect(element.querySelector('[data-testid="character-part-transform-panel"]')).not.toBeNull();
+    await act(async () => selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot));
+    const boneIdentity = element.querySelector('[data-testid="right-inspector-bone-context"]')!;
+    expect(boneIdentity.querySelector('strong')!.textContent).toBe('左脚');
+    expect(boneIdentity.textContent).toContain('左小腿');
+    expect(element.querySelector('[data-testid="character-bone"]')).toBe(bonePanel);
+    expect(bonePanel.open).toBe(true);
+    expect(bonePanel.querySelector('select')!.value).toBe(LEG_PAIR_BONE_IDS.leftFoot);
+    expect(element.querySelector('[data-testid="layer-transform-panel"]')).toBeNull();
+    await act(async () => boneIdentity.querySelector<HTMLButtonElement>('button')!.click());
+    expect(selectionStore.getSelectedBoneId()).toBeNull();
+    expect(selectionStore.getSelectedLayerId()).toBe(data.layerId);
+    expect(element.querySelector('[data-testid="layer-transform-panel"]')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
+  }
 });
