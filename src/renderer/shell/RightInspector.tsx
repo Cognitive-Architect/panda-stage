@@ -460,6 +460,7 @@ export function RightInspector({
   const selectedNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedPartId = adaptivePartIdForNodeId(selectedNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const motionUi = useTimelineUi();
   const compactPresentation = compact === true || landscapePresentation;
   const compactSections = compactPresentation;
@@ -983,17 +984,18 @@ export function RightInspector({
       ) : null}
       {snapshot &&
       currentShot &&
-      selection.layer?.source.kind === 'character' && !selectedBone ? (
+      selection.layer?.source.kind === 'character' && (!selectedBone || selectedActionId) ? (
         <>
         <CharacterActionAtTimeControl
           key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
           project={snapshot.project}
           shot={currentShot}
           layer={selection.layer}
+          docked={dockedCharacter}
         />
         {!dockedCharacter && boneControl}
-        <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} docked={dockedCharacter} suspended={editingSuspended} />
+        {!selectedBone && <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} docked={dockedCharacter} suspended={editingSuspended} />}
         </>
       ) : null}
       {characterSelected && !selectedBone && batchLayerControls}

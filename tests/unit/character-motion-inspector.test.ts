@@ -168,7 +168,8 @@ it('puts root and part transforms before optional actions and retains the select
       : character),
   });
   const actionId = '71000000-0000-4000-8000-000000000001';
-  const authored = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId, startMs: 0, endMs: 500 });
+  const initialEvent = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId, startMs: 0, endMs: 500 });
+  const authored = upsertCharacterActionEvent(initialEvent, IDS.shot, data.layerId, { actionId, startMs: 1_000, endMs: 1_500 });
   editorProjectStore.open('D:/character-action-with-clip.pandastage', authored);
   shotStore.select(IDS.shot);
   selectionStore.select(data.layerId);
@@ -204,6 +205,17 @@ it('puts root and part transforms before optional actions and retains the select
     const update = [...actions().querySelectorAll('button')].find(b => b.textContent === '更新')!;
     await act(async () => update.click());
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(event => event.type === 'character-action')?.startMs).toBe(125);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const second = authored.shots[0]!.timelineEvents.find(event => event.type === 'character-action' && event.startMs === 1000)!;
+    await act(async () => selectionStore.selectCharacterAction(second.id));
+    const context = actions().querySelector('[data-testid="character-action-inspector-context"]')!;
+    expect(context.textContent).toContain('挥手');
+    expect(context.textContent).toContain('00:01.000 – 00:01.500');
+    expect(actions().querySelectorAll('[aria-label="角色动作段"] > li')).toHaveLength(1);
+    expect(actions().querySelector<HTMLInputElement>('[aria-label="动作开始时间"]')!.value).toBe('1000');
+    await act(async () => context.querySelector<HTMLButtonElement>('button')!.click());
+    expect(selectionStore.getSelectedCharacterActionId()).toBeNull();
+    expect(actions().querySelectorAll('[aria-label="角色动作段"] > li')).toHaveLength(2);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await act(async () => root.unmount());
