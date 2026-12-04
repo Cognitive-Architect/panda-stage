@@ -18,7 +18,7 @@ import {
   type LayerTransformInput,
   type Point,
 } from '../../../domain';
-import { Check, FlipHorizontal2, Plus, RotateCcw } from 'lucide-react';
+import { Check, Circle, Diamond, FlipHorizontal2, Pencil, Plus, RotateCcw } from 'lucide-react';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import {
@@ -34,6 +34,7 @@ import {
 import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
 import { NumericField } from '../../ui/NumericField';
 import { InspectorPropertyMenu } from './InspectorPropertyMenu';
+import { imagePropertyAnimationStates, type ImagePropertyAnimationState, type ImageTransformProperty } from './imagePropertyAnimationStates';
 import { Button, DecorativeIcon } from '../../ui';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { FlaGraphicChildTransform } from './FlaGraphicChildTransform';
@@ -94,6 +95,7 @@ export interface LayerTransformPanelProps {
 export interface LayerTransformController {
   editingSuspended?: boolean;
   numericScope?: string;
+  propertyAnimationStates?: Record<ImageTransformProperty, ImagePropertyAnimationState>;
   isCurrentNumericTarget?: () => boolean;
   numericScrubStartValue?: (key: keyof LayerTransformDraft) => number | undefined;
   numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
@@ -1103,6 +1105,10 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    propertyAnimationStates: shot && layer?.source.kind === 'asset' && !isBackgroundLayer
+      ? imagePropertyAnimationStates(shot, layer, timelineUi.currentTimeMs, supportedLayerMotion,
+          positionAuthoringActive ? positionAuthoringSnapshot ?? undefined : undefined)
+      : undefined,
     isCurrentNumericTarget: currentNumericTarget,
     editingSuspended,
     numericScrubStartValue,
@@ -1185,6 +1191,29 @@ function LayerTransformPanelView({
         : temporalInspection && !positionAuthoringActive),
   );
 
+  const propertyLabel = (label: string, property: ImageTransformProperty, disabled: boolean) => {
+    const state = directNumericEditing ? controller.propertyAnimationStates?.[property] : undefined;
+    if (!state) return <span className="layer-transform-control-label">{label}</span>;
+    const target = disabled || controller.editingSuspended ? '只读'
+      : property === 'position' && positionAuthoringActive ? '编辑位置关键帧'
+      : supportedLayerMotion && layerMotionAutoKey ? '自动记录关键帧' : '修改基础值';
+    const descriptions = {
+      static: supportedLayerMotion ? '画面值 · 无属性关键帧' : '基础值',
+      evaluated: '动画求值',
+      key: '当前有键',
+      draft: '位置草稿',
+    };
+    const description = label + ' · ' + descriptions[state] + ' · ' + target;
+    const Icon = state === 'draft' ? Pencil : state === 'static' ? Circle : Diamond;
+    return (
+      <span className="layer-transform-control-label">
+        {label}
+        <span className="image-property-animation-status" data-animation-state={state} role="img" aria-label={description} title={description}>
+          <DecorativeIcon icon={Icon} size={12} fill={state === 'key' ? 'currentColor' : 'none'} />
+        </span>
+      </span>
+    );
+  };
   const propertyReset = {
     x: PROJECT_WIDTH / 2,
     y: PROJECT_HEIGHT / 2,
@@ -1376,7 +1405,7 @@ function LayerTransformPanelView({
                 className="layer-transform-control-row layer-transform-position-row"
                 data-testid="layer-transform-position"
               >
-                <span className="layer-transform-control-label">位置</span>
+                {propertyLabel('位置', 'position', positionControlsDisabled)}
                 {numericField('x', 'X（中心）', 'X', draft.x, 1, positionControlsDisabled, 'layer-transform-x')}
                 {numericField('y', 'Y（中心）', 'Y', draft.y, 1, positionControlsDisabled, 'layer-transform-y')}
               </div>
@@ -1417,12 +1446,12 @@ function LayerTransformPanelView({
                 className="layer-transform-control-row layer-transform-stepper-row"
                 data-testid="layer-transform-scale"
               >
-                <span className="layer-transform-control-label">缩放</span>
+                {propertyLabel('缩放', 'scale', baseTransformControlsDisabled)}
                 {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
                   undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
               </div>
               <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
-                <span className="layer-transform-control-label">旋转</span>
+                {propertyLabel('旋转', 'rotation', baseTransformControlsDisabled)}
                 {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-action-row">

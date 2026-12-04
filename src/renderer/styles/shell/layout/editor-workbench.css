@@ -1196,3 +1196,16 @@
   border-block-start: 1px solid var(--ui-color-separator);
   background: transparent;
 }
+
+.image-property-animation-status {
+  display: inline-flex;
+  margin-inline-start: 4px;
+  align-items: center;
+  color: var(--ui-color-text-secondary);
+  vertical-align: middle;
+}
+
+.image-property-animation-status[data-animation-state='key'],
+.image-property-animation-status[data-animation-state='draft'] {
+  color: var(--ui-color-action-primary);
+}
