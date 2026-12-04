@@ -898,8 +898,8 @@ export function AnimationPreview({
     visibleRect: PreviewRect | null;
   } | null>(null);
   const [windowSize, setWindowSize] = useState<{ width: number; height: number }>(() => ({
-    width: typeof window === 'undefined' ? 1280 : window.innerWidth,
-    height: typeof window === 'undefined' ? 800 : window.innerHeight,
+    width: typeof window === 'undefined' || !Number.isFinite(window.innerWidth) ? 1280 : window.innerWidth,
+    height: typeof window === 'undefined' || !Number.isFinite(window.innerHeight) ? 800 : window.innerHeight,
   }));
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -918,15 +918,6 @@ export function AnimationPreview({
   const repeats = playback?.mode === 'loop' || playback?.mode === 'loop reverse';
   const displayedSourceFrame = previewSourceFrame(frameIndex, previewTimelineSpec.totalFrames, playback, stillFrame);
   const lastFrameIndex = Math.max(0, totalPreviewFrames - 1);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const handleResize = (): void => {
-      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
-  }, []);
 
   const replaceFrameUrl = useCallback((nextUrl: string | null): void => {
     if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -1136,6 +1127,15 @@ export function AnimationPreview({
       markAnimationPlaybackFrameVisible(timeline, frameIndex, performance.now());
     }
   }, [frameIndex, frameUrl, playing]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+    const handleResize = (): void => {
+      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener?.('resize', handleResize);
+  }, []);
 
   const seek = (requestedIndex: number): void => {
     pausePlayback();

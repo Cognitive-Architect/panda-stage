@@ -40,7 +40,7 @@ describe('Issue #345 portrait Assets interaction and pagination', () => {
       'src/renderer/features/assets/AssetLibrary.tsx',
     );
 
-    expect(library).toContain("const usageApplies = compactImport ? workbenchUsageApplies : category !== 'audio' && category !== 'animation';");
+    expect(library).toContain('const usageApplies = compactImport ? workbenchUsageApplies : true;');
     expect(library).toContain("filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all')");
     expect(library).toContain("const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';");
     expect(library).toContain('paginateAssetLibraryEntries(visibleItems, currentPage)');
