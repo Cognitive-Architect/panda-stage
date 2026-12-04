@@ -1,13 +1,15 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
   suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule, type Layer,
   type LayeredCharacterAction, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui/Button';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterMotionMappingControlProps {
   snapshot: EditorProjectSnapshot;
@@ -62,21 +64,35 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [pending, setPending] = useState<{ plan: ReturnType<typeof planMappedCharacterMotion>; revision: number; timeMs: number; instance: number | null }>();
+  const [pending, setPending] = useState<{
+    plan: ReturnType<typeof planMappedCharacterMotion>;
+    revision: number;
+    timeMs: number;
+    instance: number | null;
+    shotId: string;
+    layerId: string;
+  }>();
   const activeDraft = useRef(false);
-  const preview = taskActive && pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
+  const preview = taskActive && activeDraft.current &&
+    pending?.revision === snapshot.revision &&
+    pending.timeMs === timeMs &&
+    pending.instance === instance &&
+    pending.shotId === shot.id &&
+    pending.layerId === layer.id
+    ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
 
-  useEffect(() => {
-    if (!taskActive) setPending(undefined);
+  useLayoutEffect(() => {
+    setPending(undefined);
+    setNotice('');
     return () => {
       if (activeDraft.current) {
         activeDraft.current = false;
         dispatch?.(null);
       }
     };
-  }, [dispatch, instance, snapshot.revision, timeMs, taskActive]);
+  }, [dispatch, instance, layer.id, shot.id, snapshot.revision, timeMs, taskActive]);
 
   function cancel(): void {
     if (activeDraft.current) dispatch?.(null);
@@ -106,7 +122,7 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
       const previewTime = Math.floor((mapped.startMs + mapped.endMs) / 2);
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
-      setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance });
+      setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance, shotId: shot.id, layerId: layer.id });
       setNotice(mapped.missingSourcePartIds.length ? `保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}` : '');
       setError('');
     } catch (cause) {
@@ -115,7 +131,16 @@ function MappingForm({ snapshot, shot, layer, source, target, taskActive = true 
   }
 
   function apply(): void {
-    if (!taskActive || !preview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+    if (
+      !taskActive ||
+      !activeDraft.current ||
+      !preview ||
+      editorProjectStore.getSnapshot() !== snapshot ||
+      editorProjectStore.getProjectInstanceId() !== instance ||
+      shotStore.getCurrentShotId() !== shot.id ||
+      selectionStore.getSelectedLayerId() !== layer.id ||
+      resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== timeMs
+    ) return;
     editorProjectStore.updateProject(preview.plan.project, '应用跨角色动作');
     cancel();
   }

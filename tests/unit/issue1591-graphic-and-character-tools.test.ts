@@ -17,7 +17,7 @@ import { RightInspector, type RightInspectorProps } from '../../src/renderer/she
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
-import { buildLegPairFixture } from '../helpers/boneTreeFixtures';
+import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from './domain/testProject';
 
@@ -312,6 +312,246 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         editorProjectStore.undo();
       });
       expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.some((e) => e.type === 'graphic-playback')).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R05 (#1595): releases arm-chain canvas assembly when selecting a same-character Part or Bone unmounts professional tools and never auto-resurrects', async () => {
+    const fixture = buildLegPairFixture();
+    editorProjectStore.open('D:/issue1595-r05', fixture.project);
+    shotStore.select(fixture.shotId);
+    timelineUiStore.seek(0, fixture.project.shots[0]!.durationMs);
+    selectionStore.select(fixture.layerId);
+
+    let observedAssembly: unknown = undefined;
+    let setAssemblyFn: ((next: unknown) => void) | undefined;
+
+    function ArmBridge() {
+      const tool = useCharacterArmTool({
+        projectInstanceId: editorProjectStore.getProjectInstanceId(),
+        shotId: fixture.shotId,
+        layerId: fixture.layerId,
+      });
+      observedAssembly = useCharacterArmAssembly();
+      setAssemblyFn = tool.setAssembly as ((next: unknown) => void) | undefined;
+      useEffect(() => {
+        if (!tool.readAssemblyParts) return;
+        tool.readAssemblyParts.current = () =>
+          new Map(
+            fixture.partIds.slice(0, 3).map((partId, idx) => [
+              partId,
+              {
+                partId,
+                pivot: { x: idx * 20, y: 0 },
+                stagePivot: { x: 100 + idx * 20, y: 100 },
+                rotationDeg: 0,
+                toStage: (point: { x: number; y: number }) => ({ x: point.x + 100, y: point.y + 100 }),
+                toPart: (point: { x: number; y: number }) => ({ x: point.x - 100, y: point.y - 100 }),
+              },
+            ]),
+          );
+      }, [tool.readAssemblyParts]);
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+
+    const startArmAssembly = async (name: string) => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-arm-chain"]')!.click());
+      const armHost = host.querySelector<HTMLElement>('[data-testid="character-arm-chain"]')!;
+      const newChainBtn = [...armHost.querySelectorAll('button')].find((b) => b.textContent === '新建骨链');
+      if (newChainBtn) {
+        await act(async () => newChainBtn.click());
+        const nameInput = armHost.querySelector<HTMLInputElement>('input')!;
+        await act(async () => {
+          reactProps(nameInput).onChange!({ target: { value: name } });
+        });
+        const createBtn = [...armHost.querySelectorAll('button')].find((b) => b.textContent === '创建骨链')!;
+        await act(async () => createBtn.click());
+      }
+      const startAsmBtn = [...armHost.querySelectorAll('button')].find(
+        (b) => b.textContent === '在画布装配' || b.textContent === '在画布校准',
+      )!;
+      await act(async () => startAsmBtn.click());
+    };
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement(
+            CharacterArmToolProvider,
+            null,
+            createElement(ArmBridge),
+            createElement<RightInspectorProps>(RightInspector, {
+              embedded: true,
+              shellMode: 'landscape',
+            }),
+          ),
+        ),
+      );
+
+      // 1) Start arm assembly -> select same-character Part -> tools unmount -> assembly MUST clear
+      await startArmAssembly('测试右臂');
+      expect(observedAssembly).toBeDefined();
+      await act(async () => selectionStore.selectCharacterPart(fixture.partIds[2]!));
+      expect(host.querySelector('[data-testid="character-professional-tools"]')).toBeNull();
+      expect(observedAssembly).toBeUndefined();
+
+      // Returning to character root MUST NOT auto-resurrect the old assembly overlay
+      await act(async () => selectionStore.selectCharacterNode(null));
+      expect(host.querySelector('[data-testid="character-professional-tools"]')).not.toBeNull();
+      expect(observedAssembly).toBeUndefined();
+
+      // 2) Start arm assembly again -> select same-character Bone -> tools unmount -> assembly MUST clear
+      await startArmAssembly('测试左臂');
+      expect(observedAssembly).toBeDefined();
+      await act(async () => selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot));
+      expect(host.querySelector('[data-testid="character-professional-tools"]')).toBeNull();
+      expect(observedAssembly).toBeUndefined();
+      await act(async () => selectionStore.selectBone(null));
+      expect(observedAssembly).toBeUndefined();
+
+      // 3) Identity guard: if a newer assembly replaces the old one before unmount, old unmount must NOT clear the newer one
+      await startArmAssembly('测试新链');
+      const firstAsm = observedAssembly;
+      expect(firstAsm).toBeDefined();
+      const newerAsm = { ...(firstAsm as Record<string, unknown>), nextPoint: 1 };
+      await act(async () => {
+        setAssemblyFn?.(newerAsm);
+        selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot);
+      });
+      expect(observedAssembly).toBe(newerAsm);
+
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R06 (#1595): invalidates motion-mapping preview & apply confirmation across A->B->A seek while preserving rules for explicit re-preview and 1-History apply', async () => {
+    const fixture = buildLegPairFixture();
+    const targetChar = fixture.project.characters.find(
+      (candidate): candidate is AdaptivePartsCharacter =>
+        candidate.id === fixture.characterId && candidate.mode === 'adaptive-parts',
+    )!;
+    const sourceCharId = '99000000-0000-4000-8000-000000000011';
+    const sourceActionId = '99000000-0000-4000-8000-000000000012';
+    const sourceVoiceId = '99000000-0000-4000-8000-000000000013';
+    const sourceVoice = {
+      ...structuredClone(fixture.project.voiceProfiles[0]!),
+      id: sourceVoiceId,
+      characterId: sourceCharId,
+    };
+    const sourceChar: AdaptivePartsCharacter = {
+      ...structuredClone(targetChar),
+      id: sourceCharId,
+      name: 'R06源角色',
+      defaultVoiceProfileId: sourceVoiceId,
+      actions: [
+        {
+          id: sourceActionId,
+          kind: 'layered',
+          name: '挥手动作',
+          tracks: [
+            {
+              partId: fixture.partIds[0]!,
+              property: 'transform.rotationDeg',
+              keys: [
+                { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+                { timeMs: 500, value: 40, interpolationToNext: 'linear' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const project = ProjectSchema.parse({
+      ...fixture.project,
+      voiceProfiles: [...fixture.project.voiceProfiles, sourceVoice],
+      characters: [...fixture.project.characters, sourceChar],
+    });
+
+    editorProjectStore.open('D:/issue1595-r06', project);
+    shotStore.select(fixture.shotId);
+    timelineUiStore.seek(0, project.shots[0]!.durationMs);
+    selectionStore.select(fixture.layerId);
+
+    const onPreview = vi.fn();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+
+    const mappingHost = () => host.querySelector<HTMLElement>('[data-testid="character-motion-mapping"]')!;
+    const findMappingButton = (label: string) =>
+      [...mappingHost().querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label);
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement(
+            AnimationCurveDraftDispatch.Provider,
+            { value: onPreview },
+            createElement<RightInspectorProps>(RightInspector, {
+              embedded: true,
+              shellMode: 'landscape',
+            }),
+          ),
+        ),
+      );
+
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-motion-mapping"]')!.click());
+      const sourceSelect = mappingHost().querySelector<HTMLSelectElement>('select')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sourceSelect, `${sourceCharId}:${sourceActionId}`);
+        sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+
+      // Edit a mapping rule (mirror direction) so we also verify legitimate rule drafts survive seek
+      const mirrorCheckbox = () => mappingHost().querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      await act(async () => {
+        mirrorCheckbox().click();
+      });
+      expect(mirrorCheckbox().checked).toBe(true);
+
+      // Time A (0ms): preview mapping -> canvas preview active & apply button shown
+      await act(async () => findMappingButton('预览映射')!.click());
+      expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: fixture.layerId }));
+      expect(findMappingButton('应用到当前实例')).toBeDefined();
+
+      // Seek to Time B (500ms): preview cleared & apply confirmation removed
+      await act(async () => timelineUiStore.seek(500, project.shots[0]!.durationMs));
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+      expect(findMappingButton('应用到当前实例')).toBeUndefined();
+
+      // Seek back to Time A (0ms, same revision): old confirmation MUST NOT resurrect; rules remain intact
+      await act(async () => timelineUiStore.seek(0, project.shots[0]!.durationMs));
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+      expect(findMappingButton('应用到当前实例')).toBeUndefined();
+      expect(findMappingButton('预览映射')).toBeDefined();
+      expect(mirrorCheckbox().checked).toBe(true);
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+
+      // Re-preview explicitly at Time A and apply -> exactly 1 History entry & Undo restores
+      await act(async () => findMappingButton('预览映射')!.click());
+      expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: fixture.layerId }));
+      const applyBtn = findMappingButton('应用到当前实例')!;
+      expect(applyBtn).toBeDefined();
+      await act(async () => applyBtn.click());
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(1);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+      expect(findMappingButton('应用到当前实例')).toBeUndefined();
+
+      await act(async () => {
+        editorProjectStore.undo();
+      });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toHaveLength(0);
     } finally {
       await act(async () => root.unmount());
       host.remove();

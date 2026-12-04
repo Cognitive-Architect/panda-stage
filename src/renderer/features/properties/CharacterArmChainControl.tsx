@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   characterArmTipOnStage, characterFaceAndMouthPartIds, createCharacterPartAnimationClip, deleteCharacterArmChain,
   renameCharacterArmChain, resolveCharacterArmChains, resolveTimelineFrameTime, saveCharacterArmChain,
@@ -11,6 +11,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui/Button';
 import {
   characterArmChainLabels, replaceArmChainPart, updateArmAssemblyPart, useCharacterArmTool,
+  type CharacterArmAssembly,
 } from '../canvas/CharacterArmTool';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
@@ -78,6 +79,11 @@ function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, emb
   const parts = character.parts.filter(part => part.visible && !protectedIds.has(part.partId) && !otherChainPartIds.has(part.partId));
   const chainableParts = character.parts.filter(part => part.visible && !protectedIds.has(part.partId));
 
+  const ownedAssemblyRef = useRef<CharacterArmAssembly | undefined>(undefined);
+  const setAssemblyRef = useRef(tool.setAssembly);
+  setAssemblyRef.current = tool.setAssembly;
+  ownedAssemblyRef.current = taskActive ? assembly : undefined;
+
   useEffect(() => {
     if (!selected || selected.id === session.chainId) return;
     session.selectChain?.(selected.id);
@@ -85,9 +91,17 @@ function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, emb
 
   useEffect(() => {
     if (!taskActive && assembly) {
-      tool.setAssembly?.(undefined);
+      tool.setAssembly?.(current => current === assembly ? undefined : current);
     }
   }, [taskActive, assembly, tool.setAssembly]);
+
+  useEffect(() => () => {
+    const owned = ownedAssemblyRef.current;
+    ownedAssemblyRef.current = undefined;
+    if (owned) {
+      setAssemblyRef.current?.(current => current === owned ? undefined : current);
+    }
+  }, []);
 
   if (!resolvedChains.length && !pending && chainableParts.length < 2) return null;
 
@@ -96,12 +110,18 @@ function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, emb
   }
 
   function setDraft(chain: CharacterArmChain): void {
-    if (assembly) tool.setAssembly?.({ ...assembly, chain });
-    else setNumericDraft({ revision: snapshot.revision, chainId, chain });
+    if (assembly) {
+      const next = { ...assembly, chain };
+      ownedAssemblyRef.current = next;
+      tool.setAssembly?.(next);
+    } else setNumericDraft({ revision: snapshot.revision, chainId, chain });
   }
 
   function cancel(): void {
-    if (assembly) tool.setAssembly?.(undefined);
+    if (assembly) {
+      ownedAssemblyRef.current = undefined;
+      tool.setAssembly?.(current => current === assembly ? undefined : current);
+    }
     setNumericDraft(undefined);
     setError('');
   }
@@ -118,8 +138,12 @@ function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, emb
         ...existing,
         segments: existing.segments.map(segment => allowed.has(segment.partId) ? segment : { ...segment, partId: '' }),
       };
-      tool.setAssembly?.({ target, revision: snapshot.revision, timeMs, parts: allowed, chain, kind: selected?.kind,
-        nextPoint: chain.segments.every(({ partId }) => partId) ? chain.segments.length + 1 : 0 });
+      const created: CharacterArmAssembly = {
+        target, revision: snapshot.revision, timeMs, parts: allowed, chain, kind: selected?.kind,
+        nextPoint: chain.segments.every(({ partId }) => partId) ? chain.segments.length + 1 : 0,
+      };
+      ownedAssemblyRef.current = created;
+      tool.setAssembly?.(created);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法在画布装配，可使用数值设置。');
@@ -129,7 +153,9 @@ function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, emb
   function updatePart(index: number, partId: string): void {
     if (!draft) return;
     if (assembly) {
-      tool.setAssembly?.(updateArmAssemblyPart(assembly, index, partId));
+      const next = updateArmAssemblyPart(assembly, index, partId);
+      ownedAssemblyRef.current = next;
+      tool.setAssembly?.(next);
       return;
     }
     try {
