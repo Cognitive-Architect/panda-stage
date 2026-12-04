@@ -1123,6 +1123,7 @@ export function useLayerTransformController({
 }
 
 interface LayerTransformPanelViewProps {
+  directNumericEditing?: boolean;
   compact?: boolean;
   showResetTransform?: boolean;
   showLockControl?: boolean;
@@ -1524,6 +1525,7 @@ function LayerTransformPanelWithController(
     <LayerTransformPanelView
       compact={props.compact}
       controller={controller}
+      directNumericEditing={props.directNumericEditing}
       showLockControl={props.showLockControl}
       showResetTransform={props.showResetTransform}
     />
