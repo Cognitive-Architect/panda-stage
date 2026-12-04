@@ -287,7 +287,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
   try {
     const input = element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
     await act(async () => { input.focus(); props(input).onChange!({ target: { value: '125' } }); });
-    await act(async () => props(input).onKeyDown!({ key: 'Enter', currentTarget: input, preventDefault() {} }));
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
     const authored = editorProjectStore.getSnapshot()!.project;
     const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip!;
     expect(clip.tracks.map(t => t.property)).toEqual(['transform.scaleX', 'transform.scaleY']);
