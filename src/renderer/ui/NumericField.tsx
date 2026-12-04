@@ -200,11 +200,18 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           event.preventDefault();
           commitText(event.currentTarget);
         } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-          const current = Number(event.currentTarget.value);
-          if (!event.currentTarget.value.trim() || !Number.isFinite(current)) return;
+          if (!isAvailable(event.currentTarget)) return;
+          const raw = event.currentTarget.value;
+          const typed = Number(raw);
+          if (!raw.trim() || !Number.isFinite(typed)) return;
+          const activelyEdited = onTextChange ? raw !== committedValue : text !== null || raw !== value;
+          const current = !activelyEdited && scrubValue === null && scrubStartValue !== undefined && Number.isFinite(scrubStartValue)
+            ? scrubStartValue
+            : typed;
           event.preventDefault();
           event.stopPropagation();
           lastTextCommit.current = null;
+          setError('');
           setText(null);
           const next = normalize(current + step * multiplier(event) * (event.key === 'ArrowUp' ? 1 : -1));
           if (next !== current) onCommit(next);

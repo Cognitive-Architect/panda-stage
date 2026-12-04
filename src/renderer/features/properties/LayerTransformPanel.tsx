@@ -1231,7 +1231,7 @@ function LayerTransformPanelView({
         layer?.cameraSpace ?? 'world', hasLocalSpace ? layer?.id : null,
         layer?.parentLayerId, layer?.parentAttachment, layer?.parentSpaceOffset, layer?.parentKeys]
       : null;
-    const showPropertyMenu = directNumericEditing && editable && !temporalInspection;
+    const showPropertyMenu = directNumericEditing && editable;
     return <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
       min={min} max={max} disabled={disabled || isBackgroundLayer || controller.editingSuspended} scope={controller.numericScope ?? ''} testId={testId}
       wrapScrubControl={showPropertyMenu ? control => (
