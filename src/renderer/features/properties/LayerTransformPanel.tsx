@@ -1390,7 +1390,7 @@ function LayerTransformPanelView({
               <div className="layer-transform-action-row">
                 {flipButton}
                 {resetButton}
-                {applyButton}
+                {(!directNumericEditing || positionAuthoringActive) && applyButton}
               </div>
             </>
           ) : (
