@@ -91,6 +91,7 @@ export interface LayerTransformPanelProps {
 
 export interface LayerTransformController {
   numericScope?: string;
+  numericScrubStartValue?: (key: keyof LayerTransformDraft) => number | undefined;
   numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
   previewNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
   commitNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
@@ -372,6 +373,16 @@ export function useLayerTransformController({
   const formalPosition = positionAuthoringSnapshot?.mainPosition ?? (temporalInspection && !motionEditableLayer
     ? positionMain
     : displayLayerX !== undefined && displayLayerY !== undefined ? { x: displayLayerX, y: displayLayerY } : null);
+  const numericScrubStartValue = (key: keyof LayerTransformDraft): number | undefined => {
+    if (!layer) return undefined;
+    switch (key) {
+      case 'x':
+      case 'y': return formalPosition?.[key];
+      case 'scale': return (displayLayerScale ?? layer.scaleX) * 100;
+      case 'rotationDeg': return displayLayerRotation ?? layer.rotationDeg;
+      case 'opacity': return layer.opacity * 100;
+    }
+  };
   const numericCommittedValue = (key: keyof LayerTransformDraft): string => {
     if (!layer) return '';
     switch (key) {
@@ -1081,6 +1092,7 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    numericScrubStartValue,
     numericCommittedValue,
     commitNumeric,
     previewNumeric,
@@ -1163,6 +1175,7 @@ function LayerTransformPanelView({
     <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
       min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
       committedValue={controller.numericCommittedValue?.(key)}
+      scrubStartValue={controller.numericScrubStartValue?.(key)}
       onTextChange={text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
       onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />

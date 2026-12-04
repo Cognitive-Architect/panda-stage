@@ -29,6 +29,7 @@ interface Scrub {
   element: HTMLButtonElement;
   x: number;
   initial: number;
+  offset: number;
   value: number;
 }
 
@@ -95,7 +96,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     scrub.current = { pointer: event.pointerId, element: event.currentTarget,
-      x: event.clientX, initial, value: initial };
+      x: event.clientX, initial, offset: 0, value: initial };
   };
   const move = (event: PointerEvent<HTMLButtonElement>) => {
     const active = scrub.current;
@@ -103,7 +104,10 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     const dx = event.clientX - active.x;
     if (dx === 0) return;
     active.x = event.clientX;
-    const next = normalize(active.value + dx * step * multiplier(event) / 2);
+    const offset = Number((active.offset + dx * step * multiplier(event) / 2).toFixed(8));
+    const unclamped = active.initial + offset;
+    const next = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, unclamped));
+    active.offset = next === unclamped ? offset : next - active.initial;
     if (next === active.value) return;
     active.value = next;
     setScrubValue(next);

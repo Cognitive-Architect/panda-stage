@@ -76,7 +76,7 @@ export function LayerOpacityControl({
           </span>
         </label>
         <NumericField label="不透明度百分比" scrubLabel="%" value={opacityPercent} step={1} min={0} max={100}
-          scrubStartValue={controller.layer ? controller.layer.opacity * 100 : undefined}
+          scrubStartValue={controller.numericScrubStartValue?.('opacity')}
           disabled={disabled} scope={controller.numericScope ?? ''} testId="layer-opacity-value"
           onPreview={value => controller.previewNumeric?.('opacity', value)}
           onCommit={value => controller.commitNumeric?.('opacity', value)} onCancel={controller.cancelNumeric} />

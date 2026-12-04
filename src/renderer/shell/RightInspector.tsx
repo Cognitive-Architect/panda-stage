@@ -5,6 +5,7 @@ import { StandaloneAudioInspector } from '../features/properties/StandaloneAudio
 import { audioClipSelectionStore } from '../stores/audioClipSelectionStore';
 import {
   useEffect,
+  useLayoutEffect,
   useContext,
   useCallback,
   useRef,
@@ -547,6 +548,10 @@ export function RightInspector({
 
   const railRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
+  const imageScrollTop = useRef(0);
+  useLayoutEffect(() => {
+    if (ordinaryImage && drawerRef.current) drawerRef.current.scrollTop = imageScrollTop.current;
+  }, [ordinaryImage]);
   const prevDrawerOpenRef = useRef(drawerOpen);
 
   useEffect(() => {
@@ -998,6 +1003,8 @@ export function RightInspector({
         <div
           className="right-inspector-drawer right-inspector-drawer-embedded"
           data-ordinary-image={ordinaryImage || undefined}
+          ref={drawerRef}
+          onScroll={ordinaryImage ? event => { imageScrollTop.current = event.currentTarget.scrollTop; } : undefined}
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >
