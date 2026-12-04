@@ -140,7 +140,7 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
     const withSecond = layerService.createFromAsset(project, IDS.shot, {
       version: 2,
       type: 'asset-image',
-      assetId: IDS.assetChar2,
+      assetId: IDS.assetBg,
       position: { x: 800, y: 500 },
     });
     const layerBId = withSecond.layer.id;
