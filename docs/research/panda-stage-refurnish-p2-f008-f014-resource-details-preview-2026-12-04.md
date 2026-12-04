@@ -63,7 +63,7 @@ Owner 已要求所有保留详情统一布局，图片/动画提供真实缩略�
 | 音频 | 有 | 无 | 当前详情不提供三字段编辑；菜单改名仅限图片 | 格式、时长、共享试听、引用、分析异常 |
 | 普通动画 | 有 | 无 | 定义详情只读 | 首帧预览、定义尺寸/帧数/时长/来源 |
 | 导入/原生 Graphic | 有 | 无 | 定义详情只读；保留已支持的原生复制/删除与引用保护 | 正式首帧预览、定义尺寸/帧数/时长；原生无外部来源 |
- 
+
 依据：[AssetSchema](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/domain/models/asset.ts)、[ProjectAnimationDefinitionSchema](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/domain/models/animation.ts#L364-L425)、[现有图片元数据服务](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/domain/services/AssetService.ts)、[只读定义详情](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/renderer/features/assets/AnimationDefinitionDetails.tsx)、[图片表单](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/renderer/features/assets/AssetDetails.tsx#L507-L592)、[改名限定](https://github.com/Cognitive-Architect/panda-stage/blob/2c16fdd6b321dc226d0f72eb159147a57dcf81e1/src/renderer/features/assets/AssetLibrary.tsx#L943-L997)。资源库接线没有可直接复用的音频/动画作者字段更新路径；未声称全仓所有其他上下文都无改名能力。开工若找到适用正式命令优先复用。
 
 ### 5.2 UI 建议

@@ -30,6 +30,7 @@ import {
   computeAnimationPreviewDisplaySize,
   computePreviewFramePlacement,
   rasterRectToCanvasCoords,
+  refineSingleFramePreviewViewport,
   resolveAnimationPreviewSessionViewport,
   type PreviewRect,
 } from './animationPreviewGeometry';
@@ -468,6 +469,139 @@ interface AnimationCardScrollPosition {
   left: number;
 }
 
+export interface AnimationPreviewDialogProps {
+  open: boolean;
+  previewAvailable?: boolean;
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
+  onClose: () => void;
+}
+
+/**
+ * Shared modal shell for AnimationPreview (R02/R05): preserves identical
+ * Tab/Shift+Tab focus loop, Escape isolation, body overflow lock, scroll
+ * restoration, and focus return across browser cards and unified details.
+ */
+export function AnimationPreviewDialog({
+  open,
+  previewAvailable = true,
+  animation,
+  project,
+  projectRoot,
+  returnFocusRef,
+  onClose: closePreview,
+}: AnimationPreviewDialogProps): React.JSX.Element | null {
+  const effectiveOpen = open && previewAvailable;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const scrollPositionsRef = useRef<AnimationCardScrollPosition[]>([]);
+  const windowScrollRef = useRef({ top: 0, left: 0 });
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (effectiveOpen) {
+      wasOpenRef.current = true;
+      const anchor = returnFocusRef?.current ?? null;
+      scrollPositionsRef.current = [];
+      for (let element = anchor?.parentElement ?? null; element; element = element.parentElement) {
+        if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
+          scrollPositionsRef.current.push({ element, top: element.scrollTop, left: element.scrollLeft });
+        }
+      }
+      windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
+      const previousOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      closeButtonRef.current?.focus();
+      return () => {
+        document.body.style.overflow = previousOverflow;
+      };
+    }
+    if (!wasOpenRef.current) return undefined;
+    wasOpenRef.current = false;
+    if (!previewAvailable) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      returnFocusRef?.current?.focus({ preventScroll: true });
+      for (const position of scrollPositionsRef.current) {
+        position.element.scrollTop = position.top;
+        position.element.scrollLeft = position.left;
+      }
+      window.scrollTo(windowScrollRef.current.left, windowScrollRef.current.top);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [effectiveOpen, previewAvailable, returnFocusRef]);
+
+  if (!effectiveOpen) return null;
+
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closePreview();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = Array.from(
+      dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled)',
+      ) ?? [],
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const titleId = `animation-preview-title-${animation.id}`;
+  const content = (
+    <div
+      className="animation-preview-backdrop"
+      data-testid="animation-preview-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) closePreview();
+      }}
+    >
+      <div
+        aria-labelledby={titleId}
+        aria-modal="true"
+        className="animation-preview-dialog"
+        data-testid="animation-preview-dialog"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={handleDialogKeyDown}
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+      >
+        <button
+          aria-label="关闭动画预览"
+          className="animation-preview-close"
+          data-testid="animation-preview-close"
+          onClick={closePreview}
+          ref={closeButtonRef}
+          type="button"
+        >
+          <X aria-hidden="true" size={20} />
+        </button>
+        <AnimationPreview
+          animation={animation}
+          project={project}
+          projectRoot={projectRoot}
+          titleId={titleId}
+        />
+      </div>
+    </div>
+  );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : null;
+}
+
 export interface AnimationLibraryCardProps {
   animation: ProjectAnimationDefinition;
   project: Project;
@@ -494,11 +628,6 @@ export function AnimationLibraryCard({
   const closePreview = onClosePreview ?? (() => setLocalOpen(false));
   const coverStageRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const scrollPositionsRef = useRef<AnimationCardScrollPosition[]>([]);
-  const windowScrollRef = useRef({ top: 0, left: 0 });
-  const wasOpenRef = useRef(false);
   const draggedCardRef = useRef(false);
   const interactivePointer = useRef(false);
   const [nativeMessage, setNativeMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -540,102 +669,7 @@ export function AnimationLibraryCard({
     }
   };
 
-  useEffect(() => {
-    if (open) {
-      wasOpenRef.current = true;
-      const card = cardRef.current;
-      scrollPositionsRef.current = [];
-      for (let element = card?.parentElement ?? null; element; element = element.parentElement) {
-        if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
-          scrollPositionsRef.current.push({ element, top: element.scrollTop, left: element.scrollLeft });
-        }
-      }
-      windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
-      const previousOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      closeButtonRef.current?.focus();
-      return () => {
-        document.body.style.overflow = previousOverflow;
-      };
-    }
-    if (!wasOpenRef.current) return undefined;
-    wasOpenRef.current = false;
-    if (!previewAvailable) return undefined;
-    const frame = window.requestAnimationFrame(() => {
-      cardRef.current?.focus({ preventScroll: true });
-      for (const position of scrollPositionsRef.current) {
-        position.element.scrollTop = position.top;
-        position.element.scrollLeft = position.left;
-      }
-      window.scrollTo(windowScrollRef.current.left, windowScrollRef.current.top);
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [open, previewAvailable]);
-
   const openPreview = (): void => setLocalOpen(true);
-
-  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closePreview();
-      return;
-    }
-    if (event.key !== 'Tab') return;
-    const focusable = Array.from(
-      dialogRef.current?.querySelectorAll<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled)',
-      ) ?? [],
-    );
-    if (focusable.length === 0) return;
-    const first = focusable[0]!;
-    const last = focusable[focusable.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-
-  const dialog = open ? (
-    <div
-      className="animation-preview-backdrop"
-      data-testid="animation-preview-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) closePreview();
-      }}
-    >
-      <div
-        aria-labelledby={`animation-preview-title-${animation.id}`}
-        aria-modal="true"
-        className="animation-preview-dialog"
-        data-testid="animation-preview-dialog"
-        onKeyDown={handleDialogKeyDown}
-        ref={dialogRef}
-        role="dialog"
-        tabIndex={-1}
-      >
-        <button
-          aria-label="关闭动画预览"
-          className="animation-preview-close"
-          data-testid="animation-preview-close"
-          onClick={closePreview}
-          ref={closeButtonRef}
-          type="button"
-        >
-          <X aria-hidden="true" size={20} />
-        </button>
-        <AnimationPreview
-          animation={animation}
-          project={project}
-          projectRoot={projectRoot}
-          titleId={`animation-preview-title-${animation.id}`}
-        />
-      </div>
-    </div>
-  ) : null;
 
   const chooseCard = onSelect ?? openPreview;
   return (
@@ -779,7 +813,15 @@ export function AnimationLibraryCard({
           </p>
         ) : null}
       </article>
-      {dialog && typeof document !== 'undefined' ? createPortal(dialog, document.body) : null}
+      <AnimationPreviewDialog
+        animation={animation}
+        onClose={closePreview}
+        open={open}
+        previewAvailable={previewAvailable}
+        project={project}
+        projectRoot={projectRoot}
+        returnFocusRef={cardRef}
+      />
     </>
   );
 }
@@ -1112,16 +1154,26 @@ export function AnimationPreview({
       (candidate) => candidate.ordinal === displayedFrame.ordinal,
     ),
   );
-  const sessionViewport = useMemo(
+  const baseSessionViewport = useMemo(
     () =>
       resolveAnimationPreviewSessionViewport({
         animation,
         assets: project.assets,
         playback,
         stillFrame,
-        singleFrameRasterBounds: totalPreviewFrames === 1 ? frameRasterBounds : null,
       }),
-    [animation, project.assets, playback, stillFrame, totalPreviewFrames, frameRasterBounds],
+    [animation, project.assets, playback, stillFrame],
+  );
+  const sessionViewport = useMemo(
+    () =>
+      totalPreviewFrames === 1 && frameRasterBounds
+        ? refineSingleFramePreviewViewport(
+            baseSessionViewport,
+            animation.source.canvas,
+            frameRasterBounds,
+          )
+        : baseSessionViewport,
+    [baseSessionViewport, animation.source.canvas, totalPreviewFrames, frameRasterBounds],
   );
   const displaySize = useMemo(
     () => computeAnimationPreviewDisplaySize(sessionViewport.viewport, windowSize),
@@ -1138,7 +1190,11 @@ export function AnimationPreview({
             height: displayedFrame.sourceViewport.height,
           }
         : sessionViewport.viewport;
-  const framePlacement = computePreviewFramePlacement(frameImageRect, sessionViewport.viewport);
+  const framePlacement = computePreviewFramePlacement(
+    frameImageRect,
+    sessionViewport.viewport,
+    sessionViewport.mode === 'fit-canvas' && sessionViewport.hasUnmeasuredNodes,
+  );
 
   return (
     <section className="animation-preview" data-animation-id={animation.id} data-testid="animation-preview">

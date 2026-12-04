@@ -9,6 +9,11 @@ import {
 } from '../../../domain';
 import { isZeroAlphaFlaInstanceColor } from '../../../shared/fla-instance-color';
 import {
+  layoutFlaStaticText,
+  type FlaStaticTextMeasurer,
+} from '../../../shared/fla-static-text';
+import { createCanvasStaticTextMeasurer } from '../../fla-static-text-canvas';
+import {
   resolveConfiguredAnimationFrameIndex,
   resolveFlaGraphicPreviewTimeline,
 } from '../../../domain/selectors/animationSourceTimeline';
@@ -118,6 +123,7 @@ function measureEvaluatedGraphicNodes(
   nodes: readonly EvaluatedFlaGraphicNode[],
   assetSizeById: ReadonlyMap<string, { width: number; height: number }>,
   anchor: { readonly x: number; readonly y: number },
+  getTextMeasurer: () => FlaStaticTextMeasurer | null,
   visible = true,
 ): { bounds: PreviewRect | null; hasUnmeasured: boolean } {
   let left = Infinity;
@@ -157,9 +163,23 @@ function measureEvaluatedGraphicNodes(
       if (!drawsVisible) continue;
 
       if (node.staticText) {
-        // Static text metrics require canvas 2D measurement; mark as unmeasured so
-        // multi-frame sessions safely fall back unless a single-frame raster visibleRect is provided.
-        hasUnmeasured = true;
+        // Reuse the formal static text layout & canvas 2D measurer (same semantics as flaGraphicCanvasRenderer).
+        const measurer = getTextMeasurer();
+        const layout = measurer
+          ? layoutFlaStaticText(node.staticText, measurer)
+          : layoutFlaStaticText(node.staticText);
+        if (layout.lines.some((line) => line.fragments.some((fragment) => fragment.text.trim()))) {
+          const { x, y, width, height } = layout.bounds;
+          includeCorners(node.worldTransform, [
+            [x, y],
+            [x + width, y],
+            [x, y + height],
+            [x + width, y + height],
+          ]);
+        }
+        if (!measurer) {
+          hasUnmeasured = true;
+        }
         continue;
       }
 
@@ -236,6 +256,7 @@ export function resolveAnimationPreviewSessionViewport(input: {
     rect: PreviewRect;
     visibleRect: PreviewRect | null;
   } | null;
+  measureText?: FlaStaticTextMeasurer | null;
 }): AnimationPreviewSessionViewport {
   const { animation, assets, playback, stillFrame, singleFrameRasterBounds } = input;
   const canvas = animation.source.canvas;
@@ -252,6 +273,18 @@ export function resolveAnimationPreviewSessionViewport(input: {
       assetSizeById.set(asset.id, { width: asset.width, height: asset.height });
     }
   }
+
+  let cachedMeasurer: FlaStaticTextMeasurer | null | undefined = input.measureText;
+  const getTextMeasurer = (): FlaStaticTextMeasurer | null => {
+    if (cachedMeasurer !== undefined) return cachedMeasurer;
+    if (typeof document === 'undefined') {
+      cachedMeasurer = null;
+      return null;
+    }
+    const ctx = document.createElement('canvas').getContext('2d');
+    cachedMeasurer = ctx ? createCanvasStaticTextMeasurer(ctx) : null;
+    return cachedMeasurer;
+  };
 
   const { samples } = collectPreviewFrameIndices(animation, playback, stillFrame);
   const isFlaGraphic = 'kind' in animation && animation.kind === 'fla-graphic';
@@ -276,6 +309,7 @@ export function resolveAnimationPreviewSessionViewport(input: {
           visual.layers.flatMap((layer) => layer.nodes),
           assetSizeById,
           visual.anchor,
+          getTextMeasurer,
         );
         if (measured.hasUnmeasured) hasUnmeasuredNodes = true;
         if (measured.bounds) {
@@ -299,35 +333,53 @@ export function resolveAnimationPreviewSessionViewport(input: {
     }
   }
 
-  // For single-frame previews where static text or missing dimensions prevented pure-math
-  // bounds, reuse the rendered raster's actual visibleRect (still fixed for the session).
-  if (samples.length === 1 && singleFrameRasterBounds) {
-    const rasterFull = rasterRectToCanvasCoords(singleFrameRasterBounds.rect, canvas);
-    overallFullBounds = unionPreviewRects(overallFullBounds, rasterFull) ?? overallFullBounds;
-    if (singleFrameRasterBounds.visibleRect) {
-      const rasterVisible = rasterRectToCanvasCoords(singleFrameRasterBounds.visibleRect, canvas);
-      if (isValidRect(rasterVisible)) {
-        return {
-          viewport: rasterVisible,
+  const base: AnimationPreviewSessionViewport =
+    !hasUnmeasuredNodes && isValidRect(overallContent)
+      ? {
+          viewport: overallContent,
           mode: 'fit-content',
           hasUnmeasuredNodes: false,
+        }
+      : {
+          viewport: overallFullBounds,
+          mode: 'fit-canvas',
+          hasUnmeasuredNodes,
         };
-      }
+
+  if (samples.length === 1 && singleFrameRasterBounds) {
+    return refineSingleFramePreviewViewport(base, canvas, singleFrameRasterBounds);
+  }
+  return base;
+}
+
+/**
+ * Cheaply refines a single-frame session viewport using the rendered raster's
+ * actual rect/visibleRect without re-evaluating any frames (R01).
+ */
+export function refineSingleFramePreviewViewport(
+  base: AnimationPreviewSessionViewport,
+  canvas: { readonly width: number; readonly height: number },
+  singleFrameRasterBounds: {
+    rect: PreviewRect;
+    visibleRect: PreviewRect | null;
+  },
+): AnimationPreviewSessionViewport {
+  const rasterFull = rasterRectToCanvasCoords(singleFrameRasterBounds.rect, canvas);
+  if (singleFrameRasterBounds.visibleRect) {
+    const rasterVisible = rasterRectToCanvasCoords(singleFrameRasterBounds.visibleRect, canvas);
+    if (isValidRect(rasterVisible)) {
+      return {
+        viewport: rasterVisible,
+        mode: 'fit-content',
+        hasUnmeasuredNodes: false,
+      };
     }
   }
-
-  if (!hasUnmeasuredNodes && isValidRect(overallContent)) {
-    return {
-      viewport: overallContent,
-      mode: 'fit-content',
-      hasUnmeasuredNodes: false,
-    };
-  }
-
+  const expanded = unionPreviewRects(base.viewport, rasterFull);
   return {
-    viewport: overallFullBounds,
-    mode: 'fit-canvas',
-    hasUnmeasuredNodes,
+    viewport: expanded ?? base.viewport,
+    mode: base.mode,
+    hasUnmeasuredNodes: base.hasUnmeasuredNodes,
   };
 }
 
@@ -367,13 +419,37 @@ export interface PreviewFramePlacementStyle {
 /**
  * Maps a frame's image rect (in authored-canvas-top-left coordinates) into CSS percentages
  * relative to the fixed session viewport box.
+ *
+ * When `containOverflow` is true (used ONLY for unmeasured fit-canvas fallbacks where the
+ * rendered raster unexpectedly exceeds the fallback box, R04), scales the image uniformly
+ * to stay completely visible inside `[0%, 100%]` so real raster pixels are never clipped.
  */
 export function computePreviewFramePlacement(
   frameImageRect: PreviewRect,
   sessionViewport: PreviewRect,
+  containOverflow = false,
 ): PreviewFramePlacementStyle {
   const vw = Math.max(1, sessionViewport.width);
   const vh = Math.max(1, sessionViewport.height);
+  if (containOverflow) {
+    const exceeds =
+      frameImageRect.x < sessionViewport.x ||
+      frameImageRect.y < sessionViewport.y ||
+      frameImageRect.x + frameImageRect.width > sessionViewport.x + vw ||
+      frameImageRect.y + frameImageRect.height > sessionViewport.y + vh;
+    if (exceeds) {
+      const safeRect = unionPreviewRects(sessionViewport, frameImageRect) ?? frameImageRect;
+      const scale = Math.min(vw / safeRect.width, vh / safeRect.height);
+      const offsetX = (vw - safeRect.width * scale) / 2;
+      const offsetY = (vh - safeRect.height * scale) / 2;
+      return {
+        left: `${((offsetX + (frameImageRect.x - safeRect.x) * scale) / vw) * 100}%`,
+        top: `${((offsetY + (frameImageRect.y - safeRect.y) * scale) / vh) * 100}%`,
+        width: `${((frameImageRect.width * scale) / vw) * 100}%`,
+        height: `${((frameImageRect.height * scale) / vh) * 100}%`,
+      };
+    }
+  }
   return {
     left: `${((frameImageRect.x - sessionViewport.x) / vw) * 100}%`,
     top: `${((frameImageRect.y - sessionViewport.y) / vh) * 100}%`,

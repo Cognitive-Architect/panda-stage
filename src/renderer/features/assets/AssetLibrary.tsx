@@ -282,6 +282,7 @@ export function AssetLibrary({
   } | null>(null);
   const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
+  const [hasUnsavedAnimationDraft, setHasUnsavedAnimationDraft] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
     useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -595,7 +596,7 @@ export function AssetLibrary({
       if (!savedAnimation) {
         throw new Error('找不到已更新的动画定义。');
       }
-      setHasUnsavedMetadata(false);
+      setHasUnsavedAnimationDraft(false);
       return {
         metadata: {
           name: savedAnimation.name,
@@ -634,7 +635,10 @@ export function AssetLibrary({
         ) ?? null
       : null;
   useLayoutEffect(() => {
-    if (animationDetails && !definitionDetailsAnimation) setAnimationDetails(null);
+    if (animationDetails && !definitionDetailsAnimation) {
+      setAnimationDetails(null);
+      setHasUnsavedAnimationDraft(false);
+    }
   }, [animationDetails, definitionDetailsAnimation]);
   const selectedItems = pageItems.filter(item => browserSelection.selectedIds.has(item.id));
   const batchImages = selectedImages(selectedItems);
@@ -695,23 +699,6 @@ export function AssetLibrary({
     [hasUnsavedMetadata, onViewChange, selectedAssetId],
   );
 
-  const clearSelectedAsset = useCallback((): boolean => {
-    if (selectedDetailsOpen && !closeSelectedDetails(false)) return false;
-    pendingFocusReturnAssetId.current = null;
-    setSelectedAssetId(null);
-    setSelectedDetailsOpen(false);
-    setHasUnsavedMetadata(false);
-    setAuthoritativeReferences([]);
-    return true;
-  }, [closeSelectedDetails, selectedDetailsOpen]);
-
-  const reportMetadataDraftChange = useCallback(
-    (assetId: string, dirty: boolean): void => {
-      if (assetId === selectedAssetId) setHasUnsavedMetadata(dirty);
-    },
-    [selectedAssetId],
-  );
-
   const focusAssetCard = useCallback((assetId: string): void => {
     if (typeof document === 'undefined') return;
     const library = document.querySelector<HTMLElement>(
@@ -727,14 +714,59 @@ export function AssetLibrary({
     (card ?? library?.querySelector<HTMLElement>('input[type="search"]'))?.focus({ preventScroll: true });
   }, []);
 
-  const closeAnimationDetails = (itemId: string) => {
-    const position = animationDetails?.scrollTop ?? 0;
-    setAnimationDetails(null);
-    window.requestAnimationFrame(() => {
-      if (assetContent.current) assetContent.current.scrollTop = position;
-      focusAssetCard(itemId);
-    });
-  };
+  const closeAnimationDetails = useCallback(
+    (itemId: string, discardDraft = false): boolean => {
+      if (
+        hasUnsavedAnimationDraft &&
+        !discardDraft &&
+        !window.confirm('放弃尚未保存的动画更改？')
+      ) {
+        return false;
+      }
+      const position = animationDetails?.scrollTop ?? 0;
+      setHasUnsavedAnimationDraft(false);
+      setAnimationDetails(null);
+      window.requestAnimationFrame(() => {
+        if (assetContent.current) assetContent.current.scrollTop = position;
+        focusAssetCard(itemId);
+      });
+      return true;
+    },
+    [animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft],
+  );
+
+  const clearSelectedAsset = useCallback((): boolean => {
+    if (selectedDetailsOpen && !closeSelectedDetails(false)) return false;
+    if (definitionDetailsAnimation && animationDetails && !closeAnimationDetails(animationDetails.itemId)) {
+      return false;
+    }
+    pendingFocusReturnAssetId.current = null;
+    setSelectedAssetId(null);
+    setSelectedDetailsOpen(false);
+    setHasUnsavedMetadata(false);
+    setHasUnsavedAnimationDraft(false);
+    setAuthoritativeReferences([]);
+    return true;
+  }, [animationDetails, closeAnimationDetails, closeSelectedDetails, definitionDetailsAnimation, selectedDetailsOpen]);
+
+  const reportMetadataDraftChange = useCallback(
+    (assetId: string, dirty: boolean): void => {
+      if (assetId === selectedAssetId) setHasUnsavedMetadata(dirty);
+    },
+    [selectedAssetId],
+  );
+
+  const reportAnimationDraftChange = useCallback(
+    (definitionId: string, dirty: boolean): void => {
+      if (
+        animationDetails?.projectIdentity === projectIdentity &&
+        animationDetails.definitionId === definitionId
+      ) {
+        setHasUnsavedAnimationDraft(dirty);
+      }
+    },
+    [animationDetails, projectIdentity],
+  );
   const closeAnimationPreview = () => {
     setAnimationPreview(null);
     if (definitionDetailsAnimation) {
@@ -2112,8 +2144,9 @@ export function AssetLibrary({
           projectRoot={snapshot.projectRoot}
           projectInstanceId={projectInstanceId}
           previewAvailable={mediaPreviewAvailable}
-          onClose={() => closeAnimationDetails(animationDetails.itemId)}
-          onDraftChange={reportMetadataDraftChange}
+          onBeforeOpenPreview={closeAudioPreview}
+          onClose={() => closeAnimationDetails(animationDetails.itemId, true)}
+          onDraftChange={reportAnimationDraftChange}
           onSaveMetadata={saveAnimationMetadata}
           onDuplicateNative={(definitionId) => {
             try {
@@ -2126,14 +2159,18 @@ export function AssetLibrary({
           onDeleteNative={(definitionId) => {
             try {
               const released = layerStore.deleteNativeGraphicDefinition(definitionId);
+              setHasUnsavedAnimationDraft(false);
               setAnimationDetails(null);
               showBriefStatus(
                 released.length > 0
                   ? `已删除原生元件；${released.length} 个素材仍保留在素材库。`
                   : '已删除原生元件。',
               );
+              return { ok: true };
             } catch (error) {
-              setStatus(error instanceof Error ? error.message : '删除原生元件失败。');
+              const message = error instanceof Error ? error.message : '删除原生元件失败。';
+              setStatus(message);
+              return { ok: false, message };
             }
           }}
         />

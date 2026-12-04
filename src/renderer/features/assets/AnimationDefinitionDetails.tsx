@@ -1,7 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { ZodError } from 'zod';
-import { ArrowLeft, ChevronRight, Ellipsis, Film, Play, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Ellipsis, Film, Play } from 'lucide-react';
 import {
   isFlaGraphicDefinition,
   isNativeFlaGraphicDefinition,
@@ -14,7 +13,7 @@ import {
 import { DecorativeIcon, IconButton } from '../../ui';
 import { formatAssetDuration } from './AssetCard';
 import { ANIMATION_USAGE_OPTIONS } from './assetUsage';
-import { AnimationPreview, useAnimationCover } from './AnimationLibraryPanel';
+import { AnimationPreviewDialog, useAnimationCover } from './AnimationLibraryPanel';
 
 export interface AnimationDefinitionDetailsProps {
   animation: ProjectAnimationDefinition;
@@ -24,13 +23,14 @@ export interface AnimationDefinitionDetailsProps {
   previewAvailable: boolean;
   onClose(): void;
   onPreview?(): void;
+  onBeforeOpenPreview?(): void;
   onDraftChange?(definitionId: string, dirty: boolean): void;
   onSaveMetadata?(
     definitionId: string,
     metadata: AnimationDefinitionAuthorMetadata,
   ): { metadata: AnimationDefinitionAuthorMetadata; changed: boolean } | void;
   onDuplicateNative?(definitionId: string): void;
-  onDeleteNative?(definitionId: string): void;
+  onDeleteNative?(definitionId: string): { ok: boolean; message?: string } | void;
 }
 
 type FieldKey = 'name' | 'usage' | 'keywords';
@@ -63,6 +63,7 @@ export function AnimationDefinitionDetails({
   previewAvailable,
   onClose,
   onPreview,
+  onBeforeOpenPreview,
   onDraftChange,
   onSaveMetadata,
   onDuplicateNative,
@@ -80,10 +81,7 @@ export function AnimationDefinitionDetails({
   const [referencesExpanded, setReferencesExpanded] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const referencesListId = useId();
-  const previewTitleId = useId();
   const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const previewCloseRef = useRef<HTMLButtonElement | null>(null);
-  const wasPreviewOpenRef = useRef(false);
   const baselineRef = useRef<Baseline>({
     definitionId: animation.id,
     values: initial,
@@ -184,21 +182,9 @@ export function AnimationDefinitionDetails({
     onDraftChange?.(animation.id, draftIsDirty);
   }, [animation.id, draftIsDirty, onDraftChange]);
 
-  useEffect(() => {
-    const open = previewOpen && previewAvailable;
-    if (open) {
-      wasPreviewOpenRef.current = true;
-      previewCloseRef.current?.focus();
-      return;
-    }
-    if (wasPreviewOpenRef.current) {
-      wasPreviewOpenRef.current = false;
-      previewTriggerRef.current?.focus();
-    }
-  }, [previewOpen, previewAvailable]);
-
   const openPreview = (): void => {
     if (!previewAvailable) return;
+    onBeforeOpenPreview?.();
     if (onPreview) {
       onPreview();
       return;
@@ -269,12 +255,30 @@ export function AnimationDefinitionDetails({
     setMetadataConflict(false);
     setFieldErrors({});
     setFormError('');
+    onDraftChange?.(animation.id, false);
     onClose();
   };
 
   const handleBack = (): void => {
     if (draftIsDirty && !window.confirm('放弃尚未保存的动画更改？')) return;
+    onDraftChange?.(animation.id, false);
     onClose();
+  };
+
+  const handleDeleteNative = (): void => {
+    if (!native || !onDeleteNative) return;
+    setMoreOpen(false);
+    if (
+      draftIsDirty &&
+      !window.confirm('当前有未保存的动画更改，确认放弃更改并删除此原生元件？')
+    ) {
+      return;
+    }
+    setFormError('');
+    const result = onDeleteNative(animation.id);
+    if (result && !result.ok) {
+      setFormError(result.message ?? '删除原生元件失败。');
+    }
   };
 
   const inlinePreviewOpen = !onPreview && previewOpen && previewAvailable;
@@ -349,10 +353,8 @@ export function AnimationDefinitionDetails({
                 {native && onDeleteNative ? (
                   <button
                     className="asset-details-delete-action"
-                    onClick={() => {
-                      setMoreOpen(false);
-                      onDeleteNative(animation.id);
-                    }}
+                    data-testid="animation-details-delete-native"
+                    onClick={handleDeleteNative}
                     type="button"
                   >
                     删除原生元件
@@ -528,49 +530,15 @@ export function AnimationDefinitionDetails({
         ) : null}
       </aside>
 
-      {inlinePreviewOpen && typeof document !== 'undefined'
-        ? createPortal(
-            <div
-              className="animation-preview-backdrop"
-              data-testid="animation-preview-backdrop"
-              onClick={() => setPreviewOpen(false)}
-            >
-              <div
-                aria-labelledby={previewTitleId}
-                aria-modal="true"
-                className="animation-preview-dialog"
-                data-testid="animation-preview-dialog"
-                onClick={(event) => event.stopPropagation()}
-                onKeyDown={(event) => {
-                  if (event.key !== 'Escape') return;
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setPreviewOpen(false);
-                }}
-                role="dialog"
-                tabIndex={-1}
-              >
-                <button
-                  aria-label="关闭动画预览"
-                  className="animation-preview-close"
-                  data-testid="animation-preview-close"
-                  onClick={() => setPreviewOpen(false)}
-                  ref={previewCloseRef}
-                  type="button"
-                >
-                  <X aria-hidden="true" size={18} />
-                </button>
-                <AnimationPreview
-                  animation={animation}
-                  project={project}
-                  projectRoot={projectRoot}
-                  titleId={previewTitleId}
-                />
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
+      <AnimationPreviewDialog
+        animation={animation}
+        onClose={() => setPreviewOpen(false)}
+        open={inlinePreviewOpen}
+        previewAvailable={previewAvailable}
+        project={project}
+        projectRoot={projectRoot}
+        returnFocusRef={previewTriggerRef}
+      />
     </section>
   );
 }
