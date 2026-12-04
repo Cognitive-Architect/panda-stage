@@ -1,0 +1,320 @@
+// @vitest-environment happy-dom
+import { act, createElement, useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  LayerService,
+  ProjectSchema,
+  resolveCharacterArmAssemblyParts,
+  setGraphicFrameAtTime,
+  type AdaptivePartsCharacter,
+} from '../../src/domain';
+import { CharacterArmToolProvider, useCharacterArmAssembly, useCharacterArmTool } from '../../src/renderer/features/canvas/CharacterArmTool';
+import { GraphicFrameTargetProvider } from '../../src/renderer/features/properties/GraphicFrameAtTimeControl';
+import { AnimationCurveDraftDispatch } from '../../src/renderer/features/timeline/AnimationCurveDraft';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { buildLegPairFixture } from '../helpers/boneTreeFixtures';
+import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
+import { IDS } from './domain/testProject';
+
+vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+
+function reactProps(node: Element): Record<string, (...args: unknown[]) => void> {
+  const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith('__reactProps$'))!;
+  return (node as unknown as Record<string, Record<string, (...args: unknown[]) => void>>)[key]!;
+}
+
+afterEach(() => {
+  selectionStore.clear();
+  editorProjectStore.clear();
+  timelineUiStore.setCharacterMotionAutoKey(false);
+  vi.restoreAllMocks();
+});
+
+describe('issue #1591 R02/R03 and professional task routing', () => {
+  it('R02: releases cross-character motion preview and arm-chain assembly on returning or suspending while preserving drafts', async () => {
+    const fixture = buildLegPairFixture();
+    const targetChar = fixture.project.characters.find(
+      (candidate): candidate is AdaptivePartsCharacter => candidate.id === fixture.characterId && candidate.mode === 'adaptive-parts',
+    )!;
+    const sourceCharId = '99000000-0000-4000-8000-000000000001';
+    const sourceActionId = '99000000-0000-4000-8000-000000000002';
+    const sourceVoiceId = '99000000-0000-4000-8000-000000000003';
+    const sourceVoice = {
+      ...structuredClone(fixture.project.voiceProfiles[0]!),
+      id: sourceVoiceId,
+      characterId: sourceCharId,
+    };
+    const sourceChar: AdaptivePartsCharacter = {
+      ...structuredClone(targetChar),
+      id: sourceCharId,
+      name: '源角色',
+      defaultVoiceProfileId: sourceVoiceId,
+      actions: [
+        {
+          id: sourceActionId,
+          kind: 'layered',
+          name: '举手',
+          tracks: [
+            {
+              partId: fixture.partIds[0]!,
+              property: 'transform.rotationDeg',
+              keys: [
+                { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+                { timeMs: 500, value: 35, interpolationToNext: 'linear' },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const project = ProjectSchema.parse({
+      ...fixture.project,
+      voiceProfiles: [...fixture.project.voiceProfiles, sourceVoice],
+      characters: [...fixture.project.characters, sourceChar],
+    });
+
+    editorProjectStore.open('D:/issue1591-r02', project);
+    shotStore.select(fixture.shotId);
+    timelineUiStore.seek(0, project.shots[0]!.durationMs);
+    selectionStore.select(fixture.layerId);
+
+    const onPreview = vi.fn();
+    let observedAssembly: unknown = undefined;
+
+    function ArmAssemblyBridge() {
+      const tool = useCharacterArmTool({
+        projectInstanceId: editorProjectStore.getProjectInstanceId(),
+        shotId: fixture.shotId,
+        layerId: fixture.layerId,
+      });
+      observedAssembly = useCharacterArmAssembly();
+      useEffect(() => {
+        if (!tool.readAssemblyParts) return;
+        tool.readAssemblyParts.current = () => {
+          const map: ReturnType<typeof resolveCharacterArmAssemblyParts> = new Map(
+            fixture.partIds.slice(0, 3).map((partId, idx) => [
+              partId,
+              {
+                partId,
+                pivot: { x: idx * 20, y: 0 },
+                stagePivot: { x: 100 + idx * 20, y: 100 },
+                rotationDeg: 0,
+                toStage: (point: { x: number; y: number }) => ({ x: point.x + 100, y: point.y + 100 }),
+                toPart: (point: { x: number; y: number }) => ({ x: point.x - 100, y: point.y - 100 }),
+              },
+            ]),
+          );
+          return map;
+        };
+      }, [tool.readAssemblyParts]);
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const render = (editingSuspended = false) =>
+      root.render(
+        createElement(
+          AnimationCurveDraftDispatch.Provider,
+          { value: onPreview },
+          createElement(
+            CharacterArmToolProvider,
+            null,
+            createElement(ArmAssemblyBridge),
+            createElement<RightInspectorProps>(RightInspector, {
+              embedded: true,
+              shellMode: 'landscape',
+              editingSuspended,
+            }),
+          ),
+        ),
+      );
+
+    try {
+      await act(async () => render(false));
+      const tools = host.querySelector<HTMLElement>('[data-testid="character-professional-tools"]')!;
+      expect(tools.getAttribute('data-active-task')).toBe('');
+
+      // 1) Cross-character motion mapping: enter task -> select source -> preview -> return -> preview cleared, draft kept
+      const openMapping = host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-motion-mapping"]')!;
+      await act(async () => openMapping.click());
+      expect(tools.getAttribute('data-active-task')).toBe('motion-mapping');
+      const mappingHost = host.querySelector<HTMLElement>('[data-testid="character-motion-mapping"]')!;
+      const sourceSelect = mappingHost.querySelector<HTMLSelectElement>('select')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(sourceSelect, `${sourceCharId}:${sourceActionId}`);
+        sourceSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      const previewBtn = [...mappingHost.querySelectorAll('button')].find((b) => b.textContent === '预览映射')!;
+      await act(async () => previewBtn.click());
+      expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: fixture.layerId }));
+
+      // Return to character properties: preview MUST clear while draft selection survives
+      const backBtn = host.querySelector<HTMLButtonElement>('button[aria-label="返回角色属性"]')!;
+      await act(async () => backBtn.click());
+      expect(tools.getAttribute('data-active-task')).toBe('');
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+
+      // Re-enter mapping: source draft is preserved, preview does NOT auto-resurrect
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-motion-mapping"]')!.click());
+      expect(host.querySelector<HTMLSelectElement>('[data-testid="character-motion-mapping"] select')!.value)
+        .toBe(`${sourceCharId}:${sourceActionId}`);
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+
+      // Preview again, then suspend dock -> preview MUST clear
+      const previewBtn2 = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="character-motion-mapping"] button')].find(
+        (b) => b.textContent === '预览映射',
+      )!;
+      await act(async () => previewBtn2.click());
+      expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: fixture.layerId }));
+      await act(async () => render(true));
+      expect(onPreview).toHaveBeenLastCalledWith(null);
+      await act(async () => render(false));
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="返回角色属性"]')!.click());
+
+      // 2) Arm chain assembly: enter arm-chain -> create chain -> start canvas assembly -> return -> assembly cleared
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-arm-chain"]')!.click());
+      const armHost = host.querySelector<HTMLElement>('[data-testid="character-arm-chain"]')!;
+      const newChainBtn = [...armHost.querySelectorAll('button')].find((b) => b.textContent === '新建骨链')!;
+      await act(async () => newChainBtn.click());
+      const nameInput = armHost.querySelector<HTMLInputElement>('input')!;
+      await act(async () => {
+        reactProps(nameInput).onChange!({ target: { value: '测试左臂' } });
+      });
+      const createBtn = [...armHost.querySelectorAll('button')].find((b) => b.textContent === '创建骨链')!;
+      await act(async () => createBtn.click());
+      const startAsmBtn = [...armHost.querySelectorAll('button')].find((b) => b.textContent === '在画布装配')!;
+      await act(async () => startAsmBtn.click());
+      expect(observedAssembly).toBeDefined();
+
+      // Returning from arm-chain task MUST clear active canvas assembly
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="返回角色属性"]')!.click());
+      expect(observedAssembly).toBeUndefined();
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R03: resets Graphic backward-sync draft when seeking to another playhead time and prevents cross-time writes', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: vi.fn(), drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    Object.defineProperty(window, 'pandaStage', {
+      configurable: true,
+      value: {
+        assets: {
+          readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })),
+          readCanvasImage: vi.fn(async () => ({ ok: true, status: 'ready', bytes: new Uint8Array(1), mimeType: 'image/png' })),
+        },
+      },
+    });
+
+    const service = new LayerService();
+    const placed = service.createFromAnimation(graphicFaceProject(false), IDS.shot, {
+      animationId: FACE_GRAPHIC_ID,
+      startTimeMs: 0,
+      position: { x: 200, y: 100 },
+    });
+    // Create two distinct frame switch points: t=0 and t=1000ms
+    const withKeyA = setGraphicFrameAtTime(placed.project, IDS.shot, placed.layer.id, FACE_GRAPHIC_ID, 7, 0);
+    const withKeyB = setGraphicFrameAtTime(withKeyA, IDS.shot, placed.layer.id, FACE_GRAPHIC_ID, 9, 1000);
+
+    editorProjectStore.open('D:/issue1591-r03', withKeyB);
+    shotStore.select(IDS.shot);
+    selectionStore.select(placed.layer.id);
+    timelineUiStore.seek(0, 3000);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(GraphicFrameTargetProvider, {
+            children: createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+          }),
+        ),
+      );
+      const control = () => host.querySelector<HTMLElement>('[data-testid="graphic-frame-at-time"]')!;
+      const openPicker = [...control().querySelectorAll('button')].find((b) => b.textContent === '选择显示帧')!;
+      await act(async () => openPicker.click());
+      const syncDetails = control().querySelector<HTMLDetailsElement>('[data-testid="graphic-playback-sync"]')!;
+      await act(async () => {
+        syncDetails.open = true;
+        syncDetails.dispatchEvent(new Event('toggle'));
+      });
+
+      // Edit sync draft at playhead A (0ms): change end time to 0.5s and playback mode to loop
+      const endInput = () => syncDetails.querySelector<HTMLInputElement>('input[step="0.001"]')!;
+      const modeSelect = () => syncDetails.querySelector<HTMLSelectElement>('select')!;
+      const setSelect = (el: HTMLSelectElement, val: string) => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, val);
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      await act(async () => {
+        reactProps(endInput()).onChange!({ target: { value: '0.5' } });
+      });
+      await act(async () => {
+        setSelect(modeSelect(), 'loop');
+      });
+      expect(endInput().value).toBe('0.5');
+      expect(modeSelect().value).toBe('loop');
+      const revBeforeSeek = editorProjectStore.getSnapshot()!.revision;
+
+      // Seek to playhead B (1000ms): stale draft from A MUST reset with status notice and NOT leak onto B
+      await act(async () => {
+        timelineUiStore.seek(1000, 3000);
+      });
+      expect(syncDetails.querySelector('[role="status"]')?.textContent).toContain('播放头已切换');
+      expect(endInput().value).not.toBe('0.5');
+      expect(modeSelect().value).toBe('once-hold');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeSeek);
+
+      // Edit draft at B and click Cancel -> clears draft with 0 project changes
+      await act(async () => {
+        setSelect(modeSelect(), 'loop');
+      });
+      const cancelBtn = [...syncDetails.querySelectorAll('button')].find((b) => b.textContent === '取消')!;
+      await act(async () => cancelBtn.click());
+      expect(modeSelect().value).toBe('once-hold');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeSeek);
+
+      // Valid commit at B -> 1 History entry & Undo restores
+      await act(async () => {
+        reactProps(endInput()).onChange!({ target: { value: '2' } });
+      });
+      await act(async () => {
+        setSelect(modeSelect(), 'loop');
+      });
+      const commitBtn = [...syncDetails.querySelectorAll('button')].find((b) => b.textContent === '同步到结束时间')!;
+      await act(async () => commitBtn.click());
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeSeek + 1);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      const eventsAfterCommit = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
+      expect(eventsAfterCommit.some((e) => e.type === 'graphic-playback' && e.startMs === 1000 && e.endMs === 2000)).toBe(true);
+
+      await act(async () => {
+        editorProjectStore.undo();
+      });
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.some((e) => e.type === 'graphic-playback')).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+});

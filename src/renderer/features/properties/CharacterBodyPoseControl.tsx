@@ -15,6 +15,7 @@ interface CharacterBodyPoseControlProps {
   shot: Shot;
   layer: Layer;
   taskActive?: boolean;
+  embedded?: boolean;
 }
 
 export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): React.JSX.Element | null {
@@ -25,7 +26,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
     : null;
 }
 
-function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true }: CharacterBodyPoseControlProps & {
+function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -134,13 +135,8 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true }: C
     }
   }
 
-  return <details className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
-    const open = event.currentTarget.open;
-    setExpanded(open);
-    if (!open) cancelPreview();
-  }}>
-    <summary>身体姿势</summary>
-    {expanded && pose ? <>
+  const body = <>
+    {(embedded || expanded) && pose ? <>
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
         layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !onDraft || assemblingArm} onSelect={previewPose} />
       <div className="animation-curve-fields">
@@ -168,5 +164,16 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true }: C
     </details> : null}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-body-pose">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
+    const open = event.currentTarget.open;
+    setExpanded(open);
+    if (!open) cancelPreview();
+  }}>
+    <summary>身体姿势</summary>
+    {body}
   </details>;
 }

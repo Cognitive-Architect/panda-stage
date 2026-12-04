@@ -517,24 +517,32 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     copyRequest.revision === snapshot?.revision && copyRequest.instance === editorProjectStore.getProjectInstanceId() &&
     scope?.editMode !== 'definition' && !target.layer.locked;
   const handleMakeInstanceDefinitionIndependent = (): void => {
+    const currentScope = selectionStore.getStructuredEditScope();
+    const currentSnapshot = editorProjectStore.getSnapshot();
+    const currentLayer = currentSnapshot?.project.shots
+      .find((candidate) => candidate.id === target.shotId)
+      ?.layers.find((candidate) => candidate.id === target.layerId);
+    if (currentScope?.editMode === 'definition') {
+      setCopyRequest(null);
+      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
+      return;
+    }
+    if (currentLayer?.locked) {
+      setCopyRequest(null);
+      setExtractError('当前实例图层已锁定，无法建立独立副本。');
+      return;
+    }
     if (!confirmingCopy || !copyTrigger.current?.isConnected || copyTrigger.current.closest('[inert], [hidden]') ||
-      editorProjectStore.getSnapshot() !== snapshot ||
+      currentSnapshot !== snapshot ||
       shotStore.getCurrentShotId() !== target.shotId ||
       selectionStore.getSelectedLayerId() !== target.layerId ||
-      selectionStore.getStructuredEditScope() !== scope) return;
+      currentScope !== scope ||
+      !currentLayer) return;
     setCopyRequest(null);
     setExtractError(null);
     setNativeNotice(null);
     setNativePickerError(null);
     if (!isNativeDefinition) return;
-    if (scope?.editMode === 'definition') {
-      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
-      return;
-    }
-    if (target.layer.locked) {
-      setExtractError('当前实例图层已锁定，无法建立独立副本。');
-      return;
-    }
     let copied: { animationId: string; name: string };
     try {
       copied = layerStore.duplicateNativeGraphicDefinitionForInstance({

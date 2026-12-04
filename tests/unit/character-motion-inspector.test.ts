@@ -423,25 +423,20 @@ it('follows the formal Part and Bone targets and returns to the same Character',
     expect(selectionStore.getSelectedBoneId()).toBeNull();
     expect(selectionStore.getSelectedLayerId()).toBe(data.layerId);
     expect(element.querySelector('[data-testid="layer-transform-panel"]')).not.toBeNull();
-    const tools = element.querySelector<HTMLDetailsElement>('[data-testid="character-professional-tools"]')!;
-    expect(tools.open).toBe(false);
-    const template = tools.querySelector<HTMLDetailsElement>('[data-testid="character-motion-templates"]')!;
-    await act(async () => {
-      tools.open = true;
-      tools.dispatchEvent(new Event('toggle'));
-      template.open = true;
-    });
+    const tools = element.querySelector<HTMLElement>('[data-testid="character-professional-tools"]')!;
+    expect(tools.getAttribute('data-active-task')).toBe('');
+    const openTemplates = tools.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-templates"]')!;
+    await act(async () => openTemplates.click());
+    expect(tools.getAttribute('data-active-task')).toBe('templates');
+    const template = tools.querySelector<HTMLElement>('[data-testid="character-motion-templates"]')!;
     const amplitude = template.querySelector<HTMLInputElement>('input[type="number"]')!;
     await act(async () => props(amplitude).onChange!({ target: { value: '155' } }));
     const preview = [...template.querySelectorAll('button')].find(button => button.textContent === '预览')!;
     await act(async () => preview.click());
     expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: data.layerId }));
     const back = [...tools.querySelectorAll('button')].find(button => button.textContent === '返回角色属性')!;
-    await act(async () => {
-      back.click();
-      tools.dispatchEvent(new Event('toggle'));
-    });
-    expect(tools.open).toBe(false);
+    await act(async () => back.click());
+    expect(tools.getAttribute('data-active-task')).toBe('');
     expect(onPreview).toHaveBeenLastCalledWith(null);
     expect(amplitude.value).toBe('155');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(0);

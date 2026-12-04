@@ -34,11 +34,12 @@ type Preview = {
   endFrame: number;
 };
 
-export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActive = true }: {
+export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActive = true, embedded = false }: {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
   taskActive?: boolean;
+  embedded?: boolean;
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const onDraft = useContext(AnimationCurveDraftDispatch);
@@ -145,10 +146,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
     }
   }
 
-  return <details className="animation-key-selection" data-testid="character-motion-templates" onToggle={(event) => {
-    if (!event.currentTarget.open) clear();
-  }}>
-    <summary>动作模板</summary>
+  const body = <>
     <div className="animation-curve-fields">
       <label>动作<select value={kind} disabled={layer.locked} onChange={(event) => {
         clear();
@@ -242,5 +240,14 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
       </> : null}
     </div>
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-motion-templates">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-motion-templates" onToggle={(event) => {
+    if (!event.currentTarget.open) clear();
+  }}>
+    <summary>动作模板</summary>
+    {body}
   </details>;
 }

@@ -13,32 +13,44 @@ interface CharacterMotionMappingControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
+  embedded?: boolean;
 }
 
 type Source = { character: AdaptivePartsCharacter; action: LayeredCharacterAction };
 const sourceKey = ({ character, action }: Source) => `${character.id}:${action.id}`;
 
 export function CharacterMotionMappingControl(props: CharacterMotionMappingControlProps): React.JSX.Element | null {
+  const { embedded = false, taskActive = true } = props;
   const targetId = props.layer.source.kind === 'character' ? props.layer.source.characterId : undefined;
   const target = props.snapshot.project.characters.find(({ id }) => id === targetId);
   const [sourceId, setSourceId] = useState('');
+  const [open, setOpen] = useState(false);
   if (target?.mode !== 'adaptive-parts') return null;
   const sources = props.snapshot.project.characters.flatMap((character) => character.mode === 'adaptive-parts' && character.id !== targetId
     ? (character.actions ?? []).filter(action => 'kind' in action).map(action => ({ character, action })) : []);
   const source = sources.find(entry => sourceKey(entry) === sourceId);
   if (!sources.length) return null;
-  return <details className="animation-key-selection" data-testid="character-motion-mapping">
-    <summary>跨角色动作</summary>
+  const formActive = taskActive && (embedded || open);
+  const body = <>
     <label>源角色动作<select value={source ? sourceKey(source) : ''} disabled={props.layer.locked}
       onChange={event => setSourceId(event.target.value)}>
       <option value="">选择动作</option>
       {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}</option>)}
     </select></label>
-    {source ? <MappingForm key={sourceKey(source)} {...props} source={source} target={target} /> : null}
+    {source ? <MappingForm key={sourceKey(source)} {...props} taskActive={formActive} source={source} target={target} /> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-motion-mapping">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-motion-mapping"
+    onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>跨角色动作</summary>
+    {body}
   </details>;
 }
 
-function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionMappingControlProps & {
+function MappingForm({ snapshot, shot, layer, source, target, taskActive = true }: CharacterMotionMappingControlProps & {
   source: Source;
   target: AdaptivePartsCharacter;
 }): React.JSX.Element {
@@ -52,16 +64,19 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const [notice, setNotice] = useState('');
   const [pending, setPending] = useState<{ plan: ReturnType<typeof planMappedCharacterMotion>; revision: number; timeMs: number; instance: number | null }>();
   const activeDraft = useRef(false);
-  const preview = pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
+  const preview = taskActive && pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
 
-  useEffect(() => () => {
-    if (activeDraft.current) {
-      activeDraft.current = false;
-      dispatch?.(null);
-    }
-  }, [dispatch, instance, snapshot.revision, timeMs]);
+  useEffect(() => {
+    if (!taskActive) setPending(undefined);
+    return () => {
+      if (activeDraft.current) {
+        activeDraft.current = false;
+        dispatch?.(null);
+      }
+    };
+  }, [dispatch, instance, snapshot.revision, timeMs, taskActive]);
 
   function cancel(): void {
     if (activeDraft.current) dispatch?.(null);
@@ -81,7 +96,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   }
 
   function beginPreview(): void {
-    if (!dispatch) return;
+    if (!taskActive || !dispatch) return;
     cancel();
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
@@ -100,7 +115,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   }
 
   function apply(): void {
-    if (!preview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+    if (!taskActive || !preview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
     editorProjectStore.updateProject(preview.plan.project, '应用跨角色动作');
     cancel();
   }
