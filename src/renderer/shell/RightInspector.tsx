@@ -68,11 +68,13 @@ import { DecorativeIcon, IconButton } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
 import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
 import type { EditorShellLayoutMode } from './shellMode';
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowLeft,
   Bone,
   ImageIcon,
   Layers3,
+  MoreHorizontal,
   Move,
   Palette,
   SlidersHorizontal,
@@ -643,6 +645,36 @@ export function RightInspector({
   }, [drawerOpen, embedded, narrow]);
 
   const [createControlError, setCreateControlError] = useState('');
+  const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
+  const [objectMenuError, setObjectMenuError] = useState<{ scope: string; message: string } | null>(null);
+  const openedObjectMenuScope = useRef<string | null>(null);
+  const objectMenuScope = selection.layer && currentShot
+    ? JSON.stringify([editorProjectStore.getProjectInstanceId(), snapshot?.revision, currentShot.id, selection.layer.id])
+    : '';
+  const runObjectMenuAction = (action: (liveLayer: Layer) => void): void => {
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find(candidate => candidate.id === currentShot?.id);
+    const liveLayer = liveShot?.layers.find(candidate => candidate.id === selection.layer?.id);
+    if (
+      editingSuspended ||
+      !liveSnapshot ||
+      !liveShot ||
+      !liveLayer ||
+      openedObjectMenuScope.current !== objectMenuScope ||
+      liveSnapshot !== snapshot ||
+      shotStore.getCurrentShotId() !== liveShot.id ||
+      selectionStore.getSelectedLayerId() !== liveLayer.id
+    ) return;
+    try {
+      action(liveLayer);
+      setObjectMenuError(null);
+    } catch (cause) {
+      setObjectMenuError({
+        scope: objectMenuScope,
+        message: cause instanceof Error ? cause.message : '对象操作失败。',
+      });
+    }
+  };
   const inspectorHeading = (
     <div className="right-inspector-heading">
       <h2 id="right-inspector-heading">
@@ -704,13 +736,15 @@ export function RightInspector({
           className="right-inspector-selection-summary"
           data-testid="right-inspector-selection-summary"
         >
-          {structuredSelection.target ? null : <div className="right-inspector-selection-thumbnail">
+          {structuredSelection.target && !embedded ? null : <div className="right-inspector-selection-thumbnail">
             {layerSummary.graphicSource ? (
               <GraphicFacePreview source={layerSummary.graphicSource} label={selection.layer.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               <img alt="" src={selectionThumbnail.dataUrl} />
             ) : ordinaryImage ? (
               <DecorativeIcon icon={ImageIcon} size={16} />
+            ) : graphicInstance ? (
+              <DecorativeIcon icon={Layers3} size={16} />
             ) : (
               <span aria-hidden="true">
                 {selectionThumbnail?.status === 'loading'
@@ -721,10 +755,48 @@ export function RightInspector({
               </span>
             )}
           </div>}
-          <div className="right-inspector-selection-copy">
+          <div className="right-inspector-selection-copy" title={selection.layer.name}>
             <strong>{selection.layer.name}</strong>
             <span>{selectionTypeLabel}</span>
           </div>
+          {embedded && !structuredSelection.scope && selection.state !== 'background' ? (
+            <div className="right-inspector-selection-menu">
+              <Menu.Root onOpenChange={open => { if (open) openedObjectMenuScope.current = objectMenuScope; }}>
+                <Menu.Trigger asChild>
+                  <IconButton
+                    aria-label="对象操作"
+                    title="对象操作"
+                    data-testid="right-inspector-object-menu-trigger"
+                    disabled={editingSuspended}
+                    icon={<DecorativeIcon icon={MoreHorizontal} size={14} />}
+                    type="button"
+                    variant="secondary"
+                  />
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content className="workbench-menu asset-object-menu" align="end" collisionPadding={8}>
+                    <Menu.Item
+                      disabled={editingSuspended}
+                      onSelect={() => runObjectMenuAction(liveLayer => layerStore.setLocked(liveLayer.id, !liveLayer.locked))}
+                    >
+                      {selection.layer.locked ? '解锁图层' : '锁定图层'}
+                    </Menu.Item>
+                    <Menu.Separator />
+                    <Menu.Item
+                      data-danger="true"
+                      disabled={editingSuspended || selection.layer.locked}
+                      onSelect={() => runObjectMenuAction(liveLayer => {
+                        layerStore.deleteLayer(liveLayer.id, timelineUiStore.getSnapshot().currentTimeMs);
+                        selectionStore.clear();
+                      })}
+                    >
+                      删除图层
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
+            </div>
+          ) : null}
         </div>
       ) : (
         <>
@@ -744,6 +816,9 @@ export function RightInspector({
         >
           {selection.message}
         </span>
+      ) : null}
+      {objectMenuError?.scope === objectMenuScope ? (
+        <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>
       ) : null}
       {legacyCharacterLayerSelected ? (
         <aside
@@ -900,8 +975,27 @@ export function RightInspector({
         </section>
       ) : (
         <>
-          <FlaGraphicInspectorPreview />
-          {inspectorSelection}
+          {embedded && structuredSelection.target ? (
+            <>
+              {inspectorSelection}
+              <details
+                className="right-inspector-section right-inspector-graphic-preview"
+                data-testid="right-inspector-graphic-preview-section"
+                open={Boolean(structuredSelection.scope) || graphicPreviewOpen}
+                onToggle={(event) => {
+                  if (!structuredSelection.scope) setGraphicPreviewOpen(event.currentTarget.open);
+                }}
+              >
+                <summary>元件预览</summary>
+                <FlaGraphicInspectorPreview />
+              </details>
+            </>
+          ) : (
+            <>
+              <FlaGraphicInspectorPreview />
+              {inspectorSelection}
+            </>
+          )}
         </>
       )}
       {!characterSelected && motionSection}
@@ -936,8 +1030,8 @@ export function RightInspector({
               effectsControl={compactTarget ? <>{effectsControl}{layerToolControls}</> : effectsControl}
               groups={dockedGroupTarget ? groupsByTarget[dockedGroupTarget] : undefined}
               separatePlayback={graphicInstance}
-              imagePropertyMenu={ordinaryImage}
-              imageKeyControl={ordinaryImage && snapshot && currentShot && selection.layer ? (
+              imagePropertyMenu={ordinaryImage || graphicInstance || dockedGroupTarget === 'character'}
+              imageKeyControl={(ordinaryImage || graphicInstance || dockedGroupTarget === 'character') && snapshot && currentShot && selection.layer ? (
                 <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
                   timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
               ) : null}

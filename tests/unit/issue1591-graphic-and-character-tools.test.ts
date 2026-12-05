@@ -225,7 +225,7 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
     });
 
     const service = new LayerService();
-    const placed = service.createFromAnimation(graphicFaceProject(false), IDS.shot, {
+    const placed = service.createFromAnimation(graphicFaceProject(true), IDS.shot, {
       animationId: FACE_GRAPHIC_ID,
       startTimeMs: 0,
       position: { x: 200, y: 100 },
@@ -312,6 +312,114 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         editorProjectStore.undo();
       });
       expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.some((e) => e.type === 'graphic-playback')).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('F024 (#1591): Graphic instance collapses docked preview by default (opens in internal scope), supports direct NumericField editing and real UI root-motion keyframes', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: vi.fn(), drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    Object.defineProperty(window, 'pandaStage', {
+      configurable: true,
+      value: {
+        assets: {
+          readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })),
+          readCanvasImage: vi.fn(async () => ({ ok: true, status: 'ready', bytes: new Uint8Array(1), mimeType: 'image/png' })),
+        },
+      },
+    });
+
+    const service = new LayerService();
+    const placed = service.createFromAnimation(graphicFaceProject(true), IDS.shot, {
+      animationId: FACE_GRAPHIC_ID,
+      startTimeMs: 0,
+      position: { x: 200, y: 100 },
+    });
+    editorProjectStore.open('D:/issue1591-f024-graphic', placed.project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(placed.layer.id);
+    timelineUiStore.seek(0, 3000);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const getGraphicLayer = () =>
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === placed.layer.id)!;
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement(GraphicFrameTargetProvider, {
+            children: createElement<RightInspectorProps>(RightInspector, {
+              embedded: true,
+              shellMode: 'landscape',
+              layerListDocked: true,
+            }),
+          }),
+        ),
+      );
+
+      // 1) Docked Graphic instance shows compact identity + object menu, and collapses preview by default
+      expect(host.querySelector('[data-testid="right-inspector-object-menu-trigger"]')).not.toBeNull();
+      const previewSection = () => host.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-graphic-preview-section"]')!;
+      expect(previewSection()).not.toBeNull();
+      expect(previewSection().open).toBe(false);
+
+      // 2) Direct NumericField edit works in 1 History + Undo
+      const xInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-x"]')!;
+      expect(xInput()).not.toBeNull();
+      await act(async () => {
+        xInput().focus();
+        xInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+      });
+      expect(getGraphicLayer().x).toBe(201);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      await act(async () => editorProjectStore.undo());
+      expect(getGraphicLayer().x).toBe(200);
+
+      // 3) Real UI keyframe menu adds root-motion keys on Graphic instance at 0ms & 1000ms -> evaluated at 500ms -> deletes key + Undo
+      const keySection = () => host.querySelector<HTMLElement>('[data-testid="inspector-image-keyframes"]')!;
+      const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
+      expect(trigger()).not.toBeNull();
+      await act(async () => {
+        trigger().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      });
+      const add0 = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (el) => el.textContent?.trim() === '添加变换关键帧',
+      );
+      expect(add0).toBeDefined();
+      await act(async () => add0!.click());
+      expect(keySection().textContent).toContain('当前有键');
+      expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
+
+      await act(async () => timelineUiStore.seek(1000, 3000));
+      await act(async () => {
+        trigger().dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+      });
+      const add1000 = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (el) => el.textContent?.trim() === '添加变换关键帧',
+      );
+      await act(async () => add1000!.click());
+
+      await act(async () => timelineUiStore.seek(500, 3000));
+      expect(keySection().dataset.keyState).toBe('evaluated');
+      expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
+
+      // 4) Entering Graphic internal scope via real structure tree node row automatically opens the preview section
+      const nodeRow = host.querySelector<HTMLElement>('[data-testid="fla-structure-inspector"] [role="treeitem"][aria-level="2"]')!;
+      expect(nodeRow).not.toBeNull();
+      await act(async () => nodeRow.click());
+      expect(previewSection().open).toBe(true);
     } finally {
       await act(async () => root.unmount());
       host.remove();

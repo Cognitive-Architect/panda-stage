@@ -2,11 +2,10 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LayerService, ProjectSchema } from '../../src/domain';
+import { LayerService, ProjectSchema, recognizePositionChain } from '../../src/domain';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { layerStore } from '../../src/renderer/stores/layerStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { NumericField } from '../../src/renderer/ui/NumericField';
@@ -24,6 +23,20 @@ afterEach(() => {
 function setNativeInput(input: HTMLInputElement, value: string): void {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
   input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+async function openDropdown(trigger: HTMLElement): Promise<void> {
+  await act(async () => {
+    trigger.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, isPrimary: true, pointerType: 'mouse' }));
+  });
+}
+
+async function clickMenuItem(label: string): Promise<void> {
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+    (el) => el.textContent?.trim() === label,
+  );
+  expect(item, `expected menuitem "${label}"`).toBeDefined();
+  await act(async () => item!.click());
 }
 
 describe('issue #1587 R04 & #1588 property precision, menus, and animation states', () => {
@@ -114,12 +127,196 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
     }
   });
 
-  it('R04 + #1588: ordinary image ArrowUp preserves full-precision scale with single History, distinguishes static/evaluated/key states, and supports non-zero time keyframe + property menu operations', async () => {
+  it('F019 + F023: silences normal/no-op compact transform status while preserving errors, and provides accessible lock/delete object menu with 1-History Undo', async () => {
+    vi.stubGlobal('pandaStage', {
+      assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
+    });
+    const project = buildProject();
+    editorProjectStore.open('D:/issue1587-f019-f023', project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerAsset);
+    timelineUiStore.seek(0, 3000);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const getLayer = (id: string) =>
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === id);
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement<RightInspectorProps>(RightInspector, {
+            embedded: true,
+            shellMode: 'landscape',
+            layerListDocked: true,
+          }),
+        ),
+      );
+
+      // Normal commit in compact mode stays quiet (no process chatter)
+      const xInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-x"]')!;
+      await act(async () => {
+        xInput().focus();
+        setNativeInput(xInput(), '512');
+        xInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      expect(getLayer(IDS.layerAsset)?.x).toBe(512);
+      expect(host.querySelector('[data-testid="layer-transform-status"]')?.textContent ?? '').toBe('');
+
+      // F023: Compact identity "更多" menu locks, disables delete when locked, unlocks, and deletes in 1 History + Undo
+      const objMenuTrigger = () => host.querySelector<HTMLButtonElement>('[data-testid="right-inspector-object-menu-trigger"]')!;
+      expect(objMenuTrigger()).not.toBeNull();
+      await openDropdown(objMenuTrigger());
+      await clickMenuItem('锁定图层');
+      expect(getLayer(IDS.layerAsset)?.locked).toBe(true);
+
+      await openDropdown(objMenuTrigger());
+      const disabledDelete = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+        (el) => el.textContent?.trim() === '删除图层',
+      );
+      expect(disabledDelete?.getAttribute('data-disabled')).not.toBeNull();
+      await clickMenuItem('解锁图层');
+      expect(getLayer(IDS.layerAsset)?.locked).toBe(false);
+
+      const undoBeforeDelete = editorProjectStore.history.getSnapshot().undoCount;
+      await openDropdown(objMenuTrigger());
+      await clickMenuItem('删除图层');
+      expect(getLayer(IDS.layerAsset)).toBeUndefined();
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforeDelete + 1);
+
+      await act(async () => {
+        editorProjectStore.undo();
+      });
+      expect(getLayer(IDS.layerAsset)).toBeDefined();
+
+      // Background layer does not expose delete object menu
+      await act(async () => selectionStore.selectBackground());
+      expect(host.querySelector('[data-testid="right-inspector-object-menu-trigger"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('F021 + F020: fresh no-depth ordinary image stays honest Base at 0:00 and creates/navigates/deletes real Position Chain keys via Inspector keyframe menu at non-zero frames', async () => {
     vi.stubGlobal('pandaStage', {
       assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
     });
     const base = buildProject();
-    // Set layerAsset scaleX/scaleY to high precision 1.00034 (100.034%)
+    const layerService = new LayerService();
+    const created = layerService.createFromAsset(base, IDS.shot, {
+      version: 2,
+      type: 'asset-image',
+      assetId: IDS.assetBg,
+      position: { x: 400, y: 300 },
+    });
+    const freshLayerId = created.layer.id;
+    expect(created.layer.depth).toBeUndefined();
+    expect(created.layer.parentLayerId).toBeUndefined();
+
+    editorProjectStore.open('D:/issue1588-f021-fresh', created.project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(freshLayerId);
+    timelineUiStore.seek(0, 3000);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const getFreshLayer = () =>
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === freshLayerId)!;
+    const keySection = () => host.querySelector<HTMLElement>('[data-testid="inspector-image-keyframes"]')!;
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement<RightInspectorProps>(RightInspector, {
+            embedded: true,
+            shellMode: 'landscape',
+            layerListDocked: true,
+          }),
+        ),
+      );
+
+      // F020: Static rows are clean — zero grey Circle clutter badges
+      expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(0);
+      expect(
+        [...host.querySelectorAll<HTMLElement>('.layer-transform-control-label')].map((el) => el.dataset.animationState),
+      ).toEqual(['static', 'static', 'static']);
+
+      // F021: At 0:00 with no keys, stays honest Base (no fake 0s key, no fake depth)
+      expect(keySection().textContent).toContain('0:00 基础姿态 · 非零帧可加键');
+      expect(host.querySelector('[data-testid="inspector-image-keyframe-menu-trigger"]')).toBeNull();
+      expect(getFreshLayer().depth).toBeUndefined();
+
+      // Seek to legal non-zero frame 500ms -> real clickable 关键帧 trigger appears -> add Position key!
+      await act(async () => timelineUiStore.seek(500, 3000));
+      const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
+      expect(trigger()).not.toBeNull();
+      expect(trigger().textContent).toContain('关键帧');
+      await openDropdown(trigger());
+      await clickMenuItem('添加位置关键帧');
+
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(getFreshLayer().depth).toBeUndefined();
+      const chain1 = recognizePositionChain({
+        shot: editorProjectStore.getSnapshot()!.project.shots[0]!,
+        layer: getFreshLayer(),
+      });
+      expect(chain1.status).not.toBe('playback-only');
+      if (chain1.status !== 'playback-only') {
+        expect(chain1.chain.points.filter((p) => p.kind === 'key').map((p) => p.timeMs)).toEqual([500]);
+      }
+      expect(keySection().textContent).toContain('当前有键');
+      expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
+
+      // Seek to 1000ms -> add second key via UI menu
+      await act(async () => timelineUiStore.seek(1000, 3000));
+      await openDropdown(trigger());
+      await clickMenuItem('添加位置关键帧');
+
+      // Seek to 750ms -> evaluated state (distinct from static and key!)
+      await act(async () => timelineUiStore.seek(750, 3000));
+      expect(keySection().textContent).toContain('当前无键');
+      expect(keySection().dataset.keyState).toBe('evaluated');
+      expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
+
+      // Jump to previous key (500ms) and delete it via UI menu -> Undo restores
+      await openDropdown(trigger());
+      await clickMenuItem('上一个关键帧');
+      expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(500);
+      expect(keySection().textContent).toContain('当前有键');
+
+      await openDropdown(trigger());
+      await clickMenuItem('删除当前关键帧');
+      const chainAfterDelete = recognizePositionChain({
+        shot: editorProjectStore.getSnapshot()!.project.shots[0]!,
+        layer: getFreshLayer(),
+      });
+      if (chainAfterDelete.status !== 'playback-only') {
+        expect(chainAfterDelete.chain.points.filter((p) => p.kind === 'key').map((p) => p.timeMs)).toEqual([1000]);
+      }
+
+      await act(async () => editorProjectStore.undo());
+      const chainAfterUndo = recognizePositionChain({
+        shot: editorProjectStore.getSnapshot()!.project.shots[0]!,
+        layer: getFreshLayer(),
+      });
+      if (chainAfterUndo.status !== 'playback-only') {
+        expect(chainAfterUndo.chain.points.filter((p) => p.kind === 'key').map((p) => p.timeMs)).toEqual([500, 1000]);
+      }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R04 + #1588: root-motion ordinary image preserves full-precision scale, creates real keys via UI menu, distinguishes static/evaluated/key states, and supports non-zero time property menu operations', async () => {
+    vi.stubGlobal('pandaStage', {
+      assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
+    });
+    const base = buildProject();
+    // Set layerAsset scaleX/scaleY to high precision 1.00034 (100.034%) with depth: 0 (root-motion eligible)
     const project = ProjectSchema.parse({
       ...base,
       shots: base.shots.map((shot) =>
@@ -181,30 +378,39 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       });
       expect(getLayer(IDS.layerAsset).scaleX).toBeCloseTo(1.00034, 5);
 
-      // 2) Static state -> add motion keys at t=0 and t=1000ms -> verify key vs evaluated states and blur safety
+      // 2) Static state (quiet labels, no grey Circle clutter) -> add real composite root motion keys via UI keyframe menu!
       const keySection = () => host.querySelector<HTMLElement>('[data-testid="inspector-image-keyframes"]')!;
+      const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
       expect(keySection().textContent).toContain('未设关键帧');
-      const statusBadges = () =>
-        [...host.querySelectorAll<HTMLElement>('.image-property-animation-status')].map((el) => el.dataset.animationState);
-      expect(statusBadges()).toEqual(['static', 'static', 'static']);
+      expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(0);
 
-      // Author real composite root motion keys at t=0 (x=420) and t=1000ms (x=620)
-      await act(async () => {
-        layerStore.applyMotionTransform(IDS.layerAsset, 0, true, { x: 420, y: 300 });
-        layerStore.applyMotionTransform(IDS.layerAsset, 1000, true, { x: 620, y: 300 });
-      });
-
-      // At t=0 (on key): position state is 'key'
+      // Add key at t=0 via real UI menu
+      await openDropdown(trigger());
+      await clickMenuItem('添加变换关键帧');
       expect(keySection().textContent).toContain('当前有键');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
+
+      // Seek to t=1000ms -> add key via real UI menu -> toggle real UI Auto-Key button -> edit X to 620 via NumericField
+      await act(async () => timelineUiStore.seek(1000, 3000));
+      await openDropdown(trigger());
+      await clickMenuItem('添加变换关键帧');
+      const autoKeyBtn = () => host.querySelector<HTMLButtonElement>('[data-testid="layer-motion-auto-key"]')!;
+      await act(async () => autoKeyBtn().click());
+      const xInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-x"]')!;
+      await act(async () => {
+        xInput().focus();
+        setNativeInput(xInput(), '620');
+        xInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      await act(async () => autoKeyBtn().click());
 
       // Seek to t=500ms (evaluated between 0 and 1000ms -> x=520): state is 'evaluated'
       await act(async () => {
         timelineUiStore.seek(500, 3000);
       });
       expect(keySection().textContent).toContain('当前无键');
+      expect(keySection().dataset.keyState).toBe('evaluated');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
-      const xInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-x"]')!;
       expect(Number(xInput().value)).toBeCloseTo(520, 1);
 
       // Focus + blur on evaluated field at t=500ms MUST NOT overwrite base pose (x=420) or bump revision

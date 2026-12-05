@@ -19,6 +19,7 @@ import {
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui/Button';
+import { NumericField } from '../../ui/NumericField';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterBoneControlProps {
@@ -465,10 +466,38 @@ function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBon
     }
   }
 
+  const committedSettings = selected ? draftFromBone(revision, selected) : undefined;
+  const fieldScope = JSON.stringify([
+    editorProjectStore.getProjectInstanceId(),
+    revision,
+    shot.id,
+    layer.id,
+    selected?.id ?? null,
+    timeMs,
+  ]);
   const field = (value: string, onChange: (next: string) => void, label: string, extra?: {
-    step?: number; disabled?: boolean;
-  }) => <label>{label}<input type="number" step={extra?.step ?? 1} disabled={!editable || extra?.disabled}
-    value={value} onChange={(event) => onChange(event.target.value)} /></label>;
+    scrubLabel?: string;
+    step?: number;
+    disabled?: boolean;
+    committedValue?: string;
+    optional?: boolean;
+    fallbackValue?: number;
+  }) => <div className="character-bone-field">
+    <span className="character-bone-field-label">{label}</span>
+    <NumericField
+      label={label}
+      scrubLabel={extra?.scrubLabel ?? label}
+      value={value}
+      committedValue={extra?.committedValue ?? value}
+      step={extra?.step ?? 1}
+      disabled={!editable || extra?.disabled}
+      scope={fieldScope}
+      fallbackValue={extra?.fallbackValue}
+      onTextChange={onChange}
+      onCommit={(next) => onChange(formatNumber(next))}
+      onEmptyCommit={extra?.optional ? () => onChange('') : undefined}
+    />
+  </div>;
 
   if (!tree.ok) {
     return <details className="animation-key-selection" data-testid="character-bone">
@@ -509,12 +538,36 @@ function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBon
             {part.displayName ?? part.partId}
           </option>)}
         </select></label>
-        {field(activeSettings.restX, (restX) => setSettings({ ...activeSettings, restX }), '静止位置 X')}
-        {field(activeSettings.restY, (restY) => setSettings({ ...activeSettings, restY }), '静止位置 Y')}
-        {field(activeSettings.rotation, (rotation) => setSettings({ ...activeSettings, rotation }), '静止角度 °')}
-        {field(activeSettings.length, (length) => setSettings({ ...activeSettings, length }), '骨骼长度')}
-        {field(activeSettings.minDeg, (minDeg) => setSettings({ ...activeSettings, minDeg }), '最小角 °')}
-        {field(activeSettings.maxDeg, (maxDeg) => setSettings({ ...activeSettings, maxDeg }), '最大角 °')}
+        {field(activeSettings.restX, (restX) => setSettings({ ...activeSettings, restX }), '静止位置 X', {
+          scrubLabel: 'X',
+          committedValue: committedSettings?.restX,
+        })}
+        {field(activeSettings.restY, (restY) => setSettings({ ...activeSettings, restY }), '静止位置 Y', {
+          scrubLabel: 'Y',
+          committedValue: committedSettings?.restY,
+        })}
+        {field(activeSettings.rotation, (rotation) => setSettings({ ...activeSettings, rotation }), '静止角度 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.rotation,
+        })}
+        {field(activeSettings.length, (length) => setSettings({ ...activeSettings, length }), '骨骼长度', {
+          scrubLabel: 'px',
+          committedValue: committedSettings?.length,
+          optional: true,
+          fallbackValue: 0,
+        })}
+        {field(activeSettings.minDeg, (minDeg) => setSettings({ ...activeSettings, minDeg }), '最小角 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.minDeg,
+          optional: true,
+          fallbackValue: -90,
+        })}
+        {field(activeSettings.maxDeg, (maxDeg) => setSettings({ ...activeSettings, maxDeg }), '最大角 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.maxDeg,
+          optional: true,
+          fallbackValue: 90,
+        })}
       </fieldset>
       <div className="animation-curve-fields">
         <Button disabled={!editable} onClick={saveSettings}>保存骨骼设置</Button>
@@ -526,10 +579,10 @@ function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBon
       <fieldset className="animation-curve-fields">
         <legend>姿态（当前帧）</legend>
         {activePose ? <>
-          {field(activePose.x, (x) => setPose({ ...activePose, x }), '位移 X')}
-          {field(activePose.y, (y) => setPose({ ...activePose, y }), '位移 Y')}
-          {field(activePose.rotation, (rotation) => setPose({ ...activePose, rotation }), '旋转 °')}
-          {field(activePose.scale, (scale) => setPose({ ...activePose, scale }), '缩放 %')}
+          {field(activePose.x, (x) => setPose({ ...activePose, x }), '位移 X', { scrubLabel: 'X' })}
+          {field(activePose.y, (y) => setPose({ ...activePose, y }), '位移 Y', { scrubLabel: 'Y' })}
+          {field(activePose.rotation, (rotation) => setPose({ ...activePose, rotation }), '旋转 °', { scrubLabel: '°' })}
+          {field(activePose.scale, (scale) => setPose({ ...activePose, scale }), '缩放 %', { scrubLabel: '%' })}
         </> : <p>请先将播放头移到镜头内的有效帧。</p>}
       </fieldset>
       <div className="animation-curve-fields">

@@ -18,7 +18,7 @@ import {
   type LayerTransformInput,
   type Point,
 } from '../../../domain';
-import { Check, Circle, Diamond, FlipHorizontal2, Pencil, Plus, RotateCcw } from 'lucide-react';
+import { Check, Diamond, FlipHorizontal2, Pencil, Plus, RotateCcw } from 'lucide-react';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import {
@@ -705,7 +705,7 @@ export function useLayerTransformController({
   };
 
   const commitPositionDraft = (
-    reason: 'blur' | 'submit',
+    _reason: 'blur' | 'submit',
     draftOverride = draft,
   ): CommitPositionDraftResult => {
     if (!positionAuthoringActive) return 'stale';
@@ -727,11 +727,11 @@ export function useLayerTransformController({
     const result = session.commit(point);
     if (result.status === 'committed') {
       positionSessionRef.current = result.session;
-      setStatus(reason === 'blur' ? '位置已更新。' : '位置已更新。');
+      setStatus(compact ? '' : '位置已更新。');
       return 'committed';
     }
     if (result.status === 'no-op') {
-      setStatus('位置未变化。');
+      setStatus(compact ? '' : '位置未变化。');
       return 'no-op';
     }
     setStatus(result.error.message);
@@ -934,7 +934,7 @@ export function useLayerTransformController({
       const result =
         revisionAfter === revisionBefore ? 'noop' : 'committed';
       setStatus(
-        isBackgroundLayer || reason === 'opacity'
+        isBackgroundLayer || reason === 'opacity' || compact
           ? ''
           : result === 'noop'
           ? '属性值未变化，未新增历史。'
@@ -1105,7 +1105,8 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
-    propertyAnimationStates: shot && layer?.source.kind === 'asset' && !isBackgroundLayer
+    propertyAnimationStates: shot && layer && !isBackgroundLayer &&
+      (layer.source.kind === 'asset' || layer.source.kind === 'animation' || layer.source.kind === 'character')
       ? imagePropertyAnimationStates(shot, layer, timelineUi.currentTimeMs, supportedLayerMotion,
           positionAuthoringActive ? positionAuthoringSnapshot ?? undefined : undefined)
       : undefined,
@@ -1194,19 +1195,21 @@ function LayerTransformPanelView({
   const propertyLabel = (label: string, property: ImageTransformProperty, disabled: boolean) => {
     const state = directNumericEditing ? controller.propertyAnimationStates?.[property] : undefined;
     if (!state) return <span className="layer-transform-control-label">{label}</span>;
+    if (state === 'static') {
+      return <span className="layer-transform-control-label" data-animation-state="static">{label}</span>;
+    }
     const target = disabled || controller.editingSuspended ? '只读'
       : property === 'position' && positionAuthoringActive ? '编辑位置关键帧'
       : supportedLayerMotion && layerMotionAutoKey ? '自动记录关键帧' : '修改基础值';
     const descriptions = {
-      static: supportedLayerMotion ? '画面值 · 无属性关键帧' : '基础值',
       evaluated: '动画求值',
       key: '当前有键',
       draft: '位置草稿',
     };
     const description = label + ' · ' + descriptions[state] + ' · ' + target;
-    const Icon = state === 'draft' ? Pencil : state === 'static' ? Circle : Diamond;
+    const Icon = state === 'draft' ? Pencil : Diamond;
     return (
-      <span className="layer-transform-control-label">
+      <span className="layer-transform-control-label" data-animation-state={state}>
         {label}
         <span className="image-property-animation-status" data-animation-state={state} role="img" aria-label={description} title={description}>
           <DecorativeIcon icon={Icon} size={12} fill={state === 'key' ? 'currentColor' : 'none'} />

@@ -4,10 +4,10 @@ import { Diamond } from 'lucide-react';
 import { LayerMotionService, layerCompositeKeyTimes, recognizePositionChain, type Layer, type Shot } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { positionStore } from '../../stores/positionStore';
-import { usePositionAuthoringSession } from '../../stores/positionAuthoringSessionStore';
+import { positionAuthoringSessionStore, usePositionAuthoringSession } from '../../stores/positionAuthoringSessionStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { IconButton } from '../../ui';
+import { Button } from '../../ui';
 import { addLayerMotionKey } from '../timeline/addLayerMotionKey';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 import { isLayerMotionTransformEditableAtTime, isSupportedLayerMotionLayer } from './layerTransformTemporalGuard';
@@ -30,6 +30,7 @@ export function ImageTransformKeyControl({
   const hasDraft = positionDraft?.layerId === layer.id && positionDraft.shotId === shot.id;
   const rootMotion = isSupportedLayerMotionLayer(snapshot.project, shot, layer);
   const position = rootMotion ? null : recognizePositionChain({ shot, layer });
+  const positionEntry = rootMotion ? null : positionAuthoringSessionStore.getEntryState();
   const readOnly = position?.status === 'playback-only';
   const times = rootMotion ? layerCompositeKeyTimes(layer)
     : position && position.status !== 'playback-only'
@@ -38,15 +39,28 @@ export function ImageTransformKeyControl({
   const atKey = times.includes(timeMs);
   const previous = times.filter(time => time < timeMs).at(-1);
   const next = times.find(time => time > timeMs);
-  const canAdd = rootMotion && !suspended && !atKey &&
+  const canAddRootKey = rootMotion && !suspended && !atKey &&
     isLayerMotionTransformEditableAtTime(snapshot.project, shot.id, layer.id, timeMs);
+  const canAddPositionKey = !rootMotion && !suspended && !layer.locked && !readOnly && !hasDraft &&
+    !atKey && Boolean(positionEntry?.canHold);
+  const canStartPositionAuthoring = !rootMotion && !suspended && !layer.locked && !readOnly && !hasDraft &&
+    Boolean(positionEntry?.canBegin);
   const canDelete = atKey && !suspended && !layer.locked && !readOnly && !hasDraft;
+  const hasMenuActions = canAddRootKey || canAddPositionKey || canStartPositionAuthoring || canDelete ||
+    previous !== undefined || next !== undefined;
   const label = rootMotion ? '变换关键帧' : '位置关键帧';
-  const status = readOnly ? '旧动画 · 只读' : hasDraft ? '位置草稿'
-    : atKey ? '当前有键' : times.length ? '当前无键' : '未设关键帧';
+  const status = readOnly ? '旧动画 · 只读'
+    : hasDraft ? '位置草稿'
+    : atKey ? '当前有键'
+    : !rootMotion && timeMs === 0
+      ? (times.length > 0 ? '0:00 基础姿态' : '0:00 基础姿态 · 非零帧可加键')
+    : times.length > 0 ? '当前无键'
+    : '未设关键帧';
+  const keyState = hasDraft ? 'draft' : atKey ? 'key' : times.length > 0 ? 'evaluated' : 'static';
   const scope = JSON.stringify([instance, snapshot.revision, shot.id, layer.id, timeMs, positionDraft?.sessionId]);
   const openedScope = useRef<string | null>(null);
   const [failure, setFailure] = useState<{ scope: string; message: string } | null>(null);
+
   const run = (action: () => void) => {
     if (openedScope.current !== scope || suspended ||
       editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getSnapshot() !== snapshot ||
@@ -59,6 +73,7 @@ export function ImageTransformKeyControl({
       setFailure({ scope, message: error instanceof Error ? error.message : '无法修改关键帧。' });
     }
   };
+
   const seek = (target: number | undefined) => {
     if (target === undefined) return;
     run(() => {
@@ -66,6 +81,41 @@ export function ImageTransformKeyControl({
       timelineUiStore.seek(target, shot.durationMs);
     });
   };
+
+  const addPositionKey = () => {
+    if (!canAddPositionKey) return;
+    run(() => {
+      const liveEntry = positionAuthoringSessionStore.getEntryState();
+      if (!liveEntry.canHold) {
+        throw new Error(liveEntry.reason?.message ?? '当前帧不可添加位置关键帧。');
+      }
+      if (liveEntry.requiresTimeSync && liveEntry.shotDurationMs !== null) {
+        timelineUiStore.syncToLegalFrame(liveEntry.shotDurationMs);
+      }
+      const result = positionAuthoringSessionStore.createHold();
+      if (result.status !== 'committed') {
+        throw new Error(result.error.message);
+      }
+    });
+  };
+
+  const beginPositionAuthoring = () => {
+    if (!canStartPositionAuthoring) return;
+    run(() => {
+      const liveEntry = positionAuthoringSessionStore.getEntryState();
+      if (!liveEntry.canBegin) {
+        throw new Error(liveEntry.reason?.message ?? '当前帧不可调整位置。');
+      }
+      if (liveEntry.requiresTimeSync && liveEntry.shotDurationMs !== null) {
+        timelineUiStore.syncToLegalFrame(liveEntry.shotDurationMs);
+      }
+      const result = positionAuthoringSessionStore.begin();
+      if (!result.ok) {
+        throw new Error(result.error.message);
+      }
+    });
+  };
+
   const remove = () => {
     if (!canDelete) return;
     run(() => {
@@ -82,20 +132,32 @@ export function ImageTransformKeyControl({
   };
 
   return (
-    <div className="layer-transform-action-row" data-testid="inspector-image-keyframes">
-      <span>{label} · {status}</span>
-      {(canAdd || canDelete || times.length > 0) && <Menu.Root onOpenChange={open => {
+    <div className="layer-transform-action-row inspector-keyframe-row" data-testid="inspector-image-keyframes" data-key-state={keyState}>
+      <span className="inspector-keyframe-summary">{label} · {status}</span>
+      {hasMenuActions && <Menu.Root onOpenChange={open => {
         if (open) openedScope.current = scope;
       }}>
         <Menu.Trigger asChild>
-          <IconButton aria-label={label + '操作'} icon={<Diamond aria-hidden="true" size={14} fill={atKey ? 'currentColor' : 'none'} />}
-            disabled={suspended} type="button" variant="secondary" />
+          <Button
+            className="inspector-keyframe-trigger"
+            data-testid="inspector-image-keyframe-menu-trigger"
+            data-key-state={keyState}
+            aria-label={label + '操作'}
+            disabled={suspended}
+            type="button"
+            variant="secondary"
+          >
+            <Diamond aria-hidden="true" size={13} fill={atKey ? 'currentColor' : 'none'} />
+            <span>关键帧</span>
+          </Button>
         </Menu.Trigger>
         <Menu.Portal>
           <Menu.Content className="workbench-menu" align="end" collisionPadding={8}>
             {previous !== undefined && <Menu.Item onSelect={() => seek(previous)}>上一个关键帧</Menu.Item>}
             {next !== undefined && <Menu.Item onSelect={() => seek(next)}>下一个关键帧</Menu.Item>}
-            {canAdd && <Menu.Item onSelect={() => run(() => addLayerMotionKey(snapshot, shot, layer))}>添加变换关键帧</Menu.Item>}
+            {canAddRootKey && <Menu.Item onSelect={() => run(() => addLayerMotionKey(snapshot, shot, layer))}>添加变换关键帧</Menu.Item>}
+            {canAddPositionKey && <Menu.Item onSelect={addPositionKey}>添加位置关键帧</Menu.Item>}
+            {canStartPositionAuthoring && <Menu.Item onSelect={beginPositionAuthoring}>调整当前帧位置</Menu.Item>}
             {canDelete && <Menu.Item onSelect={remove}>删除当前关键帧</Menu.Item>}
           </Menu.Content>
         </Menu.Portal>
