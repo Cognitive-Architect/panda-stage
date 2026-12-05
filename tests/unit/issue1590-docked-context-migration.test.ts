@@ -2,7 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { addShotCameraOverride, setShotCameraMode } from '../../src/domain';
+import { addShotCameraOverride, CharacterBoneService, setShotCameraMode, type AdaptivePartsCharacter } from '../../src/domain';
 import { ShotCameraControls } from '../../src/renderer/features/canvas/ShotCameraControls';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
@@ -255,6 +255,193 @@ describe('issue #1590 docked character, part, bone, and background context isola
       expect(host.querySelector<HTMLInputElement>('input[aria-label="开始 ms"]')!.disabled).toBe(true);
       expect(host.querySelector<HTMLInputElement>('input[aria-label="结束 ms"]')!.disabled).toBe(true);
       expect(host.querySelector<HTMLInputElement>('input[aria-label="中心 X"]')!.disabled).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R07 + R08 (#1604): preserves existing bone constraints on invalid non-empty input, allows explicit empty clear, and restores formal current-frame bone pose on Escape', async () => {
+    vi.stubGlobal('pandaStage', {
+      assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
+    });
+    const fixture = buildLegPairFixture();
+    const boneService = new CharacterBoneService();
+    const configured = boneService.updateBone(fixture.project, fixture.characterId, LEG_PAIR_BONE_IDS.leftFoot, {
+      length: 80,
+      minDeg: -45,
+      maxDeg: 45,
+    });
+    editorProjectStore.open('D:/issue1604-r07-r08', configured);
+    shotStore.select(fixture.shotId);
+    timelineUiStore.seek(0, configured.shots[0]!.durationMs);
+    selectionStore.select(fixture.layerId);
+    selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const setInput = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const getLeftFootBone = () => {
+      const char = editorProjectStore.getSnapshot()!.project.characters.find(
+        (c): c is AdaptivePartsCharacter => c.id === fixture.characterId && c.mode === 'adaptive-parts',
+      )!;
+      return char.bones!.find((b) => b.id === LEG_PAIR_BONE_IDS.leftFoot)!;
+    };
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement<RightInspectorProps>(RightInspector, {
+            embedded: true,
+            shellMode: 'landscape',
+            layerListDocked: true,
+          }),
+        ),
+      );
+      const boneDetails = host.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
+      await act(async () => {
+        boneDetails.open = true;
+        boneDetails.dispatchEvent(new Event('toggle'));
+      });
+      const minDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最小角 °"]')!;
+      const maxDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最大角 °"]')!;
+      const lengthInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="骨骼长度"]')!;
+      const saveBtn = () => [...boneDetails.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '保存骨骼设置')!;
+
+      expect(minDegInput().value).toBe('-45');
+      expect(maxDegInput().value).toBe('45');
+      expect(lengthInput().value).toBe('80');
+
+      // R07-1: Non-empty invalid text on optional minDeg MUST NOT clear -45 or create History
+      const rev0 = editorProjectStore.getSnapshot()!.revision;
+      await act(async () => setInput(minDegInput(), 'abc'));
+      await act(async () => saveBtn().click());
+      expect(getLeftFootBone().minDeg).toBe(-45);
+      expect(getLeftFootBone().maxDeg).toBe(45);
+      expect(getLeftFootBone().length).toBe(80);
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(rev0);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(boneDetails.querySelector('[role="alert"]')?.textContent).toContain('最小角');
+
+      // R07-2: Non-empty invalid text on length ("Infinity") MUST NOT clear 80 or create History
+      await act(async () => {
+        setInput(minDegInput(), '-45');
+        setInput(lengthInput(), 'Infinity');
+      });
+      await act(async () => saveBtn().click());
+      expect(getLeftFootBone().length).toBe(80);
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(rev0);
+      expect(boneDetails.querySelector('[role="alert"]')?.textContent).toContain('骨骼长度');
+
+      // R07-3: Domain rejection (minDeg > maxDeg) still blocks save with alert and 0 History
+      await act(async () => {
+        setInput(lengthInput(), '80');
+        setInput(minDegInput(), '60');
+        setInput(maxDegInput(), '30');
+      });
+      await act(async () => saveBtn().click());
+      expect(getLeftFootBone().minDeg).toBe(-45);
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(rev0);
+      expect(boneDetails.querySelector('[role="alert"]')?.textContent).toBeTruthy();
+
+      // R07-4: Intentional empty string clears minDeg cleanly in 1 History + Undo restores -45
+      await act(async () => {
+        setInput(minDegInput(), '');
+        setInput(maxDegInput(), '45');
+      });
+      await act(async () => saveBtn().click());
+      expect(getLeftFootBone().minDeg).toBeUndefined();
+      expect(getLeftFootBone().maxDeg).toBe(45);
+      expect(getLeftFootBone().length).toBe(80);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      await act(async () => editorProjectStore.undo());
+      expect(getLeftFootBone().minDeg).toBe(-45);
+
+      // R08: Current-frame bone pose Escape restores formal pose without mutating Project or discarding other valid pose drafts
+      const revBeforePose = editorProjectStore.getSnapshot()!.revision;
+      const undoBeforePose = editorProjectStore.history.getSnapshot().undoCount;
+      const poseX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="位移 X"]')!;
+      const poseY = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="位移 Y"]')!;
+      expect(poseX().value).toBe('0');
+      expect(poseY().value).toBe('0');
+
+      await act(async () => {
+        setInput(poseX(), '25');
+        setInput(poseY(), '88');
+      });
+      expect(poseX().value).toBe('25');
+      expect(poseY().value).toBe('88');
+
+      await act(async () => {
+        poseY().focus();
+        poseY().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      // Y restored to formal 0, X keeps valid draft 25, 0 Project mutations
+      expect(poseY().value).toBe('0');
+      expect(poseX().value).toBe('25');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforePose);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePose);
+
+      // Explicit "记录姿态" commits X=25 in 1 History, Undo restores 0
+      const recordBtn = [...boneDetails.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '记录姿态')!;
+      await act(async () => recordBtn.click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePose + 1);
+      await act(async () => editorProjectStore.undo());
+      expect(poseX().value).toBe('0');
+
+      // F024-A: Character Part direct NumericField editing (Tab/blur commit once, Enter+blur no duplicate, Escape cancels, no Apply button)
+      await act(async () => selectionStore.selectCharacterPart(fixture.partIds[2]!));
+      const partPanel = () => host.querySelector<HTMLElement>('[data-testid="character-part-transform-panel"]')!;
+      expect(partPanel()).not.toBeNull();
+      expect([...partPanel().querySelectorAll('button')].some((b) => b.textContent?.includes('应用变换'))).toBe(false);
+
+      const partX = () => partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!;
+      const partY = () => partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 Y"]')!;
+      const undoBeforePart = editorProjectStore.history.getSnapshot().undoCount;
+
+      // Tab / focus move from X to Y commits X immediately (without leaving the whole form!)
+      await act(async () => {
+        partX().focus();
+        setInput(partX(), '18');
+      });
+      await act(async () => {
+        partY().focus();
+      });
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePart + 1);
+      expect(partX().value).toBe('18');
+
+      // Enter then blur on Y commits once (no duplicate History)
+      await act(async () => {
+        partY().focus();
+        setInput(partY(), '32');
+      });
+      await act(async () => {
+        partY().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      await act(async () => partY().blur());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePart + 2);
+      expect(partY().value).toBe('32');
+
+      // Escape cancels typed draft with 0 History and restores committed value
+      await act(async () => {
+        partX().focus();
+        setInput(partX(), '999');
+      });
+      await act(async () => {
+        partX().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(partX().value).toBe('18');
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePart + 2);
+
+      // Undo restores previous X/Y cleanly
+      await act(async () => editorProjectStore.undo());
+      expect(partY().value).toBe('0');
+      await act(async () => editorProjectStore.undo());
+      expect(partX().value).toBe('0');
     } finally {
       await act(async () => root.unmount());
       host.remove();

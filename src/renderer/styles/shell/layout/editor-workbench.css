@@ -1107,6 +1107,20 @@
   object-fit: contain;
 }
 
+.workbench-properties .right-inspector-graphic-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.workbench-properties .right-inspector-graphic-body > * {
+  min-width: 0;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-editing-scope='internal'] > .right-inspector-graphic-structure {
+  order: -1;
+}
+
 .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-compact-sections {
   container-type: inline-size;
   display: grid;

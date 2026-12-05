@@ -369,11 +369,19 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         ),
       );
 
-      // 1) Docked Graphic instance shows compact identity + object menu, and collapses preview by default
+      // 1) Docked Graphic instance shows compact identity + object menu, collapses BOTH preview AND structure tree by default,
+      // and places common Transform/Frame properties BEFORE structure tree in DOM order (F024-B)
       expect(host.querySelector('[data-testid="right-inspector-object-menu-trigger"]')).not.toBeNull();
       const previewSection = () => host.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-graphic-preview-section"]')!;
+      const structureSection = () => host.querySelector<HTMLDetailsElement>('[data-testid="fla-structure-inspector"]')!;
+      const graphicBody = () => host.querySelector<HTMLElement>('[data-testid="right-inspector-graphic-body"]')!;
       expect(previewSection()).not.toBeNull();
       expect(previewSection().open).toBe(false);
+      expect(structureSection()).not.toBeNull();
+      expect(structureSection().open).toBe(false);
+      expect(graphicBody().getAttribute('data-graphic-editing-scope')).toBe('instance');
+      const transformSection = host.querySelector<HTMLElement>('[data-testid="right-inspector-transform-section"]')!;
+      expect(Boolean(transformSection.compareDocumentPosition(structureSection()) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
       // 2) Direct NumericField edit works in 1 History + Undo
       const xInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-x"]')!;
@@ -415,11 +423,31 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       expect(keySection().dataset.keyState).toBe('evaluated');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
 
-      // 4) Entering Graphic internal scope via real structure tree node row automatically opens the preview section
+      // 4) Expanding structure tree on demand & clicking a child node enters internal scope:
+      // both preview & structure auto-open, scope flips to 'internal', DOM instance stays mounted (no draft loss),
+      // and Back returns cleanly without mutating Project
+      const revBeforeScope = editorProjectStore.getSnapshot()!.revision;
+      const structureElBeforeScope = structureSection();
+      await act(async () => {
+        structureSection().open = true;
+        structureSection().dispatchEvent(new Event('toggle'));
+      });
+      expect(structureSection().open).toBe(true);
       const nodeRow = host.querySelector<HTMLElement>('[data-testid="fla-structure-inspector"] [role="treeitem"][aria-level="2"]')!;
       expect(nodeRow).not.toBeNull();
       await act(async () => nodeRow.click());
+      expect(graphicBody().getAttribute('data-graphic-editing-scope')).toBe('internal');
+      expect(structureSection()).toBe(structureElBeforeScope);
       expect(previewSection().open).toBe(true);
+      expect(structureSection().open).toBe(true);
+      expect(host.querySelector('[data-testid="graphic-structure-context"]')).not.toBeNull();
+
+      const backToInstanceBtn = host.querySelector<HTMLButtonElement>('[data-testid="graphic-structure-context"] button')!;
+      await act(async () => backToInstanceBtn.click());
+      expect(graphicBody().getAttribute('data-graphic-editing-scope')).toBe('instance');
+      expect(structureSection()).toBe(structureElBeforeScope);
+      expect(host.querySelector('[data-testid="graphic-structure-context"]')).toBeNull();
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeScope);
     } finally {
       await act(async () => root.unmount());
       host.remove();

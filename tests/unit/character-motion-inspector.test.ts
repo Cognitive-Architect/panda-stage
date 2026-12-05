@@ -291,8 +291,9 @@ it('cancels stale Inspector drafts on seek and keeps validation failures out of 
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(element.querySelector<HTMLInputElement>('[aria-label="旋转 °"]')!.value).toBe('0');
     input = element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
-    await act(async () => { input.focus(); props(input).onChange!({ target: { value: '0' } }); element.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
-    expect(element.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => { input.focus(); props(input).onChange!({ target: { value: '0' } }); });
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    expect(element.querySelector('.ui-numeric-field-error')?.textContent).toBeTruthy();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
@@ -332,7 +333,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip).toEqual(clip);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
-it.each([true, false])('commits numeric steps, Apply and Reset once through the same facade (autoKey=%s)', async autoKey => {
+it.each([true, false])('commits numeric steps, direct Enter/blur and Reset once through the same facade without redundant Apply button (autoKey=%s)', async autoKey => {
   const { data, element, root } = await mount('graphic', autoKey);
   const panel = () => element.querySelector('[data-testid="character-part-transform-panel"]')!;
   const button = (label: string) => [...panel().querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label || b.getAttribute('aria-label') === label)!;
@@ -341,6 +342,7 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     expect(element.querySelectorAll('.character-motion-controls')).toHaveLength(1);
     expect(element.querySelector('.character-motion-controls')!.closest('[data-testid="character-motion-inspector-section"]')).not.toBeNull();
     expect(element.querySelectorAll('summary').item(0).textContent).toBe('变换');
+    expect(button('应用变换')).toBeUndefined();
     const x = input('位置 X');
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '12' } }); });
     const step = async (field: HTMLInputElement, key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
@@ -356,7 +358,9 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     expect(input('缩放 %').value).toBe('100');
     const y = input('位置 Y');
     await act(async () => { y.focus(); props(y).onChange!({ target: { value: '24' } }); });
-    await act(async () => { button('应用变换').click(); y.blur(); });
+    // Enter commits once; subsequent blur must NOT create a duplicate History entry.
+    await act(async () => y.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    await act(async () => y.blur());
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
     const committed = editorProjectStore.getSnapshot()!.project;
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '80' } }); });
@@ -370,7 +374,7 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     await act(async () => editorProjectStore.redo());
     expect(editorProjectStore.getSnapshot()!.project).toEqual(reset);
     expect(panel().querySelectorAll('input')).toHaveLength(4);
-    expect(panel().textContent).not.toMatch(/水平翻转|不透明度|离开输入框|位置为相对/);
+    expect(panel().textContent).not.toMatch(/水平翻转|不透明度|离开输入框|位置为相对|应用变换/);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
 it('submits a field on blur and clamps numeric scale steps without duplicate or out-of-range commands', async () => {
@@ -378,7 +382,8 @@ it('submits a field on blur and clamps numeric scale steps without duplicate or 
   const scale = () => element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
   const change = async (value: string) => {
     const field = scale();
-    await act(async () => { field.focus(); props(field).onChange!({ target: { value } }); field.blur(); });
+    await act(async () => { field.focus(); props(field).onChange!({ target: { value } }); });
+    await act(async () => field.blur());
   };
   try {
     await change('5');

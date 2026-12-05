@@ -1,7 +1,7 @@
 import { NumericField } from '../../ui/NumericField';
 import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
 import { useEffect, useLayoutEffect, useContext, useRef, useState } from 'react';
-import { Check, RotateCcw } from 'lucide-react';
+import { RotateCcw } from 'lucide-react';
 import {
   CHARACTER_NODE_MOTION_CAPABILITIES,
   CHARACTER_PART_MAX_SCALE,
@@ -22,7 +22,8 @@ import {
 } from '../canvas/characterMotionGesture';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
-type Draft = { x: string; y: string; scale: string; rotation: string };
+type FieldKey = 'x' | 'y' | 'scale' | 'rotation';
+type Draft = Record<FieldKey, string>;
 
 function draftFromValues(values: CharacterMotionValues): Draft {
   return {
@@ -86,17 +87,11 @@ export function CharacterPartTransformPanel({
   };
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const [context, setContext] = useState(readContext);
-  const draftForContext = (current: typeof context): Draft =>
-    draftFromValues(current.values ?? NEUTRAL_CHARACTER_MOTION);
-  const committed = draftForContext(context);
-  const [draft, setDraft] = useState(committed);
-  const draftRef = useRef(draft);
+  const committed = draftFromValues(context.values ?? NEUTRAL_CHARACTER_MOTION);
   const gesture = useRef<CharacterMotionGesture | null>(null);
-  const fields = useRef(new Set<keyof Draft>());
   const seenRevision = useRef(revision);
   const [error, setError] = useState(context.error);
   const disabled = locked || suspended || !isValidFrameTime(input.timeMs) || !context.values;
-  const setDraftValue = (next: Draft) => { draftRef.current = next; setDraft(next); };
   useEffect(() => {
     if (!suspended) return;
     setCanvasPreview?.(null);
@@ -106,38 +101,56 @@ export function CharacterPartTransformPanel({
     if (seenRevision.current === revision) return;
     seenRevision.current = revision;
     const next = readContext();
-    gesture.current = null; fields.current.clear();
-    setContext(next); setDraftValue(draftForContext(next)); setError(next.error);
+    gesture.current = null;
+    setContext(next);
+    setError(next.error);
   }, [revision]);
 
-  const commit = (override: Partial<Draft> = {}, reset = false) => {
+  const commitField = (key: FieldKey, value: number) => {
     if (disabled || !isCurrent() || editorProjectStore.getProjectInstanceId() !== instance ||
       editorProjectStore.getSnapshot()?.revision !== revision) return;
-    const edited = new Set<keyof Draft>([...fields.current, ...Object.keys(override) as (keyof Draft)[]]);
-    if (!edited.size && !reset) return;
+    if (!Number.isFinite(value)) {
+      setError('请输入有效的变换数值。');
+      return;
+    }
     try {
       const session = gesture.current ?? new CharacterMotionGesture(editorProjectStore, input, isCurrent);
       gesture.current = null;
-      const targetValues = session.resetValues;
-      const current = reset ? draftFromValues(targetValues) : { ...draftRef.current, ...override };
-      if (Object.values(current).some(v => !v.trim() || !Number.isFinite(Number(v)))) throw new Error('请输入有效的变换数值。');
       const minPercent = session.minScale * 100;
       const maxPercent = session.maxScale * 100;
-      if (edited.has('scale') && (Number(current.scale) < minPercent - 1e-6 || Number(current.scale) > maxPercent + 1e-6)) {
+      if (key === 'scale' && (value < minPercent - 1e-6 || value > maxPercent + 1e-6)) {
         throw new Error(`缩放范围为 ${formatScalePercent(session.minScale)}%～${formatScalePercent(session.maxScale)}%。`);
       }
-      const ratio = Number(current.scale) / 100 / session.values['transform.scaleX'];
-      session.commit(reset ? targetValues : {
-        ...(edited.has('x') ? { 'transform.offsetX': Number(current.x) } : {}),
-        ...(edited.has('y') ? { 'transform.offsetY': Number(current.y) } : {}),
-        ...(edited.has('rotation') ? { 'transform.rotationDeg': Number(current.rotation) } : {}),
-        ...(edited.has('scale') ? { 'transform.scaleX': Number(current.scale) / 100, 'transform.scaleY': session.values['transform.scaleY'] * ratio } : {}),
-      });
-      fields.current.clear(); setDraftValue(current); setError('');
-    } catch (error) { setError(error instanceof Error ? error.message : '部件编辑失败。'); }
+      const changes = key === 'scale'
+        ? {
+            'transform.scaleX': value / 100,
+            'transform.scaleY': session.values['transform.scaleY'] * (value / 100 / session.values['transform.scaleX']),
+          }
+        : {
+            [key === 'x' ? 'transform.offsetX' : key === 'y' ? 'transform.offsetY' : 'transform.rotationDeg']: value,
+          };
+      session.commit(changes);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '部件编辑失败。');
+    }
   };
+
+  const commitReset = () => {
+    if (disabled || !isCurrent() || editorProjectStore.getProjectInstanceId() !== instance ||
+      editorProjectStore.getSnapshot()?.revision !== revision) return;
+    try {
+      const session = gesture.current ?? new CharacterMotionGesture(editorProjectStore, input, isCurrent);
+      gesture.current = null;
+      session.commit(session.resetValues);
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '部件编辑失败。');
+    }
+  };
+
   const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey, suspended]);
-  const preview = (key: keyof Draft, value: number) => {
+  const preview = (key: FieldKey, value: number) => {
     try {
       const session = gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);
       const ratio = value / 100 / session.values['transform.scaleX'];
@@ -151,8 +164,9 @@ export function CharacterPartTransformPanel({
   const cancel = () => {
     setCanvasPreview?.(null);
     gesture.current = null;
+    setError('');
   };
-  const scrubStartFor = (key: keyof Draft): number | undefined => {
+  const scrubStartFor = (key: FieldKey): number | undefined => {
     if (!context.values) return undefined;
     switch (key) {
       case 'x': return context.values['transform.offsetX'];
@@ -161,25 +175,26 @@ export function CharacterPartTransformPanel({
       case 'rotation': return context.values['transform.rotationDeg'];
     }
   };
-  const field = (key: keyof Draft, label: string, unit: string, fieldDisabled = false) => (
-    <NumericField label={label} scrubLabel={unit} disabled={disabled || fieldDisabled} value={draft[key]} scope={scope}
-      step={1} min={key === 'scale' ? context.minScale * 100 : undefined}
-      max={key === 'scale' ? context.maxScale * 100 : undefined}
+  const field = (key: FieldKey, label: string, unit: string, fieldDisabled = false) => (
+    <NumericField
+      label={label}
+      scrubLabel={unit}
+      disabled={disabled || fieldDisabled}
+      value={committed[key]}
       committedValue={committed[key]}
       scrubStartValue={scrubStartFor(key)}
-      onTextChange={text => {
-        if (text === committed[key]) fields.current.delete(key);
-        else fields.current.add(key);
-        setDraftValue({ ...draftRef.current, [key]: text });
-      }}
-      onPreview={value => preview(key, value)} onCancel={cancel}
-      onCommit={value => { setCanvasPreview?.(null); commit({ [key]: String(value) }); }} />
+      scope={scope}
+      step={1}
+      min={key === 'scale' ? context.minScale * 100 : undefined}
+      max={key === 'scale' ? context.maxScale * 100 : undefined}
+      onPreview={value => preview(key, value)}
+      onCancel={cancel}
+      onCommit={value => { setCanvasPreview?.(null); commitField(key, value); }}
+    />
   );
   const actionPointerDown = (event: React.PointerEvent) => event.preventDefault();
   return <section className="layer-transform-panel character-part-transform" data-compact="true" data-testid="character-part-transform-panel" data-part-id={targetId}>
-    <form onSubmit={event => { event.preventDefault(); commit(); }} onBlur={event => {
-      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) commit();
-    }}>
+    <form onSubmit={event => event.preventDefault()}>
       <div className="layer-transform-control-row layer-transform-position-row">
         <span className="layer-transform-control-label">位置</span>
         {field('x', '位置 X', 'X', !capabilities.position)}{field('y', '位置 Y', 'Y', !capabilities.position)}
@@ -192,12 +207,9 @@ export function CharacterPartTransformPanel({
           <span className="layer-transform-control-label">{label}</span>
           {field(key, fieldLabel, unit, rowDisabled)}
         </div>)}
-      <div className="layer-transform-action-row" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', borderTop: 0, paddingTop: 0 }}>
-        <Button type="button" data-character-motion-action variant="secondary" disabled={disabled} onPointerDown={actionPointerDown} onClick={() => commit({}, true)}>
+      <div className="layer-transform-action-row" style={{ borderTop: 0, paddingTop: 0 }}>
+        <Button type="button" data-character-motion-action variant="secondary" disabled={disabled} onPointerDown={actionPointerDown} onClick={commitReset}>
           <span className="ui-icon-label"><DecorativeIcon icon={RotateCcw} size={16} /><span>重置变换</span></span>
-        </Button>
-        <Button type="submit" data-character-motion-action variant="primary" disabled={disabled} onPointerDown={actionPointerDown}>
-          <span className="ui-icon-label"><DecorativeIcon icon={Check} size={16} /><span>应用变换</span></span>
         </Button>
       </div>
     </form>

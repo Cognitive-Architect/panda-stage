@@ -138,7 +138,16 @@ function layerIndexOfNodePath(
   return null;
 }
 
-export function FlaGraphicStructureTree(): React.JSX.Element | null {
+export function FlaGraphicStructureTree({
+  defaultOpen = true,
+  forceOpen = false,
+  onOpenChange,
+}: {
+  defaultOpen?: boolean;
+  forceOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+} = {}): React.JSX.Element | null {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const { snapshot, target, scope, path, regionRef } = useStructuredGraphicSelection();
   const frameShapeOverrides = useMemo(
     () =>
@@ -978,7 +987,18 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     }
   };
 
-  return <details className="right-inspector-section fla-structure-section" open data-testid="fla-structure-inspector">
+  const sectionOpen = forceOpen || (onOpenChange ? defaultOpen : uncontrolledOpen);
+  return <details
+    className="right-inspector-section fla-structure-section"
+    open={sectionOpen}
+    onToggle={(event) => {
+      const next = event.currentTarget.open;
+      if (forceOpen) return;
+      if (onOpenChange) onOpenChange(next);
+      else setUncontrolledOpen(next);
+    }}
+    data-testid="fla-structure-inspector"
+  >
     <summary>结构</summary>
     {scope && <div className="fla-subtree-action-row" data-testid="graphic-structure-context">
       <IconButton aria-label={scope.path.length ? '返回上一级元件结构' : '返回元件实例属性'}
