@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -19,9 +19,12 @@ import {
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button } from '../../ui/Button';
+import { NumericField } from '../../ui/NumericField';
 import { useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterBoneControlProps {
+  revealSelectedBone?: boolean;
+  suspended?: boolean;
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
@@ -43,6 +46,7 @@ interface BoneSettingsDraft {
 interface BonePoseDraft {
   revision: number;
   boneId: string;
+  timeMs: number;
   x: string;
   y: string;
   rotation: string;
@@ -57,6 +61,13 @@ function numberOrNull(value: string): number | null {
   if (!trimmed) return null;
   const parsed = Number(trimmed);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseOptionalNumber(value: string): { ok: true; value: number | null } | { ok: false } {
+  const trimmed = value.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? { ok: true, value: parsed } : { ok: false };
 }
 
 function formatNumber(value: number): string {
@@ -82,7 +93,7 @@ function boneDisplayName(bone: CharacterBone, index: number): string {
   return bone.name?.trim() || `骨骼 ${index + 1}`;
 }
 
-function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneControlProps & {
+function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBone, suspended = false }: CharacterBoneControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -138,37 +149,54 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
   const boundPartHasKeys = Boolean(selected?.partId && clip?.tracks.some((track) =>
     track.target.kind === 'character-part' && track.target.partId === selected.partId));
 
+  const formalPose = useMemo<{
+    draft: BonePoseDraft;
+    raw: { x: number; y: number; rotation: number; scale: number };
+  } | undefined>(() => {
+    if (!selected || timeMs < 0) return undefined;
+    try {
+      const values = characterBonePoseValues(snapshot.project, {
+        shotId: shot.id, layerId: layer.id, boneId: selected.id, timeMs,
+      });
+      const x = values['transform.offsetX'];
+      const y = values['transform.offsetY'];
+      const rotation = values['transform.rotationDeg'];
+      const scale = values['transform.scaleX'] * 100;
+      return {
+        draft: {
+          revision,
+          boneId: selected.id,
+          timeMs,
+          x: formatNumber(x),
+          y: formatNumber(y),
+          rotation: formatNumber(rotation),
+          scale: formatNumber(scale),
+        },
+        raw: { x, y, rotation, scale },
+      };
+    } catch {
+      return undefined;
+    }
+  }, [layer.id, revision, selected?.id, shot.id, snapshot.project, timeMs]);
+
   useEffect(() => {
-    if (!selected) {
+    if (!selected || suspended) {
       setSettings(undefined);
       setPose(undefined);
       return;
     }
     setSettings(draftFromBone(revision, selected));
-    try {
-      const values = characterBonePoseValues(snapshot.project, {
-        shotId: shot.id, layerId: layer.id, boneId: selected.id, timeMs,
-      });
-      setPose({
-        revision,
-        boneId: selected.id,
-        x: formatNumber(values['transform.offsetX']),
-        y: formatNumber(values['transform.offsetY']),
-        rotation: formatNumber(values['transform.rotationDeg']),
-        scale: formatNumber(values['transform.scaleX'] * 100),
-      });
-    } catch {
-      setPose(undefined);
-    }
-  }, [revision, selected?.id, timeMs]);
+    setPose(undefined);
+  }, [revision, selected?.id, suspended, timeMs]);
 
-  const editable = !layer.locked;
-  const activeSettings = settings?.revision === revision && settings.boneId === selected?.id
+  const editable = !layer.locked && !suspended;
+  const activeSettings = !suspended && settings?.revision === revision && settings.boneId === selected?.id
     ? settings
     : selected ? draftFromBone(revision, selected) : undefined;
-  const activePose = pose?.revision === revision && pose.boneId === selected?.id
+  const activePose = !suspended && pose && formalPose &&
+    pose.revision === revision && pose.boneId === selected?.id && pose.timeMs === timeMs
     ? pose
-    : undefined;
+    : formalPose?.draft;
   const locks = layer.endEffectorLocks ?? [];
   let lockStatuses: CharacterEndEffectorLockStatus[] = [];
   let lockDiagnosticsError = '';
@@ -381,9 +409,24 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
       setError('请输入有效的骨骼位置与角度。');
       return;
     }
-    const length = numberOrNull(activeSettings.length);
-    const minDeg = numberOrNull(activeSettings.minDeg);
-    const maxDeg = numberOrNull(activeSettings.maxDeg);
+    const parsedLength = parseOptionalNumber(activeSettings.length);
+    if (!parsedLength.ok) {
+      setError('骨骼长度请输入有效数值，或留空以不限制。');
+      return;
+    }
+    const parsedMinDeg = parseOptionalNumber(activeSettings.minDeg);
+    if (!parsedMinDeg.ok) {
+      setError('最小角请输入有效数值，或留空以解除限制。');
+      return;
+    }
+    const parsedMaxDeg = parseOptionalNumber(activeSettings.maxDeg);
+    if (!parsedMaxDeg.ok) {
+      setError('最大角请输入有效数值，或留空以解除限制。');
+      return;
+    }
+    const length = parsedLength.value;
+    const minDeg = parsedMinDeg.value;
+    const maxDeg = parsedMaxDeg.value;
     try {
       const state = editorProjectStore.getSnapshot();
       if (!state) return;
@@ -463,10 +506,52 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
     }
   }
 
+  const committedSettings = selected ? draftFromBone(revision, selected) : undefined;
+  const fieldScope = JSON.stringify([
+    editorProjectStore.getProjectInstanceId(),
+    revision,
+    shot.id,
+    layer.id,
+    selected?.id ?? null,
+    timeMs,
+    suspended,
+  ]);
   const field = (value: string, onChange: (next: string) => void, label: string, extra?: {
-    step?: number; disabled?: boolean;
-  }) => <label>{label}<input type="number" step={extra?.step ?? 1} disabled={!editable || extra?.disabled}
-    value={value} onChange={(event) => onChange(event.target.value)} /></label>;
+    scrubLabel?: string;
+    step?: number;
+    disabled?: boolean;
+    committedValue?: string;
+    scrubStartValue?: number;
+    optional?: boolean;
+    fallbackValue?: number;
+  }) => {
+    const committedText = extra?.committedValue ?? value;
+    const trimmedValue = value.trim();
+    const parsedDraft = trimmedValue ? Number(trimmedValue) : Number.NaN;
+    const effectiveScrubStart =
+      value === committedText
+        ? extra?.scrubStartValue
+        : Number.isFinite(parsedDraft)
+          ? parsedDraft
+          : undefined;
+    return <div className="character-bone-field">
+      <span className="character-bone-field-label">{label}</span>
+      <NumericField
+        label={label}
+        scrubLabel={extra?.scrubLabel ?? label}
+        value={value}
+        committedValue={committedText}
+        scrubStartValue={effectiveScrubStart}
+        step={extra?.step ?? 1}
+        disabled={!editable || extra?.disabled}
+        scope={fieldScope}
+        fallbackValue={extra?.fallbackValue}
+        onTextChange={onChange}
+        onCommit={(next) => onChange(formatNumber(next))}
+        onEmptyCommit={extra?.optional ? () => onChange('') : undefined}
+      />
+    </div>;
+  };
 
   if (!tree.ok) {
     return <details className="animation-key-selection" data-testid="character-bone">
@@ -475,7 +560,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
     </details>;
   }
 
-  return <details className="animation-key-selection" data-testid="character-bone">
+  return <details className="animation-key-selection" data-testid="character-bone" open={revealSelectedBone && canvasBoneMode ? true : undefined}>
     <summary>骨骼</summary>
     {bones.length ? <div className="animation-curve-fields">
       <label>当前骨骼<select value={selected?.id ?? ''} disabled={!editable}
@@ -507,12 +592,42 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
             {part.displayName ?? part.partId}
           </option>)}
         </select></label>
-        {field(activeSettings.restX, (restX) => setSettings({ ...activeSettings, restX }), '静止位置 X')}
-        {field(activeSettings.restY, (restY) => setSettings({ ...activeSettings, restY }), '静止位置 Y')}
-        {field(activeSettings.rotation, (rotation) => setSettings({ ...activeSettings, rotation }), '静止角度 °')}
-        {field(activeSettings.length, (length) => setSettings({ ...activeSettings, length }), '骨骼长度')}
-        {field(activeSettings.minDeg, (minDeg) => setSettings({ ...activeSettings, minDeg }), '最小角 °')}
-        {field(activeSettings.maxDeg, (maxDeg) => setSettings({ ...activeSettings, maxDeg }), '最大角 °')}
+        {field(activeSettings.restX, (restX) => setSettings({ ...activeSettings, restX }), '静止位置 X', {
+          scrubLabel: 'X',
+          committedValue: committedSettings?.restX,
+          scrubStartValue: selected.restLocal.x,
+        })}
+        {field(activeSettings.restY, (restY) => setSettings({ ...activeSettings, restY }), '静止位置 Y', {
+          scrubLabel: 'Y',
+          committedValue: committedSettings?.restY,
+          scrubStartValue: selected.restLocal.y,
+        })}
+        {field(activeSettings.rotation, (rotation) => setSettings({ ...activeSettings, rotation }), '静止角度 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.rotation,
+          scrubStartValue: selected.restLocal.rotationDeg,
+        })}
+        {field(activeSettings.length, (length) => setSettings({ ...activeSettings, length }), '骨骼长度', {
+          scrubLabel: 'px',
+          committedValue: committedSettings?.length,
+          scrubStartValue: selected.length,
+          optional: true,
+          fallbackValue: 0,
+        })}
+        {field(activeSettings.minDeg, (minDeg) => setSettings({ ...activeSettings, minDeg }), '最小角 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.minDeg,
+          scrubStartValue: selected.minDeg,
+          optional: true,
+          fallbackValue: -90,
+        })}
+        {field(activeSettings.maxDeg, (maxDeg) => setSettings({ ...activeSettings, maxDeg }), '最大角 °', {
+          scrubLabel: '°',
+          committedValue: committedSettings?.maxDeg,
+          scrubStartValue: selected.maxDeg,
+          optional: true,
+          fallbackValue: 90,
+        })}
       </fieldset>
       <div className="animation-curve-fields">
         <Button disabled={!editable} onClick={saveSettings}>保存骨骼设置</Button>
@@ -524,10 +639,26 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
       <fieldset className="animation-curve-fields">
         <legend>姿态（当前帧）</legend>
         {activePose ? <>
-          {field(activePose.x, (x) => setPose({ ...activePose, x }), '位移 X')}
-          {field(activePose.y, (y) => setPose({ ...activePose, y }), '位移 Y')}
-          {field(activePose.rotation, (rotation) => setPose({ ...activePose, rotation }), '旋转 °')}
-          {field(activePose.scale, (scale) => setPose({ ...activePose, scale }), '缩放 %')}
+          {field(activePose.x, (x) => setPose({ ...activePose, x }), '位移 X', {
+            scrubLabel: 'X',
+            committedValue: formalPose?.draft.x,
+            scrubStartValue: formalPose?.raw.x,
+          })}
+          {field(activePose.y, (y) => setPose({ ...activePose, y }), '位移 Y', {
+            scrubLabel: 'Y',
+            committedValue: formalPose?.draft.y,
+            scrubStartValue: formalPose?.raw.y,
+          })}
+          {field(activePose.rotation, (rotation) => setPose({ ...activePose, rotation }), '旋转 °', {
+            scrubLabel: '°',
+            committedValue: formalPose?.draft.rotation,
+            scrubStartValue: formalPose?.raw.rotation,
+          })}
+          {field(activePose.scale, (scale) => setPose({ ...activePose, scale }), '缩放 %', {
+            scrubLabel: '%',
+            committedValue: formalPose?.draft.scale,
+            scrubStartValue: formalPose?.raw.scale,
+          })}
         </> : <p>请先将播放头移到镜头内的有效帧。</p>}
       </fieldset>
       <div className="animation-curve-fields">

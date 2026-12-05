@@ -80,9 +80,8 @@ describe('Issue #363 landscape Asset Library presentation', () => {
     expect(dock).toContain('setAssetFlaReviewRequest');
     expect(dock).toContain('importRequestToken={assetImportRequest}');
     expect(dock).toContain('showFlaAction=');
-    expect(library).toMatch(
-      /filterAssetLibraryItems\([\s\S]*category === 'audio' \|\| category === 'animation' \? 'all' : usageFilter,/u,
-    );
+    expect(library).toContain('const usageApplies = compactImport ? workbenchUsageApplies : true;');
+    expect(library).toContain("filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all')");
     expect(library).toContain('paginateAssetLibraryEntries(visibleItems, currentPage)');
     expect(styles).toContain("data-asset-library-presentation='landscape'");
     expect(styles).toContain('background: #0b120e;');

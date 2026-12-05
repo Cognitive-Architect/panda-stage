@@ -1,6 +1,7 @@
 import type {
   Asset,
   AssetDropPayload,
+  AudioAssetUsage,
   ImageAssetUsage,
   Project,
   ProjectAnimationDefinition,
@@ -17,7 +18,11 @@ export type AssetLibraryCategory =
 
 export type AssetLibraryFilter = 'all' | AssetLibraryCategory | 'animation';
 
-export type AssetLibraryUsageFilter = 'all' | ImageAssetUsage;
+export type AudioAssetUsageFilterValue = `audio:${AudioAssetUsage}`;
+export type AssetLibraryUsageFilter =
+  | 'all'
+  | ImageAssetUsage
+  | AudioAssetUsageFilterValue;
 
 export interface AssetLibraryEntry {
   id: string;
@@ -300,6 +305,25 @@ export function assetLibraryFilterCounts(
   };
 }
 
+export function matchesAssetLibraryUsage(
+  item: AssetLibraryItem,
+  usage: AssetLibraryUsageFilter,
+): boolean {
+  if (usage === 'all') return true;
+  if (usage.startsWith('audio:')) {
+    const audioUsage = usage.slice('audio:'.length) as AudioAssetUsage;
+    return (
+      item.kind === 'asset' &&
+      item.entry.asset.kind === 'audio' &&
+      (item.entry.asset.usage ?? 'uncategorized') === audioUsage
+    );
+  }
+  if (item.kind === 'animation') {
+    return (item.animation.usage ?? 'uncategorized') === usage;
+  }
+  return item.entry.asset.kind === 'image' && item.entry.asset.usage === usage;
+}
+
 export function filterAssetLibraryItems(
   items: readonly AssetLibraryItem[],
   query: string,
@@ -307,18 +331,23 @@ export function filterAssetLibraryItems(
 ): AssetLibraryItem[] {
   const normalizedQuery = query.trim().toLocaleLowerCase('zh-CN');
   return items.filter((item) => {
-    if (usage !== 'all' && (
-      item.kind !== 'asset' ||
-      item.entry.asset.kind !== 'image' ||
-      item.entry.asset.usage !== usage
-    )) return false;
+    if (!matchesAssetLibraryUsage(item, usage)) return false;
     if (!normalizedQuery) return true;
     const values = item.kind === 'animation'
-      ? [item.animation.name, item.animation.source.basename ?? '', item.animation.source.targetName]
+      ? [
+          item.animation.name,
+          item.animation.source.basename ?? '',
+          item.animation.source.targetName,
+          ...(item.animation.keywords ?? []),
+        ]
       : [
           item.entry.asset.name,
           item.entry.contextLabel,
-          ...(item.entry.asset.kind === 'image' ? item.entry.asset.keywords : []),
+          ...(item.entry.asset.kind === 'image'
+            ? item.entry.asset.keywords
+            : item.entry.asset.kind === 'audio'
+              ? item.entry.asset.keywords ?? []
+              : []),
         ];
     return values.some((value) => value.toLocaleLowerCase('zh-CN').includes(normalizedQuery));
   });
@@ -332,17 +361,27 @@ export function filterAssetLibraryEntries(
   const normalizedQuery = query.trim().toLocaleLowerCase('zh-CN');
   const usageFilteredEntries = usage === 'all'
     ? entries
-    : entries.filter(
-        (entry) =>
-          entry.asset.kind === 'image' && entry.asset.usage === usage,
-      );
+    : usage.startsWith('audio:')
+      ? entries.filter(
+          (entry) =>
+            entry.asset.kind === 'audio' &&
+            (entry.asset.usage ?? 'uncategorized') === usage.slice('audio:'.length),
+        )
+      : entries.filter(
+          (entry) =>
+            entry.asset.kind === 'image' && entry.asset.usage === usage,
+        );
   if (!normalizedQuery) return [...usageFilteredEntries];
 
   return usageFilteredEntries.filter((entry) =>
     [
       entry.asset.name,
       entry.contextLabel,
-      ...(entry.asset.kind === 'image' ? entry.asset.keywords : []),
+      ...(entry.asset.kind === 'image'
+        ? entry.asset.keywords
+        : entry.asset.kind === 'audio'
+          ? entry.asset.keywords ?? []
+          : []),
     ].some((value) =>
       value.toLocaleLowerCase('zh-CN').includes(normalizedQuery),
     ),

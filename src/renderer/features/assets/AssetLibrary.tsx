@@ -1,5 +1,4 @@
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
-import * as Menu from '@radix-ui/react-dropdown-menu';
 import { ActionPresetPanel } from '../actions/ActionPresetPanel';
 import { layerStore } from '../../stores/layerStore';
 import { audioClipStore } from '../../stores/audioClipStore';
@@ -8,17 +7,26 @@ import { timelineUiStore } from '../timeline/timelineUiStore';
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
-import { Check, ChevronLeft, ChevronRight, Filter, Search, X } from 'lucide-react';
+import { ArrowDownWideNarrow, Check, ChevronLeft, ChevronRight, Filter, Link2Off, Search, X } from 'lucide-react';
 import {
   scanAssetReferences,
+  updateAnimationDefinitionAuthorMetadata,
+  updateAudioAssetAuthorMetadata,
   updateImageAssetAuthorMetadata,
 } from '../../../domain';
-import type { ImageAssetAuthorMetadata } from '../../../domain';
+import type {
+  AnimationDefinitionAuthorMetadata,
+  Asset,
+  AudioAssetAuthorMetadata,
+  ImageAsset,
+  ImageAssetAuthorMetadata,
+} from '../../../domain';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import {
@@ -34,12 +42,23 @@ import {
 } from '../../stores/assetLibrarySelectors';
 import { applyAssetDeleteResponse } from './applyAssetDeleteResponse';
 import { applyAssetMetadataResponse } from './applyAssetMetadataResponse';
-import { ASSET_DRAG_MIME } from './AssetDropPayload';
+import { ASSET_DRAG_MIME, writeAssetBrowserDropTarget } from './AssetDropPayload';
+import { AssetAudioPreview } from './AssetAudioPreview';
+import { AssetImagePreview } from './AssetImagePreview';
+import { AnimationDefinitionDetails } from './AnimationDefinitionDetails';
 import { AssetDetails } from './AssetDetails';
 import { AssetGrid } from './AssetGrid';
+import { AssetInlineRename } from './AssetInlineRename';
+import type { AssetObjectCommand } from './AssetObjectMenu';
+import { useAssetBrowserSelection } from './useAssetBrowserSelection';
 import { BatchImageControls } from './BatchImageControls';
-import { IMAGE_ASSET_USAGE_OPTIONS } from './assetUsage';
+import { useImportFeedbackDismiss } from './useImportFeedbackDismiss';
 import {
+  AUDIO_ASSET_USAGE_OPTIONS,
+  IMAGE_ASSET_USAGE_OPTIONS,
+} from './assetUsage';
+import {
+  thumbnailStateAfterDecodeError,
   thumbnailStateFromResponse,
   type ThumbnailState,
 } from './AssetCard';
@@ -83,11 +102,58 @@ const DEFAULT_ASSET_LIBRARY_STATUS =
   '打开项目后即可分类浏览、拖动和安全删除素材。';
 
 const WORKBENCH_CATEGORIES = [
-  { id: 'character', label: '角色' }, { id: 'prop', label: '道具' },
+  { id: 'all', label: '全部' },
+  { id: 'character', label: '角色' }, { id: 'prop', label: '其他' },
   { id: 'scenery', label: '背景' }, { id: 'audio', label: '音频' },
-  { id: 'actions', label: '动作' },
+  { id: 'actions', label: '动作' }, { id: 'animation', label: '动画' },
 ] as const;
-type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'] | 'all' | 'animation';
+type WorkbenchAssetFilter = (typeof WORKBENCH_CATEGORIES)[number]['id'];
+const supportsWorkbenchUsageFilter = (filter: WorkbenchAssetFilter) =>
+  filter !== 'actions';
+const VISUAL_USAGE_FILTER_OPTIONS = IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
+  option.value === 'character' ? { ...option, label: '人物' } : option,
+);
+const AUDIO_USAGE_FILTER_OPTIONS = AUDIO_ASSET_USAGE_OPTIONS.map((option) => ({
+  value: `audio:${option.value}` as AssetLibraryUsageFilter,
+  label: option.label,
+}));
+function usageFilterOptionsForScope(
+  scope: 'all' | 'visual' | 'audio' | 'none',
+): readonly { value: AssetLibraryUsageFilter; label: string }[] {
+  if (scope === 'none') return [];
+  if (scope === 'audio') {
+    return [{ value: 'all', label: '全部' }, ...AUDIO_USAGE_FILTER_OPTIONS];
+  }
+  if (scope === 'visual') {
+    return [{ value: 'all', label: '全部' }, ...VISUAL_USAGE_FILTER_OPTIONS];
+  }
+  return [
+    { value: 'all', label: '全部' },
+    ...VISUAL_USAGE_FILTER_OPTIONS,
+    ...AUDIO_ASSET_USAGE_OPTIONS.map((option) => ({
+      value: `audio:${option.value}` as AssetLibraryUsageFilter,
+      label: `音频 · ${option.label}`,
+    })),
+  ];
+}
+type BrowserDisplay = 'grid' | 'list';
+type BrowserSort = 'name' | 'name-descending' | 'type';
+interface AssetNameDraft {
+  projectIdentity: string;
+  itemId: string;
+  assetId: string;
+  originalName: string;
+  value: string;
+}
+
+function selectedImages(items: readonly AssetLibraryItem[]): ImageAsset[] | null {
+  const unique = new Map<string, ImageAsset>();
+  for (const item of items) {
+    if (item.kind !== 'asset' || item.entry.asset.kind !== 'image') return null;
+    unique.set(item.entry.asset.id, item.entry.asset);
+  }
+  return Array.from(unique.values());
+}
 
 export interface AssetLibraryProps {
   snapshot: EditorProjectSnapshot | null;
@@ -102,6 +168,7 @@ export interface AssetLibraryProps {
   hideHeading?: boolean;
   showFlaAction?: boolean;
   compactImport?: boolean;
+  mediaPreviewAvailable?: boolean;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onGraphicCharacterCreated?(
@@ -122,6 +189,7 @@ export function AssetLibrary({
   hideHeading = false,
   showFlaAction = true,
   compactImport = false,
+  mediaPreviewAvailable = true,
   onImportGraphicInstance,
   onCreateCharacterFromGraphic,
   onGraphicCharacterCreated,
@@ -142,11 +210,55 @@ export function AssetLibrary({
   const [category, setCategory] = useState<AssetLibraryFilter>(() =>
     hideHeading ? 'all' : 'background',
   );
-  const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('character');
-  const [viewOverride, setViewOverride] = useState<'grid' | 'list' | null>(null);
-  const [itemSelection, setItemSelection] = useState<{ id: string; projectIdentity: string } | null>(null);
-  const [itemMenuOpen, setItemMenuOpen] = useState(false);
+  const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('all');
+  const [browsingPreferences, setBrowsingPreferences] = useState<Partial<Record<WorkbenchAssetFilter, {
+    display?: BrowserDisplay;
+    sort?: BrowserSort;
+  }>>>({});
+  const scrollPositions = useRef<Partial<Record<WorkbenchAssetFilter, number>>>({});
+  const assetContent = useRef<HTMLDivElement>(null);
+  const actionContent = useRef<HTMLDivElement>(null);
+  const requestVisibleThumbnail = useRef<
+    (assetId: string, sha256: string | undefined, force?: boolean) => Promise<ThumbnailState | undefined>
+  >(async () => undefined);
+  const metadataRefreshes = useRef(new Map<string, { instanceId: number | null }>());
+  const preference = browsingPreferences[workbenchCategory];
+  const browserSort = preference?.sort ?? 'name';
+  const workbenchUsageApplies = supportsWorkbenchUsageFilter(workbenchCategory);
+  const usageFilterScope: 'all' | 'visual' | 'audio' | 'none' = compactImport
+    ? workbenchCategory === 'actions'
+      ? 'none'
+      : workbenchCategory === 'all'
+        ? 'all'
+        : workbenchCategory === 'audio'
+          ? 'audio'
+          : 'visual'
+    : category === 'all'
+      ? 'all'
+      : category === 'audio'
+        ? 'audio'
+        : 'visual';
+  const usageApplies = compactImport ? workbenchUsageApplies : true;
+  const usageFilterOptions = useMemo(
+    () => usageFilterOptionsForScope(usageFilterScope),
+    [usageFilterScope],
+  );
+  const updateBrowsingPreferences = (change: { display?: BrowserDisplay; sort?: BrowserSort }) => {
+    setBrowsingPreferences(current => ({ ...current, [workbenchCategory]: { ...current[workbenchCategory], ...change } }));
+  };
+  const rememberScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    scrollPositions.current[workbenchCategory] = event.currentTarget.scrollTop;
+  };
+  useLayoutEffect(() => {
+    if (!compactImport || view !== 'browser') return;
+    const scroller = workbenchCategory === 'actions' ? actionContent.current : assetContent.current;
+    if (scroller) scroller.scrollTop = scrollPositions.current[workbenchCategory] ?? 0;
+  }, [compactImport, view, workbenchCategory]);
   const [searchQuery, setSearchQuery] = useState('');
+  const [unusedOnly, setUnusedOnly] = useState(false);
+  const [renameDraft, setRenameDraft] = useState<AssetNameDraft | null>(null);
+  const [batchTarget, setBatchTarget] = useState<string | null>(null);
+  const batchInvoker = useRef<string | null>(null);
   const [usageFilter, setUsageFilter] =
     useState<AssetLibraryUsageFilter>('all');
   const [usageFilterMenuOpen, setUsageFilterMenuOpen] = useState(false);
@@ -154,7 +266,23 @@ export function AssetLibrary({
   const [selectedAssetId, setSelectedAssetId] =
     useState<string | null>(null);
   const [selectedDetailsOpen, setSelectedDetailsOpen] = useState(false);
+  const liveDetailsAssetId = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    liveDetailsAssetId.current = selectedDetailsOpen && (!compactImport || view === 'details') ? selectedAssetId : null;
+  }, [compactImport, selectedAssetId, selectedDetailsOpen, view]);
+  const [imagePreview, setImagePreview] = useState<{ projectIdentity: string; assetId: string; itemId: string } | null>(null);
+  const [audioPreview, setAudioPreview] = useState<{ projectIdentity: string; assetId: string; sha256: string; requestId: number } | null>(null);
+  const nextAudioRequest = useRef(0);
+  const closeAudioPreview = useCallback(() => setAudioPreview(null), []);
+  const [animationDetails, setAnimationDetails] = useState<{
+    projectIdentity: string;
+    itemId: string;
+    definitionId: string;
+    scrollTop: number;
+  } | null>(null);
+  const [animationPreview, setAnimationPreview] = useState<{ projectIdentity: string; itemId: string } | null>(null);
   const [hasUnsavedMetadata, setHasUnsavedMetadata] = useState(false);
+  const [hasUnsavedAnimationDraft, setHasUnsavedAnimationDraft] = useState(false);
   const [draggingAssetId, setDraggingAssetId] =
     useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -162,11 +290,20 @@ export function AssetLibrary({
   const [status, setStatus] = useState(
     hideHeading || compactImport ? '' : DEFAULT_ASSET_LIBRARY_STATUS,
   );
+  const [briefStatus, setBriefStatus] = useState<{ id: number; text: string } | null>(null);
+  const nextBriefStatus = useRef(0);
+  const dismissBriefStatus = useCallback(() => setBriefStatus(null), []);
+  const briefStatusHandlers = useImportFeedbackDismiss(briefStatus?.id ?? null, 3000, dismissBriefStatus);
+  const showBriefStatus = (text: string) => {
+    setStatus('');
+    setBriefStatus({ id: ++nextBriefStatus.current, text });
+  };
   const [authoritativeReferences, setAuthoritativeReferences] =
     useState<readonly { label: string; path: string }[]>([]);
   const [thumbnails, setThumbnails] = useState<
     Record<string, ThumbnailState>
   >({});
+  const [rebuildingThumbnails, setRebuildingThumbnails] = useState<ReadonlySet<string>>(() => new Set());
   const [metadataErrors, setMetadataErrors] = useState<Record<string, string>>(
     {},
   );
@@ -205,7 +342,7 @@ export function AssetLibrary({
 
     const fallback = Array.from(
       document.querySelectorAll<HTMLElement>(
-        '[data-testid="resource-asset-import-fla"], [data-testid="asset-import-fla"]',
+        '[data-testid="resource-asset-import-menu"], [data-testid="resource-asset-import-fla"], [data-testid="asset-import-fla"]',
       ),
     ).find(
       (element) =>
@@ -240,6 +377,13 @@ export function AssetLibrary({
   const projectIdentity = JSON.stringify([
     liveSnapshot?.projectRoot, liveSnapshot?.project.id, projectInstanceId,
   ]);
+  useLayoutEffect(() => {
+    if (!mediaPreviewAvailable) {
+      setImagePreview(null);
+      setAudioPreview(null);
+      setAnimationPreview(null);
+    }
+  }, [mediaPreviewAvailable]);
   const previousProjectIdentity = useRef(projectIdentity);
   useEffect(() => {
     if (previousProjectIdentity.current !== projectIdentity) closeFlaReview();
@@ -263,13 +407,48 @@ export function AssetLibrary({
     };
   }, []);
 
+  const entryCategory = compactImport ? 'all' : category;
   const entries = useMemo(
     () =>
       snapshot
-        ? selectAssetLibraryEntries(snapshot.project, compactImport ? 'all' : category)
+        ? selectAssetLibraryEntries(snapshot.project, entryCategory)
         : [],
-    [category, compactImport, snapshot],
+    [entryCategory, snapshot],
   );
+  const sharedImageIds = useMemo(() => {
+    const seen = new Set<string>();
+    const shared = new Set<string>();
+    for (const { asset } of entries) {
+      if (asset.kind !== 'image') continue;
+      if (seen.has(asset.id)) shared.add(asset.id);
+      seen.add(asset.id);
+    }
+    return shared;
+  }, [entries]);
+  const thumbnailInputs = useMemo(() => new Map(
+    entries.flatMap(({ asset }) => asset.kind === 'image' ? [[asset.id, asset.sha256] as const] : []),
+  ), [entries]);
+  const audioAsset = mediaPreviewAvailable && audioPreview?.projectIdentity === projectIdentity
+    ? liveSnapshot?.project.assets.find(asset => asset.id === audioPreview.assetId &&
+        asset.kind === 'audio' && asset.sha256 === audioPreview.sha256 &&
+        !editorProjectStore.isAssetDeletePending(asset.id)) : undefined;
+  const imageAsset = mediaPreviewAvailable && imagePreview?.projectIdentity === projectIdentity && view === 'browser'
+    ? liveSnapshot?.project.assets.find((asset): asset is ImageAsset => asset.id === imagePreview.assetId &&
+        asset.kind === 'image' && Boolean(asset.sha256) && !editorProjectStore.isAssetDeletePending(asset.id)) : undefined;
+  useLayoutEffect(() => {
+    if (audioPreview && !audioAsset) setAudioPreview(null);
+    if (imagePreview && !imageAsset) setImagePreview(null);
+  }, [audioAsset, audioPreview, imageAsset, imagePreview]);
+
+  const startAudioPreview = (asset: Asset) => {
+    if (!mediaPreviewAvailable || asset.kind !== 'audio' || !asset.sha256 ||
+      editorProjectStore.isAssetDeletePending(asset.id)) return;
+    setAnimationPreview(null);
+    setAudioPreview({ projectIdentity, assetId: asset.id, sha256: asset.sha256, requestId: ++nextAudioRequest.current });
+  };
+
+  const thumbnailProjectRoot = snapshot?.projectRoot;
+  const thumbnailProjectId = snapshot?.project.id;
   const items = useMemo(
     () => {
       if (!snapshot) return [];
@@ -300,23 +479,29 @@ export function AssetLibrary({
   const filterOptions = hideHeading
     ? ASSET_LIBRARY_FILTERS
     : ASSET_LIBRARY_CATEGORIES;
-  const visibleItems = useMemo(
-    () => filterAssetLibraryItems(
-      items,
-      searchQuery,
-      category === 'audio' || category === 'animation' ? 'all' : usageFilter,
-    ),
-    [category, items, searchQuery, usageFilter],
-  );
+  const unusedFilterApplies = compactImport && workbenchCategory !== 'animation' && workbenchCategory !== 'actions';
+  const unusedAssetIds = useMemo(() => {
+    if (!snapshot || !unusedFilterApplies || !unusedOnly) return null;
+    return new Set(snapshot.project.assets.filter(asset => !scanAssetReferences(snapshot.project, asset.id).length).map(asset => asset.id));
+  }, [snapshot, unusedFilterApplies, unusedOnly]);
+  const visibleItems = useMemo(() => {
+    const matches = filterAssetLibraryItems(items, searchQuery, usageApplies ? usageFilter : 'all');
+    const filtered = unusedAssetIds ? matches.filter(item => item.kind === 'asset' && unusedAssetIds.has(item.entry.asset.id)) : matches;
+    if (!compactImport || browserSort === 'name') return filtered;
+    if (browserSort === 'name-descending') return [...filtered].reverse();
+    const typeOf = (item: AssetLibraryItem) => item.kind === 'animation' ? 'animation' : item.entry.asset.kind;
+    return [...filtered].sort((left, right) => typeOf(left).localeCompare(typeOf(right)));
+  }, [browserSort, compactImport, items, searchQuery, unusedAssetIds, usageApplies, usageFilter]);
   const saveImageMetadata = useCallback(
     (
       assetId: string,
       metadata: ImageAssetAuthorMetadata,
-    ): ImageAssetAuthorMetadata => {
+    ): { metadata: ImageAssetAuthorMetadata; changed: boolean } => {
       const current = editorProjectStore.getSnapshot();
       if (
         !snapshot ||
         !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
         current.projectRoot !== snapshot.projectRoot ||
         current.project.id !== snapshot.project.id
       ) {
@@ -327,7 +512,8 @@ export function AssetLibrary({
         assetId,
         metadata,
       );
-      editorProjectStore.updateProject(project, 'Edit image asset details');
+      const changed = project !== current.project;
+      if (changed) editorProjectStore.updateProject(project, 'Edit image asset details');
       const savedAsset = project.assets.find(
         (candidate) => candidate.id === assetId,
       );
@@ -336,14 +522,93 @@ export function AssetLibrary({
       }
       setHasUnsavedMetadata(false);
       return {
-        name: savedAsset.name,
-        usage: savedAsset.usage,
-        keywords: savedAsset.keywords,
+        metadata: { name: savedAsset.name, usage: savedAsset.usage, keywords: savedAsset.keywords },
+        changed,
       };
     },
-    [snapshot],
+    [projectInstanceId, snapshot],
   );
-  const isPortraitBrowser = (hideHeading || compactImport) && view === 'browser';
+  const saveAudioMetadata = useCallback(
+    (
+      assetId: string,
+      metadata: AudioAssetAuthorMetadata,
+    ): { metadata: AudioAssetAuthorMetadata; changed: boolean } => {
+      const current = editorProjectStore.getSnapshot();
+      if (
+        !snapshot ||
+        !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        current.projectRoot !== snapshot.projectRoot ||
+        current.project.id !== snapshot.project.id
+      ) {
+        throw new Error('项目已切换，请重新选择素材后再编辑。');
+      }
+      const project = updateAudioAssetAuthorMetadata(
+        current.project,
+        assetId,
+        metadata,
+      );
+      const changed = project !== current.project;
+      if (changed) editorProjectStore.updateProject(project, 'Edit audio asset details');
+      const savedAsset = project.assets.find(
+        (candidate) => candidate.id === assetId,
+      );
+      if (!savedAsset || savedAsset.kind !== 'audio') {
+        throw new Error('找不到已更新的音频素材。');
+      }
+      setHasUnsavedMetadata(false);
+      return {
+        metadata: {
+          name: savedAsset.name,
+          usage: savedAsset.usage ?? 'uncategorized',
+          keywords: savedAsset.keywords ?? [],
+        },
+        changed,
+      };
+    },
+    [projectInstanceId, snapshot],
+  );
+  const saveAnimationMetadata = useCallback(
+    (
+      definitionId: string,
+      metadata: AnimationDefinitionAuthorMetadata,
+    ): { metadata: AnimationDefinitionAuthorMetadata; changed: boolean } => {
+      const current = editorProjectStore.getSnapshot();
+      if (
+        !snapshot ||
+        !current ||
+        projectInstanceId !== editorProjectStore.getProjectInstanceId() ||
+        current.projectRoot !== snapshot.projectRoot ||
+        current.project.id !== snapshot.project.id
+      ) {
+        throw new Error('项目已切换，请重新选择动画后再编辑。');
+      }
+      const project = updateAnimationDefinitionAuthorMetadata(
+        current.project,
+        definitionId,
+        metadata,
+      );
+      const changed = project !== current.project;
+      if (changed) editorProjectStore.updateProject(project, 'Edit animation definition details');
+      const savedAnimation = project.animations.find(
+        (candidate) => candidate.id === definitionId,
+      );
+      if (!savedAnimation) {
+        throw new Error('找不到已更新的动画定义。');
+      }
+      setHasUnsavedAnimationDraft(false);
+      return {
+        metadata: {
+          name: savedAnimation.name,
+          usage: savedAnimation.usage ?? 'uncategorized',
+          keywords: savedAnimation.keywords ?? [],
+        },
+        changed,
+      };
+    },
+    [projectInstanceId, snapshot],
+  );
+  const isPortraitBrowser = hideHeading && !compactImport && view === 'browser';
   const totalPages = isPortraitBrowser
     ? assetLibraryPageCount(visibleItems.length)
     : 1;
@@ -357,14 +622,35 @@ export function AssetLibrary({
         : visibleItems,
     [currentPage, isPortraitBrowser, visibleItems],
   );
-  const currentItem = itemSelection?.projectIdentity === projectIdentity
-    ? pageItems.find(item => item.id === itemSelection.id)
-    : undefined;
+  const visibleItemIds = useMemo(() => pageItems.map(item => item.id), [pageItems]);
+  const browserSelection = useAssetBrowserSelection(projectIdentity, visibleItemIds);
+  useLayoutEffect(() => {
+    setAnimationPreview(current => current && current.projectIdentity === projectIdentity && view === 'browser' &&
+      !flaReviewOpen && visibleItemIds.includes(current.itemId) ? current : null);
+  }, [flaReviewOpen, projectIdentity, view, visibleItemIds]);
+  const definitionDetailsAnimation =
+    animationDetails?.projectIdentity === projectIdentity && view === 'browser'
+      ? snapshot?.project.animations.find(
+          (candidate) => candidate.id === animationDetails.definitionId,
+        ) ?? null
+      : null;
+  useLayoutEffect(() => {
+    if (animationDetails && !definitionDetailsAnimation) {
+      setAnimationDetails(null);
+      setHasUnsavedAnimationDraft(false);
+    }
+  }, [animationDetails, definitionDetailsAnimation]);
+  const selectedItems = pageItems.filter(item => browserSelection.selectedIds.has(item.id));
+  const batchImages = selectedImages(selectedItems);
+  const batchKey = JSON.stringify([projectIdentity, selectedItems.map(item => item.id).sort()]);
+  const activeRenameDraft = renameDraft?.projectIdentity === projectIdentity ? renameDraft : null;
   useEffect(() => {
-    if (view !== 'browser' || currentItem) return;
-    setItemSelection(null);
-    setItemMenuOpen(false);
-  }, [currentItem, view]);
+    setBatchTarget(current => current === batchKey ? current : null);
+  }, [batchKey]);
+  useEffect(() => {
+    setRenameDraft(current => current && current.projectIdentity === projectIdentity &&
+      snapshot?.project.assets.some(asset => asset.id === current.assetId) ? current : null);
+  }, [projectIdentity, snapshot]);
 
   const pageEntries = useMemo(
     () => pageItems.flatMap((item) => item.kind === 'asset' ? [item.entry] : []),
@@ -372,7 +658,7 @@ export function AssetLibrary({
   );
   const isSearchActive = searchQuery.trim().length > 0;
   const isUsageFilterActive =
-    category !== 'audio' && category !== 'animation' && usageFilter !== 'all';
+    usageApplies && usageFilter !== 'all';
   const isEntireLibraryEmpty = !isSearchActive && counts.all === 0;
   const selectedAsset = useMemo(
     () =>
@@ -413,15 +699,55 @@ export function AssetLibrary({
     [hasUnsavedMetadata, onViewChange, selectedAssetId],
   );
 
+  const focusAssetCard = useCallback((assetId: string): void => {
+    if (typeof document === 'undefined') return;
+    const library = document.querySelector<HTMLElement>(
+      '[data-testid="asset-library"]',
+    );
+    const browserItem = Array.from(library?.querySelectorAll<HTMLElement>('[data-asset-browser-item-id]') ?? [])
+      .find(candidate => candidate.dataset.assetBrowserItemId === assetId);
+    const card = browserItem?.querySelector<HTMLElement>('[data-asset-browser-target]') ?? (library
+      ? Array.from(
+          library.querySelectorAll<HTMLElement>('[data-asset-id]'),
+        ).find((candidate) => candidate.dataset.assetId === assetId)
+      : null);
+    (card ?? library?.querySelector<HTMLElement>('input[type="search"]'))?.focus({ preventScroll: true });
+  }, []);
+
+  const closeAnimationDetails = useCallback(
+    (itemId: string, discardDraft = false): boolean => {
+      if (
+        hasUnsavedAnimationDraft &&
+        !discardDraft &&
+        !window.confirm('放弃尚未保存的动画更改？')
+      ) {
+        return false;
+      }
+      const position = animationDetails?.scrollTop ?? 0;
+      setHasUnsavedAnimationDraft(false);
+      setAnimationDetails(null);
+      window.requestAnimationFrame(() => {
+        if (assetContent.current) assetContent.current.scrollTop = position;
+        focusAssetCard(itemId);
+      });
+      return true;
+    },
+    [animationDetails?.scrollTop, focusAssetCard, hasUnsavedAnimationDraft],
+  );
+
   const clearSelectedAsset = useCallback((): boolean => {
     if (selectedDetailsOpen && !closeSelectedDetails(false)) return false;
+    if (definitionDetailsAnimation && animationDetails && !closeAnimationDetails(animationDetails.itemId)) {
+      return false;
+    }
     pendingFocusReturnAssetId.current = null;
     setSelectedAssetId(null);
     setSelectedDetailsOpen(false);
     setHasUnsavedMetadata(false);
+    setHasUnsavedAnimationDraft(false);
     setAuthoritativeReferences([]);
     return true;
-  }, [closeSelectedDetails, selectedDetailsOpen]);
+  }, [animationDetails, closeAnimationDetails, closeSelectedDetails, definitionDetailsAnimation, selectedDetailsOpen]);
 
   const reportMetadataDraftChange = useCallback(
     (assetId: string, dirty: boolean): void => {
@@ -430,23 +756,34 @@ export function AssetLibrary({
     [selectedAssetId],
   );
 
-  const focusAssetCard = useCallback((assetId: string): void => {
-    if (typeof document === 'undefined') return;
-    const library = document.querySelector<HTMLElement>(
-      '[data-testid="asset-library"]',
-    );
-    const card = library
-      ? Array.from(
-          library.querySelectorAll<HTMLElement>('[data-asset-id]'),
-        ).find((candidate) => candidate.dataset.assetId === assetId)
-      : null;
-    card?.focus({ preventScroll: true });
-  }, []);
+  const reportAnimationDraftChange = useCallback(
+    (definitionId: string, dirty: boolean): void => {
+      if (
+        animationDetails?.projectIdentity === projectIdentity &&
+        animationDetails.definitionId === definitionId
+      ) {
+        setHasUnsavedAnimationDraft(dirty);
+      }
+    },
+    [animationDetails, projectIdentity],
+  );
+  const closeAnimationPreview = () => {
+    setAnimationPreview(null);
+    if (definitionDetailsAnimation) {
+      window.requestAnimationFrame(() => {
+        document.querySelector<HTMLElement>('[data-testid="animation-definition-preview"]')?.focus({ preventScroll: true });
+      });
+    }
+  };
 
   const selectCategory = (nextCategory: AssetLibraryFilter): void => {
     if (!clearSelectedAsset()) return;
+    dismissBriefStatus();
     setCategory(nextCategory);
-    if ((nextCategory === 'audio' || nextCategory === 'animation') && usageFilter !== 'all') {
+    const nextScope =
+      nextCategory === 'all' ? 'all' : nextCategory === 'audio' ? 'audio' : 'visual';
+    const nextAllowed = usageFilterOptionsForScope(nextScope);
+    if (usageFilter !== 'all' && !nextAllowed.some((option) => option.value === usageFilter)) {
       setUsageFilter('all');
     }
     setUsageFilterMenuOpen(false);
@@ -455,10 +792,22 @@ export function AssetLibrary({
 
   const chooseWorkbenchCategory = (next: WorkbenchAssetFilter) => {
     if (!clearSelectedAsset()) return;
+    dismissBriefStatus();
     setWorkbenchCategory(next);
-    setViewOverride(null);
     setCategory(next === 'audio' || next === 'animation' ? next : 'all');
-    setUsageFilter('all');
+    if (next === 'animation' || next === 'actions') setUnusedOnly(false);
+    const nextScope =
+      next === 'actions'
+        ? 'none'
+        : next === 'all'
+          ? 'all'
+          : next === 'audio'
+            ? 'audio'
+            : 'visual';
+    const nextAllowed = usageFilterOptionsForScope(nextScope);
+    if (usageFilter !== 'all' && !nextAllowed.some((option) => option.value === usageFilter)) {
+      setUsageFilter('all');
+    }
     setUsageFilterMenuOpen(false);
     setPage(1);
   };
@@ -472,7 +821,7 @@ export function AssetLibrary({
   const updateUsageFilter = (
     nextUsage: AssetLibraryUsageFilter,
   ): void => {
-    if (category === 'audio' || category === 'animation') return;
+    if (!usageApplies) return;
     if (!clearSelectedAsset()) return;
     setUsageFilter(nextUsage);
     setUsageFilterMenuOpen(false);
@@ -560,6 +909,7 @@ export function AssetLibrary({
   useEffect(() => {
     if (
       selectedAssetId &&
+      (!compactImport || view !== 'details' || !snapshot?.project.assets.some(asset => asset.id === selectedAssetId)) &&
       !pageEntries.some((entry) => entry.asset.id === selectedAssetId)
     ) {
       if (!closeSelectedDetails(false)) return;
@@ -568,7 +918,7 @@ export function AssetLibrary({
       setHasUnsavedMetadata(false);
       setAuthoritativeReferences([]);
     }
-  }, [closeSelectedDetails, pageEntries, selectedAssetId]);
+  }, [closeSelectedDetails, compactImport, pageEntries, selectedAssetId, snapshot, view]);
 
   useEffect(() => {
     if (page <= totalPages) return;
@@ -576,7 +926,7 @@ export function AssetLibrary({
   }, [page, totalPages]);
 
   useEffect(() => {
-    if (!selectedDetailsOpen) return;
+    if (!selectedDetailsOpen || (compactImport && view !== 'details')) return;
     const firstInput = detailsDialogRef.current?.querySelector<HTMLElement>(
       'input:not(:disabled), select:not(:disabled)',
     );
@@ -584,19 +934,20 @@ export function AssetLibrary({
       'button:not(:disabled), summary',
     );
     (firstInput ?? firstButton ?? detailsDialogRef.current)?.focus();
-  }, [selectedAssetId, selectedDetailsOpen]);
+  }, [compactImport, selectedAssetId, selectedDetailsOpen, view]);
 
   useEffect(() => {
-    if (!selectedDetailsOpen) return;
+    if (!selectedDetailsOpen || (compactImport && view !== 'details')) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.defaultPrevented || event.key !== 'Escape' || event.isComposing || (compactImport &&
+        (!(event.target instanceof Node) || !detailsDialogRef.current?.contains(event.target)))) return;
       event.preventDefault();
       event.stopPropagation();
       closeSelectedDetails();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [closeSelectedDetails, selectedDetailsOpen]);
+  }, [closeSelectedDetails, compactImport, selectedDetailsOpen, view]);
 
   useEffect(() => {
     if (selectedDetailsOpen || !pendingFocusReturnAssetId.current) return;
@@ -607,66 +958,89 @@ export function AssetLibrary({
 
   useEffect(() => {
     let active = true;
-    const imageEntries = entries.filter(
-      (entry) => entry.asset.kind === 'image',
-    );
-    setThumbnails(
-      Object.fromEntries(
-        imageEntries.map(({ asset }) => [
-          asset.id,
-          { status: 'loading' as const },
-        ]),
-      ),
-    );
-    if (!snapshot) return () => {
-      active = false;
+    setThumbnails({});
+    if (!thumbnailProjectRoot) return;
+    const requested = new Map<string, { sha256: string | undefined }>();
+    const isCurrentInput = (assetId: string, sha256: string | undefined) => {
+      if (!active || editorProjectStore.getProjectInstanceId() !== projectInstanceId) return false;
+      const current = editorProjectStore.getSnapshot();
+      return current?.projectRoot !== thumbnailProjectRoot || current.project.id !== thumbnailProjectId ||
+        current.project.assets.some(asset => asset.id === assetId && asset.sha256 === sha256);
     };
-    for (const { asset } of imageEntries) {
-      void window.pandaStage.assets
-        .readThumbnail({
-          projectRoot: snapshot.projectRoot,
-          assetId: asset.id,
-          sha256: asset.sha256,
-        })
-        .then((response) => {
-          if (!active) return;
-          setThumbnails((current) => ({
-            ...current,
-            [asset.id]: thumbnailStateFromResponse(response),
-          }));
-        })
-        .catch(() => {
-          if (!active) return;
-          setThumbnails((current) => ({
-            ...current,
-            [asset.id]: {
-              status: 'missing',
-              reason: 'error',
-            },
-          }));
-        });
-    }
+    requestVisibleThumbnail.current = async (assetId, sha256, force) => {
+      if (!isCurrentInput(assetId, sha256)) return;
+      const previous = requested.get(assetId);
+      if (!force && previous && previous.sha256 === sha256) return;
+      const request = { sha256 };
+      requested.set(assetId, request);
+      setThumbnails(current => ({ ...current, [assetId]: { status: 'loading' } }));
+      let thumbnail: ThumbnailState;
+      try {
+        thumbnail = thumbnailStateFromResponse(await window.pandaStage.assets.readThumbnail({
+          projectRoot: thumbnailProjectRoot, assetId, sha256,
+        }));
+      } catch {
+        thumbnail = { status: 'missing', reason: 'error' };
+      }
+      if (requested.get(assetId) !== request || !isCurrentInput(assetId, sha256)) return;
+      setThumbnails(existing => ({ ...existing, [assetId]: thumbnail }));
+      return thumbnail;
+    };
     return () => {
       active = false;
+      requestVisibleThumbnail.current = async () => undefined;
     };
-  }, [entries, snapshot]);
+  }, [projectIdentity, projectInstanceId, thumbnailProjectId, thumbnailProjectRoot]);
 
-  const selectAsset = (assetId: string): void => {
+  useEffect(() => {
+    const requestThumbnail = (assetId: string) => {
+      if (thumbnailInputs.has(assetId)) void requestVisibleThumbnail.current(assetId, thumbnailInputs.get(assetId));
+    };
+    if (!compactImport) {
+      thumbnailInputs.forEach((_hash, assetId) => requestThumbnail(assetId));
+      return;
+    }
+    if (selectedAssetId) requestThumbnail(selectedAssetId);
+    const scroller = assetContent.current;
+    if (!scroller) return;
+    const cards = scroller.querySelectorAll<HTMLElement>('[data-asset-kind="image"]');
+    const requestCardThumbnail = (card: Element) => {
+      const assetId = card.getAttribute('data-asset-id');
+      if (assetId) requestThumbnail(assetId);
+    };
+    const observer = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(observations => {
+          for (const observation of observations) {
+            if (!observation.isIntersecting) continue;
+            observer?.unobserve(observation.target);
+            requestCardThumbnail(observation.target);
+          }
+        }, { root: scroller, rootMargin: '96px 0px' })
+      : null;
+    if (observer) cards.forEach(card => observer.observe(card));
+    else cards.forEach(requestCardThumbnail);
+    return () => observer?.disconnect();
+  }, [compactImport, pageItems, projectIdentity, selectedAssetId, snapshot, thumbnailInputs, view]);
+
+  const selectAsset = (assetId: string, itemId?: string): boolean => {
+    if (editorProjectStore.isAssetDeletePending(assetId)) return false;
     if (
       selectedDetailsOpen &&
       selectedAssetId !== assetId &&
       !closeSelectedDetails(false)
     ) {
-      return;
+      return false;
     }
     setSelectedAssetId(assetId);
+    setAnimationPreview(null);
     setSelectedDetailsOpen(true);
     setHasUnsavedMetadata(false);
     setAuthoritativeReferences([]);
-    lastOpenedAssetId.current = assetId;
+    lastOpenedAssetId.current = itemId ?? assetId;
     pendingFocusReturnAssetId.current = null;
-    if (!hideHeading) onViewChange('details');
+    if (compactImport || !hideHeading) onViewChange('details');
     else onViewChange('browser');
+    return true;
   };
 
   const playheadAtStart = useSyncExternalStore(
@@ -675,25 +1049,25 @@ export function AssetLibrary({
     () => true,
   );
 
-  const display = viewOverride ?? (workbenchCategory === 'audio' || workbenchCategory === 'actions' ? 'list' : 'grid');
+  const display = preference?.display ?? (workbenchCategory === 'audio' || workbenchCategory === 'actions' ? 'list' : 'grid');
   const isCurrentLibraryProject = () => {
     const current = editorProjectStore.getSnapshot();
     return current && snapshot && current.projectRoot === snapshot.projectRoot &&
       current.project.id === snapshot.project.id && editorProjectStore.getProjectInstanceId() === projectInstanceId;
   };
-  const selectItem = (item: AssetLibraryItem, openContextMenu = false) => {
-    if (view !== 'browser' || !isCurrentLibraryProject() || !pageItems.some(candidate => candidate.id === item.id)) return;
-    setItemSelection({ id: item.id, projectIdentity });
-    if (openContextMenu) setItemMenuOpen(true);
-  };
+  const findCurrentItem = (itemId: string) => view === 'browser' && isCurrentLibraryProject() && editorProjectStore.getSnapshot()?.project === snapshot?.project
+    ? pageItems.find(candidate => candidate.id === itemId) : undefined;
   const placementReason = (item: AssetLibraryItem, atStart = playheadAtStart): string | undefined => {
+    if (item.kind === 'asset' && editorProjectStore.isAssetDeletePending(item.entry.asset.id)) return '正在删除此素材';
     if (!shotStore.getCurrentShotId()) return '请先选择镜头';
     if (item.kind === 'asset' && item.entry.asset.kind === 'video') return '视频可在素材详情中查看';
     if (item.kind === 'asset' && item.entry.asset.kind === 'image' && !atStart) return '请先将播放头移到镜头开头';
     return undefined;
   };
-  const activateItem = (item: AssetLibraryItem) => {
-    if (busy || view !== 'browser' || !isCurrentLibraryProject() || !pageItems.some(candidate => candidate.id === item.id)) return;
+  const activateItem = (target: AssetLibraryItem) => {
+    const item = findCurrentItem(target.id);
+    if (busy || !item) return;
+    if (item.kind === 'asset' && item.entry.asset.kind === 'video') { selectAsset(item.entry.asset.id, item.id); return; }
     const currentTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
     const disabledReason = placementReason(item, currentTimeMs === 0);
     if (disabledReason) { setStatus(disabledReason); return; }
@@ -714,6 +1088,110 @@ export function AssetLibrary({
     }
   };
 
+  const itemCommands = (item: AssetLibraryItem): AssetObjectCommand[] => {
+    const commands: AssetObjectCommand[] = [];
+    if (item.kind === 'animation') {
+      commands.push({ id: 'preview-animation', label: '预览动画', reason: mediaPreviewAvailable ? undefined : '请先停止舞台播放',
+        run: () => {
+          if (!mediaPreviewAvailable || !findCurrentItem(item.id)) return false;
+          closeAudioPreview();
+          setAnimationPreview({ projectIdentity, itemId: item.id });
+          return true;
+        } });
+      commands.push({ id: 'details', label: '动画详情', run: () => {
+        if (!findCurrentItem(item.id)) return false;
+        setAnimationPreview(null);
+        setAnimationDetails({
+          projectIdentity,
+          itemId: item.id,
+          definitionId: item.animation.id,
+          scrollTop: assetContent.current?.scrollTop ?? 0,
+        });
+        return true;
+      } });
+    } else if (item.entry.asset.kind !== 'video') {
+      const asset = item.entry.asset;
+      commands.push({ id: 'preview-media', label: item.entry.asset.kind === 'audio' ? '试听' : '查看原图',
+        reason: !asset.sha256 ? '缺少文件校验信息，请先在素材详情中恢复' :
+          mediaPreviewAvailable && !editorProjectStore.isAssetDeletePending(asset.id) ? undefined : '暂时无法预览此素材',
+        run: () => {
+          const current = findCurrentItem(item.id);
+          if (current?.kind !== 'asset' || !mediaPreviewAvailable) return false;
+          const target = current.entry.asset;
+          if (!target.sha256 || editorProjectStore.isAssetDeletePending(target.id)) return false;
+          if (target.kind === 'audio') {
+            startAudioPreview(target);
+            return false;
+          }
+          if (target.kind !== 'image') return false;
+          closeAudioPreview();
+          setAnimationPreview(null);
+          setImagePreview({ projectIdentity, assetId: target.id, itemId: current.id });
+          return true;
+        } });
+    }
+    if (item.kind !== 'asset' || item.entry.asset.kind !== 'video') {
+      commands.push({ id: 'place', label: '放入镜头', reason: busy ? '等待当前操作完成' : placementReason(item), run: () => activateItem(item) });
+    }
+    if (item.kind === 'asset') {
+      commands.push({ id: 'details', label: '素材详情', reason: editorProjectStore.isAssetDeletePending(item.entry.asset.id) ? '正在删除此素材' : undefined, run: () => {
+        const current = findCurrentItem(item.id);
+        if (current?.kind !== 'asset') return false;
+        return selectAsset(current.entry.asset.id, current.id);
+      } });
+      const selection = browserSelection.selectedIds.has(item.id) ? selectedItems : [item];
+      const images = selectedImages(selection);
+      const targetCount = images?.length ?? selection.length;
+      const deleting = editorProjectStore.isAssetDeletePending(item.entry.asset.id);
+      if (targetCount === 1 && item.entry.asset.kind === 'image') {
+        commands.push({ id: 'rename', label: '重命名', reason: deleting ? '正在删除此素材' : undefined, run: () => openInlineRename(item.id) });
+      }
+      if (images && targetCount > 1) {
+        commands.push({ id: 'batch', label: '批量整理…', run: () => {
+          if (!findCurrentItem(item.id)) return false;
+          batchInvoker.current = item.id;
+          setBatchTarget(batchKey);
+          return true;
+        } });
+      }
+      if (targetCount === 1) {
+        commands.push({ id: 'delete', label: '删除素材…', danger: true, reason: busy || editorProjectStore.getPendingAssetDeleteId() !== null ? '等待当前操作完成' : undefined,
+          run: () => { if (findCurrentItem(item.id)) void deleteSelected(item.entry.asset.id); } });
+      }
+    }
+    return commands;
+  };
+
+  const openInlineRename = (itemId: string): boolean => {
+    const item = findCurrentItem(itemId);
+    if (item?.kind !== 'asset' || item.entry.asset.kind !== 'image' || selectedDetailsOpen ||
+      editorProjectStore.isAssetDeletePending(item.entry.asset.id)) return false;
+    if (activeRenameDraft?.itemId === itemId) {
+      assetContent.current?.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')?.focus();
+      return true;
+    }
+    if (activeRenameDraft && activeRenameDraft.value !== activeRenameDraft.originalName && !window.confirm('放弃尚未保存的素材名称？')) return false;
+    const { id, name } = item.entry.asset;
+    setRenameDraft({ projectIdentity, itemId, assetId: id, originalName: name, value: name });
+    return true;
+  };
+
+  const finishInlineRename = (draft: AssetNameDraft) => {
+    setRenameDraft(null);
+    window.requestAnimationFrame(() => { if (isCurrentLibraryProject()) focusAssetCard(draft.itemId); });
+  };
+
+  const saveInlineRename = (draft: AssetNameDraft) => {
+    const item = findCurrentItem(draft.itemId);
+    if (draft.projectIdentity !== projectIdentity || item?.kind !== 'asset' || item.entry.asset.kind !== 'image' ||
+      item.entry.asset.id !== draft.assetId) throw new Error('素材已变更，请重新选择。');
+    const asset = item.entry.asset;
+    if (asset.name !== draft.originalName) throw new Error('素材名称已变更，请取消后重新编辑。');
+    if (!draft.value.trim()) throw new Error('请输入素材名称。');
+    saveImageMetadata(asset.id, { name: draft.value, usage: asset.usage, keywords: asset.keywords });
+    finishInlineRename(draft);
+  };
+
   const refreshAssetMetadata = useCallback(async (
     assetId: string,
     expected?: AssetMetadataProjectIdentity,
@@ -730,19 +1208,24 @@ export function AssetLibrary({
     const asset = current.project.assets.find(
       (candidate) => candidate.id === assetId,
     );
-    if (!asset) return { status: 'stopped', applied: false };
+    if (!asset || editorProjectStore.isAssetDeletePending(assetId)) return { status: 'stopped', applied: false };
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    if (metadataRefreshes.current.get(assetId)?.instanceId === instanceId) {
+      return { status: 'stopped', applied: false };
+    }
+    const request = { instanceId };
+    metadataRefreshes.current.set(assetId, request);
+    const isCurrent = () => editorProjectStore.getProjectInstanceId() === instanceId &&
+      metadataRefreshes.current.get(assetId) === request;
     setBusy(true);
+    if (asset.kind === 'image') setRebuildingThumbnails(existing => new Set(existing).add(assetId));
     setMetadataErrors((existing) => {
       if (!(assetId in existing)) return existing;
       const next = { ...existing };
       delete next[assetId];
       return next;
     });
-    setStatus(
-      asset.kind === 'audio'
-        ? '正在准备配音…'
-        : '正在重新读取素材并生成缩略图…',
-    );
+    if (asset.kind === 'audio') setStatus('正在准备配音…');
     try {
       const response =
         await window.pandaStage.assets.refreshMetadata({
@@ -752,12 +1235,7 @@ export function AssetLibrary({
           assetId,
           requestId: crypto.randomUUID(),
         });
-      const latest = editorProjectStore.getSnapshot();
-      if (
-        !latest ||
-        latest.projectRoot !== current.projectRoot ||
-        latest.project.id !== current.project.id
-      ) {
+      if (!isCurrent()) {
         return { status: 'stopped', applied: false };
       }
       if (!response.ok && asset.kind === 'image') {
@@ -796,19 +1274,26 @@ export function AssetLibrary({
           return { ...existing, [assetId]: outcome.status };
         });
       }
-      setStatus(
-        ready
-          ? asset.kind === 'audio'
-            ? '配音已准备好。'
-            : '缩略图已重新生成。'
-          : outcome.status,
-      );
+      if (ready && asset.kind === 'image') {
+        const refreshed = editorProjectStore.getSnapshot()?.project.assets.find(candidate => candidate.id === assetId);
+        if (!refreshed) return { status: 'stopped', applied: false };
+        const thumbnail = await requestVisibleThumbnail.current(assetId, refreshed.sha256, true);
+        if (!isCurrent()) return { status: 'stopped', applied: false };
+        if (thumbnail?.status === 'missing' && thumbnail.reason === 'cache') {
+          setThumbnails(existing => ({ ...existing, [assetId]: { ...thumbnail, reason: 'error', message: '无法读取重建后的缩略图。' } }));
+        }
+      } else if (asset.kind === 'audio') {
+        setStatus(ready ? '' : outcome.status);
+      } else if (response.ok) {
+        setThumbnails(existing => ({ ...existing, [assetId]: { status: 'missing', reason: 'error', message: outcome.status } }));
+      }
       return {
         status: ready ? 'ready' : 'error',
         applied: outcome.applied,
         ...(ready ? {} : { message: outcome.status }),
       };
     } catch (error) {
+      if (!isCurrent()) return { status: 'stopped', applied: false };
       const message =
         error instanceof Error
           ? error.message
@@ -820,11 +1305,26 @@ export function AssetLibrary({
           ...existing,
           [assetId]: message,
         }));
+        setStatus(message);
+      } else {
+        setThumbnails(existing => ({ ...existing, [assetId]: { status: 'missing', reason: 'error', message } }));
       }
-      setStatus(message);
       return { status: 'error', applied: false, message };
     } finally {
-      setBusy(false);
+      if (metadataRefreshes.current.get(assetId) === request) {
+        metadataRefreshes.current.delete(assetId);
+        if (asset.kind === 'image' && editorProjectStore.getProjectInstanceId() === instanceId) {
+          setRebuildingThumbnails(existing => {
+            const next = new Set(existing);
+            next.delete(assetId);
+            return next;
+          });
+        }
+        if (editorProjectStore.getProjectInstanceId() === instanceId &&
+          !Array.from(metadataRefreshes.current.values()).some(operation => operation.instanceId === instanceId)) {
+          setBusy(false);
+        }
+      }
     }
   }, []);
 
@@ -837,45 +1337,58 @@ export function AssetLibrary({
     [refreshAssetMetadata],
   );
 
-  const deleteSelected = async (): Promise<void> => {
+  const deleteSelected = async (targetId = selectedAssetId): Promise<void> => {
     const current = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
     const asset = current?.project.assets.find(
-      (candidate) => candidate.id === selectedAssetId,
+      (candidate) => candidate.id === targetId,
     );
-    if (!current || !asset) return;
+    if (busy || editorProjectStore.getPendingAssetDeleteId() !== null || !current || !asset || instance !== projectInstanceId) return;
     if (
       !window.confirm(
-        `确认删除素材“${asset.name}”？${hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}Main Process 会再次检查全部项目引用。`,
+        `确认删除素材“${asset.name}”？文件删除后无法撤销。${asset.id === selectedAssetId && hasUnsavedMetadata ? '未保存的编辑也会丢弃。' : ''}`,
       )
     ) {
-      setStatus('已取消删除，项目没有发生变化。');
       return;
     }
-    setBusy(true);
-    setStatus('正在检查引用并执行一致性删除…');
+    if (editorProjectStore.getProjectInstanceId() !== instance || editorProjectStore.getSnapshot() !== current) {
+      setStatus('素材状态已变更，请重新确认删除。');
+      return;
+    }
+    let release: (() => void) | undefined;
     try {
+      release = editorProjectStore.beginAssetDelete(asset.id);
+      setStatus('正在删除素材…');
       const response = await window.pandaStage.assets.delete({
         projectRoot: current.projectRoot,
         project: current.project,
         baseRevision: current.revision,
         assetId: asset.id,
       });
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
       const outcome = applyAssetDeleteResponse(
         response,
         editorProjectStore,
       );
-      setAuthoritativeReferences(outcome.references);
-      setStatus(outcome.status);
-      if (outcome.applied) {
+      const activeDetails = liveDetailsAssetId.current === asset.id;
+      if (activeDetails) setAuthoritativeReferences(outcome.references);
+      if (outcome.references.length) {
+        setStatus(activeDetails ? '请先解除引用，再删除素材。'
+          : `${outcome.status} ${outcome.references.map(reference => reference.label).join('、')}`);
+      } else {
+        setStatus(response.ok && !response.cleanupResidualPaths.length ? '' : outcome.status);
+      }
+      if (outcome.applied && activeDetails) {
         setSelectedAssetId(null);
         closeSelectedDetails(false, true);
       }
     } catch (error) {
+      if (editorProjectStore.getProjectInstanceId() !== instance) return;
       setStatus(
         error instanceof Error ? error.message : '素材删除失败。',
       );
     } finally {
-      setBusy(false);
+      release?.();
     }
   };
 
@@ -974,8 +1487,8 @@ export function AssetLibrary({
   }, [flaReviewRequestToken, openFlaReview]);
 
   useEffect(() => {
-    if (view !== 'browser' && flaReviewOpen) closeFlaReview();
-  }, [closeFlaReview, flaReviewOpen, view]);
+    if (!compactImport && view !== 'browser' && flaReviewOpen) closeFlaReview();
+  }, [closeFlaReview, compactImport, flaReviewOpen, view]);
 
   // Portrait Assets keeps operation results and errors visible, but does not
   // reserve a row for the generic steady-state guidance copy.
@@ -1005,6 +1518,9 @@ export function AssetLibrary({
   useEffect(() => {
     if (detailsProjectIdentity.current !== projectIdentity) {
       detailsProjectIdentity.current = projectIdentity;
+      setBusy(false);
+      setStatus('');
+      dismissBriefStatus();
       setCategory(hideHeading ? 'all' : 'background');
       setSearchQuery('');
       setUsageFilter('all');
@@ -1012,13 +1528,15 @@ export function AssetLibrary({
       pendingFocusReturnAssetId.current = null;
       setSelectedAssetId(null);
       setSelectedDetailsOpen(false);
+      setAnimationPreview(null);
       setAuthoritativeReferences([]);
       setHasUnsavedMetadata(false);
       setMetadataErrors({});
+      setRebuildingThumbnails(new Set());
       lastOpenedAssetId.current = null;
       onViewChange('browser');
     }
-  }, [hideHeading, onViewChange, projectIdentity]);
+  }, [dismissBriefStatus, hideHeading, onViewChange, projectIdentity, projectInstanceId]);
 
   return (
     <section
@@ -1030,6 +1548,7 @@ export function AssetLibrary({
       aria-labelledby="asset-library-heading"
       data-testid="asset-library"
       data-asset-library-presentation={resolvedPresentation}
+      data-definition-details-open={Boolean(definitionDetailsAnimation) || undefined}
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node)) {
           setDragOver(false);
@@ -1091,7 +1610,7 @@ export function AssetLibrary({
         snapshot={snapshot}
       />
       ) : null}
-      {view === 'browser' ? flaReviewOpen && flaInspection ? (
+      {flaReviewOpen && flaInspection ? (
         <FlaCompatibilityReviewSession
           inspection={flaInspection}
           onClose={closeFlaReview}
@@ -1105,7 +1624,9 @@ export function AssetLibrary({
           snapshot={snapshot}
           onSoundImported={async (response) => {
             const outcome = applyAssetImportResponse(response, editorProjectStore);
-            setStatus(outcome.status);
+            if (!response.ok || outcome.results?.some(result => result.status === 'failed') ||
+              editorProjectStore.getSnapshot()?.dirty) setStatus(outcome.status);
+            else if (response.status === 'completed') showBriefStatus(outcome.status);
             const metadata = await refreshAudioMetadataBatch(selectImportedAudioAssetIds(response));
             const failure = metadata.failures[0];
             if (failure) throw new Error(failure.message);
@@ -1145,14 +1666,16 @@ export function AssetLibrary({
               response,
               editorProjectStore,
             );
-            setStatus(outcome.status);
+            if (!response.ok || editorProjectStore.getSnapshot()?.dirty) setStatus(outcome.status);
+            else if (response.status === 'completed') showBriefStatus(outcome.status);
           }}
           onSnapshotImported={(response) => {
             const outcome = applyFlaStaticSnapshotCommitResponse(
               response,
               editorProjectStore,
             );
-            setStatus(outcome.status);
+            if (!response.ok || editorProjectStore.getSnapshot()?.dirty) setStatus(outcome.status);
+            else showBriefStatus(outcome.status);
           }}
           onSequenceImported={(response) => {
             const outcome = applyFlaFrameSequenceCommitResponse(
@@ -1162,32 +1685,29 @@ export function AssetLibrary({
             setStatus(response.ok ? '' : outcome.status);
           }}
         />
-      ) : (
+      ) : null}
+      {snapshot && crossProjectImportSession ? (
+        <ProjectResourceImportDialog
+          onClose={() => setCrossProjectImportSession(null)}
+          onImported={(result) => {
+            setCrossProjectImportSession(null);
+            const firstCreatedShotId = result.createdShotIds[0];
+            if (firstCreatedShotId) shotStore.select(firstCreatedShotId);
+            const message = describeCrossProjectImportResult(result);
+            if (result.degradedReuseCount > 0) setStatus(message);
+            else showBriefStatus(message);
+          }}
+          session={crossProjectImportSession}
+          snapshot={snapshot}
+        />
+      ) : null}
+      {view === 'browser' ? !flaReviewOpen && (
         <>
 
             {compactImport ? <nav aria-label="素材分类" className="workbench-asset-categories">
               {WORKBENCH_CATEGORIES.map(tab => <Button key={tab.id} variant="secondary"
                 aria-pressed={workbenchCategory === tab.id} onClick={() => chooseWorkbenchCategory(tab.id)}>{tab.label}</Button>)}
-              <select aria-label="其他素材分类" value={workbenchCategory === 'animation' || workbenchCategory === 'all' ? workbenchCategory : ''}
-                onChange={event => chooseWorkbenchCategory(event.target.value as WorkbenchAssetFilter)}>
-                <option value="" disabled>更多</option><option value="all">全部</option><option value="animation">动画 / Graphic</option>
-              </select>
             </nav> : null}
-          {snapshot && crossProjectImportSession ? (
-            <ProjectResourceImportDialog
-              onClose={() => setCrossProjectImportSession(null)}
-              onImported={(result) => {
-                setCrossProjectImportSession(null);
-                const firstCreatedShotId = result.createdShotIds[0];
-                if (firstCreatedShotId) {
-                  shotStore.select(firstCreatedShotId);
-                }
-                setStatus(describeCrossProjectImportResult(result));
-              }}
-              session={crossProjectImportSession}
-              snapshot={snapshot}
-            />
-          ) : null}
           <div
             className="asset-library-filter-controls"
             data-testid="asset-library-filter-controls"
@@ -1224,29 +1744,22 @@ export function AssetLibrary({
                 ) : null}
               </div>
             </div>
-            <div className="asset-library-usage-filter">
+            {(!compactImport || usageApplies) && <div className="asset-library-usage-filter">
               <button
-                aria-expanded={category !== 'audio' && category !== 'animation' && usageFilterMenuOpen}
+                aria-expanded={usageApplies && usageFilterMenuOpen}
                 aria-haspopup="menu"
-                aria-label={
-                  category === 'audio' || category === 'animation'
-                    ? '按用途筛选（仅图片素材）'
-                    : '按用途筛选'
-                }
+                aria-label="按用途筛选"
                 aria-pressed={usageFilter !== 'all'}
                 className="asset-library-usage-filter-trigger"
                 data-active={usageFilter !== 'all'}
                 data-testid="asset-library-usage-filter"
-                disabled={category === 'audio' || category === 'animation'}
+                disabled={!usageApplies}
                 onClick={() => {
-                  if (category !== 'audio' && category !== 'animation') {
+                  if (usageApplies) {
                     setUsageFilterMenuOpen((open) => !open);
                   }
                 }}
                 ref={usageFilterTriggerRef}
-                title={
-                  category === 'audio' ? '用途筛选仅适用于图片素材' : undefined
-                }
                 type="button"
               >
                 <Filter aria-hidden="true" size={18} />
@@ -1254,7 +1767,7 @@ export function AssetLibrary({
                   <span aria-hidden="true" className="asset-library-usage-filter-active-dot" />
                 ) : null}
               </button>
-              {usageFilterMenuOpen && category !== 'audio' && category !== 'animation' ? (
+              {usageFilterMenuOpen && usageApplies ? (
                 <div
                   aria-label="按用途筛选"
                   className="asset-library-usage-filter-menu"
@@ -1263,14 +1776,7 @@ export function AssetLibrary({
                   ref={usageFilterMenuRef}
                   role="menu"
                 >
-                  {[
-                    { value: 'all' as const, label: '全部' },
-                    ...IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
-                      option.value === 'character'
-                        ? { ...option, label: '人物' }
-                        : option,
-                    ),
-                  ].map((option) => (
+                  {usageFilterOptions.map((option) => (
                     <button
                       aria-checked={usageFilter === option.value}
                       className="asset-library-usage-filter-option"
@@ -1293,7 +1799,24 @@ export function AssetLibrary({
                   ))}
                 </div>
               ) : null}
-            </div>
+            </div>}
+            {compactImport && (
+              <div className="workbench-asset-sort-control">
+                <DecorativeIcon className="workbench-asset-sort-icon" icon={ArrowDownWideNarrow} size={16} />
+                <select aria-label="素材排序" title="素材排序" className="workbench-asset-sort" value={browserSort}
+                  onChange={event => updateBrowsingPreferences({ sort: event.target.value as BrowserSort })}>
+                  <option value="name">名称 ↑</option>
+                  <option value="name-descending">名称 ↓</option>
+                  {workbenchCategory !== 'actions' && <option value="type">类型</option>}
+                </select>
+              </div>
+            )}
+            {unusedFilterApplies && <button type="button" className="asset-browser-unused-filter"
+              aria-label="仅显示未引用素材" aria-pressed={unusedOnly} title="仅显示未引用素材" onClick={() => {
+                if (clearSelectedAsset()) setUnusedOnly(value => !value);
+              }}>
+              <DecorativeIcon icon={Link2Off} size={16} />
+            </button>}
           </div>
           <div
             className="asset-library-browser"
@@ -1317,23 +1840,67 @@ export function AssetLibrary({
                 </button>
               ))}
             </nav> : null}
-            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} grid={display === 'grid'} onPreview={onPreviewDraft}
-              viewToggle={<Button variant="secondary" aria-label="切换动作视图" onClick={() => setViewOverride(display === 'grid' ? 'list' : 'grid')}>
-                {display === 'grid' ? '列表' : '网格'}
-              </Button>} /> : <div className="asset-library-content">
-              {snapshot ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
+            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft) => {
+              closeAudioPreview();
+              onPreviewDraft(draft);
+            } : undefined}
+              nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
+                onKeyDown={compactImport ? event => {
+                  const target = event.target;
+                  if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target)) return;
+                  const itemId = target.closest<HTMLElement>('[data-asset-browser-item-id]')?.dataset.assetBrowserItemId;
+                  if (!itemId) return;
+                  browserSelection.onKeyDown(event);
+                  if (event.defaultPrevented || event.key !== 'F2' || event.nativeEvent.isComposing || event.keyCode === 229 ||
+                    target.closest('input, textarea, select, [contenteditable], [role="menu"]')) return;
+                  if (itemId && openInlineRename(itemId)) { event.preventDefault(); event.stopPropagation(); }
+                } : undefined}
+                onClick={compactImport ? event => {
+                  if (!(event.target as Element).closest('.asset-browser-item, .asset-browser-batch, button, input, select, textarea, [role="menu"]')) browserSelection.clear();
+                } : undefined}>
+              {snapshot && !compactImport ? <BatchImageControls key={JSON.stringify([projectIdentity, category, usageFilter, searchQuery])}
                 snapshot={snapshot} images={visibleItems.flatMap((item) =>
                   item.kind === 'asset' && item.entry.asset.kind === 'image' ? [item.entry.asset] : [],
                 )} /> : null}
+              {snapshot && compactImport && batchTarget === batchKey && batchImages?.length ?
+                <BatchImageControls key={batchKey} snapshot={snapshot} images={batchImages} onClose={() => {
+                  setBatchTarget(null);
+                  if (batchInvoker.current) focusAssetCard(batchInvoker.current);
+                }} /> : null}
               {snapshot ? (
   <AssetGrid
+                key={compactImport ? projectIdentity : undefined}
                 project={snapshot.project}
                 projectRoot={snapshot.projectRoot}
                 display={compactImport ? display : undefined}
-                selectedItemId={currentItem?.id}
-                onItemSelect={compactImport ? selectItem : undefined}
+                selectedItemIds={browserSelection.selectedIds}
+                onItemSelect={compactImport ? (item, mode) => {
+                  if (findCurrentItem(item.id)) browserSelection.select(item.id, mode);
+                } : undefined}
                 onItemActivate={compactImport ? activateItem : undefined}
-                onItemContext={compactImport ? item => selectItem(item, true) : undefined}
+                sharedImageIds={sharedImageIds}
+                canDragAsset={assetId => !editorProjectStore.isAssetDeletePending(assetId)}
+                onItemDragStart={compactImport ? (item, dataTransfer) => {
+                  if (!findCurrentItem(item.id)) return false;
+                  const current = editorProjectStore.getSnapshot();
+                  const targetShot = shotStore.getCurrentShotId();
+                  browserSelection.select(item.id);
+                  if (current && projectInstanceId !== null && targetShot) {
+                    writeAssetBrowserDropTarget(dataTransfer, {
+                      projectId: current.project.id, projectInstanceId, projectRevision: current.revision, shotId: targetShot,
+                    });
+                  }
+                  return Boolean(current && projectInstanceId !== null && targetShot);
+                } : undefined}
+                itemCommands={compactImport ? itemCommands : undefined}
+                animationPreviewItemId={animationPreview?.projectIdentity === projectIdentity ? animationPreview.itemId : null}
+                previewAvailable={compactImport ? mediaPreviewAvailable : undefined}
+                onCloseAnimationPreview={compactImport ? closeAnimationPreview : undefined}
+                itemEditor={activeRenameDraft ? item => item.id === activeRenameDraft.itemId ? (
+                  <AssetInlineRename name={activeRenameDraft.originalName} draft={activeRenameDraft.value}
+                    onChange={value => setRenameDraft(current => current ? { ...current, value } : null)}
+                    onSave={() => saveInlineRename(activeRenameDraft)} onCancel={() => finishInlineRename(activeRenameDraft)} />
+                ) : null : undefined}
                 draggingAssetId={draggingAssetId}
                 onDragEnd={() => {
                   setDraggingAssetId(null);
@@ -1350,22 +1917,16 @@ export function AssetLibrary({
                   void refreshAssetMetadata(assetId)
                 }
                 onSelect={selectAsset}
-                onThumbnailError={(assetId) => {
-                  setThumbnails((current) =>
-                    current[assetId]?.status === 'missing'
-                      ? current
-                      : {
-                          ...current,
-                          [assetId]: {
-                            status: 'missing',
-                            reason: 'error',
-                          },
-                        },
-                  );
+                onThumbnailError={(assetId, attempted) => {
+                  setThumbnails(current => current[assetId] === attempted
+                    ? { ...current, [assetId]: thumbnailStateAfterDecodeError(attempted) }
+                    : current);
                 }}
                 emptyMessage={
                   isSearchActive
                     ? '没有匹配的素材'
+                    : unusedAssetIds
+                      ? '没有未引用素材'
                     : category === 'animation'
                       ? '还没有已导入的动画'
                     : isUsageFilterActive
@@ -1388,6 +1949,7 @@ export function AssetLibrary({
                 selectedAssetId={selectedAssetId}
                 metadataErrors={metadataErrors}
                 thumbnails={thumbnails}
+                rebuildingThumbnails={rebuildingThumbnails}
                 items={pageItems}
               />
 ) : (
@@ -1431,53 +1993,51 @@ export function AssetLibrary({
               ) : null}
             </div>}
             {compactImport && workbenchCategory !== "actions" && <div className="workbench-asset-footer">
-              <Button variant="secondary" aria-label="切换素材视图" onClick={() => setViewOverride(display === "grid" ? "list" : "grid")}>
+              <Button variant="secondary" aria-label="切换素材视图" onClick={() => updateBrowsingPreferences({ display: display === 'grid' ? 'list' : 'grid' })}>
                 {display === "grid" ? "列表" : "网格"}
               </Button>
-              <Menu.Root open={itemMenuOpen && Boolean(currentItem)} onOpenChange={setItemMenuOpen}>
-                <Menu.Trigger asChild><Button variant="secondary" disabled={!currentItem}>素材操作</Button></Menu.Trigger>
-                <Menu.Portal><Menu.Content className="workbench-menu">
-                  <Menu.Item disabled={!currentItem || busy || Boolean(currentItem && placementReason(currentItem))} onSelect={() => currentItem && activateItem(currentItem)}>放入镜头</Menu.Item>
-                  <Menu.Item disabled={currentItem?.kind !== "asset"} onSelect={() => currentItem?.kind === "asset" && isCurrentLibraryProject() && selectAsset(currentItem.entry.asset.id)}>素材详情</Menu.Item>
-                </Menu.Content></Menu.Portal>
-              </Menu.Root>
-              <Button disabled={!currentItem || busy || Boolean(currentItem && placementReason(currentItem))}
-                title={currentItem && placementReason(currentItem)} onClick={() => currentItem && activateItem(currentItem)}>放入镜头</Button>
             </div>}
           </div>
         </>
       ) : (
         <section
           aria-labelledby="asset-details-view-heading"
-          className="asset-details-view"
+          className={`asset-details-view${compactImport ? ' asset-details-view-compact' : ''}`}
           data-testid="asset-details-view"
+          ref={compactImport ? detailsDialogRef : undefined}
         >
-          <div className="asset-details-view-heading">
-            <div>
+          {compactImport ? <h3 id="asset-details-view-heading" className="asset-library-heading-visually-hidden">素材详情</h3> : (
+            <div className="asset-details-view-heading">
+              <div>
               <p className="eyebrow">素材浏览</p>
               <h3 id="asset-details-view-heading">素材详情</h3>
+              </div>
+              <button data-testid="asset-details-back" onClick={() => onViewChange('browser')} type="button">
+                返回素材库
+              </button>
             </div>
-            <button
-              data-testid="asset-details-back"
-              onClick={() => onViewChange('browser')}
-              type="button"
-            >
-              返回素材库
-            </button>
-          </div>
-          {!selectedDetailsOpen ? (
+          )}
+          {compactImport || !selectedDetailsOpen ? (
             <AssetDetails
-              key={selectedAsset?.id ?? 'empty'}
+              key={`${projectIdentity}:${selectedAsset?.id ?? 'empty'}`}
               asset={selectedAsset}
-              busy={busy}
+              busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
+              metadataEditingDisabled={selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id)}
               onCancelEdit={() => closeSelectedDetails(true, true)}
               onDelete={() => void deleteSelected()}
               metadataError={
                 selectedAsset ? metadataErrors[selectedAsset.id] : undefined
               }
               onDraftChange={reportMetadataDraftChange}
-              onRequestClose={() => closeSelectedDetails()}
+              onBack={compactImport ? () => closeSelectedDetails() : undefined}
+              onRequestClose={compactImport ? undefined : () => closeSelectedDetails()}
+              mediaPreview={compactImport && snapshot && selectedAsset ? {
+                projectRoot: snapshot.projectRoot, enabled: mediaPreviewAvailable,
+                onPlayAudio: () => { if (isCurrentLibraryProject()) startAudioPreview(selectedAsset); },
+                onOpenImage: closeAudioPreview,
+              } : undefined}
               onSaveImageMetadata={saveImageMetadata}
+              onSaveAudioMetadata={saveAudioMetadata}
               onRefreshMetadata={
                 selectedAsset
                   ? () => void refreshAssetMetadata(selectedAsset.id)
@@ -1485,11 +2045,12 @@ export function AssetLibrary({
               }
               references={references}
               thumbnail={selectedAsset ? thumbnails[selectedAsset.id] : undefined}
+              thumbnailRebuilding={selectedAsset ? rebuildingThumbnails.has(selectedAsset.id) : undefined}
             />
           ) : null}
         </section>
       )}
-      {selectedAsset && selectedDetailsOpen ? (
+      {!compactImport && selectedAsset && selectedDetailsOpen ? (
         <section
           role="presentation"
           className="asset-details-overlay"
@@ -1555,13 +2116,15 @@ export function AssetLibrary({
               <AssetDetails
                 key={selectedAsset.id}
                 asset={selectedAsset}
-                busy={busy}
+                busy={busy || (selectedAsset !== null && editorProjectStore.isAssetDeletePending(selectedAsset.id))}
+                metadataEditingDisabled={editorProjectStore.isAssetDeletePending(selectedAsset.id)}
                 onCancelEdit={() => closeSelectedDetails(true, true)}
                 onDelete={() => void deleteSelected()}
                 metadataError={metadataErrors[selectedAsset.id]}
                 onDraftChange={reportMetadataDraftChange}
                 onRequestClose={() => closeSelectedDetails()}
                 onSaveImageMetadata={saveImageMetadata}
+                onSaveAudioMetadata={saveAudioMetadata}
                 onRefreshMetadata={() =>
                   void refreshAssetMetadata(selectedAsset.id)
                 }
@@ -1573,7 +2136,56 @@ export function AssetLibrary({
           </div>
         </section>
       ) : null}
+      {definitionDetailsAnimation && animationDetails && snapshot && (
+        <AnimationDefinitionDetails
+          key={`${projectIdentity}:${definitionDetailsAnimation.id}`}
+          animation={definitionDetailsAnimation}
+          project={snapshot.project}
+          projectRoot={snapshot.projectRoot}
+          projectInstanceId={projectInstanceId}
+          previewAvailable={mediaPreviewAvailable}
+          onBeforeOpenPreview={closeAudioPreview}
+          onClose={() => closeAnimationDetails(animationDetails.itemId, true)}
+          onDraftChange={reportAnimationDraftChange}
+          onSaveMetadata={saveAnimationMetadata}
+          onDuplicateNative={(definitionId) => {
+            try {
+              const duplicated = layerStore.duplicateNativeGraphicDefinition(definitionId);
+              showBriefStatus(`已创建独立副本“${duplicated.name}”`);
+            } catch (error) {
+              setStatus(error instanceof Error ? error.message : '创建独立副本失败。');
+            }
+          }}
+          onDeleteNative={(definitionId) => {
+            try {
+              const released = layerStore.deleteNativeGraphicDefinition(definitionId);
+              setHasUnsavedAnimationDraft(false);
+              setAnimationDetails(null);
+              showBriefStatus(
+                released.length > 0
+                  ? `已删除原生元件；${released.length} 个素材仍保留在素材库。`
+                  : '已删除原生元件。',
+              );
+              return { ok: true };
+            } catch (error) {
+              const message = error instanceof Error ? error.message : '删除原生元件失败。';
+              return { ok: false, message };
+            }
+          }}
+        />
+      )}
+      {imagePreview && imageAsset && liveSnapshot && (
+        <AssetImagePreview asset={imageAsset} projectRoot={liveSnapshot.projectRoot} onClose={() => {
+          setImagePreview(null);
+          focusAssetCard(imagePreview.itemId);
+        }} />
+      )}
+      {audioPreview && audioAsset && liveSnapshot && (
+        <AssetAudioPreview key={audioPreview.requestId} projectRoot={liveSnapshot.projectRoot}
+          assetId={audioAsset.id} sha256={audioPreview.sha256} name={audioAsset.name} onClose={closeAudioPreview} />
+      )}
       {status ? <output className="asset-library-status">{status}</output> : null}
+      {!status && briefStatus ? <output className="asset-library-status" {...briefStatusHandlers}>{briefStatus.text}</output> : null}
     </section>
   );
 }

@@ -46,15 +46,20 @@ const depHarness = vi.hoisted(() => {
       callbackIndex = 0;
       effectIndex = 0;
     },
-    useState<T>(initial: T): [T, (next: T | ((prev: T) => T)) => void] {
+    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
       const idx = stateIndex++;
-      if (!(idx in states)) states[idx] = initial;
+      if (!(idx in states)) {
+        states[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+      }
       const setState = (next: T | ((prev: T) => T)): void => {
         const prev = states[idx] as T;
         states[idx] =
           typeof next === 'function' ? (next as (p: T) => T)(prev) : next;
       };
       return [states[idx] as T, setState];
+    },
+    useMemo<T>(factory: () => T): T {
+      return factory();
     },
     useRef<T>(initial: T): { current: T } {
       const idx = refIndex++;
@@ -116,6 +121,7 @@ vi.mock('react', async (importOriginal) => {
   return {
     ...actual,
     useState: depHarness.useState,
+    useMemo: depHarness.useMemo,
     useRef: depHarness.useRef,
     useCallback: depHarness.useCallback,
     useEffect: depHarness.useEffect,

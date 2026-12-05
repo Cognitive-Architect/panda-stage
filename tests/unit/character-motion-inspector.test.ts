@@ -12,6 +12,8 @@ import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+import { AnimationCurveDraftDispatch } from '../../src/renderer/features/timeline/AnimationCurveDraft';
+import { buildLegPairFixture, LEG_PAIR_BONE_IDS } from '../helpers/boneTreeFixtures';
 import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -166,7 +168,8 @@ it('puts root and part transforms before optional actions and retains the select
       : character),
   });
   const actionId = '71000000-0000-4000-8000-000000000001';
-  const authored = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId, startMs: 0, endMs: 500 });
+  const initialEvent = upsertCharacterActionEvent(project, IDS.shot, data.layerId, { actionId, startMs: 0, endMs: 500 });
+  const authored = upsertCharacterActionEvent(initialEvent, IDS.shot, data.layerId, { actionId, startMs: 1_000, endMs: 1_500 });
   editorProjectStore.open('D:/character-action-with-clip.pandastage', authored);
   shotStore.select(IDS.shot);
   selectionStore.select(data.layerId);
@@ -202,6 +205,17 @@ it('puts root and part transforms before optional actions and retains the select
     const update = [...actions().querySelectorAll('button')].find(b => b.textContent === '更新')!;
     await act(async () => update.click());
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.find(event => event.type === 'character-action')?.startMs).toBe(125);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    const second = authored.shots[0]!.timelineEvents.find(event => event.type === 'character-action' && event.startMs === 1000)!;
+    await act(async () => selectionStore.selectCharacterAction(second.id));
+    const context = actions().querySelector('[data-testid="character-action-inspector-context"]')!;
+    expect(context.textContent).toContain('挥手');
+    expect(context.textContent).toContain('00:01.000 – 00:01.500');
+    expect(actions().querySelectorAll('[aria-label="角色动作段"] > li')).toHaveLength(1);
+    expect(actions().querySelector<HTMLInputElement>('[aria-label="动作开始时间"]')!.value).toBe('1000');
+    await act(async () => context.querySelector<HTMLButtonElement>('button')!.click());
+    expect(selectionStore.getSelectedCharacterActionId()).toBeNull();
+    expect(actions().querySelectorAll('[aria-label="角色动作段"] > li')).toHaveLength(2);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   } finally {
     await act(async () => root.unmount());
@@ -277,8 +291,9 @@ it('cancels stale Inspector drafts on seek and keeps validation failures out of 
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     expect(element.querySelector<HTMLInputElement>('[aria-label="旋转 °"]')!.value).toBe('0');
     input = element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
-    await act(async () => { input.focus(); props(input).onChange!({ target: { value: '0' } }); element.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
-    expect(element.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => { input.focus(); props(input).onChange!({ target: { value: '0' } }); });
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    expect(element.querySelector('.ui-numeric-field-error')?.textContent).toBeTruthy();
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
@@ -287,7 +302,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
   try {
     const input = element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
     await act(async () => { input.focus(); props(input).onChange!({ target: { value: '125' } }); });
-    await act(async () => props(input).onKeyDown!({ key: 'Enter', currentTarget: input, preventDefault() {} }));
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
     const authored = editorProjectStore.getSnapshot()!.project;
     const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip!;
     expect(clip.tracks.map(t => t.property)).toEqual(['transform.scaleX', 'transform.scaleY']);
@@ -318,7 +333,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip).toEqual(clip);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
-it.each([true, false])('commits numeric steps, Apply and Reset once through the same facade (autoKey=%s)', async autoKey => {
+it.each([true, false])('commits numeric steps, direct Enter/blur and Reset once through the same facade without redundant Apply button (autoKey=%s)', async autoKey => {
   const { data, element, root } = await mount('graphic', autoKey);
   const panel = () => element.querySelector('[data-testid="character-part-transform-panel"]')!;
   const button = (label: string) => [...panel().querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label || b.getAttribute('aria-label') === label)!;
@@ -327,6 +342,7 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     expect(element.querySelectorAll('.character-motion-controls')).toHaveLength(1);
     expect(element.querySelector('.character-motion-controls')!.closest('[data-testid="character-motion-inspector-section"]')).not.toBeNull();
     expect(element.querySelectorAll('summary').item(0).textContent).toBe('变换');
+    expect(button('应用变换')).toBeUndefined();
     const x = input('位置 X');
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '12' } }); });
     const step = async (field: HTMLInputElement, key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })); });
@@ -342,7 +358,9 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     expect(input('缩放 %').value).toBe('100');
     const y = input('位置 Y');
     await act(async () => { y.focus(); props(y).onChange!({ target: { value: '24' } }); });
-    await act(async () => { button('应用变换').click(); y.blur(); });
+    // Enter commits once; subsequent blur must NOT create a duplicate History entry.
+    await act(async () => y.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    await act(async () => y.blur());
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(4);
     const committed = editorProjectStore.getSnapshot()!.project;
     await act(async () => { x.focus(); props(x).onChange!({ target: { value: '80' } }); });
@@ -356,7 +374,7 @@ it.each([true, false])('commits numeric steps, Apply and Reset once through the 
     await act(async () => editorProjectStore.redo());
     expect(editorProjectStore.getSnapshot()!.project).toEqual(reset);
     expect(panel().querySelectorAll('input')).toHaveLength(4);
-    expect(panel().textContent).not.toMatch(/水平翻转|不透明度|离开输入框|位置为相对/);
+    expect(panel().textContent).not.toMatch(/水平翻转|不透明度|离开输入框|位置为相对|应用变换/);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
 it('submits a field on blur and clamps numeric scale steps without duplicate or out-of-range commands', async () => {
@@ -364,7 +382,8 @@ it('submits a field on blur and clamps numeric scale steps without duplicate or 
   const scale = () => element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!;
   const change = async (value: string) => {
     const field = scale();
-    await act(async () => { field.focus(); props(field).onChange!({ target: { value } }); field.blur(); });
+    await act(async () => { field.focus(); props(field).onChange!({ target: { value } }); });
+    await act(async () => field.blur());
   };
   try {
     await change('5');
@@ -378,4 +397,56 @@ it('submits a field on blur and clamps numeric scale steps without duplicate or 
     expect(scale().value).toBe('2000');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
   } finally { await act(async () => root.unmount()); element.remove(); }
+});
+
+it('follows the formal Part and Bone targets and returns to the same Character', async () => {
+  const data = buildLegPairFixture();
+  editorProjectStore.open('D:/test-inspector-bone-context', data.project);
+  shotStore.select(data.shotId);
+  timelineUiStore.seek(0, data.project.shots[0]!.durationMs);
+  selectionStore.select(data.layerId);
+  selectionStore.selectCharacterPart(data.partIds[2]!);
+  const element = document.createElement('div');
+  document.body.append(element);
+  const root = createRoot(element);
+  const onPreview = vi.fn();
+  try {
+    await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, {
+      value: onPreview, children: createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+    })));
+    const bonePanel = element.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
+    expect(element.querySelector('[data-testid="character-part-transform-panel"]')).not.toBeNull();
+    await act(async () => selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot));
+    const boneIdentity = element.querySelector('[data-testid="right-inspector-bone-context"]')!;
+    expect(boneIdentity.querySelector('strong')!.textContent).toBe('左脚');
+    expect(boneIdentity.textContent).toContain('左小腿');
+    expect(element.querySelector('[data-testid="character-bone"]')).toBe(bonePanel);
+    expect(bonePanel.open).toBe(true);
+    expect(bonePanel.querySelector('select')!.value).toBe(LEG_PAIR_BONE_IDS.leftFoot);
+    expect(element.querySelector('[data-testid="layer-transform-panel"]')).toBeNull();
+    await act(async () => boneIdentity.querySelector<HTMLButtonElement>('button')!.click());
+    expect(selectionStore.getSelectedBoneId()).toBeNull();
+    expect(selectionStore.getSelectedLayerId()).toBe(data.layerId);
+    expect(element.querySelector('[data-testid="layer-transform-panel"]')).not.toBeNull();
+    const tools = element.querySelector<HTMLElement>('[data-testid="character-professional-tools"]')!;
+    expect(tools.getAttribute('data-active-task')).toBe('');
+    const openTemplates = tools.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-templates"]')!;
+    await act(async () => openTemplates.click());
+    expect(tools.getAttribute('data-active-task')).toBe('templates');
+    const template = tools.querySelector<HTMLElement>('[data-testid="character-motion-templates"]')!;
+    const amplitude = template.querySelector<HTMLInputElement>('input[type="number"]')!;
+    await act(async () => props(amplitude).onChange!({ target: { value: '155' } }));
+    const preview = [...template.querySelectorAll('button')].find(button => button.textContent === '预览')!;
+    await act(async () => preview.click());
+    expect(onPreview).toHaveBeenLastCalledWith(expect.objectContaining({ layerId: data.layerId }));
+    const back = [...tools.querySelectorAll('button')].find(button => button.textContent === '返回角色属性')!;
+    await act(async () => back.click());
+    expect(tools.getAttribute('data-active-task')).toBe('');
+    expect(onPreview).toHaveBeenLastCalledWith(null);
+    expect(amplitude.value).toBe('155');
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
+  } finally {
+    await act(async () => root.unmount());
+    element.remove();
+  }
 });

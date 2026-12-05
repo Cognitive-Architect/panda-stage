@@ -16,37 +16,30 @@ function source(path: string): string {
 }
 
 describe('Issue #481 Shot polish', () => {
-  it('keeps the landscape empty copy inline while preserving natural narrow wrapping', () => {
+  it('keeps the empty state compact and free of storyboard filler', () => {
     const project = migrateProject({
       ...exampleProject,
       shots: [],
     });
     const markup = renderToStaticMarkup(
       createElement(ShotList, {
-        inlineEmptyCopy: true,
         onCreate: () => false,
         onMove: noop,
         onSelect: noop,
         selectedShotId: null,
         shots: project.shots,
         showCreateForm: false,
-        showStoryboardCue: true,
       }),
     );
-    const styles = source('src/renderer/styles.css');
+    const styles = source(
+      'src/renderer/styles/features/shots/s18-01--compact-shot-list.css',
+    );
 
-    expect(markup).toContain(
-      'shot-list-empty shot-list-empty-inline-copy',
-    );
-    expect(markup).toContain(
-      '<strong>还没有镜头，</strong>先新建一个吧。',
-    );
-    expect(styles).toContain('.shot-list-empty-inline-copy');
-    expect(styles).toContain(
-      'grid-template-columns: minmax(0, 1fr);',
-    );
-    expect(styles).toContain('grid-column: 1 / -1;');
-    expect(styles).toContain('min-width: 0;');
+    expect(markup).toContain('class="shot-list-empty"');
+    expect(markup).toContain('<strong>还没有镜头</strong>');
+    expect(markup).not.toContain('shot-empty-storyboard');
+    expect(styles).toContain('.shot-list-item-main');
+    expect(styles).toContain('aspect-ratio: 16 / 9;');
   });
 
   it('removes only the landscape Shot create resource heading and keeps direct labeling and compact actions', () => {

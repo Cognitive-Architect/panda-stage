@@ -1,5 +1,5 @@
-import * as Menu from '@radix-ui/react-dropdown-menu';
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, type UIEventHandler } from 'react';
+import { ArrowLeftToLine, ArrowRightToLine, Eye, EyeOff, Move, ScanFace, Vibrate, ZoomIn } from 'lucide-react';
 import {
   ACTION_PRESETS,
   type ActionPresetId,
@@ -9,8 +9,9 @@ import {
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { MoreHorizontal } from 'lucide-react';
-import { Button, DecorativeIcon, IconButton } from '../../ui';
+import { DecorativeIcon } from '../../ui';
+import { AssetObjectMenu } from '../assets/AssetObjectMenu';
+import { assetSelectionMode, useAssetBrowserSelection } from '../assets/useAssetBrowserSelection';
 import { actionPresetStore } from './actionPresetStore';
 import { isSupportedLayerMotionLayer } from '../properties/layerTransformTemporalGuard';
 import { UserMotionPresetControls } from './UserMotionPresetControls';
@@ -26,19 +27,24 @@ function presetById(id: ActionPresetId) {
   return ACTION_PRESETS.find((preset) => preset.id === id)!;
 }
 
-/**
- * Day 25 action preset panel. Reads the current editor selection and exposes
- * the eight presets. Buttons disable when nothing is selected, the selection
- * is the background or a locked layer, or (for expression presets) the layer
- * is not a character. Application is delegated entirely to the bridge store,
- * which routes through history; this component never manipulates the stage.
- */
-export function ActionPresetPanel({ onPreview, compact = false, query = '', grid = false, viewToggle }: {
+const presetIcons = {
+  'enter-left': ArrowRightToLine,
+  'enter-right': ArrowLeftToLine,
+  'move-to': Move,
+  'scale-emphasis': ZoomIn,
+  shake: Vibrate,
+  'expression-switch': ScanFace,
+  'fade-in': Eye,
+  'fade-out': EyeOff,
+} satisfies Record<ActionPresetId, typeof Eye>;
+
+export function ActionPresetPanel({ onPreview, compact = false, query = '', nameDescending = false, contentRef, onScroll }: {
   onPreview?: (project: Project) => void;
   compact?: boolean;
   query?: string;
-  grid?: boolean;
-  viewToggle?: ReactNode;
+  nameDescending?: boolean;
+  contentRef?: Ref<HTMLDivElement>;
+  onScroll?: UIEventHandler<HTMLDivElement>;
 }): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -63,12 +69,16 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
   const [activePresetId, setActivePresetId] = useState<ActionPresetId | null>(
     null,
   );
-  const [selection, setSelection] = useState<ActionPresetId | null>(null);
-  const [context, setContext] = useState<ActionPresetId | null>(null);
   const [formTarget, setFormTarget] = useState('');
   const form = useRef<HTMLDivElement>(null);
-  const target = JSON.stringify([editorProjectStore.getProjectInstanceId(), shotId, selectedLayerId]);
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  const projectIdentity = JSON.stringify([snapshot?.projectRoot, project?.id, instanceId]);
+  const target = JSON.stringify([projectIdentity, shotId, selectedLayerId]);
+  const targetIsCurrent = () => editorProjectStore.getProjectInstanceId() === instanceId &&
+    shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === selectedLayerId;
   const openPreset = (id: ActionPresetId) => {
+    if (!targetIsCurrent()) return;
+    setStatus('');
     setFormTarget(target);
     setActivePresetId(id);
   };
@@ -111,10 +121,32 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
     return false;
   };
 
-  const apply = (id: ActionPresetId, params: CreatePresetEventsParams): void => {
+  const blockedReason = (id: ActionPresetId): string | undefined => {
+    if (!layer) return '请先选择图层。';
+    if (isBackground) return '背景图层不能应用动作预设。';
+    if (isLocked) return '图层已锁定。';
+    if (presetDisabled(id)) return '此动作需要带有可用表情的角色。';
+    return undefined;
+  };
+
+  const runPreset = (id: ActionPresetId, params: CreatePresetEventsParams, preview = false): void => {
+    if (!targetIsCurrent() || formTarget !== target || activePresetId !== id) {
+      setStatus('目标已变更，请重新打开动作参数。');
+      return;
+    }
+    if (preview) {
+      const draft = actionPresetStore.preview(id, params);
+      if (draft.ok) {
+        setStatus('');
+        onPreview?.(draft.project);
+      } else {
+        setStatus(draft.errors?.join('；') ?? '无法预览此动作。');
+      }
+      return;
+    }
     const result = actionPresetStore.apply(id, params);
     if (result.ok) {
-      setStatus(`已应用：${presetById(id).label}`);
+      setStatus(compact ? '' : `已应用：${presetById(id).label}`);
       setActivePresetId(null);
     } else {
       setStatus(result.errors?.join('；') ?? '应用失败。');
@@ -125,47 +157,72 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
     ? presetById(activePresetId)
     : null;
   useEffect(() => {
-    if (compact && activePreset) form.current?.scrollIntoView({ block: 'nearest' });
+    if (activePresetId && !activePreset) setActivePresetId(null);
+  }, [activePreset, activePresetId]);
+
+  useEffect(() => {
+    if (compact && activePreset) {
+      form.current?.focus({ preventScroll: true });
+      form.current?.scrollIntoView({ block: 'nearest' });
+    }
   }, [activePreset, compact]);
   const normalizedQuery = query.trim().toLowerCase();
-  const presets = ACTION_PRESETS.filter(preset => preset.label.toLowerCase().includes(normalizedQuery));
+  const presets = useMemo(() => {
+    const filtered = ACTION_PRESETS.filter(preset => preset.label.toLowerCase().includes(normalizedQuery));
+    if (compact) {
+      const direction = nameDescending ? -1 : 1;
+      filtered.sort((left, right) => direction * left.label.localeCompare(right.label, 'zh-CN'));
+    }
+    return filtered;
+  }, [compact, nameDescending, normalizedQuery]);
+  const orderedIds = useMemo(() => presets.map(preset => preset.id), [presets]);
+  const browserSelection = useAssetBrowserSelection(projectIdentity, orderedIds);
+  const openBrowserPreset = (id: ActionPresetId) => {
+    if (!targetIsCurrent() || !orderedIds.includes(id)) return false;
+    const reason = blockedReason(id);
+    if (reason) {
+      setStatus(reason);
+      return false;
+    }
+    openPreset(id);
+    if (activePresetId === id && formTarget === target) form.current?.focus({ preventScroll: true });
+    return true;
+  };
   const inactiveReason = !layer || isBackground ? '选择一个可编辑图层' : isLocked ? '图层已锁定' : undefined;
 
   return (
     <section
       className="action-preset-panel"
-      data-display={grid ? 'grid' : 'list'}
+      data-display="list"
       data-compact={compact || undefined}
       data-testid="action-preset-panel"
       data-has-selection={String(Boolean(layer) && !isBackground)}
     >
-      {compact ? inactiveReason && <span>{inactiveReason}</span> : <div>
+      {!compact && <div>
         <p className="eyebrow">动作预设</p>
         <h3>动作预设</h3>
       </div>}
       {presets.length === 0 && <span>没有匹配的动作</span>}
-      <div className="action-preset-content">
-        <div className="action-preset-grid">
+      <div className="action-preset-content" ref={contentRef} onScroll={onScroll}
+        onClick={compact ? event => {
+          if ((event.target as Element).matches('.action-preset-content, .action-preset-grid')) browserSelection.clear();
+        } : undefined}>
+        <div className="action-preset-grid" onKeyDown={compact ? browserSelection.onKeyDown : undefined}>
           {presets.map((preset) => compact ? (
-            <Menu.Root key={preset.id} open={context === preset.id} onOpenChange={open => setContext(open ? preset.id : null)}>
-              <div className="workbench-preset-row" onContextMenu={event => {
-                event.preventDefault();
-                setSelection(preset.id);
-                setContext(preset.id);
-              }}>
-                <Button variant="secondary" data-testid={`preset-${preset.id}`} aria-pressed={selection === preset.id}
-                  title={presetDisabled(preset.id) ? inactiveReason ?? '需要支持此动作的角色和表情' : preset.description}
-                  onClick={() => setSelection(preset.id)}
-                  onDoubleClick={() => { if (!presetDisabled(preset.id)) openPreset(preset.id); }}>
-                  {preset.label}
-                </Button>
-                <Menu.Trigger asChild><IconButton variant="secondary" aria-label={preset.label + '的操作'}
-                  title="动作操作" icon={<DecorativeIcon icon={MoreHorizontal} />} /></Menu.Trigger>
-              </div>
-              <Menu.Portal><Menu.Content className="workbench-menu">
-                <Menu.Item disabled={presetDisabled(preset.id)} onSelect={() => openPreset(preset.id)}>应用动作…</Menu.Item>
-              </Menu.Content></Menu.Portal>
-            </Menu.Root>
+            <AssetObjectMenu key={`${projectIdentity}:${preset.id}`} itemId={preset.id} label={preset.label}
+              onTarget={() => browserSelection.select(preset.id, 'context')}
+              commands={[{ id: 'apply-preset', label: '应用动作…',
+                reason: blockedReason(preset.id),
+                run: () => openBrowserPreset(preset.id) }]}>
+              <button type="button" className="workbench-preset-row" data-testid={`preset-${preset.id}`}
+                data-asset-browser-target aria-pressed={browserSelection.selectedIds.has(preset.id)}
+                title={preset.description} aria-description={preset.description}
+                onClick={event => { browserSelection.select(preset.id, assetSelectionMode(event)); setStatus(''); }}
+                onDoubleClick={() => openBrowserPreset(preset.id)}>
+                <DecorativeIcon icon={presetIcons[preset.id]} size={16} />
+                <span>{preset.label}</span>
+              </button>
+            </AssetObjectMenu>
           ) : (
             <button
               key={preset.id}
@@ -181,10 +238,12 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
           ))}
         </div>
         {activePreset ? (
-          <div ref={form}>
+          <div ref={form} tabIndex={compact ? -1 : undefined}>
             <PresetParameterForm
+              key={activePreset.id}
               characterExpressions={characterExpressions}
-              onApply={(params) => apply(activePreset.id, params)}
+              onApply={(params) => runPreset(activePreset.id, params)}
+              onPreview={compact && onPreview ? (params) => runPreset(activePreset.id, params, true) : undefined}
               onCancel={() => setActivePresetId(null)}
               preset={activePreset}
             />
@@ -207,11 +266,6 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', grid
           ) : null}
         <output data-testid="action-preset-status">{compact && status === '选择图层后应用动作预设。' ? '' : status}</output>
       </div>
-      {compact && <div className="workbench-asset-footer">
-        {viewToggle}
-        <Button variant="primary" disabled={!selection || presetDisabled(selection) || !presets.some(preset => preset.id === selection)}
-          onClick={() => { if (selection) openPreset(selection); }}>应用动作…</Button>
-      </div>}
     </section>
   );
 }

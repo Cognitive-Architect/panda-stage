@@ -136,7 +136,7 @@ describe('animation library', () => {
 
     expect(escapeBlock).toContain('event.preventDefault();');
     expect(escapeBlock).toContain('event.stopPropagation();');
-    expect(escapeBlock).toContain('setOpen(false);');
+    expect(escapeBlock).toContain('closePreview();');
   });
 
   it('keeps the cover image from taking over the animation card drag', async () => {

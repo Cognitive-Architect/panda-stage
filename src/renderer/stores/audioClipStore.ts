@@ -13,6 +13,7 @@ export class AudioClipStore {
   ) {}
 
   create(assetId: string, role: StandaloneAudioRole, startMs: number): string {
+    this.editor.assertAssetNotDeleting(assetId);
     const { project, shotId } = this.context();
     const next = this.service.create(project, { shotId, assetId, role, startMs });
     this.editor.updateProject(next, 'Add standalone audio');

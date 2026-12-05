@@ -168,6 +168,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
 
   const selectedOverride = embedded && !selectedOverrideId ? undefined : resolveSelectedCameraOverride(shot, selectedOverrideId, time);
   const overrideChoice = selectedOverride?.id ?? '';
+  const inspectedTarget = selectedOverride ? 'override' : key ? 'key' : 'evaluated';
+  const inspectedTargetLabel = selectedOverride ? '相机接管段' : key ? '相机关键帧' : '相机';
+  const inspectedTimeLabel = selectedOverride
+    ? formatTimecode(selectedOverride.startMs) + ' – ' + formatTimecode(selectedOverride.endMs)
+    : formatTimecode(time);
   const keyChoice = embedded && selectedOverrideId ? '' : key?.timeMs ?? '';
   const newOverrideBounds = mode === 'hybrid' ? resolveNewOverrideBounds(shot, time, overrides) : null;
   const targetableLayers = shot.layers.filter((layer) => layer.cameraSpace !== 'screen');
@@ -405,6 +410,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
   return <details
     className="shot-camera-control"
     data-embedded={embedded || undefined}
+    data-camera-context={embedded ? inspectedTarget : undefined}
     data-playback-locked={readOnly || undefined}
     inert={readOnly || undefined}
     open={embedded || undefined}
@@ -417,7 +423,13 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
       }
     }}
   >
-    <summary title="镜头相机" aria-label="镜头相机"><Camera aria-hidden="true" size={17} /></summary>
+    <summary title={embedded ? undefined : '镜头相机'} aria-label={embedded ? inspectedTargetLabel : '镜头相机'}>
+      <Camera aria-hidden="true" size={17} />
+      {embedded && <span className="shot-camera-context" data-testid="camera-inspector-context">
+        <strong>{inspectedTargetLabel}</strong>
+        <span>{inspectedTimeLabel}</span>
+      </span>}
+    </summary>
     <div className="shot-camera-panel" data-canvas-interactive-chrome="true">
       <label>相机<select aria-label="相机模式" value={mode ?? 'default'} onChange={(event) => {
         cancelCurveDrag();
@@ -475,24 +487,34 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               ))}
             </select></label>
             {selectedOverride && <div className="shot-camera-fields">
-              {overrideTimeFields.map(([field, label]) => <label key={field}>{label}
-                <input key={`${selectedOverride.id}-${field}-${selectedOverride[field]}`} type="number" step="1" min={0}
-                  max={shot.durationMs} defaultValue={selectedOverride[field]}
-                  onKeyDown={(event) => { if (event.key === 'Enter') event.currentTarget.blur(); }}
-                  onBlur={(event) => {
-                    const value = event.currentTarget.valueAsNumber;
-                    if (!Number.isFinite(value) || value < 0) {
-                      event.currentTarget.value = String(selectedOverride[field]);
-                      setError('请输入有效的非负毫秒值。');
-                    } else if (value !== selectedOverride[field]) {
-                      const ok = edit(
-                        (project) => updateShotCameraOverride(project, shot.id, selectedOverride.id, { [field]: Math.round(value) }),
-                        '编辑相机接管段',
-                      );
-                      if (!ok) event.currentTarget.value = String(selectedOverride[field]);
-                    }
-                  }} />
-              </label>)}
+              {overrideTimeFields.map(([field, label]) => <NumericField
+                key={`${selectedOverride.id}-${field}`}
+                label={label}
+                scrubLabel={label}
+                value={String(selectedOverride[field])}
+                scrubStartValue={selectedOverride[field]}
+                step={1}
+                min={0}
+                max={shot.durationMs}
+                disabled={readOnly}
+                scope={JSON.stringify([
+                  editorProjectStore.getProjectInstanceId(),
+                  currentSnapshot()?.revision,
+                  shot.id,
+                  selectedOverride.id,
+                  field,
+                ])}
+                onInvalid={() => setError('请输入有效的非负毫秒值。')}
+                onCommit={(value) => {
+                  const rounded = Math.round(value);
+                  if (rounded !== selectedOverride[field]) {
+                    edit(
+                      (project) => updateShotCameraOverride(project, shot.id, selectedOverride.id, { [field]: rounded }),
+                      '编辑相机接管段',
+                    );
+                  }
+                }}
+              />)}
             </div>}
           </>}
         </>}
@@ -514,7 +536,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
         </select></label>
         <div className="shot-camera-fields">
           {poseFields.map(([field, label]) => <NumericField key={field} label={label} scrubLabel={label}
-            value={String(pose[field])} step={field === 'zoom' ? 0.01 : 1} min={field === 'zoom' ? 0.0001 : undefined}
+            value={String(pose[field])} scrubStartValue={pose[field]} step={field === 'zoom' ? 0.01 : 1}
+            min={field === 'zoom' ? 0.0001 : undefined} disabled={readOnly}
             scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentSnapshot()?.revision, shot.id, time])}
             onPreview={value => {
               const state = currentSnapshot();

@@ -26,6 +26,14 @@ import {
   writeAnimationDropContext,
   writeAssetDropPayload,
 } from './AssetDropPayload';
+import {
+  computeAnimationPreviewDisplaySize,
+  computePreviewFramePlacement,
+  rasterRectToCanvasCoords,
+  refineSingleFramePreviewViewport,
+  resolveAnimationPreviewSessionViewport,
+  type PreviewRect,
+} from './animationPreviewGeometry';
 
 export interface AnimationLibraryPanelProps {
   animations: readonly ProjectAnimationDefinition[];
@@ -99,7 +107,13 @@ async function readFlaGraphicFramePreview(
   projectRoot: string,
   frameOrdinal: number,
   internalTimeMs?: number,
-): Promise<{ bytes: Uint8Array; mimeType: string; structured: boolean }> {
+): Promise<{
+  bytes: Uint8Array;
+  mimeType: string;
+  structured: boolean;
+  rasterRect?: PreviewRect;
+  visibleRect?: PreviewRect | null;
+}> {
   const frame = animation.frames.find((candidate) => candidate.ordinal === frameOrdinal);
   if (!frame) throw new Error('The selected FLA Graphic frame is unavailable.');
   const visual = evaluateFlaGraphicVisual({
@@ -154,7 +168,13 @@ async function readFlaGraphicFramePreview(
   }
   const canvas = renderFlaGraphicCanvas(visual, images);
   if (!canvas) throw new Error('FLA Graphic structure could not be rendered.');
-  return { bytes: await canvasPngBytes(canvas.canvas), mimeType: 'image/png', structured: true };
+  return {
+    bytes: await canvasPngBytes(canvas.canvas),
+    mimeType: 'image/png',
+    structured: true,
+    rasterRect: canvas.rect,
+    visibleRect: canvas.visibleRect,
+  };
 }
 
 interface AnimationCoverState {
@@ -243,46 +263,384 @@ export function createAnimationCoverLoader(options: {
   };
 }
 
+export interface AnimationCoverDependencySnapshot {
+  key: string;
+  valid: boolean;
+  structured: boolean;
+}
+
+export function resolveAnimationCoverDependency(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  projectInstanceId?: number | string | null;
+}): AnimationCoverDependencySnapshot {
+  const { animation, project, projectRoot } = input;
+  const instanceKey =
+    input.projectInstanceId ??
+    editorProjectStore.getProjectInstanceId() ??
+    project.id;
+  const firstFrame = animation.frames[0];
+  const kind = 'kind' in animation ? animation.kind : 'frame-sequence';
+
+  if (!firstFrame) {
+    return {
+      key: JSON.stringify({
+        v: 1,
+        instanceKey,
+        projectRoot,
+        id: animation.id,
+        kind,
+        missing: true,
+      }),
+      valid: false,
+      structured: false,
+    };
+  }
+
+  if (kind === 'fla-graphic') {
+    const flaAnimation = animation as Extract<ProjectAnimationDefinition, { kind: 'fla-graphic' }>;
+    const visual = evaluateFlaGraphicVisual({
+      definition: flaAnimation,
+      frameOrdinal: firstFrame.ordinal,
+      mode: 'definition',
+    });
+    if (visual?.structureFrame) {
+      const resourceStates = visual.resourceAssetIds.map((assetId) => {
+        const asset = project.assets.find(
+          (candidate) => candidate.id === assetId && candidate.kind === 'image',
+        );
+        return asset
+          ? [asset.id, asset.sha256 ?? '', asset.metadata?.status ?? null, asset.mimeType]
+          : [assetId, null];
+      });
+      return {
+        key: JSON.stringify({
+          v: 1,
+          instanceKey,
+          projectRoot,
+          id: animation.id,
+          kind,
+          structured: true,
+          visual,
+          resourceStates,
+        }),
+        valid: true,
+        structured: true,
+      };
+    }
+  }
+
+  if (!firstFrame.assetId) {
+    return {
+      key: JSON.stringify({
+        v: 1,
+        instanceKey,
+        projectRoot,
+        id: animation.id,
+        kind,
+        structured: false,
+        frameOrdinal: firstFrame.ordinal,
+        missingAssetId: true,
+      }),
+      valid: false,
+      structured: false,
+    };
+  }
+
+  const asset = project.assets.find((candidate) => candidate.id === firstFrame.assetId);
+  const assetValid = Boolean(
+    asset && asset.kind === 'image' && asset.sha256 === firstFrame.sha256,
+  );
+  return {
+    key: JSON.stringify({
+      v: 1,
+      instanceKey,
+      projectRoot,
+      id: animation.id,
+      kind,
+      structured: false,
+      frameOrdinal: firstFrame.ordinal,
+      assetId: firstFrame.assetId,
+      sha256: firstFrame.sha256 ?? '',
+      assetState: asset
+        ? [asset.id, asset.kind, asset.sha256 ?? '', asset.metadata?.status ?? null, asset.mimeType]
+        : null,
+    }),
+    valid: assetValid,
+    structured: false,
+  };
+}
+
+export async function readAnimationCoverFrame(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+}): Promise<AnimationCoverReadResult> {
+  const { animation, project, projectRoot } = input;
+  const firstFrame = animation.frames[0];
+  if (!firstFrame) return { ok: false };
+  if ('kind' in animation && animation.kind === 'fla-graphic') {
+    try {
+      const preview = await readFlaGraphicFramePreview(
+        animation,
+        project,
+        projectRoot,
+        firstFrame.ordinal,
+      );
+      return { ok: true, mimeType: preview.mimeType, bytes: preview.bytes };
+    } catch {
+      return { ok: false };
+    }
+  }
+  if (!firstFrame.assetId || !firstFrame.sha256) return { ok: false };
+  return window.pandaStage.assets.readCanvasImage({
+    projectRoot,
+    assetId: firstFrame.assetId,
+    sha256: firstFrame.sha256,
+  });
+}
+
+export function useAnimationCover(input: {
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  projectInstanceId?: number | string | null;
+  stageRef?: React.RefObject<HTMLDivElement | null>;
+  lazy?: boolean;
+}): { cover: AnimationCoverState; structured: boolean } {
+  const { animation, project, projectRoot, projectInstanceId, stageRef, lazy = true } = input;
+  const [cover, setCover] = useState<AnimationCoverState>({
+    url: null,
+    error: false,
+    loading: false,
+  });
+  const dependency = useMemo(
+    () =>
+      resolveAnimationCoverDependency({
+        animation,
+        project,
+        projectRoot,
+        projectInstanceId,
+      }),
+    [animation, project, projectRoot, projectInstanceId],
+  );
+  const latestInputsRef = useRef({ animation, project, projectRoot });
+  latestInputsRef.current = { animation, project, projectRoot };
+
+  useEffect(() => {
+    setCover({ url: null, error: false, loading: false });
+    if (!dependency.valid) {
+      setCover({ url: null, error: true, loading: false });
+      return undefined;
+    }
+    const stage = lazy ? stageRef?.current ?? null : null;
+    if (lazy && !stage) return undefined;
+    const loader = createAnimationCoverLoader({
+      read: () => readAnimationCoverFrame(latestInputsRef.current),
+      createUrl: blobUrl,
+      revokeUrl: (url) => URL.revokeObjectURL(url),
+      onStateChange: setCover,
+    });
+    const observer =
+      lazy && stage && typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            (entries) => {
+              const entry = entries.find((candidate) => candidate.target === stage);
+              if (entry) loader.setVisible(entry.isIntersecting);
+            },
+            { rootMargin: '64px 0px' },
+          )
+        : null;
+    if (observer && stage) observer.observe(stage);
+    else loader.setVisible(true);
+    return () => {
+      observer?.disconnect();
+      loader.dispose();
+    };
+  }, [dependency.key, dependency.valid, lazy, stageRef]);
+
+  return { cover, structured: dependency.structured };
+}
+
 interface AnimationCardScrollPosition {
   element: HTMLElement;
   top: number;
   left: number;
 }
 
+export interface AnimationPreviewDialogProps {
+  open: boolean;
+  previewAvailable?: boolean;
+  animation: ProjectAnimationDefinition;
+  project: Project;
+  projectRoot: string;
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
+  onClose: () => void;
+}
+
+/**
+ * Shared modal shell for AnimationPreview (R02/R05): preserves identical
+ * Tab/Shift+Tab focus loop, Escape isolation, body overflow lock, scroll
+ * restoration, and focus return across browser cards and unified details.
+ */
+export function AnimationPreviewDialog({
+  open,
+  previewAvailable = true,
+  animation,
+  project,
+  projectRoot,
+  returnFocusRef,
+  onClose: closePreview,
+}: AnimationPreviewDialogProps): React.JSX.Element | null {
+  const effectiveOpen = open && previewAvailable;
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const scrollPositionsRef = useRef<AnimationCardScrollPosition[]>([]);
+  const windowScrollRef = useRef({ top: 0, left: 0 });
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (effectiveOpen) {
+      wasOpenRef.current = true;
+      const anchor = returnFocusRef?.current ?? null;
+      scrollPositionsRef.current = [];
+      for (let element = anchor?.parentElement ?? null; element; element = element.parentElement) {
+        if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
+          scrollPositionsRef.current.push({ element, top: element.scrollTop, left: element.scrollLeft });
+        }
+      }
+      windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
+      const previousOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      closeButtonRef.current?.focus();
+      return () => {
+        document.body.style.overflow = previousOverflow;
+      };
+    }
+    if (!wasOpenRef.current) return undefined;
+    wasOpenRef.current = false;
+    if (!previewAvailable) return undefined;
+    const frame = window.requestAnimationFrame(() => {
+      returnFocusRef?.current?.focus({ preventScroll: true });
+      for (const position of scrollPositionsRef.current) {
+        position.element.scrollTop = position.top;
+        position.element.scrollLeft = position.left;
+      }
+      window.scrollTo(windowScrollRef.current.left, windowScrollRef.current.top);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [effectiveOpen, previewAvailable, returnFocusRef]);
+
+  if (!effectiveOpen) return null;
+
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closePreview();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusable = Array.from(
+      dialogRef.current?.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), input:not(:disabled)',
+      ) ?? [],
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
+  const titleId = `animation-preview-title-${animation.id}`;
+  const content = (
+    <div
+      className="animation-preview-backdrop"
+      data-testid="animation-preview-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) closePreview();
+      }}
+    >
+      <div
+        aria-labelledby={titleId}
+        aria-modal="true"
+        className="animation-preview-dialog"
+        data-testid="animation-preview-dialog"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={handleDialogKeyDown}
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
+      >
+        <button
+          aria-label="关闭动画预览"
+          className="animation-preview-close"
+          data-testid="animation-preview-close"
+          onClick={closePreview}
+          ref={closeButtonRef}
+          type="button"
+        >
+          <X aria-hidden="true" size={20} />
+        </button>
+        <AnimationPreview
+          animation={animation}
+          project={project}
+          projectRoot={projectRoot}
+          titleId={titleId}
+        />
+      </div>
+    </div>
+  );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : null;
+}
+
 export interface AnimationLibraryCardProps {
   animation: ProjectAnimationDefinition;
   project: Project;
   projectRoot: string;
+  projectInstanceId?: number | string;
   selected?: boolean;
-  onSelect?(): void;
+  onSelect?(event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): void;
   onActivate?(): void;
-  onContext?(): void;
+  onBrowserDragStart?(transfer: DataTransfer): boolean;
+  previewOpen?: boolean;
+  previewAvailable?: boolean;
+  onClosePreview?(): void;
 }
 
 export function AnimationLibraryCard({
   animation,
   project,
   projectRoot,
-  selected, onSelect, onActivate, onContext,
+  projectInstanceId,
+  selected, onSelect, onActivate, onBrowserDragStart, previewOpen, previewAvailable = true, onClosePreview,
 }: AnimationLibraryCardProps): React.JSX.Element {
-  const [cover, setCover] = useState<AnimationCoverState>({ url: null, error: false, loading: false });
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = previewAvailable && (previewOpen ?? localOpen);
+  const closePreview = onClosePreview ?? (() => setLocalOpen(false));
   const coverStageRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLElement | null>(null);
-  const dialogRef = useRef<HTMLDivElement | null>(null);
-  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
-  const scrollPositionsRef = useRef<AnimationCardScrollPosition[]>([]);
-  const windowScrollRef = useRef({ top: 0, left: 0 });
-  const wasOpenRef = useRef(false);
   const draggedCardRef = useRef(false);
+  const interactivePointer = useRef(false);
   const [nativeMessage, setNativeMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const firstFrame = animation.frames[0];
   const nativeDefinition = isNativeFlaGraphicDefinition(animation);
-  const hasStructuredCover = Boolean(
-    'kind' in animation && animation.kind === 'fla-graphic' &&
-    firstFrame &&
-    animation.structure?.frames.some((frame) => frame.ordinal === firstFrame.ordinal),
-  );
+  const { cover, structured: hasStructuredCover } = useAnimationCover({
+    animation,
+    project,
+    projectRoot,
+    projectInstanceId,
+    stageRef: coverStageRef,
+    lazy: true,
+  });
   const duplicateNativeDefinition = (): void => {
     try {
       const result = layerStore.duplicateNativeGraphicDefinition(animation.id);
@@ -311,170 +669,7 @@ export function AnimationLibraryCard({
     }
   };
 
-  useEffect(() => {
-    setCover({ url: null, error: false, loading: false });
-    if (!firstFrame) {
-      setCover({ url: null, error: true, loading: false });
-      return undefined;
-    }
-    const structuredFrame = 'kind' in animation && animation.kind === 'fla-graphic' &&
-      Boolean(animation.structure?.frames.some((frame) => frame.ordinal === firstFrame.ordinal));
-    // A structured frame renders from the Definition structure; only a
-    // source-backed baked frame needs its SVG asset to exist.
-    if (!structuredFrame) {
-      if (!firstFrame.assetId) {
-        setCover({ url: null, error: true, loading: false });
-        return undefined;
-      }
-      const asset = project.assets.find((candidate) => candidate.id === firstFrame.assetId);
-      if (!asset || asset.kind !== 'image' || asset.sha256 !== firstFrame.sha256) {
-        setCover({ url: null, error: true, loading: false });
-        return undefined;
-      }
-    }
-    const stage = coverStageRef.current;
-    if (!stage) return undefined;
-    const loader = createAnimationCoverLoader({
-      read: async () => {
-        if ('kind' in animation && animation.kind === 'fla-graphic') {
-          try {
-            const preview = await readFlaGraphicFramePreview(
-              animation,
-              project,
-              projectRoot,
-              firstFrame.ordinal,
-            );
-            return { ok: true, mimeType: preview.mimeType, bytes: preview.bytes };
-          } catch {
-            return { ok: false };
-          }
-        }
-        if (!firstFrame.assetId || !firstFrame.sha256) return { ok: false };
-        return window.pandaStage.assets.readCanvasImage({
-          projectRoot,
-          assetId: firstFrame.assetId,
-          sha256: firstFrame.sha256,
-        });
-      },
-      createUrl: blobUrl,
-      revokeUrl: (url) => URL.revokeObjectURL(url),
-      onStateChange: setCover,
-    });
-    const observer = typeof IntersectionObserver === 'undefined'
-      ? null
-      : new IntersectionObserver((entries) => {
-          const entry = entries.find((candidate) => candidate.target === stage);
-          if (entry) loader.setVisible(entry.isIntersecting);
-        }, { rootMargin: '64px 0px' });
-    if (observer) observer.observe(stage);
-    else loader.setVisible(true);
-    return () => {
-      observer?.disconnect();
-      loader.dispose();
-    };
-  }, [animation, firstFrame, project, projectRoot]);
-
-  useEffect(() => {
-    if (open) {
-      wasOpenRef.current = true;
-      const previousOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      closeButtonRef.current?.focus();
-      return () => {
-        document.body.style.overflow = previousOverflow;
-      };
-    }
-    if (!wasOpenRef.current) return undefined;
-    wasOpenRef.current = false;
-    const frame = window.requestAnimationFrame(() => {
-      cardRef.current?.focus({ preventScroll: true });
-      for (const position of scrollPositionsRef.current) {
-        position.element.scrollTop = position.top;
-        position.element.scrollLeft = position.left;
-      }
-      window.scrollTo(windowScrollRef.current.left, windowScrollRef.current.top);
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [open]);
-
-  const openPreview = (): void => {
-    const card = cardRef.current;
-    scrollPositionsRef.current = [];
-    for (let element = card?.parentElement ?? null; element; element = element.parentElement) {
-      if (element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth) {
-        scrollPositionsRef.current.push({
-          element,
-          top: element.scrollTop,
-          left: element.scrollLeft,
-        });
-      }
-    }
-    windowScrollRef.current = { top: window.scrollY, left: window.scrollX };
-    setOpen(true);
-  };
-
-  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setOpen(false);
-      return;
-    }
-    if (event.key !== 'Tab') return;
-    const focusable = Array.from(
-      dialogRef.current?.querySelectorAll<HTMLElement>(
-        'button:not(:disabled), input:not(:disabled)',
-      ) ?? [],
-    );
-    if (focusable.length === 0) return;
-    const first = focusable[0]!;
-    const last = focusable[focusable.length - 1]!;
-    if (event.shiftKey && document.activeElement === first) {
-      event.preventDefault();
-      last.focus();
-    } else if (!event.shiftKey && document.activeElement === last) {
-      event.preventDefault();
-      first.focus();
-    }
-  };
-
-  const dialog = open ? (
-    <div
-      className="animation-preview-backdrop"
-      data-testid="animation-preview-backdrop"
-      onClick={(event) => {
-        if (event.target === event.currentTarget) setOpen(false);
-      }}
-    >
-      <div
-        aria-labelledby={`animation-preview-title-${animation.id}`}
-        aria-modal="true"
-        className="animation-preview-dialog"
-        data-testid="animation-preview-dialog"
-        onKeyDown={handleDialogKeyDown}
-        ref={dialogRef}
-        role="dialog"
-        tabIndex={-1}
-      >
-        <button
-          aria-label="关闭动画预览"
-          className="animation-preview-close"
-          data-testid="animation-preview-close"
-          onClick={() => setOpen(false)}
-          ref={closeButtonRef}
-          type="button"
-        >
-          <X aria-hidden="true" size={20} />
-        </button>
-        <AnimationPreview
-          animation={animation}
-          project={project}
-          projectRoot={projectRoot}
-          titleId={`animation-preview-title-${animation.id}`}
-        />
-      </div>
-    </div>
-  ) : null;
+  const openPreview = (): void => setLocalOpen(true);
 
   const chooseCard = onSelect ?? openPreview;
   return (
@@ -484,21 +679,24 @@ export function AnimationLibraryCard({
         aria-pressed={onSelect ? Boolean(selected) : undefined}
         aria-label={`${animation.name}，${animation.frames.length} 帧，${formatDuration(animation.durationMs)}${onSelect ? "" : "，打开预览"}`}
         className={"asset-card animation-library-card" + (selected ? " asset-card-selected" : "")}
-        onDoubleClick={onActivate}
-        onContextMenu={onContext ? event => { event.preventDefault(); onContext(); } : undefined}
+        onDoubleClick={event => { if (!(event.target as Element).closest('button, input, textarea, select, a')) onActivate?.(); }}
+        data-asset-browser-target={Boolean(onSelect) || undefined}
         data-animation-id={animation.id}
         data-asset-kind="animation"
         data-category="animation"
         data-testid="animation-library-card"
         draggable
-        onClick={() => {
+        onPointerDownCapture={event => { interactivePointer.current = Boolean((event.target as Element).closest('button, input, textarea, select, a')); }}
+        onClick={event => {
           if (draggedCardRef.current) {
             draggedCardRef.current = false;
             return;
           }
-          chooseCard();
+          if (!(event.target as Element).closest('button, input, textarea, select, a')) chooseCard(event);
         }}
         onDragStart={(event) => {
+          if (interactivePointer.current || (event.target as Element).closest('button, input, textarea, select, a') ||
+            onBrowserDragStart?.(event.dataTransfer) === false) { event.preventDefault(); return; }
           draggedCardRef.current = true;
           event.dataTransfer.effectAllowed = 'copy';
           writeAssetDropPayload(event.dataTransfer, {
@@ -615,8 +813,15 @@ export function AnimationLibraryCard({
           </p>
         ) : null}
       </article>
-      {selected && onSelect && <button type="button" className="workbench-animation-preview" onClick={openPreview}>预览动画</button>}
-      {dialog && typeof document !== 'undefined' ? createPortal(dialog, document.body) : null}
+      <AnimationPreviewDialog
+        animation={animation}
+        onClose={closePreview}
+        open={open}
+        previewAvailable={previewAvailable}
+        project={project}
+        projectRoot={projectRoot}
+        returnFocusRef={cardRef}
+      />
     </>
   );
 }
@@ -688,6 +893,14 @@ export function AnimationPreview({
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
+  const [frameRasterBounds, setFrameRasterBounds] = useState<{
+    rect: PreviewRect;
+    visibleRect: PreviewRect | null;
+  } | null>(null);
+  const [windowSize, setWindowSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window === 'undefined' || !Number.isFinite(window.innerWidth) ? 1280 : window.innerWidth,
+    height: typeof window === 'undefined' || !Number.isFinite(window.innerHeight) ? 800 : window.innerHeight,
+  }));
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -738,6 +951,7 @@ export function AnimationPreview({
       }
       let previewBytes: Uint8Array;
       let previewMimeType: string;
+      let nextRasterBounds: { rect: PreviewRect; visibleRect: PreviewRect | null } | null = null;
       if ('kind' in animation && animation.kind === 'fla-graphic') {
         const preview = await readFlaGraphicFramePreview(
           animation,
@@ -748,6 +962,12 @@ export function AnimationPreview({
         );
         previewBytes = preview.bytes;
         previewMimeType = preview.mimeType;
+        if (preview.structured && preview.rasterRect) {
+          nextRasterBounds = {
+            rect: preview.rasterRect,
+            visibleRect: preview.visibleRect ?? null,
+          };
+        }
       } else {
         if (!frame.assetId) throw new Error('项目中的帧图片缺失或哈希不匹配。');
         const response = await window.pandaStage.assets.readCanvasImage({
@@ -768,6 +988,7 @@ export function AnimationPreview({
       }
       const nextUrl = blobUrl(previewBytes, previewMimeType);
       replaceFrameUrl(nextUrl);
+      setFrameRasterBounds(nextRasterBounds);
       frameIndexRef.current = requestedIndex;
       setFrameIndex(requestedIndex);
       setLoading(false);
@@ -775,6 +996,7 @@ export function AnimationPreview({
     } catch (loadError) {
       if (requestId !== loadRequestRef.current) return 'stale';
       replaceFrameUrl(null);
+      setFrameRasterBounds(null);
       setLoading(false);
       setError(
         `第 ${requestedIndex + 1} 帧缺失或损坏，预览已停止：${
@@ -783,7 +1005,7 @@ export function AnimationPreview({
       );
       return 'error';
     }
-  }, [animation, project.assets, projectRoot, replaceFrameUrl, playback, stillFrame, configured]);
+  }, [animation, project, projectRoot, replaceFrameUrl, playback, stillFrame, configured]);
 
   useEffect(() => {
     playingRef.current = false;
@@ -906,6 +1128,15 @@ export function AnimationPreview({
     }
   }, [frameIndex, frameUrl, playing]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+    const handleResize = (): void => {
+      setWindowSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener?.('resize', handleResize);
+  }, []);
+
   const seek = (requestedIndex: number): void => {
     pausePlayback();
     void loadFrame(requestedIndex);
@@ -923,38 +1154,77 @@ export function AnimationPreview({
       (candidate) => candidate.ordinal === displayedFrame.ordinal,
     ),
   );
+  const baseSessionViewport = useMemo(
+    () =>
+      resolveAnimationPreviewSessionViewport({
+        animation,
+        assets: project.assets,
+        playback,
+        stillFrame,
+      }),
+    [animation, project.assets, playback, stillFrame],
+  );
+  const sessionViewport = useMemo(
+    () =>
+      totalPreviewFrames === 1 && frameRasterBounds
+        ? refineSingleFramePreviewViewport(
+            baseSessionViewport,
+            animation.source.canvas,
+            frameRasterBounds,
+          )
+        : baseSessionViewport,
+    [baseSessionViewport, animation.source.canvas, totalPreviewFrames, frameRasterBounds],
+  );
+  const displaySize = useMemo(
+    () => computeAnimationPreviewDisplaySize(sessionViewport.viewport, windowSize),
+    [sessionViewport.viewport, windowSize],
+  );
+  const frameImageRect: PreviewRect =
+    displayedFrameIsStructured && frameRasterBounds
+      ? rasterRectToCanvasCoords(frameRasterBounds.rect, animation.source.canvas)
+      : displayedFrame
+        ? {
+            x: displayedFrame.offset.x,
+            y: displayedFrame.offset.y,
+            width: displayedFrame.sourceViewport.width,
+            height: displayedFrame.sourceViewport.height,
+          }
+        : sessionViewport.viewport;
+  const framePlacement = computePreviewFramePlacement(
+    frameImageRect,
+    sessionViewport.viewport,
+    sessionViewport.mode === 'fit-canvas' && sessionViewport.hasUnmeasuredNodes,
+  );
 
   return (
     <section className="animation-preview" data-animation-id={animation.id} data-testid="animation-preview">
       <header className="animation-preview-header">
-        <div>
+        <div title={animation.name}>
           <strong id={titleId}>{animation.name}</strong>
         </div>
       </header>
       <div
         aria-busy={loading}
         className="animation-preview-stage"
+        data-fit-mode={sessionViewport.mode}
         data-frame-index={displayedSourceFrame}
         data-testid="animation-preview-stage"
       >
         {frameUrl ? (
           <div
             className="animation-preview-canvas"
+            data-fit-mode={sessionViewport.mode}
             data-testid="animation-preview-canvas"
             style={{
-              aspectRatio: `${animation.source.canvas.width} / ${animation.source.canvas.height}`,
-              width: `min(100%, ${640 * animation.source.canvas.width / animation.source.canvas.height}px)`,
+              aspectRatio: `${sessionViewport.viewport.width} / ${sessionViewport.viewport.height}`,
+              width: `${displaySize.width}px`,
+              height: `${displaySize.height}px`,
             }}
           >
             <img
               alt={`${animation.name}，第 ${displayedSourceFrame + 1} 帧`}
               src={frameUrl}
-              style={{
-                left: displayedFrameIsStructured ? '0%' : `${displayedFrame!.offset.x / animation.source.canvas.width * 100}%`,
-                top: displayedFrameIsStructured ? '0%' : `${displayedFrame!.offset.y / animation.source.canvas.height * 100}%`,
-                width: displayedFrameIsStructured ? '100%' : `${displayedFrame!.sourceViewport.width / animation.source.canvas.width * 100}%`,
-                height: displayedFrameIsStructured ? '100%' : `${displayedFrame!.sourceViewport.height / animation.source.canvas.height * 100}%`,
-              }}
+              style={framePlacement}
             />
           </div>
         ) : loading ? (

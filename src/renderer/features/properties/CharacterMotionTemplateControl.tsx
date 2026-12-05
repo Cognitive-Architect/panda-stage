@@ -34,10 +34,12 @@ type Preview = {
   endFrame: number;
 };
 
-export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
+export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActive = true, embedded = false }: {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
+  embedded?: boolean;
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const onDraft = useContext(AnimationCurveDraftDispatch);
@@ -77,15 +79,18 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
   const backdrop = kind === 'backdrop';
   const backdropAssets = snapshot.project.assets.filter((asset) => asset.kind === 'image');
   const head = !appearance && !gait && !backdrop && isHeadMotionTemplate(kind);
-  const currentPreview = preview?.snapshot === snapshot && preview.instance === instance && preview.startMs === startMs
+  const currentPreview = taskActive && preview?.snapshot === snapshot && preview.instance === instance && preview.startMs === startMs
     ? preview : undefined;
 
-  useEffect(() => () => {
-    if (active.current) {
-      onDraft?.(null);
-      active.current = false;
-    }
-  }, [instance, layer.id, onDraft, shot.id, snapshot, startMs]);
+  useEffect(() => {
+    if (!taskActive) setPreview(undefined);
+    return () => {
+      if (active.current) {
+        onDraft?.(null);
+        active.current = false;
+      }
+    };
+  }, [instance, layer.id, onDraft, shot.id, snapshot, startMs, taskActive]);
 
   if (!character) return null;
 
@@ -97,7 +102,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
   }
 
   function stillCurrent(): boolean {
-    return editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
+    return taskActive && editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === instance &&
       shotStore.getCurrentShotId() === shot.id && selectionStore.getSelectedLayerId() === layer.id &&
       resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) === startMs;
   }
@@ -141,10 +146,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
     }
   }
 
-  return <details className="animation-key-selection" data-testid="character-motion-templates" onToggle={(event) => {
-    if (!event.currentTarget.open) clear();
-  }}>
-    <summary>动作模板</summary>
+  const body = <>
     <div className="animation-curve-fields">
       <label>动作<select value={kind} disabled={layer.locked} onChange={(event) => {
         clear();
@@ -238,5 +240,14 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
       </> : null}
     </div>
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-motion-templates">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-motion-templates" onToggle={(event) => {
+    if (!event.currentTarget.open) clear();
+  }}>
+    <summary>动作模板</summary>
+    {body}
   </details>;
 }

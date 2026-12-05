@@ -1,44 +1,58 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
 import {
   MOTION_PROPERTY_LABELS, characterFaceAndMouthPartIds, planMappedCharacterMotion, resolveTimelineFrameTime,
   suggestCharacterMotionMapping, type AdaptivePartsCharacter, type CharacterMotionMappingRule, type Layer,
   type LayeredCharacterAction, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui/Button';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
 interface CharacterMotionMappingControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
+  embedded?: boolean;
 }
 
 type Source = { character: AdaptivePartsCharacter; action: LayeredCharacterAction };
 const sourceKey = ({ character, action }: Source) => `${character.id}:${action.id}`;
 
 export function CharacterMotionMappingControl(props: CharacterMotionMappingControlProps): React.JSX.Element | null {
+  const { embedded = false, taskActive = true } = props;
   const targetId = props.layer.source.kind === 'character' ? props.layer.source.characterId : undefined;
   const target = props.snapshot.project.characters.find(({ id }) => id === targetId);
   const [sourceId, setSourceId] = useState('');
+  const [open, setOpen] = useState(false);
   if (target?.mode !== 'adaptive-parts') return null;
   const sources = props.snapshot.project.characters.flatMap((character) => character.mode === 'adaptive-parts' && character.id !== targetId
     ? (character.actions ?? []).filter(action => 'kind' in action).map(action => ({ character, action })) : []);
   const source = sources.find(entry => sourceKey(entry) === sourceId);
   if (!sources.length) return null;
-  return <details className="animation-key-selection" data-testid="character-motion-mapping">
-    <summary>跨角色动作</summary>
+  const formActive = taskActive && (embedded || open);
+  const body = <>
     <label>源角色动作<select value={source ? sourceKey(source) : ''} disabled={props.layer.locked}
       onChange={event => setSourceId(event.target.value)}>
       <option value="">选择动作</option>
       {sources.map(entry => <option key={sourceKey(entry)} value={sourceKey(entry)}>{entry.character.name} · {entry.action.name}</option>)}
     </select></label>
-    {source ? <MappingForm key={sourceKey(source)} {...props} source={source} target={target} /> : null}
+    {source ? <MappingForm key={sourceKey(source)} {...props} taskActive={formActive} source={source} target={target} /> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-motion-mapping">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-motion-mapping"
+    onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>跨角色动作</summary>
+    {body}
   </details>;
 }
 
-function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionMappingControlProps & {
+function MappingForm({ snapshot, shot, layer, source, target, taskActive = true }: CharacterMotionMappingControlProps & {
   source: Source;
   target: AdaptivePartsCharacter;
 }): React.JSX.Element {
@@ -50,18 +64,35 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   const [rules, setRules] = useState(() => structuredClone(saved?.rules ?? suggestCharacterMotionMapping(source.character, source.action, target)));
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [pending, setPending] = useState<{ plan: ReturnType<typeof planMappedCharacterMotion>; revision: number; timeMs: number; instance: number | null }>();
+  const [pending, setPending] = useState<{
+    plan: ReturnType<typeof planMappedCharacterMotion>;
+    revision: number;
+    timeMs: number;
+    instance: number | null;
+    shotId: string;
+    layerId: string;
+  }>();
   const activeDraft = useRef(false);
-  const preview = pending?.revision === snapshot.revision && pending.timeMs === timeMs && pending.instance === instance ? pending : undefined;
+  const preview = taskActive && activeDraft.current &&
+    pending?.revision === snapshot.revision &&
+    pending.timeMs === timeMs &&
+    pending.instance === instance &&
+    pending.shotId === shot.id &&
+    pending.layerId === layer.id
+    ? pending : undefined;
   const protectedIds = characterFaceAndMouthPartIds(target);
   const parts = target.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId));
 
-  useEffect(() => () => {
-    if (activeDraft.current) {
-      activeDraft.current = false;
-      dispatch?.(null);
-    }
-  }, [dispatch, instance, snapshot.revision, timeMs]);
+  useLayoutEffect(() => {
+    setPending(undefined);
+    setNotice('');
+    return () => {
+      if (activeDraft.current) {
+        activeDraft.current = false;
+        dispatch?.(null);
+      }
+    };
+  }, [dispatch, instance, layer.id, shot.id, snapshot.revision, timeMs, taskActive]);
 
   function cancel(): void {
     if (activeDraft.current) dispatch?.(null);
@@ -81,7 +112,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   }
 
   function beginPreview(): void {
-    if (!dispatch) return;
+    if (!taskActive || !dispatch) return;
     cancel();
     try {
       const mapped = planMappedCharacterMotion(snapshot.project, shot.id, layer.id, timeMs, {
@@ -91,7 +122,7 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
       const previewTime = Math.floor((mapped.startMs + mapped.endMs) / 2);
       dispatch({ project: mapped.project, projectInstanceId: instance, revision: snapshot.revision,
         shotId: shot.id, layerId: layer.id, timeMs: previewTime });
-      setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance });
+      setPending({ plan: mapped, revision: snapshot.revision, timeMs, instance, shotId: shot.id, layerId: layer.id });
       setNotice(mapped.missingSourcePartIds.length ? `保留目标现状：${mapped.missingSourcePartIds.map(partLabel).join('、')}` : '');
       setError('');
     } catch (cause) {
@@ -100,7 +131,16 @@ function MappingForm({ snapshot, shot, layer, source, target }: CharacterMotionM
   }
 
   function apply(): void {
-    if (!preview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) return;
+    if (
+      !taskActive ||
+      !activeDraft.current ||
+      !preview ||
+      editorProjectStore.getSnapshot() !== snapshot ||
+      editorProjectStore.getProjectInstanceId() !== instance ||
+      shotStore.getCurrentShotId() !== shot.id ||
+      selectionStore.getSelectedLayerId() !== layer.id ||
+      resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== timeMs
+    ) return;
     editorProjectStore.updateProject(preview.plan.project, '应用跨角色动作');
     cancel();
   }

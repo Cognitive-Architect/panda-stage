@@ -30,7 +30,7 @@ describe('Issue #328 portrait Assets cleanup', () => {
     expect(assets).toContain('ASSET_LIBRARY_FILTERS');
     expect(assets).toContain('compact={hideHeading || compactImport}');
     expect(assets).toContain('onImportFla={openFlaReview}');
-    expect(assets).toContain('if (!hideHeading) onViewChange(\'details\');');
+    expect(assets).toContain("if (compactImport || !hideHeading) onViewChange('details');");
     expect(imports).toContain('onImportFla: () => void');
     expect(imports).toContain('asset-import-panel-compact');
     expect(imports).toContain('createPortal');

@@ -7,8 +7,8 @@ import type {
 } from '../../stores/assetLibrarySelectors';
 import type { AssetThumbnailReadResponse } from '../../../shared/asset-thumbnail-api';
 import type { AssetCanvasImageReadResponse } from '../../../shared/asset-canvas-image-api';
-import { Image, ImageOff, Music2 } from 'lucide-react';
-import { DecorativeIcon } from '../../ui';
+import { Film, Image, ImageOff, LoaderCircle, Music2, RotateCw } from 'lucide-react';
+import { DecorativeIcon, IconButton } from '../../ui';
 import { writeAssetDropPayload } from './AssetDropPayload';
 import {
   audioMetadataError,
@@ -32,6 +32,7 @@ export type ThumbnailState =
   | { status: 'ready'; dataUrl: string };
 
 const draggedCards = new WeakSet<HTMLElement>();
+const cardsWithControlPointer = new WeakSet<HTMLElement>();
 
 export function formatAssetDuration(durationMs: number | undefined): string {
   if (durationMs === undefined) return '时长未知';
@@ -84,6 +85,15 @@ export function thumbnailStateAfterDecodeError(
   };
 }
 
+export function thumbnailStatusLabel(thumbnail: ThumbnailState): string | null {
+  if (thumbnail.status === 'ready') return null;
+  if (thumbnail.status === 'loading') return '加载缩略图';
+  if (thumbnail.reason === 'source') return '源文件缺失';
+  if (thumbnail.failureLayer === 'renderer-decode') return '缩略图无法显示';
+  if (thumbnail.reason === 'error') return '缩略图读取失败';
+  return '缩略图缺失';
+}
+
 export function thumbnailDiagnosticTitle(thumbnail?: ThumbnailState): string | undefined {
   if (thumbnail?.status !== 'missing') return undefined;
   return [thumbnail.failureLayer, thumbnail.errorCode, thumbnail.message, thumbnail.relativePath]
@@ -94,36 +104,42 @@ export interface AssetCardProps {
   asset: Asset;
   category: AssetLibraryCategory;
   contextLabel: string;
+  contextName?: string;
   dropPayload: AssetDropPayload;
   selected: boolean;
   dragging: boolean;
   thumbnail: ThumbnailState;
-  onSelect: (assetId: string) => void;
+  onSelect: (assetId: string, event?: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => void;
   onActivate?: () => void;
-  onContext?: () => void;
   onDragStart: (assetId: string) => void;
+  onBrowserDragStart?: (transfer: DataTransfer) => boolean;
   onDragEnd: () => void;
   onRebuildThumbnail: (assetId: string) => void;
-  onThumbnailError: (assetId: string) => void;
+  onThumbnailError: (assetId: string, attempted: ThumbnailState) => void;
   metadataError?: string;
+  compact?: boolean;
+  rebuilding?: boolean;
 }
 
 export function AssetCard({
   asset,
   category,
   contextLabel,
+  contextName,
   dropPayload,
   selected,
   dragging,
   thumbnail,
   onSelect,
   onActivate,
-  onContext,
   onDragStart,
+  onBrowserDragStart,
   onDragEnd,
   onRebuildThumbnail,
   onThumbnailError,
   metadataError,
+  compact = false,
+  rebuilding = false,
 }: AssetCardProps): React.JSX.Element {
   const image = asset.kind === 'image';
   const audioState = audioMetadataState(asset, metadataError);
@@ -148,6 +164,13 @@ export function AssetCard({
     : asset.durationMs === undefined
       ? '时长未知'
       : formatAssetDuration(asset.durationMs);
+  const compactStatus = rebuilding ? '正在重建缩略图…'
+    : image ? thumbnailStatusLabel(thumbnail)
+    : audioState === 'error' ? '音频读取失败'
+      : audioState === 'pending' ? '正在准备…' : null;
+  const recoveryLabel = rebuilding ? '正在重建缩略图'
+    : image && thumbnail.status === 'missing' && !sourceMissing ? '重建缩略图'
+      : audioState === 'error' ? '重试' : null;
   return (
     <article
       className={[
@@ -156,18 +179,24 @@ export function AssetCard({
         dragging ? 'asset-card-dragging' : '',
       ].filter(Boolean).join(' ')}
       data-asset-id={asset.id}
+      data-asset-browser-target={compact || undefined}
       data-category={category}
       data-asset-kind={asset.kind}
-      title={asset.name}
+      title={[contextName ?? asset.name, compact && compactStatus].filter(Boolean).join(' · ')}
+      aria-label={contextName}
+      aria-description={compact && image ? compactStatus ?? undefined : undefined}
       draggable
-      onDoubleClick={onActivate}
-      onContextMenu={onContext ? event => { event.preventDefault(); onContext(); } : undefined}
+      onPointerDownCapture={event => {
+        if ((event.target as Element).closest('button, input, textarea, select, a')) cardsWithControlPointer.add(event.currentTarget);
+        else cardsWithControlPointer.delete(event.currentTarget);
+      }}
+      onDoubleClick={event => { if (!(event.target as Element).closest('button, input, textarea, select, a')) onActivate?.(); }}
       onClick={(event) => {
         if (draggedCards.has(event.currentTarget)) {
           draggedCards.delete(event.currentTarget);
           return;
         }
-        onSelect(asset.id);
+        if (!(event.target as Element).closest('button, input, textarea, select, a')) onSelect(asset.id, event);
       }}
       onDragEnd={(event) => {
         const card = event.currentTarget;
@@ -181,6 +210,8 @@ export function AssetCard({
         }, 0);
       }}
       onDragStart={(event) => {
+        if (cardsWithControlPointer.has(event.currentTarget) || (event.target as Element).closest('button, input, textarea, select, a') ||
+          onBrowserDragStart?.(event.dataTransfer) === false) { event.preventDefault(); return; }
         draggedCards.add(event.currentTarget);
         writeAssetDropPayload(event.dataTransfer, dropPayload);
         onDragStart(asset.id);
@@ -199,15 +230,18 @@ export function AssetCard({
       <div
         className="asset-card-preview"
         data-media-kind={asset.kind}
+        data-thumbnail-state={image ? rebuilding ? 'rebuilding' : thumbnail.status : undefined}
       >
         {image && thumbnail.status === 'ready' ? (
           <img
             alt=""
             decoding="async"
             loading="lazy"
-            onError={() => onThumbnailError(asset.id)}
+            onError={() => onThumbnailError(asset.id, thumbnail)}
             src={thumbnail.dataUrl}
           />
+        ) : compact ? (
+          <DecorativeIcon className="asset-card-compact-icon" icon={image ? thumbnail.status === 'missing' ? ImageOff : Image : asset.kind === 'video' ? Film : Music2} size={18} />
         ) : image ? (
           <div
             className="asset-thumbnail-placeholder"
@@ -220,15 +254,8 @@ export function AssetCard({
               size={24}
             />
             <small>
-              {thumbnail.status === 'loading'
-                ? '加载缩略图'
-                : sourceMissing
-                  ? '源文件缺失，无法重建缩略图'
-                  : '缩略图缺失'}
+              {sourceMissing ? '源文件缺失，无法重建缩略图' : thumbnailStatusLabel(thumbnail)}
             </small>
-            {sourceMissing && thumbnail.relativePath ? (
-              <code>{thumbnail.relativePath}</code>
-            ) : null}
             {thumbnail.status === 'missing' && !sourceMissing ? (
               <button
                 onClick={(event) => {
@@ -277,6 +304,20 @@ export function AssetCard({
             ) : null}
           </div>
         )}
+        {compact && compactStatus && (
+          <div className="asset-card-recovery">
+            <span className="asset-library-heading-visually-hidden" role={rebuilding ? 'status' : undefined}>{compactStatus}</span>
+            {recoveryLabel && (
+              <IconButton variant="secondary" disabled={rebuilding}
+                aria-label={recoveryLabel}
+                aria-description={image && !rebuilding ? compactStatus ?? undefined : undefined}
+                title={rebuilding ? compactStatus : image ? `${compactStatus}，可重建缩略图` : `${recoveryLabel} · ${audioError ?? compactStatus}`}
+                icon={<DecorativeIcon icon={rebuilding ? LoaderCircle : RotateCw} size={13} />}
+                onDoubleClick={event => event.stopPropagation()}
+                onClick={event => { event.stopPropagation(); onRebuildThumbnail(asset.id); }} />
+            )}
+          </div>
+        )}
       </div>
       <span
         className={`asset-card-type-badge asset-card-type-badge-${category}`}
@@ -288,8 +329,9 @@ export function AssetCard({
         <strong className="asset-card-name" title={asset.name}>
           {asset.name}
         </strong>
-        <span className="asset-card-context">{contextLabel}</span>
-        {image ? (
+        {(!compact || contextName || contextLabel !== typeLabel) &&
+          <span className="asset-card-context" data-shared-image-context={contextName ? true : undefined}>{contextLabel}</span>}
+        {image && !compact ? (
           <span
             className="asset-card-usage"
             data-asset-usage={asset.usage}

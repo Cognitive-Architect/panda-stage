@@ -36,6 +36,11 @@ export function isMenuOrModalKeyboardTarget(target: EventTarget | null): boolean
     Boolean(target.closest('[role="menu"], [aria-modal="true"], dialog[open], [inert]'));
 }
 
+export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
+  return typeof Element !== 'undefined' && target instanceof Element &&
+    Boolean(target.closest('[data-shot-list-keyboard-scope="true"]'));
+}
+
 export function shouldDeleteSelectedLayer(
   event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'>,
   selectedLayerId: string | null,
@@ -47,7 +52,8 @@ export function shouldDeleteSelectedLayer(
     !event.defaultPrevented &&
     (event.key === 'Delete' || event.key === 'Backspace') &&
     !isEditableKeyboardTarget(event.target) &&
-    !isMenuOrModalKeyboardTarget(event.target)
+    !isMenuOrModalKeyboardTarget(event.target) &&
+    !isShotListKeyboardTarget(event.target)
   );
 }
 

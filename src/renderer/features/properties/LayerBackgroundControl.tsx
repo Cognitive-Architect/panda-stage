@@ -1,4 +1,5 @@
 import { NumericField } from '../../ui/NumericField';
+import { InspectorPropertyMenu } from './InspectorPropertyMenu';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   resolveBackgroundSourceDimensions,
@@ -37,6 +38,7 @@ export interface LayerBackgroundControlProps {
   /** The compact inspector surface that owns this presentation. */
   presentation?: 'portrait' | 'landscape';
   transformController?: LayerTransformController;
+  imagePropertyMenu?: boolean;
 }
 
 /** Format the authoritative 0..1 opacity value for the compact UI only. */
@@ -61,11 +63,13 @@ export function isOpacitySliderKey(key: string): boolean {
 
 export function LayerOpacityControl({
   controller,
+  imagePropertyMenu = false,
 }: {
   controller: LayerTransformController;
+  imagePropertyMenu?: boolean;
 }): React.JSX.Element {
   const opacityPercent = formatOpacityPercent(Number(controller.draft.opacity));
-  const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection;
+  const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection || controller.editingSuspended;
   return (
     <div className="layer-opacity-control" data-testid="layer-opacity-control">
       <div className="layer-opacity-label-row">
@@ -76,6 +80,16 @@ export function LayerOpacityControl({
           </span>
         </label>
         <NumericField label="不透明度百分比" scrubLabel="%" value={opacityPercent} step={1} min={0} max={100}
+          scrubStartValue={controller.numericScrubStartValue?.('opacity')}
+          wrapScrubControl={imagePropertyMenu && !disabled ? control => (
+            <InspectorPropertyMenu scope={controller.numericScope ?? ''} clipboardKey="opacity-percent"
+              min={0} max={100} resetValue={100}
+              isCurrent={() => controller.isCurrentNumericTarget?.() === true}
+              read={() => controller.numericScrubStartValue?.('opacity')}
+              commit={value => controller.commitNumeric?.('opacity', value)}>
+              {control}
+            </InspectorPropertyMenu>
+          ) : undefined}
           disabled={disabled} scope={controller.numericScope ?? ''} testId="layer-opacity-value"
           onPreview={value => controller.previewNumeric?.('opacity', value)}
           onCommit={value => controller.commitNumeric?.('opacity', value)} onCancel={controller.cancelNumeric} />
@@ -254,6 +268,7 @@ export function LayerBackgroundControl({
   compact = false,
   presentation = 'portrait',
   transformController,
+  imagePropertyMenu,
 }: LayerBackgroundControlProps = {}): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -383,7 +398,7 @@ export function LayerBackgroundControl({
               </div>
             ) : null}
             {transformController?.layer ? (
-              <LayerOpacityControl controller={transformController} />
+              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} />
             ) : (
               <p className="layer-appearance-empty">请先在画布中选择一个对象。</p>
             )}
@@ -486,7 +501,7 @@ export function LayerBackgroundControl({
               </div>
             ) : null}
             {transformController?.layer ? (
-              <LayerOpacityControl controller={transformController} />
+              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} />
             ) : (
               <p className="layer-appearance-empty">请先在画布中选择一个对象。</p>
             )}

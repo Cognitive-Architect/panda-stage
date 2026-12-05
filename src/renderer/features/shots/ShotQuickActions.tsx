@@ -13,13 +13,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import {
+  describeDurationInputError,
+  formatDurationInput,
+  isValidShotDuration,
+  parseDurationInput,
+} from './shotObjectEditing';
 
 type QuickEditor = 'rename' | 'duration' | null;
-
-function parseDurationInput(value: string): number {
-  const seconds = Number(value);
-  return Number.isFinite(seconds) ? Math.round(seconds * 1_000) : Number.NaN;
-}
 
 export interface ShotQuickActionsProps {
   disabled?: boolean;
@@ -36,7 +37,8 @@ export interface ShotQuickActionsProps {
 
 /**
  * A presentation-only selected-Shot action strip for the landscape drawer.
- * Mutations stay in ShotManager and continue through shotStore.
+ * Mutations stay in ShotManager and continue through shotStore. The docked
+ * list owns its own per-row object menu instead.
  */
 export function ShotQuickActions({
   disabled = false,
@@ -53,29 +55,104 @@ export function ShotQuickActions({
   const [activeEditor, setActiveEditor] = useState<QuickEditor>(null);
   const [nameInput, setNameInput] = useState(shot.name);
   const [durationInput, setDurationInput] = useState(
-    (shot.durationMs / 1_000).toFixed(1),
+    formatDurationInput(shot.durationMs),
   );
   const [durationTouched, setDurationTouched] = useState(false);
 
   useEffect(() => {
     setActiveEditor(null);
     setNameInput(shot.name);
-    setDurationInput((shot.durationMs / 1_000).toFixed(1));
+    setDurationInput(formatDurationInput(shot.durationMs));
     setDurationTouched(false);
   }, [shot.id, shot.name, shot.durationMs]);
 
+  const openEditor = (editor: NonNullable<QuickEditor>): void => {
+    if (editor === 'rename') {
+      setNameInput(shot.name);
+    } else {
+      setDurationInput(formatDurationInput(shot.durationMs));
+      setDurationTouched(false);
+    }
+    setActiveEditor(editor);
+  };
+
   const durationMs = parseDurationInput(durationInput);
-  const durationValid =
-    Number.isInteger(durationMs) && durationMs >= SHOT_MIN_DURATION_MS;
-  const durationError = durationTouched
-    ? durationInput.trim() === ''
-      ? '请输入时长。'
-      : durationValid
-        ? null
-        : `最短 ${(SHOT_MIN_DURATION_MS / 1_000).toFixed(1)} 秒。`
-    : null;
+  const durationValid = isValidShotDuration(durationMs);
+  const durationChanged = durationValid && durationMs !== shot.durationMs;
+  const durationError = describeDurationInputError(
+    durationInput,
+    durationTouched,
+  );
   const nameValid =
     Boolean(nameInput.trim()) && nameInput.trim() !== shot.name;
+
+  const editForm = (
+    <>
+      {activeEditor === 'rename' ? (
+        <form className="shot-quick-edit-form" data-testid="shot-quick-rename-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!nameValid) return;
+            onRename(nameInput);
+            setActiveEditor(null);
+          }}>
+          <label className="shot-quick-edit-field">
+            <span>镜头名称</span>
+            <input aria-label="镜头名称" autoFocus disabled={disabled} maxLength={200}
+              onChange={(event) => setNameInput(event.target.value)} value={nameInput} />
+          </label>
+          <div className="shot-quick-edit-buttons">
+            <button aria-label="应用镜头名称修改" className="shot-quick-apply" data-testid="shot-quick-rename-apply"
+              disabled={disabled || !nameValid} title="应用" type="submit"><Check aria-hidden="true" size={16} /></button>
+            <button aria-label="取消镜头名称修改" className="shot-quick-cancel" data-testid="shot-quick-rename-cancel"
+              onClick={() => setActiveEditor(null)} title="取消" type="button"><X aria-hidden="true" size={16} /></button>
+          </div>
+        </form>
+      ) : null}
+      {activeEditor === 'duration' ? (
+        <form className="shot-quick-edit-form" data-testid="shot-quick-duration-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!durationValid) { setDurationTouched(true); return; }
+            if (disabled || !durationChanged) return;
+            onSetDuration(durationMs);
+            setActiveEditor(null);
+          }}>
+          <label className="shot-quick-edit-field">
+            <span>时长</span>
+            <input aria-label="镜头时长（秒）"
+              aria-describedby={durationError ? `shot-quick-duration-error-${shot.id}` : undefined}
+              aria-invalid={durationError ? 'true' : 'false'} autoFocus disabled={disabled}
+              min={SHOT_MIN_DURATION_MS / 1_000} onChange={(event) => {
+                setDurationInput(event.target.value); setDurationTouched(true);
+              }} required step="0.001" type="number" value={durationInput} />
+            <span>秒</span>
+          </label>
+          {durationError ? <span className="shot-quick-edit-error" id={`shot-quick-duration-error-${shot.id}`} role="alert">{durationError}</span> : null}
+          <div className="shot-quick-edit-buttons">
+            <button aria-label="应用镜头时长修改" className="shot-quick-apply" data-testid="shot-quick-duration-apply"
+              disabled={disabled || !durationChanged} title="应用" type="submit"><Check aria-hidden="true" size={16} /></button>
+            <button aria-label="取消镜头时长修改" className="shot-quick-cancel" data-testid="shot-quick-duration-cancel"
+              onClick={() => setActiveEditor(null)} title="取消" type="button"><X aria-hidden="true" size={16} /></button>
+          </div>
+        </form>
+      ) : null}
+    </>
+  );
+
+  // The landed landscape strip keeps its own selected-Shot command list.
+  const moreCommands = [
+    { id: 'duplicate', label: '复制镜头', icon: Copy, run: onDuplicate },
+    ...(onDuplicateStructure ? [
+      { id: 'duplicate-structure', label: '仅复制布景与动作', icon: Layers3, run: () => onDuplicateStructure(false) },
+      ...(shot.audioClips.some((clip) => clip.role !== 'dialogue') ? [
+        { id: 'duplicate-structure-with-audio', label: '复制结构并保留 BGM/音效', icon: Music2, run: () => onDuplicateStructure(true) },
+      ] : []),
+    ] : []),
+    ...(onSaveTemplate ? [{ id: 'save-template', label: '存为镜头模板…', icon: LayoutTemplate, run: onSaveTemplate }] : []),
+    ...(onCreateFromTemplate ? [{ id: 'create-from-template', label: '从模板新建镜头…', icon: FilePlus2, run: onCreateFromTemplate }] : []),
+    { id: 'delete', label: '移除镜头', icon: Trash2, run: onRemove },
+  ];
 
   return (
     <section
@@ -91,7 +168,7 @@ export function ShotQuickActions({
             className="shot-quick-action"
             data-testid="shot-quick-rename"
             disabled={disabled}
-            onClick={() => setActiveEditor('rename')}
+            onClick={() => openEditor('rename')}
             type="button"
           >
             <Pencil aria-hidden="true" className="ui-icon" focusable="false" size={16} />
@@ -102,7 +179,7 @@ export function ShotQuickActions({
             className="shot-quick-action"
             data-testid="shot-quick-duration"
             disabled={disabled}
-            onClick={() => setActiveEditor('duration')}
+            onClick={() => openEditor('duration')}
             type="button"
           >
             <Clock3 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
@@ -118,195 +195,16 @@ export function ShotQuickActions({
               <span>更多</span>
             </summary>
             <div className="shot-quick-more-menu">
-              <button
-                className="shot-quick-action"
-                data-testid="shot-quick-duplicate"
-                disabled={disabled}
-                onClick={onDuplicate}
-                type="button"
-              >
-                <Copy aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                <span>复制镜头</span>
-              </button>
-              {onDuplicateStructure ? (
-                <>
-                  <button
-                    className="shot-quick-action"
-                    data-testid="shot-quick-duplicate-structure"
-                    disabled={disabled}
-                    onClick={() => onDuplicateStructure(false)}
-                    type="button"
-                  >
-                    <Layers3 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                    <span>仅复制布景与动作</span>
-                  </button>
-                  {shot.audioClips.some((clip) => clip.role !== 'dialogue') ? (
-                    <button
-                      className="shot-quick-action"
-                      data-testid="shot-quick-duplicate-structure-with-audio"
-                      disabled={disabled}
-                      onClick={() => onDuplicateStructure(true)}
-                      type="button"
-                    >
-                      <Music2 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                      <span>复制结构并保留 BGM/音效</span>
-                    </button>
-                  ) : null}
-                </>
-              ) : null}
-              {onSaveTemplate ? (
-                <button
-                  className="shot-quick-action"
-                  data-testid="shot-quick-save-template"
-                  disabled={disabled}
-                  onClick={onSaveTemplate}
-                  type="button"
-                >
-                  <LayoutTemplate aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                  <span>存为镜头模板…</span>
-                </button>
-              ) : null}
-              {onCreateFromTemplate ? (
-                <button
-                  className="shot-quick-action"
-                  data-testid="shot-quick-create-from-template"
-                  disabled={disabled}
-                  onClick={onCreateFromTemplate}
-                  type="button"
-                >
-                  <FilePlus2 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                  <span>从模板新建镜头…</span>
-                </button>
-              ) : null}
-              <button
-                className="shot-quick-action shot-quick-delete"
-                data-testid="shot-quick-delete"
-                disabled={disabled}
-                onClick={onRemove}
-                type="button"
-              >
-                <Trash2 aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-                <span>移除镜头</span>
-              </button>
+              {moreCommands.map(({ id, label, icon: Icon, run }) => <button key={id}
+                className={`shot-quick-action${id === 'delete' ? ' shot-quick-delete' : ''}`}
+                data-testid={`shot-quick-${id}`} disabled={disabled} onClick={run} type="button">
+                <Icon aria-hidden="true" className="ui-icon" size={16} /><span>{label}</span>
+              </button>)}
             </div>
           </details>
         </div>
       </div>
-      {activeEditor === 'rename' ? (
-        <form
-          className="shot-quick-edit-form"
-          data-testid="shot-quick-rename-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!nameValid) return;
-            onRename(nameInput);
-            setActiveEditor(null);
-          }}
-        >
-          <label className="shot-quick-edit-field">
-            <span>镜头名称</span>
-            <input
-              aria-label="镜头名称"
-              autoFocus
-              disabled={disabled}
-              maxLength={200}
-              onChange={(event) => setNameInput(event.target.value)}
-              value={nameInput}
-            />
-          </label>
-          <div className="shot-quick-edit-buttons">
-            <button
-              aria-label="应用镜头名称修改"
-              className="shot-quick-apply"
-              data-testid="shot-quick-rename-apply"
-              disabled={disabled || !nameValid}
-              title="应用"
-              type="submit"
-            >
-              <Check aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-            </button>
-            <button
-              aria-label="取消镜头名称修改"
-              className="shot-quick-cancel"
-              data-testid="shot-quick-rename-cancel"
-              onClick={() => setActiveEditor(null)}
-              title="取消"
-              type="button"
-            >
-              <X aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-            </button>
-          </div>
-        </form>
-      ) : null}
-      {activeEditor === 'duration' ? (
-        <form
-          className="shot-quick-edit-form"
-          data-testid="shot-quick-duration-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (!durationValid) {
-              setDurationTouched(true);
-              return;
-            }
-            onSetDuration(durationMs);
-            setActiveEditor(null);
-          }}
-        >
-          <label className="shot-quick-edit-field">
-            <span>时长</span>
-            <input
-              aria-label="镜头时长（秒）"
-              aria-describedby={
-                durationError ? `shot-quick-duration-error-${shot.id}` : undefined
-              }
-              aria-invalid={durationError ? 'true' : 'false'}
-              autoFocus
-              disabled={disabled}
-              min={SHOT_MIN_DURATION_MS / 1_000}
-              onChange={(event) => {
-                setDurationInput(event.target.value);
-                setDurationTouched(true);
-              }}
-              required
-              step="0.1"
-              type="number"
-              value={durationInput}
-            />
-            <span>秒</span>
-          </label>
-          {durationError ? (
-            <span
-              className="shot-quick-edit-error"
-              id={`shot-quick-duration-error-${shot.id}`}
-              role="alert"
-            >
-              {durationError}
-            </span>
-          ) : null}
-          <div className="shot-quick-edit-buttons">
-            <button
-              aria-label="应用镜头时长修改"
-              className="shot-quick-apply"
-              data-testid="shot-quick-duration-apply"
-              disabled={disabled || !durationValid || durationMs === shot.durationMs}
-              title="应用"
-              type="submit"
-            >
-              <Check aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-            </button>
-            <button
-              aria-label="取消镜头时长修改"
-              className="shot-quick-cancel"
-              data-testid="shot-quick-duration-cancel"
-              onClick={() => setActiveEditor(null)}
-              title="取消"
-              type="button"
-            >
-              <X aria-hidden="true" className="ui-icon" focusable="false" size={16} />
-            </button>
-          </div>
-        </form>
-      ) : null}
+      {editForm}
     </section>
   );
 }

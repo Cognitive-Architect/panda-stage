@@ -13,6 +13,7 @@ interface PresetParameterFormProps {
   preset: ActionPresetDefinition;
   characterExpressions: readonly ExpressionOption[];
   onApply: (params: CreatePresetEventsParams) => void;
+  onPreview?: (params: CreatePresetEventsParams) => void;
   onCancel: () => void;
 }
 
@@ -25,6 +26,7 @@ export function PresetParameterForm({
   preset,
   characterExpressions,
   onApply,
+  onPreview,
   onCancel,
 }: PresetParameterFormProps): React.JSX.Element {
   const [expressionId, setExpressionId] = useState(
@@ -37,7 +39,7 @@ export function PresetParameterForm({
   const [amplitudeY, setAmplitudeY] = useState('0');
   const [frequencyHz, setFrequencyHz] = useState('6');
   const [durationMs, setDurationMs] = useState(String(preset.defaultDurationMs));
-  const [status, setStatus] = useState('填写参数后点击应用。');
+  const [status, setStatus] = useState('');
 
   const buildParams = (): CreatePresetEventsParams => {
     const params: CreatePresetEventsParams = {};
@@ -72,8 +74,8 @@ export function PresetParameterForm({
   const submit = (event: FormEvent): void => {
     event.preventDefault();
     try {
+      setStatus('');
       onApply(buildParams());
-      setStatus('已派发应用命令。');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '应用失败。');
     }
@@ -137,6 +139,7 @@ export function PresetParameterForm({
       })}
       <div className="preset-parameter-actions">
         <button type="submit">应用</button>
+        {onPreview && <button type="button" onClick={() => onPreview(buildParams())}>预览</button>}
         <button type="button" onClick={onCancel}>
           取消
         </button>

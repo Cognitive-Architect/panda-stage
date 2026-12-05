@@ -1,3 +1,4 @@
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
   useEffect,
   useImperativeHandle,
@@ -47,14 +48,18 @@ import type {
   ShotWorkspaceView,
 } from '../features/shots/ShotManager';
 import {
+  ArrowLeft,
   Clapperboard,
+  ChevronDown,
   CirclePlus,
   FileArchive,
   FolderInput,
   Images,
+  LayoutTemplate,
   Plus,
   Smile,
   Upload,
+  WandSparkles,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { DecorativeIcon } from '../ui';
@@ -227,6 +232,8 @@ export function ResourceActivityDock({
   const [assetCrossProjectImportRequest, setAssetCrossProjectImportRequest] =
     useState(0);
   const [assetReviewCloseRequest, setAssetReviewCloseRequest] = useState(0);
+  const [shotInlineCreateRequest, setShotInlineCreateRequest] = useState(0);
+  const [shotTemplateCreateRequest, setShotTemplateCreateRequest] = useState(0);
   const [pendingExternalAdaptiveCharacter, setPendingExternalAdaptiveCharacter] = useState<{
     readonly characterId: string;
     readonly notice?: string;
@@ -517,7 +524,13 @@ export function ResourceActivityDock({
           }
         : {
             label: '新建镜头',
-            onClick: () => setShotView('create'),
+            onClick: () => {
+              if (docked) {
+                setShotInlineCreateRequest((token) => token + 1);
+              } else {
+                setShotView('create');
+              }
+            },
           }
       : activeActivity === 'assets'
         ? assetView === 'details'
@@ -565,7 +578,7 @@ export function ResourceActivityDock({
         setInternalActivity('assets');
         onActiveActivityChange?.('assets');
       }
-      setAssetView('browser');
+      if (!docked) setAssetView('browser');
       startImport(kind);
     },
   }));
@@ -594,6 +607,7 @@ export function ResourceActivityDock({
       data-resource-drawer-open={drawerOpen}
       data-resource-mode={narrow ? 'narrow' : 'wide'}
       data-resource-presentation={presentation}
+      data-resource-docked={docked}
       data-resource-shot-view={activeActivity === 'shots' ? shotView : undefined}
       data-active-activity={activeActivity}
       data-testid="resource-activity-dock"
@@ -645,21 +659,52 @@ export function ResourceActivityDock({
         data-testid="resource-activity-drawer"
         id="resource-activity-drawer"
       >
-        {docked && activeActivity === 'assets' && assetView === 'browser' ? (
+        {docked && activeActivity === 'shots' ? (
+          <div className="workbench-resource-bar workbench-shot-bar">
+            <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
+              {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
+                aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
+            </nav>
+            <button type="button" aria-label={primaryAction.label} title={primaryAction.label}
+              data-testid="resource-primary-action" onClick={primaryAction.onClick}>
+              <DecorativeIcon icon={shotView === 'list' ? CirclePlus : ArrowLeft} size={16} />
+            </button>
+            {shotView === 'list' ? <button type="button" aria-label="从模板新建镜头" title="从模板新建镜头"
+              data-testid="resource-shot-from-template" disabled={flaCharacterImportCommitting}
+              onClick={() => {
+                if (!flaCharacterImportCommittingRef.current) {
+                  setShotTemplateCreateRequest((token) => token + 1);
+                }
+              }}>
+              <DecorativeIcon icon={LayoutTemplate} size={16} />
+            </button> : null}
+            {shotView === 'list' ? <button type="button" aria-label="自动布景" title="自动布景"
+              data-testid="resource-shot-auto-scene" onClick={() => setShotView('auto-scene')}>
+              <DecorativeIcon icon={WandSparkles} size={16} />
+            </button> : null}
+          </div>
+        ) : docked && activeActivity === 'assets' ? (
           <div className="workbench-resource-bar">
             <nav className="workbench-resource-views" aria-label="编辑资源活动" data-testid="resource-activity-tabs">
               {ACTIVITIES.map(activity => <button type="button" key={activity.id} data-activity={activity.id}
                 aria-pressed={activeActivity === activity.id} onClick={() => selectActivity(activity.id)}>{activity.label}</button>)}
             </nav>
-            <button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
-              <DecorativeIcon icon={Upload} size={15} />
+            {assetView === 'browser' && <><button type="button" aria-label="导入素材" title="导入素材" data-testid="resource-primary-action" onClick={() => startImport('files')}>
+              <DecorativeIcon icon={Plus} size={15} />
             </button>
-            <button type="button" aria-label="导入 FLA" title="导入 FLA" data-testid="resource-asset-import-fla" onClick={() => startImport('fla')}>
-              <DecorativeIcon icon={FileArchive} size={15} />
-            </button>
-            <button type="button" aria-label="从其他工程导入" title="从其他工程导入" data-testid="resource-asset-import-project" onClick={() => startImport('project')}>
-              <DecorativeIcon icon={FolderInput} size={15} />
-            </button>
+            <Menu.Root>
+              <Menu.Trigger asChild>
+                <button type="button" aria-label="导入方式" title="导入方式" data-testid="resource-asset-import-menu">
+                  <DecorativeIcon icon={ChevronDown} size={15} />
+                </button>
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="workbench-menu" align="end" sideOffset={4}>
+                  <Menu.Item data-testid="resource-asset-import-fla" onSelect={() => startImport('fla')}>导入 FLA / XFL</Menu.Item>
+                  <Menu.Item data-testid="resource-asset-import-project" onSelect={() => startImport('project')}>从其他工程导入</Menu.Item>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root></>}
           </div>
         ) : !collapseLandscapeCharacterDetailHeader ? (
           <div className="resource-activity-header">
@@ -884,6 +929,7 @@ export function ResourceActivityDock({
               <AssetLibrary
                 closeRequestToken={assetReviewCloseRequest}
                 compactImport={docked}
+                mediaPreviewAvailable={activeActivity === 'assets' && surfaceOpen && panelVisible && !playbackActive}
                 onPreviewDraft={onPreviewDraft}
                 crossProjectImportRequestToken={assetCrossProjectImportRequest}
                 flaReviewRequestToken={assetFlaReviewRequest}
@@ -916,15 +962,17 @@ export function ResourceActivityDock({
               >
                 <ShotManager
                   active={activeActivity === 'shots'}
-                  hideHeading={hideLocalActivityTabs}
+                  hideHeading={docked || hideLocalActivityTabs}
                   onViewChange={setShotView}
                   panelVisible={panelVisible}
                   playbackActive={playbackActive}
                   presentation={
-                    landscapePresentation ? 'landscape' : 'default'
+                    docked ? 'docked' : landscapePresentation ? 'landscape' : 'default'
                   }
+                  inlineCreateRequestToken={shotInlineCreateRequest}
                   shotEditorPresentation={shotEditorPresentation}
                   snapshot={snapshot}
+                  templateCreateRequestToken={shotTemplateCreateRequest}
                   view={shotView}
                 />
               </div>

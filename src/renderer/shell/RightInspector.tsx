@@ -5,6 +5,7 @@ import { StandaloneAudioInspector } from '../features/properties/StandaloneAudio
 import { audioClipSelectionStore } from '../stores/audioClipSelectionStore';
 import {
   useEffect,
+  useLayoutEffect,
   useContext,
   useCallback,
   useRef,
@@ -12,6 +13,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  isFlaGraphicDefinition,
   isLegacyCharacterImageLayer,
   resolveCharacterPartVisualSource,
   type Asset,
@@ -34,10 +36,13 @@ import { layerStore } from '../stores/layerStore';
 import { LayerDepthControl } from '../features/properties/LayerDepthControl';
 import { LayerParentControl } from '../features/properties/LayerParentControl';
 import { LayerTransformPanel } from '../features/properties/LayerTransformPanel';
+import { ImageTransformKeyControl } from '../features/properties/ImageTransformKeyControl';
 import { CharacterPartTransformPanel } from '../features/properties/CharacterPartTransformPanel';
 import { CharacterMotionInspectorSection } from '../features/properties/CharacterMotionInspectorSection';
 import {
   adaptivePartIdForNodeId,
+  characterBoneDisplayName,
+  resolveCharacterBoneList,
   isCharacterNodeMotionEditable,
   resolveCharacterView,
   type CharacterNodeId,
@@ -55,20 +60,21 @@ import { BatchLayerControls } from '../features/properties/BatchLayerControls';
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
-import { CharacterMotionTemplateControl } from '../features/properties/CharacterMotionTemplateControl';
-import { CharacterBodyPoseControl } from '../features/properties/CharacterBodyPoseControl';
-import { CharacterArmChainControl } from '../features/properties/CharacterArmChainControl';
+import { CharacterProfessionalTools } from '../features/properties/CharacterProfessionalTools';
 import { CharacterBoneControl } from '../features/properties/CharacterBoneControl';
-import { CharacterVectorSkinControl } from '../features/properties/CharacterVectorSkinControl';
-import { CharacterMotionMappingControl } from '../features/properties/CharacterMotionMappingControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
-import { DecorativeIcon } from '../ui';
+import { DecorativeIcon, IconButton } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
-import { PortraitPropertiesSections } from './PortraitPropertiesSections';
+import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
 import type { EditorShellLayoutMode } from './shellMode';
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
+  ArrowLeft,
+  Bone,
+  ImageIcon,
   Layers3,
+  MoreHorizontal,
   Move,
   Palette,
   SlidersHorizontal,
@@ -411,6 +417,7 @@ export interface RightInspectorProps {
   /** Render only the existing Inspector content inside RightWorkspace. */
   embedded?: boolean;
   layerListDocked?: boolean;
+  editingSuspended?: boolean;
 }
 
 export function RightInspector({
@@ -421,6 +428,7 @@ export function RightInspector({
   onDrawerOpenChange,
   embedded = false,
   layerListDocked = false,
+  editingSuspended = false,
 }: RightInspectorProps = {}): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -453,6 +461,8 @@ export function RightInspector({
   const landscapePresentation = shellMode === 'landscape';
   const selectedNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedPartId = adaptivePartIdForNodeId(selectedNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const selectedActionId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterActionId);
   const motionUi = useTimelineUi();
   const compactPresentation = compact === true || landscapePresentation;
   const compactSections = compactPresentation;
@@ -499,6 +509,39 @@ export function RightInspector({
     selectedNodeId,
   );
   const structuredSelection = useStructuredGraphicSelection();
+  const ordinaryImage = embedded && compactPresentation && selection.state !== 'background' &&
+    selection.layer?.source.kind === 'asset' && layerSummary.asset?.kind === 'image';
+  const source = selection.layer?.source;
+  const graphicDefinition = source?.kind === 'animation'
+    ? snapshot?.project.animations.find(animation => animation.id === source.animationId)
+    : undefined;
+  const graphicInstance = Boolean(embedded && compactPresentation && !structuredSelection.scope
+    && graphicDefinition && isFlaGraphicDefinition(graphicDefinition));
+  const characterSelected = selection.layer?.source.kind === 'character';
+  const dockedCharacter = embedded && characterSelected;
+  const dockedPart = dockedCharacter && selectedNode?.role !== 'root' ? selectedNode : undefined;
+  const dockedGroupTarget: 'image' | 'graphic' | 'character' | 'background' | null =
+    ordinaryImage ? 'image'
+    : graphicInstance ? 'graphic'
+    : embedded && compactPresentation && selection.state === 'background' ? 'background'
+    : dockedCharacter && compactPresentation && !selectedBoneId && !dockedPart ? 'character'
+    : null;
+  const compactTarget = ordinaryImage ? 'image' : graphicInstance ? 'graphic' : null;
+  const [groupsByTarget, setGroupsByTarget] = useState<
+    Record<'image' | 'graphic' | 'character' | 'background', InspectorPropertyGroups>
+  >({
+    image: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: false },
+    graphic: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: true },
+    character: { transform: true, appearance: false, parent: false, effects: false, layers: false, playback: false },
+    background: { transform: false, appearance: true, parent: false, effects: false, layers: false, playback: false },
+  });
+  const rememberGroup = (group: keyof InspectorPropertyGroups, open: boolean) => {
+    if (!dockedGroupTarget) return;
+    setGroupsByTarget(previous => {
+      const groups = previous[dockedGroupTarget];
+      return groups[group] === open ? previous : { ...previous, [dockedGroupTarget]: { ...groups, [group]: open } };
+    });
+  };
   const selectionTypeLabel = compact
     ? getPortraitLayerTypeLabel(layerSummary.typeLabel)
     : landscapePresentation
@@ -536,8 +579,24 @@ export function RightInspector({
     onDrawerOpenChange?.(open);
   };
 
+  const audioClip = currentShot?.audioClips.find(clip => clip.id === selectedAudioClipId && (clip.role === 'bgm' || clip.role === 'sfx'));
+  const cameraMode = Boolean(currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId));
+  type DockedScrollContext = 'image' | 'graphic' | 'character' | 'background' | 'part' | 'bone' | 'dialogue' | 'audio' | 'camera';
+  const scrollContext: DockedScrollContext | null = !embedded ? null
+    : dialogueMode ? 'dialogue'
+    : audioClip ? 'audio'
+    : cameraMode ? 'camera'
+    : dockedCharacter && selectedBoneId ? 'bone'
+    : dockedPart ? 'part'
+    : dockedGroupTarget;
   const railRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
+  const propertiesScrollTop = useRef<Record<DockedScrollContext, number>>({
+    image: 0, graphic: 0, character: 0, background: 0, part: 0, bone: 0, dialogue: 0, audio: 0, camera: 0,
+  });
+  useLayoutEffect(() => {
+    if (scrollContext && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[scrollContext];
+  }, [scrollContext]);
   const prevDrawerOpenRef = useRef(drawerOpen);
 
   useEffect(() => {
@@ -586,6 +645,37 @@ export function RightInspector({
   }, [drawerOpen, embedded, narrow]);
 
   const [createControlError, setCreateControlError] = useState('');
+  const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
+  const [graphicStructureOpen, setGraphicStructureOpen] = useState(false);
+  const [objectMenuError, setObjectMenuError] = useState<{ scope: string; message: string } | null>(null);
+  const openedObjectMenuScope = useRef<string | null>(null);
+  const objectMenuScope = selection.layer && currentShot
+    ? JSON.stringify([editorProjectStore.getProjectInstanceId(), snapshot?.revision, currentShot.id, selection.layer.id])
+    : '';
+  const runObjectMenuAction = (action: (liveLayer: Layer) => void): void => {
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find(candidate => candidate.id === currentShot?.id);
+    const liveLayer = liveShot?.layers.find(candidate => candidate.id === selection.layer?.id);
+    if (
+      editingSuspended ||
+      !liveSnapshot ||
+      !liveShot ||
+      !liveLayer ||
+      openedObjectMenuScope.current !== objectMenuScope ||
+      liveSnapshot !== snapshot ||
+      shotStore.getCurrentShotId() !== liveShot.id ||
+      selectionStore.getSelectedLayerId() !== liveLayer.id
+    ) return;
+    try {
+      action(liveLayer);
+      setObjectMenuError(null);
+    } catch (cause) {
+      setObjectMenuError({
+        scope: objectMenuScope,
+        message: cause instanceof Error ? cause.message : '对象操作失败。',
+      });
+    }
+  };
   const inspectorHeading = (
     <div className="right-inspector-heading">
       <h2 id="right-inspector-heading">
@@ -627,7 +717,11 @@ export function RightInspector({
     </div>
   );
 
-  const inspectorSelection = portraitEmptyState ? (
+  const inspectorSelection = embedded && selection.state === 'empty' ? (
+    <p className="right-inspector-docked-empty" data-testid="right-inspector-empty-state">
+      在画布或图层列表中选择对象。
+    </p>
+  ) : portraitEmptyState ? (
     <RightInspectorEmptyState />
   ) : landscapeEmptyState ? (
     <RightInspectorEmptyState presentation="landscape" />
@@ -643,11 +737,15 @@ export function RightInspector({
           className="right-inspector-selection-summary"
           data-testid="right-inspector-selection-summary"
         >
-          {structuredSelection.target ? null : <div className="right-inspector-selection-thumbnail">
+          {structuredSelection.target && !embedded ? null : <div className="right-inspector-selection-thumbnail">
             {layerSummary.graphicSource ? (
               <GraphicFacePreview source={layerSummary.graphicSource} label={selection.layer.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               <img alt="" src={selectionThumbnail.dataUrl} />
+            ) : ordinaryImage ? (
+              <DecorativeIcon icon={ImageIcon} size={16} />
+            ) : graphicInstance ? (
+              <DecorativeIcon icon={Layers3} size={16} />
             ) : (
               <span aria-hidden="true">
                 {selectionThumbnail?.status === 'loading'
@@ -658,10 +756,48 @@ export function RightInspector({
               </span>
             )}
           </div>}
-          <div className="right-inspector-selection-copy">
+          <div className="right-inspector-selection-copy" title={selection.layer.name}>
             <strong>{selection.layer.name}</strong>
             <span>{selectionTypeLabel}</span>
           </div>
+          {embedded && !structuredSelection.scope && selection.state !== 'background' ? (
+            <div className="right-inspector-selection-menu">
+              <Menu.Root onOpenChange={open => { if (open) openedObjectMenuScope.current = objectMenuScope; }}>
+                <Menu.Trigger asChild>
+                  <IconButton
+                    aria-label="对象操作"
+                    title="对象操作"
+                    data-testid="right-inspector-object-menu-trigger"
+                    disabled={editingSuspended}
+                    icon={<DecorativeIcon icon={MoreHorizontal} size={14} />}
+                    type="button"
+                    variant="secondary"
+                  />
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content className="workbench-menu asset-object-menu" align="end" collisionPadding={8}>
+                    <Menu.Item
+                      disabled={editingSuspended}
+                      onSelect={() => runObjectMenuAction(liveLayer => layerStore.setLocked(liveLayer.id, !liveLayer.locked))}
+                    >
+                      {selection.layer.locked ? '解锁图层' : '锁定图层'}
+                    </Menu.Item>
+                    <Menu.Separator />
+                    <Menu.Item
+                      data-danger="true"
+                      disabled={editingSuspended || selection.layer.locked}
+                      onSelect={() => runObjectMenuAction(liveLayer => {
+                        layerStore.deleteLayer(liveLayer.id, timelineUiStore.getSnapshot().currentTimeMs);
+                        selectionStore.clear();
+                      })}
+                    >
+                      删除图层
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
+            </div>
+          ) : null}
         </div>
       ) : (
         <>
@@ -674,13 +810,16 @@ export function RightInspector({
           </span>
         </>
       )}
-      {selection.layer && !structuredSelection.target && selection.message ? (
+      {selection.layer && !structuredSelection.target && selection.message && (!compactTarget || selection.state !== 'selected') ? (
         <span
           className="right-inspector-selection-message"
           data-testid="right-inspector-selection-message"
         >
           {selection.message}
         </span>
+      ) : null}
+      {objectMenuError?.scope === objectMenuScope ? (
+        <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>
       ) : null}
       {legacyCharacterLayerSelected ? (
         <aside
@@ -763,7 +902,17 @@ export function RightInspector({
   const showMotionInspector = Boolean(
     motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot,
   );
-  const characterSelected = selection.layer?.source.kind === 'character';
+  const bones = dockedCharacter && selectedBoneId && snapshot
+    ? resolveCharacterBoneList(snapshot.project, selection.layer ?? undefined)
+    : [];
+  const selectedBoneIndex = bones.findIndex(bone => bone.id === selectedBoneId);
+  const selectedBone = bones[selectedBoneIndex];
+  const boneParentIndex = bones.findIndex(bone => bone.id === selectedBone?.parentBoneId);
+  const boneParent = bones[boneParentIndex];
+  const bonePath = boneParent
+    ? [selection.layer?.name, characterBoneDisplayName(boneParent, boneParentIndex)].join(' / ')
+    : selection.layer?.name;
+  const partIdentity = dockedPart ?? (showMotionInspector ? motionNode : undefined);
   const projectInstance = editorProjectStore.getProjectInstanceId();
   const batchLayerControls = snapshot && currentShot && currentShot.layers.some(({ id }) => id !== currentShot.backgroundLayerId) ? (
     <BatchLayerControls key={String(projectInstance) + currentShot.id}
@@ -771,14 +920,46 @@ export function RightInspector({
         .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} />
   ) : null;
 
+  const boneControl = snapshot && currentShot && characterSelected && selection.layer ? (
+    <CharacterBoneControl key={JSON.stringify(['bone', projectInstance, currentShot.id, selection.layer.id])}
+      snapshot={snapshot} shot={currentShot} layer={selection.layer} revealSelectedBone={dockedCharacter} suspended={editingSuspended} />
+  ) : null;
+  const layerToolControls = !showMotionInspector && !selectedBone && currentShot && selection.layer ? (
+    <>
+      <LayerCoverageMaskControl
+        key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        layer={selection.layer}
+        shot={currentShot}
+      />
+      <PinWarpControl
+        key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        layer={selection.layer}
+        shot={currentShot}
+      />
+    </>
+  ) : null;
+
   const inspectorBody = (
     <>
       {inspectorHeading}
-      {showMotionInspector && motionNode && selection.layer ? (
+      {selectedBone ? (
+        <section className="character-part-identity" data-testid="right-inspector-bone-context">
+          <div className="character-part-identity-thumbnail" aria-hidden="true">
+            <DecorativeIcon icon={Bone} size={20} />
+          </div>
+          <div className="character-part-identity-copy">
+            <strong>{characterBoneDisplayName(selectedBone, selectedBoneIndex)}</strong>
+            <span title={bonePath}>{bonePath}</span>
+            {selection.layer?.locked && <span>已锁定</span>}
+          </div>
+          <IconButton aria-label="返回角色属性" icon={<DecorativeIcon icon={ArrowLeft} size={14} />}
+            variant="secondary" onClick={() => selectionStore.selectBone(null)} />
+        </section>
+      ) : partIdentity && selection.layer ? (
         <section className="character-part-identity" data-testid="right-inspector-part-context">
           <div className="character-part-identity-thumbnail" aria-hidden="true">
             {layerSummary.graphicSource ? (
-              <GraphicFacePreview source={layerSummary.graphicSource} label={motionNode.name} />
+              <GraphicFacePreview source={layerSummary.graphicSource} label={partIdentity.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               layerSummary.partVisualKind === 'image' ? (
                 <VisibleBoundsThumbnail key={selectionThumbnail.dataUrl} cacheKey={selectionThumbnail.dataUrl} src={selectionThumbnail.dataUrl} alt="" />
@@ -786,109 +967,171 @@ export function RightInspector({
             ) : <DecorativeIcon icon={Layers3} size={24} />}
           </div>
           <div className="character-part-identity-copy">
-            <strong title={motionNode.name}>{motionNode.name}</strong>
+            <strong title={partIdentity.name}>{partIdentity.name}</strong>
             <span title={selection.layer.name}>{selection.layer.name}</span>
+            {selection.layer.locked && <span>已锁定</span>}
           </div>
+          {dockedPart && <IconButton aria-label="返回角色属性" icon={<DecorativeIcon icon={ArrowLeft} size={14} />}
+            variant="secondary" onClick={() => selectionStore.selectCharacterNode(null)} />}
         </section>
       ) : (
         <>
-          <FlaGraphicInspectorPreview />
-          {inspectorSelection}
-        </>
-      )}
-      {!characterSelected && motionSection}
-      {currentShot && snapshot ? (
-        <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-          project={snapshot.project} shot={currentShot} selection={selection.layer} />
-      ) : null}
-      {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
-        <FlaGraphicStructureTree />
-      )}
-      {!characterSelected && batchLayerControls}
-      {!compactPresentation ? effectsControl : null}
-      {landscapeEmptyState ? null : (
-        showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
-          <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
-            <summary>变换</summary>
-            <CharacterPartTransformPanel
-              key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey])}
-              revision={snapshot.revision}
-              input={motionPanelInput}
-              capabilities={motionNode.capabilities}
-              locked={selection.layer.locked}
-            />
-          </details>
-        ) : (
-        selectedNode?.motion === null ? null : <>
-          {!portraitEmptyState && compactPresentation ? (
-            <PortraitPropertiesSections
-              backgroundLayerSelected={selection.state === 'background'}
-              effectsControl={effectsControl}
-              parentControl={parentControl && <>
-                {parentControl}
-                {snapshot && currentShot && selection.layer && <LayerDepthControl
-                  key={currentShot.id + ':' + selection.layer.id} layer={selection.layer} shot={currentShot} snapshot={snapshot} />}
-              </>}
-              layerListDocked={layerListDocked}
-              presentation={landscapePresentation ? 'landscape' : 'portrait'}
-            />
+          {embedded && structuredSelection.target ? (
+            <>
+              {inspectorSelection}
+              <details
+                className="right-inspector-section right-inspector-graphic-preview"
+                data-testid="right-inspector-graphic-preview-section"
+                open={Boolean(structuredSelection.scope) || graphicPreviewOpen}
+                onToggle={(event) => {
+                  if (!structuredSelection.scope) setGraphicPreviewOpen(event.currentTarget.open);
+                }}
+              >
+                <summary>元件预览</summary>
+                <FlaGraphicInspectorPreview />
+              </details>
+            </>
           ) : (
             <>
-              {!portraitEmptyState && compactSections ? (
-                <div className="right-inspector-compact-sections">
-                  <details
-                    className="right-inspector-section right-inspector-transform-section"
-                    data-testid="right-inspector-transform-section"
-                    open
-                  >
-                    <summary>变换</summary>
-                    {transformPanel}
-                  </details>
-                  <details
-                    className="right-inspector-section"
-                    data-testid="right-inspector-appearance-section"
-                  >
-                    <summary>外观</summary>
-                    {backgroundPanel}
-                  </details>
-                  <details
-                    className="right-inspector-section"
-                    data-testid="right-inspector-layer-section"
-                  >
-                    <summary>图层</summary>
-                    {orderPanel}
-                  </details>
-                </div>
-              ) : !portraitEmptyState ? (
-                <>
-                  {backgroundPanel}
-                  {transformPanel}
-                  {orderPanel}
-                </>
-              ) : null}
+              <FlaGraphicInspectorPreview />
+              {inspectorSelection}
             </>
           )}
         </>
-        )
       )}
-      {!showMotionInspector && currentShot && selection.layer ? (
-        <>
-          <LayerCoverageMaskControl
-            key={`mask:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-            layer={selection.layer}
-            shot={currentShot}
+      {(() => {
+        const dockedGraphicLayout = Boolean(
+          embedded &&
+            graphicDefinition &&
+            isFlaGraphicDefinition(graphicDefinition) &&
+            !landscapeEmptyState &&
+            !selectedBone &&
+            !(showMotionInspector && motionNode && motionPanelInput && motionTargetKey) &&
+            selectedNode?.motion !== null &&
+            !portraitEmptyState &&
+            compactPresentation,
+        );
+        const graphicPropertiesSections = (
+          <PortraitPropertiesSections
+            backgroundLayerSelected={selection.state === 'background'}
+            effectsControl={compactTarget ? <>{effectsControl}{layerToolControls}</> : effectsControl}
+            groups={dockedGroupTarget ? groupsByTarget[dockedGroupTarget] : undefined}
+            separatePlayback={graphicInstance}
+            imagePropertyMenu={ordinaryImage || graphicInstance || dockedGroupTarget === 'character'}
+            imageKeyControl={(ordinaryImage || graphicInstance || dockedGroupTarget === 'character') && snapshot && currentShot && selection.layer ? (
+              <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
+                timeMs={motionUi.currentTimeMs} suspended={editingSuspended} />
+            ) : null}
+            editingSuspended={Boolean(embedded) && editingSuspended}
+            onGroupToggle={dockedGroupTarget ? rememberGroup : undefined}
+            parentControl={parentControl && <>
+              {parentControl}
+              {snapshot && currentShot && selection.layer && <LayerDepthControl
+                key={currentShot.id + ':' + selection.layer.id} layer={selection.layer} shot={currentShot} snapshot={snapshot} />}
+            </>}
+            layerListDocked={layerListDocked}
+            presentation={landscapePresentation ? 'landscape' : 'portrait'}
           />
-          <PinWarpControl
-            key={`pin-warp:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-            layer={selection.layer}
-            shot={currentShot}
-          />
-        </>
+        );
+        return (
+          <div
+            className="right-inspector-graphic-body"
+            data-graphic-layout={dockedGraphicLayout ? 'true' : undefined}
+            data-graphic-editing-scope={dockedGraphicLayout ? (structuredSelection.scope ? 'internal' : 'instance') : undefined}
+            data-testid={dockedGraphicLayout ? 'right-inspector-graphic-body' : undefined}
+          >
+            <div className="right-inspector-graphic-frame">
+              {currentShot && snapshot ? (
+                <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
+                  project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
+              ) : null}
+            </div>
+            <div className="right-inspector-graphic-properties">
+              {!compactPresentation ? effectsControl : null}
+              {landscapeEmptyState ? null : (
+                selectedBone ? null : (
+                showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
+                  <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
+                    <summary>变换</summary>
+                    <CharacterPartTransformPanel
+                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey])}
+                      revision={snapshot.revision}
+                      input={motionPanelInput}
+                      capabilities={motionNode.capabilities}
+                      locked={selection.layer.locked}
+                      suspended={editingSuspended}
+                    />
+                  </details>
+                ) : (
+                selectedNode?.motion === null ? null : <>
+                  {!portraitEmptyState && compactPresentation ? (
+                    graphicPropertiesSections
+                  ) : (
+                    <>
+                      {!portraitEmptyState && compactSections ? (
+                        <div className="right-inspector-compact-sections">
+                          <details
+                            className="right-inspector-section right-inspector-transform-section"
+                            data-testid="right-inspector-transform-section"
+                            open
+                          >
+                            <summary>变换</summary>
+                            {transformPanel}
+                          </details>
+                          <details
+                            className="right-inspector-section"
+                            data-testid="right-inspector-appearance-section"
+                          >
+                            <summary>外观</summary>
+                            {backgroundPanel}
+                          </details>
+                          <details
+                            className="right-inspector-section"
+                            data-testid="right-inspector-layer-section"
+                          >
+                            <summary>图层</summary>
+                            {orderPanel}
+                          </details>
+                        </div>
+                      ) : !portraitEmptyState ? (
+                        <>
+                          {backgroundPanel}
+                          {transformPanel}
+                          {orderPanel}
+                        </>
+                      ) : null}
+                    </>
+                  )}
+                </>
+                )
+                )
+              )}
+            </div>
+            <div className="right-inspector-graphic-structure">
+              {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
+                <FlaGraphicStructureTree
+                  defaultOpen={dockedGraphicLayout ? graphicStructureOpen : true}
+                  forceOpen={Boolean(structuredSelection.scope)}
+                  onOpenChange={dockedGraphicLayout ? setGraphicStructureOpen : undefined}
+                />
+              )}
+            </div>
+            <div className="right-inspector-graphic-extra">
+              {!characterSelected && motionSection}
+              {!characterSelected && batchLayerControls}
+            </div>
+          </div>
+        );
+      })()}
+      {dockedCharacter && boneControl ? (
+        <div hidden={Boolean(dockedPart && !selectedBone)}>{boneControl}</div>
       ) : null}
-      {characterSelected && motionSection}
+      {!compactTarget && layerToolControls}
+      {characterSelected && !selectedBone && motionSection}
       {snapshot &&
       currentShot &&
       selection.layer?.source.kind === 'character' &&
+      !selectedBone &&
       motionNode?.motion !== 'character-clip-v1' ? (
         <ExpressionAtTimeControl
           key={`expression:${currentShot.id}:${selection.layer.id}`}
@@ -900,42 +1143,35 @@ export function RightInspector({
       ) : null}
       {snapshot &&
       currentShot &&
-      selection.layer?.source.kind === 'character' ? (
+      selection.layer?.source.kind === 'character' && (!selectedBone || selectedActionId) ? (
         <>
         <CharacterActionAtTimeControl
           key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
           project={snapshot.project}
           shot={currentShot}
           layer={selection.layer}
+          docked={dockedCharacter}
         />
-        <CharacterMotionTemplateControl
-          key={String(editorProjectStore.getProjectInstanceId()) + currentShot.id + selection.layer.id}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterBodyPoseControl key={`body-pose:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterArmChainControl key={`arm-chain:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterBoneControl key={`bone:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterVectorSkinControl key={`vector-skin:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
-        <CharacterMotionMappingControl key={`motion-mapping:${currentShot.id}:${selection.layer.id}`}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} />
+        {!dockedCharacter && boneControl}
+        {!selectedBone && !dockedPart && <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer} docked={dockedCharacter} suspended={editingSuspended} />}
         </>
       ) : null}
-      {characterSelected && batchLayerControls}
+      {characterSelected && !selectedBone && !dockedPart && batchLayerControls}
     </>
   );
 
   // A selected dialogue takes over the single inspector surface; the
   // layer/background body is shown otherwise. The two selections are mutually
   // exclusive (selecting one clears the other), so at most one is active.
-  const audioClip = currentShot?.audioClips.find(clip => clip.id === selectedAudioClipId && (clip.role === 'bgm' || clip.role === 'sfx'));
   const inspectorContent = dialogueMode ? (
     <>
       {landscapePresentation ? inspectorHeading : null}
       <DialogueInspector
+        key={JSON.stringify([projectInstance, currentShotId, selectedDialogueId])}
         dialogueId={selectedDialogueId!}
+        docked={embedded && landscapePresentation}
+        readOnly={editingSuspended}
         presentation={
           landscapePresentation
             ? 'landscape'
@@ -948,13 +1184,13 @@ export function RightInspector({
   ) : audioClip && snapshot && currentShot ? (
     <>
       {inspectorHeading}
-      <StandaloneAudioInspector key={currentShot.id + ':' + audioClip.id} clip={audioClip} snapshot={snapshot} shotId={currentShot.id}
+      <StandaloneAudioInspector key={currentShot.id + ':' + audioClip.id} clip={audioClip} snapshot={snapshot} shotId={currentShot.id} suspended={editingSuspended}
         title={snapshot.project.assets.find(asset => asset.id === audioClip.assetId)?.name ?? audioClip.name} />
     </>
-  ) : currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId) ? (
+  ) : cameraMode && currentShot ? (
     <>
       {inspectorHeading}
-      <ShotCameraControls embedded key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
+      <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
     </>
   ) : inspectorBody;
 
@@ -978,6 +1214,11 @@ export function RightInspector({
         />
         <div
           className="right-inspector-drawer right-inspector-drawer-embedded"
+          data-ordinary-image={ordinaryImage || undefined}
+          data-graphic-instance={graphicInstance || undefined}
+          data-compact-inspector={dockedGroupTarget || undefined}
+          ref={drawerRef}
+          onScroll={scrollContext ? event => { propertiesScrollTop.current[scrollContext] = event.currentTarget.scrollTop; } : undefined}
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >

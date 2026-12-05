@@ -20,7 +20,9 @@ const hookHarness = vi.hoisted(() => {
     },
     useState(initialValue: unknown) {
       const index = cursor++;
-      if (!(index in values)) values[index] = initialValue;
+      if (!(index in values)) {
+        values[index] = typeof initialValue === 'function' ? (initialValue as () => unknown)() : initialValue;
+      }
       const setState = (next: unknown | ((previous: unknown) => unknown)): void => {
         values[index] = typeof next === 'function'
           ? (next as (previous: unknown) => unknown)(values[index])
@@ -36,6 +38,10 @@ const hookHarness = vi.hoisted(() => {
     useCallback(callback: unknown) {
       cursor += 1;
       return callback;
+    },
+    useMemo(factory: () => unknown) {
+      cursor += 1;
+      return factory();
     },
     useEffect(effect: () => unknown): void {
       cursor += 1;
@@ -57,6 +63,7 @@ vi.mock('react', async (importOriginal) => {
     ...actual,
     useCallback: hookHarness.useCallback,
     useEffect: hookHarness.useEffect,
+    useMemo: hookHarness.useMemo,
     useRef: hookHarness.useRef,
     useState: hookHarness.useState,
   } as unknown as typeof actual;

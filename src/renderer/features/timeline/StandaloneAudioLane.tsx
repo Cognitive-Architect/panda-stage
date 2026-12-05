@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { Music2, Volume2 } from 'lucide-react';
 import type { AudioClip, Project, StandaloneAudioRole } from '../../../domain';
-import { ASSET_DRAG_MIME, parseAssetDropPayload } from '../assets/AssetDropPayload';
+import { ASSET_DRAG_MIME, isCurrentAssetBrowserDrop, parseAssetDropPayload } from '../assets/AssetDropPayload';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { shotStore } from '../../stores/shotStore';
 import { audioClipStore } from '../../stores/audioClipStore';
 import { StandaloneAudioClip } from './StandaloneAudioClip';
 import { clampTime, pxToTime } from './timeGeometry';
@@ -35,6 +37,11 @@ export function StandaloneAudioLane({ role, project, shotId, trackWidth, pixelsP
       onDrop={event => {
         event.preventDefault(); event.stopPropagation(); setHover(false);
         try {
+          const snapshot = editorProjectStore.getSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          const target = snapshot && instanceId !== null && shotStore.getCurrentShotId() === shotId
+            ? { projectId: snapshot.project.id, projectInstanceId: instanceId, projectRevision: snapshot.revision, shotId } : null;
+          if (!isCurrentAssetBrowserDrop(event.dataTransfer, target)) throw new Error('素材拖放已过期，请从当前镜头重新拖入。');
           const drop = standaloneAudioDrop(event.dataTransfer.getData(ASSET_DRAG_MIME), event.clientX, event.currentTarget.getBoundingClientRect().left, pixelsPerMs, shot.durationMs);
           audioClipStore.create(drop.assetId, role, drop.startMs); setError(null);
         } catch (reason) { setError(reason instanceof Error ? reason.message : '音频添加失败。'); }
