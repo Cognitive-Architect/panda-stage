@@ -90,6 +90,7 @@ export function CharacterPartTransformPanel({
   const committed = draftFromValues(context.values ?? NEUTRAL_CHARACTER_MOTION);
   const gesture = useRef<CharacterMotionGesture | null>(null);
   const seenRevision = useRef(revision);
+  const [resetEpoch, setResetEpoch] = useState(0);
   const [error, setError] = useState(context.error);
   const disabled = locked || suspended || !isValidFrameTime(input.timeMs) || !context.values;
   useEffect(() => {
@@ -142,14 +143,16 @@ export function CharacterPartTransformPanel({
     try {
       const session = gesture.current ?? new CharacterMotionGesture(editorProjectStore, input, isCurrent);
       gesture.current = null;
+      setCanvasPreview?.(null);
       session.commit(session.resetValues);
+      setResetEpoch((count) => count + 1);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '部件编辑失败。');
     }
   };
 
-  const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey, suspended]);
+  const scope = JSON.stringify([instance, revision, input.shotId, input.layerId, targetId, input.timeMs, input.autoKey, suspended, resetEpoch]);
   const preview = (key: FieldKey, value: number) => {
     try {
       const session = gesture.current ??= new CharacterMotionGesture(editorProjectStore, input, isCurrent);

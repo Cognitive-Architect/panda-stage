@@ -1107,18 +1107,50 @@
   object-fit: contain;
 }
 
-.workbench-properties .right-inspector-graphic-body {
+.right-inspector-graphic-body:not([data-graphic-layout='true']),
+.right-inspector-graphic-body:not([data-graphic-layout='true']) > .right-inspector-graphic-frame,
+.right-inspector-graphic-body:not([data-graphic-layout='true']) > .right-inspector-graphic-properties,
+.right-inspector-graphic-body:not([data-graphic-layout='true']) > .right-inspector-graphic-structure,
+.right-inspector-graphic-body:not([data-graphic-layout='true']) > .right-inspector-graphic-extra {
+  display: contents;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] {
   display: flex;
   flex-direction: column;
   min-width: 0;
 }
 
-.workbench-properties .right-inspector-graphic-body > * {
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] > * {
   min-width: 0;
 }
 
-.workbench-properties .right-inspector-graphic-body[data-graphic-editing-scope='internal'] > .right-inspector-graphic-structure {
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] > .right-inspector-graphic-properties {
+  order: 1;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] > .right-inspector-graphic-frame {
+  order: 2;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] > .right-inspector-graphic-structure {
+  order: 3;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'] > .right-inspector-graphic-extra {
+  order: 4;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'][data-graphic-editing-scope='internal'] > .right-inspector-graphic-structure {
   order: -1;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'][data-graphic-editing-scope='internal'] > .right-inspector-graphic-frame {
+  order: 1;
+}
+
+.workbench-properties .right-inspector-graphic-body[data-graphic-layout='true'][data-graphic-editing-scope='internal'] > .right-inspector-graphic-properties {
+  order: 2;
 }
 
 .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .right-inspector-compact-sections {

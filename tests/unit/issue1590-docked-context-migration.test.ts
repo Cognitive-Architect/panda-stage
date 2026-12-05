@@ -442,6 +442,137 @@ describe('issue #1590 docked character, part, bone, and background context isola
       expect(partY().value).toBe('0');
       await act(async () => editorProjectStore.undo());
       expect(partX().value).toBe('0');
+
+      // R09 (#1604): Net-zero reset when Part is ALREADY at default pose (X=0) MUST clear uncommitted text draft (80)
+      // so subsequent blur/focus switch never commits 80, with 0 revision/History mutations
+      const revBeforeNetZeroReset = editorProjectStore.getSnapshot()!.revision;
+      const undoBeforeNetZeroReset = editorProjectStore.history.getSnapshot().undoCount;
+      await act(async () => {
+        partX().focus();
+        setInput(partX(), '80');
+      });
+      expect(partX().value).toBe('80');
+      const resetPartBtn = [...partPanel().querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.textContent?.includes('重置变换'),
+      )!;
+      await act(async () => {
+        resetPartBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+        resetPartBtn.click();
+      });
+      expect(partX().value).toBe('0');
+      await act(async () => partY().focus());
+      expect(partX().value).toBe('0');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeNetZeroReset);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforeNetZeroReset);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('R10 (#1604): bone explicit-confirmation NumericFields continue scrubbing from current valid draft while keeping full-precision formal start and Escape restore', async () => {
+    vi.stubGlobal('pandaStage', {
+      assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) },
+    });
+    const fixture = buildLegPairFixture();
+    const boneService = new CharacterBoneService();
+    const configured = boneService.updateBone(fixture.project, fixture.characterId, LEG_PAIR_BONE_IDS.leftFoot, {
+      restLocal: { x: 10.125, y: 20, rotationDeg: 0 },
+      length: 80,
+      minDeg: -45,
+      maxDeg: 45,
+    });
+    editorProjectStore.open('D:/issue1604-r10', configured);
+    shotStore.select(fixture.shotId);
+    timelineUiStore.seek(0, configured.shots[0]!.durationMs);
+    selectionStore.select(fixture.layerId);
+    selectionStore.selectBone(LEG_PAIR_BONE_IDS.leftFoot);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const setInput = (input: HTMLInputElement, value: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    const scrubBy = async (label: string, dxPx: number, cancel = false) => {
+      const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${label}拖动调值"]`)!;
+      expect(btn).not.toBeNull();
+      btn.setPointerCapture = vi.fn();
+      btn.hasPointerCapture = vi.fn(() => true);
+      btn.releasePointerCapture = vi.fn();
+      btn.getClientRects = () => [new DOMRect(0, 0, 20, 20)] as unknown as DOMRectList;
+      await act(async () => {
+        btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, clientX: 100 }));
+      });
+      await act(async () => {
+        btn.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, clientX: 100 + dxPx }));
+      });
+      if (cancel) {
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        });
+      } else {
+        await act(async () => {
+          btn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, button: 0, isPrimary: true, pointerId: 1, clientX: 100 + dxPx }));
+        });
+      }
+    };
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement<RightInspectorProps>(RightInspector, {
+            embedded: true,
+            shellMode: 'landscape',
+            layerListDocked: true,
+          }),
+        ),
+      );
+      const boneDetails = host.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
+      await act(async () => {
+        boneDetails.open = true;
+        boneDetails.dispatchEvent(new Event('toggle'));
+      });
+      const poseX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="位移 X"]')!;
+      const restX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="静止位置 X"]')!;
+      const rev0 = editorProjectStore.getSnapshot()!.revision;
+
+      // 1) Pose X: formal 0 -> draft 25 -> drag +5 (dx=10px since step=1, dx*step/2=5) -> 30!
+      await act(async () => setInput(poseX(), '25'));
+      expect(poseX().value).toBe('25');
+      await scrubBy('位移 X', 10);
+      expect(poseX().value).toBe('30');
+
+      // 2) Second consecutive drag +4 (dx=8px) -> 34!
+      await scrubBy('位移 X', 8);
+      expect(poseX().value).toBe('34');
+
+      // 3) Cancel drag with Escape -> keeps valid draft 34, 0 Project mutations
+      await scrubBy('位移 X', 20, true);
+      expect(poseX().value).toBe('34');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(rev0);
+
+      // 4) Text Escape still restores formal 0 (independent committedValue preserved)
+      await act(async () => {
+        poseX().focus();
+        poseX().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(poseX().value).toBe('0');
+
+      // 5) Bone setting Rest X: starts from full precision 10.125 -> drag +2 (dx=4px) -> 12.125 -> drag +3 (dx=6px) -> 15.125
+      await scrubBy('静止位置 X', 4);
+      expect(restX().value).toBe('12.125');
+      await scrubBy('静止位置 X', 6);
+      expect(restX().value).toBe('15.125');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(rev0);
+
+      // Explicit Save commits once + Undo restores 10.125
+      const saveBtn = [...boneDetails.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '保存骨骼设置')!;
+      await act(async () => saveBtn.click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      await act(async () => editorProjectStore.undo());
+      expect(restX().value).toBe('10.125');
     } finally {
       await act(async () => root.unmount());
       host.remove();

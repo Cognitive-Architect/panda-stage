@@ -524,23 +524,34 @@ function CharacterBoneForm({ snapshot, shot, layer, character, revealSelectedBon
     scrubStartValue?: number;
     optional?: boolean;
     fallbackValue?: number;
-  }) => <div className="character-bone-field">
-    <span className="character-bone-field-label">{label}</span>
-    <NumericField
-      label={label}
-      scrubLabel={extra?.scrubLabel ?? label}
-      value={value}
-      committedValue={extra?.committedValue ?? value}
-      scrubStartValue={extra?.scrubStartValue}
-      step={extra?.step ?? 1}
-      disabled={!editable || extra?.disabled}
-      scope={fieldScope}
-      fallbackValue={extra?.fallbackValue}
-      onTextChange={onChange}
-      onCommit={(next) => onChange(formatNumber(next))}
-      onEmptyCommit={extra?.optional ? () => onChange('') : undefined}
-    />
-  </div>;
+  }) => {
+    const committedText = extra?.committedValue ?? value;
+    const trimmedValue = value.trim();
+    const parsedDraft = trimmedValue ? Number(trimmedValue) : Number.NaN;
+    const effectiveScrubStart =
+      value === committedText
+        ? extra?.scrubStartValue
+        : Number.isFinite(parsedDraft)
+          ? parsedDraft
+          : undefined;
+    return <div className="character-bone-field">
+      <span className="character-bone-field-label">{label}</span>
+      <NumericField
+        label={label}
+        scrubLabel={extra?.scrubLabel ?? label}
+        value={value}
+        committedValue={committedText}
+        scrubStartValue={effectiveScrubStart}
+        step={extra?.step ?? 1}
+        disabled={!editable || extra?.disabled}
+        scope={fieldScope}
+        fallbackValue={extra?.fallbackValue}
+        onTextChange={onChange}
+        onCommit={(next) => onChange(formatNumber(next))}
+        onEmptyCommit={extra?.optional ? () => onChange('') : undefined}
+      />
+    </div>;
+  };
 
   if (!tree.ok) {
     return <details className="animation-key-selection" data-testid="character-bone">

@@ -454,6 +454,128 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
     }
   });
 
+  it('R11 (#1604): preserves pinned Graphic frame picker and backward-sync draft when switching to an ordinary image and back, committing only to pinned Graphic A', async () => {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(private readonly callback: IntersectionObserverCallback) {}
+      observe(target: Element) {
+        this.callback([{ target, isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+      }
+      disconnect() {}
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: vi.fn(), drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    Object.defineProperty(window, 'pandaStage', {
+      configurable: true,
+      value: {
+        assets: {
+          readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })),
+          readCanvasImage: vi.fn(async () => ({ ok: true, status: 'ready', bytes: new Uint8Array(1), mimeType: 'image/png' })),
+        },
+      },
+    });
+
+    const service = new LayerService();
+    const placed = service.createFromAnimation(graphicFaceProject(true), IDS.shot, {
+      animationId: FACE_GRAPHIC_ID,
+      startTimeMs: 0,
+      position: { x: 200, y: 100 },
+    });
+    const withKeys = setGraphicFrameAtTime(
+      setGraphicFrameAtTime(placed.project, IDS.shot, placed.layer.id, FACE_GRAPHIC_ID, 7, 0),
+      IDS.shot,
+      placed.layer.id,
+      FACE_GRAPHIC_ID,
+      9,
+      1000,
+    );
+    const ordinaryImageId = IDS.layerAsset;
+
+    editorProjectStore.open('D:/issue1604-r11', withKeys);
+    shotStore.select(IDS.shot);
+    selectionStore.select(placed.layer.id);
+    timelineUiStore.seek(0, 3000);
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const setSelect = (el: HTMLSelectElement, val: string) => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, val);
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement(GraphicFrameTargetProvider, {
+            children: createElement<RightInspectorProps>(RightInspector, {
+              embedded: true,
+              shellMode: 'landscape',
+              layerListDocked: true,
+            }),
+          }),
+        ),
+      );
+
+      const control = () => host.querySelector<HTMLElement>('[data-testid="graphic-frame-at-time"]')!;
+      const openPickerBtn = [...control().querySelectorAll('button')].find((b) => b.textContent === '选择显示帧')!;
+      await act(async () => openPickerBtn.click());
+
+      // Pin Graphic A
+      const pinBtn = [...control().querySelectorAll('button')].find((b) => b.textContent?.includes('固定'))!;
+      expect(pinBtn).toBeDefined();
+      await act(async () => pinBtn.click());
+
+      // Expand backward-sync and edit draft (end=0.5s, mode=loop)
+      const syncDetails = () => control().querySelector<HTMLDetailsElement>('[data-testid="graphic-playback-sync"]')!;
+      await act(async () => {
+        syncDetails().open = true;
+        syncDetails().dispatchEvent(new Event('toggle'));
+      });
+      const endInput = () => syncDetails().querySelector<HTMLInputElement>('input[step="0.001"]')!;
+      const modeSelect = () => syncDetails().querySelector<HTMLSelectElement>('select')!;
+      await act(async () => {
+        reactProps(endInput()).onChange!({ target: { value: '0.5' } });
+      });
+      await act(async () => setSelect(modeSelect(), 'loop'));
+      expect(endInput().value).toBe('0.5');
+      expect(modeSelect().value).toBe('loop');
+
+      // Switch selection to Ordinary Image B (same shot, same time 0ms) -> pinned A picker & draft MUST stay open and intact!
+      const controlElBeforeSwitch = control();
+      const imageBefore = structuredClone(
+        editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === ordinaryImageId)!,
+      );
+      await act(async () => selectionStore.select(ordinaryImageId));
+      expect(control()).toBe(controlElBeforeSwitch);
+      expect(syncDetails()).not.toBeNull();
+      expect(syncDetails().open).toBe(true);
+      expect(endInput().value).toBe('0.5');
+      expect(modeSelect().value).toBe('loop');
+
+      // Switch back to Graphic A -> draft STILL intact; commit writes ONLY to Graphic A and never touches Ordinary Image B
+      await act(async () => selectionStore.select(placed.layer.id));
+      expect(control()).toBe(controlElBeforeSwitch);
+      expect(endInput().value).toBe('0.5');
+      expect(modeSelect().value).toBe('loop');
+
+      const revBeforeCommit = editorProjectStore.getSnapshot()!.revision;
+      const commitBtn = [...syncDetails().querySelectorAll('button')].find((b) => b.textContent === '同步到结束时间')!;
+      await act(async () => commitBtn.click());
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeCommit + 1);
+      const events = editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
+      expect(events.some((e) => e.type === 'graphic-playback' && e.layerId === placed.layer.id && e.endMs === 500)).toBe(true);
+      const imageAfter = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === ordinaryImageId)!;
+      expect(imageAfter).toEqual(imageBefore);
+
+      await act(async () => editorProjectStore.undo());
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents.some((e) => e.type === 'graphic-playback')).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
   it('R05 (#1595): releases arm-chain canvas assembly when selecting a same-character Part or Bone unmounts professional tools and never auto-resurrects', async () => {
     const fixture = buildLegPairFixture();
     editorProjectStore.open('D:/issue1595-r05', fixture.project);

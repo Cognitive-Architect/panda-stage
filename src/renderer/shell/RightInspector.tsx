@@ -1033,107 +1033,94 @@ export function RightInspector({
             presentation={landscapePresentation ? 'landscape' : 'portrait'}
           />
         );
-        if (dockedGraphicLayout) {
-          return (
-            <>
-              <div
-                className="right-inspector-graphic-body"
-                data-graphic-editing-scope={structuredSelection.scope ? 'internal' : 'instance'}
-                data-testid="right-inspector-graphic-body"
-              >
-                <div className="right-inspector-graphic-properties">
-                  {graphicPropertiesSections}
-                </div>
-                {currentShot && snapshot ? (
-                  <div className="right-inspector-graphic-frame">
-                    <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-                      project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
-                  </div>
-                ) : null}
-                <div className="right-inspector-graphic-structure">
-                  <FlaGraphicStructureTree
-                    defaultOpen={graphicStructureOpen}
-                    forceOpen={Boolean(structuredSelection.scope)}
-                    onOpenChange={setGraphicStructureOpen}
-                  />
-                </div>
-              </div>
+        return (
+          <div
+            className="right-inspector-graphic-body"
+            data-graphic-layout={dockedGraphicLayout ? 'true' : undefined}
+            data-graphic-editing-scope={dockedGraphicLayout ? (structuredSelection.scope ? 'internal' : 'instance') : undefined}
+            data-testid={dockedGraphicLayout ? 'right-inspector-graphic-body' : undefined}
+          >
+            <div className="right-inspector-graphic-frame">
+              {currentShot && snapshot ? (
+                <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
+                  project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
+              ) : null}
+            </div>
+            <div className="right-inspector-graphic-properties">
+              {!compactPresentation ? effectsControl : null}
+              {landscapeEmptyState ? null : (
+                selectedBone ? null : (
+                showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
+                  <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
+                    <summary>变换</summary>
+                    <CharacterPartTransformPanel
+                      key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey])}
+                      revision={snapshot.revision}
+                      input={motionPanelInput}
+                      capabilities={motionNode.capabilities}
+                      locked={selection.layer.locked}
+                      suspended={editingSuspended}
+                    />
+                  </details>
+                ) : (
+                selectedNode?.motion === null ? null : <>
+                  {!portraitEmptyState && compactPresentation ? (
+                    graphicPropertiesSections
+                  ) : (
+                    <>
+                      {!portraitEmptyState && compactSections ? (
+                        <div className="right-inspector-compact-sections">
+                          <details
+                            className="right-inspector-section right-inspector-transform-section"
+                            data-testid="right-inspector-transform-section"
+                            open
+                          >
+                            <summary>变换</summary>
+                            {transformPanel}
+                          </details>
+                          <details
+                            className="right-inspector-section"
+                            data-testid="right-inspector-appearance-section"
+                          >
+                            <summary>外观</summary>
+                            {backgroundPanel}
+                          </details>
+                          <details
+                            className="right-inspector-section"
+                            data-testid="right-inspector-layer-section"
+                          >
+                            <summary>图层</summary>
+                            {orderPanel}
+                          </details>
+                        </div>
+                      ) : !portraitEmptyState ? (
+                        <>
+                          {backgroundPanel}
+                          {transformPanel}
+                          {orderPanel}
+                        </>
+                      ) : null}
+                    </>
+                  )}
+                </>
+                )
+                )
+              )}
+            </div>
+            <div className="right-inspector-graphic-structure">
+              {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
+                <FlaGraphicStructureTree
+                  defaultOpen={dockedGraphicLayout ? graphicStructureOpen : true}
+                  forceOpen={Boolean(structuredSelection.scope)}
+                  onOpenChange={dockedGraphicLayout ? setGraphicStructureOpen : undefined}
+                />
+              )}
+            </div>
+            <div className="right-inspector-graphic-extra">
               {!characterSelected && motionSection}
               {!characterSelected && batchLayerControls}
-            </>
-          );
-        }
-        return (
-          <>
-            {!characterSelected && motionSection}
-            {currentShot && snapshot ? (
-              <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-                project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
-            ) : null}
-            {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
-              <FlaGraphicStructureTree />
-            )}
-            {!characterSelected && batchLayerControls}
-            {!compactPresentation ? effectsControl : null}
-            {landscapeEmptyState ? null : (
-              selectedBone ? null : (
-              showMotionInspector && motionNode && motionPanelInput && motionTargetKey && currentShot && selection.layer && snapshot ? (
-                <details className="right-inspector-section right-inspector-transform-section" data-testid="right-inspector-transform-section" open>
-                  <summary>变换</summary>
-                  <CharacterPartTransformPanel
-                    key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id, selection.layer.id, motionTargetKey, motionUi.currentTimeMs, motionUi.characterMotionAutoKey])}
-                    revision={snapshot.revision}
-                    input={motionPanelInput}
-                    capabilities={motionNode.capabilities}
-                    locked={selection.layer.locked}
-                    suspended={editingSuspended}
-                  />
-                </details>
-              ) : (
-              selectedNode?.motion === null ? null : <>
-                {!portraitEmptyState && compactPresentation ? (
-                  graphicPropertiesSections
-                ) : (
-                  <>
-                    {!portraitEmptyState && compactSections ? (
-                      <div className="right-inspector-compact-sections">
-                        <details
-                          className="right-inspector-section right-inspector-transform-section"
-                          data-testid="right-inspector-transform-section"
-                          open
-                        >
-                          <summary>变换</summary>
-                          {transformPanel}
-                        </details>
-                        <details
-                          className="right-inspector-section"
-                          data-testid="right-inspector-appearance-section"
-                        >
-                          <summary>外观</summary>
-                          {backgroundPanel}
-                        </details>
-                        <details
-                          className="right-inspector-section"
-                          data-testid="right-inspector-layer-section"
-                        >
-                          <summary>图层</summary>
-                          {orderPanel}
-                        </details>
-                      </div>
-                    ) : !portraitEmptyState ? (
-                      <>
-                        {backgroundPanel}
-                        {transformPanel}
-                        {orderPanel}
-                      </>
-                    ) : null}
-                  </>
-                )}
-              </>
-              )
-              )
-            )}
-          </>
+            </div>
+          </div>
         );
       })()}
       {dockedCharacter && boneControl ? (
