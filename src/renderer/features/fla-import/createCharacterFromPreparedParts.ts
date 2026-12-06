@@ -192,8 +192,8 @@ export async function createCharacterFromPreparedParts(
   if (!snapshot || openInstanceId === null) {
     throw new Error('Open a Project before creating a Character from FLA Parts.');
   }
-  if (!options.preview.ok || options.preview.capability !== 'EDITABLE_PARTS_READY') {
-    throw new Error('Only an explicitly confirmed editable FLA Part plan can create a Character.');
+  if (!canConfirmFlaCharacterPreview(options.preview)) {
+    throw new Error('An explicitly confirmed FLA Character preview is required.');
   }
   if (!options.preview.sessionId || !options.preview.requestId || !options.preview.generation) {
     throw new Error('The confirmed FLA Part preview is missing its session identity.');
