@@ -45,6 +45,7 @@ import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { CharacterFloatHost } from './characterFloatHost';
 import { useGraphicSvgThumbnails } from './useGraphicSvgThumbnails';
 import { CharacterList } from './CharacterList';
+import { CharacterLibraryList } from './CharacterLibraryList';
 import {
   FlaCharacterImportFlow,
   type CreateFlaCharacter,
@@ -791,6 +792,15 @@ export function CharacterManager({
     return true;
   };
 
+  const editLibraryCharacter = (characterId: string): boolean => {
+    const character = characters.find((candidate) => candidate.id === characterId);
+    if (!character || (editAssemblySnapshot && !leaveAssembly())) return false;
+    if (character.mode === 'adaptive-parts' && !openAssembly(characterId)) return false;
+    setSelectedCharacterId(characterId);
+    if (character.mode !== 'adaptive-parts') onViewChange('detail');
+    return true;
+  };
+
   const pendingImportedNoticeRef = useRef<string | undefined>(undefined);
 
   const openCreatedAdaptiveCharacter = (
@@ -1020,6 +1030,45 @@ export function CharacterManager({
         flaCharacterRecoveryRecord.kind === 'invalid' ? (
           <FlaCharacterCreateRecoveryUnavailable />
         ) : null}
+        {view !== 'legacy' && snapshot ? (
+          <CharacterLibraryList
+            key={JSON.stringify([snapshot.projectRoot, snapshot.project.id, editorProjectStore.getProjectInstanceId()])}
+            characters={characters}
+            hasCurrentShot={Boolean(currentShotId && project?.shots.some((shot) => shot.id === currentShotId))}
+            onDelete={(characterId) => {
+              const target = characters.find((character) => character.id === characterId);
+              if (!target || !window.confirm(`确认删除角色“${target.name}”？被镜头或对白引用时会阻止删除。`)) return;
+              if (editorProjectStore.getSnapshot() !== snapshot) {
+                setStatus('项目已变化，请重试。');
+                return;
+              }
+              mutate(() => characterStore.deleteCharacter(characterId));
+            }}
+            onEdit={editLibraryCharacter}
+            onPlace={(characterId) => {
+              placeCharacterInCurrentShot({
+                characterId,
+                getCurrentCharacterId: () => characterId,
+                defaultTransformPending: false,
+                leaveAssembly: () => true,
+                reportStatus: setStatus,
+              });
+            }}
+            onRename={(characterId, name) => {
+              try {
+                characterStore.renameCharacter(characterId, name);
+                setStatus('');
+              } catch (error) {
+                throw new Error(describeError(error), { cause: error });
+              }
+            }}
+            onSelect={setSelectedCharacterId}
+            onThumbnailError={markThumbnailError}
+            selectedId={selectedCharacterId}
+            thumbnails={thumbnails}
+            visible={view === 'list' && !adaptiveAssemblyActive}
+          />
+        ) : null}
         {view === 'legacy' ? (
           <CharacterList
             characters={characters}
@@ -1038,27 +1087,6 @@ export function CharacterManager({
             presentation={presentation}
             selectedCharacterId={selectedCharacterId}
             showHeading={!hideHeading}
-            thumbnails={thumbnails}
-          />
-        ) : view === 'list' ? (
-          <CharacterList
-            characters={characters}
-            disabled={!snapshot}
-            imageAssets={imageAssets}
-            mode="list"
-            onCreate={createCharacter}
-            onSelect={(characterId) => {
-              if (!selectCharacter(characterId)) return;
-              if (characters.find((candidate) => candidate.id === characterId)?.mode === 'adaptive-parts') {
-                openAssembly(characterId);
-                return;
-              }
-              onViewChange('detail');
-            }}
-            onThumbnailError={markThumbnailError}
-            presentation={presentation}
-            selectedCharacterId={selectedCharacterId}
-            showHeading={view !== 'list' || !hideHeading}
             thumbnails={thumbnails}
           />
         ) : view === 'create' ? (

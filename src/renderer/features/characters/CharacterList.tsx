@@ -144,8 +144,9 @@ export function CharacterList({
         ? Boolean(activeCompositeDraft?.name.trim()) &&
           isCompositeDraftReady(activeCompositeDraft, imageAssets)
         : name.trim().length > 0 &&
-          Boolean(normalAssetId) &&
-          Boolean(angryAssetId) &&
+          isUsableImageAsset(imageAssets, normalAssetId) &&
+          isUsableImageAsset(imageAssets, angryAssetId) &&
+          (!mouthAssetId || isUsableImageAsset(imageAssets, mouthAssetId)) &&
           normalAssetId !== angryAssetId),
     [
       activeCompositeDraft,
@@ -153,6 +154,7 @@ export function CharacterList({
       creationMode,
       disabled,
       imageAssets,
+      mouthAssetId,
       name,
       normalAssetId,
     ],

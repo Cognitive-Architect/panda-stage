@@ -150,11 +150,38 @@ function mountFloatingCharacter() {
   const button = (id: string, scope: ParentNode = target) =>
     scope.querySelector<HTMLButtonElement>('[data-testid="' + id + '"]')!;
   const click = (element: HTMLElement) => act(() => element.click());
-  const open = (id: string) => click(container.querySelector<HTMLButtonElement>('button[data-character-id="' + id + '"]')!);
-  return { target, button, click, open };
+  const row = (id: string) => container.querySelector<HTMLButtonElement>('button[data-character-id="' + id + '"]')!;
+  const open = (id: string) => act(() => row(id).dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+  return { target, button, click, open, row };
 }
 
 describe('Floating single-image and composite detail (#1181)', () => {
+  it('selects without entering detail and cancels an in-place rename without writing', async () => {
+    const { project, compositeCharacter } = buildAdaptiveProject();
+    editorProjectStore.open('F:/tmp/project', project);
+    const before = editorProjectStore.getSnapshot();
+    const { target, click, open, row } = mountFloatingCharacter();
+    const item = row(compositeCharacter.id);
+    await act(async () => click(item));
+    expect(item.getAttribute('aria-pressed')).toBe('true');
+    expect(target.querySelector('[data-mode="composite"]')).toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    const press = (element: HTMLElement, key: string) => act(() =>
+      element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })),
+    );
+    press(item, 'F2');
+    const editor = () => container.querySelector<HTMLInputElement>('[data-testid="asset-inline-rename"]')!;
+    expect(document.activeElement).toBe(editor());
+    press(editor(), 'Escape');
+    expect(document.activeElement).toBe(item);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    await act(async () => open(compositeCharacter.id));
+    expect(target.querySelector('[data-mode="composite"]')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+  });
+
   it('preserves single-image expression and mouth actions while separating definitions from the selected Shot layer', async () => {
     const { project, singleCharacter, imageAssets } = buildAdaptiveProject();
     editorProjectStore.open('F:/tmp/project', project);
@@ -643,7 +670,8 @@ describe('Character Detail and original Adaptive Parts workbench (#1179)', () =>
       }));
     });
     act(() => {
-      container.querySelector<HTMLButtonElement>('[data-character-id="' + adaptiveCharacter.id + '"]')!.click();
+      container.querySelector<HTMLButtonElement>('[data-character-id="' + adaptiveCharacter.id + '"]')!
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     });
     expect(onViewChange).not.toHaveBeenCalledWith('detail');
     expect(container.querySelector('[data-testid="character-workspace-switcher"]')).toBeNull();

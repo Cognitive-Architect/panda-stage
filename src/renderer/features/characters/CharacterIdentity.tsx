@@ -163,6 +163,7 @@ export function useCharacterAvatarThumbnails(
 export interface CharacterAvatarProps {
   character: Character;
   thumbnail?: ThumbnailState;
+  fallbackAssetId?: string;
   className?: string;
   onThumbnailError?: (assetId: string) => void;
 }
@@ -170,16 +171,19 @@ export interface CharacterAvatarProps {
 export function CharacterAvatar({
   character,
   thumbnail,
+  fallbackAssetId,
   className,
   onThumbnailError = () => undefined,
 }: CharacterAvatarProps): React.JSX.Element {
   const defaultExpression = getCharacterDefaultExpression(character);
-  const status = thumbnail?.status ?? (defaultExpression ? 'loading' : 'missing');
-  const label = character.mode === 'adaptive-parts'
+  const assetId = defaultExpression?.assetId ?? fallbackAssetId;
+  const hasAvatar = Boolean(defaultExpression || assetId);
+  const status = thumbnail?.status ?? (hasAvatar ? 'loading' : 'missing');
+  const label = character.mode === 'adaptive-parts' && !assetId
     ? '静态零件'
-    : thumbnailLabel(thumbnail, Boolean(defaultExpression));
+    : thumbnailLabel(thumbnail, hasAvatar);
   const iconKind = getThumbnailFallbackIconKind(thumbnail, {
-    assetConfigured: Boolean(defaultExpression),
+    assetConfigured: hasAvatar,
   });
   const classes = [
     'character-identity-avatar',
@@ -195,12 +199,12 @@ export function CharacterAvatar({
       data-character-avatar="true"
       data-thumbnail-status={status}
     >
-      {defaultExpression?.visualSource ? <GraphicFacePreview source={defaultExpression.visualSource} label={character.name} /> : thumbnail?.status === 'ready' && defaultExpression ? (
+      {defaultExpression?.visualSource ? <GraphicFacePreview source={defaultExpression.visualSource} label={character.name} /> : thumbnail?.status === 'ready' && assetId ? (
         <img
-          alt={`${character.name} 默认表情`}
+          alt={defaultExpression ? `${character.name} 默认表情` : `${character.name} 部件`}
           decoding="async"
           loading="lazy"
-          onError={() => onThumbnailError(defaultExpression.assetId ?? '')}
+          onError={() => onThumbnailError(assetId)}
           src={thumbnail.dataUrl}
         />
       ) : (
