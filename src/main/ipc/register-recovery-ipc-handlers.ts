@@ -18,7 +18,7 @@ import {
   RecoveryService,
   RecoveryServiceError,
 } from '../services/RecoveryService';
-import { ProjectService } from '../services/ProjectService';
+import { ProjectService, ProjectServiceError } from '../services/ProjectService';
 
 interface RecoveryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -46,6 +46,14 @@ function recoveryError(
   projectRoot: string,
   fallbackCode: RecoveryErrorCode,
 ): RecoveryError {
+  if (error instanceof ProjectServiceError) {
+    return {
+      code: 'RECOVERY_FORMAL_PROJECT_FAILED',
+      message: error.message,
+      projectRoot: error.projectRoot || projectRoot,
+      details: `${error.code}: ${error.message}`,
+    };
+  }
   const normalized =
     error instanceof RecoveryServiceError
       ? error
@@ -59,6 +67,7 @@ function recoveryError(
     code: normalized.code,
     message: normalized.message,
     projectRoot: normalized.projectRoot,
+    ...(normalized.details ? { details: normalized.details } : {}),
   };
 }
 
@@ -154,10 +163,27 @@ export function registerRecoveryIpcHandlers(
         const document = await dependencies.projectService.open(
           request.projectRoot,
         );
-        const candidate = await dependencies.recoveryService.detectLatest(
-          request.projectRoot,
-          document.project,
-        );
+        const sessionWritten =
+          dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
+            request.projectRoot,
+          );
+        const candidate =
+          sessionWritten && sessionWritten.size > 0
+            ? await dependencies.recoveryService.detectLatest(
+                request.projectRoot,
+                document.project,
+                { excludeFileNames: sessionWritten },
+              )
+            : await dependencies.recoveryService.detectLatest(
+                request.projectRoot,
+                document.project,
+              );
+        if (candidate) {
+          dependencies.autosaveService.protectRecoveryFile?.(
+            request.projectRoot,
+            candidate.recoveryFilePath,
+          );
+        }
         return RecoveryDetectResponseSchema.parse({ ok: true, candidate });
       } catch (error) {
         return RecoveryDetectResponseSchema.parse({
@@ -229,11 +255,16 @@ export function registerRecoveryIpcHandlers(
       try {
         const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
         projectRoot = parsed.projectRoot;
-        const { request, candidate } = await loadSelectedRecovery(parsed);
+        const trackedSnapshot =
+          dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
+        const expectedProjectId = trackedSnapshot
+          ? trackedSnapshot.project.id
+          : (await dependencies.projectService.open(parsed.projectRoot))
+              .project.id;
         await dependencies.recoveryService.ignore(
-          request.projectRoot,
-          request.recoveryFilePath,
-          candidate.projectId,
+          parsed.projectRoot,
+          parsed.recoveryFilePath,
+          expectedProjectId,
         );
         return RecoveryIgnoreResponseSchema.parse({
           ok: true,

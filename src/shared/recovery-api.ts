@@ -10,7 +10,11 @@ export const AUTOSAVE_INTERVAL_MS = 30_000 as const;
 export const RecoveryErrorCodeSchema = z.enum([
   'RECOVERY_NOT_FOUND',
   'RECOVERY_INVALID',
+  'RECOVERY_SCHEMA_INVALID',
+  'RECOVERY_UNSUPPORTED_VERSION',
+  'RECOVERY_STALE',
   'RECOVERY_PROJECT_MISMATCH',
+  'RECOVERY_FORMAL_PROJECT_FAILED',
   'RECOVERY_WRITE_FAILED',
   'RECOVERY_READ_FAILED',
   'RECOVERY_CLEANUP_FAILED',
@@ -76,6 +80,7 @@ export const RecoveryErrorSchema = z
     code: RecoveryErrorCodeSchema,
     message: z.string().trim().min(1),
     projectRoot: FileSystemPathSchema,
+    details: z.string().trim().min(1).optional(),
   })
   .strict();
 

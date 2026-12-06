@@ -344,6 +344,33 @@ export class ProjectSessionController {
     return this.snapshot;
   }
 
+  async redetectRecovery(): Promise<RecoveryDetectResponse> {
+    const currentRoot =
+      this.snapshot.trackedProjectRoot ??
+      this.store.getSnapshot()?.projectRoot ??
+      null;
+    if (!currentRoot) {
+      return { ok: true, candidate: null };
+    }
+    const expectedInstanceId = this.store.getProjectInstanceId();
+    const detected = await this.api.detect(currentRoot);
+    if (
+      this.snapshot.trackedProjectRoot !== currentRoot ||
+      this.store.getProjectInstanceId() !== expectedInstanceId
+    ) {
+      return detected;
+    }
+    if (!detected.ok) return detected;
+    if (detected.candidate) {
+      this.ignoredRecoveryFiles.delete(this.recoveryKey(detected.candidate));
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      recoveryCandidate: detected.candidate,
+    };
+    return detected;
+  }
+
   async dispose(): Promise<void> {
     this.store.assertProjectOperationIdle();
     if (!this.snapshot.trackedProjectRoot) return;

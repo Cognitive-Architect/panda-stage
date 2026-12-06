@@ -9,6 +9,7 @@ import {
   ProjectSessionController,
   type ProjectSessionApi,
 } from '../../src/renderer/features/recovery/ProjectSessionController';
+import { formatRecoveryError } from '../../src/renderer/features/recovery/recoveryErrorMessages';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { RecoveryCandidate } from '../../src/shared/recovery-api';
 import type { ProjectSwitchGuardOutcome } from '../../src/shared/project-api';
@@ -630,5 +631,66 @@ describe('ProjectSessionController transactional switching', () => {
       projectRoot: PROJECT_B_ROOT,
       dirty: false,
     });
+  });
+
+  it('re-detects recovery candidates from disk without auto-restoring or mutating project state (#1610)', async () => {
+    const initialCandidate = candidate(PROJECT_A_ROOT, {
+      ...PROJECT_A,
+      name: 'Old Candidate A',
+    });
+    harness.candidates.set(PROJECT_A_ROOT, initialCandidate);
+    await harness.controller.switchProject(PROJECT_A_ROOT);
+    const snapshotBefore = harness.store.getSnapshot();
+
+    // Candidate disappears on disk -> re-detect clears stale banner.
+    harness.candidates.set(PROJECT_A_ROOT, null);
+    const missingResult = await harness.controller.redetectRecovery();
+    expect(missingResult).toEqual({ ok: true, candidate: null });
+    expect(harness.controller.getSnapshot().recoveryCandidate).toBeNull();
+    expect(harness.store.getSnapshot()).toBe(snapshotBefore);
+
+    // New valid snapshot appears on disk -> re-detect surfaces it without modifying store.
+    const newerCandidate: RecoveryCandidate = {
+      projectRoot: PROJECT_A_ROOT,
+      recoveryFilePath: `${PROJECT_A_ROOT}\\recovery\\${PROJECT_A.id}.4102444860000.recovery.json`,
+      projectId: PROJECT_A.id,
+      savedAtMs: 4_102_444_860_000,
+      project: { ...PROJECT_A, name: 'New Candidate B' },
+    };
+    harness.candidates.set(PROJECT_A_ROOT, newerCandidate);
+    const newerResult = await harness.controller.redetectRecovery();
+    expect(newerResult).toEqual({ ok: true, candidate: newerCandidate });
+    expect(harness.controller.getSnapshot().recoveryCandidate).toEqual(
+      newerCandidate,
+    );
+    expect(harness.store.getSnapshot()).toBe(snapshotBefore);
+  });
+
+  it('maps recovery error codes to distinct human-readable messages with separated details (#1610)', () => {
+    const codes = [
+      'RECOVERY_NOT_FOUND',
+      'RECOVERY_READ_FAILED',
+      'RECOVERY_INVALID',
+      'RECOVERY_SCHEMA_INVALID',
+      'RECOVERY_UNSUPPORTED_VERSION',
+      'RECOVERY_STALE',
+      'RECOVERY_PROJECT_MISMATCH',
+      'RECOVERY_FORMAL_PROJECT_FAILED',
+    ] as const;
+
+    const formatted = codes.map((code) =>
+      formatRecoveryError({
+        code,
+        projectRoot: PROJECT_A_ROOT,
+        message: `Raw ${code}`,
+        details: `Detail ${code}`,
+      }),
+    );
+    const uniqueMessages = new Set(formatted.map((entry) => entry.message));
+    expect(uniqueMessages.size).toBe(codes.length);
+    for (let index = 0; index < codes.length; index += 1) {
+      expect(formatted[index]!.details).toBe(`Detail ${codes[index]}`);
+      expect(formatted[index]!.message).not.toContain('Detail ');
+    }
   });
 });

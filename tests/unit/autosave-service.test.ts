@@ -362,4 +362,62 @@ describe('AutosaveService', () => {
       base.id,
     );
   });
+
+  it('protects pending pre-existing recovery files across autosave rotation and undo until formal save (#1610)', async () => {
+    const base = project('Base');
+    const pendingName = `${base.id}.4102444800000.recovery.json`;
+    const pendingPath = `${PROJECT_ROOT}\\recovery\\${pendingName}`;
+    const sessionFilePath = `${PROJECT_ROOT}\\recovery\\${base.id}.4102444830000.recovery.json`;
+    const writeRecovery = vi.fn().mockResolvedValue({
+      projectRoot: PROJECT_ROOT,
+      recoveryFilePath: sessionFilePath,
+      projectId: base.id,
+      savedAtMs: 4_102_444_830_000,
+      project: base,
+    });
+    const cleanupAfterFormalSave = vi.fn().mockResolvedValue(undefined);
+    const service = new AutosaveService({
+      recoveryService: {
+        writeRecovery,
+        cleanupAfterFormalSave,
+      } as unknown as RecoveryService,
+    });
+    service.track({
+      projectRoot: PROJECT_ROOT,
+      project: base,
+      dirty: false,
+      revision: 0,
+    });
+    service.protectRecoveryFile(PROJECT_ROOT, pendingPath);
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: project('New edit in reopened session'),
+      dirty: true,
+      revision: 1,
+    });
+
+    await service.tick(PROJECT_ROOT);
+    expect(writeRecovery).toHaveBeenCalledWith(
+      PROJECT_ROOT,
+      expect.objectContaining({ name: 'New edit in reopened session' }),
+      { preserveFileNames: new Set([pendingName]) },
+    );
+    expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
+      new Set([`${base.id}.4102444830000.recovery.json`]),
+    );
+
+    // Undo back to formal saved baseline preserves pending pre-existing recovery.
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: base,
+      dirty: false,
+      revision: 2,
+    });
+    await service.stop(PROJECT_ROOT);
+    expect(cleanupAfterFormalSave).toHaveBeenCalledWith(
+      PROJECT_ROOT,
+      base.id,
+      { preserveFileNames: new Set([pendingName]) },
+    );
+  });
 });

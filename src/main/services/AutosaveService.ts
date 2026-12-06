@@ -31,6 +31,9 @@ interface AutosaveSession {
   inFlight: Promise<void> | null;
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
+  preExistingScanned: boolean;
+  protectedRecoveryFileNames: Set<string>;
+  sessionWrittenFileNames: Set<string>;
 }
 
 export interface AutosaveServiceOptions {
@@ -89,8 +92,33 @@ export class AutosaveService {
       inFlight: null,
       recoveryCleanup: null,
       discarding: false,
+      preExistingScanned: false,
+      protectedRecoveryFileNames: new Set<string>(),
+      sessionWrittenFileNames: new Set<string>(),
     };
     this.sessions.set(projectRoot, session);
+  }
+
+  protectRecoveryFile(
+    rawProjectRoot: string,
+    rawRecoveryFilePath: string,
+  ): void {
+    const projectRoot = path.resolve(rawProjectRoot);
+    const session = this.sessions.get(projectRoot);
+    if (!session) return;
+    const fileName = path.basename(rawRecoveryFilePath);
+    if (!session.sessionWrittenFileNames.has(fileName)) {
+      session.protectedRecoveryFileNames.add(fileName);
+    }
+  }
+
+  getSessionWrittenRecoveryFileNames(
+    rawProjectRoot: string,
+  ): ReadonlySet<string> {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    return session
+      ? new Set(session.sessionWrittenFileNames)
+      : new Set<string>();
   }
 
   update(rawRequest: AutosaveTrackRequest): void {
@@ -117,9 +145,28 @@ export class AutosaveService {
         if (current.revision <= current.lastSavedRevision) return;
         const revision = current.revision;
         const project = structuredClone(current.project);
-        await this.recoveryService.writeRecovery(projectRoot, project);
+        if (
+          !current.preExistingScanned &&
+          typeof this.recoveryService.listValidPendingRecoveryFileNames ===
+            'function'
+        ) {
+          await this.ensurePreExistingProtected(current);
+        } else {
+          current.preExistingScanned = true;
+        }
+        const written =
+          current.protectedRecoveryFileNames.size > 0
+            ? await this.recoveryService.writeRecovery(projectRoot, project, {
+                preserveFileNames: current.protectedRecoveryFileNames,
+              })
+            : await this.recoveryService.writeRecovery(projectRoot, project);
         const latest = this.sessions.get(projectRoot);
         if (!latest) return;
+        if (written?.recoveryFilePath) {
+          latest.sessionWrittenFileNames.add(
+            path.basename(written.recoveryFilePath),
+          );
+        }
         latest.lastSavedRevision = Math.max(
           latest.lastSavedRevision,
           revision,
@@ -253,6 +300,9 @@ export class AutosaveService {
         `Formal save revision must be a non-negative integer at ${projectRoot}.`,
       );
     }
+    session.protectedRecoveryFileNames.clear();
+    session.sessionWrittenFileNames.clear();
+    session.preExistingScanned = true;
     if (
       revision < session.revision ||
       (revision === session.revision &&
@@ -363,14 +413,50 @@ export class AutosaveService {
    * The cleanup is queued through the same per-project coordinator as writes
    * and is awaited by stop(), so a project switch cannot race it.
    */
+  private async ensurePreExistingProtected(
+    session: AutosaveSession,
+  ): Promise<void> {
+    if (session.preExistingScanned) return;
+    session.preExistingScanned = true;
+    const pendingNames =
+      await this.recoveryService.listValidPendingRecoveryFileNames?.(
+        session.projectRoot,
+        session.savedProject,
+      );
+    if (!pendingNames) return;
+    for (const name of pendingNames) {
+      if (!session.sessionWrittenFileNames.has(name)) {
+        session.protectedRecoveryFileNames.add(name);
+      }
+    }
+  }
+
   private scheduleRecoveryCleanup(session: AutosaveSession): void {
     const previous = session.recoveryCleanup ?? Promise.resolve();
     const cleanup = previous.then(() =>
       this.coordinator.runExclusive(session.projectRoot, async () => {
-        await this.recoveryService.cleanupAfterFormalSave?.(
-          session.projectRoot,
-          session.savedProject.id,
-        );
+        if (
+          !session.preExistingScanned &&
+          typeof this.recoveryService.listValidPendingRecoveryFileNames ===
+            'function'
+        ) {
+          await this.ensurePreExistingProtected(session);
+        } else {
+          session.preExistingScanned = true;
+        }
+        if (session.protectedRecoveryFileNames.size > 0) {
+          await this.recoveryService.cleanupAfterFormalSave?.(
+            session.projectRoot,
+            session.savedProject.id,
+            { preserveFileNames: session.protectedRecoveryFileNames },
+          );
+        } else {
+          await this.recoveryService.cleanupAfterFormalSave?.(
+            session.projectRoot,
+            session.savedProject.id,
+          );
+        }
+        session.sessionWrittenFileNames.clear();
       }),
     );
     const tracked = cleanup.finally(() => {
@@ -401,6 +487,7 @@ export class AutosaveService {
       code: normalized.code,
       message: normalized.message,
       projectRoot: normalized.projectRoot,
+      ...(normalized.details ? { details: normalized.details } : {}),
     };
   }
 }

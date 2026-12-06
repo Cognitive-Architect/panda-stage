@@ -1,6 +1,6 @@
 import { useEffect, type ReactNode, type Ref } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2 } from 'lucide-react';
+import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
 import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../features/properties/LayerOrderControls';
 import { formatTimecode } from '../features/timeline/timeGeometry';
@@ -23,6 +23,7 @@ interface WorkbenchCommandBarProps {
   exportOpen: boolean;
   saveState: ProjectSaveState;
   status: string;
+  onDismissStatus?(): void;
   onShotChange(id: string): void;
   onNew(): void;
   onOpen(): void;
@@ -66,7 +67,7 @@ function CommandMenu({ label, children, testId, triggerRef }: {
 
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
-  exportBusy, exportOpen, saveState, status, onShotChange, onNew, onOpen,
+  exportBusy, exportOpen, saveState, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
@@ -182,8 +183,22 @@ export function WorkbenchCommandBar({
         </Button>
       </div>
     </div>
-    {feedbackVisible ? <output className="workbench-command-feedback" data-testid="editor-action-status" role="status">
-      {feedback || '保存失败，请重试。'}
-    </output> : saveState === 'saving' ? <output className="workbench-command-feedback" role="status">保存中</output> : null}
+    {feedbackVisible ? <div className="workbench-command-feedback" data-testid="editor-action-feedback">
+      <output data-testid="editor-action-status" role="status">
+        {feedback || '保存失败，请重试。'}
+      </output>
+      {onDismissStatus || historyError ? <IconButton
+        aria-label="关闭提示"
+        className="workbench-feedback-dismiss"
+        data-testid="dismiss-editor-status"
+        icon={<DecorativeIcon icon={X} size={14} />}
+        onClick={() => {
+          clearHistoryError();
+          onDismissStatus?.();
+        }}
+        title="关闭提示"
+        variant="secondary"
+      /> : null}
+    </div> : saveState === 'saving' ? <output className="workbench-command-feedback" role="status">保存中</output> : null}
   </header>;
 }

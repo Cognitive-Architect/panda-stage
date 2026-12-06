@@ -24,7 +24,10 @@ vi.mock('electron', () => ({
 
 import { registerRecoveryIpcHandlers } from '../../src/main/ipc/register-recovery-ipc-handlers';
 import type { AutosaveService } from '../../src/main/services/AutosaveService';
-import type { ProjectService } from '../../src/main/services/ProjectService';
+import {
+  ProjectServiceError,
+  type ProjectService,
+} from '../../src/main/services/ProjectService';
 import type { RecoveryService } from '../../src/main/services/RecoveryService';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
@@ -161,5 +164,97 @@ describe('recovery IPC handlers', () => {
       },
     });
     expect(services.autosaveService.track).not.toHaveBeenCalled();
+  });
+
+  it('ignores a recovery selection without calling restore or reading the recovery file (#1610)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.autosaveService.getProjectSnapshot = vi.fn().mockReturnValue({
+      projectRoot,
+      project,
+      dirty: false,
+      revision: 0,
+    });
+    services.recoveryService.ignore = vi.fn().mockResolvedValue(undefined);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_IGNORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({ ok: true, retained: true });
+    expect(services.recoveryService.restore).not.toHaveBeenCalled();
+    expect(services.recoveryService.ignore).toHaveBeenCalledWith(
+      projectRoot,
+      recoveryFilePath,
+      project.id,
+    );
+  });
+
+  it('separates formal project.json failures from recovery file errors (#1610)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.projectService.open = vi.fn().mockRejectedValue(
+      new ProjectServiceError(
+        'INVALID_JSON',
+        projectRoot,
+        `Cannot open project at ${projectRoot}: project.json contains invalid JSON.`,
+      ),
+    );
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_RESTORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'RECOVERY_FORMAL_PROJECT_FAILED',
+        projectRoot,
+        details: expect.stringContaining('INVALID_JSON'),
+      },
+    });
+    expect(services.recoveryService.restore).not.toHaveBeenCalled();
+  });
+
+  it('protects detected pre-existing candidates and excludes current-session autosaves (#1610)', async () => {
+    const services = dependencies();
+    const candidate = {
+      projectRoot,
+      recoveryFilePath: `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`,
+      projectId: project.id,
+      savedAtMs: 4_102_444_800_000,
+      project,
+    };
+    const sessionWritten = new Set([`${project.id}.4102444830000.recovery.json`]);
+    services.autosaveService.getSessionWrittenRecoveryFileNames = vi
+      .fn()
+      .mockReturnValue(sessionWritten);
+    services.autosaveService.protectRecoveryFile = vi.fn();
+    services.recoveryService.detectLatest = vi.fn().mockResolvedValue(candidate);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DETECT)!;
+
+    await expect(handler(event(), { projectRoot })).resolves.toEqual({
+      ok: true,
+      candidate,
+    });
+    expect(services.recoveryService.detectLatest).toHaveBeenCalledWith(
+      projectRoot,
+      project,
+      { excludeFileNames: sessionWritten },
+    );
+    expect(services.autosaveService.protectRecoveryFile).toHaveBeenCalledWith(
+      projectRoot,
+      candidate.recoveryFilePath,
+    );
   });
 });

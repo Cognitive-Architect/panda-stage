@@ -703,4 +703,222 @@ describe('crash recovery lifecycle', () => {
       code: 'ENOENT',
     });
   });
+
+  it('classifies missing, unreadable, invalid JSON, unsupported version, schema invalid, and stale candidates distinctly (#1610)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project } = await createProject(projectRoot);
+    const formalFilePath = path.join(projectRoot, 'project.json');
+    const formalHash = sha256(await readFile(formalFilePath, 'utf8'));
+    const recoveryDir = path.join(projectRoot, 'recovery');
+    const service = new RecoveryService({ nowMs: () => RECOVERY_TIME });
+
+    // Seed one valid candidate so we also confirm bad candidates never disable detection of valid ones.
+    const valid = await service.writeRecovery(projectRoot, {
+      ...project,
+      name: 'Valid Recovery Snapshot',
+    });
+
+    const missingPath = path.join(
+      recoveryDir,
+      `${project.id}.${RECOVERY_TIME + 1000}.recovery.json`,
+    );
+    await expect(
+      service.restore(projectRoot, missingPath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_NOT_FOUND' });
+
+    const brokenJsonPath = path.join(
+      recoveryDir,
+      `${project.id}.${RECOVERY_TIME + 2000}.recovery.json`,
+    );
+    await writeFile(brokenJsonPath, '{"schemaVersion":1,', 'utf8');
+    await expect(
+      service.restore(projectRoot, brokenJsonPath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_INVALID' });
+
+    const unsupportedVersionPath = path.join(
+      recoveryDir,
+      `${project.id}.${RECOVERY_TIME + 3000}.recovery.json`,
+    );
+    await writeFile(
+      unsupportedVersionPath,
+      JSON.stringify({
+        schemaVersion: 99,
+        projectId: project.id,
+        savedAtMs: RECOVERY_TIME + 3000,
+        project,
+      }),
+      'utf8',
+    );
+    await expect(
+      service.restore(projectRoot, unsupportedVersionPath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_UNSUPPORTED_VERSION' });
+
+    const schemaInvalidPath = path.join(
+      recoveryDir,
+      `${project.id}.${RECOVERY_TIME + 4000}.recovery.json`,
+    );
+    await writeFile(
+      schemaInvalidPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        projectId: project.id,
+        savedAtMs: RECOVERY_TIME + 4000,
+        project: { id: project.id, name: 'Missing required fields' },
+      }),
+      'utf8',
+    );
+    await expect(
+      service.restore(projectRoot, schemaInvalidPath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_SCHEMA_INVALID' });
+
+    const stalePath = path.join(
+      recoveryDir,
+      `${project.id}.1000.recovery.json`,
+    );
+    await writeFile(
+      stalePath,
+      JSON.stringify({
+        schemaVersion: 1,
+        projectId: project.id,
+        savedAtMs: 1000,
+        project,
+      }),
+      'utf8',
+    );
+    await expect(
+      service.restore(projectRoot, stalePath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+
+    const readFailFs = new RecoveryFileSystemService();
+    readFailFs.readText = async () => {
+      throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+    };
+    const readFailService = new RecoveryService({ fileSystem: readFailFs });
+    await expect(
+      readFailService.restore(projectRoot, valid.recoveryFilePath, project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_READ_FAILED' });
+
+    // Valid candidate is still detected even when bad candidates exist alongside it.
+    const detected = await service.detectLatest(projectRoot, project);
+    expect(detected?.recoveryFilePath).toBe(valid.recoveryFilePath);
+    expect(detected?.project.name).toBe('Valid Recovery Snapshot');
+
+    // Ignoring missing or corrupt recovery succeeds non-destructively while rejecting bad paths/IDs.
+    await expect(
+      service.ignore(projectRoot, missingPath, project.id),
+    ).resolves.toBeUndefined();
+    await expect(
+      service.ignore(projectRoot, brokenJsonPath, project.id),
+    ).resolves.toBeUndefined();
+    await expect(access(brokenJsonPath)).resolves.toBeUndefined();
+    await expect(
+      service.ignore(projectRoot, path.join(projectRoot, 'project.json'), project.id),
+    ).rejects.toMatchObject({ code: 'RECOVERY_INVALID' });
+    await expect(
+      service.ignore(
+        projectRoot,
+        valid.recoveryFilePath,
+        'b0000000-0000-4000-8000-000000000099',
+      ),
+    ).rejects.toMatchObject({ code: 'RECOVERY_PROJECT_MISMATCH' });
+
+    expect(sha256(await readFile(formalFilePath, 'utf8'))).toBe(formalHash);
+  });
+
+  it('protects pending pre-existing recovery across autosave rotation and undo until formal save (#1610)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    let recoveryTime = RECOVERY_TIME;
+    const recoveryService = new RecoveryService({
+      nowMs: () => recoveryTime,
+    });
+
+    // Prior crashed session leaves Candidate A on disk.
+    const candidateA = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Prior Unsaved Candidate A',
+    });
+    const candidateAName = path.basename(candidateA.recoveryFilePath);
+
+    // New reopened session tracks formalProject, detects Candidate A, and edits without restoring A.
+    const autosave = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    autosave.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    autosave.protectRecoveryFile(projectRoot, candidateA.recoveryFilePath);
+
+    // Real autosave rotation in the reopened session writes B1, then B2:
+    // A must remain protected on disk while B1 rotates out.
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session Edit B1' },
+      dirty: true,
+      revision: 1,
+    });
+    await autosave.tick(projectRoot);
+    const filesAfterB1 = await readdir(path.join(projectRoot, 'recovery'));
+    expect(filesAfterB1).toContain(candidateAName);
+    expect(filesAfterB1).toHaveLength(2);
+
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session Edit B2' },
+      dirty: true,
+      revision: 2,
+    });
+    await autosave.tick(projectRoot);
+    const filesAfterB2 = await readdir(path.join(projectRoot, 'recovery'));
+    expect(filesAfterB2).toContain(candidateAName);
+    expect(filesAfterB2).toHaveLength(2);
+
+    // Re-detecting within the active session excludes B2 and still finds protected A.
+    const redetected = await recoveryService.detectLatest(
+      projectRoot,
+      formalProject,
+      { excludeFileNames: autosave.getSessionWrittenRecoveryFileNames(projectRoot) },
+    );
+    expect(redetected?.recoveryFilePath).toBe(candidateA.recoveryFilePath);
+
+    // Candidate A is still restorable!
+    const restoredA = await recoveryService.restore(
+      projectRoot,
+      candidateA.recoveryFilePath,
+      formalProject.id,
+    );
+    expect(restoredA.project.name).toBe('Prior Unsaved Candidate A');
+
+    // Undo back to formal baseline cleans B2 but preserves A.
+    autosave.update({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 3,
+    });
+    await autosave.stop(projectRoot);
+    const filesAfterUndo = await readdir(path.join(projectRoot, 'recovery'));
+    expect(filesAfterUndo).toEqual([candidateAName]);
+
+    // Explicit formal save settles the project and cleans up A.
+    const saveService = new ProjectService({
+      coordinator,
+      onProjectSaved: async (root, savedProject) => {
+        await recoveryService.cleanupAfterFormalSave(root, savedProject.id);
+      },
+    });
+    await saveService.save(projectRoot, {
+      ...formalProject,
+      name: 'Formally Saved Project',
+    });
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([]);
+  });
 });

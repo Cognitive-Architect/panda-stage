@@ -811,4 +811,67 @@ describe('EditorShell project session integration', () => {
     expect(harness.stop).toHaveBeenCalledWith(PROJECT_ROOT);
     expect(harness.createController).toHaveBeenCalledTimes(1);
   });
+
+  it('renders dismissible recovery errors, re-detect action, and dismissible status feedback (#1610)', async () => {
+    const recoveryCandidate = candidate(PROJECT);
+    const harness = createSession(recoveryCandidate);
+    await harness.session.switchProject(PROJECT_ROOT);
+    const beforeSnapshot = harness.store.getSnapshot()!;
+
+    const bannerMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: recoveryCandidate,
+        busy: false,
+        error: {
+          code: 'RECOVERY_NOT_FOUND',
+          message: '未找到该恢复快照，可能已被清理或移动。可重新检测或关闭此提示，当前工程未受影响。',
+          details: `ENOENT: ${recoveryCandidate.recoveryFilePath}`,
+        },
+        onRestore: vi.fn(),
+        onIgnore: vi.fn(),
+        onRedetect: vi.fn(),
+        onDismiss: vi.fn(),
+      }),
+    );
+    expect(bannerMarkup).toContain('data-recovery-error="RECOVERY_NOT_FOUND"');
+    expect(bannerMarkup).toContain('data-testid="recovery-error-message"');
+    expect(bannerMarkup).toContain('未找到该恢复快照');
+    expect(bannerMarkup).toContain('data-testid="recovery-redetect"');
+    expect(bannerMarkup).toContain('重新检测');
+    expect(bannerMarkup).toContain('data-testid="recovery-banner-close"');
+    expect(bannerMarkup).toContain('aria-label="关闭恢复提示"');
+    expect(bannerMarkup).toContain('data-testid="recovery-error-details"');
+
+    const commandBarMarkup = renderWorkbenchCommands(beforeSnapshot, {
+      status: '未检测到可恢复快照，已清除失效提示。',
+      onDismissStatus: vi.fn(),
+    });
+    expect(commandBarMarkup).toContain('data-testid="editor-action-status"');
+    expect(commandBarMarkup).toContain('data-testid="dismiss-editor-status"');
+    expect(commandBarMarkup).toContain('aria-label="关闭提示"');
+
+    const launcherMarkup = renderToStaticMarkup(
+      StartScreen({
+        openCandidatePath: '',
+        status: '项目文件损坏或格式不受支持，请检查 project.json。',
+        onDismissStatus: vi.fn(),
+        busy: false,
+        recentRefreshToken: 0,
+        newProjectDialogOpen: false,
+        onOpenCandidatePathChange: vi.fn(),
+        onChooseProjectDirectory: vi.fn(),
+        onOpenProject: vi.fn(),
+        onOpenRecentProject: vi.fn(),
+        onRequestNewProject: vi.fn(),
+      }),
+    );
+    expect(launcherMarkup).toContain('data-testid="project-launcher-status"');
+    expect(launcherMarkup).toContain('data-testid="dismiss-launcher-status"');
+
+    // Dismissing the banner clears only session candidate without mutating formal project state.
+    const dismissed = harness.session.dismissRecoveryCandidate();
+    expect(dismissed.recoveryCandidate).toBeNull();
+    expect(harness.store.getSnapshot()).toBe(beforeSnapshot);
+    expect(harness.store.history.getSnapshot().undoCount).toBe(0);
+  });
 });

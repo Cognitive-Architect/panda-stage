@@ -73,11 +73,59 @@
   position: absolute;
   z-index: 30;
   inset: 100% 8px auto auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   max-width: min(44ch, calc(100% - 16px));
   padding: 6px 8px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: var(--ui-color-surface-overlay);
+}
+.workbench-command-feedback output {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.workbench-feedback-dismiss {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
+}
+.recovery-prompt[data-recovery-error] {
+  border-color: var(--ui-color-error-border);
+}
+.recovery-prompt-error {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--ui-color-error-text);
+  font: var(--ui-font-secondary);
+}
+.recovery-prompt-notice {
+  color: var(--ui-color-text-secondary);
+  font: var(--ui-font-secondary);
+}
+.recovery-error-details {
+  color: var(--ui-color-error-text);
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+.project-launcher-status-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: 76ch;
+}
+.project-launcher-status-dismiss {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0;
 }
 .workbench-history-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .workbench-menu kbd { margin-inline-start: auto; color: var(--ui-color-text-secondary); }
