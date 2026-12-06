@@ -873,6 +873,7 @@ interface AnimationPreviewProps {
   titleId: string;
   playback?: TalkingAnimationPlayback;
   stillFrame?: number;
+  active?: boolean;
 }
 
 type FrameLoadResult = 'loaded' | 'stale' | 'error';
@@ -890,6 +891,7 @@ export function AnimationPreview({
   titleId,
   playback,
   stillFrame,
+  active = true,
 }: AnimationPreviewProps): React.JSX.Element {
   const [frameIndex, setFrameIndex] = useState(0);
   const [frameUrl, setFrameUrl] = useState<string | null>(null);
@@ -913,6 +915,9 @@ export function AnimationPreview({
   const configured = playback !== undefined || stillFrame !== undefined;
   const previewTimelineSpec = resolveFlaGraphicPreviewTimeline(animation, configured);
   const animationFrameRef = useRef<number | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const wasActiveRef = useRef(active);
   const totalPreviewFrames = stillFrame !== undefined || playback?.mode === 'single frame' ? 1
     : playback ? playback.lastFrame - playback.firstFrame + 1 : previewTimelineSpec.totalFrames;
   const repeats = playback?.mode === 'loop' || playback?.mode === 'loop reverse';
@@ -1015,7 +1020,11 @@ export function AnimationPreview({
     setFrameIndex(0);
     setPlaying(false);
     replaceFrameUrl(null);
-    void loadFrame(0);
+    if (activeRef.current) {
+      void loadFrame(0, () => activeRef.current);
+    } else {
+      setLoading(false);
+    }
     return () => {
       loadRequestRef.current += 1;
       playingRef.current = false;
@@ -1030,7 +1039,30 @@ export function AnimationPreview({
     };
   }, [loadFrame, replaceFrameUrl]);
 
+  useEffect(() => {
+    if (active) {
+      const becameActive = !wasActiveRef.current;
+      wasActiveRef.current = true;
+      if (becameActive && !frameUrlRef.current) {
+        void loadFrame(frameIndexRef.current, () => activeRef.current);
+      }
+      return;
+    }
+    wasActiveRef.current = false;
+    loadRequestRef.current += 1;
+    playingRef.current = false;
+    playbackTimelineRef.current = null;
+    pendingFrameIndexRef.current = null;
+    setPlaying(false);
+    setLoading(false);
+    if (animationFrameRef.current !== null) {
+      window.cancelAnimationFrame(animationFrameRef.current);
+      animationFrameRef.current = null;
+    }
+  }, [active, loadFrame]);
+
   const startPlayback = useCallback((fromIndex: number): void => {
+    if (!activeRef.current) return;
     playbackTimelineRef.current = createAnimationPlaybackTimeline(
       previewTimelineSpec.fps,
       totalPreviewFrames,
@@ -1050,10 +1082,10 @@ export function AnimationPreview({
   };
 
   const play = (): void => {
-    if (loading || error) return;
+    if (!activeRef.current || loading || error) return;
     if (!repeats && frameIndex >= lastFrameIndex) {
-      void loadFrame(0).then((loaded) => {
-        if (loaded === 'loaded') startPlayback(0);
+      void loadFrame(0, () => activeRef.current).then((loaded) => {
+        if (loaded === 'loaded' && activeRef.current) startPlayback(0);
       });
       return;
     }
@@ -1061,14 +1093,15 @@ export function AnimationPreview({
   };
 
   const replay = (): void => {
+    if (!activeRef.current) return;
     pausePlayback();
-    void loadFrame(0).then((loaded) => {
-      if (loaded === 'loaded') startPlayback(0);
+    void loadFrame(0, () => activeRef.current).then((loaded) => {
+      if (loaded === 'loaded' && activeRef.current) startPlayback(0);
     });
   };
 
   useEffect(() => {
-    if (!playing) return undefined;
+    if (!playing || !active) return undefined;
     let disposed = false;
     const stop = (): void => {
       playingRef.current = false;
@@ -1077,7 +1110,7 @@ export function AnimationPreview({
       setPlaying(false);
     };
     const tick = (now: number): void => {
-      if (disposed || !playingRef.current) return;
+      if (disposed || !playingRef.current || !activeRef.current) return;
       const timeline = playbackTimelineRef.current;
       if (!timeline) {
         stop();
@@ -1099,7 +1132,7 @@ export function AnimationPreview({
         pendingFrameIndexRef.current = requestedIndex;
         void loadFrame(requestedIndex, () => {
           const currentTimeline = playbackTimelineRef.current;
-          return playingRef.current && currentTimeline !== null &&
+          return activeRef.current && playingRef.current && currentTimeline !== null &&
             (repeats
               ? sampleLoopingAnimationFrameIndex(performance.now() - currentTimeline.startedAtMs, currentTimeline.sourceFps, currentTimeline.frameCount)
               : sampleAnimationPlaybackTimeline(currentTimeline, performance.now()).frameIndex) === requestedIndex;
@@ -1107,7 +1140,7 @@ export function AnimationPreview({
           if (pendingFrameIndexRef.current === requestedIndex) {
             pendingFrameIndexRef.current = null;
           }
-          if (!disposed && playingRef.current && result === 'error') stop();
+          if (!disposed && activeRef.current && playingRef.current && result === 'error') stop();
         });
       }
       animationFrameRef.current = window.requestAnimationFrame(tick);
@@ -1117,9 +1150,10 @@ export function AnimationPreview({
       disposed = true;
       if (animationFrameRef.current !== null) {
         window.cancelAnimationFrame(animationFrameRef.current);
+        animationFrameRef.current = null;
       }
     };
-  }, [loadFrame, playing, repeats]);
+  }, [active, loadFrame, playing, repeats]);
 
   useEffect(() => {
     const timeline = playbackTimelineRef.current;
@@ -1138,8 +1172,9 @@ export function AnimationPreview({
   }, []);
 
   const seek = (requestedIndex: number): void => {
+    if (!activeRef.current) return;
     pausePlayback();
-    void loadFrame(requestedIndex);
+    void loadFrame(requestedIndex, () => activeRef.current);
   };
 
   const displayedFrameIndex = Math.min(

@@ -17,7 +17,7 @@ import { DecorativeIcon } from '../../ui';
 import { SubtitleStyleControls } from '../subtitles/SubtitleStyleControls';
 import {
   CharacterAvatar,
-  getCharacterDefaultExpression,
+  getCharacterAvatarAssetId,
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
 import {
@@ -784,7 +784,7 @@ export function DialogueInspector({
                 onThumbnailError={onCharacterThumbnailError}
                 thumbnail={
                   characterThumbnails[
-                    getCharacterDefaultExpression(character)?.assetId ?? ''
+                    getCharacterAvatarAssetId(character) ?? ''
                   ]
                 }
               />
@@ -1673,7 +1673,7 @@ export function DialogueInspector({
             onThumbnailError={onCharacterThumbnailError}
             thumbnail={
               characterThumbnails[
-                getCharacterDefaultExpression(character)?.assetId ?? ''
+                getCharacterAvatarAssetId(character) ?? ''
               ]
             }
           />

@@ -278,10 +278,14 @@ function LegacyExpressionEditor({
         className="expression-add-form"
         onSubmit={(event) => {
           event.preventDefault();
-          if (!newName.trim() || (!newAssetId && !newGraphic)) return;
-          if (newGraphic) onAddGraphic?.(newName, newGraphic);
-          else onAdd(newName, newAssetId);
-          setNewName('');
+          if (disabled || !newName.trim() || (!newAssetId && !newGraphic)) return;
+          const added = newGraphic
+            ? onAddGraphic?.(newName.trim(), newGraphic)
+            : onAdd(newName.trim(), newAssetId);
+          if (added !== false) {
+            setNewName('');
+            setNewGraphic(undefined);
+          }
         }}
       >
         <label>

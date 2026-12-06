@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { resolveCharacterPartVisualSource, type Character } from '../../../domain';
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import type { Character } from '../../../domain';
 import { AssetInlineRename } from '../assets/AssetInlineRename';
 import { AssetObjectMenu, type AssetObjectCommand } from '../assets/AssetObjectMenu';
 import type { ThumbnailState } from '../assets/AssetCard';
-import { CharacterAvatar, getCharacterDefaultExpression } from './CharacterIdentity';
+import {
+  CharacterAvatar,
+  getAdaptiveCharacterFallbackAvatarSource,
+  getCharacterDefaultExpression,
+} from './CharacterIdentity';
 import './character-library-list.css';
 
 interface CharacterNameDraft {
@@ -16,6 +20,13 @@ export interface CharacterLibraryBrowseState {
   projectKey: string;
   query: string;
   rename: CharacterNameDraft | null;
+  selectedId: string | null;
+  scrollTop: number;
+}
+
+function resolveScrollHost(node: HTMLElement | null): HTMLElement | null {
+  if (!node) return null;
+  return node.closest<HTMLElement>('.resource-activity-body') ?? node;
 }
 
 interface CharacterLibraryListProps {
@@ -42,10 +53,16 @@ export function CharacterLibraryList({
   const [query, setQuery] = useState(saved?.query ?? '');
   const [storedRename, setRename] = useState(saved?.rename ?? null);
   const rename = characters.some((character) => character.id === storedRename?.id) ? storedRename : null;
+  const validSelectedId = selectedId && characters.some((character) => character.id === selectedId)
+    ? selectedId
+    : null;
   const renameInput = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLElement>(null);
   const returnFocusId = useRef<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const scrollTopRef = useRef<number>(saved ? Math.max(0, saved.scrollTop) : 0);
+  const latestBrowseRef = useRef({ query, rename, selectedId: validSelectedId });
+  latestBrowseRef.current = { query, rename, selectedId: validSelectedId };
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const visibleCharacters = characters.filter((character) =>
     character.name.toLocaleLowerCase().includes(normalizedQuery) || character.id === rename?.id,
@@ -63,8 +80,47 @@ export function CharacterLibraryList({
   }, [rename, visible]);
   useEffect(() => {
     if (storedRename && !rename) setRename(null);
-    if (browseState) browseState.current = { projectKey, query, rename };
-  }, [browseState, projectKey, query, rename, storedRename]);
+    if (browseState) {
+      browseState.current = {
+        projectKey,
+        query,
+        rename,
+        selectedId: validSelectedId,
+        scrollTop: scrollTopRef.current,
+      };
+    }
+  }, [browseState, projectKey, query, rename, storedRename, validSelectedId]);
+
+  useLayoutEffect(() => {
+    if (!visible) return undefined;
+    const host = resolveScrollHost(listRef.current);
+    if (!host) return undefined;
+    host.scrollTop = scrollTopRef.current;
+    const writeBrowseScroll = (nextTop: number): void => {
+      if (browseState) {
+        browseState.current = {
+          projectKey,
+          ...latestBrowseRef.current,
+          scrollTop: nextTop,
+        };
+      }
+    };
+    const persistScroll = (): void => {
+      const node = listRef.current;
+      if (!node || !node.isConnected || node.hidden) {
+        writeBrowseScroll(scrollTopRef.current);
+        return;
+      }
+      const nextTop = Math.max(0, host.scrollTop);
+      scrollTopRef.current = nextTop;
+      writeBrowseScroll(nextTop);
+    };
+    host.addEventListener('scroll', persistScroll, { passive: true });
+    return () => {
+      persistScroll();
+      host.removeEventListener('scroll', persistScroll);
+    };
+  }, [browseState, projectKey, visible]);
 
   return (
     <aside aria-label="角色列表" className="character-library-list" data-testid={visible ? 'character-list-view' : undefined} hidden={!visible} ref={listRef}>
@@ -102,10 +158,9 @@ export function CharacterLibraryList({
           { id: 'delete', label: '删除', danger: true, run: () => onDelete(id) },
         ];
         const expression = getCharacterDefaultExpression(character);
-        const imagePart = character.mode === 'adaptive-parts'
-          ? character.parts.map(resolveCharacterPartVisualSource).find((source) => source.kind === 'image')
-          : undefined;
-        const avatarAssetId = imagePart?.assetId ?? expression?.assetId;
+        const fallbackAvatar = !expression ? getAdaptiveCharacterFallbackAvatarSource(character) : undefined;
+        const fallbackAssetId = fallbackAvatar?.kind === 'image' ? fallbackAvatar.assetId : undefined;
+        const avatarAssetId = expression?.assetId ?? fallbackAssetId;
         return (
           <div className="character-library-entry" key={id}>
             <AssetObjectMenu commands={commands} itemId={id} label={name} onTarget={() => undefined}>
@@ -128,7 +183,7 @@ export function CharacterLibraryList({
                 title={name}
                 type="button"
               >
-                <CharacterAvatar character={character} className="character-library-avatar" fallbackAssetId={imagePart?.assetId}
+                <CharacterAvatar character={character} className="character-library-avatar" fallbackAssetId={fallbackAssetId}
                   onThumbnailError={onThumbnailError} thumbnail={avatarAssetId ? thumbnails[avatarAssetId] : undefined} />
                 <strong>{name}</strong>
                 <small>{character.mode === 'adaptive-parts' ? `${character.parts.length} 零件` : `${character.expressions.length} 表情`}</small>

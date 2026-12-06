@@ -26,7 +26,7 @@ type ClaimDraft = {
 };
 
 export function CharacterAssetClaimPanel({
-  character, snapshot, imageAssets, thumbnails, onThumbnailError, disabled,
+  character, snapshot, imageAssets, thumbnails, onThumbnailError, disabled, active = true,
 }: {
   character: Character;
   snapshot: EditorProjectSnapshot;
@@ -34,6 +34,7 @@ export function CharacterAssetClaimPanel({
   thumbnails: Readonly<Record<string, ThumbnailState>>;
   onThumbnailError: (assetId: string) => void;
   disabled?: boolean;
+  active?: boolean;
 }): React.JSX.Element {
   const [draft, setDraft] = useState<ClaimDraft | null>(null);
   const [picker, setPicker] = useState<{ index: number; trigger: HTMLElement } | null>(null);
@@ -143,7 +144,7 @@ export function CharacterAssetClaimPanel({
         );
       })}
       {draft.talking ? <span>{talking?.name ?? '说话素材不可用'} · 第 {draft.talking.playback.firstFrame + 1}–{draft.talking.playback.lastFrame + 1} 帧</span> : null}
-      <TalkingAnimationPicker forClaim animationId={draft.talking?.id} playback={draft.talking?.playback} disabled={disabled}
+      <TalkingAnimationPicker active={active} forClaim animationId={draft.talking?.id} playback={draft.talking?.playback} disabled={disabled}
         onApply={(id, playback) => {
           setDraft(current => current && { ...current, talking: id && playback ? { id, playback } : undefined });
           setError('');

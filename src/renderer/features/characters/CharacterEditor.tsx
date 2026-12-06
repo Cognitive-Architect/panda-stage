@@ -11,8 +11,10 @@ import {
   type Character,
   type CharacterDimensionWarning,
   type CompositeCharacterDefinition,
+  type EvaluatedFlaGraphicVisual,
   type ExpressionCharacter,
   type ImageAsset,
+  type MouthPoseSource,
   type Project,
 } from '../../../domain';
 import {
@@ -359,11 +361,11 @@ export interface CharacterEditorProps {
   disabled?: boolean;
   onRenameCharacter: (name: string) => void;
   onDeleteCharacter: () => void;
-  onAddExpression: (name: string, assetId: string) => void;
+  onAddExpression: (name: string, assetId: string) => boolean | void;
   onRenameExpression: (expressionId: string, name: string) => boolean | void;
   onSetExpressionAsset: (expressionId: string, assetId: string) => void;
   onSetExpressionSource?: (expressionId: string, source: CharacterFaceSource) => void;
-  onAddGraphicExpression?: (name: string, source: CharacterFaceGraphicSource) => void;
+  onAddGraphicExpression?: (name: string, source: CharacterFaceGraphicSource) => boolean | void;
   onSetTalkingAnimation?: (animationId: string | null, playback?: TalkingAnimationPlayback) => void;
   onSetExpressionTalkingAnimation?: (expressionId: string, animationId: string | null, playback?: TalkingAnimationPlayback) => void;
   onSetMouthSource?: (source: CharacterFaceSource | null) => void;
@@ -694,11 +696,22 @@ export function CharacterEditor({
   }
 
   const expressionCharacter = character;
+  const talkingAnimationPickerActive = floatMode
+    ? leftOpen && floatOperations === 'mouth'
+    : landscapeDetail
+      ? activeWorkspace === 'settings'
+      : true;
+  const claimAssetsActive = floatMode
+    ? leftOpen && floatOperations === 'expressions'
+    : landscapeDetail
+      ? activeWorkspace === 'expressions'
+      : true;
   const talkingAnimationPicker = expressionCharacter && onSetTalkingAnimation ? (
-    <><TalkingAnimationPicker key={expressionCharacter.id} animationId={expressionCharacter.talkingAnimationId}
+    <><TalkingAnimationPicker key={expressionCharacter.id} active={talkingAnimationPickerActive} animationId={expressionCharacter.talkingAnimationId}
       playback={expressionCharacter.talkingAnimationPlayback}
       disabled={disabled || assemblyPending} onApply={onSetTalkingAnimation} />
       {onSetExpressionTalkingAnimation ? <ExpressionTalkingAnimationPicker key={expressionCharacter.id + ':expression-talking'}
+        active={talkingAnimationPickerActive}
         character={expressionCharacter} disabled={disabled || assemblyPending} onApply={onSetExpressionTalkingAnimation}
         onSelectExpression={setTalkingExpressionId} /> : null}
     </>
@@ -1213,7 +1226,8 @@ export function CharacterEditor({
               </div>
             ) : null;
   const claimAssets = projectSnapshot ? (
-    <CharacterAssetClaimPanel key={expressionCharacter.id} character={expressionCharacter} snapshot={projectSnapshot}
+    <CharacterAssetClaimPanel key={expressionCharacter.id} active={claimAssetsActive}
+      character={expressionCharacter} snapshot={projectSnapshot}
       imageAssets={imageAssets} thumbnails={thumbnails} onThumbnailError={onThumbnailError}
       disabled={disabled || assemblyPending} />
   ) : null;
@@ -1469,21 +1483,38 @@ export function CharacterEditor({
       floatMode === 'single-image' && floatOperations === 'mouth' && talkingPreviewPlaying && resolvedProject
         ? resolveCharacterTalkingFace(resolvedProject, character, activeTalkingPreviewExpressionId, talkingPreviewElapsedMs)
         : null;
-    const talkingGraphicSource =
-      talkingFace?.source.kind === 'fla-graphic'
-        ? talkingFace.source
-        : undefined;
-    const shownSource = talkingGraphicSource
-      ? talkingGraphicSource
+    const shownVisual:
+      | {
+          kind: 'fla-graphic';
+          source: Extract<MouthPoseSource, { kind: 'fla-graphic' }>;
+          evaluatedGraphic?: EvaluatedFlaGraphicVisual;
+        }
+      | { kind: 'image'; assetId: string }
+      | null = talkingFace
+      ? (talkingFace.source.kind === 'fla-graphic'
+          ? {
+              kind: 'fla-graphic',
+              source: talkingFace.source,
+              evaluatedGraphic: talkingFace.asset.flaGraphic,
+            }
+          : { kind: 'image', assetId: talkingFace.source.assetId })
       : mouthPoseSource
-        ? (mouthPoseSource.kind === 'fla-graphic' ? mouthPoseSource : undefined)
-        : showMouth ? character.mouthOpenVisualSource : shownExpression?.visualSource;
-    const shownAssetId = talkingFace
-      ? (talkingFace.source.kind === 'image' ? talkingFace.source.assetId : undefined)
-      : mouthPoseSource
-        ? (mouthPoseSource.kind === 'image' ? mouthPoseSource.assetId : undefined)
-        : showMouth ? character.mouthOpenAssetId : shownExpression?.assetId;
-    const shownAsset = imageAssets.find(asset => asset.id === shownAssetId);
+        ? (mouthPoseSource.kind === 'fla-graphic'
+            ? { kind: 'fla-graphic', source: mouthPoseSource }
+            : { kind: 'image', assetId: mouthPoseSource.assetId })
+        : showMouth
+          ? (character.mouthOpenVisualSource
+              ? { kind: 'fla-graphic', source: character.mouthOpenVisualSource }
+              : character.mouthOpenAssetId
+                ? { kind: 'image', assetId: character.mouthOpenAssetId }
+                : null)
+          : shownExpression?.visualSource
+            ? { kind: 'fla-graphic', source: shownExpression.visualSource }
+            : shownExpression?.assetId
+              ? { kind: 'image', assetId: shownExpression.assetId }
+              : null;
+    const shownAssetId = shownVisual?.kind === 'image' ? shownVisual.assetId : undefined;
+    const shownAsset = shownAssetId ? imageAssets.find(asset => asset.id === shownAssetId) : undefined;
     const shownThumbnail = shownAssetId ? thumbnails[shownAssetId] : undefined;
     const leftId = floatId + '-operations';
     const rightId = floatId + '-properties';
@@ -2082,12 +2113,12 @@ export function CharacterEditor({
                 },
               }}
             /> : null
-          ) : shownSource ? (
-            <GraphicFacePreview evaluatedGraphic={talkingFace?.asset.flaGraphic} source={shownSource} label={character.name} />
+          ) : shownVisual?.kind === 'fla-graphic' ? (
+            <GraphicFacePreview evaluatedGraphic={shownVisual.evaluatedGraphic} source={shownVisual.source} label={character.name} />
           ) : shownAsset && projectSnapshot ? (
             <CharacterSingleImagePreview asset={shownAsset} preloadAssets={talkingPreloadAssets} projectRoot={projectSnapshot.projectRoot} label={character.name} thumbnail={shownThumbnail} />
           ) : (
-            <CharacterThumbnailFallback assetConfigured={Boolean(defaultExpression)} assetResolved={defaultAssetResolved} thumbnail={defaultThumbnail} />
+            <CharacterThumbnailFallback assetConfigured={Boolean(shownVisual || defaultExpression)} assetResolved={shownVisual ? Boolean(shownAsset) : defaultAssetResolved} thumbnail={shownVisual ? shownThumbnail : defaultThumbnail} />
           )}
         </div>
         <CharacterFloatPanel

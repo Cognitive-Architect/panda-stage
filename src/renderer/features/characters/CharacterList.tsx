@@ -11,6 +11,7 @@ import characterEmptyAngry from './assets/character-empty-angry.png';
 import characterEmptyNormal from './assets/character-empty-normal.png';
 import {
   CharacterAvatar,
+  getCharacterAvatarAssetId,
   getCharacterDefaultExpression,
 } from './CharacterIdentity';
 import { ImageAssetPicker } from './ImageAssetPicker';
@@ -340,8 +341,9 @@ export function CharacterList({
           ) : (
             characters.map((character) => {
               const defaultExpression = getCharacterDefaultExpression(character);
-              const thumbnail = defaultExpression?.assetId
-                ? thumbnails[defaultExpression.assetId]
+              const avatarAssetId = getCharacterAvatarAssetId(character);
+              const thumbnail = avatarAssetId
+                ? thumbnails[avatarAssetId]
                 : undefined;
               const selected = selectedCharacterId === character.id;
               return (

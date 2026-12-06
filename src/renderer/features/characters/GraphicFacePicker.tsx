@@ -118,9 +118,10 @@ export function GraphicFacePreview({ source, evaluatedGraphic, label = '表情�
   return <canvas ref={canvas} width={width} height={height} role="img" aria-label={failed || !resolved ? `${label}：素材不可用` : label} data-first-frame={source.firstFrame} />;
 }
 
-export function TalkingAnimationPicker({ animationId, playback, onApply, disabled, forClaim = false, forExpression = false }: {
+export function TalkingAnimationPicker({ animationId, playback, onApply, disabled, active = true, forClaim = false, forExpression = false }: {
   animationId?: string;
   playback?: TalkingAnimationPlayback;
+  active?: boolean;
   forClaim?: boolean;
   forExpression?: boolean;
   onApply: (animationId: string | null, playback?: TalkingAnimationPlayback) => void;
@@ -231,7 +232,7 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
               {settings.restFrame !== undefined ? <Button variant="secondary" aria-pressed={previewRest}
                 onClick={() => setPreviewRest(!previewRest)}>查看静止帧</Button> : null}
             </div>
-            <AnimationPreview key={selected.id} animation={selected} project={snapshot.project} projectRoot={snapshot.projectRoot}
+            <AnimationPreview key={selected.id} active={active} animation={selected} project={snapshot.project} projectRoot={snapshot.projectRoot}
               titleId={titleId} playback={appliedPlayback} stillFrame={previewRest ? settings.restFrame : undefined} />
           </> : null}
           <div className="graphic-face-pagination">
@@ -251,9 +252,10 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
   );
 }
 
-export function ExpressionTalkingAnimationPicker({ character, disabled, onApply, onSelectExpression }: {
+export function ExpressionTalkingAnimationPicker({ character, disabled, active = true, onApply, onSelectExpression }: {
   character: Character;
   disabled?: boolean;
+  active?: boolean;
   onApply: (expressionId: string, animationId: string | null, playback?: TalkingAnimationPlayback) => void;
   onSelectExpression?: (expressionId: string) => void;
 }): React.JSX.Element | null {
@@ -293,7 +295,7 @@ export function ExpressionTalkingAnimationPicker({ character, disabled, onApply,
           </Button>
         </div>
       ) : null}
-      <TalkingAnimationPicker key={expression.id} forExpression animationId={source?.animationId} playback={source?.playback}
+      <TalkingAnimationPicker key={expression.id} active={active} forExpression animationId={source?.animationId} playback={source?.playback}
         disabled={disabled} onApply={(id, playback) => onApply(expression.id, id, playback)} />
     </> : null}
   </div>;

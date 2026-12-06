@@ -32,7 +32,7 @@ import { useTimelineUi } from '../timeline/timelineUiStore';
 import {
   CharacterAvatar,
   CharacterIdentityPicker,
-  getCharacterDefaultExpression,
+  getCharacterAvatarAssetId,
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
 import { CirclePlus, Download, Mic, Upload, Volume2 } from 'lucide-react';
@@ -1048,9 +1048,9 @@ function DialogueBatchTask({
                           onThumbnailError={onCharacterThumbnailError}
                           thumbnail={
                             characterThumbnails[
-                              getCharacterDefaultExpression(
+                              getCharacterAvatarAssetId(
                                 resolvedRow.character,
-                              )?.assetId ?? ''
+                              ) ?? ''
                             ]
                           }
                         />

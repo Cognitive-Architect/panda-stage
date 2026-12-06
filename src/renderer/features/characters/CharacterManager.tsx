@@ -350,6 +350,9 @@ export function CharacterManager({
 }: CharacterManagerProps): React.JSX.Element {
   const floatTarget = useContext(CharacterFloatHost)?.target;
   const service = useMemo(() => new CharacterService(), []);
+  const project = snapshot?.project ?? null;
+  const characters = project?.characters ?? [];
+  const libraryProjectKey = JSON.stringify([snapshot?.projectRoot, project?.id, editorProjectStore.getProjectInstanceId()]);
   const [selectedCharacterId, setSelectedCharacterId] = useState<
     string | null
   >(() => {
@@ -364,10 +367,22 @@ export function CharacterManager({
       )
         ? activeSession.characterId
         : null;
-    return resumableCharacterId ?? snapshot?.project.characters[0]?.id ?? null;
+    const savedBrowse =
+      libraryBrowseState?.current?.projectKey === libraryProjectKey
+        ? libraryBrowseState.current
+        : null;
+    const savedSelectedId =
+      savedBrowse?.selectedId &&
+      snapshot?.project.characters.some(
+        (character) => character.id === savedBrowse.selectedId,
+      )
+        ? savedBrowse.selectedId
+        : null;
+    return resumableCharacterId ?? savedSelectedId ?? snapshot?.project.characters[0]?.id ?? null;
   });
   const selectedCharacterIdRef = useRef(selectedCharacterId);
   selectedCharacterIdRef.current = selectedCharacterId;
+  const previousLibraryProjectKeyRef = useRef(libraryProjectKey);
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -391,9 +406,6 @@ export function CharacterManager({
   const ownedSessionIdRef = useRef<number | null>(null);
   const creationBaselineIdsRef = useRef<Set<string> | null>(null);
   const creationStartViewRef = useRef<CharacterWorkspaceView | null>(null);
-  const project = snapshot?.project ?? null;
-  const characters = project?.characters ?? [];
-  const libraryProjectKey = JSON.stringify([snapshot?.projectRoot, project?.id, editorProjectStore.getProjectInstanceId()]);
   const expressionCharacters = characters.filter(
     (character): character is ExpressionCharacter =>
       character.mode !== 'adaptive-parts',
@@ -459,6 +471,15 @@ export function CharacterManager({
   useEffect(() => {
     setBindingReminderCount(null);
   }, [snapshot?.projectRoot]);
+
+  useEffect(() => {
+    if (previousLibraryProjectKeyRef.current === libraryProjectKey) return;
+    previousLibraryProjectKeyRef.current = libraryProjectKey;
+    if (libraryBrowseState?.current && libraryBrowseState.current.projectKey !== libraryProjectKey) {
+      libraryBrowseState.current = null;
+    }
+    setSelectedCharacterId(characters[0]?.id ?? null);
+  }, [characters, libraryBrowseState, libraryProjectKey]);
 
   useEffect(() => {
     if (
@@ -1074,7 +1095,7 @@ export function CharacterManager({
             }}
             onSelect={setSelectedCharacterId}
             onThumbnailError={markThumbnailError}
-            selectedId={selectedCharacterId}
+            selectedId={previousLibraryProjectKeyRef.current === libraryProjectKey ? selectedCharacterId : (characters[0]?.id ?? null)}
             thumbnails={thumbnails}
             visible={view === 'list' && !adaptiveAssemblyActive}
           />
@@ -1133,7 +1154,7 @@ export function CharacterManager({
           imageAssets={imageAssets}
           key={selectedDisplayCharacter?.id ?? 'empty'}
           onAddExpression={(name, assetId) => {
-            if (!selectedCharacter) return;
+            if (!selectedCharacter) return false;
             const next = mutate(
               () =>
                 characterStore.addExpression(selectedCharacter.id, {
@@ -1142,6 +1163,7 @@ export function CharacterManager({
                 }),
             );
             if (next) showBindingReminder(next, [assetId]);
+            return Boolean(next);
           }}
           onDeleteCharacter={() => {
             if (
@@ -1218,7 +1240,15 @@ export function CharacterManager({
             if (selectedCharacter) mutate(() => characterStore.setExpressionVisualSource(selectedCharacter.id, expressionId, source));
           }}
           onAddGraphicExpression={(name, source) => {
-            if (selectedCharacter) mutate(() => characterStore.addExpression(selectedCharacter.id, { name, visualSource: source }));
+            if (!selectedCharacter) return false;
+            return Boolean(
+              mutate(() =>
+                characterStore.addExpression(selectedCharacter.id, {
+                  name,
+                  visualSource: source,
+                }),
+              ),
+            );
           }}
           onSetTalkingAnimation={(animationId, playback) => {
             if (selectedCharacter) mutate(() => characterStore.setTalkingAnimation(selectedCharacter.id, animationId, playback));

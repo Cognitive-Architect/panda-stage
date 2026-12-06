@@ -2815,7 +2815,8 @@ function AdaptivePartsAssemblyWorkbench({
                     </button>
                   </div>
                 </div>
-                <CharacterAssetClaimPanel key={assemblyCharacter.id} character={assemblyCharacter}
+                <CharacterAssetClaimPanel key={assemblyCharacter.id} active={operationsOpen && leftTab === 'expressions'}
+                  character={assemblyCharacter}
                   snapshot={projectSnapshot} imageAssets={projectImageAssets} thumbnails={adaptiveSwapThumbnails}
                   onThumbnailError={onAdaptiveSwapThumbnailError} disabled={hasPendingChanges} />
                 <ExpressionEditor
@@ -3063,6 +3064,7 @@ function AdaptivePartsAssemblyWorkbench({
               <section aria-label="说话动画" className="character-mouth-talking-section" data-testid="adaptive-mouth-talking-section">
                 <TalkingAnimationPicker
                   key={assemblyCharacter.id}
+                  active={operationsOpen && leftTab === 'mouth'}
                   animationId={assemblyCharacter.talkingAnimationId}
                   playback={assemblyCharacter.talkingAnimationPlayback}
                   disabled={hasPendingChanges}
@@ -3071,6 +3073,7 @@ function AdaptivePartsAssemblyWorkbench({
                   })}
                 />
                 <ExpressionTalkingAnimationPicker
+                  active={operationsOpen && leftTab === 'mouth'}
                   character={assemblyCharacter}
                   disabled={hasPendingChanges}
                   onSelectExpression={setTalkingExpressionId}
