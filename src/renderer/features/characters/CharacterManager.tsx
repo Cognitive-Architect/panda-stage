@@ -1182,15 +1182,15 @@ export function CharacterManager({
             );
           }}
           onRenameExpression={(expressionId, name) => {
-            if (!selectedCharacter) return;
-            mutate(
+            if (!selectedCharacter) return false;
+            return Boolean(mutate(
               () =>
                 characterStore.renameExpression(
                   selectedCharacter.id,
                   expressionId,
                   name,
                 ),
-            );
+            ));
           }}
           onSetDefaultExpression={(expressionId) => {
             if (!selectedCharacter) return;

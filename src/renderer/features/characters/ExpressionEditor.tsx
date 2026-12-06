@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Pencil, Play } from 'lucide-react';
 import type {
   AdaptivePartsCharacter,
@@ -42,7 +42,7 @@ export interface ExpressionEditorProps {
   isAddOpen: boolean;
   onAddOpenChange: (isOpen: boolean) => void;
   onAdd: (name: string, assetId: string) => void;
-  onRename: (expressionId: string, name: string) => void;
+  onRename: (expressionId: string, name: string) => boolean | void;
   onSetAsset: (expressionId: string, assetId: string) => void;
   onSetSource?: (expressionId: string, source: CharacterFaceSource) => void;
   onAddGraphic?: (name: string, source: CharacterFaceGraphicSource) => void;
@@ -363,6 +363,24 @@ function LandscapeExpressionEditor({
     null,
   );
   const [editingName, setEditingName] = useState('');
+  const [editingOriginalName, setEditingOriginalName] = useState('');
+  const editorInput = useRef<HTMLInputElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const editOriginRow = useRef<HTMLElement | null>(null);
+  const composing = useRef(false);
+
+  useLayoutEffect(() => {
+    if (editingExpressionId && compactDetailWorkspace) {
+      editorInput.current?.focus({ preventScroll: true });
+      editorInput.current?.select();
+    } else if (!editingExpressionId) {
+      const target = returnFocus.current?.isConnected ? returnFocus.current
+        : editOriginRow.current?.querySelector<HTMLElement>('.character-compact-row-main');
+      target?.focus({ preventScroll: true });
+      returnFocus.current = null;
+      editOriginRow.current = null;
+    }
+  }, [compactDetailWorkspace, editingExpressionId]);
 
   useEffect(() => {
     if (newAssetId && imageAssets.some((asset) => asset.id === newAssetId)) {
@@ -388,11 +406,19 @@ function LandscapeExpressionEditor({
   const cancelExpressionEdit = (): void => {
     setEditingExpressionId(null);
     setEditingName('');
+    composing.current = false;
   };
 
-  const startExpressionEdit = (expression: (typeof expressions)[number]): void => {
+  const startExpressionEdit = (expression: (typeof expressions)[number], trigger?: HTMLElement): void => {
+    if (editingExpressionId && editingName.trim() !== editingOriginalName) {
+      editorInput.current?.focus({ preventScroll: true });
+      return;
+    }
     onAddOpenChange(false);
+    returnFocus.current = trigger ?? null;
+    editOriginRow.current = trigger?.closest('li') ?? null;
     setEditingExpressionId(expression.id);
+    setEditingOriginalName(expression.name);
     setEditingName(expression.name);
   };
 
@@ -400,9 +426,8 @@ function LandscapeExpressionEditor({
     expression: (typeof expressions)[number],
   ): void => {
     const nextName = expressionRenameValue(editingName, expression.name);
-    if (!nextName) return;
-    onRename(expression.id, nextName);
-    cancelExpressionEdit();
+    if (!nextName || expression.name !== editingOriginalName) return;
+    if (onRename(expression.id, nextName) !== false) cancelExpressionEdit();
   };
 
   const cancelAdd = (): void => {
@@ -418,6 +443,135 @@ function LandscapeExpressionEditor({
   const editingExpression = expressions.find(
     (expression) => expression.id === editingExpressionId,
   );
+
+  const editingPanel = editingExpression ? (
+    <section
+      aria-label={`编辑${editingExpression.name}表情`}
+      className="expression-edit-panel expression-edit-workspace"
+      data-testid={`expression-edit-panel-${editingExpression.id}`}
+    >
+      <strong className="expression-edit-workspace-title">编辑表情</strong>
+      <label>
+        名称
+        <input
+          aria-label={`${editingExpression.name} 表情名称`}
+          data-testid={`expression-name-${editingExpression.id}`}
+          disabled={disabled}
+          maxLength={200}
+          onCompositionEnd={() => { composing.current = false; }}
+          onCompositionStart={() => { composing.current = true; }}
+          onChange={(event) => setEditingName(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229 || composing.current) {
+              if (event.key === 'Enter' || event.key === 'Escape') event.stopPropagation();
+              return;
+            }
+            if (event.key === 'Enter' || event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.key === 'Enter') applyExpressionName(editingExpression);
+              else cancelExpressionEdit();
+            }
+          }}
+          ref={editorInput}
+          value={editingName}
+        />
+      </label>
+      {editingExpression.name !== editingOriginalName ? <p role="alert">表情名称已变化，请取消后重新编辑。</p> : null}
+      <div className="expression-current-asset">
+        {onRequestResourceSwap ? (
+          <ImageAssetPicker
+            assets={imageAssets}
+            disabled={disabled}
+            label="图片"
+            onChange={(assetId) => {
+              if (assetId) onSetAsset(editingExpression.id, assetId);
+            }}
+            onRequestReplace={(trigger) => {
+              onRequestResourceSwap({
+                title: `更换表情 · ${editingExpression.name}`,
+                currentValue: editingExpression.visualSource
+                  ? {
+                      kind: 'fla-graphic',
+                      animationId: editingExpression.visualSource.animationId,
+                      firstFrame: editingExpression.visualSource.firstFrame,
+                    }
+                  : { kind: 'image', assetId: editingExpression.assetId ?? null },
+                trigger,
+                onConfirm: (next) => {
+                  if (next.kind === 'fla-graphic') {
+                    onSetSource?.(editingExpression.id, {
+                      kind: 'fla-graphic',
+                      animationId: next.animationId,
+                      firstFrame: next.firstFrame ?? 0,
+                    });
+                  } else if (next.assetId) {
+                    onSetAsset(editingExpression.id, next.assetId);
+                  }
+                },
+              });
+            }}
+            onThumbnailError={onThumbnailError}
+            presentation="inline"
+            selectedAssetId={editingExpression.assetId ?? null}
+            selectedOverride={editingExpression.visualSource ? {
+              label: graphicDefinitions.find((def) => def.id === editingExpression.visualSource?.animationId)?.name ?? 'FLA 元件',
+              metadata: `第 ${editingExpression.visualSource.firstFrame + 1} 帧`,
+              preview: <GraphicFacePreview label={editingExpression.name} source={editingExpression.visualSource} />,
+            } : undefined}
+            selectedSurface
+            testId={`expression-asset-picker-${editingExpression.id}`}
+            thumbnails={thumbnails}
+          />
+        ) : (
+          <GraphicFacePicker key={editingExpression.id} source={editingExpression.visualSource} onChange={source => onSetSource?.(editingExpression.id, source)} testId={`expression-asset-picker-${editingExpression.id}`} disabled={disabled}>
+          <ImageAssetPicker
+            assets={imageAssets}
+            label="图片"
+            onChange={(assetId) => {
+              if (assetId) onSetAsset(editingExpression.id, assetId);
+            }}
+            onThumbnailError={onThumbnailError}
+            presentation="inline"
+            searchAndPaginate
+            selectedAssetId={editingExpression.assetId ?? null}
+            testId={`expression-asset-picker-${editingExpression.id}`}
+            thumbnails={thumbnails}
+            disabled={disabled}
+          />
+          </GraphicFacePicker>
+        )}
+      </div>
+      {expressionWarnings(editingExpression.id).map((warning) => (
+        <ExpressionWarning
+          key={`${warning.expressionId}-${warning.assetId}`}
+          warning={warning}
+        />
+      ))}
+      <div className="expression-form-actions">
+        <button
+          data-testid={`expression-cancel-${editingExpression.id}`}
+          onClick={cancelExpressionEdit}
+          type="button"
+        >
+          取消
+        </button>
+        <button
+          data-testid={`expression-apply-${editingExpression.id}`}
+          disabled={
+            disabled ||
+            !editingName.trim() ||
+            editingExpression.name !== editingOriginalName ||
+            editingName.trim() === editingExpression.name
+          }
+          onClick={() => applyExpressionName(editingExpression)}
+          type="button"
+        >
+          应用
+        </button>
+      </div>
+    </section>
+  ) : null;
 
   return (
     <section
@@ -539,117 +693,7 @@ function LandscapeExpressionEditor({
           </div>
         </form>
       ) : null}
-      {editingExpression ? (
-        <section
-          aria-label={`编辑${editingExpression.name}表情`}
-          className="expression-edit-panel expression-edit-workspace"
-          data-testid={`expression-edit-panel-${editingExpression.id}`}
-        >
-          <strong className="expression-edit-workspace-title">编辑表情</strong>
-          <label>
-            名称
-            <input
-              aria-label={`${editingExpression.name} 表情名称`}
-              data-testid={`expression-name-${editingExpression.id}`}
-              disabled={disabled}
-              maxLength={200}
-              onChange={(event) => setEditingName(event.target.value)}
-              value={editingName}
-            />
-          </label>
-          <div className="expression-current-asset">
-            {onRequestResourceSwap ? (
-              <ImageAssetPicker
-                assets={imageAssets}
-                disabled={disabled}
-                label="图片"
-                onChange={(assetId) => {
-                  if (assetId) onSetAsset(editingExpression.id, assetId);
-                }}
-                onRequestReplace={(trigger) => {
-                  onRequestResourceSwap({
-                    title: `更换表情 · ${editingExpression.name}`,
-                    currentValue: editingExpression.visualSource
-                      ? {
-                          kind: 'fla-graphic',
-                          animationId: editingExpression.visualSource.animationId,
-                          firstFrame: editingExpression.visualSource.firstFrame,
-                        }
-                      : { kind: 'image', assetId: editingExpression.assetId ?? null },
-                    trigger,
-                    onConfirm: (next) => {
-                      if (next.kind === 'fla-graphic') {
-                        onSetSource?.(editingExpression.id, {
-                          kind: 'fla-graphic',
-                          animationId: next.animationId,
-                          firstFrame: next.firstFrame ?? 0,
-                        });
-                      } else if (next.assetId) {
-                        onSetAsset(editingExpression.id, next.assetId);
-                      }
-                    },
-                  });
-                }}
-                onThumbnailError={onThumbnailError}
-                presentation="inline"
-                selectedAssetId={editingExpression.assetId ?? null}
-                selectedOverride={editingExpression.visualSource ? {
-                  label: graphicDefinitions.find((def) => def.id === editingExpression.visualSource?.animationId)?.name ?? 'FLA 元件',
-                  metadata: `第 ${editingExpression.visualSource.firstFrame + 1} 帧`,
-                  preview: <GraphicFacePreview label={editingExpression.name} source={editingExpression.visualSource} />,
-                } : undefined}
-                selectedSurface
-                testId={`expression-asset-picker-${editingExpression.id}`}
-                thumbnails={thumbnails}
-              />
-            ) : (
-              <GraphicFacePicker key={editingExpression.id} source={editingExpression.visualSource} onChange={source => onSetSource?.(editingExpression.id, source)} testId={`expression-asset-picker-${editingExpression.id}`} disabled={disabled}>
-              <ImageAssetPicker
-                assets={imageAssets}
-                label="图片"
-                onChange={(assetId) => {
-                  if (assetId) onSetAsset(editingExpression.id, assetId);
-                }}
-                onThumbnailError={onThumbnailError}
-                presentation="inline"
-                searchAndPaginate
-                selectedAssetId={editingExpression.assetId ?? null}
-                testId={`expression-asset-picker-${editingExpression.id}`}
-                thumbnails={thumbnails}
-                disabled={disabled}
-              />
-              </GraphicFacePicker>
-            )}
-          </div>
-          {expressionWarnings(editingExpression.id).map((warning) => (
-            <ExpressionWarning
-              key={`${warning.expressionId}-${warning.assetId}`}
-              warning={warning}
-            />
-          ))}
-          <div className="expression-form-actions">
-            <button
-              data-testid={`expression-cancel-${editingExpression.id}`}
-              onClick={cancelExpressionEdit}
-              type="button"
-            >
-              取消
-            </button>
-            <button
-              data-testid={`expression-apply-${editingExpression.id}`}
-              disabled={
-                disabled ||
-                !editingName.trim() ||
-                editingName.trim() === editingExpression.name
-              }
-              onClick={() => applyExpressionName(editingExpression)}
-              type="button"
-            >
-              应用
-            </button>
-          </div>
-        </section>
-      ) : null}
+      {!onRequestResourceSwap ? editingPanel : null}
       <ul className="expression-card-list">
         {expressions.map((expression) => {
           const asset = imageAssets.find(
@@ -676,6 +720,13 @@ function LandscapeExpressionEditor({
                 data-expression-editing={isEditing}
                 data-expression-id={expression.id}
                 key={expression.id}
+                onKeyDown={(event) => {
+                  if (disabled || event.key !== 'F2' || event.nativeEvent.isComposing ||
+                      event.target instanceof HTMLInputElement || !(event.target instanceof HTMLElement)) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  startExpressionEdit(expression, event.target);
+                }}
               >
                 <CharacterCompactObjectRow
                   actions={
@@ -703,7 +754,7 @@ function LandscapeExpressionEditor({
                           className="character-compact-icon-button expression-edit-trigger"
                           data-testid={`expression-edit-${expression.id}`}
                           disabled={disabled}
-                          onClick={() => startExpressionEdit(expression)}
+                          onClick={(event) => startExpressionEdit(expression, event.currentTarget)}
                           title="编辑"
                           type="button"
                         >
@@ -790,6 +841,7 @@ function LandscapeExpressionEditor({
                   }
                   title={expression.name}
                 />
+                {isEditing ? editingPanel : null}
               </li>
             );
           }

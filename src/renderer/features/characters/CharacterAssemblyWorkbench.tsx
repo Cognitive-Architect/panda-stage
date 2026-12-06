@@ -1551,16 +1551,18 @@ function AdaptivePartsAssemblyWorkbench({
       setMessage('');
     }
   };
-  const runImmediateCharacterMutation = (mutate: () => void): void => {
+  const runImmediateCharacterMutation = (mutate: () => void): boolean => {
     if (hasPendingChanges) {
       setMessage('请先应用或取消零件组装更改。');
-      return;
+      return false;
     }
     try {
       mutate();
       setMessage('');
+      return true;
     } catch (error) {
       setMessage(error instanceof Error ? error.message : '操作失败。');
+      return false;
     }
   };
   const toggleFaceTargetPart = (partId: string): void => {

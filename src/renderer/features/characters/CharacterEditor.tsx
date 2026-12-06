@@ -354,7 +354,7 @@ export interface CharacterEditorProps {
   onRenameCharacter: (name: string) => void;
   onDeleteCharacter: () => void;
   onAddExpression: (name: string, assetId: string) => void;
-  onRenameExpression: (expressionId: string, name: string) => void;
+  onRenameExpression: (expressionId: string, name: string) => boolean | void;
   onSetExpressionAsset: (expressionId: string, assetId: string) => void;
   onSetExpressionSource?: (expressionId: string, source: CharacterFaceSource) => void;
   onAddGraphicExpression?: (name: string, source: CharacterFaceGraphicSource) => void;

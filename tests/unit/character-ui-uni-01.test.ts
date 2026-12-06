@@ -129,6 +129,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  document.querySelector('[data-character-test-portal]')?.remove();
   characterAssemblySessionStore.getActiveSessionHandle()?.cancel();
   editorProjectStore.clear();
   vi.unstubAllGlobals();
@@ -137,7 +138,8 @@ afterEach(() => {
 
 function mountFloatingCharacter() {
   const target = document.createElement('div');
-  container.appendChild(target);
+  target.setAttribute('data-character-test-portal', '');
+  document.body.appendChild(target);
   const setMode = vi.fn();
   function Editor() {
     const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
@@ -585,8 +587,11 @@ describe('Floating single-image and composite detail (#1181)', () => {
     ).toMatchObject({ defaultExpressionId: extraExprId });
 
     // Start editing expression name, switch to Parts and back -> unsaved input stays intact
-    click(button(`expression-edit-${extraExprId}`));
+    const expressionEdit = button(`expression-edit-${extraExprId}`);
+    act(() => expressionEdit.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true, cancelable: true })));
     const editInput = target.querySelector<HTMLInputElement>('.expression-edit-panel input')!;
+    expect(editInput.closest('[data-expression-id]')?.getAttribute('data-expression-id')).toBe(extraExprId);
+    expect(document.activeElement).toBe(editInput);
     act(() => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
       setter.call(editInput, '未保存的新名字');
