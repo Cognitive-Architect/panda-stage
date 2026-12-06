@@ -555,13 +555,13 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
     expect(createdChar.parts.every((p) => p.visualSource?.kind === 'fla-graphic')).toBe(true);
   });
 
-  it('completes end-to-end FlaCharacterImportFlow for a 10+ part Graphic and opens assembly', async () => {
+  it.each([11, 27])('creates %i editable parts from the role import entry and opens assembly', async (partCount) => {
     const baseProject = buildProject();
     editorProjectStore.open('D:\\Temp\\FlowProject', baseProject);
     const sessionId = '00000000-0000-4000-8000-000000000401';
     const preview = makeGraphicPreview(sessionId);
-    const nodes = Array.from({ length: 11 }, (_, index) =>
-      makeSubtreeGroupNode(`part-${index}`, `部件-${index + 1}`, index, index * 20, 0),
+    const nodes = Array.from({ length: partCount }, (_, index) =>
+      makeSubtreeGroupNode(`part-${index}`, `部件-${index + 1}`, index, (index % 12) * 20, Math.floor(index / 12) * 30),
     );
     const { project: withGraphicProject } = makeRichGraphicProject(nodes);
 
@@ -711,7 +711,7 @@ describe('createAdaptiveCharacterFromFlaGraphic & FlaCharacterImportFlow (#1203 
       (c) => c.id === openedCharacters[0],
     ) as AdaptivePartsCharacter;
     expect(createdChar.name).toBe('HeroRig');
-    expect(createdChar.parts).toHaveLength(11);
+    expect(createdChar.parts).toHaveLength(partCount);
     expect(createdChar.parts.every((p) => p.visualSource?.kind === 'fla-graphic')).toBe(true);
     expect(IDS.shot).toBeDefined();
   });
