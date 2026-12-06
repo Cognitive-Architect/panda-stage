@@ -1,6 +1,9 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { lastValidFrameTime, type Shot } from '../../domain';
-import { timelineUiStore } from '../features/timeline/timelineUiStore';
+import {
+  timelineUiStore,
+  type TimelinePlaybackLoopRange,
+} from '../features/timeline/timelineUiStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../stores/EditorProjectStore';
 import { shotStore } from '../stores/shotStore';
 import {
@@ -16,6 +19,45 @@ import {
 
 type PlaybackStatus = 'idle' | 'preparing' | 'playing';
 
+export interface ActiveLoopBounds {
+  readonly startMs: number;
+  readonly endMs: number;
+}
+
+/** Resolve an active, valid loop range clamped to the current shot duration. */
+export function resolveActivePlaybackLoop(
+  loopRange: TimelinePlaybackLoopRange | null | undefined,
+  durationMs: number,
+): ActiveLoopBounds | null {
+  if (!loopRange || !loopRange.enabled || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const startMs = Math.max(0, Math.min(Math.round(loopRange.startMs), Math.round(durationMs)));
+  const endMs = Math.max(0, Math.min(Math.round(loopRange.endMs), Math.round(durationMs)));
+  if (endMs <= startMs) return null;
+  return { startMs, endMs };
+}
+
+/** Resolve playback clock position with optional loop wrap semantics. */
+export function resolveLoopClockStep(
+  anchor: ProductPreviewClockAnchor,
+  now: number,
+  durationMs: number,
+  loop: ActiveLoopBounds | null,
+): { readonly timeMs: number; readonly ended: boolean; readonly wrapped: boolean } {
+  const step = resolveProductPreviewClockTime(anchor, now, durationMs);
+  if (!loop) {
+    return { timeMs: step.timeMs, ended: step.ended, wrapped: false };
+  }
+  if (step.timeMs >= loop.endMs || step.ended) {
+    const span = Math.max(1, loop.endMs - loop.startMs);
+    const overshoot = Math.max(0, Math.round(anchor.startTimeMs + Math.max(0, now - anchor.startedAtMs)) - loop.endMs);
+    const wrappedTimeMs = loop.startMs + (overshoot % span);
+    return { timeMs: wrappedTimeMs, ended: false, wrapped: true };
+  }
+  return { timeMs: step.timeMs, ended: false, wrapped: false };
+}
+
 export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: Shot | undefined,
   instance: number | null, enabled: boolean, auditionStop: RefObject<(() => void) | null>) {
   const [status, setStatus] = useState<PlaybackStatus>('idle');
@@ -30,7 +72,8 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
   const publishing = useRef(false);
   const readMasterSnapshot = useCallback((now: number): ProductPreviewAudioMasterSnapshot => {
     const { snapshot, shot } = live.current;
-    const step = anchor.current && shot ? resolveProductPreviewClockTime(anchor.current, now, shot.durationMs) : null;
+    const loop = shot ? resolveActivePlaybackLoop(timelineUiStore.getSnapshot().playbackLoopRange, shot.durationMs) : null;
+    const step = anchor.current && shot ? resolveLoopClockStep(anchor.current, now, shot.durationMs, loop) : null;
     return {
       projectRoot: snapshot?.projectRoot ?? '', projectId: snapshot?.project.id ?? '', range: 'shot',
       shotId: shot?.id ?? null, timeMs: step?.timeMs ?? timelineUiStore.getSnapshot().currentTimeMs,
@@ -73,7 +116,8 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
     }
     if (current && preservePosition && ownerIsCurrent() && live.current.shot) {
       const duration = live.current.shot.durationMs;
-      publishTime(resolveProductPreviewClockTime(current, performance.now(), duration).timeMs, duration);
+      const loop = resolveActivePlaybackLoop(timelineUiStore.getSnapshot().playbackLoopRange, duration);
+      publishTime(resolveLoopClockStep(current, performance.now(), duration, loop).timeMs, duration);
     }
   };
 
@@ -86,7 +130,17 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
     const current = anchor.current;
     const shot = live.current.shot;
     if (!current || !shot || !ownerIsCurrent() || document.hidden) { stop(false); return; }
-    const step = resolveProductPreviewClockTime(current, now, shot.durationMs);
+    const loop = resolveActivePlaybackLoop(timelineUiStore.getSnapshot().playbackLoopRange, shot.durationMs);
+    const step = resolveLoopClockStep(current, now, shot.durationMs, loop);
+    if (step.wrapped && loop) {
+      anchor.current = { startedAtMs: now, startTimeMs: step.timeMs };
+      clockGeneration.current++;
+      publishTime(step.timeMs, shot.durationMs);
+      nextAudioSync.current = now + PRODUCT_PREVIEW_AUDIO_SYNC_INTERVAL_MS;
+      syncAudio();
+      frame.current = window.requestAnimationFrame(tick);
+      return;
+    }
     publishTime(step.timeMs, shot.durationMs);
     if (step.ended) { stop(false); return; }
     if (now >= nextAudioSync.current) {
@@ -101,8 +155,15 @@ export function useEditorPlayback(snapshot: EditorProjectSnapshot | null, shot: 
     const active = live.current;
     if (!active.shot || !active.snapshot || !ownerIsCurrent() || document.hidden) return;
     const duration = active.shot.durationMs;
-    const cursor = timelineUiStore.getSnapshot().currentTimeMs;
-    const next = resolveProductPreviewTransportAction(cursor, duration, { type: cursor >= duration ? 'replay' : 'play' });
+    const uiSnapshot = timelineUiStore.getSnapshot();
+    const loop = resolveActivePlaybackLoop(uiSnapshot.playbackLoopRange, duration);
+    const cursor = uiSnapshot.currentTimeMs;
+    const startCursor = loop && (cursor < loop.startMs || cursor >= loop.endMs)
+      ? loop.startMs
+      : cursor;
+    const next = resolveProductPreviewTransportAction(startCursor, duration, {
+      type: startCursor >= duration ? 'replay' : 'play',
+    });
     if (!next.playing) return;
     auditionStop.current?.();
     const generation = ++request.current;

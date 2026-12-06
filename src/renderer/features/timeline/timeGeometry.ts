@@ -1,11 +1,15 @@
 import { PROJECT_FPS } from '../../../domain/constants';
 import {
   frameDurationMs as domainFrameDurationMs,
+  frameIndexForTimeMs,
   frameTimeMs,
   lastValidFrameTime,
   integerFrameSpanMs as domainIntegerFrameSpanMs,
   snapToFrame as domainSnapToFrame,
 } from '../../../domain/timeline/frame-grid';
+import { layerCompositeKeyTimes, type Shot } from '../../../domain';
+
+export type TimelineTimeDisplayMode = 'timecode' | 'frames';
 
 /** Timeline time base. Panda Stage renders at 24 FPS. */
 export const TIMELINE_FPS = PROJECT_FPS;
@@ -103,6 +107,91 @@ export function formatTimecode(timeMs: number): string {
   return `${pad(min, 2)}:${pad(sec, 2)}.${pad(ms, 3)}`;
 }
 
+/** Format a time value as a zero-based frame label (`F0`, `F24`) on the formal FPS grid. */
+export function formatFrameNumber(timeMs: number, fps: number = TIMELINE_FPS): string {
+  const safe = Number.isFinite(timeMs) && timeMs > 0 ? timeMs : 0;
+  const frameIndex = fps === TIMELINE_FPS
+    ? frameIndexForTimeMs(safe)
+    : Math.max(0, Math.round((safe * fps) / 1_000));
+  return `F${frameIndex}`;
+}
+
+/** Format a timeline time readout according to the active display mode. */
+export function formatTimelineReadout(
+  timeMs: number,
+  mode: TimelineTimeDisplayMode = 'timecode',
+  fps: number = TIMELINE_FPS,
+): string {
+  return mode === 'frames' ? formatFrameNumber(timeMs, fps) : formatTimecode(timeMs);
+}
+
+/**
+ * Collect sorted unique navigable keyframe times for a shot or a specific focused layer.
+ * When `focusedLayerId` is provided and has keys, those keys take precedence;
+ * otherwise falls back to all legal keyframe times in the shot.
+ */
+export function collectNavigableKeyTimes(
+  shot: Shot | null | undefined,
+  focusedLayerId?: string | null,
+): number[] {
+  if (!shot) return [];
+  const collectLayerTimes = (layer: Shot['layers'][number]): number[] => {
+    const times = new Set<number>(layerCompositeKeyTimes(layer));
+    for (const track of layer.shotMotion?.tracks ?? []) {
+      for (const key of track.keys) times.add(key.timeMs);
+    }
+    for (const key of layer.parentKeys ?? []) times.add(key.timeMs);
+    for (const key of layer.depthKeys ?? []) times.add(key.timeMs);
+    for (const event of shot.timelineEvents) {
+      if ('layerId' in event && event.layerId === layer.id) {
+        times.add(event.startMs);
+        if ('endMs' in event && typeof event.endMs === 'number') {
+          times.add(event.endMs);
+        }
+      }
+    }
+    return [...times]
+      .filter((t) => Number.isFinite(t) && t >= 0 && t <= shot.durationMs)
+      .sort((a, b) => a - b);
+  };
+
+  if (focusedLayerId) {
+    const focusedLayer = shot.layers.find((layer) => layer.id === focusedLayerId);
+    if (focusedLayer) {
+      const focusedTimes = collectLayerTimes(focusedLayer);
+      if (focusedTimes.length > 0) return focusedTimes;
+    }
+  }
+
+  const allTimes = new Set<number>();
+  for (const key of shot.camera?.keys ?? []) allTimes.add(key.timeMs);
+  for (const layer of shot.layers) {
+    for (const t of collectLayerTimes(layer)) allTimes.add(t);
+  }
+  return [...allTimes]
+    .filter((t) => Number.isFinite(t) && t >= 0 && t <= shot.durationMs)
+    .sort((a, b) => a - b);
+}
+
+/** Find the previous or next keyframe time strictly before/after `currentTimeMs`. */
+export function resolveAdjacentKeyTime(
+  currentTimeMs: number,
+  direction: -1 | 1,
+  keyTimes: readonly number[],
+): number | null {
+  if (keyTimes.length === 0) return null;
+  if (direction === -1) {
+    for (let i = keyTimes.length - 1; i >= 0; i -= 1) {
+      if (keyTimes[i]! < currentTimeMs) return keyTimes[i]!;
+    }
+    return null;
+  }
+  for (let i = 0; i < keyTimes.length; i += 1) {
+    if (keyTimes[i]! > currentTimeMs) return keyTimes[i]!;
+  }
+  return null;
+}
+
 export interface RulerTick {
   timeMs: number;
   px: number;
@@ -118,6 +207,7 @@ export function generateRulerTicks(
   durationMs: number,
   pixelsPerMs: number,
   maxTicks: number = 10,
+  displayMode: TimelineTimeDisplayMode = 'timecode',
 ): RulerTick[] {
   if (!Number.isFinite(durationMs) || durationMs <= 0) return [];
   if (!Number.isFinite(pixelsPerMs) || pixelsPerMs <= 0) return [];
@@ -141,7 +231,7 @@ export function generateRulerTicks(
     ticks.push({
       timeMs,
       px: timeMs * pixelsPerMs,
-      label: formatTimecode(timeMs),
+      label: formatTimelineReadout(timeMs, displayMode),
     });
     if (timeMs >= roundedDuration) break;
   }

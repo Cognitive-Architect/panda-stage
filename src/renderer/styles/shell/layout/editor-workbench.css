@@ -501,8 +501,174 @@
   height: var(--timeline-media-lane-height);
 }
 
-.workbench-timeline .timeline-dock .timeline-lane:is(.character-motion-lane, .layer-motion-lane, .mouth-pose-lane) {
+.workbench-timeline .timeline-dock .timeline-lane:is(.character-motion-lane, .layer-motion-lane, .mouth-pose-lane, .timeline-detail-lane) {
   height: var(--timeline-detail-lane-height);
+}
+
+.workbench-timeline .timeline-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-panel);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+.workbench-timeline .timeline-filter-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.workbench-timeline .timeline-filter-pill {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-small);
+  background: transparent;
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.workbench-timeline .timeline-filter-pill:hover {
+  background: var(--ui-color-action-hover);
+  color: var(--ui-color-text-primary);
+}
+
+.workbench-timeline .timeline-filter-pill[aria-pressed='true'] {
+  background: var(--ui-color-selected-surface);
+  border-color: var(--ui-color-selected-border);
+  color: var(--ui-color-text-primary);
+}
+
+.workbench-timeline .timeline-track-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 110px;
+  max-width: 180px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-secondary);
+}
+
+.workbench-timeline .timeline-track-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  outline: none;
+}
+
+.workbench-timeline .timeline-track-search-clear,
+.workbench-timeline .timeline-expand-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius-small);
+  background: transparent;
+  color: var(--ui-color-text-secondary);
+  cursor: pointer;
+}
+
+.workbench-timeline .timeline-expand-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.workbench-timeline .timeline-expand-actions button:hover:not(:disabled),
+.workbench-timeline .timeline-track-search-clear:hover {
+  background: var(--ui-color-action-hover);
+  color: var(--ui-color-text-primary);
+}
+
+.workbench-timeline .timeline-loop-bound {
+  min-width: 22px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+.workbench-timeline :is(.timeline-loop-toggle, .timeline-snap-toggle, .timeline-time-mode-toggle)[aria-pressed='true'] {
+  background: var(--ui-color-action-pressed);
+  color: var(--ui-color-selected-border);
+}
+
+.workbench-timeline .timeline-names-resizer {
+  position: sticky;
+  z-index: 12;
+  top: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  background: transparent;
+}
+
+.workbench-timeline .timeline-names-resizer:hover {
+  background: rgb(84 205 243 / 45%);
+}
+
+.workbench-timeline .timeline-loop-range {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  z-index: 3;
+  background: rgb(84 205 243 / 18%);
+  border-top: 2px solid var(--ui-color-selected-border);
+  border-bottom: 1px solid rgb(84 205 243 / 45%);
+  pointer-events: auto;
+}
+
+.workbench-timeline .timeline-loop-range[data-enabled='false'] {
+  background: rgb(160 168 182 / 12%);
+  border-top-color: var(--ui-color-text-muted);
+  border-bottom-color: var(--ui-color-border);
+}
+
+.workbench-timeline .timeline-loop-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: ew-resize;
+  background: var(--ui-color-selected-border);
+  opacity: 0.7;
+}
+
+.workbench-timeline .timeline-loop-handle:hover {
+  opacity: 1;
+}
+
+.workbench-timeline .timeline-loop-handle-start {
+  left: -3px;
+}
+
+.workbench-timeline .timeline-loop-handle-end {
+  right: -3px;
+}
+
+.workbench-timeline .timeline-snap-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  z-index: 9;
+  pointer-events: none;
+  background: #f2b65c;
+  box-shadow: 0 0 4px rgb(242 182 92 / 75%);
 }
 
 .workbench-timeline .timeline-dock .timeline-lane-label {
