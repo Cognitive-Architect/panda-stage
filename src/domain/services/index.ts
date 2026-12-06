@@ -13,6 +13,7 @@ export * from './DialogueService';
 export * from './ExpressionEventService';
 export * from './GraphicFrameEventService';
 export * from './AnimationPropertyCurveService';
+export * from './DiscretePropertyKeyService';
 export * from './CharacterBodyPoseService';
 export * from './CharacterArmIkService';
 export * from './CharacterBoneService';

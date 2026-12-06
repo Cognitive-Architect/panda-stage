@@ -69,6 +69,22 @@ import {
   snapTimeWithFrameGrid,
 } from './timelineSnapping';
 import { buildTimelineTrackProjection } from './timelineTrackModel';
+import {
+  normalizeSelectionRect,
+  rectsIntersect,
+  type SelectionRect,
+} from './dopeSheetSelection';
+import {
+  commitDiscreteKeyDelete,
+  commitDuplicateDiscreteKeys,
+  commitPasteDiscreteKeys,
+  copySelectedDiscreteKeys,
+} from './dopeSheetEditing';
+import {
+  timelineTimeSelectionKey,
+  type TimelineTimeSelectionRef,
+} from '../../stores/selectionStore';
+import { resolveTimelineFrameTime } from '../../../domain';
 import { DialogueClip } from './DialogueClip';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -238,6 +254,16 @@ export function TimelineDock({
     element: HTMLDivElement;
     edge: 'start' | 'end';
   } | null>(null);
+  const trackStackRef = useRef<HTMLDivElement>(null);
+  const marqueeRef = useRef<{
+    pointerId: number;
+    element: HTMLDivElement;
+    startClientX: number;
+    startClientY: number;
+    additive: boolean;
+    moved: boolean;
+  } | null>(null);
+  const [marqueeRect, setMarqueeRect] = useState<SelectionRect | null>(null);
   const laneLabelWidth = desktop
     ? ui.laneLabelWidthPx !== null
       ? clampTimelineLabelWidth(ui.laneLabelWidthPx, viewportWidth || 650)
@@ -328,6 +354,14 @@ export function TimelineDock({
       if (loopDrag.element.hasPointerCapture(loopDrag.pointerId)) {
         loopDrag.element.releasePointerCapture(loopDrag.pointerId);
       }
+    }
+    const marquee = marqueeRef.current;
+    if (marquee) {
+      marqueeRef.current = null;
+      if (marquee.element.hasPointerCapture(marquee.pointerId)) {
+        marquee.element.releasePointerCapture(marquee.pointerId);
+      }
+      setMarqueeRect(null);
     }
     timelineUiStore.setSnapGuideTimeMs(null);
   };
@@ -588,6 +622,194 @@ export function TimelineDock({
       return;
     }
     selectionStore.selectRootKeys([]);
+    selectionStore.clearTimeSelection();
+  };
+
+  const handleTrackMarqueePointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (!desktop || !hasShot || playbackActive || productPreviewOpen || !event.isPrimary || event.button !== 0) return;
+    const target = event.target as Element | null;
+    if (
+      target?.closest(
+        'button, input, select, .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip, .timeline-selection-bar, .timeline-conflict-bar',
+      )
+    ) {
+      return;
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+    marqueeRef.current = {
+      pointerId: event.pointerId,
+      element: event.currentTarget,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      additive: event.ctrlKey || event.metaKey || event.shiftKey,
+      moved: false,
+    };
+  };
+
+  const handleTrackMarqueePointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const marquee = marqueeRef.current;
+    const stack = trackStackRef.current;
+    if (!marquee || marquee.pointerId !== event.pointerId || !stack) return;
+    const dx = event.clientX - marquee.startClientX;
+    const dy = event.clientY - marquee.startClientY;
+    if (!marquee.moved && Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
+    marquee.moved = true;
+    const stackRect = stack.getBoundingClientRect();
+    setMarqueeRect(
+      normalizeSelectionRect(
+        marquee.startClientX - stackRect.left,
+        marquee.startClientY - stackRect.top,
+        event.clientX - stackRect.left,
+        event.clientY - stackRect.top,
+      ),
+    );
+  };
+
+  const handleTrackMarqueePointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const marquee = marqueeRef.current;
+    const stack = trackStackRef.current;
+    if (!marquee || marquee.pointerId !== event.pointerId) return;
+    marqueeRef.current = null;
+    if (marquee.element.hasPointerCapture(marquee.pointerId)) {
+      marquee.element.releasePointerCapture(marquee.pointerId);
+    }
+    const wasPointerUp = event.type === 'pointerup';
+    setMarqueeRect(null);
+    if (!wasPointerUp || !marquee.moved || !stack || !shot || !trackProjection) return;
+
+    const screenBox = normalizeSelectionRect(
+      marquee.startClientX,
+      marquee.startClientY,
+      event.clientX,
+      event.clientY,
+    );
+    const keyRefMap = new Map<string, TimelineTimeSelectionRef>();
+    for (const model of trackProjection.objects) {
+      for (const group of model.propertyGroups) {
+        for (const row of group.propertyRows) {
+          for (const key of row.keys) {
+            const ref: TimelineTimeSelectionRef = {
+              kind: 'property-key',
+              layerId: row.layerId,
+              target: row.target,
+              property: row.property,
+              timeMs: key.timeMs,
+            };
+            keyRefMap.set(timelineTimeSelectionKey(ref), ref);
+          }
+        }
+      }
+    }
+
+    const hits: TimelineTimeSelectionRef[] = [];
+    const keyElements = stack.querySelectorAll<HTMLElement>('[data-testid="timeline-property-key"][data-key-id]');
+    for (const el of keyElements) {
+      const box = el.getBoundingClientRect();
+      const itemRect: SelectionRect = {
+        left: box.left,
+        top: box.top,
+        right: box.right,
+        bottom: box.bottom,
+        width: box.width,
+        height: box.height,
+      };
+      if (!rectsIntersect(screenBox, itemRect)) continue;
+      const ref = keyRefMap.get(el.dataset.keyId ?? '');
+      if (ref) hits.push(ref);
+    }
+
+    if (marquee.additive) {
+      selectionStore.addTimeItems(hits);
+    } else {
+      selectionStore.selectTimeItems(hits);
+    }
+  };
+
+  const handleTimelineKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
+    if (!desktop || !hasShot || !snapshot || !shot || playbackActive || productPreviewOpen) return;
+    if (event.nativeEvent.isComposing) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const mod = event.ctrlKey || event.metaKey;
+    const selectedKeys = selectionStore.getSelectedPropertyKeys();
+    const keyLower = event.key.toLowerCase();
+
+    if (mod && keyLower === 'a' && trackProjection) {
+      event.preventDefault();
+      const visibleRefs: TimelineTimeSelectionRef[] = [];
+      for (const model of trackProjection.objects) {
+        for (const group of model.propertyGroups) {
+          for (const row of group.propertyRows) {
+            for (const key of row.keys) {
+              visibleRefs.push({
+                kind: 'property-key',
+                layerId: row.layerId,
+                target: row.target,
+                property: row.property,
+                timeMs: key.timeMs,
+              });
+            }
+          }
+        }
+      }
+      selectionStore.selectTimeItems(visibleRefs);
+      return;
+    }
+
+    if (mod && keyLower === 'c' && selectedKeys.length > 0) {
+      event.preventDefault();
+      try {
+        copySelectedDiscreteKeys(snapshot.project, shot.id, selectedKeys);
+      } catch {
+        // Ignore non-copyable selection
+      }
+      return;
+    }
+
+    if (mod && keyLower === 'v') {
+      event.preventDefault();
+      try {
+        const targetTime = resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs);
+        commitPasteDiscreteKeys(snapshot, projectInstance, shot.id, targetTime);
+      } catch {
+        // Conflict/incompatibility handled locally
+      }
+      return;
+    }
+
+    if (mod && keyLower === 'd' && selectedKeys.length > 0) {
+      event.preventDefault();
+      try {
+        commitDuplicateDiscreteKeys(snapshot, projectInstance, shot.id, selectedKeys);
+      } catch {
+        // Conflict handled locally
+      }
+      return;
+    }
+
+    if ((event.key === 'Delete' || event.key === 'Backspace') && selectedKeys.length > 0) {
+      event.preventDefault();
+      try {
+        commitDiscreteKeyDelete(snapshot, projectInstance, shot.id, selectedKeys);
+      } catch {
+        // Zero-frame / lock protection handled locally
+      }
+      return;
+    }
+
+    if (event.key === 'Escape' && selectedKeys.length > 0) {
+      event.preventDefault();
+      selectionStore.clearTimeSelection();
+    }
   };
 
   const handleScroll = (event: React.UIEvent<HTMLDivElement>): void => {
@@ -718,6 +940,8 @@ export function TimelineDock({
       data-waveform-leases={timelineAudio.leaseCount}
       data-presentation={presentation}
       data-testid="timeline-dock"
+      tabIndex={desktop ? -1 : undefined}
+      onKeyDown={handleTimelineKeyDown}
       style={
         {
           '--timeline-lane-label-width': `${laneLabelWidth}px`,
@@ -1171,8 +1395,27 @@ export function TimelineDock({
                 data-testid="timeline-track-stack"
                 data-timeline-layer="track-stack"
                 role="group"
+                ref={trackStackRef}
                 onClick={handleTrackEmptyClick}
+                onPointerDown={handleTrackMarqueePointerDown}
+                onPointerMove={handleTrackMarqueePointerMove}
+                onPointerUp={handleTrackMarqueePointerEnd}
+                onPointerCancel={handleTrackMarqueePointerEnd}
+                onLostPointerCapture={handleTrackMarqueePointerEnd}
               >
+                {marqueeRect ? (
+                  <div
+                    aria-hidden="true"
+                    className="timeline-marquee-box"
+                    data-testid="timeline-marquee-box"
+                    style={{
+                      left: marqueeRect.left,
+                      top: marqueeRect.top,
+                      width: marqueeRect.width,
+                      height: marqueeRect.height,
+                    }}
+                  />
+                ) : null}
                 <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
                   {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
@@ -1203,6 +1446,7 @@ export function TimelineDock({
                       motionToolbarHost={motionToolbarHost}
                       openInspector={onOpenInspector}
                       openCurve={onOpenCurve}
+                      openGraph={() => timelineUiStore.setViewMode('graph')}
                     />
                   ) : mainTracks}
                   <div

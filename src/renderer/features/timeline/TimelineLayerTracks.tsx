@@ -1,21 +1,33 @@
 import './timelineLayerTracks.css';
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  Copy,
+  ClipboardPaste,
   Eye,
   EyeOff,
   Film,
   Image,
   Lock,
   MoreHorizontal,
+  Plus,
   SlidersHorizontal,
+  Spline,
+  Trash2,
   Unlock,
   UserRound,
 } from 'lucide-react';
+import * as ContextMenu from '@radix-ui/react-context-menu';
+import * as Menu from '@radix-ui/react-dropdown-menu';
 import {
+  discretePropertyKeyId,
+  frameIndexForTimeMs,
+  frameTimeMs,
   layerCompositeKeyTimes,
   resolveTimelineFrameTime,
+  type AnimationInterpolation,
+  type DiscretePropertyKeyRef,
   type Layer,
   type Shot,
 } from '../../../domain';
@@ -26,13 +38,36 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
-import { selectionStore } from '../../stores/selectionStore';
+import {
+  selectionStore,
+  timelineTimeSelectionKey,
+  type TimelineTimeSelectionRef,
+} from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import * as Menu from '@radix-ui/react-dropdown-menu';
 import { isLayerMotionTransformEditableAtTime } from '../properties/layerTransformTemporalGuard';
 import { addLayerMotionKey } from './addLayerMotionKey';
 import { CharacterActionLane } from './CharacterActionLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
+import {
+  commitDiscreteKeyDelete,
+  commitDiscreteKeyEasing,
+  commitDiscreteKeyMove,
+  commitDiscreteKeyScale,
+  commitDuplicateDiscreteKeys,
+  commitInsertPropertyKeyAtTime,
+  commitPasteDiscreteKeys,
+  copySelectedDiscreteKeys,
+  getDopeSheetClipboard,
+  previewDiscreteKeyMove,
+} from './dopeSheetEditing';
+import {
+  computePropertyKeyTimeBounds,
+  expandGroupSummaryKeyToLeafRefs,
+  expandLayerSummaryKeyToLeafRefs,
+  partitionSelectedPropertyKeysByVisibility,
+  resolveSameTrackShiftRange,
+  resolveSummaryKeySelectionState,
+} from './dopeSheetSelection';
 import { LayerMotionLane } from './LayerMotionLane';
 import { LayerParentLane } from './LayerParentLane';
 import { MouthPoseLane } from './MouthPoseLane';
@@ -40,11 +75,24 @@ import { PositionLane, recognizeSelectedPositionLane } from './PositionLane';
 import { ShotCameraLane } from './ShotCameraLane';
 import {
   formatTimelineReadout,
+  pxToTime,
   timeToPx,
   type TimelineTimeDisplayMode,
 } from './timeGeometry';
+import { collectShotSnapCandidates, snapTimeWithFrameGrid } from './timelineSnapping';
 import { timelineUiStore } from './timelineUiStore';
-import type { TimelineObjectTrackModel } from './timelineTrackModel';
+import type {
+  TimelineObjectTrackModel,
+  TimelinePropertyRowModel,
+} from './timelineTrackModel';
+
+const INTERPOLATION_ITEMS: readonly [AnimationInterpolation, string][] = [
+  ['linear', '线性'],
+  ['ease-in', '缓入'],
+  ['ease-out', '缓出'],
+  ['ease-in-out', '缓入缓出'],
+  ['step', '保持'],
+];
 
 function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean {
   if (!layerCompositeKeyTimes(layer).includes(timeMs)) return false;
@@ -65,6 +113,27 @@ function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean
   return !otherTimes.has(timeMs);
 }
 
+interface KeyDragSession {
+  readonly pointerId: number;
+  readonly element: HTMLElement;
+  readonly startClientX: number;
+  readonly anchorTimeMs: number;
+  readonly keys: readonly DiscretePropertyKeyRef[];
+  readonly snapshot: EditorProjectSnapshot;
+  readonly instanceId: number | null;
+  readonly shotId: string;
+  moved: boolean;
+  deltaFrames: number;
+}
+
+interface ConflictPromptState {
+  readonly keys: readonly DiscretePropertyKeyRef[];
+  readonly deltaFrames: number;
+  readonly snapshot: EditorProjectSnapshot;
+  readonly instanceId: number | null;
+  readonly message: string;
+}
+
 export interface TimelineLayerTracksProps {
   shot: Shot;
   snapshot: EditorProjectSnapshot;
@@ -82,6 +151,7 @@ export interface TimelineLayerTracksProps {
   motionToolbarHost?: HTMLDivElement | null;
   openInspector?: () => void;
   openCurve?: () => void;
+  openGraph?: () => void;
 }
 
 export function TimelineLayerTracks({
@@ -101,10 +171,21 @@ export function TimelineLayerTracks({
   motionToolbarHost = null,
   openInspector,
   openCurve,
+  openGraph,
 }: TimelineLayerTracksProps): React.JSX.Element {
   const [menu, setMenu] = useState<string | null>(null);
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState('');
+  const [includeHiddenInEdit, setIncludeHiddenInEdit] = useState(false);
+  const [dragPreview, setDragPreview] = useState<{
+    readonly deltaFrames: number;
+    readonly keys: readonly DiscretePropertyKeyRef[];
+    readonly valid: boolean;
+    readonly message?: string;
+  } | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<ConflictPromptState | null>(null);
+  const keyDragRef = useRef<KeyDragSession | null>(null);
+
   const selectedActionId = useSyncExternalStore(
     selectionStore.subscribe,
     selectionStore.getSelectedCharacterActionId,
@@ -113,10 +194,124 @@ export function TimelineLayerTracks({
     selectionStore.subscribe,
     selectionStore.getSelectedRootKeyTimes,
   );
-  const expandedSet = new Set(expandedTrackIds);
+  const selectedTimeItems = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedTimeItems,
+  );
+  const timeSelectionAnchorId = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getTimeSelectionAnchorId,
+  );
+
+  const expandedSet = useMemo(() => new Set(expandedTrackIds), [expandedTrackIds]);
+  const selectedTimeIds = useMemo(
+    () => new Set(selectedTimeItems.map(timelineTimeSelectionKey)),
+    [selectedTimeItems],
+  );
+  const selectedPropertyKeys = useMemo(
+    () =>
+      selectedTimeItems.filter(
+        (item): item is Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> =>
+          item.kind === 'property-key',
+      ),
+    [selectedTimeItems],
+  );
+
+  // Collect all property keys currently visible in the expanded/filtered Dope Sheet.
+  const visiblePropertyKeyIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const model of objects) {
+      const layerOpen = model.expandable && expandedSet.has(model.layer.id);
+      for (const group of model.propertyGroups) {
+        const groupOpen = layerOpen && expandedSet.has(group.groupId);
+        for (const row of group.propertyRows) {
+          for (const key of row.keys) {
+            if (groupOpen) {
+              ids.add(
+                discretePropertyKeyId({
+                  layerId: row.layerId,
+                  target: row.target,
+                  property: row.property,
+                  timeMs: key.timeMs,
+                }),
+              );
+            } else if (!layerOpen) {
+              // Collapsed layer shows summary keys on its main row -> those keys are visible at summary level.
+              ids.add(
+                discretePropertyKeyId({
+                  layerId: row.layerId,
+                  target: row.target,
+                  property: row.property,
+                  timeMs: key.timeMs,
+                }),
+              );
+            } else {
+              // Layer open, group collapsed -> group summary keys are visible.
+              ids.add(
+                discretePropertyKeyId({
+                  layerId: row.layerId,
+                  target: row.target,
+                  property: row.property,
+                  timeMs: key.timeMs,
+                }),
+              );
+            }
+          }
+        }
+      }
+    }
+    return ids;
+  }, [objects, expandedSet]);
+
+  const partitionedSelection = useMemo(
+    () => partitionSelectedPropertyKeysByVisibility(selectedPropertyKeys, visiblePropertyKeyIds),
+    [selectedPropertyKeys, visiblePropertyKeyIds],
+  );
+  const activeEditableKeys = useMemo(
+    () =>
+      includeHiddenInEdit || partitionedSelection.hidden.length === 0
+        ? selectedPropertyKeys
+        : partitionedSelection.visible,
+    [includeHiddenInEdit, partitionedSelection, selectedPropertyKeys],
+  );
+  const selectionBounds = useMemo(
+    () => computePropertyKeyTimeBounds(activeEditableKeys),
+    [activeEditableKeys],
+  );
+
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const isCurrent = () =>
     editorProjectStore.getSnapshot() === snapshot &&
     shotStore.getCurrentShotId() === shot.id;
+
+  const cancelKeyDrag = () => {
+    const active = keyDragRef.current;
+    keyDragRef.current = null;
+    if (active && active.element.hasPointerCapture(active.pointerId)) {
+      active.element.releasePointerCapture(active.pointerId);
+    }
+    setDragPreview(null);
+    timelineUiStore.setSnapGuideTimeMs(null);
+  };
+
+  useEffect(() => {
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && keyDragRef.current) {
+        event.preventDefault();
+        cancelKeyDrag();
+      }
+    };
+    const onBlur = () => {
+      if (keyDragRef.current) cancelKeyDrag();
+    };
+    window.addEventListener('keydown', onEscape, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onEscape, true);
+      window.removeEventListener('blur', onBlur);
+      cancelKeyDrag();
+    };
+  }, [scopeKey, playbackActive, productPreviewOpen, snapshot.revision]);
 
   const selectLayer = (layer: Layer) => {
     if (!isCurrent() || disabled) return;
@@ -134,18 +329,374 @@ export function TimelineLayerTracks({
     try {
       command();
       setError('');
+      setConflictPrompt(null);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '无法修改图层。');
+      setError(cause instanceof Error ? cause.message : '操作失败。');
     }
   };
 
+  const startKeyDrag = (
+    event: React.PointerEvent<HTMLElement>,
+    anchorTimeMs: number,
+    fallbackKeys: readonly DiscretePropertyKeyRef[],
+  ) => {
+    if (!isCurrent() || disabled || !event.isPrimary || event.button !== 0) return;
+    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.stopPropagation();
+
+    const fallbackIds = new Set(fallbackKeys.map(discretePropertyKeyId));
+    const alreadySelected =
+      fallbackKeys.length > 0 &&
+      fallbackKeys.every((k) =>
+        selectedTimeIds.has(
+          timelineTimeSelectionKey({ kind: 'property-key', ...k }),
+        ),
+      );
+    const dragKeys = alreadySelected && activeEditableKeys.length > 0
+      ? activeEditableKeys
+      : fallbackKeys;
+    if (dragKeys.length === 0) return;
+
+    event.currentTarget.setPointerCapture(event.pointerId);
+    keyDragRef.current = {
+      pointerId: event.pointerId,
+      element: event.currentTarget,
+      startClientX: event.clientX,
+      anchorTimeMs,
+      keys: dragKeys.filter((k) => fallbackIds.size > 0 || k.timeMs >= 0),
+      snapshot,
+      instanceId: projectInstanceId,
+      shotId: shot.id,
+      moved: false,
+      deltaFrames: 0,
+    };
+  };
+
+  const moveKeyDrag = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = keyDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const dx = event.clientX - drag.startClientX;
+    if (!drag.moved && Math.abs(dx) < 3) return;
+    drag.moved = true;
+
+    const rawDeltaMs = pixelsPerMs > 0 ? pxToTime(Math.abs(dx), pixelsPerMs) * Math.sign(dx) : 0;
+    const rawAnchorTarget = drag.anchorTimeMs + rawDeltaMs;
+    const excludeIds = new Set(
+      drag.keys.map((k) => `key:${k.layerId}:${k.property}:${k.timeMs}`),
+    );
+    const snapped = snapTimeWithFrameGrid({
+      rawTimeMs: rawAnchorTarget,
+      durationMs: shot.durationMs,
+      pixelsPerMs,
+      snapEnabled: timelineUiStore.getSnapshot().snapEnabled,
+      bypassAuxiliarySnap: event.altKey,
+      alignToFrameGrid: true,
+      candidates: collectShotSnapCandidates({
+        shot,
+        playheadMs: currentTimeMs,
+        includePlayhead: true,
+        includeKeys: true,
+        includeClipEdges: true,
+        includeTicks: false,
+        excludeIds,
+      }),
+      excludeIds,
+    });
+    timelineUiStore.setSnapGuideTimeMs(snapped.guideTimeMs);
+
+    const deltaFrames =
+      frameIndexForTimeMs(snapped.timeMs) - frameIndexForTimeMs(drag.anchorTimeMs);
+    drag.deltaFrames = deltaFrames;
+    const check = previewDiscreteKeyMove(drag.snapshot.project, drag.shotId, drag.keys, deltaFrames);
+    setDragPreview({
+      deltaFrames,
+      keys: drag.keys,
+      valid: check.ok,
+      message: check.ok ? undefined : check.message,
+    });
+  };
+
+  const endKeyDrag = (event: React.PointerEvent<HTMLElement>) => {
+    const drag = keyDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const wasPointerUp = event.type === 'pointerup';
+    const { moved, deltaFrames, keys, snapshot: captured, instanceId, shotId } = drag;
+    cancelKeyDrag();
+    if (!wasPointerUp || !moved || deltaFrames === 0) return;
+
+    try {
+      commitDiscreteKeyMove(captured, instanceId, shotId, keys, deltaFrames, 'preserve');
+      setError('');
+      setConflictPrompt(null);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : '无法移动关键帧。';
+      setError(message);
+      if (message.includes('已存在未选中的关键帧')) {
+        setConflictPrompt({ keys, deltaFrames, snapshot: captured, instanceId, message });
+      }
+    }
+  };
+
+  const handlePropertyKeyClick = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    layer: Layer,
+    row: TimelinePropertyRowModel,
+    timeMs: number,
+  ) => {
+    event.stopPropagation();
+    if (!isCurrent() || disabled) return;
+    timelineUiStore.setFocusedTrackLayerId(layer.id);
+    const ref: Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> = {
+      kind: 'property-key',
+      layerId: row.layerId,
+      target: row.target,
+      property: row.property,
+      timeMs,
+    };
+    const refId = timelineTimeSelectionKey(ref);
+    if (event.shiftKey) {
+      const range = resolveSameTrackShiftRange(row, timeSelectionAnchorId, timeMs);
+      selectionStore.selectTimeItems(
+        event.ctrlKey || event.metaKey ? [...selectedTimeItems, ...range] : range,
+        { anchorId: timeSelectionAnchorId ?? refId },
+      );
+    } else if (event.ctrlKey || event.metaKey) {
+      selectionStore.toggleTimeItem(ref);
+    } else {
+      selectionStore.selectTimeItems([ref], { anchorId: refId });
+    }
+  };
+
+  const handleSummaryKeyClick = (
+    event: React.MouseEvent<HTMLButtonElement>,
+    layer: Layer,
+    leafRefs: readonly Extract<TimelineTimeSelectionRef, { kind: 'property-key' }>[],
+    timeMs: number,
+  ) => {
+    event.stopPropagation();
+    if (!isCurrent() || disabled) return;
+    timelineUiStore.setFocusedTrackLayerId(layer.id);
+    if (leafRefs.length > 0) {
+      const state = resolveSummaryKeySelectionState(leafRefs, selectedTimeIds);
+      if (event.ctrlKey || event.metaKey) {
+        if (state === 'full') {
+          const removeIds = new Set(leafRefs.map(timelineTimeSelectionKey));
+          selectionStore.selectTimeItems(
+            selectedTimeItems.filter((item) => !removeIds.has(timelineTimeSelectionKey(item))),
+          );
+        } else {
+          selectionStore.addTimeItems(leafRefs);
+        }
+      } else {
+        selectionStore.selectTimeItems(leafRefs);
+      }
+    } else {
+      selectLayer(layer);
+      selectionStore.selectCharacterAction(null);
+      if (isUnambiguousRootKey(layer, shot, timeMs)) {
+        selectionStore.selectRootKeys([timeMs]);
+      } else {
+        selectionStore.selectRootKeys([]);
+      }
+    }
+  };
+
+  const clipboardAvailable = getDopeSheetClipboard() !== null;
+
   return (
     <div className="timeline-layer-tracks" data-testid="timeline-layer-tracks">
+      {selectedPropertyKeys.length > 0 ? (
+        <div
+          className="timeline-selection-bar"
+          data-testid="timeline-selection-bar"
+          role="toolbar"
+          aria-label="已选关键帧操作"
+        >
+          <span className="timeline-selection-count" data-testid="timeline-selection-count">
+            已选 {selectedPropertyKeys.length} 键
+            {partitionedSelection.hidden.length > 0
+              ? `（含 ${partitionedSelection.hidden.length} 隐藏）`
+              : ''}
+          </span>
+          {partitionedSelection.hidden.length > 0 ? (
+            <button
+              type="button"
+              className="timeline-selection-btn"
+              data-testid="timeline-selection-scope-toggle"
+              aria-pressed={includeHiddenInEdit}
+              onClick={() => setIncludeHiddenInEdit((prev) => !prev)}
+            >
+              {includeHiddenInEdit ? '操作全部已选' : '仅操作可见'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            data-testid="timeline-selection-copy"
+            disabled={disabled || activeEditableKeys.length === 0}
+            title="复制选中关键帧"
+            onClick={() =>
+              execute(() => {
+                copySelectedDiscreteKeys(snapshot.project, shot.id, activeEditableKeys);
+              })
+            }
+          >
+            <Copy size={12} aria-hidden="true" />
+            <span>复制</span>
+          </button>
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            data-testid="timeline-selection-paste"
+            disabled={disabled || !clipboardAvailable}
+            title="粘贴到播放头"
+            onClick={() =>
+              execute(() => {
+                const targetTime = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
+                commitPasteDiscreteKeys(snapshot, projectInstanceId, shot.id, targetTime);
+              })
+            }
+          >
+            <ClipboardPaste size={12} aria-hidden="true" />
+            <span>粘贴</span>
+          </button>
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            data-testid="timeline-selection-duplicate"
+            disabled={disabled || activeEditableKeys.length === 0}
+            onClick={() =>
+              execute(() => {
+                commitDuplicateDiscreteKeys(snapshot, projectInstanceId, shot.id, activeEditableKeys);
+              })
+            }
+          >
+            副本
+          </button>
+          {selectionBounds && selectionBounds.spanMs > 0 ? (
+            <>
+              <button
+                type="button"
+                className="timeline-selection-btn"
+                data-testid="timeline-selection-scale-half"
+                disabled={disabled}
+                title="以最早选中键为锚点将选段压缩至 0.5×"
+                onClick={() =>
+                  execute(() => {
+                    commitDiscreteKeyScale(
+                      snapshot,
+                      projectInstanceId,
+                      shot.id,
+                      activeEditableKeys,
+                      selectionBounds.minTimeMs,
+                      0.5,
+                    );
+                  })
+                }
+              >
+                0.5×
+              </button>
+              <button
+                type="button"
+                className="timeline-selection-btn"
+                data-testid="timeline-selection-scale-double"
+                disabled={disabled}
+                title="以最早选中键为锚点将选段拉长至 2×"
+                onClick={() =>
+                  execute(() => {
+                    commitDiscreteKeyScale(
+                      snapshot,
+                      projectInstanceId,
+                      shot.id,
+                      activeEditableKeys,
+                      selectionBounds.minTimeMs,
+                      2,
+                    );
+                  })
+                }
+              >
+                2×
+              </button>
+            </>
+          ) : null}
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            data-testid="timeline-selection-delete"
+            disabled={disabled || activeEditableKeys.length === 0}
+            title="删除选中关键帧"
+            onClick={() =>
+              execute(() => {
+                commitDiscreteKeyDelete(snapshot, projectInstanceId, shot.id, activeEditableKeys);
+              })
+            }
+          >
+            <Trash2 size={12} aria-hidden="true" />
+            <span>删除</span>
+          </button>
+          {openGraph ? (
+            <button
+              type="button"
+              className="timeline-selection-btn"
+              onClick={openGraph}
+            >
+              <Spline size={12} aria-hidden="true" />
+              <span>曲线</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            onClick={() => selectionStore.clearTimeSelection()}
+          >
+            取消选择
+          </button>
+        </div>
+      ) : null}
+
+      {conflictPrompt ? (
+        <div className="timeline-conflict-bar" data-testid="timeline-conflict-bar" role="alert">
+          <span>{conflictPrompt.message}</span>
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            data-testid="timeline-conflict-replace"
+            onClick={() =>
+              execute(() => {
+                commitDiscreteKeyMove(
+                  conflictPrompt.snapshot,
+                  conflictPrompt.instanceId,
+                  shot.id,
+                  conflictPrompt.keys,
+                  conflictPrompt.deltaFrames,
+                  'replace',
+                );
+              })
+            }
+          >
+            替换冲突键
+          </button>
+          <button
+            type="button"
+            className="timeline-selection-btn"
+            onClick={() => {
+              setConflictPrompt(null);
+              setError('');
+            }}
+          >
+            取消
+          </button>
+        </div>
+      ) : null}
+
       {objects.length === 0 ? (
         <div className="timeline-layer-filter-empty" data-testid="timeline-layer-filter-empty">
           当前筛选下没有匹配的轨道
         </div>
       ) : null}
+
       {objects.map((model) => {
         const {
           layer,
@@ -395,8 +946,11 @@ export function TimelineLayerTracks({
                 style={{ width: trackWidth }}
               >
                 {keys.map((time) => {
-                  const keySelected =
-                    selected && selectedRootKeyTimes.includes(time);
+                  const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time);
+                  const summaryState = resolveSummaryKeySelectionState(leafRefs, selectedTimeIds);
+                  const rootSelected = selected && selectedRootKeyTimes.includes(time);
+                  const isFull = summaryState === 'full' || (leafRefs.length === 0 && rootSelected);
+                  const isPartial = summaryState === 'partial';
                   return (
                     <button
                       type="button"
@@ -405,7 +959,8 @@ export function TimelineLayerTracks({
                       data-testid="timeline-summary-key"
                       data-layer-id={layer.id}
                       data-time-ms={time}
-                      data-selected={keySelected}
+                      data-selected={isFull ? 'true' : 'false'}
+                      data-partial={isPartial ? 'true' : 'false'}
                       data-current={currentTimeMs === time}
                       style={{ left: timeToPx(time, pixelsPerMs) }}
                       disabled={disabled}
@@ -415,18 +970,12 @@ export function TimelineLayerTracks({
                         formatTimelineReadout(time, timeDisplayMode)
                       }
                       title={formatTimelineReadout(time, timeDisplayMode)}
-                      onPointerDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (!isCurrent() || disabled) return;
-                        timelineUiStore.setFocusedTrackLayerId(layer.id);
-                        pick();
-                        if (isUnambiguousRootKey(layer, shot, time)) {
-                          selectionStore.selectRootKeys([time]);
-                        } else {
-                          selectionStore.selectRootKeys([]);
-                        }
-                      }}
+                      onPointerDown={(event) => startKeyDrag(event, time, leafRefs)}
+                      onPointerMove={moveKeyDrag}
+                      onPointerUp={endKeyDrag}
+                      onPointerCancel={endKeyDrag}
+                      onLostPointerCapture={endKeyDrag}
+                      onClick={(event) => handleSummaryKeyClick(event, layer, leafRefs, time)}
                       onDoubleClick={(event) => {
                         event.stopPropagation();
                         if (!isCurrent() || disabled) return;
@@ -501,97 +1050,291 @@ export function TimelineLayerTracks({
                           data-group-id={group.groupId}
                           style={{ width: trackWidth }}
                         >
-                          {group.summaryTimesMs.map((time) => (
-                            <button
-                              type="button"
-                              key={time}
-                              className="timeline-layer-key timeline-group-summary-key"
-                              data-time-ms={time}
-                              data-current={currentTimeMs === time}
-                              style={{ left: timeToPx(time, pixelsPerMs) }}
-                              disabled={disabled}
-                              aria-label={`${layer.name} ${group.label} ${formatTimelineReadout(time, timeDisplayMode)}`}
-                              title={formatTimelineReadout(time, timeDisplayMode)}
-                              onPointerDown={(event) => event.stopPropagation()}
-                              onClick={(event) => {
-                                event.stopPropagation();
-                                if (!isCurrent() || disabled) return;
-                                timelineUiStore.setFocusedTrackLayerId(layer.id);
-                                pick();
-                                if (isUnambiguousRootKey(layer, shot, time)) {
-                                  selectionStore.selectRootKeys([time]);
+                          {group.summaryTimesMs.map((time) => {
+                            const leafRefs = expandGroupSummaryKeyToLeafRefs(group, time);
+                            const summaryState = resolveSummaryKeySelectionState(
+                              leafRefs,
+                              selectedTimeIds,
+                            );
+                            return (
+                              <button
+                                type="button"
+                                key={time}
+                                className="timeline-layer-key timeline-group-summary-key"
+                                data-testid="timeline-group-summary-key"
+                                data-group-id={group.groupId}
+                                data-time-ms={time}
+                                data-selected={summaryState === 'full' ? 'true' : 'false'}
+                                data-partial={summaryState === 'partial' ? 'true' : 'false'}
+                                data-current={currentTimeMs === time}
+                                style={{ left: timeToPx(time, pixelsPerMs) }}
+                                disabled={disabled}
+                                aria-label={`${layer.name} ${group.label} ${formatTimelineReadout(time, timeDisplayMode)}`}
+                                title={formatTimelineReadout(time, timeDisplayMode)}
+                                onPointerDown={(event) => startKeyDrag(event, time, leafRefs)}
+                                onPointerMove={moveKeyDrag}
+                                onPointerUp={endKeyDrag}
+                                onPointerCancel={endKeyDrag}
+                                onLostPointerCapture={endKeyDrag}
+                                onClick={(event) =>
+                                  handleSummaryKeyClick(event, layer, leafRefs, time)
                                 }
-                              }}
-                              onDoubleClick={(event) => {
-                                event.stopPropagation();
-                                if (!isCurrent() || disabled) return;
-                                timelineUiStore.seek(time, shot.durationMs);
-                              }}
-                            >
-                              <i />
-                            </button>
-                          ))}
+                                onDoubleClick={(event) => {
+                                  event.stopPropagation();
+                                  if (!isCurrent() || disabled) return;
+                                  timelineUiStore.seek(time, shot.durationMs);
+                                }}
+                              >
+                                <i />
+                              </button>
+                            );
+                          })}
                         </div>
                       </div>
 
                       {groupOpen
                         ? group.propertyRows.map((row) => (
-                            <div
-                              key={row.rowId}
-                              className="timeline-lane timeline-detail-lane timeline-property-row"
-                              data-testid="timeline-property-row"
-                              data-row-id={row.rowId}
-                              data-layer-id={layer.id}
-                              data-property={row.property}
-                            >
-                              <div
-                                className="timeline-lane-label timeline-leaf-label"
-                                onPointerDown={(event) => event.stopPropagation()}
-                              >
-                                <span className="timeline-leaf-label-text" title={row.label}>
-                                  {row.label}
-                                </span>
-                                <span className="timeline-leaf-unit">{row.unit}</span>
-                              </div>
-                              <div
-                                className="timeline-lane-content"
-                                data-track-content="property-row"
-                                data-row-id={row.rowId}
-                                style={{ width: trackWidth }}
-                              >
-                                {row.keys.map((keyEntry) => (
-                                  <button
-                                    type="button"
-                                    key={keyEntry.timeMs}
-                                    className="timeline-layer-key timeline-property-key"
-                                    data-testid="timeline-property-key"
-                                    data-layer-id={layer.id}
-                                    data-property={row.property}
-                                    data-time-ms={keyEntry.timeMs}
-                                    data-interpolation={keyEntry.interpolationToNext}
-                                    data-current={currentTimeMs === keyEntry.timeMs}
-                                    style={{ left: timeToPx(keyEntry.timeMs, pixelsPerMs) }}
-                                    disabled={disabled}
-                                    aria-label={`${layer.name} ${row.label} ${formatTimelineReadout(keyEntry.timeMs, timeDisplayMode)}`}
-                                    title={`${row.label} · ${formatTimelineReadout(keyEntry.timeMs, timeDisplayMode)} · ${Number(keyEntry.value.toFixed(2))}${row.unit}`}
+                            <ContextMenu.Root key={row.rowId}>
+                              <ContextMenu.Trigger asChild>
+                                <div
+                                  className="timeline-lane timeline-detail-lane timeline-property-row"
+                                  data-testid="timeline-property-row"
+                                  data-row-id={row.rowId}
+                                  data-layer-id={layer.id}
+                                  data-property={row.property}
+                                >
+                                  <div
+                                    className="timeline-lane-label timeline-leaf-label"
                                     onPointerDown={(event) => event.stopPropagation()}
-                                    onClick={(event) => {
-                                      event.stopPropagation();
-                                      if (!isCurrent() || disabled) return;
-                                      timelineUiStore.setFocusedTrackLayerId(layer.id);
-                                      pick();
-                                    }}
-                                    onDoubleClick={(event) => {
-                                      event.stopPropagation();
-                                      if (!isCurrent() || disabled) return;
-                                      timelineUiStore.seek(keyEntry.timeMs, shot.durationMs);
-                                    }}
                                   >
-                                    <i />
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
+                                    <span className="timeline-leaf-label-text" title={row.label}>
+                                      {row.label}
+                                    </span>
+                                    <span className="timeline-leaf-unit">{row.unit}</span>
+                                  </div>
+                                  <div
+                                    className="timeline-lane-content"
+                                    data-track-content="property-row"
+                                    data-row-id={row.rowId}
+                                    style={{ width: trackWidth }}
+                                  >
+                                    {row.keys.map((keyEntry) => {
+                                      const keyRef: Extract<
+                                        TimelineTimeSelectionRef,
+                                        { kind: 'property-key' }
+                                      > = {
+                                        kind: 'property-key',
+                                        layerId: row.layerId,
+                                        target: row.target,
+                                        property: row.property,
+                                        timeMs: keyEntry.timeMs,
+                                      };
+                                      const keyId = timelineTimeSelectionKey(keyRef);
+                                      const isKeySelected = selectedTimeIds.has(keyId);
+                                      const isDraggingKey =
+                                        dragPreview &&
+                                        dragPreview.keys.some(
+                                          (k) => discretePropertyKeyId(k) === discretePropertyKeyId(keyRef),
+                                        );
+                                      const previewTimeMs =
+                                        isDraggingKey && dragPreview.deltaFrames !== 0
+                                          ? frameTimeMs(
+                                              Math.max(
+                                                0,
+                                                frameIndexForTimeMs(keyEntry.timeMs) +
+                                                  dragPreview.deltaFrames,
+                                              ),
+                                            )
+                                          : null;
+
+                                      return (
+                                        <span key={keyEntry.timeMs} className="timeline-key-slot">
+                                          <button
+                                            type="button"
+                                            className="timeline-layer-key timeline-property-key"
+                                            data-testid="timeline-property-key"
+                                            data-key-id={keyId}
+                                            data-layer-id={layer.id}
+                                            data-property={row.property}
+                                            data-time-ms={keyEntry.timeMs}
+                                            data-interpolation={keyEntry.interpolationToNext}
+                                            data-selected={isKeySelected ? 'true' : 'false'}
+                                            data-current={currentTimeMs === keyEntry.timeMs}
+                                            style={{ left: timeToPx(keyEntry.timeMs, pixelsPerMs) }}
+                                            disabled={disabled}
+                                            aria-label={`${layer.name} ${row.label} ${formatTimelineReadout(keyEntry.timeMs, timeDisplayMode)}`}
+                                            title={`${row.label} · ${formatTimelineReadout(keyEntry.timeMs, timeDisplayMode)} · ${Number(keyEntry.value.toFixed(2))}${row.unit}`}
+                                            onPointerDown={(event) =>
+                                              startKeyDrag(event, keyEntry.timeMs, [keyRef])
+                                            }
+                                            onPointerMove={moveKeyDrag}
+                                            onPointerUp={endKeyDrag}
+                                            onPointerCancel={endKeyDrag}
+                                            onLostPointerCapture={endKeyDrag}
+                                            onClick={(event) =>
+                                              handlePropertyKeyClick(event, layer, row, keyEntry.timeMs)
+                                            }
+                                            onContextMenu={() => {
+                                              if (!isKeySelected) {
+                                                selectionStore.selectTimeItems([keyRef], {
+                                                  anchorId: keyId,
+                                                });
+                                              }
+                                            }}
+                                            onDoubleClick={(event) => {
+                                              event.stopPropagation();
+                                              if (!isCurrent() || disabled) return;
+                                              timelineUiStore.seek(keyEntry.timeMs, shot.durationMs);
+                                            }}
+                                          >
+                                            <i />
+                                          </button>
+                                          {previewTimeMs !== null ? (
+                                            <span
+                                              aria-hidden="true"
+                                              className="timeline-key-drag-ghost"
+                                              data-valid={dragPreview?.valid ? 'true' : 'false'}
+                                              style={{ left: timeToPx(previewTimeMs, pixelsPerMs) }}
+                                            >
+                                              <i />
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              </ContextMenu.Trigger>
+                              <ContextMenu.Portal>
+                                <ContextMenu.Content className="workbench-menu">
+                                  <ContextMenu.Item
+                                    disabled={disabled || layer.locked}
+                                    onSelect={() =>
+                                      execute(() => {
+                                        const insertTime = resolveTimelineFrameTime(
+                                          currentTimeMs,
+                                          shot.durationMs,
+                                        );
+                                        commitInsertPropertyKeyAtTime(
+                                          snapshot,
+                                          projectInstanceId,
+                                          shot.id,
+                                          row.layerId,
+                                          row.target,
+                                          row.property,
+                                          insertTime,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    <Plus size={13} aria-hidden="true" />
+                                    在播放头插入关键帧
+                                  </ContextMenu.Item>
+                                  <ContextMenu.Separator />
+                                  <ContextMenu.Item
+                                    disabled={disabled || activeEditableKeys.length === 0}
+                                    onSelect={() =>
+                                      execute(() => {
+                                        copySelectedDiscreteKeys(
+                                          snapshot.project,
+                                          shot.id,
+                                          activeEditableKeys,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    复制关键帧
+                                  </ContextMenu.Item>
+                                  <ContextMenu.Item
+                                    disabled={disabled || !clipboardAvailable || layer.locked}
+                                    onSelect={() =>
+                                      execute(() => {
+                                        const targetTime = resolveTimelineFrameTime(
+                                          currentTimeMs,
+                                          shot.durationMs,
+                                        );
+                                        commitPasteDiscreteKeys(
+                                          snapshot,
+                                          projectInstanceId,
+                                          shot.id,
+                                          targetTime,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    粘贴到播放头
+                                  </ContextMenu.Item>
+                                  <ContextMenu.Item
+                                    disabled={disabled || activeEditableKeys.length === 0}
+                                    onSelect={() =>
+                                      execute(() => {
+                                        commitDuplicateDiscreteKeys(
+                                          snapshot,
+                                          projectInstanceId,
+                                          shot.id,
+                                          activeEditableKeys,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    创建副本
+                                  </ContextMenu.Item>
+                                  <ContextMenu.Separator />
+                                  {INTERPOLATION_ITEMS.map(([interp, label]) => (
+                                    <ContextMenu.Item
+                                      key={interp}
+                                      disabled={disabled || activeEditableKeys.length === 0}
+                                      onSelect={() =>
+                                        execute(() => {
+                                          commitDiscreteKeyEasing(
+                                            snapshot,
+                                            projectInstanceId,
+                                            shot.id,
+                                            activeEditableKeys,
+                                            interp,
+                                          );
+                                        })
+                                      }
+                                    >
+                                      插值：{label}
+                                    </ContextMenu.Item>
+                                  ))}
+                                  <ContextMenu.Separator />
+                                  {openGraph ? (
+                                    <ContextMenu.Item onSelect={openGraph}>
+                                      在曲线图中编辑
+                                    </ContextMenu.Item>
+                                  ) : null}
+                                  {openCurve ? (
+                                    <ContextMenu.Item
+                                      onSelect={() => {
+                                        pick();
+                                        openCurve();
+                                      }}
+                                    >
+                                      打开缓动面板
+                                    </ContextMenu.Item>
+                                  ) : null}
+                                  <ContextMenu.Separator />
+                                  <ContextMenu.Item
+                                    data-danger="true"
+                                    disabled={disabled || activeEditableKeys.length === 0}
+                                    onSelect={() =>
+                                      execute(() => {
+                                        commitDiscreteKeyDelete(
+                                          snapshot,
+                                          projectInstanceId,
+                                          shot.id,
+                                          activeEditableKeys,
+                                        );
+                                      })
+                                    }
+                                  >
+                                    删除选中关键帧
+                                  </ContextMenu.Item>
+                                </ContextMenu.Content>
+                              </ContextMenu.Portal>
+                            </ContextMenu.Root>
                           ))
                         : null}
                     </div>
@@ -718,7 +1461,12 @@ export function TimelineLayerTracks({
           </div>
         );
       })}
-      {error ? (
+      {dragPreview && !dragPreview.valid && dragPreview.message ? (
+        <span role="alert" className="timeline-layer-error">
+          {dragPreview.message}
+        </span>
+      ) : null}
+      {error && !conflictPrompt ? (
         <span role="alert" className="timeline-layer-error">
           {error}
         </span>

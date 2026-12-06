@@ -3,13 +3,137 @@ import {
   EditorProjectStore,
   editorProjectStore,
 } from './EditorProjectStore';
-import { layerCompositeKeyTimes, resolveCharacterBoneTree, type FlaShapeVertexTarget, type Shot } from '../../domain';
+import {
+  animationTargetIdentity,
+  discretePropertyKeyId,
+  layerCompositeKeyTimes,
+  resolveCharacterBoneTree,
+  sameAnimationTarget,
+  type AnimationProperty,
+  type AnimationTargetRef,
+  type DiscretePropertyKeyRef,
+  type FlaShapeVertexTarget,
+  type Shot,
+} from '../../domain';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
 import type { FlaGraphicEditScopeState } from '../features/canvas/flaGraphicEditScope';
 import {
   shotStore,
   type ShotStore,
 } from './shotStore';
+
+export type TimelineTimeSelectionRef =
+  | {
+      readonly kind: 'property-key';
+      readonly layerId: string;
+      readonly target: AnimationTargetRef;
+      readonly property: AnimationProperty;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'opacity-endpoint';
+      readonly layerId: string;
+      readonly eventId: string;
+      readonly endpoint: 'start' | 'end';
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'parent-key';
+      readonly layerId: string;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'depth-key';
+      readonly layerId: string;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'camera-key';
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'character-source-key';
+      readonly layerId: string;
+      readonly eventId: string;
+      readonly copyId?: string;
+      readonly target: AnimationTargetRef;
+      readonly sourceFrame: number;
+      readonly cycle: number;
+      readonly projectedTimeMs: number;
+    }
+  | {
+      readonly kind: 'clip';
+      readonly clipKind: 'character-action' | 'dialogue' | 'dialogue-audio' | 'bgm' | 'sfx';
+      readonly clipId: string;
+      readonly layerId?: string;
+    };
+
+export function timelineTimeSelectionKey(ref: TimelineTimeSelectionRef): string {
+  switch (ref.kind) {
+    case 'property-key':
+      return `prop:${discretePropertyKeyId(ref)}`;
+    case 'opacity-endpoint':
+      return `opacity:${ref.layerId}:${ref.eventId}:${ref.endpoint}:${ref.timeMs}`;
+    case 'parent-key':
+      return `parent:${ref.layerId}:${ref.timeMs}`;
+    case 'depth-key':
+      return `depth:${ref.layerId}:${ref.timeMs}`;
+    case 'camera-key':
+      return `camera:${ref.timeMs}`;
+    case 'character-source-key':
+      return `src:${ref.layerId}:${ref.eventId}:${ref.copyId ?? ''}:${animationTargetIdentity(ref.target)}:${ref.sourceFrame}:${ref.cycle}`;
+    case 'clip':
+      return `clip:${ref.clipKind}:${ref.clipId}`;
+  }
+}
+
+function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
+  switch (ref.kind) {
+    case 'property-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      const track = layer?.shotMotion?.tracks.find(
+        (t) => t.property === ref.property && sameAnimationTarget(t.target, ref.target),
+      );
+      return Boolean(track?.keys.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'opacity-endpoint': {
+      const event = shot.timelineEvents.find(
+        (e) => e.id === ref.eventId && e.layerId === ref.layerId && e.type === 'opacity',
+      );
+      if (!event || event.type !== 'opacity') return false;
+      return ref.endpoint === 'start' ? event.startMs === ref.timeMs : event.endMs === ref.timeMs;
+    }
+    case 'parent-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      return Boolean(layer?.parentKeys?.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'depth-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      return Boolean(layer?.depthKeys?.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'camera-key':
+      return Boolean(shot.camera?.keys?.some((k) => k.timeMs === ref.timeMs));
+    case 'character-source-key': {
+      return shot.timelineEvents.some(
+        (e) => e.id === ref.eventId && e.type === 'character-action' && e.layerId === ref.layerId,
+      );
+    }
+    case 'clip': {
+      if (ref.clipKind === 'character-action') {
+        return shot.timelineEvents.some(
+          (e) => e.type === 'character-action' && e.id === ref.clipId,
+        );
+      }
+      if (ref.clipKind === 'dialogue') {
+        return shot.dialogues.some((d) => d.id === ref.clipId);
+      }
+      if (ref.clipKind === 'dialogue-audio') {
+        return shot.audioClips.some((c) => c.id === ref.clipId && c.role === 'dialogue');
+      }
+      return shot.audioClips.some((c) => c.id === ref.clipId && c.role === ref.clipKind);
+    }
+  }
+}
 
 type Listener = () => void;
 
@@ -109,6 +233,10 @@ export class LayerSelectionStore {
   private selectedLayerIds: readonly string[] = [];
   private selectionAnchorLayerId: string | null = null;
   private selectedContext: SelectionContext | null = null;
+  /** Formal discriminated timeline time-object selection (keys, endpoints, source keys, clips). */
+  private selectedTimeItems: readonly TimelineTimeSelectionRef[] = [];
+  private timeSelectionContext: SelectionContext | null = null;
+  private timeSelectionAnchorId: string | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeEditor: () => void;
   private readonly unsubscribeShot: () => void;
@@ -292,6 +420,101 @@ export class LayerSelectionStore {
     this.clear();
   };
 
+  readonly getSelectedTimeItems = (): readonly TimelineTimeSelectionRef[] => this.selectedTimeItems;
+
+  readonly getTimeSelectionAnchorId = (): string | null => this.timeSelectionAnchorId;
+
+  readonly getSelectedPropertyKeys = (): readonly DiscretePropertyKeyRef[] =>
+    this.selectedTimeItems.filter(
+      (item): item is Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> =>
+        item.kind === 'property-key',
+    );
+
+  readonly getSelectedClips = (): readonly Extract<TimelineTimeSelectionRef, { kind: 'clip' }>[] =>
+    this.selectedTimeItems.filter(
+      (item): item is Extract<TimelineTimeSelectionRef, { kind: 'clip' }> =>
+        item.kind === 'clip',
+    );
+
+  readonly isTimeItemSelected = (item: TimelineTimeSelectionRef): boolean => {
+    const id = timelineTimeSelectionKey(item);
+    return this.selectedTimeItems.some((candidate) => timelineTimeSelectionKey(candidate) === id);
+  };
+
+  readonly selectTimeItems = (
+    items: readonly TimelineTimeSelectionRef[],
+    options: { readonly anchorId?: string | null } = {},
+  ): void => {
+    const context = this.currentContext();
+    if (!context) {
+      this.clearTimeSelection();
+      return;
+    }
+    const seen = new Set<string>();
+    const valid: TimelineTimeSelectionRef[] = [];
+    for (const item of items) {
+      if (!isTimelineTimeItemValidInShot(context.shot, item)) continue;
+      const id = timelineTimeSelectionKey(item);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      valid.push(item);
+    }
+    const nextAnchor =
+      options.anchorId !== undefined
+        ? options.anchorId && seen.has(options.anchorId)
+          ? options.anchorId
+          : null
+        : valid.length > 0
+          ? timelineTimeSelectionKey(valid[valid.length - 1]!)
+          : null;
+    const unchanged =
+      valid.length === this.selectedTimeItems.length &&
+      valid.every(
+        (item, idx) =>
+          timelineTimeSelectionKey(item) === timelineTimeSelectionKey(this.selectedTimeItems[idx]!),
+      ) &&
+      nextAnchor === this.timeSelectionAnchorId;
+    if (unchanged) return;
+    this.selectedTimeItems = valid;
+    this.timeSelectionContext = valid.length > 0 ? context : null;
+    this.timeSelectionAnchorId = nextAnchor;
+    for (const listener of this.listeners) listener();
+  };
+
+  readonly toggleTimeItem = (item: TimelineTimeSelectionRef): void => {
+    const id = timelineTimeSelectionKey(item);
+    const exists = this.selectedTimeItems.some(
+      (candidate) => timelineTimeSelectionKey(candidate) === id,
+    );
+    if (exists) {
+      const next = this.selectedTimeItems.filter(
+        (candidate) => timelineTimeSelectionKey(candidate) !== id,
+      );
+      this.selectTimeItems(next, {
+        anchorId: this.timeSelectionAnchorId === id ? null : this.timeSelectionAnchorId,
+      });
+    } else {
+      this.selectTimeItems([...this.selectedTimeItems, item], { anchorId: id });
+    }
+  };
+
+  readonly addTimeItems = (items: readonly TimelineTimeSelectionRef[]): void => {
+    if (items.length === 0) return;
+    this.selectTimeItems([...this.selectedTimeItems, ...items], {
+      anchorId:
+        this.timeSelectionAnchorId ??
+        timelineTimeSelectionKey(items[items.length - 1]!),
+    });
+  };
+
+  readonly clearTimeSelection = (): void => {
+    if (this.selectedTimeItems.length === 0 && this.timeSelectionAnchorId === null) return;
+    this.selectedTimeItems = [];
+    this.timeSelectionContext = null;
+    this.timeSelectionAnchorId = null;
+    for (const listener of this.listeners) listener();
+  };
+
   readonly getStructuredEditScope = (): FlaGraphicEditScopeState | null => this.structuredEditScope;
   readonly getSelectedStructuredNodePath = (): readonly string[] | null => this.selectedStructuredNodePath;
   readonly getSelectedStructuredRegionRef = (): string | null => this.selectedStructuredRegionRef;
@@ -463,6 +686,28 @@ export class LayerSelectionStore {
 
   private reconcileSelection(): void {
     const context = this.currentContext();
+    if (this.selectedTimeItems.length > 0) {
+      if (
+        !context ||
+        context.projectInstanceId !== this.timeSelectionContext?.projectInstanceId ||
+        context.shotId !== this.timeSelectionContext?.shotId
+      ) {
+        this.clearTimeSelection();
+      } else {
+        const remaining = this.selectedTimeItems.filter((item) =>
+          isTimelineTimeItemValidInShot(context.shot, item),
+        );
+        if (remaining.length !== this.selectedTimeItems.length) {
+          const remainingIds = new Set(remaining.map(timelineTimeSelectionKey));
+          this.selectedTimeItems = remaining;
+          if (this.timeSelectionAnchorId && !remainingIds.has(this.timeSelectionAnchorId)) {
+            this.timeSelectionAnchorId = null;
+          }
+          if (remaining.length === 0) this.timeSelectionContext = null;
+          for (const listener of this.listeners) listener();
+        }
+      }
+    }
     if (this.selectedLayerIds.length === 0 && !this.selectedLayerId && !this.selectionAnchorLayerId) {
       return;
     }

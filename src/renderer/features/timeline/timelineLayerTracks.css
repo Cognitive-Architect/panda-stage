@@ -236,3 +236,91 @@
   padding: 2px 8px;
   font-size: 11px;
 }
+
+.timeline-key-slot {
+  display: contents;
+}
+
+.timeline-key-drag-ghost {
+  position: absolute;
+  z-index: 6;
+  inset-block: 0;
+  width: 14px;
+  display: grid;
+  place-items: center;
+  transform: translateX(-50%);
+  pointer-events: none;
+  color: var(--ui-color-selected-border);
+  opacity: 0.72;
+}
+
+.timeline-key-drag-ghost[data-valid='false'] {
+  color: var(--ui-color-error-border, #ff9b8f);
+}
+
+.timeline-key-drag-ghost > i {
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  border: 1px dashed currentColor;
+  background: rgb(84 205 243 / 22%);
+}
+
+.timeline-selection-bar,
+.timeline-conflict-bar {
+  position: sticky;
+  left: 0;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-work);
+  font-size: 11px;
+  color: var(--ui-color-text-primary);
+  flex-wrap: wrap;
+}
+
+.timeline-conflict-bar {
+  background: rgb(124 46 37 / 32%);
+  border-bottom-color: var(--ui-color-error-border, #ff9b8f);
+  color: var(--ui-color-error-text, #ffd4d0);
+}
+
+.timeline-selection-count {
+  color: var(--ui-color-selected-border);
+  font-weight: 600;
+}
+
+.timeline-selection-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-panel);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.timeline-selection-btn:hover:not(:disabled) {
+  background: var(--ui-color-action-hover);
+  border-color: var(--ui-color-selected-border);
+}
+
+.timeline-selection-btn[aria-pressed='true'] {
+  background: var(--ui-color-selected-surface);
+  border-color: var(--ui-color-selected-border);
+}
+
+.timeline-marquee-box {
+  position: absolute;
+  z-index: 11;
+  pointer-events: none;
+  border: 1px solid var(--ui-color-selected-border);
+  background: rgb(84 205 243 / 16%);
+}
