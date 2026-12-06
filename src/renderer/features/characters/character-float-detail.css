@@ -591,6 +591,28 @@ div.character-compact-row-main {
   color: var(--ui-color-text-primary);
 }
 
+.character-mouth-pose-list {
+  display: grid;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.character-mouth-pose-list .character-compact-row-main {
+  grid-template-columns: 32px minmax(0, 1fr);
+}
+
+.character-mouth-pose-list .character-compact-row-thumb {
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+}
+
+.character-mouth-pose-list .character-compact-row-thumb :is(img, canvas) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 /* A & B: Unified asset picker rows in left float operations */
 .character-float-operations .image-asset-picker {
   gap: 6px;

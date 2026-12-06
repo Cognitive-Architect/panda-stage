@@ -139,6 +139,7 @@ interface CharacterAssemblyWorkbenchProps {
     editable: boolean;
     previewFace?: string;
     onSelectFace(face: string): void;
+    mouthPosePreviewId?: string;
     leftOpen: boolean;
     propertiesOpen: boolean;
     controlsOpen: boolean;
@@ -1029,6 +1030,7 @@ function AdaptivePartsAssemblyWorkbench({
   const [expressionAddOpen, setExpressionAddOpen] = useState(false);
   const [previewExpressionId, setPreviewExpressionId] = useState<string | null | undefined>(undefined);
   const [previewMouthOpen, setPreviewMouthOpen] = useState(false);
+  const [mouthPosePreviewId, setMouthPosePreviewId] = useState<string>();
   const [headMotionPreviewPlaying, setHeadMotionPreviewPlaying] = useState(false);
   const [headMotionPreviewOffset, setHeadMotionPreviewOffset] = useState({ translateX: 0, translateY: 0 });
   const [expressionSwapRequest, setExpressionSwapRequest] = useState<ExpressionResourceSwapRequest | null>(null);
@@ -1163,8 +1165,9 @@ function AdaptivePartsAssemblyWorkbench({
         session,
         effectivePreviewExpressionId,
         effectivePreviewMouthOpen,
+        leftTab === 'mouth' ? mouthPosePreviewId : undefined,
       ),
-    [effectivePreviewExpressionId, effectivePreviewMouthOpen, project, session],
+    [effectivePreviewExpressionId, effectivePreviewMouthOpen, leftTab, mouthPosePreviewId, project, session],
   );
   const imageAssets = useMemo(() => {
     const ids = new Set<string>();
@@ -2482,6 +2485,7 @@ function AdaptivePartsAssemblyWorkbench({
             onClick={() => {
               setLeftTab('parts');
               setPreviewMouthOpen(false);
+              setMouthPosePreviewId(undefined);
             }}
             type="button"
           >
@@ -2493,6 +2497,7 @@ function AdaptivePartsAssemblyWorkbench({
             onClick={() => {
               setLeftTab('expressions');
               setPreviewMouthOpen(false);
+              setMouthPosePreviewId(undefined);
             }}
             type="button"
           >
@@ -2511,6 +2516,7 @@ function AdaptivePartsAssemblyWorkbench({
             onClick={() => {
               setLeftTab('actions');
               setPreviewMouthOpen(false);
+              setMouthPosePreviewId(undefined);
             }}
             type="button"
           >
@@ -2823,7 +2829,12 @@ function AdaptivePartsAssemblyWorkbench({
             ) : null}
           </div>
           <div className="adaptive-parts-expression-tab character-float-section-stack" hidden={leftTab !== 'mouth'}>
-            {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} disabled={hasPendingChanges} /> : null}
+            {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} disabled={hasPendingChanges}
+              previewPoseId={mouthPosePreviewId}
+              onPreviewPose={(id) => {
+                setPreviewMouthOpen(false);
+                setMouthPosePreviewId(id ?? undefined);
+              }} /> : null}
             {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
                   const openAdaptiveMouthSwap = (trigger: HTMLElement | null): void => {
                     setExpressionSwapRequest({
@@ -2879,6 +2890,7 @@ function AdaptivePartsAssemblyWorkbench({
                                 data-testid="adaptive-mouth-preview-button"
                                 onClick={() => {
                                   setPreviewExpressionId(undefined);
+                                  setMouthPosePreviewId(undefined);
                                   setPreviewMouthOpen((current) => !current);
                                 }}
                                 title="预览张嘴图"
@@ -3849,12 +3861,11 @@ function CompositeCharacterAssemblyWorkbench({
     ? Boolean(session.draft.mouthOpenAssetId)
     : Boolean(session.draft.mouthOpenAssetId || session.draft.mouthOpenVisualSource);
   const faceSelection: AssemblyFaceSelection =
-    selectedFace === '$mouth' && hasMouth
-      ? { kind: 'mouth' }
-      : {
-          kind: 'expression',
-        expressionId: activeExpression?.id ?? defaultExpressionId,
-      };
+    floatingComposite?.mouthPosePreviewId
+      ? { kind: 'pose', poseId: floatingComposite.mouthPosePreviewId }
+      : selectedFace === '$mouth' && hasMouth
+        ? { kind: 'mouth' }
+        : { kind: 'expression', expressionId: activeExpression?.id ?? defaultExpressionId };
   const previewFaceAssetId =
     faceSelection.kind === 'mouth'
       ? session.draft.mouthOpenAssetId ?? ''

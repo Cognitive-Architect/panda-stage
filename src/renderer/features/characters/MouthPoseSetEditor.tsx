@@ -5,15 +5,22 @@ import {
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { isFlaGraphicDefinition } from '../../../domain';
-import { GraphicFacePicker } from './GraphicFacePicker';
+import { GraphicFacePicker, GraphicFacePreview } from './GraphicFacePicker';
 import { ImageAssetPicker } from './ImageAssetPicker';
 import { useProjectImageThumbnails } from './CharacterIdentity';
+import { CharacterCompactObjectRow } from './CharacterCompactObjectRow';
+import { getThumbnailFallbackIconKind, ThumbnailStateIcon } from './ThumbnailStateIcon';
 
 export const MOUTH_POSE_LABELS: Record<MouthPoseCategory, string> = {
   rest: '静止', open: '张嘴', wide: '咧嘴', round: '圆嘴', closed: '闭嘴',
 };
 
-export function MouthPoseSetEditor({ characterId, disabled }: { characterId: string; disabled?: boolean }) {
+export function MouthPoseSetEditor({ characterId, disabled, onPreviewPose, previewPoseId }: {
+  characterId: string;
+  disabled?: boolean;
+  onPreviewPose?: (id: string | null) => void;
+  previewPoseId?: string | null;
+}) {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const character = snapshot?.project.characters.find((item) => item.id === characterId);
   const [selectedId, setSelectedId] = useState('');
@@ -28,9 +35,15 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
   const images = useMemo(() => projectAssets?.filter((asset) => asset.kind === 'image') ?? [], [projectAssets]);
   const pickerSource = pose?.source ?? (initialPick?.target === initialMouth ? initialPick?.source : undefined);
   const selectedAssetId = pickerSource?.kind === 'image' ? pickerSource.assetId : null;
-  const thumbnailAssets = useMemo(() => snapshot?.project.assets.filter((asset): asset is ImageAsset =>
-    expanded && asset.kind === 'image' && (asset.id === selectedAssetId || visibleImageIds.includes(asset.id))) ?? [],
-  [expanded, selectedAssetId, snapshot, visibleImageIds]);
+  const thumbnailAssets = useMemo(() => {
+    if (!expanded) return [];
+    const ids = new Set(visibleImageIds);
+    if (selectedAssetId) ids.add(selectedAssetId);
+    for (const item of set?.poses ?? []) {
+      if (item.source.kind === 'image') ids.add(item.source.assetId);
+    }
+    return images.filter((asset): asset is ImageAsset => ids.has(asset.id));
+  }, [expanded, images, selectedAssetId, set?.poses, visibleImageIds]);
   const { thumbnails, onThumbnailError } = useProjectImageThumbnails(snapshot?.projectRoot ?? null, thumbnailAssets, snapshot?.project ?? null);
   if (!snapshot || !character) return null;
 
@@ -70,6 +83,7 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
       const current = editorProjectStore.getSnapshot();
       if (!current || current.project !== snapshot!.project) return;
       const parsed = MouthPoseSetSchema.parse(next);
+      if (JSON.stringify(parsed) === JSON.stringify(set)) return;
       editorProjectStore.updateProject({
         ...current.project,
         characters: current.project.characters.map((item) =>
@@ -140,9 +154,21 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
     if (pose) changePose({ source });
     else setInitialPick({ target: initialMouth, source });
   }
+  const renderPoseThumbnail = (item: MouthPose) => {
+    if (item.source.kind === 'fla-graphic') {
+      return <GraphicFacePreview source={item.source} label={item.name} />;
+    }
+    const assetId = item.source.assetId;
+    const state = thumbnails[assetId];
+    return state?.status === 'ready'
+      ? <img alt="" decoding="async" onError={() => onThumbnailError(assetId)} src={state.dataUrl} />
+      : <ThumbnailStateIcon kind={getThumbnailFallbackIconKind(state, {
+        assetConfigured: true, assetResolved: images.some((asset) => asset.id === assetId),
+      })} />;
+  };
   const sourcePicker = expanded && (pose || needsExplicitSource) ? (
     <GraphicFacePicker source={pickerSource?.kind === 'fla-graphic' ? pickerSource : undefined}
-      key={pose?.id ?? mouthPart?.partId} disabled={disabled} includeInternalFrames
+      key={`source:${pose?.id ?? mouthPart?.partId}`} disabled={disabled} includeInternalFrames
       excludeAnimationId={needsExplicitSource ? scopedGraphic : undefined} onChange={chooseSource}
       testId="mouth-pose-source">
       <ImageAssetPicker label="姿态图片" assets={images} selectedAssetId={selectedAssetId} thumbnails={thumbnails}
@@ -151,7 +177,11 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
     </GraphicFacePicker>
   ) : null;
   return <details className="character-mouth-pose-settings" data-testid="mouth-pose-settings"
-    onToggle={(event) => setExpanded(event.currentTarget.open)}>
+    onToggle={(event) => {
+      const open = event.currentTarget.open;
+      setExpanded(open);
+      if (!open) onPreviewPose?.(null);
+    }}>
     <summary>可编辑口型</summary>
     <fieldset disabled={disabled}>
       {set ? <label>播放模式 <select value={set.driveMode} onChange={(event) =>
@@ -167,9 +197,16 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
         disabled={(needsMouthTarget && !mouthPart) || (needsExplicitSource && !validExplicitSource) ||
           (set?.poses.length ?? 0) >= 64}>添加姿态</button>
       {set && pose ? <>
-        <label>姿态 <select value={pose.id} onChange={(event) => setSelectedId(event.currentTarget.value)}>
-          {set.poses.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select></label>
+        {expanded ? <div aria-label="口型姿态" className="character-mouth-pose-list" role="group">
+          {set.poses.map((item) => <CharacterCompactObjectRow
+            key={item.id} title={item.name} disabled={disabled} selected={pose.id === item.id}
+            previewing={previewPoseId === item.id} thumbnail={renderPoseThumbnail(item)}
+            onSelect={() => {
+              setSelectedId(item.id);
+              onPreviewPose?.(item.id);
+            }} />)}
+        </div> : null}
+        {previewPoseId ? <button type="button" onClick={() => onPreviewPose?.(null)}>停止预览</button> : null}
         <input key={pose.id} aria-label="姿态名称" defaultValue={pose.name} maxLength={200}
           onBlur={(event) => { const name = event.currentTarget.value.trim(); if (name && name !== pose.name) changePose({ name }); }} />
         {targetPicker}
@@ -178,7 +215,7 @@ export function MouthPoseSetEditor({ characterId, disabled }: { characterId: str
           onClick={() => save({ ...set, poses: set.poses.filter((item) => item.id !== pose.id) })}>移除姿态</button>
         <button type="button" disabled={set.poses[0] === pose} onClick={() => reorder(-1)}>上移姿态</button>
         <button type="button" disabled={set.poses.at(-1) === pose} onClick={() => reorder(1)}>下移姿态</button>
-        <div aria-label="配音映射">
+        <div aria-label="口型映射">
           {MouthPoseCategorySchema.options.map((category) => <label key={category}>
             {MOUTH_POSE_LABELS[category]} <select aria-label={`${MOUTH_POSE_LABELS[category]}映射`} value={set.analyzerMapping[category]}
               onChange={(event) => {

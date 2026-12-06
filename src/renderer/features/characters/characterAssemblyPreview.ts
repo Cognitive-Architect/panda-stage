@@ -35,7 +35,8 @@ export type CharacterAssemblySnapshotUnion =
 
 export type AssemblyFaceSelection =
   | { kind: 'expression'; expressionId: string }
-  | { kind: 'mouth' };
+  | { kind: 'mouth' }
+  | { kind: 'pose'; poseId: string };
 
 export interface AssemblyHeadMotionTestToken {
   sessionId: number;
@@ -783,9 +784,12 @@ export function buildCharacterAssemblyPreviewVisual(
         )
       : undefined;
   const expression = selectedExpression ?? defaultExpression;
+  const mouthPose = selection.kind === 'pose'
+    ? character.mouthPoseSet?.poses.find((pose) => pose.id === selection.poseId)
+    : undefined;
   const mouthAssetId =
     selection.kind === 'mouth' ? character.mouthOpenAssetId : undefined;
-  const activeAssetId = mouthAssetId ?? expression.assetId;
+  const activeAssetId = mouthPose?.source.kind === 'image' ? mouthPose.source.assetId : mouthAssetId ?? expression.assetId;
   const requiredAssets = [character.bodyAssetId, ...(activeAssetId ? [activeAssetId] : [])];
   if (
     requiredAssets.some(
@@ -836,6 +840,7 @@ export function buildCharacterAssemblyPreviewVisual(
     currentExpressionId: expression.id,
     mouthOverrideAssetId: mouthAssetId ?? null,
     mouthOpen: selection.kind === 'mouth',
+    ...(mouthPose ? { mouthPose } : {}),
     anchor: layer.anchor,
     x: layer.x,
     y: layer.y,
@@ -878,6 +883,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
   session: AdaptivePartsAssemblySnapshot,
   previewExpressionId?: string | null,
   previewMouthOpen = false,
+  previewMouthPoseId?: string,
 ): LayerVisualParts | null {
   const existing = project.characters.find(
     (candidate): candidate is AdaptivePartsCharacter =>
@@ -922,6 +928,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
     previewExpressionId === undefined
       ? existing.defaultExpressionId
       : previewExpressionId;
+  const mouthPose = character.mouthPoseSet?.poses.find((pose) => pose.id === previewMouthPoseId);
   const previewProject: Project = {
     ...project,
     characters: [
@@ -955,6 +962,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
     currentExpressionId: activeExpressionId ?? null,
     mouthOverrideAssetId: previewMouthOpen ? (character.mouthOpenAssetId ?? null) : null,
     ...(previewMouthOpen && character.mouthOpenVisualSource ? { mouthOpen: true } : {}),
+    ...(mouthPose ? { mouthPose } : {}),
     anchor: layer.anchor,
     x: layer.x,
     y: layer.y,

@@ -448,6 +448,7 @@ export function CharacterEditor({
   const [floatProperties, setFloatProperties] = useState<'part' | 'character'>('part');
   const [previewExpressionId, setPreviewExpressionId] = useState<string>();
   const [previewMouth, setPreviewMouth] = useState(false);
+  const [mouthPosePreviewId, setMouthPosePreviewId] = useState<string>();
   const [precisionTarget, setPrecisionTarget] = useState<HTMLDivElement | null>(null);
   const storeSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -675,7 +676,10 @@ export function CharacterEditor({
     if (next === floatOperations) return;
     setFloatOperations(next);
     setSwapDialog(null);
-    if (next !== 'mouth') setPreviewMouth(false);
+    if (next !== 'mouth') {
+      setPreviewMouth(false);
+      setMouthPosePreviewId(undefined);
+    }
   };
   const selectAssemblyObject = (target: CharacterAssemblyEditTarget): void => {
     onSelectAssemblyEditTarget(target);
@@ -1378,8 +1382,15 @@ export function CharacterEditor({
   if (floatMode && floatTarget) {
     const shownExpression = character.expressions.find(expression => expression.id === previewExpressionId) ?? defaultExpression;
     const showMouth = previewMouth && Boolean(character.mouthOpenAssetId || character.mouthOpenVisualSource);
-    const shownSource = showMouth ? character.mouthOpenVisualSource : shownExpression?.visualSource;
-    const shownAssetId = showMouth ? character.mouthOpenAssetId : shownExpression?.assetId;
+    const mouthPoseSource = floatOperations === 'mouth' && character.mouthPoseSet?.poses.find(
+      (pose) => pose.id === mouthPosePreviewId,
+    )?.source;
+    const shownSource = mouthPoseSource
+      ? (mouthPoseSource.kind === 'fla-graphic' ? mouthPoseSource : undefined)
+      : showMouth ? character.mouthOpenVisualSource : shownExpression?.visualSource;
+    const shownAssetId = mouthPoseSource
+      ? (mouthPoseSource.kind === 'image' ? mouthPoseSource.assetId : undefined)
+      : showMouth ? character.mouthOpenAssetId : shownExpression?.assetId;
     const shownAsset = imageAssets.find(asset => asset.id === shownAssetId);
     const shownThumbnail = shownAssetId ? thumbnails[shownAssetId] : undefined;
     const leftId = floatId + '-operations';
@@ -1820,7 +1831,10 @@ export function CharacterEditor({
                   aria-label={previewMouth ? '停止预览张嘴' : '预览张嘴'}
                   aria-pressed={previewMouth}
                   className="character-compact-icon-button character-float-mouth-preview-button"
-                  onClick={() => setPreviewMouth(!previewMouth)}
+                  onClick={() => {
+                    setMouthPosePreviewId(undefined);
+                    setPreviewMouth(!previewMouth);
+                  }}
                   title={previewMouth ? '停止预览张嘴' : '预览张嘴'}
                   type="button"
                 >
@@ -1935,9 +1949,11 @@ export function CharacterEditor({
                 editable: floatOperations === 'parts',
                 previewFace: previewMouth ? '$mouth' : previewExpressionId,
                 onSelectFace: (face) => {
+                  setMouthPosePreviewId(undefined);
                   if (face !== '$mouth') setPreviewExpressionId(face);
                   setPreviewMouth(face === '$mouth');
                 },
+                mouthPosePreviewId: floatOperations === 'mouth' ? mouthPosePreviewId : undefined,
                 leftOpen,
                 propertiesOpen: rightOpen,
                 controlsOpen: rightOpen && floatProperties === 'part',
@@ -1974,7 +1990,12 @@ export function CharacterEditor({
             </div>
             <div className="character-float-section-stack" hidden={floatOperations !== 'mouth'}>
               {floatMouthRow}
-              <MouthPoseSetEditor characterId={character.id} disabled={disabled || assemblyPending} />
+              <MouthPoseSetEditor characterId={character.id} disabled={disabled || assemblyPending}
+                previewPoseId={mouthPosePreviewId}
+                onPreviewPose={(id) => {
+                  setPreviewMouth(false);
+                  setMouthPosePreviewId(id ?? undefined);
+                }} />
             </div>
             <div className="character-float-section-stack" hidden={floatOperations !== 'expressions'}>
               <div className="character-float-expression-heading">
