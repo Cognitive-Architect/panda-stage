@@ -45,7 +45,7 @@ import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { CharacterFloatHost } from './characterFloatHost';
 import { useGraphicSvgThumbnails } from './useGraphicSvgThumbnails';
 import { CharacterList } from './CharacterList';
-import { CharacterLibraryList } from './CharacterLibraryList';
+import { CharacterLibraryList, type CharacterLibraryBrowseState } from './CharacterLibraryList';
 import {
   FlaCharacterImportFlow,
   type CreateFlaCharacter,
@@ -134,6 +134,7 @@ export function visibleCharacterThumbnails(
 }
 
 export interface CharacterManagerProps {
+  libraryBrowseState?: React.RefObject<CharacterLibraryBrowseState | null>;
   snapshot: EditorProjectSnapshot | null;
   view?: CharacterWorkspaceView;
   onViewChange?: (view: CharacterWorkspaceView) => void;
@@ -316,6 +317,7 @@ export function placeCharacterInCurrentShot({
 
 export function CharacterManager({
   snapshot,
+  libraryBrowseState,
   view = 'legacy',
   onViewChange = () => undefined,
   hideHeading = false,
@@ -391,6 +393,7 @@ export function CharacterManager({
   const creationStartViewRef = useRef<CharacterWorkspaceView | null>(null);
   const project = snapshot?.project ?? null;
   const characters = project?.characters ?? [];
+  const libraryProjectKey = JSON.stringify([snapshot?.projectRoot, project?.id, editorProjectStore.getProjectInstanceId()]);
   const expressionCharacters = characters.filter(
     (character): character is ExpressionCharacter =>
       character.mode !== 'adaptive-parts',
@@ -1032,7 +1035,9 @@ export function CharacterManager({
         ) : null}
         {view !== 'legacy' && snapshot ? (
           <CharacterLibraryList
-            key={JSON.stringify([snapshot.projectRoot, snapshot.project.id, editorProjectStore.getProjectInstanceId()])}
+            key={libraryProjectKey}
+            projectKey={libraryProjectKey}
+            browseState={libraryBrowseState}
             characters={characters}
             hasCurrentShot={Boolean(currentShotId && project?.shots.some((shot) => shot.id === currentShotId))}
             onDelete={(characterId) => {

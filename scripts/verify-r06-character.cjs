@@ -76,12 +76,20 @@ async function run() {
   await delay(400);
   const before = await state();
 
-  await js(() => {
-    const button = [...document.querySelectorAll('[data-testid="resource-activity-dock"] button')]
+  assert.equal(await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="character-list-view"] button[data-character-id]')]
       .find(node => node.textContent.trim().startsWith('Panda'));
     button?.click();
+    if (button?.getAttribute('aria-pressed') !== 'true') {
+      // The initial fixture already selects Panda. A click must keep the library open.
+      return false;
+    }
+    if (document.querySelector('[data-testid="character-float-detail"]')) {
+      throw new Error('A single click opened character detail');
+    }
+    button.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
     return Boolean(button);
-  });
+  }), true, 'a single click selects the character and leaves the library open');
   await waitFor(() => Boolean(document.querySelector('[data-testid="character-float-detail"]')), 'character detail');
   await delay(500);
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { resolveCharacterPartVisualSource, type Character } from '../../../domain';
 import { AssetInlineRename } from '../assets/AssetInlineRename';
 import { AssetObjectMenu, type AssetObjectCommand } from '../assets/AssetObjectMenu';
@@ -6,8 +6,22 @@ import type { ThumbnailState } from '../assets/AssetCard';
 import { CharacterAvatar, getCharacterDefaultExpression } from './CharacterIdentity';
 import './character-library-list.css';
 
+interface CharacterNameDraft {
+  id: string;
+  originalName: string;
+  name: string;
+}
+
+export interface CharacterLibraryBrowseState {
+  projectKey: string;
+  query: string;
+  rename: CharacterNameDraft | null;
+}
+
 interface CharacterLibraryListProps {
   characters: readonly Character[];
+  projectKey: string;
+  browseState?: RefObject<CharacterLibraryBrowseState | null>;
   selectedId: string | null;
   visible: boolean;
   hasCurrentShot: boolean;
@@ -21,11 +35,14 @@ interface CharacterLibraryListProps {
 }
 
 export function CharacterLibraryList({
-  characters, selectedId, visible, hasCurrentShot, thumbnails, onThumbnailError,
+  characters, projectKey, browseState, selectedId, visible, hasCurrentShot, thumbnails, onThumbnailError,
   onSelect, onEdit, onPlace, onRename, onDelete,
 }: CharacterLibraryListProps): React.JSX.Element {
-  const [query, setQuery] = useState('');
-  const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
+  const saved = browseState?.current?.projectKey === projectKey ? browseState.current : null;
+  const [query, setQuery] = useState(saved?.query ?? '');
+  const [storedRename, setRename] = useState(saved?.rename ?? null);
+  const rename = characters.some((character) => character.id === storedRename?.id) ? storedRename : null;
+  const renameInput = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLElement>(null);
   const returnFocusId = useRef<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -45,13 +62,12 @@ export function CharacterLibraryList({
     returnFocusId.current = null;
   }, [rename, visible]);
   useEffect(() => {
-    if (rename && !characters.some((character) => character.id === rename.id)) {
-      setRename(null);
-    }
-  }, [characters, rename]);
+    if (storedRename && !rename) setRename(null);
+    if (browseState) browseState.current = { projectKey, query, rename };
+  }, [browseState, projectKey, query, rename, storedRename]);
 
   return (
-    <aside aria-label="角色列表" className="character-library-list" data-testid="character-list-view" hidden={!visible} ref={listRef}>
+    <aside aria-label="角色列表" className="character-library-list" data-testid={visible ? 'character-list-view' : undefined} hidden={!visible} ref={listRef}>
       <input aria-label="搜索角色" className="character-library-search" onChange={(event) => setQuery(event.currentTarget.value)}
         placeholder="搜索角色" ref={searchRef} type="search" value={query} />
       {visibleCharacters.length === 0 && (
@@ -63,7 +79,11 @@ export function CharacterLibraryList({
         const { id, name } = character;
         const beginRename = () => {
           if (rename?.id === id) return false;
-          setRename({ id, name });
+          if (rename && rename.name.trim() !== rename.originalName) {
+            renameInput.current?.querySelector('input')?.focus();
+            return true;
+          }
+          setRename({ id, name, originalName: name });
           return true;
         };
         const edit = () => {
@@ -114,11 +134,17 @@ export function CharacterLibraryList({
                 <small>{character.mode === 'adaptive-parts' ? `${character.parts.length} 零件` : `${character.expressions.length} 表情`}</small>
               </button>
             </AssetObjectMenu>
-            {rename?.id === id && visible && (
+            {rename?.id === id && visible && <div ref={renameInput}>
               <AssetInlineRename draft={rename.name} name={name}
-                onCancel={finishRename} onChange={(nextName) => setRename({ id, name: nextName })}
-                onSave={() => { onRename(id, rename.name); finishRename(); }} />
-            )}
+                onCancel={finishRename} onChange={(nextName) => setRename({ ...rename, name: nextName })}
+                onSave={() => {
+                  if (name !== rename.originalName) throw new Error('角色名称已变化，请取消后重新编辑。');
+                  const nextName = rename.name.trim();
+                  if (!nextName) throw new Error('请输入角色名称。');
+                  if (name !== nextName) onRename(id, nextName);
+                  finishRename();
+                }} />
+            </div>}
           </div>
         );
       })}

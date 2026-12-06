@@ -680,7 +680,7 @@ async function runAcceptance() {
     const characterId = ${JSON.stringify(created.characterId)};
     const item = [...document.querySelectorAll('[data-testid="character-list-view"] [data-character-id]')].find((candidate) => candidate.dataset.characterId === characterId);
     if (!item) throw new Error('The imported Character is not present in the existing Character management list.');
-    item.click();
+    item.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   })()`, true);
   let assemblySummary = null;
   for (let attempt = 0; attempt < 180; attempt += 1) {

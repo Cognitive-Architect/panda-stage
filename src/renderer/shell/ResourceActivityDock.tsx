@@ -12,6 +12,7 @@ import { characterAssemblySessionStore } from '../stores/characterAssemblySessio
 import { AssetLibrary } from '../features/assets/AssetLibrary';
 import type { AssetWorkspaceView } from '../features/assets/AssetLibrary';
 import { CharacterManager } from '../features/characters/CharacterManager';
+import type { CharacterLibraryBrowseState } from '../features/characters/CharacterLibraryList';
 import {
   startFlaCharacterImport,
   type CreateFlaCharacter,
@@ -203,6 +204,7 @@ export function ResourceActivityDock({
     useState<ResourceActivity>(docked ? 'assets' : 'shots');
   const activeActivity = requestedActivity ?? internalActivity;
   const previousActivity = useRef(activeActivity);
+  const characterLibraryBrowseState = useRef<CharacterLibraryBrowseState | null>(null);
   const approvedPendingExit = useRef(false);
   const [shotView, setShotView] = useState<ShotWorkspaceView>('list');
   // The Shot workspace is mounted on first visit and then kept alive (hidden)
@@ -979,6 +981,7 @@ export function ResourceActivityDock({
             ) : null}
             {activeActivity === 'characters' ? (
               <CharacterManager
+                libraryBrowseState={characterLibraryBrowseState}
                 floatEnabled={drawerOpen}
                 adaptivePartsActionsRef={adaptivePartsActionsRef}
                 flaCharacterImportAttempt={flaCharacterImportAttempt}
