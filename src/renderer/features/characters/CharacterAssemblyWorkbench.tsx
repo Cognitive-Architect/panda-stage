@@ -137,6 +137,7 @@ interface CharacterAssemblyWorkbenchProps {
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   floatingComposite?: {
     editable: boolean;
+    expressionPreviewId?: string;
     leftOpen: boolean;
     propertiesOpen: boolean;
     controlsOpen: boolean;
@@ -3816,13 +3817,13 @@ function CompositeCharacterAssemblyWorkbench({
   }, [defaultExpressionId, session.sessionId]);
 
   const activeExpression = expressions.find(
-    (expression) => expression.id === selectedFace,
+    (expression) => expression.id === (floatingComposite?.expressionPreviewId ?? selectedFace),
   );
   const hasMouth = isCharacterCreationSnapshot(session)
     ? Boolean(session.draft.mouthOpenAssetId)
     : Boolean(session.draft.mouthOpenAssetId || session.draft.mouthOpenVisualSource);
   const faceSelection: AssemblyFaceSelection =
-    selectedFace === '$mouth' && hasMouth
+    !floatingComposite?.expressionPreviewId && selectedFace === '$mouth' && hasMouth
       ? { kind: 'mouth' }
       : {
           kind: 'expression',

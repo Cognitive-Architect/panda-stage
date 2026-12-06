@@ -767,6 +767,7 @@ function LandscapeExpressionEditor({
                     </>
                   }
                   disabled={disabled}
+                  onSelect={onPreview ? () => onPreview(expression.id) : undefined}
                   previewing={previewExpressionId === expression.id}
                   selected={isEditing}
                   subtitle={compactSubtitle}

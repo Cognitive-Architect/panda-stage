@@ -214,7 +214,7 @@ describe('Floating single-image and composite detail (#1181)', () => {
     expect(characterAssemblySessionStore.getSnapshot()).toBeNull();
   });
 
-  it('moves composite precision to the right and protects the same draft when leaving Parts', async () => {
+  it('keeps the composite draft across workspaces and protects it on actual exit', async () => {
     const { project, compositeCharacter } = buildAdaptiveProject();
     editorProjectStore.open('F:/tmp/project', project);
     shotStore.select(project.shots[0]!.id);
@@ -245,13 +245,15 @@ describe('Floating single-image and composite detail (#1181)', () => {
     vi.stubGlobal('confirm', confirm);
     const expressions = [...target.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')][1]!;
     click(expressions);
-    expect(expressions.getAttribute('aria-pressed')).toBe('false');
+    expect(expressions.getAttribute('aria-pressed')).toBe('true');
+    expect(confirm).not.toHaveBeenCalled();
+    expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft).toEqual(draft);
+    click(button('character-detail-back'));
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft).toEqual(draft);
     confirm.mockReturnValue(true);
-    click(expressions);
-    expect(expressions.getAttribute('aria-pressed')).toBe('true');
-    expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft.facePlacement.offsetX).toBe(0);
+    click(button('character-detail-back'));
+    expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()).toBeNull();
     expect(editorProjectStore.getSnapshot()!.project.shots).toEqual(project.shots);
   });
 
@@ -549,21 +551,23 @@ describe('Floating single-image and composite detail (#1181)', () => {
     shotStore.select(richProject.shots[0]!.id);
     const { target, button, click, open } = mountFloatingCharacter();
 
-    // 1. Single-image has Parts / Expressions tabs, preserves in-progress edits across tab switch, and renders compact rows
+    // Single-image uses separate appearance, expression, and mouth workspaces.
     await act(async () => open(singleCharacter.id));
     expect(button('character-detail-back').textContent).toBe('');
     expect(button('character-detail-back').querySelector('svg')).not.toBeNull();
     const navButtons = [...target.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')];
-    expect(navButtons.map((b) => b.textContent)).toEqual(['部件', '表情']);
+    expect(navButtons.map((b) => b.textContent)).toEqual(['外观', '表情', '口型']);
     expect(navButtons[0]!.getAttribute('aria-pressed')).toBe('true');
     expect(button('character-single-structure-image-picker').getAttribute('data-selected')).toBeNull();
     expect(button('character-single-structure-image-picker-selected').getAttribute('aria-pressed')).toBeNull();
 
-    // Switch to Expressions tab -> Mouth row + compact expression rows with Lucide Check, Play, Pencil, Ellipsis
     click(navButtons[1]!);
     expect(navButtons[1]!.getAttribute('aria-pressed')).toBe('true');
-    expect(target.querySelector('.character-float-operations .character-float-mouth-preview-button')).not.toBeNull();
+    expect(button('character-detail-mouth-overflow-trigger').closest('[hidden]')).not.toBeNull();
+    click(navButtons[2]!);
+    expect(button('character-detail-mouth-overflow-trigger').closest('[hidden]')).toBeNull();
     expect(button('character-detail-mouth-overflow-trigger').querySelector('svg')).not.toBeNull();
+    click(navButtons[1]!);
 
     const defaultExprId = singleCharacter.defaultExpressionId;
     const defaultBadge = target.querySelector(
@@ -593,17 +597,17 @@ describe('Floating single-image and composite detail (#1181)', () => {
     click(navButtons[1]!);
     expect(target.querySelector<HTMLInputElement>('.expression-edit-panel input')?.value).toBe('未保存的新名字');
 
-    // 2. Composite has exactly 3 compact rows in Parts and moves 张嘴脸 into Expressions tab
+    // Composite keeps appearance rows and one separate mouth editor.
     click(button('character-detail-back'));
     await act(async () => open(compositeCharacter.id));
     const partsStack = button('character-assembly-parts-list').closest('.character-float-section-stack')!;
     expect(partsStack.querySelectorAll('.character-compact-row').length).toBe(3);
     expect(partsStack.querySelector('[data-testid="character-assembly-mouth-picker"]')).toBeNull();
     const compositeNav = [...target.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')];
-    click(compositeNav[1]!);
-    const exprStack = target.querySelector('[data-testid="character-assembly-mouth-picker"]')?.closest('.character-float-section-stack');
-    expect(exprStack).not.toBeNull();
-    expect(exprStack?.getAttribute('hidden')).toBeNull();
+    click(compositeNav[2]!);
+    const mouthStack = target.querySelector('[data-testid="character-assembly-mouth-picker"]')?.closest('.character-float-section-stack');
+    expect(mouthStack).not.toBeNull();
+    expect(mouthStack?.getAttribute('hidden')).toBeNull();
     expect(button('character-assembly-mouth-picker').classList.contains('character-compact-row')).toBe(true);
   });
 });

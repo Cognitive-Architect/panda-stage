@@ -61,7 +61,7 @@ export function CharacterAssetClaimPanel({
     if (expressions.length !== 3) return;
     try {
       if (draft.instance !== editorProjectStore.getProjectInstanceId()) {
-        throw new Error('项目已切换，请取消后重新认领。');
+        throw new Error('项目已切换，请取消后重新选择素材。');
       }
       const graphicProblem = draft.expressions.find(({ source, preview }) =>
         source?.kind === 'fla-graphic' && (preview?.snapshot !== snapshot || preview.result !== 'ready'));
@@ -80,22 +80,21 @@ export function CharacterAssetClaimPanel({
       }, snapshot);
       close();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '认领失败，请重试。');
+      setError(cause instanceof Error ? cause.message : '素材绑定失败，请重试。');
     }
   };
 
   if (!draft) return <Button variant="secondary" disabled={disabled} onClick={() => setDraft({
     instance: editorProjectStore.getProjectInstanceId(),
     expressions: ['普通', '生气', '哭泣'].map(name => ({ name })),
-  })}>认领到角色</Button>;
+  })}>批量绑定素材</Button>;
 
   const chosen = picker ? draft.expressions[picker.index]?.source : undefined;
   const currentValue: ResourceSwapValue = chosen ?? { kind: 'image', assetId: null };
   const talking = snapshot.project.animations.find(animation => animation.id === draft.talking?.id);
 
   return (
-    <section className="graphic-face-options" aria-label="认领到角色">
-      <strong>认领到「{character.name}」</strong>
+    <section className="graphic-face-options" aria-label="批量绑定素材">
       {imageAssets.length === 0 && graphics.length === 0 ? <p>请先在素材库导入表情图片或 FLA 元件。</p> : null}
       {draft.expressions.map(({ name, source, preview, attempt }, index) => {
         const image = source?.kind === 'image' ? imageAssets.find(asset => asset.id === source.assetId) : undefined;
@@ -152,7 +151,7 @@ export function CharacterAssetClaimPanel({
       <div className="graphic-face-pagination">
         <Button variant="secondary" onClick={close}>取消</Button>
         <Button disabled={disabled || !draft.talking || draft.expressions.some(expression => !expression.source || !expression.name.trim())}
-          onClick={confirm}>确认认领</Button>
+          onClick={confirm}>应用</Button>
       </div>
       {picker ? (
         <CharacterResourceSwapDialog open confirmLabel="选用素材" title={`选择「${draft.expressions[picker.index]?.name || '表情'}」素材`}

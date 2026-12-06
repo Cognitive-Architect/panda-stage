@@ -561,7 +561,7 @@ div.character-compact-row-main {
 /* Segmented left nav for Parts / Expressions */
 .character-float-left-nav {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--ui-space-1);
   padding: 3px;
   border: 1px solid var(--ui-color-border);
