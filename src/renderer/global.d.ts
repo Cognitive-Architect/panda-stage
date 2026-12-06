@@ -62,6 +62,7 @@ import type {
   AutosaveUpdateRequest,
   RecoveryAcknowledgeResponse,
   RecoveryDetectResponse,
+  RecoveryDiscardResponse,
   RecoveryError,
   RecoveryIgnoreResponse,
   RecoveryRestoreResponse,
@@ -293,6 +294,9 @@ declare global {
         ignore: (
           request: RecoverySelectionRequest,
         ) => Promise<RecoveryIgnoreResponse>;
+        discard: (
+          request: RecoverySelectionRequest,
+        ) => Promise<RecoveryDiscardResponse>;
       };
       export: {
         startProbe: (

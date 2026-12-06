@@ -109,6 +109,7 @@ import {
   RecoveryAcknowledgeResponseSchema,
   RecoveryDetectRequestSchema,
   RecoveryDetectResponseSchema,
+  RecoveryDiscardResponseSchema,
   RecoveryIgnoreResponseSchema,
   RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
@@ -537,6 +538,14 @@ const pandaStageApi = Object.freeze({
         request,
       );
       return RecoveryIgnoreResponseSchema.parse(response);
+    },
+    discard: async (rawRequest: RecoverySelectionRequest) => {
+      const request = RecoverySelectionRequestSchema.parse(rawRequest);
+      const response: unknown = await ipcRenderer.invoke(
+        IPC_CHANNELS.RECOVERY_DISCARD,
+        request,
+      );
+      return RecoveryDiscardResponseSchema.parse(response);
     },
   }),
   export: Object.freeze({

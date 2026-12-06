@@ -326,12 +326,21 @@ describe('AutosaveService', () => {
     await service.stopAll();
   });
 
-  it('cleans recovery when history returns to the formal saved baseline', async () => {
+  it('cleans only session-owned recovery when history returns to the formal saved baseline', async () => {
     const cleanupAfterFormalSave = vi.fn().mockResolvedValue(undefined);
     const base = project('Base');
+    const sessionFileName = `${base.id}.4102444830000.recovery.json`;
+    const writeSessionRecovery = vi.fn().mockResolvedValue({
+      projectRoot: PROJECT_ROOT,
+      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${sessionFileName}`,
+      projectId: base.id,
+      savedAtMs: 4_102_444_830_000,
+      project: base,
+    });
     const service = new AutosaveService({
       recoveryService: {
         writeRecovery: vi.fn().mockResolvedValue({}),
+        writeSessionRecovery,
         cleanupAfterFormalSave,
       } as unknown as RecoveryService,
     });
@@ -347,6 +356,7 @@ describe('AutosaveService', () => {
       dirty: true,
       revision: 1,
     });
+    await service.tick(PROJECT_ROOT);
     service.update({
       projectRoot: PROJECT_ROOT,
       project: base,
@@ -360,25 +370,37 @@ describe('AutosaveService', () => {
     expect(cleanupAfterFormalSave).toHaveBeenCalledWith(
       PROJECT_ROOT,
       base.id,
+      { onlyFileNames: new Set([sessionFileName]) },
     );
   });
 
-  it('protects pending pre-existing recovery files across autosave rotation and undo until formal save (#1610)', async () => {
+  it('scopes rotation, undo cleanup, and save settlement strictly to session-owned or adopted files (#1610 R01/R03)', async () => {
     const base = project('Base');
-    const pendingName = `${base.id}.4102444800000.recovery.json`;
-    const pendingPath = `${PROJECT_ROOT}\\recovery\\${pendingName}`;
-    const sessionFilePath = `${PROJECT_ROOT}\\recovery\\${base.id}.4102444830000.recovery.json`;
-    const writeRecovery = vi.fn().mockResolvedValue({
-      projectRoot: PROJECT_ROOT,
-      recoveryFilePath: sessionFilePath,
-      projectId: base.id,
-      savedAtMs: 4_102_444_830_000,
-      project: base,
-    });
+    const historicalName = `${base.id}.4102444800000.recovery.json`;
+    const historicalPath = `${PROJECT_ROOT}\\recovery\\${historicalName}`;
+    const b1Name = `${base.id}.4102444830000.recovery.json`;
+    const b2Name = `${base.id}.4102444860000.recovery.json`;
+    const writeSessionRecovery = vi
+      .fn()
+      .mockResolvedValueOnce({
+        projectRoot: PROJECT_ROOT,
+        recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b1Name}`,
+        projectId: base.id,
+        savedAtMs: 4_102_444_830_000,
+        project: base,
+      })
+      .mockResolvedValueOnce({
+        projectRoot: PROJECT_ROOT,
+        recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${b2Name}`,
+        projectId: base.id,
+        savedAtMs: 4_102_444_860_000,
+        project: base,
+      });
     const cleanupAfterFormalSave = vi.fn().mockResolvedValue(undefined);
     const service = new AutosaveService({
       recoveryService: {
-        writeRecovery,
+        writeRecovery: vi.fn().mockResolvedValue({}),
+        writeSessionRecovery,
         cleanupAfterFormalSave,
       } as unknown as RecoveryService,
     });
@@ -388,36 +410,79 @@ describe('AutosaveService', () => {
       dirty: false,
       revision: 0,
     });
-    service.protectRecoveryFile(PROJECT_ROOT, pendingPath);
+    // Undo without any session autosave tick must never delete unknown/historical files.
     service.update({
       projectRoot: PROJECT_ROOT,
-      project: project('New edit in reopened session'),
+      project: project('Quick edit'),
       dirty: true,
       revision: 1,
     });
-
-    await service.tick(PROJECT_ROOT);
-    expect(writeRecovery).toHaveBeenCalledWith(
-      PROJECT_ROOT,
-      expect.objectContaining({ name: 'New edit in reopened session' }),
-      { preserveFileNames: new Set([pendingName]) },
-    );
-    expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
-      new Set([`${base.id}.4102444830000.recovery.json`]),
-    );
-
-    // Undo back to formal saved baseline preserves pending pre-existing recovery.
     service.update({
       projectRoot: PROJECT_ROOT,
       project: base,
       dirty: false,
       revision: 2,
     });
-    await service.stop(PROJECT_ROOT);
-    expect(cleanupAfterFormalSave).toHaveBeenCalledWith(
+    await Promise.resolve();
+    expect(cleanupAfterFormalSave).not.toHaveBeenCalled();
+
+    // First session tick passes empty owned set -> never deletes historical A.
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: project('Edit B1'),
+      dirty: true,
+      revision: 3,
+    });
+    await service.tick(PROJECT_ROOT);
+    expect(writeSessionRecovery).toHaveBeenNthCalledWith(
+      1,
       PROJECT_ROOT,
-      base.id,
-      { preserveFileNames: new Set([pendingName]) },
+      expect.objectContaining({ name: 'Edit B1' }),
+      new Set(),
     );
+
+    // Second session tick passes ONLY B1 -> rotates B1 without touching historical A.
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: project('Edit B2'),
+      dirty: true,
+      revision: 4,
+    });
+    await service.tick(PROJECT_ROOT);
+    expect(writeSessionRecovery).toHaveBeenNthCalledWith(
+      2,
+      PROJECT_ROOT,
+      expect.objectContaining({ name: 'Edit B2' }),
+      new Set([b1Name]),
+    );
+    expect(service.getSessionWrittenRecoveryFileNames(PROJECT_ROOT)).toEqual(
+      new Set([b2Name]),
+    );
+
+    // Transaction persistence settles ONLY session-owned B2, never historical A.
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'transaction'),
+    ).toEqual(new Set([b2Name]));
+    // Explicit save before adopting A also settles ONLY B2.
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
+    ).toEqual(new Set([b2Name]));
+
+    // Once A is explicitly adopted via restore, explicit save settles BOTH B2 and A (while transaction still settles only B2).
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: project('Restored A'),
+      dirty: true,
+      revision: 5,
+      adoptedRecoveryFilePath: historicalPath,
+    });
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'transaction'),
+    ).toEqual(new Set([b2Name]));
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
+    ).toEqual(new Set([b2Name, historicalName]));
+
+    await service.stop(PROJECT_ROOT);
   });
 });

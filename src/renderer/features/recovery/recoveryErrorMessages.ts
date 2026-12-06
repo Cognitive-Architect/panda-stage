@@ -18,7 +18,9 @@ const RECOVERY_ERROR_MESSAGES: Readonly<Record<RecoveryErrorCode, string>> = {
   RECOVERY_UNSUPPORTED_VERSION:
     '该恢复快照的版本与当前 Panda Stage 不兼容，无法恢复。当前工程未受影响。',
   RECOVERY_STALE:
-    '该恢复快照早于当前已保存的正式工程，已阻止恢复以避免覆盖较新内容。',
+    '该恢复快照早于当前已保存的正式工程（正式工程已有新更改），已阻止直接覆盖。你可忽略、关闭提示或确认放弃该历史快照。',
+  RECOVERY_CONTEXT_CHANGED:
+    '恢复进行期间工程或恢复候选已变化，本次恢复已取消，未覆盖当前内容。请确认后重试。',
   RECOVERY_PROJECT_MISMATCH:
     '该恢复快照不属于当前打开的工程，已阻止恢复以保护当前内容。',
   RECOVERY_FORMAL_PROJECT_FAILED:

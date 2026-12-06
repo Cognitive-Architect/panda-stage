@@ -22,6 +22,7 @@ interface WorkbenchCommandBarProps {
   exportBusy: boolean;
   exportOpen: boolean;
   saveState: ProjectSaveState;
+  saveFailureFeedbackDismissed?: boolean;
   status: string;
   onDismissStatus?(): void;
   onShotChange(id: string): void;
@@ -67,7 +68,7 @@ function CommandMenu({ label, children, testId, triggerRef }: {
 
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
-  exportBusy, exportOpen, saveState, status, onDismissStatus, onShotChange, onNew, onOpen,
+  exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
@@ -92,7 +93,9 @@ export function WorkbenchCommandBar({
   // Let later workbench feedback replace a previous history rejection in the same slot.
   useEffect(clearHistoryError, [clearHistoryError, status, saveState, snapshot.projectRoot]);
   const feedback = historyError ?? status.trim();
-  const feedbackVisible = saveState === 'failed' || (Boolean(feedback) && !QUIET_STATUS_MESSAGES.has(feedback));
+  const feedbackVisible =
+    (saveState === 'failed' && !saveFailureFeedbackDismissed) ||
+    (Boolean(feedback) && !QUIET_STATUS_MESSAGES.has(feedback));
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

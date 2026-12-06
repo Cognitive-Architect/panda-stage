@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
   AutosaveStopRequestSchema,
@@ -6,6 +7,7 @@ import {
   RecoveryAcknowledgeResponseSchema,
   RecoveryDetectRequestSchema,
   RecoveryDetectResponseSchema,
+  RecoveryDiscardResponseSchema,
   RecoveryIgnoreResponseSchema,
   RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
@@ -14,6 +16,7 @@ import {
 } from '../../shared/recovery-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import { AutosaveService } from '../services/AutosaveService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import {
   RecoveryService,
   RecoveryServiceError,
@@ -25,6 +28,7 @@ interface RecoveryIpcHandlerDependencies {
   projectService: ProjectService;
   recoveryService: RecoveryService;
   autosaveService: AutosaveService;
+  coordinator?: ProjectOperationCoordinator;
   onProjectContextChanged?: () => void;
 }
 
@@ -74,6 +78,13 @@ function recoveryError(
 export function registerRecoveryIpcHandlers(
   dependencies: RecoveryIpcHandlerDependencies,
 ): () => void {
+  const runExclusive = <T>(
+    projectRoot: string,
+    operation: () => Promise<T>,
+  ): Promise<T> =>
+    dependencies.coordinator
+      ? dependencies.coordinator.runExclusive(projectRoot, operation)
+      : operation();
   ipcMain.handle(
     IPC_CHANNELS.AUTOSAVE_TRACK,
     async (event, rawRequest: unknown) => {
@@ -163,27 +174,43 @@ export function registerRecoveryIpcHandlers(
         const document = await dependencies.projectService.open(
           request.projectRoot,
         );
-        const sessionWritten =
-          dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
-            request.projectRoot,
-          );
-        const candidate =
-          sessionWritten && sessionWritten.size > 0
+        const candidate = await runExclusive(request.projectRoot, async () => {
+          const sessionWritten =
+            dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
+              request.projectRoot,
+            );
+          const knownPending =
+            dependencies.autosaveService.getKnownPendingHistoricalFileNames?.(
+              request.projectRoot,
+            );
+          const hasOptions =
+            (sessionWritten && sessionWritten.size > 0) ||
+            (knownPending && knownPending.size > 0);
+          const found = hasOptions
             ? await dependencies.recoveryService.detectLatest(
                 request.projectRoot,
                 document.project,
-                { excludeFileNames: sessionWritten },
+                {
+                  ...(sessionWritten && sessionWritten.size > 0
+                    ? { excludeFileNames: sessionWritten }
+                    : {}),
+                  ...(knownPending && knownPending.size > 0
+                    ? { knownPendingFileNames: knownPending }
+                    : {}),
+                },
               )
             : await dependencies.recoveryService.detectLatest(
                 request.projectRoot,
                 document.project,
               );
-        if (candidate) {
-          dependencies.autosaveService.protectRecoveryFile?.(
-            request.projectRoot,
-            candidate.recoveryFilePath,
-          );
-        }
+          if (found && !found.staleAgainstFormal) {
+            dependencies.autosaveService.recordKnownPendingHistoricalFile?.(
+              request.projectRoot,
+              found.recoveryFilePath,
+            );
+          }
+          return found;
+        });
         return RecoveryDetectResponseSchema.parse({ ok: true, candidate });
       } catch (error) {
         return RecoveryDetectResponseSchema.parse({
@@ -208,10 +235,12 @@ export function registerRecoveryIpcHandlers(
     const document = await dependencies.projectService.open(
       request.projectRoot,
     );
-    const candidate = await dependencies.recoveryService.restore(
-      request.projectRoot,
-      request.recoveryFilePath,
-      document.project.id,
+    const candidate = await runExclusive(request.projectRoot, () =>
+      dependencies.recoveryService.restore(
+        request.projectRoot,
+        request.recoveryFilePath,
+        document.project.id,
+      ),
     );
     return { request, candidate };
   };
@@ -283,6 +312,52 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
+  ipcMain.handle(
+    IPC_CHANNELS.RECOVERY_DISCARD,
+    async (event, rawRequest: unknown) => {
+      assertTrustedSender(
+        event,
+        dependencies.getMainWindow(),
+        IPC_CHANNELS.RECOVERY_DISCARD,
+      );
+      let projectRoot = 'unknown.pandastage';
+      try {
+        const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
+        projectRoot = parsed.projectRoot;
+        const trackedSnapshot =
+          dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
+        const expectedProjectId = trackedSnapshot
+          ? trackedSnapshot.project.id
+          : (await dependencies.projectService.open(parsed.projectRoot))
+              .project.id;
+        await runExclusive(parsed.projectRoot, async () => {
+          await dependencies.recoveryService.discardCandidate(
+            parsed.projectRoot,
+            parsed.recoveryFilePath,
+            expectedProjectId,
+          );
+          dependencies.autosaveService.markRecoverySettled?.(
+            parsed.projectRoot,
+            new Set([path.basename(parsed.recoveryFilePath)]),
+          );
+        });
+        return RecoveryDiscardResponseSchema.parse({
+          ok: true,
+          discarded: true,
+        });
+      } catch (error) {
+        return RecoveryDiscardResponseSchema.parse({
+          ok: false,
+          error: recoveryError(
+            error,
+            projectRoot,
+            'RECOVERY_CLEANUP_FAILED',
+          ),
+        });
+      }
+    },
+  );
+
   return () => {
     ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_TRACK);
     ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_UPDATE);
@@ -290,5 +365,6 @@ export function registerRecoveryIpcHandlers(
     ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_DETECT);
     ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_RESTORE);
     ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_IGNORE);
+    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_DISCARD);
   };
 }

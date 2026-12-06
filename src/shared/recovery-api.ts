@@ -13,6 +13,7 @@ export const RecoveryErrorCodeSchema = z.enum([
   'RECOVERY_SCHEMA_INVALID',
   'RECOVERY_UNSUPPORTED_VERSION',
   'RECOVERY_STALE',
+  'RECOVERY_CONTEXT_CHANGED',
   'RECOVERY_PROJECT_MISMATCH',
   'RECOVERY_FORMAL_PROJECT_FAILED',
   'RECOVERY_WRITE_FAILED',
@@ -25,6 +26,7 @@ export const RecoveryEnvelopeSchema = z
     schemaVersion: z.literal(RECOVERY_SCHEMA_VERSION),
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
+    baseFormalModifiedAtMs: z.number().int().nonnegative().optional(),
     project: ProjectSchema,
   })
   .strict()
@@ -44,6 +46,7 @@ export const RecoveryCandidateSchema = z
     recoveryFilePath: FileSystemPathSchema,
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
+    staleAgainstFormal: z.boolean().optional(),
     project: ProjectSchema,
   })
   .strict();
@@ -55,6 +58,7 @@ export const AutosaveTrackRequestSchema = z
     dirty: z.boolean(),
     revision: RevisionSchema,
     openInstanceId: z.number().int().positive().optional(),
+    adoptedRecoveryFilePath: FileSystemPathSchema.optional(),
   })
   .strict();
 
@@ -119,6 +123,16 @@ export const RecoveryIgnoreResponseSchema = z.discriminatedUnion('ok', [
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
 ]);
 
+export const RecoveryDiscardResponseSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      ok: z.literal(true),
+      discarded: z.literal(true),
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
+]);
+
 export const AutosaveErrorEventSchema = RecoveryErrorSchema;
 
 export type RecoveryErrorCode = z.infer<typeof RecoveryErrorCodeSchema>;
@@ -149,4 +163,7 @@ export type RecoveryRestoreResponse = z.infer<
 >;
 export type RecoveryIgnoreResponse = z.infer<
   typeof RecoveryIgnoreResponseSchema
+>;
+export type RecoveryDiscardResponse = z.infer<
+  typeof RecoveryDiscardResponseSchema
 >;

@@ -10,6 +10,7 @@ import {
   RecoveryServiceError,
 } from './RecoveryService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
+import type { ProjectSaveSource } from './ProjectService';
 
 type IntervalHandle = ReturnType<typeof setInterval>;
 
@@ -31,9 +32,9 @@ interface AutosaveSession {
   inFlight: Promise<void> | null;
   recoveryCleanup: Promise<void> | null;
   discarding: boolean;
-  preExistingScanned: boolean;
-  protectedRecoveryFileNames: Set<string>;
   sessionWrittenFileNames: Set<string>;
+  adoptedRecoveryFileNames: Set<string>;
+  knownPendingHistoricalFileNames: Set<string>;
 }
 
 export interface AutosaveServiceOptions {
@@ -92,14 +93,14 @@ export class AutosaveService {
       inFlight: null,
       recoveryCleanup: null,
       discarding: false,
-      preExistingScanned: false,
-      protectedRecoveryFileNames: new Set<string>(),
       sessionWrittenFileNames: new Set<string>(),
+      adoptedRecoveryFileNames: new Set<string>(),
+      knownPendingHistoricalFileNames: new Set<string>(),
     };
     this.sessions.set(projectRoot, session);
   }
 
-  protectRecoveryFile(
+  recordKnownPendingHistoricalFile(
     rawProjectRoot: string,
     rawRecoveryFilePath: string,
   ): void {
@@ -108,8 +109,17 @@ export class AutosaveService {
     if (!session) return;
     const fileName = path.basename(rawRecoveryFilePath);
     if (!session.sessionWrittenFileNames.has(fileName)) {
-      session.protectedRecoveryFileNames.add(fileName);
+      session.knownPendingHistoricalFileNames.add(fileName);
     }
+  }
+
+  getKnownPendingHistoricalFileNames(
+    rawProjectRoot: string,
+  ): ReadonlySet<string> {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    return session
+      ? new Set(session.knownPendingHistoricalFileNames)
+      : new Set<string>();
   }
 
   getSessionWrittenRecoveryFileNames(
@@ -119,6 +129,34 @@ export class AutosaveService {
     return session
       ? new Set(session.sessionWrittenFileNames)
       : new Set<string>();
+  }
+
+  getSettledRecoveryFileNames(
+    rawProjectRoot: string,
+    source: ProjectSaveSource,
+  ): ReadonlySet<string> | null {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    if (!session) return null;
+    if (source === 'transaction') {
+      return new Set(session.sessionWrittenFileNames);
+    }
+    return new Set([
+      ...session.sessionWrittenFileNames,
+      ...session.adoptedRecoveryFileNames,
+    ]);
+  }
+
+  markRecoverySettled(
+    rawProjectRoot: string,
+    settledFileNames: ReadonlySet<string>,
+  ): void {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    if (!session) return;
+    for (const fileName of settledFileNames) {
+      session.sessionWrittenFileNames.delete(fileName);
+      session.adoptedRecoveryFileNames.delete(fileName);
+      session.knownPendingHistoricalFileNames.delete(fileName);
+    }
   }
 
   update(rawRequest: AutosaveTrackRequest): void {
@@ -145,27 +183,27 @@ export class AutosaveService {
         if (current.revision <= current.lastSavedRevision) return;
         const revision = current.revision;
         const project = structuredClone(current.project);
-        if (
-          !current.preExistingScanned &&
-          typeof this.recoveryService.listValidPendingRecoveryFileNames ===
-            'function'
-        ) {
-          await this.ensurePreExistingProtected(current);
-        } else {
-          current.preExistingScanned = true;
-        }
+        const previousSessionFiles = new Set(current.sessionWrittenFileNames);
         const written =
-          current.protectedRecoveryFileNames.size > 0
-            ? await this.recoveryService.writeRecovery(projectRoot, project, {
-                preserveFileNames: current.protectedRecoveryFileNames,
-              })
+          typeof this.recoveryService.writeSessionRecovery === 'function'
+            ? await this.recoveryService.writeSessionRecovery(
+                projectRoot,
+                project,
+                previousSessionFiles,
+              )
             : await this.recoveryService.writeRecovery(projectRoot, project);
         const latest = this.sessions.get(projectRoot);
         if (!latest) return;
-        if (written?.recoveryFilePath) {
-          latest.sessionWrittenFileNames.add(
-            path.basename(written.recoveryFilePath),
-          );
+        const writtenFileName = written?.recoveryFilePath
+          ? path.basename(written.recoveryFilePath)
+          : null;
+        for (const oldName of previousSessionFiles) {
+          if (oldName !== writtenFileName) {
+            latest.sessionWrittenFileNames.delete(oldName);
+          }
+        }
+        if (writtenFileName) {
+          latest.sessionWrittenFileNames.add(writtenFileName);
         }
         latest.lastSavedRevision = Math.max(
           latest.lastSavedRevision,
@@ -218,14 +256,22 @@ export class AutosaveService {
     try {
       await session.inFlight;
       await this.coordinator.runExclusive(projectRoot, async () => {
-        await this.recoveryService.cleanupAfterFormalSave(
-          projectRoot,
-          expectedProjectId,
-        );
-        await this.recoveryService.assertDiscarded(
-          projectRoot,
-          session.project,
-        );
+        const sessionOwned = new Set(session.sessionWrittenFileNames);
+        if (sessionOwned.size > 0) {
+          await this.recoveryService.cleanupAfterFormalSave(
+            projectRoot,
+            expectedProjectId,
+            { onlyFileNames: sessionOwned },
+          );
+          await this.recoveryService.assertDiscarded(
+            projectRoot,
+            session.project,
+            { onlyFileNames: sessionOwned },
+          );
+          for (const fileName of sessionOwned) {
+            session.sessionWrittenFileNames.delete(fileName);
+          }
+        }
       });
       this.sessions.delete(projectRoot);
     } catch (error) {
@@ -300,9 +346,6 @@ export class AutosaveService {
         `Formal save revision must be a non-negative integer at ${projectRoot}.`,
       );
     }
-    session.protectedRecoveryFileNames.clear();
-    session.sessionWrittenFileNames.clear();
-    session.preExistingScanned = true;
     if (
       revision < session.revision ||
       (revision === session.revision &&
@@ -391,6 +434,11 @@ export class AutosaveService {
     ) {
       session.openInstanceId = request.openInstanceId;
     }
+    if (request.adoptedRecoveryFilePath) {
+      const adoptedName = path.basename(request.adoptedRecoveryFilePath);
+      session.adoptedRecoveryFileNames.add(adoptedName);
+      session.knownPendingHistoricalFileNames.delete(adoptedName);
+    }
     const wasDirty = session.dirty;
     session.project = request.project;
     session.dirty = request.dirty;
@@ -406,57 +454,27 @@ export class AutosaveService {
 
   /**
    * A history undo can make the live editor exactly match the last formal
-   * project save without going through ProjectService.save. In that case the
-   * recovery snapshot is no longer unsaved work and must be removed before a
-   * later A → B → A detection can offer it again.
+   * project save without going through ProjectService.save. In that case only
+   * recovery snapshots explicitly written by this session are no longer
+   * unsaved work and may be removed before a later A → B → A detection.
    *
-   * The cleanup is queued through the same per-project coordinator as writes
-   * and is awaited by stop(), so a project switch cannot race it.
+   * Historical recovery files from prior sessions (including unreadable or
+   * unknown files) are never deleted by undo-to-baseline cleanup.
    */
-  private async ensurePreExistingProtected(
-    session: AutosaveSession,
-  ): Promise<void> {
-    if (session.preExistingScanned) return;
-    session.preExistingScanned = true;
-    const pendingNames =
-      await this.recoveryService.listValidPendingRecoveryFileNames?.(
-        session.projectRoot,
-        session.savedProject,
-      );
-    if (!pendingNames) return;
-    for (const name of pendingNames) {
-      if (!session.sessionWrittenFileNames.has(name)) {
-        session.protectedRecoveryFileNames.add(name);
-      }
-    }
-  }
-
   private scheduleRecoveryCleanup(session: AutosaveSession): void {
     const previous = session.recoveryCleanup ?? Promise.resolve();
     const cleanup = previous.then(() =>
       this.coordinator.runExclusive(session.projectRoot, async () => {
-        if (
-          !session.preExistingScanned &&
-          typeof this.recoveryService.listValidPendingRecoveryFileNames ===
-            'function'
-        ) {
-          await this.ensurePreExistingProtected(session);
-        } else {
-          session.preExistingScanned = true;
+        const sessionOwned = new Set(session.sessionWrittenFileNames);
+        if (sessionOwned.size === 0) return;
+        await this.recoveryService.cleanupAfterFormalSave?.(
+          session.projectRoot,
+          session.savedProject.id,
+          { onlyFileNames: sessionOwned },
+        );
+        for (const fileName of sessionOwned) {
+          session.sessionWrittenFileNames.delete(fileName);
         }
-        if (session.protectedRecoveryFileNames.size > 0) {
-          await this.recoveryService.cleanupAfterFormalSave?.(
-            session.projectRoot,
-            session.savedProject.id,
-            { preserveFileNames: session.protectedRecoveryFileNames },
-          );
-        } else {
-          await this.recoveryService.cleanupAfterFormalSave?.(
-            session.projectRoot,
-            session.savedProject.id,
-          );
-        }
-        session.sessionWrittenFileNames.clear();
       }),
     );
     const tracked = cleanup.finally(() => {

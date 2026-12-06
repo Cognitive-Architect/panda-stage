@@ -148,7 +148,7 @@ async function verify() {
   const candidateAPath = path.join(projectRoot, 'recovery', candidateAName);
   const candidateABackup = fs.readFileSync(candidateAPath, 'utf8');
 
-  // 1. Real natural autosave rotation + undo-to-baseline must protect pending Candidate A (#1610).
+  // 1. Real natural autosave rotation + R02 dirty conflict guard + undo-to-baseline must protect pending Candidate A (#1610).
   const editedDuringPending = await js(() => {
     const button = [...document.querySelectorAll('[aria-label="隐藏图层"]')].find(node => !node.disabled);
     button?.click();
@@ -156,6 +156,29 @@ async function verify() {
   });
   assert.equal(editedDuringPending, true, 'can edit while recovery banner is pending');
   await waitFor(() => document.querySelector('[data-testid="quick-action-save"]')?.dataset.saveState === 'dirty', 'dirty after pending edit');
+
+  // R02: Clicking Restore while current editor has unsaved edits must show explicit conflict confirmation without overwriting B or clearing undo history.
+  const dirtyBeforeConflict = await state();
+  await js(() => {
+    const button = [...document.querySelectorAll('[data-testid="recovery-candidate-banner"] button')]
+      .find(node => node.textContent.trim() === '恢复');
+    button?.click();
+    return Boolean(button);
+  });
+  await waitFor(() => Boolean(document.querySelector('[data-testid="recovery-dirty-conflict"]')), 'dirty restore conflict prompt');
+  const dirtyDuringConflict = await state();
+  assert.equal(dirtyDuringConflict.revision, dirtyBeforeConflict.revision, 'dirty conflict does not mutate revision');
+  assert.equal(dirtyDuringConflict.undo, dirtyBeforeConflict.undo, 'dirty conflict preserves undo history');
+  assert.equal(dirtyDuringConflict.hiddenLayers, dirtyBeforeConflict.hiddenLayers, 'dirty conflict does not overwrite current edits');
+  await js(() => {
+    document.querySelector('[data-testid="recovery-conflict-cancel"]')?.click();
+    return true;
+  });
+  await waitFor(() => !document.querySelector('[data-testid="recovery-dirty-conflict"]'), 'dirty conflict cancelled');
+  const dirtyAfterCancel = await state();
+  assert.equal(dirtyAfterCancel.undo, dirtyBeforeConflict.undo, 'cancelling conflict keeps undo history');
+  assert(fs.existsSync(candidateAPath), 'cancelling conflict keeps Candidate A on disk');
+
   let filesAfterRotation = [];
   for (let index = 0; index < 45; index += 1) {
     filesAfterRotation = recoveryFiles();

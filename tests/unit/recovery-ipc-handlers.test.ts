@@ -24,6 +24,7 @@ vi.mock('electron', () => ({
 
 import { registerRecoveryIpcHandlers } from '../../src/main/ipc/register-recovery-ipc-handlers';
 import type { AutosaveService } from '../../src/main/services/AutosaveService';
+import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import {
   ProjectServiceError,
   type ProjectService,
@@ -64,6 +65,7 @@ function dependencies(): {
       detectLatest: vi.fn().mockResolvedValue(null),
       restore: vi.fn(),
       ignore: vi.fn(),
+      discardCandidate: vi.fn().mockResolvedValue(undefined),
     } as unknown as RecoveryService,
     autosaveService: {
       track: vi.fn(),
@@ -92,6 +94,7 @@ describe('recovery IPC handlers', () => {
       IPC_CHANNELS.RECOVERY_DETECT,
       IPC_CHANNELS.RECOVERY_RESTORE,
       IPC_CHANNELS.RECOVERY_IGNORE,
+      IPC_CHANNELS.RECOVERY_DISCARD,
     ]);
 
     remove();
@@ -222,8 +225,9 @@ describe('recovery IPC handlers', () => {
     expect(services.recoveryService.restore).not.toHaveBeenCalled();
   });
 
-  it('protects detected pre-existing candidates and excludes current-session autosaves (#1610)', async () => {
+  it('records detected pre-existing candidates and excludes current-session autosaves inside the shared coordinator (#1610 R04)', async () => {
     const services = dependencies();
+    const coordinator = new ProjectOperationCoordinator();
     const candidate = {
       projectRoot,
       recoveryFilePath: `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`,
@@ -231,30 +235,89 @@ describe('recovery IPC handlers', () => {
       savedAtMs: 4_102_444_800_000,
       project,
     };
-    const sessionWritten = new Set([`${project.id}.4102444830000.recovery.json`]);
+    const sessionWritten = new Set<string>();
+    const knownPending = new Set<string>();
     services.autosaveService.getSessionWrittenRecoveryFileNames = vi
       .fn()
-      .mockReturnValue(sessionWritten);
-    services.autosaveService.protectRecoveryFile = vi.fn();
+      .mockImplementation(() => new Set(sessionWritten));
+    services.autosaveService.getKnownPendingHistoricalFileNames = vi
+      .fn()
+      .mockImplementation(() => new Set(knownPending));
+    services.autosaveService.recordKnownPendingHistoricalFile = vi.fn();
     services.recoveryService.detectLatest = vi.fn().mockResolvedValue(candidate);
     registerRecoveryIpcHandlers({
       getMainWindow: () => mainWindow(),
+      coordinator,
       ...services,
     });
     const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DETECT)!;
 
-    await expect(handler(event(), { projectRoot })).resolves.toEqual({
+    // Hold the per-project coordinator with an in-flight autosave write producing C.
+    let releaseAutosave!: () => void;
+    const autosaveHold = coordinator.runExclusive(
+      projectRoot,
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAutosave = () => {
+            sessionWritten.add(`${project.id}.4102444830000.recovery.json`);
+            resolve();
+          };
+        }),
+    );
+
+    const detectPromise = handler(event(), { projectRoot });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Detect must not read sessionWritten before the in-flight autosave finishes.
+    expect(services.recoveryService.detectLatest).not.toHaveBeenCalled();
+
+    releaseAutosave();
+    await autosaveHold;
+
+    await expect(detectPromise).resolves.toEqual({
       ok: true,
       candidate,
     });
     expect(services.recoveryService.detectLatest).toHaveBeenCalledWith(
       projectRoot,
       project,
-      { excludeFileNames: sessionWritten },
+      { excludeFileNames: new Set([`${project.id}.4102444830000.recovery.json`]) },
     );
-    expect(services.autosaveService.protectRecoveryFile).toHaveBeenCalledWith(
+    expect(
+      services.autosaveService.recordKnownPendingHistoricalFile,
+    ).toHaveBeenCalledWith(projectRoot, candidate.recoveryFilePath);
+  });
+
+  it('discards only the explicitly authorized historical recovery file and marks it settled (#1610 R03)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.autosaveService.getProjectSnapshot = vi.fn().mockReturnValue({
       projectRoot,
-      candidate.recoveryFilePath,
+      project,
+      dirty: false,
+      revision: 0,
+    });
+    services.autosaveService.markRecoverySettled = vi.fn();
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DISCARD)!;
+
+    await expect(
+      handler(event(7), { projectRoot, recoveryFilePath }),
+    ).rejects.toThrow('untrusted sender');
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({ ok: true, discarded: true });
+    expect(services.recoveryService.discardCandidate).toHaveBeenCalledWith(
+      projectRoot,
+      recoveryFilePath,
+      project.id,
+    );
+    expect(services.autosaveService.markRecoverySettled).toHaveBeenCalledWith(
+      projectRoot,
+      new Set([`${project.id}.4102444800000.recovery.json`]),
     );
   });
 });

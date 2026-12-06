@@ -98,6 +98,35 @@
 .recovery-prompt[data-recovery-error] {
   border-color: var(--ui-color-error-border);
 }
+.recovery-prompt[data-recovery-stale="true"] {
+  border-color: var(--ui-color-action-warning);
+}
+.recovery-prompt-stale-badge {
+  color: color-mix(in srgb, var(--ui-color-action-warning), var(--ui-color-text-primary) 45%);
+  font-weight: 600;
+}
+.recovery-prompt-stale-message {
+  flex: 1 0 100%;
+  margin: 0;
+  color: var(--ui-color-text-secondary);
+  font: var(--ui-font-secondary);
+}
+.recovery-prompt-confirm {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--ui-color-border);
+  font: var(--ui-font-secondary);
+}
+.recovery-prompt-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
 .recovery-prompt-error {
   flex: 1 0 100%;
   margin: 0;

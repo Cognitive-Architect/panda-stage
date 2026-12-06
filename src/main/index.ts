@@ -426,12 +426,28 @@ async function initialize(): Promise<void> {
       await flaAssetCommitService?.recoverProjectArtifacts(projectRoot, project);
       await flaCharacterCreateService?.recoverProjectArtifacts(projectRoot, project);
     },
-    onProjectSaved: async (projectRoot, project, revision) => {
+    onProjectSaved: async (projectRoot, project, revision, context) => {
+      const source = context?.source ?? 'explicit-save';
       try {
-        await recoveryService.cleanupAfterFormalSave(
+        const settled = autosaveService?.getSettledRecoveryFileNames(
           projectRoot,
-          project.id,
+          source,
         );
+        if (settled) {
+          if (settled.size > 0) {
+            await recoveryService.cleanupAfterFormalSave(
+              projectRoot,
+              project.id,
+              { onlyFileNames: settled },
+            );
+            autosaveService?.markRecoverySettled(projectRoot, settled);
+          }
+        } else if (source === 'explicit-save') {
+          await recoveryService.cleanupAfterFormalSave(
+            projectRoot,
+            project.id,
+          );
+        }
       } catch (error) {
         console.error('Recovery cleanup after formal save failed.', error);
       } finally {
@@ -554,6 +570,7 @@ async function initialize(): Promise<void> {
     projectService,
     recoveryService,
     autosaveService,
+    coordinator: projectOperationCoordinator,
     onProjectContextChanged: () => {
       flaPartPreviewService?.invalidateAll();
       disposeProjectVideoResources();

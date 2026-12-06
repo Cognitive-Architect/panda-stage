@@ -15,6 +15,7 @@ import {
   AutosaveService,
   type AutosaveClock,
 } from '../../src/main/services/AutosaveService';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
 import {
@@ -853,7 +854,10 @@ describe('crash recovery lifecycle', () => {
       dirty: false,
       revision: 0,
     });
-    autosave.protectRecoveryFile(projectRoot, candidateA.recoveryFilePath);
+    autosave.recordKnownPendingHistoricalFile(
+      projectRoot,
+      candidateA.recoveryFilePath,
+    );
 
     // Real autosave rotation in the reopened session writes B1, then B2:
     // A must remain protected on disk while B1 rotates out.
@@ -920,5 +924,373 @@ describe('crash recovery lifecycle', () => {
       name: 'Formally Saved Project',
     });
     expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([]);
+  });
+
+  it('never deletes unreadable or unscanned historical recovery files during rotation or undo (#1610 R01)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    let recoveryTime = RECOVERY_TIME;
+    let blockReadA = false;
+    let failDirectoryScan = false;
+
+    const fsService = new RecoveryFileSystemService();
+    const originalReadText = fsService.readText.bind(fsService);
+    const originalListFiles = fsService.listRecoveryFiles.bind(fsService);
+    let candidateAPath = '';
+    fsService.readText = async (filePath) => {
+      if (blockReadA && path.resolve(filePath) === path.resolve(candidateAPath)) {
+        throw Object.assign(new Error('Temporary EACCES on historical A'), {
+          code: 'EACCES',
+        });
+      }
+      return originalReadText(filePath);
+    };
+    fsService.listRecoveryFiles = async (root) => {
+      if (failDirectoryScan) {
+        throw Object.assign(new Error('Temporary EIO on recovery dir'), {
+          code: 'EIO',
+        });
+      }
+      return originalListFiles(root);
+    };
+
+    const recoveryService = new RecoveryService({
+      fileSystem: fsService,
+      nowMs: () => recoveryTime,
+    });
+    const candidateA = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Historical A Under Transient Fault',
+    });
+    candidateAPath = candidateA.recoveryFilePath;
+    const candidateAName = path.basename(candidateAPath);
+    const candidateAHash = sha256(await readFile(candidateAPath, 'utf8'));
+
+    // 1. Temporary read failure on A -> autosave B1/B2 rotation + undo must leave A untouched.
+    blockReadA = true;
+    const autosave = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    autosave.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session B1' },
+      dirty: true,
+      revision: 1,
+    });
+    await autosave.tick(projectRoot);
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session B2' },
+      dirty: true,
+      revision: 2,
+    });
+    await autosave.tick(projectRoot);
+    expect(await originalListFiles(projectRoot)).toContain(candidateAName);
+    expect(await originalListFiles(projectRoot)).toHaveLength(2);
+    expect(sha256(await readFile(candidateAPath, 'utf8'))).toBe(candidateAHash);
+
+    autosave.update({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 3,
+    });
+    await autosave.stop(projectRoot);
+    expect(await originalListFiles(projectRoot)).toEqual([candidateAName]);
+
+    // When read recovers, A is discoverable again!
+    blockReadA = false;
+    const recoveredAfterReadFix = await recoveryService.detectLatest(
+      projectRoot,
+      formalProject,
+    );
+    expect(recoveredAfterReadFix?.recoveryFilePath).toBe(candidateAPath);
+
+    // 2. Directory scan failure is diagnosable and never causes autosave to delete unknown historical A.
+    failDirectoryScan = true;
+    await expect(
+      recoveryService.detectLatest(projectRoot, formalProject),
+    ).rejects.toMatchObject({ code: 'RECOVERY_READ_FAILED' });
+
+    const autosave2 = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    autosave2.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    recoveryTime += 30_000;
+    autosave2.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session C During Scan Fault' },
+      dirty: true,
+      revision: 1,
+    });
+    await autosave2.tick(projectRoot);
+    expect(await originalListFiles(projectRoot)).toContain(candidateAName);
+    expect(sha256(await readFile(candidateAPath, 'utf8'))).toBe(candidateAHash);
+
+    // Once directory scan recovers, re-detect finds A while excluding session C.
+    failDirectoryScan = false;
+    const afterScanRecovery = await recoveryService.detectLatest(
+      projectRoot,
+      formalProject,
+      {
+        excludeFileNames:
+          autosave2.getSessionWrittenRecoveryFileNames(projectRoot),
+      },
+    );
+    expect(afterScanRecovery?.recoveryFilePath).toBe(candidateAPath);
+    await autosave2.stop(projectRoot);
+  });
+
+  it('preserves unsettled historical A across real AssetImportService persistence and surfaces stale conflict without auto-overwrite (#1610 R03)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    // Use real wall-clock timestamp so AssetImportService's formal write genuinely advances project.json mtime past A.
+    const realNow = Date.now();
+    const candidateATime = realNow + 100;
+    const recoveryService = new RecoveryService({
+      nowMs: () => candidateATime,
+    });
+    const candidateA = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Historical A Before Import',
+    });
+    const candidateAHash = sha256(
+      await readFile(candidateA.recoveryFilePath, 'utf8'),
+    );
+
+    const autosave = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    const projectService = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: (root) => autosave.getProjectSnapshot(root),
+      onProjectSaved: async (root, savedProject, revision, context) => {
+        const source = context?.source ?? 'explicit-save';
+        const settled = autosave.getSettledRecoveryFileNames(root, source);
+        if (settled && settled.size > 0) {
+          await recoveryService.cleanupAfterFormalSave(root, savedProject.id, {
+            onlyFileNames: settled,
+          });
+          autosave.markRecoverySettled(root, settled);
+        }
+        if (revision !== undefined) {
+          autosave.markFormalSaved(root, savedProject, revision);
+        }
+      },
+    });
+    autosave.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    const initialDetected = await recoveryService.detectLatest(
+      projectRoot,
+      formalProject,
+    );
+    expect(initialDetected?.recoveryFilePath).toBe(candidateA.recoveryFilePath);
+    expect(initialDetected?.staleAgainstFormal).toBeUndefined();
+    autosave.recordKnownPendingHistoricalFile(
+      projectRoot,
+      candidateA.recoveryFilePath,
+    );
+
+    // Wait briefly so project.json mtime after AssetImport is strictly newer than candidateATime.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const importService = new AssetImportService({
+      projectService,
+      getCurrentProjectSnapshot: (root) => autosave.getProjectSnapshot(root),
+    });
+    const fixturePng = path.resolve(
+      process.cwd(),
+      'demo-project/assets/bamboo-background.png',
+    );
+    const imported = await importService.importCandidates({
+      projectRoot,
+      baseRevision: 0,
+      project: formalProject,
+      candidates: [
+        { sourcePath: fixturePng, declaredMimeType: 'image/png' },
+      ],
+    });
+    expect(imported.projectChanged).toBe(true);
+    expect(imported.project.assets).toHaveLength(1);
+
+    // Historical A must remain byte-exact on disk!
+    expect(sha256(await readFile(candidateA.recoveryFilePath, 'utf8'))).toBe(
+      candidateAHash,
+    );
+    // Formal project.json has the newly imported asset!
+    const formalAfterImport = await projectService.open(projectRoot);
+    expect(formalAfterImport.project.assets).toHaveLength(1);
+
+    // Detect still discovers A, explicitly marked staleAgainstFormal: true (never silently vanishes!).
+    const detectedAfterImport = await recoveryService.detectLatest(
+      projectRoot,
+      formalAfterImport.project,
+      {
+        excludeFileNames:
+          autosave.getSessionWrittenRecoveryFileNames(projectRoot),
+        knownPendingFileNames:
+          autosave.getKnownPendingHistoricalFileNames(projectRoot),
+      },
+    );
+    expect(detectedAfterImport?.recoveryFilePath).toBe(
+      candidateA.recoveryFilePath,
+    );
+    expect(detectedAfterImport?.staleAgainstFormal).toBe(true);
+
+    // Direct restore is blocked by RECOVERY_STALE so it cannot overwrite the newly imported asset.
+    await expect(
+      recoveryService.restore(
+        projectRoot,
+        candidateA.recoveryFilePath,
+        formalProject.id,
+      ),
+    ).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+
+    // Explicit user-authorized discard removes ONLY A while keeping formal project and assets intact.
+    await recoveryService.discardCandidate(
+      projectRoot,
+      candidateA.recoveryFilePath,
+      formalProject.id,
+    );
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([]);
+    expect((await projectService.open(projectRoot)).project.assets).toHaveLength(
+      1,
+    );
+    await autosave.stop(projectRoot);
+  });
+
+  it('scopes session discard to B while preserving historical A, and settles adopted A only on explicit formal save (#1610 R03)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    let recoveryTime = RECOVERY_TIME;
+    const recoveryService = new RecoveryService({
+      nowMs: () => recoveryTime,
+    });
+
+    // Two historical recovery snapshots: A (pending) and X (older unrelated historical snapshot).
+    const snapshotX = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Older Historical X',
+    });
+    const snapshotXName = path.basename(snapshotX.recoveryFilePath);
+    recoveryTime += 10_000;
+    const snapshotA = await recoveryService.writeRecovery(
+      projectRoot,
+      {
+        ...formalProject,
+        name: 'Pending Historical A',
+      },
+      { onlyFileNames: new Set() },
+    );
+    const snapshotAName = path.basename(snapshotA.recoveryFilePath);
+
+    // Session 2 edits B, writes session autosave B, then chooses discard (不保存并切换/退出).
+    const autosave2 = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    autosave2.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    recoveryTime += 30_000;
+    autosave2.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Discarded Session Edit B' },
+      dirty: true,
+      revision: 1,
+    });
+    await autosave2.tick(projectRoot);
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toHaveLength(3);
+
+    await autosave2.discard(projectRoot, formalProject.id);
+    // Only B was discarded; historical A and X remain intact on disk!
+    const afterDiscard = (await readdir(path.join(projectRoot, 'recovery'))).sort();
+    expect(afterDiscard).toEqual([snapshotAName, snapshotXName].sort());
+
+    // Session 3 reopens, detects A, explicitly restores A (adopts A), and formally saves -> settles A ONLY, not unrelated X!
+    const autosave3 = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    const saveService = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: (root) => autosave3.getProjectSnapshot(root),
+      onProjectSaved: async (root, savedProject, revision, context) => {
+        const source = context?.source ?? 'explicit-save';
+        const settled = autosave3.getSettledRecoveryFileNames(root, source);
+        if (settled && settled.size > 0) {
+          await recoveryService.cleanupAfterFormalSave(root, savedProject.id, {
+            onlyFileNames: settled,
+          });
+          autosave3.markRecoverySettled(root, settled);
+        }
+        if (revision !== undefined) {
+          autosave3.markFormalSaved(root, savedProject, revision);
+        }
+      },
+    });
+    autosave3.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    const restoredA = await recoveryService.restore(
+      projectRoot,
+      snapshotA.recoveryFilePath,
+      formalProject.id,
+    );
+    autosave3.update({
+      projectRoot,
+      project: restoredA.project,
+      dirty: true,
+      revision: 1,
+      adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
+    });
+    await saveService.save(projectRoot, restoredA.project, 1);
+
+    // Adopted A is settled and removed; unrelated unsettled X was NOT silently deleted!
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([
+      snapshotXName,
+    ]);
+    // Explicit discard of X cleans X cleanly.
+    await recoveryService.discardCandidate(
+      projectRoot,
+      snapshotX.recoveryFilePath,
+      formalProject.id,
+    );
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([]);
+    await autosave3.stop(projectRoot);
   });
 });

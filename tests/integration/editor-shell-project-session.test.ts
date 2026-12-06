@@ -874,4 +874,167 @@ describe('EditorShell project session integration', () => {
     expect(harness.store.getSnapshot()).toBe(beforeSnapshot);
     expect(harness.store.history.getSnapshot().undoCount).toBe(0);
   });
+
+  it('guards dirty edits before restore, rejects stale async restore responses, and propagates adopted recovery on save (#1610 R02)', async () => {
+    const recoveredProject = migrateProject({
+      ...structuredClone(exampleProject),
+      name: 'Historical Recovery A',
+    });
+    const recoveryCandidate = candidate(recoveredProject);
+    const store = new EditorProjectStore();
+    const update = vi.fn(async () => ({ ok: true as const }));
+    let resolveDelayedRestore!: (value: { ok: true; candidate: RecoveryCandidate }) => void;
+    const restore = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ ok: true; candidate: RecoveryCandidate }>((resolve) => {
+          resolveDelayedRestore = resolve;
+        }),
+    );
+    const sessionApi: ProjectSessionApi = {
+      open: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        value: {
+          projectRoot,
+          projectFilePath: `${projectRoot}\\project.json`,
+          project: PROJECT,
+          migrated: false,
+          sourceVersion: 1 as const,
+        },
+      })),
+      openRecent: vi.fn(),
+      track: vi.fn(async () => ({ ok: true as const })),
+      stop: vi.fn(async () => ({ ok: true as const })),
+      detect: vi.fn(async () => ({
+        ok: true as const,
+        candidate: recoveryCandidate,
+      })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'saved' as const })),
+    };
+    const session = new EditorShellSession({
+      store,
+      sessionApi,
+      autosaveApi: { update, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: {
+        restore,
+        ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+        discard: vi.fn(async () => ({ ok: true as const, discarded: true as const })),
+      },
+      projectSaveApi: {
+        save: vi.fn(async (req) => ({
+          ok: true as const,
+          value: {
+            projectRoot: req.projectRoot,
+            projectFilePath: `${req.projectRoot}\\project.json`,
+            project: req.project,
+            migrated: false,
+            sourceVersion: 1 as const,
+          },
+        })),
+      },
+    });
+
+    await session.switchProject(PROJECT_ROOT);
+    store.updateProject({ ...PROJECT, name: 'Current Dirty B' }, 'Edit B');
+    const dirtyB = store.getSnapshot()!;
+    expect(dirtyB.dirty).toBe(true);
+    expect(dirtyB.revision).toBe(1);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+
+    // 1. Without explicit overwrite confirmation, restore returns dirty conflict and touches nothing.
+    const conflictResult = await session.restoreRecovery();
+    expect(conflictResult).toMatchObject({ ok: false, conflict: 'dirty' });
+    expect(restore).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toBe(dirtyB);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(session.getSnapshot().recoveryCandidate).toEqual(recoveryCandidate);
+
+    // 2. Start explicitly authorized restore, then mutate revision while restore is in flight -> late response rejected!
+    const inFlightRestore = session.restoreRecovery({ allowDirtyOverwrite: true });
+    store.updateProject({ ...PROJECT, name: 'Newer Edit B2 During Flight' }, 'Edit B2');
+    const dirtyB2 = store.getSnapshot()!;
+    expect(dirtyB2.revision).toBe(2);
+    resolveDelayedRestore({ ok: true, candidate: recoveryCandidate });
+
+    const staleOutcome = await inFlightRestore;
+    expect(staleOutcome).toMatchObject({
+      ok: false,
+      error: { code: 'RECOVERY_CONTEXT_CHANGED' },
+    });
+    expect(store.getSnapshot()).toBe(dirtyB2);
+    expect(store.history.getSnapshot().undoCount).toBe(2);
+    expect(session.getSnapshot().recoveryCandidate).toEqual(recoveryCandidate);
+
+    // 3. Retry with explicit authorization and stable revision -> restores cleanly and flushes adoptedRecoveryFilePath on save.
+    restore.mockResolvedValueOnce({ ok: true, candidate: recoveryCandidate });
+    const restored = await session.restoreRecovery({ allowDirtyOverwrite: true });
+    expect(restored).toEqual({ ok: true, candidate: recoveryCandidate });
+    expect(store.getSnapshot()).toMatchObject({
+      project: { name: 'Historical Recovery A' },
+      dirty: true,
+      revision: 3,
+    });
+    expect(session.getSnapshot().recoveryCandidate).toBeNull();
+    await session.saveCurrentProject();
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adoptedRecoveryFilePath: recoveryCandidate.recoveryFilePath,
+      }),
+    );
+  });
+
+  it('keeps save failure state and retry action intact when error feedback is dismissed, and renders stale/conflict recovery controls (#1610 R02/R03/R05)', async () => {
+    const recoveryCandidate = candidate(PROJECT);
+    const harness = createSession(recoveryCandidate);
+    await harness.session.switchProject(PROJECT_ROOT);
+    harness.store.updateProject({ ...PROJECT, name: 'Unsaved Work' });
+    const dirtySnapshot = harness.store.getSnapshot()!;
+
+    // Dismissing feedback hides the banner text, while Save button retains data-save-state="failed" and stays enabled for retry.
+    const dismissedFailedMarkup = renderWorkbenchCommands(dirtySnapshot, {
+      saveState: 'failed',
+      saveFailureFeedbackDismissed: true,
+      status: '',
+      onDismissStatus: vi.fn(),
+    });
+    expect(dismissedFailedMarkup).not.toContain('data-testid="editor-action-status"');
+    expect(dismissedFailedMarkup).toContain('data-save-state="failed"');
+    expect(dismissedFailedMarkup).toContain('aria-label="保存失败，重试保存"');
+    expect(dismissedFailedMarkup).not.toMatch(
+      /<button(?=[^>]*data-testid="quick-action-save")(?=[^>]*disabled="")[^>]*>/u,
+    );
+
+    // Dirty conflict banner shows explicit confirm & cancel actions.
+    const conflictMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: recoveryCandidate,
+        busy: false,
+        dirtyConflict: true,
+        onRestore: vi.fn(),
+        onConfirmDirtyRestore: vi.fn(),
+        onCancelDirtyRestore: vi.fn(),
+        onIgnore: vi.fn(),
+      }),
+    );
+    expect(conflictMarkup).toContain('data-testid="recovery-dirty-conflict"');
+    expect(conflictMarkup).toContain('data-testid="recovery-conflict-confirm"');
+    expect(conflictMarkup).toContain('data-testid="recovery-conflict-cancel"');
+
+    // Stale-against-formal banner communicates conflict clearly and offers explicit discard exit.
+    const staleMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: { ...recoveryCandidate, staleAgainstFormal: true },
+        busy: false,
+        onRestore: vi.fn(),
+        onIgnore: vi.fn(),
+        onRequestDiscard: vi.fn(),
+        onDiscard: vi.fn(),
+        onRedetect: vi.fn(),
+        onDismiss: vi.fn(),
+      }),
+    );
+    expect(staleMarkup).toContain('data-recovery-stale="true"');
+    expect(staleMarkup).toContain('data-testid="recovery-stale-badge"');
+    expect(staleMarkup).toContain('data-testid="recovery-stale-message"');
+    expect(staleMarkup).toContain('data-testid="recovery-discard-request"');
+  });
 });
