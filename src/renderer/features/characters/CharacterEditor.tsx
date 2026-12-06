@@ -1139,7 +1139,7 @@ export function CharacterEditor({
     {claimAssets}
     <ExpressionEditor
                 character={expressionCharacter}
-                disabled={disabled}
+                disabled={disabled || assemblyPending}
                 graphicDefinitions={flaGraphicDefinitions}
                 imageAssets={imageAssets}
                 isAddOpen={expressionAddOpen}
@@ -1162,11 +1162,11 @@ export function CharacterEditor({
                 onSetDefault={onSetDefaultExpression}
                 onThumbnailError={onThumbnailError}
                 compactDetailWorkspace
-                onPreview={floatMode ? (id) => {
-                  setPreviewExpressionId(id);
+                onPreview={floatMode ? (id, toggle) => {
+                  setPreviewExpressionId(current => toggle && current === id ? undefined : id);
                   setPreviewMouth(false);
                 } : undefined}
-                previewExpressionId={previewMouth ? undefined : previewExpressionId ?? defaultExpression?.id}
+                previewExpressionId={previewMouth ? undefined : previewExpressionId}
                 presentation="landscape"
                 thumbnails={thumbnails}
                 warnings={warnings}
@@ -1933,7 +1933,11 @@ export function CharacterEditor({
               session={assemblySession}
               floatingComposite={{
                 editable: floatOperations === 'parts',
-                expressionPreviewId: floatOperations === 'expressions' ? previewExpressionId : undefined,
+                previewFace: previewMouth ? '$mouth' : previewExpressionId,
+                onSelectFace: (face) => {
+                  if (face !== '$mouth') setPreviewExpressionId(face);
+                  setPreviewMouth(face === '$mouth');
+                },
                 leftOpen,
                 propertiesOpen: rightOpen,
                 controlsOpen: rightOpen && floatProperties === 'part',
@@ -1975,7 +1979,8 @@ export function CharacterEditor({
             <div className="character-float-section-stack" hidden={floatOperations !== 'expressions'}>
               <div className="character-float-expression-heading">
                 <strong id="character-expression-workspace-heading">表情</strong>
-                <Button aria-expanded={expressionAddOpen} className="character-float-expression-add" onClick={() => setExpressionAddOpen(!expressionAddOpen)} variant="secondary">
+                <Button aria-expanded={expressionAddOpen} className="character-float-expression-add" disabled={disabled || assemblyPending}
+                  onClick={() => setExpressionAddOpen(!expressionAddOpen)} variant="secondary">
                   <Plus aria-hidden="true" size={14} /> 添加
                 </Button>
               </div>

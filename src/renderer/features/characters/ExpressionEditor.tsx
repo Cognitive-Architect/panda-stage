@@ -51,7 +51,7 @@ export interface ExpressionEditorProps {
   onSetDefault: (expressionId: string) => void;
   onClearDefault?: () => void;
   previewExpressionId?: string;
-  onPreview?: (expressionId: string) => void;
+  onPreview?: (expressionId: string, toggle?: boolean) => void;
   onThumbnailError: (assetId: string) => void;
 }
 
@@ -371,7 +371,7 @@ function LandscapeExpressionEditor({
 
   useLayoutEffect(() => {
     if (editingExpressionId && compactDetailWorkspace) {
-      editorInput.current?.focus({ preventScroll: true });
+      editorInput.current?.focus();
       editorInput.current?.select();
     } else if (!editingExpressionId) {
       const target = returnFocus.current?.isConnected ? returnFocus.current
@@ -426,7 +426,7 @@ function LandscapeExpressionEditor({
     expression: (typeof expressions)[number],
   ): void => {
     const nextName = expressionRenameValue(editingName, expression.name);
-    if (!nextName || expression.name !== editingOriginalName) return;
+    if (disabled || !nextName || expression.name !== editingOriginalName) return;
     if (onRename(expression.id, nextName) !== false) cancelExpressionEdit();
   };
 
@@ -737,7 +737,7 @@ function LandscapeExpressionEditor({
                           aria-pressed={previewExpressionId === expression.id}
                           className="character-compact-icon-button"
                           data-testid={`expression-preview-${expression.id}`}
-                          onClick={() => onPreview(expression.id)}
+                          onClick={() => onPreview(expression.id, true)}
                           title={
                             previewExpressionId === expression.id
                               ? '停止预览表情'
@@ -817,7 +817,7 @@ function LandscapeExpressionEditor({
                       ) : null}
                     </>
                   }
-                  disabled={disabled}
+                  disabled={disabled && !onPreview}
                   onSelect={onPreview ? () => onPreview(expression.id) : undefined}
                   previewing={previewExpressionId === expression.id}
                   selected={isEditing}

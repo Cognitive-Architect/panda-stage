@@ -137,7 +137,8 @@ interface CharacterAssemblyWorkbenchProps {
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   floatingComposite?: {
     editable: boolean;
-    expressionPreviewId?: string;
+    previewFace?: string;
+    onSelectFace(face: string): void;
     leftOpen: boolean;
     propertiesOpen: boolean;
     controlsOpen: boolean;
@@ -2759,9 +2760,9 @@ function AdaptivePartsAssemblyWorkbench({
                       characterStore.clearDefaultExpression(assemblyCharacter.id);
                     })
                   }
-                  onPreview={(expressionId) => {
+                  onPreview={(expressionId, toggle) => {
                     setPreviewMouthOpen(false);
-                    setPreviewExpressionId(expressionId);
+                    setPreviewExpressionId(current => toggle && current === expressionId ? undefined : expressionId);
                   }}
                   onRemove={(expressionId) =>
                     runImmediateCharacterMutation(() => {
@@ -3617,7 +3618,12 @@ function CompositeCharacterAssemblyWorkbench({
       )?.id ?? expressions[0]?.id ?? ''
     );
   }, [expressions, project.characters, session]);
-  const [selectedFace, setSelectedFace] = useState('');
+  const [standaloneFace, setStandaloneFace] = useState('');
+  const selectedFace = floatingComposite ? floatingComposite.previewFace ?? defaultExpressionId : standaloneFace;
+  const setSelectedFace = (face: string) => {
+    if (floatingComposite) floatingComposite.onSelectFace(face);
+    else setStandaloneFace(face);
+  };
   const [message, setMessage] = useState('');
   const [isLayoutReuseOpen, setIsLayoutReuseOpen] = useState(false);
   const [layoutReuseSourceId, setLayoutReuseSourceId] = useState('');
@@ -3826,7 +3832,7 @@ function CompositeCharacterAssemblyWorkbench({
   }, [floatingComposite, isExpressionPreviewOpen, isFineTuneOpen]);
 
   useEffect(() => {
-    setSelectedFace(defaultExpressionId);
+    setStandaloneFace(defaultExpressionId);
     setMessage('');
     setIsLayoutReuseOpen(false);
     setLayoutReuseSourceId('');
@@ -3837,13 +3843,13 @@ function CompositeCharacterAssemblyWorkbench({
   }, [defaultExpressionId, session.sessionId]);
 
   const activeExpression = expressions.find(
-    (expression) => expression.id === (floatingComposite?.expressionPreviewId ?? selectedFace),
+    (expression) => expression.id === selectedFace,
   );
   const hasMouth = isCharacterCreationSnapshot(session)
     ? Boolean(session.draft.mouthOpenAssetId)
     : Boolean(session.draft.mouthOpenAssetId || session.draft.mouthOpenVisualSource);
   const faceSelection: AssemblyFaceSelection =
-    !floatingComposite?.expressionPreviewId && selectedFace === '$mouth' && hasMouth
+    selectedFace === '$mouth' && hasMouth
       ? { kind: 'mouth' }
       : {
           kind: 'expression',

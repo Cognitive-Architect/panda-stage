@@ -249,6 +249,10 @@ describe('Floating single-image and composite detail (#1181)', () => {
     click(expressions);
     expect(expressions.getAttribute('aria-pressed')).toBe('true');
     expect(confirm).not.toHaveBeenCalled();
+    const expressionId = compositeCharacter.defaultExpressionId!;
+    expect(button(`expression-edit-${expressionId}`).disabled).toBe(true);
+    click(button(`expression-preview-${expressionId}`));
+    expect(button(`expression-preview-${expressionId}`).getAttribute('aria-pressed')).toBe('true');
     expect(characterAssemblySessionStore.getActiveAssemblySessionHandle()!.getSnapshot()!.draft).toEqual(draft);
     click(button('character-detail-back'));
     expect(confirm).toHaveBeenCalledTimes(1);
