@@ -41,11 +41,11 @@ export interface ExpressionEditorProps {
   compactDetailWorkspace?: boolean;
   isAddOpen: boolean;
   onAddOpenChange: (isOpen: boolean) => void;
-  onAdd: (name: string, assetId: string) => void;
+  onAdd: (name: string, assetId: string) => boolean | void;
   onRename: (expressionId: string, name: string) => boolean | void;
   onSetAsset: (expressionId: string, assetId: string) => void;
   onSetSource?: (expressionId: string, source: CharacterFaceSource) => void;
-  onAddGraphic?: (name: string, source: CharacterFaceGraphicSource) => void;
+  onAddGraphic?: (name: string, source: CharacterFaceGraphicSource) => boolean | void;
   onRequestResourceSwap?: (request: ExpressionResourceSwapRequest) => void;
   onRemove: (expressionId: string) => void;
   onSetDefault: (expressionId: string) => void;
@@ -383,6 +383,13 @@ function LandscapeExpressionEditor({
   }, [compactDetailWorkspace, editingExpressionId]);
 
   useEffect(() => {
+    setNewName('');
+    setNewGraphic(undefined);
+    setEditingExpressionId(null);
+    setEditingName('');
+  }, [character.id]);
+
+  useEffect(() => {
     if (newAssetId && imageAssets.some((asset) => asset.id === newAssetId)) {
       return;
     }
@@ -609,10 +616,11 @@ function LandscapeExpressionEditor({
           data-testid="expression-add-form"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!newName.trim() || (!newAssetId && !newGraphic)) return;
-            if (newGraphic) onAddGraphic?.(newName.trim(), newGraphic);
-            else onAdd(newName.trim(), newAssetId);
-            cancelAdd();
+            if (disabled || !newName.trim() || (!newAssetId && !newGraphic)) return;
+            const added = newGraphic
+              ? onAddGraphic?.(newName.trim(), newGraphic)
+              : onAdd(newName.trim(), newAssetId);
+            if (added !== false) cancelAdd();
           }}
         >
           <strong>新表情</strong>

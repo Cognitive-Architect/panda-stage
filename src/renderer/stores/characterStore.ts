@@ -275,7 +275,7 @@ export class CharacterStore {
   claimCharacterAssets(characterId: string, claim: CharacterAssetClaim, expectedSnapshot: EditorProjectSnapshot): Project {
     return this.apply(
       (project) => this.service.claimCharacterAssets(project, characterId, claim),
-      '认领角色表情与说话动画',
+      '批量绑定角色素材',
       expectedSnapshot,
     );
   }

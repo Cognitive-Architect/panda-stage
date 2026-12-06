@@ -613,6 +613,42 @@ div.character-compact-row-main {
   object-fit: contain;
 }
 
+.character-mouth-talking-section {
+  display: grid;
+  gap: var(--ui-space-2);
+  padding-top: var(--ui-space-2);
+  border-top: 1px solid var(--ui-color-separator);
+  min-width: 0;
+}
+
+.character-talking-preview-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ui-space-1);
+}
+
+.adaptive-mouth-head-nod-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+  padding-top: var(--ui-space-2);
+  border-top: 1px solid var(--ui-color-separator);
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.adaptive-mouth-head-nod-actions,
+.adaptive-talking-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+
 /* A & B: Unified asset picker rows in left float operations */
 .character-float-operations .image-asset-picker {
   gap: 6px;

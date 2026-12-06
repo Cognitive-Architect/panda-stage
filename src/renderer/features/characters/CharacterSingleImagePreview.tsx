@@ -1,32 +1,56 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ImageAsset } from '../../../domain';
 import type { ThumbnailState } from '../assets/AssetCard';
-import { CanvasImageResourceSession } from '../canvas/canvasImageResources';
+import { CanvasImageResourceSession, EMPTY_CANVAS_IMAGE_STATE } from '../canvas/canvasImageResources';
 import { getThumbnailFallbackIconKind, ThumbnailStateIcon } from './ThumbnailStateIcon';
+
+const EMPTY_PRELOAD_ASSETS: readonly ImageAsset[] = [];
 
 export function CharacterSingleImagePreview({
   asset,
+  preloadAssets = EMPTY_PRELOAD_ASSETS,
   projectRoot,
   label,
   thumbnail,
 }: {
   asset: ImageAsset;
+  preloadAssets?: readonly ImageAsset[];
   projectRoot: string;
   label: string;
   thumbnail?: ThumbnailState;
 }): React.JSX.Element {
-  const key = JSON.stringify([projectRoot, asset.id, asset.sha256]);
-  const [preview, setPreview] = useState<{ key: string; src: string }>();
+  const sessionRef = useRef<CanvasImageResourceSession | null>(null);
+  const [imageResult, setImageResult] = useState<{
+    projectRoot: string;
+    state: typeof EMPTY_CANVAS_IMAGE_STATE;
+  }>({ projectRoot: '', state: EMPTY_CANVAS_IMAGE_STATE });
+  const assets = useMemo(() => {
+    const byId = new Map<string, ImageAsset>([[asset.id, asset]]);
+    for (const candidate of preloadAssets) {
+      if (!byId.has(candidate.id)) byId.set(candidate.id, candidate);
+    }
+    return [...byId.values()];
+  }, [asset, preloadAssets]);
+  const assetsKey = JSON.stringify([projectRoot, assets.map(({ id, sha256 }) => [id, sha256])]);
+
   useEffect(() => {
     const session = new CanvasImageResourceSession();
-    session.reconcile({ contextKey: projectRoot, projectRoot, assets: [asset] }, (state) => {
-      const image = state.images.get(asset.id);
-      if (image) setPreview({ key, src: image.src });
-    });
-    return () => session.dispose();
-  }, [asset, key, projectRoot]);
+    sessionRef.current = session;
+    return () => {
+      sessionRef.current = null;
+      session.dispose();
+    };
+  }, []);
 
-  const src = preview?.key === key ? preview.src : thumbnail?.status === 'ready' ? thumbnail.dataUrl : null;
+  useEffect(() => {
+    sessionRef.current?.reconcile(
+      { contextKey: projectRoot, projectRoot, assets },
+      (state) => setImageResult({ projectRoot, state }),
+    );
+  }, [assets, assetsKey, projectRoot]);
+
+  const decoded = imageResult.projectRoot === projectRoot ? imageResult.state.images.get(asset.id) : undefined;
+  const src = decoded?.src ?? (thumbnail?.status === 'ready' ? thumbnail.dataUrl : null);
   return src ? <img alt={label} draggable={false} src={src} /> :
     <ThumbnailStateIcon kind={getThumbnailFallbackIconKind(thumbnail)} />;
 }

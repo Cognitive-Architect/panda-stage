@@ -1195,12 +1195,34 @@
   cursor: pointer;
 }
 
-.adaptive-parts-assembly-header .adaptive-parts-assembly-join-shot {
+.adaptive-parts-assembly-header-actions {
   grid-column: 3;
   justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+}
+
+.adaptive-parts-assembly-header .adaptive-parts-assembly-join-shot {
   min-height: var(--ui-touch-regular);
   margin: 0;
   white-space: nowrap;
+}
+
+.adaptive-parts-assembly-close {
+  display: inline-flex;
+  box-sizing: border-box;
+  width: var(--ui-touch-regular);
+  min-width: var(--ui-touch-regular);
+  min-height: var(--ui-touch-regular);
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-work);
+  cursor: pointer;
 }
 
 .adaptive-parts-assembly-join-shot:disabled {

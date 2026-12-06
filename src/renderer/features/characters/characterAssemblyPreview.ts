@@ -36,7 +36,8 @@ export type CharacterAssemblySnapshotUnion =
 export type AssemblyFaceSelection =
   | { kind: 'expression'; expressionId: string }
   | { kind: 'mouth' }
-  | { kind: 'pose'; poseId: string };
+  | { kind: 'pose'; poseId: string }
+  | { kind: 'talking'; expressionId: string; elapsedMs: number };
 
 export interface AssemblyHeadMotionTestToken {
   sessionId: number;
@@ -778,7 +779,7 @@ export function buildCharacterAssemblyPreviewVisual(
   if (!defaultExpression) return null;
 
   const selectedExpression =
-    selection.kind === 'expression'
+    selection.kind === 'expression' || selection.kind === 'talking'
       ? expressions.find(
           (expression) => expression.id === selection.expressionId,
         )
@@ -841,6 +842,7 @@ export function buildCharacterAssemblyPreviewVisual(
     mouthOverrideAssetId: mouthAssetId ?? null,
     mouthOpen: selection.kind === 'mouth',
     ...(mouthPose ? { mouthPose } : {}),
+    ...(selection.kind === 'talking' ? { talkingAnimationElapsedMs: selection.elapsedMs } : {}),
     anchor: layer.anchor,
     x: layer.x,
     y: layer.y,
@@ -884,6 +886,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
   previewExpressionId?: string | null,
   previewMouthOpen = false,
   previewMouthPoseId?: string,
+  talkingAnimationElapsedMs?: number,
 ): LayerVisualParts | null {
   const existing = project.characters.find(
     (candidate): candidate is AdaptivePartsCharacter =>
@@ -963,6 +966,7 @@ export function buildAdaptivePartsAssemblyPreviewVisual(
     mouthOverrideAssetId: previewMouthOpen ? (character.mouthOpenAssetId ?? null) : null,
     ...(previewMouthOpen && character.mouthOpenVisualSource ? { mouthOpen: true } : {}),
     ...(mouthPose ? { mouthPose } : {}),
+    ...(talkingAnimationElapsedMs !== undefined ? { talkingAnimationElapsedMs } : {}),
     anchor: layer.anchor,
     x: layer.x,
     y: layer.y,

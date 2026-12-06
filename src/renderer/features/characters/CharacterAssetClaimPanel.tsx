@@ -95,6 +95,7 @@ export function CharacterAssetClaimPanel({
 
   return (
     <section className="graphic-face-options" aria-label="批量绑定素材">
+      <p className="character-claim-scope">一次追加 3 个表情，并更新角色通用说话动画。</p>
       {imageAssets.length === 0 && graphics.length === 0 ? <p>请先在素材库导入表情图片或 FLA 元件。</p> : null}
       {draft.expressions.map(({ name, source, preview, attempt }, index) => {
         const image = source?.kind === 'image' ? imageAssets.find(asset => asset.id === source.assetId) : undefined;

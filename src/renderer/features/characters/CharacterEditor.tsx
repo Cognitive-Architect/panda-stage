@@ -1,7 +1,7 @@
 import { MouthPoseSetEditor } from './MouthPoseSetEditor';
 import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowLeft, Pencil, Play, Plus, RefreshCw, X } from 'lucide-react';
+import { ArrowLeft, Pencil, Play, Plus, RefreshCw, Square, X } from 'lucide-react';
 import { CharacterFloatHost } from './characterFloatHost';
 import { CharacterSingleImagePreview } from './CharacterSingleImagePreview';
 import { CharacterFloatPanel } from './CharacterFloatPanel';
@@ -15,6 +15,12 @@ import {
   type ImageAsset,
   type Project,
 } from '../../../domain';
+import {
+  isCharacterTalkingSourceAvailable,
+  listCharacterTalkingSources,
+  listTalkingAnimationImageIds,
+  resolveCharacterTalkingFace,
+} from '../../../domain/selectors/characterFaceSource';
 import type { ThumbnailState } from '../assets/AssetCard';
 import type { CharacterAssemblyEditTarget, CharacterAssemblySnapshot } from '../../stores/characterAssemblySessionStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -447,14 +453,18 @@ export function CharacterEditor({
   const [floatOperations, setFloatOperations] = useState<'parts' | 'expressions' | 'mouth'>('parts');
   const [floatProperties, setFloatProperties] = useState<'part' | 'character'>('part');
   const [previewExpressionId, setPreviewExpressionId] = useState<string>();
+  const [talkingExpressionId, setTalkingExpressionId] = useState<string>();
   const [previewMouth, setPreviewMouth] = useState(false);
   const [mouthPosePreviewId, setMouthPosePreviewId] = useState<string>();
+  const [talkingPreviewPlaying, setTalkingPreviewPlaying] = useState(false);
+  const [talkingPreviewElapsedMs, setTalkingPreviewElapsedMs] = useState(0);
   const [precisionTarget, setPrecisionTarget] = useState<HTMLDivElement | null>(null);
   const storeSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const resolvedProject = project ?? projectSnapshot?.project ?? storeSnapshot?.project;
   const flaGraphicDefinitions = useMemo(
     () => resolvedProject?.animations.filter(isFlaGraphicDefinition) ?? [],
@@ -530,11 +540,75 @@ export function CharacterEditor({
   );
   const talkingHeadSettingsVisible =
     view !== 'expression' &&
-    !(
-      presentation === 'landscape' &&
-      view === 'detail' &&
-      (floatMode ? !rightOpen || floatProperties !== 'character' : activeWorkspace !== 'settings')
-    );
+    (floatMode
+      ? floatOperations === 'mouth'
+      : !(presentation === 'landscape' && view === 'detail' && activeWorkspace !== 'settings'));
+
+  const activeTalkingPreviewExpressionId =
+    character && character.mode !== 'adaptive-parts'
+      ? (character.expressions.find((entry) => entry.id === talkingExpressionId)?.id ??
+          character.expressions.find((entry) => entry.id === previewExpressionId)?.id ??
+          character.defaultExpressionId ??
+          character.expressions[0]?.id)
+      : undefined;
+  const activeTalkingDedicated =
+    activeTalkingPreviewExpressionId && character
+      ? character.expressionTalkingSources?.[activeTalkingPreviewExpressionId]
+      : undefined;
+  const hasAvailableTalkingSource = Boolean(
+    resolvedProject &&
+      character &&
+      ((activeTalkingDedicated &&
+        isCharacterTalkingSourceAvailable(
+          resolvedProject,
+          activeTalkingDedicated.animationId,
+          activeTalkingDedicated.playback,
+        )) ||
+        (character.talkingAnimationId &&
+          isCharacterTalkingSourceAvailable(
+            resolvedProject,
+            character.talkingAnimationId,
+            character.talkingAnimationPlayback,
+          ))),
+  );
+  const talkingPreloadAssets = useMemo(() => {
+    if (!talkingPreviewPlaying || !resolvedProject || !character) return [];
+    const ids = new Set<string>();
+    for (const source of listCharacterTalkingSources(character)) {
+      const animation = resolvedProject.animations.find((entry) => entry.id === source.animationId);
+      if (!animation) continue;
+      for (const id of listTalkingAnimationImageIds(animation)) ids.add(id);
+    }
+    return imageAssets.filter((asset) => ids.has(asset.id));
+  }, [character, imageAssets, resolvedProject, talkingPreviewPlaying]);
+
+  useEffect(() => {
+    setPreviewExpressionId(undefined);
+    setTalkingExpressionId(undefined);
+    setSwapDialog(null);
+    setTalkingPreviewPlaying(false);
+    setTalkingPreviewElapsedMs(0);
+    setPreviewMouth(false);
+    setMouthPosePreviewId(undefined);
+    setIsTalkingHeadMotionPreviewing(false);
+    setHasStartedTalkingHeadMotionPreview(false);
+  }, [character?.id, projectInstanceId, projectSnapshot?.projectRoot]);
+
+  useEffect(() => {
+    if (!talkingPreviewPlaying || !hasAvailableTalkingSource || (floatMode && floatOperations !== 'mouth')) {
+      setTalkingPreviewPlaying(false);
+      setTalkingPreviewElapsedMs(0);
+      return undefined;
+    }
+    const startedAt = performance.now();
+    let frameId = 0;
+    const tick = (now: number): void => {
+      setTalkingPreviewElapsedMs(Math.max(0, now - startedAt));
+      frameId = window.requestAnimationFrame(tick);
+    };
+    frameId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(frameId);
+  }, [floatMode, floatOperations, hasAvailableTalkingSource, talkingPreviewPlaying]);
 
   useEffect(() => {
     if (!character) return;
@@ -625,7 +699,8 @@ export function CharacterEditor({
       playback={expressionCharacter.talkingAnimationPlayback}
       disabled={disabled || assemblyPending} onApply={onSetTalkingAnimation} />
       {onSetExpressionTalkingAnimation ? <ExpressionTalkingAnimationPicker key={expressionCharacter.id + ':expression-talking'}
-        character={expressionCharacter} disabled={disabled || assemblyPending} onApply={onSetExpressionTalkingAnimation} /> : null}
+        character={expressionCharacter} disabled={disabled || assemblyPending} onApply={onSetExpressionTalkingAnimation}
+        onSelectExpression={setTalkingExpressionId} /> : null}
     </>
   ) : null;
   const headedCompositeCharacter: HeadedCompositeCharacter | null =
@@ -679,6 +754,8 @@ export function CharacterEditor({
     if (next !== 'mouth') {
       setPreviewMouth(false);
       setMouthPosePreviewId(undefined);
+      setTalkingPreviewPlaying(false);
+      setIsTalkingHeadMotionPreviewing(false);
     }
   };
   const selectAssemblyObject = (target: CharacterAssemblyEditTarget): void => {
@@ -720,6 +797,7 @@ export function CharacterEditor({
     `character-talking-head-intensity-${character.id}`;
   const talkingHeadIntensityLabelId =
     `character-talking-head-label-${character.id}`;
+  const talkingHeadDisabled = disabled || assemblyPending;
   const talkingHeadSettings = headedCompositeCharacter ? (
     <section
       aria-labelledby={talkingHeadIntensityLabelId}
@@ -750,7 +828,7 @@ export function CharacterEditor({
         <input
           aria-label="点头强度"
           data-testid="character-talking-head-intensity"
-          disabled={disabled}
+          disabled={talkingHeadDisabled}
           id={talkingHeadIntensityInputId}
           max={200}
           min={0}
@@ -788,7 +866,7 @@ export function CharacterEditor({
             className="character-talking-head-default-button"
             data-testid="character-talking-head-restore-default"
             disabled={
-              disabled || talkingHeadMotionIntensityPercent === 100
+              talkingHeadDisabled || talkingHeadMotionIntensityPercent === 100
             }
             onClick={() => setTalkingHeadMotionIntensityPercent(100)}
             type="button"
@@ -797,7 +875,7 @@ export function CharacterEditor({
           </button>
         </div>
       </div>
-      {hasStartedTalkingHeadMotionPreview && project ? (
+      {!floatMode && hasStartedTalkingHeadMotionPreview && project ? (
         <CharacterTalkingHeadMotionPreview
           character={headedCompositeCharacter}
           intensityPercent={talkingHeadMotionIntensityPercent}
@@ -822,7 +900,7 @@ export function CharacterEditor({
             <button
               className="character-default-revert"
               data-testid="character-talking-head-revert"
-              disabled={disabled}
+              disabled={talkingHeadDisabled}
               onClick={() => {
                 setTalkingHeadMotionIntensityPercent(
                   persistedTalkingHeadMotionIntensityPercent,
@@ -836,7 +914,7 @@ export function CharacterEditor({
             <button
               className="character-default-apply"
               data-testid="character-talking-head-apply"
-              disabled={disabled}
+              disabled={talkingHeadDisabled}
               onClick={() => {
                 setIsTalkingHeadMotionPreviewing(false);
                 onSetTalkingHeadMotionIntensityPercent(
@@ -1135,7 +1213,7 @@ export function CharacterEditor({
               </div>
             ) : null;
   const claimAssets = projectSnapshot ? (
-    <CharacterAssetClaimPanel character={expressionCharacter} snapshot={projectSnapshot}
+    <CharacterAssetClaimPanel key={expressionCharacter.id} character={expressionCharacter} snapshot={projectSnapshot}
       imageAssets={imageAssets} thumbnails={thumbnails} onThumbnailError={onThumbnailError}
       disabled={disabled || assemblyPending} />
   ) : null;
@@ -1169,6 +1247,8 @@ export function CharacterEditor({
                 onPreview={floatMode ? (id, toggle) => {
                   setPreviewExpressionId(current => toggle && current === id ? undefined : id);
                   setPreviewMouth(false);
+                  setMouthPosePreviewId(undefined);
+                  setTalkingPreviewPlaying(false);
                 } : undefined}
                 previewExpressionId={previewMouth ? undefined : previewExpressionId}
                 presentation="landscape"
@@ -1270,7 +1350,7 @@ export function CharacterEditor({
                 </div>
               ) : null}
             </section>
-            {talkingHeadSettings}</>);
+            {floatMode ? null : talkingHeadSettings}</>);
   const singleMouth = singleImageCharacter && expressionCharacter ? (() => {
             const mouthVisualSource = expressionCharacter.mouthOpenVisualSource;
             const mouthGraphicDef = mouthVisualSource
@@ -1385,12 +1465,24 @@ export function CharacterEditor({
     const mouthPoseSource = floatOperations === 'mouth' && character.mouthPoseSet?.poses.find(
       (pose) => pose.id === mouthPosePreviewId,
     )?.source;
-    const shownSource = mouthPoseSource
-      ? (mouthPoseSource.kind === 'fla-graphic' ? mouthPoseSource : undefined)
-      : showMouth ? character.mouthOpenVisualSource : shownExpression?.visualSource;
-    const shownAssetId = mouthPoseSource
-      ? (mouthPoseSource.kind === 'image' ? mouthPoseSource.assetId : undefined)
-      : showMouth ? character.mouthOpenAssetId : shownExpression?.assetId;
+    const talkingFace =
+      floatMode === 'single-image' && floatOperations === 'mouth' && talkingPreviewPlaying && resolvedProject
+        ? resolveCharacterTalkingFace(resolvedProject, character, activeTalkingPreviewExpressionId, talkingPreviewElapsedMs)
+        : null;
+    const talkingGraphicSource =
+      talkingFace?.source.kind === 'fla-graphic'
+        ? talkingFace.source
+        : undefined;
+    const shownSource = talkingGraphicSource
+      ? talkingGraphicSource
+      : mouthPoseSource
+        ? (mouthPoseSource.kind === 'fla-graphic' ? mouthPoseSource : undefined)
+        : showMouth ? character.mouthOpenVisualSource : shownExpression?.visualSource;
+    const shownAssetId = talkingFace
+      ? (talkingFace.source.kind === 'image' ? talkingFace.source.assetId : undefined)
+      : mouthPoseSource
+        ? (mouthPoseSource.kind === 'image' ? mouthPoseSource.assetId : undefined)
+        : showMouth ? character.mouthOpenAssetId : shownExpression?.assetId;
     const shownAsset = imageAssets.find(asset => asset.id === shownAssetId);
     const shownThumbnail = shownAssetId ? thumbnails[shownAssetId] : undefined;
     const leftId = floatId + '-operations';
@@ -1743,6 +1835,23 @@ export function CharacterEditor({
       <CharacterCompactObjectRow
         actions={
           <>
+            {compositeMouthConfigured ? (
+              <button
+                aria-label={previewMouth ? '停止预览张嘴' : '预览张嘴'}
+                aria-pressed={previewMouth}
+                className="character-compact-icon-button character-float-mouth-preview-button"
+                data-testid="character-assembly-mouth-preview-button"
+                onClick={() => {
+                  setMouthPosePreviewId(undefined);
+                  setTalkingPreviewPlaying(false);
+                  setPreviewMouth(!previewMouth);
+                }}
+                title={previewMouth ? '停止预览张嘴' : '预览张嘴'}
+                type="button"
+              >
+                <Play aria-hidden="true" size={16} />
+              </button>
+            ) : null}
             <button
               aria-label="更换张嘴脸"
               className="character-compact-icon-button"
@@ -1765,6 +1874,7 @@ export function CharacterEditor({
                     danger: true,
                     testId: 'character-assembly-mouth-clear',
                     onSelect: () => {
+                      setPreviewMouth(false);
                       if (compositeMouthVisualSource) onSetAssemblyMouthSource?.(null);
                       else onSetAssemblyMouthAsset(null);
                     },
@@ -1833,6 +1943,7 @@ export function CharacterEditor({
                   className="character-compact-icon-button character-float-mouth-preview-button"
                   onClick={() => {
                     setMouthPosePreviewId(undefined);
+                    setTalkingPreviewPlaying(false);
                     setPreviewMouth(!previewMouth);
                   }}
                   title={previewMouth ? '停止预览张嘴' : '预览张嘴'}
@@ -1950,10 +2061,17 @@ export function CharacterEditor({
                 previewFace: previewMouth ? '$mouth' : previewExpressionId,
                 onSelectFace: (face) => {
                   setMouthPosePreviewId(undefined);
+                  setTalkingPreviewPlaying(false);
                   if (face !== '$mouth') setPreviewExpressionId(face);
                   setPreviewMouth(face === '$mouth');
                 },
                 mouthPosePreviewId: floatOperations === 'mouth' ? mouthPosePreviewId : undefined,
+                talkingPreviewExpressionId: floatOperations === 'mouth' && talkingPreviewPlaying ? activeTalkingPreviewExpressionId : undefined,
+                talkingPreviewElapsedMs: floatOperations === 'mouth' && talkingPreviewPlaying ? talkingPreviewElapsedMs : undefined,
+                talkingHeadPreview: headedCompositeCharacter && floatOperations === 'mouth' && isTalkingHeadMotionPreviewing
+                  ? { playing: true, intensityPercent: talkingHeadMotionIntensityPercent }
+                  : undefined,
+                onStopTalkingHeadPreview: () => setIsTalkingHeadMotionPreviewing(false),
                 leftOpen,
                 propertiesOpen: rightOpen,
                 controlsOpen: rightOpen && floatProperties === 'part',
@@ -1965,9 +2083,9 @@ export function CharacterEditor({
               }}
             /> : null
           ) : shownSource ? (
-            <GraphicFacePreview source={shownSource} label={character.name} />
+            <GraphicFacePreview evaluatedGraphic={talkingFace?.asset.flaGraphic} source={shownSource} label={character.name} />
           ) : shownAsset && projectSnapshot ? (
-            <CharacterSingleImagePreview asset={shownAsset} projectRoot={projectSnapshot.projectRoot} label={character.name} thumbnail={shownThumbnail} />
+            <CharacterSingleImagePreview asset={shownAsset} preloadAssets={talkingPreloadAssets} projectRoot={projectSnapshot.projectRoot} label={character.name} thumbnail={shownThumbnail} />
           ) : (
             <CharacterThumbnailFallback assetConfigured={Boolean(defaultExpression)} assetResolved={defaultAssetResolved} thumbnail={defaultThumbnail} />
           )}
@@ -1990,12 +2108,35 @@ export function CharacterEditor({
             </div>
             <div className="character-float-section-stack" hidden={floatOperations !== 'mouth'}>
               {floatMouthRow}
-              <MouthPoseSetEditor characterId={character.id} disabled={disabled || assemblyPending}
+              <MouthPoseSetEditor characterId={character.id} defaultOpen disabled={disabled || assemblyPending}
                 previewPoseId={mouthPosePreviewId}
                 onPreviewPose={(id) => {
                   setPreviewMouth(false);
+                  setTalkingPreviewPlaying(false);
                   setMouthPosePreviewId(id ?? undefined);
                 }} />
+              {talkingAnimationPicker ? (
+                <section aria-label="说话动画" className="character-mouth-talking-section" data-testid="character-mouth-talking-section">
+                  {talkingAnimationPicker}
+                  {hasAvailableTalkingSource ? (
+                    <Button
+                      aria-pressed={talkingPreviewPlaying}
+                      className="character-talking-preview-toggle"
+                      data-testid="character-talking-preview-toggle"
+                      onClick={() => {
+                        setPreviewMouth(false);
+                        setMouthPosePreviewId(undefined);
+                        setTalkingPreviewPlaying((playing) => !playing);
+                      }}
+                      variant="secondary"
+                    >
+                      {talkingPreviewPlaying ? <Square aria-hidden="true" size={14} /> : <Play aria-hidden="true" size={14} />}
+                      <span>{talkingPreviewPlaying ? '停止预览' : '预览说话动画'}</span>
+                    </Button>
+                  ) : null}
+                </section>
+              ) : null}
+              {talkingHeadSettings}
             </div>
             <div className="character-float-section-stack" hidden={floatOperations !== 'expressions'}>
               <div className="character-float-expression-heading">
