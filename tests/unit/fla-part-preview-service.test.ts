@@ -484,8 +484,8 @@ describe('F1-02 Main part preview service', () => {
       'parts',
       false,
       DEFAULT_SCENE_MATRICES,
-      '修仙男-cilisucai.com1/修仙男-cilisucai.com2',
-      R05_SOURCE_SHA256,
+      'Independent Graphic',
+      '0'.repeat(64),
       true,
     );
     const { previewService } = rasterizerFor(data);
@@ -505,7 +505,7 @@ describe('F1-02 Main part preview service', () => {
       renderTargetId: data.graphicTargetId,
       kind: 'graphic-symbol',
       sceneIndex: null,
-      sourceLibraryItemName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2',
+      sourceLibraryItemName: 'Independent Graphic',
       selectedFrameIndex: 0,
       frameSelectionBasis: 'approved Graphic root frame selected through Main prepared source',
     });
@@ -516,8 +516,6 @@ describe('F1-02 Main part preview service', () => {
   });
 
   it.each([
-    { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com20', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'parts', selectedFrameIndex: 0 },
-    { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: '0'.repeat(64), sceneKind: 'parts', selectedFrameIndex: 0 },
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'visible-text', selectedFrameIndex: 0 },
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'parts', selectedFrameIndex: 1 },
   ] as const)(

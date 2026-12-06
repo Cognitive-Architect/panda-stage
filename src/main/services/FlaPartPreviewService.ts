@@ -40,7 +40,6 @@ import {
   type AffineMatrix2D,
 } from '../../shared/affine-matrix';
 import type { FlaGraphicGroupEditPreview } from '../../shared/fla-graphic-instance-api';
-import { isR05SafeGraphicSource } from '../../shared/fla-character-import-safe-graphic-targets';
 import {
   FLA_STATIC_TEXT_LIMITS,
   hasUnresolvedFlaStaticTextPlaceholder,
@@ -2696,16 +2695,11 @@ export class FlaPartPreviewService {
           `graphic-symbol\u0000${symbol.sourceLibraryItemName}\u0000${symbol.userLabel}`,
         ) === active.request.target.renderTargetId,
       );
-      if (!graphicMatch ||
-          !isR05SafeGraphicSource(
-            sourceIdentity.originalSourceSha256 ?? sourceIdentity.sha256,
-            graphicMatch.sourceLibraryItemName,
-            selectedFrameIndex,
-          ) ||
+      if (!graphicMatch || selectedFrameIndex !== 0 ||
           !isVisibleFrameZeroSceneGraphicReference(prepared.source, graphicMatch.sourceLibraryItemName)) {
         return this.failure(
           'TARGET_NOT_FOUND',
-          'The requested Graphic root is not an approved complete character target in this FLA session',
+          'The requested Graphic root is not visibly referenced at its initial frame in this FLA session',
           active.request,
         );
       }
