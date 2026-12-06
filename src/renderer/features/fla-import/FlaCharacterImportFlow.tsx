@@ -38,6 +38,8 @@ import {
 } from '../../stores/EditorProjectStore';
 import {
   FlaCharacterCreateOperationError,
+  canConfirmFlaCharacterPreview,
+  type ConfirmableFlaCharacterPreview,
 } from './createCharacterFromPreparedParts';
 import {
   clearPendingFlaCharacterCreateCredential,
@@ -65,25 +67,20 @@ import { FlaCharacterImportPartsControl } from './FlaCharacterImportPartsControl
 import { VisibleBoundsThumbnail } from '../characters/VisibleBoundsThumbnail';
 import '../../styles/features/fla-import/f1-04--character-import.css';
 
-export type EditableFlaCharacterPreview = Extract<
-  FlaPartPreviewResponse,
-  { ok: true; status: 'PREVIEW_READY'; capability: 'EDITABLE_PARTS_READY' }
->;
-
 export interface FlaCharacterImportAttempt {
   lifecycle: FlaInspectionLifecycle;
   operation: FlaInspectionOperation;
 }
 
 export type CreateFlaCharacter = (
-  preview: EditableFlaCharacterPreview,
+  preview: ConfirmableFlaCharacterPreview,
   name: string,
   operationId: string,
 ) => Promise<FlaCharacterCreateOutcome>;
 
 export type QueryFlaCharacterCreateStatus = (
   operationId: string,
-  preview: EditableFlaCharacterPreview,
+  preview: ConfirmableFlaCharacterPreview,
   baseSnapshot: EditorProjectSnapshot,
   openInstanceId: number,
 ) => Promise<FlaCharacterCreateStatusResponse>;
@@ -100,7 +97,7 @@ type CreateOperationOutcome =
 
 interface PendingCreateOperation {
   operationId: string;
-  preview: EditableFlaCharacterPreview;
+  preview: ConfirmableFlaCharacterPreview;
   baseSnapshot: EditorProjectSnapshot;
   openInstanceId: number;
   credential: PendingFlaCharacterCreateCredential;
@@ -447,7 +444,9 @@ export function FlaCharacterImportFlow({
           setStatusMessage(`${response.partPreviews.length} 个零件已准备好。`);
           transition('preview-ready');
         } else {
-          setStatusMessage('此对象目前只能作为整图导入，无法分别编辑零件。这个入口暂不支持创建整图角色。');
+          setStatusMessage(canConfirmFlaCharacterPreview(response)
+            ? '此元件可创建为整图角色。'
+            : '此画面需要按静态图或帧序列导入。也可选择独立元件创建角色。');
           transition('whole-image-only');
         }
         return;
@@ -1309,10 +1308,8 @@ export function FlaCharacterImportFlow({
       return;
     }
     if (
-      phaseRef.current !== 'preview-ready' ||
-      !preview?.ok ||
-      preview.status !== 'PREVIEW_READY' ||
-      preview.capability !== 'EDITABLE_PARTS_READY' ||
+      (phaseRef.current !== 'preview-ready' && phaseRef.current !== 'whole-image-only') ||
+      !canConfirmFlaCharacterPreview(preview) ||
       !name.trim() ||
       invalidatedRef.current
     ) return;
@@ -1415,8 +1412,8 @@ export function FlaCharacterImportFlow({
     name.trim().length > 0 &&
     !invalidatedRef.current;
   const canCreate = (!hasPendingOperation &&
-    phase === 'preview-ready' &&
-    Boolean(editablePreview) &&
+    (phase === 'preview-ready' || phase === 'whole-image-only') &&
+    canConfirmFlaCharacterPreview(preview) &&
     name.trim().length > 0 &&
     !invalidatedRef.current) || canCreateGraphic;
   const canQueryStatus = hasPendingOperation && phase !== 'committing' && !recoveryBusy;
@@ -1430,7 +1427,9 @@ export function FlaCharacterImportFlow({
         operationOutcome === 'FAILED' ||
         operationOutcome === 'NOT_FOUND'
       ? '重新创建角色'
-      : '创建角色';
+      : preview?.ok && preview.capability === 'WHOLE_IMAGE_ONLY' && canConfirmFlaCharacterPreview(preview)
+        ? '创建整图角色'
+        : '创建角色';
 
   return createPortal(
     <div
@@ -1567,8 +1566,8 @@ export function FlaCharacterImportFlow({
                       <span className="fla-character-import-target-copy">
                         <strong>{entry.target.userLabel}</strong>
                         <small>{entry.target.kind === 'graphic-symbol'
-                          ? '独立姿势（PNG 零件）'
-                          : enabled ? `${entry.target.frameCount} 个整体姿势（PNG 零件）` : '暂不可用'}</small>
+                          ? '独立 Graphic 姿势'
+                          : enabled ? `${entry.target.frameCount} 个整体姿势` : '暂不可用'}</small>
                         {!enabled ? <small>这个对象目前无法安全还原。</small> : null}
                       </span>
                     </button>
@@ -1631,7 +1630,7 @@ export function FlaCharacterImportFlow({
                     />
                   ) : previewImages && phase !== 'inspecting' && phase !== 'selecting' && phase !== 'preparing' ? (
                     <img
-                      alt={phase === 'whole-image-only' ? 'FLA 原始整图（仅供参考）' : '角色组装预览'}
+                      alt={phase === 'whole-image-only' ? 'FLA 整图预览' : '角色组装预览'}
                       className="fla-character-import-reassembled"
                       data-testid={phase === 'whole-image-only' || !previewImages.reassembled
                         ? 'fla-character-import-source'

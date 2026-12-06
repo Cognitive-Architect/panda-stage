@@ -515,6 +515,22 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
+  it('retains the native image for explicit whole-image creation only on a standalone Graphic preview', async () => {
+    const data = await fixture();
+    const { previewService, outputs } = rasterizerFor(data);
+    if (!data.graphicTargetId) throw new Error('Expected a Graphic fixture target');
+    const response = await previewService.preview({
+      ...request(),
+      target: { renderTargetId: data.graphicTargetId, selectedFrameIndex: 0 },
+    });
+    expect(response).toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canCreateWholeImageCharacter: true });
+    if (!response.ok) throw new Error(response.error.message);
+    const batch = previewService.getPreparedBatch(response.planId, SESSION_ID, 1);
+    expect(batch?.parts).toEqual([]);
+    expect(batch?.wholeImage?.bytes).toEqual(outputs[0]);
+    previewService.close();
+  });
+
   it.each([
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'visible-text', selectedFrameIndex: 0 },
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'parts', selectedFrameIndex: 1 },

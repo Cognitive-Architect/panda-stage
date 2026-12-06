@@ -806,7 +806,7 @@ export function CharacterManager({
 
   const pendingImportedNoticeRef = useRef<string | undefined>(undefined);
 
-  const openCreatedAdaptiveCharacter = (
+  const openImportedCharacter = (
     characterId: string,
     notice?: string,
   ): boolean => {
@@ -814,12 +814,17 @@ export function CharacterManager({
     const character = currentProject?.characters.find(
       (candidate) => candidate.id === characterId,
     );
-    if (!character || character.mode !== 'adaptive-parts') {
+    if (!character) {
       pendingImportedNoticeRef.current = notice;
       setPendingImportedCharacterId(characterId);
       return false;
     }
     setSelectedCharacterId(characterId);
+    if (character.mode !== 'adaptive-parts') {
+      onViewChange('detail');
+      setStatus(notice ?? '');
+      return true;
+    }
     onViewChange('list');
     if (!openAssembly(characterId)) {
       setStatus('角色已保存，可从角色列表打开。');
@@ -834,12 +839,12 @@ export function CharacterManager({
     const character = characters.find(
       (candidate) => candidate.id === pendingImportedCharacterId,
     );
-    if (!character || character.mode !== 'adaptive-parts') return;
+    if (!character) return;
     const notice = pendingImportedNoticeRef.current;
     pendingImportedNoticeRef.current = undefined;
     setSelectedCharacterId(character.id);
-    onViewChange('list');
-    if (openAssembly(character.id)) {
+    onViewChange(character.mode === 'adaptive-parts' ? 'list' : 'detail');
+    if (character.mode !== 'adaptive-parts' || openAssembly(character.id)) {
       onCloseFlaCharacterImport();
       if (notice) setStatus(notice);
     } else setStatus('角色已保存，可从角色列表打开。');
@@ -857,7 +862,7 @@ export function CharacterManager({
     if (!externalCreatedCharacter) return;
     if (consumedExternalNonceRef.current === externalCreatedCharacter.nonce) return;
     consumedExternalNonceRef.current = externalCreatedCharacter.nonce;
-    openCreatedAdaptiveCharacter(
+    openImportedCharacter(
       externalCreatedCharacter.characterId,
       externalCreatedCharacter.notice,
     );
@@ -1009,7 +1014,7 @@ export function CharacterManager({
           onSafeExit={onSafeFlaCharacterExit}
           recoveryAction={flaCharacterRecoveryAction}
           recoveryBusy={flaCharacterRecoveryBusy}
-          onCreatedCharacter={openCreatedAdaptiveCharacter}
+          onCreatedCharacter={openImportedCharacter}
           snapshot={snapshot}
         />
       ) : null}

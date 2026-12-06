@@ -14,10 +14,19 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 
-type EditablePartPreview = Extract<
+export type ConfirmableFlaCharacterPreview = Extract<
   FlaPartPreviewResponse,
   { ok: true; status: 'PREVIEW_READY'; capability: 'EDITABLE_PARTS_READY' }
->;
+> | (Extract<FlaPartPreviewResponse, { capability: 'WHOLE_IMAGE_ONLY' }> & {
+  canCreateWholeImageCharacter: true;
+});
+
+export function canConfirmFlaCharacterPreview(
+  preview: FlaPartPreviewResponse | null,
+): preview is ConfirmableFlaCharacterPreview {
+  return Boolean(preview?.ok && (preview.capability === 'EDITABLE_PARTS_READY' ||
+    (preview.capability === 'WHOLE_IMAGE_ONLY' && preview.canCreateWholeImageCharacter)));
+}
 
 function hasProjectSnapshot(result: FlaCharacterCreateOutcome): result is FlaCharacterCreateResult {
   return Object.prototype.hasOwnProperty.call(result, 'project');
@@ -39,7 +48,7 @@ export interface FlaCharacterCreateApi {
 }
 
 export interface CreateCharacterFromPreparedPartsOptions {
-  preview: EditablePartPreview;
+  preview: ConfirmableFlaCharacterPreview;
   name: string;
   api: FlaCharacterCreateApi;
   store?: EditorProjectStore;
@@ -49,7 +58,7 @@ export interface CreateCharacterFromPreparedPartsOptions {
 
 export interface QueryFlaCharacterCreateStatusOptions {
   operationId: string;
-  preview: EditablePartPreview;
+  preview: ConfirmableFlaCharacterPreview;
   baseSnapshot: EditorProjectSnapshot;
   openInstanceId: number;
   api: FlaCharacterCreateApi;
@@ -61,7 +70,7 @@ function matchesOperationIdentity(
   operationId: string,
   snapshot: EditorProjectSnapshot,
   openInstanceId: number,
-  preview: EditablePartPreview,
+  preview: ConfirmableFlaCharacterPreview,
 ): boolean {
   return result.operationId === operationId &&
     result.projectRoot === snapshot.projectRoot &&
@@ -207,7 +216,7 @@ export async function createCharacterFromPreparedParts(
     name: options.name,
     confirmation: {
       confirmed: true,
-      capability: 'EDITABLE_PARTS_READY',
+      capability: options.preview.capability,
       planId: options.preview.planId,
       sessionId: options.preview.sessionId,
       requestId: options.preview.requestId,

@@ -1137,6 +1137,7 @@ export interface FlaPreparedPartBatch {
     };
   };
   readonly parts: readonly FlaPreparedPartBatchPart[];
+  readonly wholeImage?: FlaPreparedPartBatchImage;
   readonly partPngBytes: number;
 }
 
@@ -1157,6 +1158,7 @@ export interface FlaPreparedPartBatchMetadata {
     readonly image: Omit<FlaPreparedPartBatchImage, 'bytes'>;
   })[];
   readonly partPngBytes: number;
+  readonly wholeImage?: Omit<FlaPreparedPartBatchImage, 'bytes'>;
 }
 
 export interface FlaGraphicInstancePlanIdentity {
@@ -1259,7 +1261,13 @@ export function flaPreparedPartBatchMetadata(
       },
     })),
     partPngBytes: batch.partPngBytes,
+    ...(batch.wholeImage ? { wholeImage: retainedImageMetadata(batch.wholeImage) } : {}),
   };
+}
+
+function retainedImageMetadata(image: FlaPreparedPartBatchImage): Omit<FlaPreparedPartBatchImage, 'bytes'> {
+  const { width, height, pixelCount, sha256, byteLength } = image;
+  return { width, height, pixelCount, sha256, byteLength };
 }
 
 const MAX_CAPTURED_STRUCTURE_FRAMES = 16;
@@ -1580,6 +1588,7 @@ function collectBoundedAuthorPoseReferencesFromSource(input: {
 interface HeldPartPreviewResult {
   readonly plan: FlaPartPlan;
   readonly parts: readonly FlaPartPreviewPart[] | null;
+  readonly wholeImage?: FlaPreparedPartBatchImage;
   readonly partPngBytes: number;
 }
 
@@ -2532,11 +2541,11 @@ export class FlaPartPreviewService {
   getPreparedBatch(planId: string, sessionId: string, generation: number): FlaPreparedPartBatch | null {
     const held = this.getValidHeldResult();
     if (!held || held.plan.planId !== planId || held.plan.sessionId !== sessionId ||
-        held.plan.generation !== generation || held.plan.capability !== 'EDITABLE_PARTS_READY' || !held.parts) {
+        held.plan.generation !== generation || (!held.parts && !held.wholeImage)) {
       return null;
     }
     const plan = structuredClone(held.plan);
-    const parts = held.parts.map((part) => ({
+    const parts = (held.parts ?? []).map((part) => ({
       unitId: part.unitId,
       occurrenceId: part.occurrenceId,
       drawOrder: part.drawOrder,
@@ -2564,6 +2573,7 @@ export class FlaPartPreviewService {
       },
       parts,
       partPngBytes: held.partPngBytes,
+      ...(held.wholeImage ? { wholeImage: { ...held.wholeImage, bytes: Uint8Array.from(held.wholeImage.bytes) } } : {}),
     };
   }
 
@@ -2575,7 +2585,7 @@ export class FlaPartPreviewService {
   ): FlaPreparedPartBatchMetadata | null {
     const held = this.getValidHeldResult();
     if (!held || held.plan.planId !== planId || held.plan.sessionId !== sessionId ||
-        held.plan.generation !== generation || held.plan.capability !== 'EDITABLE_PARTS_READY' || !held.parts) {
+        held.plan.generation !== generation || (!held.parts && !held.wholeImage)) {
       return null;
     }
     const plan = structuredClone(held.plan);
@@ -2591,7 +2601,7 @@ export class FlaPartPreviewService {
         poseIdentity: plan.poseIdentity,
         target: partPlanTargetIdentity(plan.target),
       },
-      parts: held.parts.map((part) => ({
+      parts: (held.parts ?? []).map((part) => ({
         unitId: part.unitId,
         occurrenceId: part.occurrenceId,
         drawOrder: part.drawOrder,
@@ -2605,6 +2615,7 @@ export class FlaPartPreviewService {
         },
       })),
       partPngBytes: held.partPngBytes,
+      ...(held.wholeImage ? { wholeImage: retainedImageMetadata(held.wholeImage) } : {}),
     };
   }
 
@@ -2989,6 +3000,7 @@ export class FlaPartPreviewService {
           ? projectionReason ?? FLA_NO_IMPORTABLE_GRAPHIC
           : 'Fewer than two independently addressable visible source parts were found.',
         { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
+        !graphicInstances && target.kind === 'graphic-symbol',
       );
     }
 
@@ -3296,6 +3308,7 @@ export class FlaPartPreviewService {
       rasterCount: number;
       elapsedMs: number;
     },
+    canCreateWholeImageCharacter = false,
   ): FlaPartPreviewResponse {
     const safeReason = reason.trim().slice(0, 1_000) || 'Part isolation is not supported for this Scene.';
     const plan = this.createPlan(active, source, native, 'WHOLE_IMAGE_ONLY', safeReason, []);
@@ -3304,6 +3317,7 @@ export class FlaPartPreviewService {
       status: 'PREVIEW_READY',
       capability: 'WHOLE_IMAGE_ONLY',
       reason: safeReason,
+      ...(canCreateWholeImageCharacter ? { canCreateWholeImageCharacter: true } : {}),
       requestId: active.request.requestId,
       sessionId: active.request.sessionId,
       generation: active.request.generation,
@@ -3332,7 +3346,7 @@ export class FlaPartPreviewService {
     if (!response.ok || response.capability !== 'WHOLE_IMAGE_ONLY') {
       throw new Error('Whole-image preview response failed its validated capability check');
     }
-    this.holdResult(plan, null);
+    this.holdResult(plan, null, canCreateWholeImageCharacter ? nativePreview : undefined);
     return response;
   }
 
@@ -3397,7 +3411,11 @@ export class FlaPartPreviewService {
     });
   }
 
-  private holdResult(plan: FlaPartPlan, partPreviews: readonly FlaPartPreviewPart[] | null): void {
+  private holdResult(
+    plan: FlaPartPlan,
+    partPreviews: readonly FlaPartPreviewPart[] | null,
+    wholeImage?: FlaPreparedPartBatchImage,
+  ): void {
     let parts: readonly FlaPartPreviewPart[] | null = null;
     let partPngBytes = 0;
     if (plan.capability === 'EDITABLE_PARTS_READY') {
@@ -3453,6 +3471,7 @@ export class FlaPartPreviewService {
       plan: structuredClone(plan),
       parts,
       partPngBytes,
+      ...(wholeImage ? { wholeImage: { ...wholeImage, bytes: Uint8Array.from(wholeImage.bytes) } } : {}),
     });
     this.clearHeldResult();
     this.heldResult = heldResult;

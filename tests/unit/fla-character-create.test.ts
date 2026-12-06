@@ -12,7 +12,7 @@ import { HashService } from '../../src/main/services/HashService';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { FlaCharacterCreateJournalService } from '../../src/main/services/FlaCharacterCreateJournalService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
-import type { FlaCharacterCreateOutcome, FlaCharacterCreateResult } from '../../src/shared/fla-character-create-api';
+import { FlaCharacterCreateRequestSchema, type FlaCharacterCreateOutcome, type FlaCharacterCreateResult } from '../../src/shared/fla-character-create-api';
 
 const TEMP_DIRS: string[] = [];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -266,6 +266,51 @@ afterEach(async () => {
 });
 
 describe('F1-03 FLA Part Character commit', () => {
+  it('commits a confirmed Graphic snapshot as one single-image Character and recovers the same result', async () => {
+    const h = await harness();
+    const original = plan(0, 'WHOLE_IMAGE_ONLY');
+    const graphicPlan: FlaPartPlan = {
+      ...original,
+      target: {
+        ...original.target,
+        kind: 'graphic-symbol',
+        sceneIndex: null,
+        sourceLibraryItemName: 'Library/Whole Character',
+        selectedFrameIndex: 0,
+        frameSelectionBasis: 'approved Graphic root frame selected through Main prepared source',
+      },
+      stage: { ...original.stage, coordinateSpace: 'root-graphic-local-pixels' },
+    };
+    const image = preparedBatch(plan(1), [png(7)]).parts[0]!.image;
+    const batch = { ...preparedBatch(graphicPlan, []), wholeImage: image };
+    const service = h.createService({ plan: graphicPlan, batch });
+    const baseline = FlaCharacterCreateRequestSchema.parse(h.request());
+    const request = {
+      ...baseline,
+      confirmation: {
+        ...baseline.confirmation,
+        capability: 'WHOLE_IMAGE_ONLY',
+        target: { ...baseline.confirmation.target, selectedFrameIndex: 0 },
+      },
+    };
+
+    const result = fullResult(await service.commit(request));
+    expect(result.project.characters).toEqual([expect.objectContaining({ mode: 'single-image', id: result.characterId })]);
+    expect(result.assets).toEqual([expect.objectContaining({ sha256: image.sha256, expressionId: expect.any(String) })]);
+    expect(result.project.shots).toEqual(h.current.project.shots);
+    expect(result.project.voiceProfiles).toEqual([expect.objectContaining({ characterId: result.characterId })]);
+    expect(h.current.revision).toBe(1);
+    expect(await readdir(path.join(h.projectRoot, 'assets'))).toHaveLength(1);
+
+    const restarted = h.createService();
+    h.setPreviewAvailable(false);
+    expect((await h.projectService.open(h.projectRoot)).project).toEqual(result.project);
+    expect(await restarted.getStatus({
+      operationId: OPERATION_ID, projectRoot: h.projectRoot, projectId: h.current.project.id,
+    })).toMatchObject({ ok: true, status: 'COMMITTED', result: { characterId: result.characterId } });
+    expect(await restarted.commit(request)).toMatchObject({ characterId: result.characterId, savedRevision: 1 });
+  });
+
   it('persists the Main-held batch once, deduplicates bytes, and returns the same outcome on retry', async () => {
     const h = await harness({ bytes: [png(7), png(7)] });
     const service = h.createService();
