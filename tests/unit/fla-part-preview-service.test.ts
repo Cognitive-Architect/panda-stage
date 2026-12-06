@@ -1467,6 +1467,30 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
+  it('offers a camera-attached Graphic independently of a projected sibling', async () => {
+    const zip = await JSZip.loadAsync(await buildTwoPartFla());
+    const document = await zip.file('DOMDocument.xml')!.async('string');
+    const attached = document.match(/<DOMLayer name="Parts">[\s\S]*?<\/DOMLayer>/u)![0]!
+      .replace('name="Parts"', 'name="Attached" attachedToCamera="true"');
+    const camera = '<DOMLayer name="Camera" layerType="camera"><frames><DOMFrame index="0" duration="1"><elements>' +
+      '<DOMSymbolInstance libraryItemName="__Camera__"><matrix><Matrix a="1" d="1" tx="20" ty="12"/></matrix></DOMSymbolInstance>' +
+      '</elements></DOMFrame></frames></DOMLayer>';
+    zip.file('DOMDocument.xml', document.replace('</layers>', `${attached}${camera}</layers>`));
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false, bytes);
+    const { previewService } = rasterizerFor(data);
+    const target = { renderTargetId: data.targetId, selectedFrameIndex: 0 };
+
+    const whole = await previewService.preview({ ...request(), target });
+    expect(whole).toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY' });
+    const independent = await previewService.preview({ ...request(2), purpose: 'graphic-instance', target });
+    expect(independent).toMatchObject({
+      ok: true,
+      capability: 'GRAPHIC_INSTANCES_READY',
+      partPreviews: [expect.objectContaining({ layerName: 'Attached' }), expect.objectContaining({ layerName: 'Attached' })],
+    });
+  });
+
   it('uses whole-image-only for a singular occurrence transform without emitting a false Part', async () => {
     const singular: FixtureMatrix = { a: 0, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const data = await fixture(true, 'parts', false, [singular, DEFAULT_SCENE_MATRICES[1]!]);

@@ -458,7 +458,7 @@ function makeCandidateCollection(
       if (!layer || !layer.visible) continue;
       // Complete Graphic candidates are direct Scene occurrences. A relationship
       // on their own layer can affect isolation; sibling layers cannot.
-      if (graphicInstances && (layer.maskLayerId || layer.maskedBy)) continue;
+      if (graphicInstances && (layer.maskLayerId || layer.maskedBy || layer.stageProjection)) continue;
       const masks = graphicInstances ? [] : contextMaskDependencies(frameContext, contextPath);
       for (let elementIndex = 0; elementIndex < layer.elements.length; elementIndex += 1) {
         if (fallbackReason) return;
@@ -2952,10 +2952,12 @@ export class FlaPartPreviewService {
       return this.failure(active.cancelCode ?? 'RENDER_CANCELLED', 'Preview is stale or cancelled', active.request);
     }
 
-    const wholeImageReason = selectionFallbackReason ?? nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ?? nativeComposition.projectionWarning ??
-      (frameContext.layers.some((layer) => layer.stageProjection)
-        ? 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.'
-        : undefined);
+    const graphicInstances = active.request.purpose === 'graphic-instance';
+    const projectionReason = frameContext.layers.some((layer) => layer.stageProjection)
+      ? 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.'
+      : undefined;
+    const wholeImageReason = selectionFallbackReason ?? nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
+      nativeComposition.projectionWarning ?? (graphicInstances ? undefined : projectionReason);
     if (wholeImageReason) {
       return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview, wholeImageReason, {
         sourcePreparationCountForRequest,
@@ -2965,7 +2967,6 @@ export class FlaPartPreviewService {
       });
     }
 
-    const graphicInstances = active.request.purpose === 'graphic-instance';
     const collection = makeCandidateCollection(
       prepared.source,
       frameContext,
@@ -2991,7 +2992,7 @@ export class FlaPartPreviewService {
         nativeFacts,
         nativePreview,
         graphicInstances
-          ? FLA_NO_IMPORTABLE_GRAPHIC
+          ? projectionReason ?? FLA_NO_IMPORTABLE_GRAPHIC
           : 'Fewer than two independently addressable visible source parts were found.',
         { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
       );
