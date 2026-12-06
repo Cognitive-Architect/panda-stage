@@ -1656,8 +1656,10 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
-  it('returns whole-image-only when valid part PNGs exceed the reassembly input budget', async () => {
-    const data = await fixture();
+  it.each(['scene', 'graphic'] as const)('returns the native image when %s Part PNGs exceed the reassembly budget', async (kind) => {
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, true);
+    const renderTargetId = kind === 'graphic' ? data.graphicTargetId : data.targetId;
+    if (!renderTargetId) throw new Error('Expected a fixture target');
     const calls: FlaStaticSnapshotRasterizeInput[] = [];
     const rasterizer: FlaStaticSnapshotRasterizer = {
       async rasterize(input) {
@@ -1681,7 +1683,7 @@ describe('F1-02 Main part preview service', () => {
       rasterizer,
       wallTimeMs: 10_000,
     });
-    const previewRequest = { ...request(1), target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } };
+    const previewRequest = { ...request(1), target: { renderTargetId, selectedFrameIndex: 0 } };
 
     const response = await previewService.preview(previewRequest);
 
@@ -1695,7 +1697,14 @@ describe('F1-02 Main part preview service', () => {
     expect(response.metrics.unitCount).toBe(0);
     expect(response.metrics.rasterCount).toBe(2);
     expect(calls).toHaveLength(2);
-    expect(previewService.getPreparedBatch(response.planId, SESSION_ID, 1)).toBeNull();
+    const retained = previewService.getPreparedBatch(response.planId, SESSION_ID, 1);
+    if (kind === 'graphic') {
+      expect(response.canCreateWholeImageCharacter).toBe(true);
+      expect(retained?.wholeImage?.sha256).toBe(response.nativePreview.sha256);
+    } else {
+      expect(response.canCreateWholeImageCharacter).toBeUndefined();
+      expect(retained).toBeNull();
+    }
     expect(heldPartPreviewStorage(previewService)).toMatchObject({ parts: null, partPngBytes: 0 });
     previewService.close();
   }, 15_000);

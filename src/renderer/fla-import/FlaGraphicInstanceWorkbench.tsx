@@ -82,7 +82,7 @@ export function FlaGraphicInstanceWorkbench({
   onRecoveryRequired,
 }: FlaGraphicInstanceWorkbenchProps): React.JSX.Element {
   const [preview, setPreview] = useState<EditableFlaGraphicInstancePreview | null>(null);
-  const [wholeImageUrl, setWholeImageUrl] = useState<string | null>(null);
+  const [wholeImage, setWholeImage] = useState<{ url: string; incomplete: boolean } | null>(null);
   const [previewContext, setPreviewContext] = useState<string | null>(null);
   const context = JSON.stringify([sessionId, source.sha256, targetRenderTargetId]);
   const [selectedIdentityKey, setSelectedIdentityKey] = useState<string | null>(null);
@@ -159,7 +159,7 @@ export function FlaGraphicInstanceWorkbench({
   const preparePreview = useCallback(async (focusGraphicAfterReset = false): Promise<void> => {
     if (!sessionId || !targetRenderTargetId) {
       setPreview(null);
-      setWholeImageUrl(null);
+      setWholeImage(null);
       setSelectedIdentityKey(null);
       setPreviewUrls({});
       setPreviewLoading(false);
@@ -180,7 +180,7 @@ export function FlaGraphicInstanceWorkbench({
     const held = heldPlanRef.current;
     heldPlanRef.current = null;
     setPreview(null);
-    setWholeImageUrl(null);
+    setWholeImage(null);
     setSelectedIdentityKey(null);
     setPreviewUrls({});
     setPreviewFailure(null);
@@ -261,7 +261,7 @@ export function FlaGraphicInstanceWorkbench({
         if (response.reason === FLA_NO_IMPORTABLE_GRAPHIC) {
           setEmptyGraphicList(true);
         } else {
-          setWholeImageUrl(imageObjectUrl(response.nativePreview.bytes));
+          setWholeImage({ url: imageObjectUrl(response.nativePreview.bytes), incomplete: response.nativePreviewIncomplete === true });
         }
         setPreviewContext(context);
         setStatusMessage('');
@@ -296,14 +296,14 @@ export function FlaGraphicInstanceWorkbench({
       setStatusMessage('');
       return;
     }
-    if (previewContext === context && (preview?.sessionId === sessionId || wholeImageUrl || emptyGraphicList)) return;
+    if (previewContext === context && (preview?.sessionId === sessionId || wholeImage || emptyGraphicList)) return;
     if (preparingPreviewRef.current) return;
     void preparePreview();
-  }, [context, emptyGraphicList, enabled, preparePreview, preview?.sessionId, previewContext, sessionId, targetLookupPending, targetRenderTargetId, wholeImageUrl]);
+  }, [context, emptyGraphicList, enabled, preparePreview, preview?.sessionId, previewContext, sessionId, targetLookupPending, targetRenderTargetId, wholeImage]);
 
   useEffect(() => () => {
-    if (wholeImageUrl) URL.revokeObjectURL(wholeImageUrl);
-  }, [wholeImageUrl]);
+    if (wholeImage) URL.revokeObjectURL(wholeImage.url);
+  }, [wholeImage]);
 
   useEffect(() => {
     if (!preview) return undefined;
@@ -449,27 +449,29 @@ export function FlaGraphicInstanceWorkbench({
     setStatusMessage('');
   };
   const isTargetLoading = targetLookupPending && !targetRenderTargetId;
-  const wholeImageVisible = wholeImageUrl && previewContext === context && !previewLoading;
+  const visibleWholeImage = previewContext === context && !previewLoading ? wholeImage : null;
   const isEmptyCatalog = emptyGraphicList && !previewLoading && !isTargetLoading && !previewFailure;
   const progress: FlaUnifiedWorkbenchProgress = {
-    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : isEmptyCatalog || preview || wholeImageVisible ? 'ready' : 'scanning',
+    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : isEmptyCatalog || preview || visibleWholeImage ? 'ready' : 'scanning',
     completed: preview ? candidates.length : 0,
     total: preview ? candidates.length : 0,
     omittedCandidateCount: 0,
   };
   const summary = previewFailure?.kind === 'import'
     ? statusMessage
-    : previewFailure || emptyGraphicList || wholeImageVisible || previewLoading || isTargetLoading
+    : previewFailure || emptyGraphicList || visibleWholeImage || previewLoading || isTargetLoading
       ? ''
       : importDisabledReason || selectedCandidate?.displayLabel || '选择一个元件查看预览';
   const previewEmptyContent = previewLoading || isTargetLoading ? (
     <div className="fla-c03-preview-placeholder" data-testid="fla-graphic-instance-preview-loading" role="status">
       <strong>正在加载预览…</strong>
     </div>
-  ) : wholeImageVisible ? (
+  ) : visibleWholeImage ? (
     <div className="fla-c03-preview-placeholder fla-graphic-whole-image" data-testid="fla-graphic-instance-whole-image">
-      <img alt="整图预览" src={wholeImageUrl} />
-      <span>此画面只能整图呈现，可在静态图或帧序列中导入。</span>
+      <img alt={visibleWholeImage.incomplete ? '局部预览' : '整图预览'} src={visibleWholeImage.url} />
+      <span>{visibleWholeImage.incomplete
+        ? '预览省略了暂不支持的内容，请选择可独立呈现的元件或其他文件。'
+        : '此画面只能整图呈现，可在静态图或帧序列中导入。'}</span>
     </div>
   ) : emptyGraphicList ? (
     <div className="fla-c03-preview-placeholder" data-testid="fla-graphic-instance-preview-empty" role="status">

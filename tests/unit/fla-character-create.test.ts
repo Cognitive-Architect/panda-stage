@@ -12,7 +12,7 @@ import { HashService } from '../../src/main/services/HashService';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { FlaCharacterCreateJournalService } from '../../src/main/services/FlaCharacterCreateJournalService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
-import { FlaCharacterCreateRequestSchema, type FlaCharacterCreateOutcome, type FlaCharacterCreateResult } from '../../src/shared/fla-character-create-api';
+import { FlaCharacterCreateRequestSchema, characterUsesFlaCreatedAsset, type FlaCharacterCreateOutcome, type FlaCharacterCreateResult } from '../../src/shared/fla-character-create-api';
 
 const TEMP_DIRS: string[] = [];
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -297,6 +297,14 @@ describe('F1-03 FLA Part Character commit', () => {
     const result = fullResult(await service.commit(request));
     expect(result.project.characters).toEqual([expect.objectContaining({ mode: 'single-image', id: result.characterId })]);
     expect(result.assets).toEqual([expect.objectContaining({ sha256: image.sha256, expressionId: expect.any(String) })]);
+    const character = result.project.characters[0];
+    if (character?.mode !== 'single-image') throw new Error('Expected a whole-image role');
+    const newDefault = { ...character.expressions[0]!, id: 'later-expression', name: 'later' };
+    expect(characterUsesFlaCreatedAsset({
+      ...character,
+      expressions: [...character.expressions, newDefault],
+      defaultExpressionId: newDefault.id,
+    }, result.assets[0]!)).toBe(true);
     expect(result.project.shots).toEqual(h.current.project.shots);
     expect(result.project.voiceProfiles).toEqual([expect.objectContaining({ characterId: result.characterId })]);
     expect(h.current.revision).toBe(1);

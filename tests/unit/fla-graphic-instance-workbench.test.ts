@@ -220,11 +220,12 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     expect(candidates[0]?.identityKey).not.toBe(candidates[1]?.identityKey);
   });
 
-  it('shows a successful whole-scene preview without offering unsupported part creation', async () => {
+  it.each([false, true])('shows a whole-scene preview without offering unsupported part creation (incomplete=%s)', async (incomplete) => {
     const response: FlaPartPreviewResponse = {
       ...readyPreview(),
       capability: 'WHOLE_IMAGE_ONLY',
       reason: 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.',
+      ...(incomplete ? { nativePreviewIncomplete: true as const } : {}),
       partPreviews: [],
       reassembledPreview: null,
     };
@@ -236,7 +237,7 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     }));
     await renderWorkbench({ onCreateCharacterFromGraphic: vi.fn() });
     expect(container.querySelector('[data-testid="fla-graphic-instance-whole-image"] img')).not.toBeNull();
-    expect(container.textContent).toContain('可在静态图或帧序列中导入');
+    expect(container.textContent).toContain(incomplete ? '预览省略了暂不支持的内容' : '可在静态图或帧序列中导入');
     expect(container.textContent).not.toContain('预览加载失败');
     expect(container.querySelector<HTMLButtonElement>('[data-testid="fla-graphic-instance-create-character"]')?.disabled).toBe(true);
     expect(partPreview).toHaveBeenCalledTimes(1);

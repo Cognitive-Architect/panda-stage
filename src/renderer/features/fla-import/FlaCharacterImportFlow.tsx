@@ -444,7 +444,9 @@ export function FlaCharacterImportFlow({
           setStatusMessage(`${response.partPreviews.length} 个零件已准备好。`);
           transition('preview-ready');
         } else {
-          setStatusMessage(canConfirmFlaCharacterPreview(response)
+          setStatusMessage(response.capability === 'WHOLE_IMAGE_ONLY' && response.nativePreviewIncomplete
+            ? '预览省略了暂不支持的内容，请选择可独立呈现的元件或其他文件。'
+            : canConfirmFlaCharacterPreview(response)
             ? '此元件可创建为整图角色。'
             : '此画面需要按静态图或帧序列导入。也可选择独立元件创建角色。');
           transition('whole-image-only');

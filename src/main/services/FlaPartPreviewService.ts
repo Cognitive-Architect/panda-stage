@@ -2961,17 +2961,19 @@ export class FlaPartPreviewService {
     const projectionReason = frameContext.layers.some((layer) => layer.stageProjection)
       ? 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.'
       : undefined;
-    const wholeImageReason = selectionFallbackReason ?? nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
-      nativeComposition.projectionWarning ?? (graphicInstances ? undefined : projectionReason);
+    const nativePreviewWarning = nativeComposition.maskWarning ?? nativeComposition.ikPoseWarning ??
+      nativeComposition.projectionWarning;
+    const wholeImageReason = selectionFallbackReason ?? nativePreviewWarning ?? (graphicInstances ? undefined : projectionReason);
     if (wholeImageReason) {
       return this.wholeImageOnly(active, sourceIdentity, nativeFacts, nativePreview, wholeImageReason, {
         sourcePreparationCountForRequest,
         displayListResolveCount,
         rasterCount,
         elapsedMs: Date.now() - startedAt,
-      });
+      }, { nativePreviewIncomplete: Boolean(nativePreviewWarning) });
     }
 
+    const canCreateWholeImageCharacter = !graphicInstances && target.kind === 'graphic-symbol';
     const collection = makeCandidateCollection(
       prepared.source,
       frameContext,
@@ -2988,7 +2990,7 @@ export class FlaPartPreviewService {
         displayListResolveCount,
         rasterCount,
         elapsedMs: Date.now() - startedAt,
-      });
+      }, { canCreateWholeImageCharacter });
     }
     if (collection.candidates.length < (graphicInstances ? 1 : 2)) {
       return this.wholeImageOnly(
@@ -3000,7 +3002,7 @@ export class FlaPartPreviewService {
           ? projectionReason ?? FLA_NO_IMPORTABLE_GRAPHIC
           : 'Fewer than two independently addressable visible source parts were found.',
         { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
-        !graphicInstances && target.kind === 'graphic-symbol',
+        { canCreateWholeImageCharacter },
       );
     }
 
@@ -3073,6 +3075,7 @@ export class FlaPartPreviewService {
             nativePreview,
             'The independent PNGs exceed the bounded reassembly input budget.',
             { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
+            { canCreateWholeImageCharacter },
           );
         }
         if (nativePreview.byteLength + partPngBytes > FLA_PART_PREVIEW_LIMITS.maxTotalPngBytes) {
@@ -3083,6 +3086,7 @@ export class FlaPartPreviewService {
             nativePreview,
             'The native preview and independent PNGs exceed the bounded batch output budget.',
             { sourcePreparationCountForRequest, displayListResolveCount, rasterCount, elapsedMs: Date.now() - startedAt },
+            { canCreateWholeImageCharacter },
           );
         }
         partPreviews.push({
@@ -3308,7 +3312,7 @@ export class FlaPartPreviewService {
       rasterCount: number;
       elapsedMs: number;
     },
-    canCreateWholeImageCharacter = false,
+    { canCreateWholeImageCharacter = false, nativePreviewIncomplete = false } = {},
   ): FlaPartPreviewResponse {
     const safeReason = reason.trim().slice(0, 1_000) || 'Part isolation is not supported for this Scene.';
     const plan = this.createPlan(active, source, native, 'WHOLE_IMAGE_ONLY', safeReason, []);
@@ -3318,6 +3322,7 @@ export class FlaPartPreviewService {
       capability: 'WHOLE_IMAGE_ONLY',
       reason: safeReason,
       ...(canCreateWholeImageCharacter ? { canCreateWholeImageCharacter: true } : {}),
+      ...(nativePreviewIncomplete ? { nativePreviewIncomplete: true } : {}),
       requestId: active.request.requestId,
       sessionId: active.request.sessionId,
       generation: active.request.generation,

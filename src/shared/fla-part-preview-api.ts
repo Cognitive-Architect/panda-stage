@@ -317,6 +317,7 @@ const FlaPartPreviewWholeImageReadySchema = FlaPartPreviewBaseResponseSchema.ext
   capability: z.literal('WHOLE_IMAGE_ONLY'),
   reason: z.string().trim().min(1).max(1_000),
   canCreateWholeImageCharacter: z.literal(true).optional(),
+  nativePreviewIncomplete: z.literal(true).optional(),
   planId: z.uuid(),
   poseIdentity: z.string().regex(/^[a-f0-9]{64}$/u),
   target: z.object({

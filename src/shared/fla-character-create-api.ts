@@ -196,7 +196,7 @@ export function characterUsesFlaCreatedAsset(
   entry: FlaCharacterCreateResultIdentity['assets'][number],
 ): boolean {
   if ('expressionId' in entry) {
-    return character.mode === 'single-image' && character.defaultExpressionId === entry.expressionId &&
+    return character.mode === 'single-image' &&
       character.expressions.some((expression) => expression.id === entry.expressionId && expression.assetId === entry.assetId);
   }
   return character.mode === 'adaptive-parts' &&
