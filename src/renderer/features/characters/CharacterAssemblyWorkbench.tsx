@@ -1015,7 +1015,7 @@ function AdaptivePartsAssemblyWorkbench({
   );
   const [imageState, setImageState] = useState(EMPTY_CANVAS_IMAGE_STATE);
   const [operationsOpen, setOperationsOpen] = useState(true);
-  const [leftTab, setLeftTab] = useState<'parts' | 'expressions' | 'actions'>('parts');
+  const [leftTab, setLeftTab] = useState<'parts' | 'expressions' | 'mouth' | 'actions'>('parts');
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorContext, setInspectorContext] = useState<'part' | 'character' | 'face'>('part');
   const [renamingPartId, setRenamingPartId] = useState<string | null>(null);
@@ -1044,7 +1044,7 @@ function AdaptivePartsAssemblyWorkbench({
     onThumbnailError: onAdaptiveSwapThumbnailError,
   } = useProjectImageThumbnails(
     projectRoot,
-    replacingPartId || leftTab === 'expressions' ? projectImageAssets : EMPTY_SWAP_IMAGE_ASSETS,
+    replacingPartId || leftTab === 'expressions' || leftTab === 'mouth' ? projectImageAssets : EMPTY_SWAP_IMAGE_ASSETS,
     project,
   );
   const allFlaGraphics = useMemo(
@@ -1154,7 +1154,7 @@ function AdaptivePartsAssemblyWorkbench({
     : undefined;
   const isAdaptiveMouthConfigured = Boolean(adaptiveMouthVisualSource || adaptiveMouthAsset);
   const effectivePreviewMouthOpen =
-    leftTab === 'expressions' && previewMouthOpen && isAdaptiveMouthConfigured;
+    leftTab === 'mouth' && previewMouthOpen && isAdaptiveMouthConfigured;
   const visual = useMemo(
     () =>
       buildAdaptivePartsAssemblyPreviewVisual(
@@ -2476,22 +2476,39 @@ function AdaptivePartsAssemblyWorkbench({
           <button
             aria-pressed={leftTab === 'parts'}
             data-testid="adaptive-parts-tab-parts"
-            onClick={() => setLeftTab('parts')}
+            onClick={() => {
+              setLeftTab('parts');
+              setPreviewMouthOpen(false);
+            }}
             type="button"
           >
-            部件
+            外观
           </button>
           <button
             aria-pressed={leftTab === 'expressions'}
             data-testid="adaptive-parts-tab-expressions"
-            onClick={() => setLeftTab('expressions')}
+            onClick={() => {
+              setLeftTab('expressions');
+              setPreviewMouthOpen(false);
+            }}
             type="button"
           >
             表情
           </button>
           <button
+            aria-pressed={leftTab === 'mouth'}
+            data-testid="adaptive-parts-tab-mouth"
+            onClick={() => setLeftTab('mouth')}
+            type="button"
+          >
+            口型
+          </button>
+          <button
             aria-pressed={leftTab === 'actions'}
-            onClick={() => setLeftTab('actions')}
+            onClick={() => {
+              setLeftTab('actions');
+              setPreviewMouthOpen(false);
+            }}
             type="button"
           >
             动作
@@ -2671,19 +2688,20 @@ function AdaptivePartsAssemblyWorkbench({
               })}
             </div>
           </>
-        ) : (
-          <div className="adaptive-parts-expression-tab" data-testid="adaptive-parts-expression-workspace">
-            {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} /> : null}
+        ) : null}
+          <div className="adaptive-parts-expression-tab character-float-section-stack"
+            data-testid={leftTab === 'expressions' ? 'adaptive-parts-expression-workspace' : undefined}
+            hidden={leftTab !== 'expressions'}>
             {!activeFaceBinding ? (
               <div className="adaptive-parts-expression-empty" data-testid="adaptive-parts-expression-unbound">
-                <p>请在“部件”中选中脸部零件，并通过更多菜单设为表情位置。</p>
+                <p>请在外观中选中脸部零件，再通过更多菜单设为表情位置。</p>
                 <button
                   className="adaptive-parts-row-menu-button"
                   data-testid="adaptive-parts-go-to-parts"
                   onClick={() => setLeftTab('parts')}
                   type="button"
                 >
-                  前往部件
+                  前往外观
                 </button>
               </div>
             ) : assemblyCharacter?.mode === 'adaptive-parts' ? (
@@ -2741,9 +2759,7 @@ function AdaptivePartsAssemblyWorkbench({
                   }
                   onPreview={(expressionId) => {
                     setPreviewMouthOpen(false);
-                    setPreviewExpressionId((current) =>
-                      current === expressionId ? undefined : expressionId,
-                    );
+                    setPreviewExpressionId(expressionId);
                   }}
                   onRemove={(expressionId) =>
                     runImmediateCharacterMutation(() => {
@@ -2800,7 +2816,12 @@ function AdaptivePartsAssemblyWorkbench({
                   disabled={hasPendingChanges} onApply={(expressionId, animationId, playback) => runImmediateCharacterMutation(() => {
                     characterStore.setExpressionTalkingAnimation(assemblyCharacter.id, expressionId, animationId, playback);
                   })} /> : null}
-                {assemblyCharacter ? (() => {
+              </>
+            ) : null}
+          </div>
+          <div className="adaptive-parts-expression-tab character-float-section-stack" hidden={leftTab !== 'mouth'}>
+            {assemblyCharacter ? <MouthPoseSetEditor characterId={assemblyCharacter.id} disabled={hasPendingChanges} /> : null}
+            {activeFaceBinding && assemblyCharacter?.mode === 'adaptive-parts' ? (() => {
                   const openAdaptiveMouthSwap = (trigger: HTMLElement | null): void => {
                     setExpressionSwapRequest({
                       title: '更换张嘴图',
@@ -2953,10 +2974,7 @@ function AdaptivePartsAssemblyWorkbench({
                     </div>
                   );
                 })() : null}
-              </>
-            ) : null}
           </div>
-        )}
       </div>
     </aside>
   );

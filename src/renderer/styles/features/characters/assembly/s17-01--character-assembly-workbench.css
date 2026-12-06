@@ -2949,13 +2949,13 @@
 }
 
 .character-float-left-nav.adaptive-parts-left-nav {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-bottom: var(--ui-space-2);
 }
 
 .adaptive-parts-left-nav button {
   min-height: 32px;
-  padding: 4px 10px;
+  padding: 4px 3px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-small);
   background: var(--ui-color-surface-work);

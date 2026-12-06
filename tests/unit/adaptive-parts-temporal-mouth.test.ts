@@ -1033,11 +1033,11 @@ describe('Phase B: AdaptiveParts Timeline Expressions, MouthCue & Simple Mouth (
       mountedRoot!.render(createElement(Harness));
     });
 
-    // Switch to 表情 tab and configure 张嘴图 using ResourceSwapDialog -> PNG MouthOpenPng
-    const exprTabBtn = mountedContainer.querySelector(
-      '[data-testid="adaptive-parts-tab-expressions"]',
+    // Configure the opening pose through the mouth workspace.
+    const mouthTab = mountedContainer.querySelector(
+      '[data-testid="adaptive-parts-tab-mouth"]',
     ) as HTMLButtonElement;
-    act(() => exprTabBtn.click());
+    act(() => mouthTab.click());
     expect(mountedContainer.querySelector('[data-testid="adaptive-mouth-visual-picker"]')).not.toBeNull();
     const swapBtn = mountedContainer.querySelector('[data-testid="adaptive-mouth-swap-button"]') as HTMLButtonElement;
     act(() => swapBtn.click());
