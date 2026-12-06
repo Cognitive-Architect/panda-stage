@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FlaRenderTarget } from '../../src/shared/fla-static-snapshot-api';
+import type { FlaPartPreviewResponse } from '../../src/shared/fla-part-preview-api';
 import {
   createFlaGraphicInstanceWorkbenchCandidates,
   FlaGraphicImportError,
@@ -186,7 +187,7 @@ describe('FLA Graphic occurrence candidate workbench', () => {
   });
 
   it('preserves duplicate Graphic source identity and frame count without treating parts as candidates', () => {
-    const candidates = createFlaGraphicInstanceWorkbenchCandidates(previewResponse, {
+    const candidates = createFlaGraphicInstanceWorkbenchCandidates(readyPreview(), {
       sessionId: SESSION_ID,
       source: SOURCE,
       renderTargetId: TARGET_ID,
@@ -217,6 +218,28 @@ describe('FLA Graphic occurrence candidate workbench', () => {
     ]);
     expect(candidates.map((candidate) => candidate.provenance.frameCount)).toEqual([1, 3]);
     expect(candidates[0]?.identityKey).not.toBe(candidates[1]?.identityKey);
+  });
+
+  it('shows a successful whole-scene preview without offering unsupported part creation', async () => {
+    const response: FlaPartPreviewResponse = {
+      ...readyPreview(),
+      capability: 'WHOLE_IMAGE_ONLY',
+      reason: 'Native camera and depth are retained in the composed scene. Use a snapshot or frame sequence.',
+      partPreviews: [],
+      reassembledPreview: null,
+    };
+    partPreview.mockImplementation(async (request: { requestId: string; sessionId: string; generation: number }) => ({
+      ...response,
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+      generation: request.generation,
+    }));
+    await renderWorkbench({ onCreateCharacterFromGraphic: vi.fn() });
+    expect(container.querySelector('[data-testid="fla-graphic-instance-whole-image"] img')).not.toBeNull();
+    expect(container.textContent).toContain('可在静态图或帧序列中导入');
+    expect(container.textContent).not.toContain('预览加载失败');
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="fla-graphic-instance-create-character"]')?.disabled).toBe(true);
+    expect(partPreview).toHaveBeenCalledTimes(1);
   });
 
   it('uses the unified browser search and keeps the selected Main preview aligned with its occurrence', async () => {

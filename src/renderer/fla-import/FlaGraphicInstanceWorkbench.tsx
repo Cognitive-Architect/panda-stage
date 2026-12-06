@@ -82,6 +82,7 @@ export function FlaGraphicInstanceWorkbench({
   onRecoveryRequired,
 }: FlaGraphicInstanceWorkbenchProps): React.JSX.Element {
   const [preview, setPreview] = useState<EditableFlaGraphicInstancePreview | null>(null);
+  const [wholeImageUrl, setWholeImageUrl] = useState<string | null>(null);
   const [previewContext, setPreviewContext] = useState<string | null>(null);
   const context = JSON.stringify([sessionId, source.sha256, targetRenderTargetId]);
   const [selectedIdentityKey, setSelectedIdentityKey] = useState<string | null>(null);
@@ -158,6 +159,7 @@ export function FlaGraphicInstanceWorkbench({
   const preparePreview = useCallback(async (focusGraphicAfterReset = false): Promise<void> => {
     if (!sessionId || !targetRenderTargetId) {
       setPreview(null);
+      setWholeImageUrl(null);
       setSelectedIdentityKey(null);
       setPreviewUrls({});
       setPreviewLoading(false);
@@ -178,6 +180,7 @@ export function FlaGraphicInstanceWorkbench({
     const held = heldPlanRef.current;
     heldPlanRef.current = null;
     setPreview(null);
+    setWholeImageUrl(null);
     setSelectedIdentityKey(null);
     setPreviewUrls({});
     setPreviewFailure(null);
@@ -215,8 +218,15 @@ export function FlaGraphicInstanceWorkbench({
         activeRequestRef.current?.requestId !== request.requestId
       ) return;
       activeRequestRef.current = null;
-      if (response.ok && response.capability !== 'WHOLE_IMAGE_ONLY' &&
-          response.sessionId === sessionId && response.generation === generation) {
+      if (response.ok && (response.sessionId !== sessionId || response.generation !== generation)) {
+        setPreviewFailure({
+          kind: 'preview',
+          details: `Preview identity did not match the active request. Response session=${response.sessionId}, generation=${response.generation}; expected session=${sessionId}, generation=${generation}.`,
+        });
+        setStatusMessage('');
+        return;
+      }
+      if (response.ok && response.capability !== 'WHOLE_IMAGE_ONLY') {
         const validatedPreview: EditableFlaGraphicInstancePreview = {
           ...response,
           sessionId,
@@ -246,20 +256,14 @@ export function FlaGraphicInstanceWorkbench({
         setStatusMessage('');
         return;
       }
-      if (response.ok && response.capability !== 'WHOLE_IMAGE_ONLY') {
-        setPreviewFailure({
-          kind: 'preview',
-          details: `Preview identity did not match the active request. Response session=${response.sessionId}, generation=${response.generation}; expected session=${sessionId}, generation=${generation}.`,
-        });
-        setStatusMessage('');
-        return;
-      }
       if (response.ok) {
+        heldPlanRef.current = request;
         if (response.reason === FLA_NO_IMPORTABLE_GRAPHIC) {
           setEmptyGraphicList(true);
         } else {
-          setPreviewFailure({ kind: 'preview', details: response.reason });
+          setWholeImageUrl(imageObjectUrl(response.nativePreview.bytes));
         }
+        setPreviewContext(context);
         setStatusMessage('');
         return;
       }
@@ -292,10 +296,14 @@ export function FlaGraphicInstanceWorkbench({
       setStatusMessage('');
       return;
     }
-    if (preview?.sessionId === sessionId && previewContext === context) return;
+    if (previewContext === context && (preview?.sessionId === sessionId || wholeImageUrl || emptyGraphicList)) return;
     if (preparingPreviewRef.current) return;
     void preparePreview();
-  }, [context, enabled, preparePreview, preview?.sessionId, previewContext, sessionId, targetLookupPending, targetRenderTargetId]);
+  }, [context, emptyGraphicList, enabled, preparePreview, preview?.sessionId, previewContext, sessionId, targetLookupPending, targetRenderTargetId, wholeImageUrl]);
+
+  useEffect(() => () => {
+    if (wholeImageUrl) URL.revokeObjectURL(wholeImageUrl);
+  }, [wholeImageUrl]);
 
   useEffect(() => {
     if (!preview) return undefined;
@@ -441,21 +449,27 @@ export function FlaGraphicInstanceWorkbench({
     setStatusMessage('');
   };
   const isTargetLoading = targetLookupPending && !targetRenderTargetId;
+  const wholeImageVisible = wholeImageUrl && previewContext === context && !previewLoading;
   const isEmptyCatalog = emptyGraphicList && !previewLoading && !isTargetLoading && !previewFailure;
   const progress: FlaUnifiedWorkbenchProgress = {
-    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : isEmptyCatalog || preview ? 'ready' : 'scanning',
+    phase: previewLoading || isTargetLoading ? 'loading' : previewFailure ? 'error' : isEmptyCatalog || preview || wholeImageVisible ? 'ready' : 'scanning',
     completed: preview ? candidates.length : 0,
     total: preview ? candidates.length : 0,
     omittedCandidateCount: 0,
   };
   const summary = previewFailure?.kind === 'import'
     ? statusMessage
-    : previewFailure || emptyGraphicList || previewLoading || isTargetLoading
+    : previewFailure || emptyGraphicList || wholeImageVisible || previewLoading || isTargetLoading
       ? ''
       : importDisabledReason || selectedCandidate?.displayLabel || '选择一个元件查看预览';
   const previewEmptyContent = previewLoading || isTargetLoading ? (
     <div className="fla-c03-preview-placeholder" data-testid="fla-graphic-instance-preview-loading" role="status">
       <strong>正在加载预览…</strong>
+    </div>
+  ) : wholeImageVisible ? (
+    <div className="fla-c03-preview-placeholder fla-graphic-whole-image" data-testid="fla-graphic-instance-whole-image">
+      <img alt="整图预览" src={wholeImageUrl} />
+      <span>此画面只能整图呈现，可在静态图或帧序列中导入。</span>
     </div>
   ) : emptyGraphicList ? (
     <div className="fla-c03-preview-placeholder" data-testid="fla-graphic-instance-preview-empty" role="status">
