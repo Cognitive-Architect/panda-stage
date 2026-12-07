@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useContext, useMemo, useState } from 'react';
 import { MoveHorizontal, RotateCcw, Trash2 } from 'lucide-react';
 import {
   evaluateShotAtTime,
@@ -15,6 +15,7 @@ import {
 } from '../../../domain';
 import { layerStore } from '../../stores/layerStore';
 import { IconButton } from '../../ui/Button';
+import { InspectorNumericFields } from '../../ui/NumericField';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
 const DETACH_OPTION_VALUE = '__detach__';
@@ -24,6 +25,7 @@ function formatKeyTime(timeMs: number): string {
 }
 
 export function LayerParentControl({ layer, project, shot }: { layer: Layer; project: Project; shot: Shot }): React.JSX.Element | null {
+  const docked = useContext(InspectorNumericFields);
   const [error, setError] = useState('');
   const [handoffTargetId, setHandoffTargetId] = useState('');
   const [handoffAttachmentKey, setHandoffAttachmentKey] = useState('');
@@ -123,8 +125,9 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
     }
   };
 
-  return <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-    {(parentId || baseTargets.length > 0) && <label>{parentKeys.length > 0 ? '基础父级' : '父级图层'}{' '}
+  return <div className="layer-parent-control">
+    {(parentId || baseTargets.length > 0) && <label className="layer-parent-field">
+      <span>{parentKeys.length > 0 ? '基础父级' : '父级图层'}</span>{' '}
       <select aria-label="父级图层" value={parentId ?? ''} disabled={layer.locked} onChange={(event) => {
         try {
           layerStore.setParent(layer.id, event.currentTarget.value || null, timelineUiStore.getSnapshot().currentTimeMs);
@@ -138,7 +141,8 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
         {baseTargets.map((target) => <option key={target.id} value={target.id}>{target.name}</option>)}
       </select>
     </label>}
-    {parentId && (baseAttachments.length > 0 || boundTarget) && <label>挂接点{' '}
+    {parentId && (baseAttachments.length > 0 || boundTarget) && <label className="layer-parent-field">
+      <span>挂接点</span>{' '}
       <select aria-label="挂接点" value={boundKey} disabled={layer.locked} onChange={(event) => {
         const key = event.currentTarget.value;
         const attachment = baseAttachments.find(({ target }) => layerAttachmentTargetKey(target) === key);
@@ -172,52 +176,61 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
     </label>}
 
     {(handoffTargets.length > 0 || activeBinding.parentLayerId || parentKeys.length > 0) && (
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '6px', borderTop: '1px solid var(--border-subtle, rgba(255, 255, 255, 0.08))' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '12px' }}>
+      <div className="layer-parent-handoff">
+        <div className="layer-parent-handoff-heading">
           <span>在此帧切换（{formatKeyTime(snappedTimeMs)}）</span>
           <span>当前：{activeParentLayer ? activeParentLayer.name : '独立'}</span>
         </div>
-        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <select
-            aria-label="在此帧切换父级"
-            value={handoffTargetId}
-            disabled={layer.locked}
-            onChange={(event) => {
-              setHandoffTargetId(event.currentTarget.value);
-              setHandoffAttachmentKey('');
-              setHandoffDepthMode('preserve');
-            }}
-          >
-            <option value="">选择交接目标…</option>
-            <option value={DETACH_OPTION_VALUE}>解除绑定（独立）</option>
-            {handoffTargets.map((target) => (
-              <option key={target.id} value={target.id}>{target.name}</option>
-            ))}
-          </select>
-          {selectedHandoffParent && handoffAttachments.length > 0 && (
+        <div className="layer-parent-handoff-fields">
+          <label className="layer-parent-field">
+            {docked && <span>新父级</span>}
             <select
-              aria-label="在此帧挂接点"
-              value={handoffAttachmentKey}
+              aria-label="在此帧切换父级"
+              value={handoffTargetId}
               disabled={layer.locked}
-              onChange={(event) => setHandoffAttachmentKey(event.currentTarget.value)}
+              onChange={(event) => {
+                setHandoffTargetId(event.currentTarget.value);
+                setHandoffAttachmentKey('');
+                setHandoffDepthMode('preserve');
+              }}
             >
-              <option value="">图层根</option>
-              {handoffAttachments.map(({ target, label }) => {
-                const key = layerAttachmentTargetKey(target);
-                return <option key={key} value={key}>{label}</option>;
-              })}
+              <option value="">选择交接目标…</option>
+              <option value={DETACH_OPTION_VALUE}>解除绑定（独立）</option>
+              {handoffTargets.map((target) => (
+                <option key={target.id} value={target.id}>{target.name}</option>
+              ))}
             </select>
+          </label>
+          {selectedHandoffParent && handoffAttachments.length > 0 && (
+            <label className="layer-parent-field">
+              {docked && <span>挂接点</span>}
+              <select
+                aria-label="在此帧挂接点"
+                value={handoffAttachmentKey}
+                disabled={layer.locked}
+                onChange={(event) => setHandoffAttachmentKey(event.currentTarget.value)}
+              >
+                <option value="">图层根</option>
+                {handoffAttachments.map(({ target, label }) => {
+                  const key = layerAttachmentTargetKey(target);
+                  return <option key={key} value={key}>{label}</option>;
+                })}
+              </select>
+            </label>
           )}
           {crossDepthHandoff && (
-            <select
-              aria-label="跨深度处理"
-              value={handoffDepthMode}
-              disabled={layer.locked}
-              onChange={(event) => setHandoffDepthMode(event.currentTarget.value as LayerParentKeyDepthMode)}
-            >
-              <option value="preserve">保留当前深度</option>
-              <option value="inherit">采用新父深度</option>
-            </select>
+            <label className="layer-parent-field">
+              {docked && <span>深度处理</span>}
+              <select
+                aria-label="跨深度处理"
+                value={handoffDepthMode}
+                disabled={layer.locked}
+                onChange={(event) => setHandoffDepthMode(event.currentTarget.value as LayerParentKeyDepthMode)}
+              >
+                <option value="preserve">保留当前深度</option>
+                <option value="inherit">采用新父深度</option>
+              </select>
+            </label>
           )}
           <button
             type="button"
