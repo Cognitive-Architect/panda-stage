@@ -1291,7 +1291,7 @@
 }
 
 .workbench-properties .right-inspector-drawer-embedded .layer-opacity-label-row {
-  grid-template-columns: var(--inspector-label-width) minmax(0, 1fr) minmax(0, 72px);
+  grid-template-columns: var(--inspector-label-width) minmax(62px, 1fr) minmax(0, 1fr);
 }
 
 .workbench-properties :is([data-ordinary-image], [data-graphic-instance], [data-compact-inspector]) .layer-transform-action-row {
@@ -1564,22 +1564,48 @@
   padding-block: 0;
 }
 
-@container inspector (max-width: 188px) {
+@container inspector (max-width: 230px) {
   .workbench-properties .right-inspector-drawer-embedded .layer-transform-position-row {
-    grid-template-columns: var(--inspector-label-width) minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .workbench-properties .right-inspector-drawer-embedded .layer-transform-position-row:has(.image-property-animation-status) {
-    grid-template-columns: var(--inspector-label-width) minmax(0, 1fr) 16px;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) 16px;
   }
 
-  .workbench-properties .right-inspector-drawer-embedded .layer-transform-position-row > .ui-numeric-field {
-    grid-column: 2;
+  .workbench-properties .layer-transform-position-row > .layer-transform-control-label {
+    grid-column: 1 / 3;
   }
 
   .workbench-properties .layer-transform-position-row > .image-property-animation-status {
     grid-column: 3;
     grid-row: 1;
+  }
+}
+
+@container inspector (max-width: 188px) {
+  .right-inspector-drawer-embedded :is(.layer-transform-stepper-row, .layer-opacity-label-row) {
+    --inspector-label-width: 48px;
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .character-bone-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .layer-transform-position-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .layer-transform-position-row:has(.image-property-animation-status) {
+    grid-template-columns: minmax(0, 1fr) 16px;
+  }
+
+  .workbench-properties .layer-transform-position-row > .image-property-animation-status {
+    grid-column: 2;
+  }
+
+  .workbench-properties .layer-transform-position-row > :is(.layer-transform-control-label, .ui-numeric-field) {
+    grid-column: 1;
   }
 
   .workbench-properties .right-inspector-drawer-embedded .layer-opacity-label-row {
