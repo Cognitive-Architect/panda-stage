@@ -491,7 +491,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
                 <span aria-hidden="true">{label}</span>
                 <NumericField
                 label={label + ' ms'}
-                scrubLabel="ms"
+                scrubLabel={embedded ? 'ms' : label + ' ms'}
                 value={String(selectedOverride[field])}
                 scrubStartValue={selectedOverride[field]}
                 step={1}
