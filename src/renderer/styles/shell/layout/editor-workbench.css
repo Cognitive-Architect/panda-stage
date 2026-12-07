@@ -1561,7 +1561,24 @@
 
 .right-inspector-drawer-embedded .dialogue-inspector[data-docked] .dialogue-subtitle-style-stepper :is(button, output) {
   height: 27px;
+  min-height: 27px;
   padding-block: 0;
+}
+
+/* The shared subtitle stylesheet keeps the original touch dimensions. */
+.right-inspector-drawer-embedded .dialogue-inspector[data-docked] .dialogue-subtitle-style-stepper button {
+  min-height: 27px !important;
+}
+
+.right-inspector-drawer-embedded .dialogue-inspector[data-docked] :is(.dialogue-subtitle-style-toggle, .dialogue-subtitle-style-color-input) {
+  width: var(--inspector-field-height) !important;
+  min-width: var(--inspector-field-height);
+  height: var(--inspector-field-height) !important;
+  min-height: var(--inspector-field-height) !important;
+}
+
+.right-inspector-drawer-embedded .dialogue-inspector[data-docked] .dialogue-subtitle-style-toggle {
+  min-width: var(--inspector-field-height) !important;
 }
 
 @container inspector (max-width: 230px) {
