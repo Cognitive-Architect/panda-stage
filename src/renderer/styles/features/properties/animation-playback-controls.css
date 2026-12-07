@@ -23,7 +23,7 @@
 
 .animation-playback-duplicate {
   display: inline-flex;
-  min-height: 34px !important;
+  min-height: var(--inspector-field-height, 34px) !important;
   padding: 5px 8px !important;
   align-items: center;
   justify-content: center;
@@ -82,7 +82,7 @@
 .animation-playback-fields input {
   width: 96px;
   min-width: 0;
-  min-height: 34px;
+  min-height: var(--inspector-field-height, 34px);
   padding: 7px 28px 7px 8px;
   flex: 0 1 96px;
   border: 1px solid var(--ui-color-separator);
@@ -120,7 +120,7 @@
 
 .animation-playback-link-select {
   min-width: 0;
-  min-height: 34px;
+  min-height: var(--inspector-field-height, 34px);
   padding: 5px 8px;
   flex: 1 1 auto;
   border: 1px solid var(--ui-color-separator);
@@ -137,7 +137,7 @@
 
 .animation-playback-unlink {
   display: inline-flex;
-  min-height: 34px !important;
+  min-height: var(--inspector-field-height, 34px) !important;
   padding: 5px 8px !important;
   flex: 0 0 auto;
   align-items: center;
@@ -172,7 +172,7 @@
 }
 
 .animation-playback-offset-step {
-  min-height: 34px !important;
+  min-height: var(--inspector-field-height, 34px) !important;
   padding: 5px 6px !important;
   flex: 0 0 auto;
   white-space: nowrap;
@@ -197,7 +197,7 @@
 
 .animation-playback-segmented button.ui-segmented-tabs__item[data-ui-variant='secondary'] {
   min-width: 0;
-  min-height: 34px;
+  min-height: var(--inspector-field-height, 34px);
   padding-inline: 6px;
   flex: 1 1 0;
   border-color: transparent;
@@ -230,13 +230,13 @@
 
 .editor-shell[data-editor-device-mode='cloud-touch']
   .animation-playback-fields input {
-  min-height: 44px;
+  min-height: var(--inspector-field-height, 44px);
   font-size: 14px;
 }
 
 .editor-shell[data-editor-device-mode='cloud-touch']
   .animation-playback-segmented button.ui-segmented-tabs__item {
-  min-height: 44px;
+  min-height: var(--inspector-field-height, 44px);
   font-size: 13px;
 }
 
@@ -244,11 +244,11 @@
   .animation-playback-duplicate,
 .editor-shell[data-editor-device-mode='cloud-touch']
   .animation-playback-unlink {
-  min-height: 44px !important;
+  min-height: var(--inspector-field-height, 44px) !important;
 }
 
 .editor-shell[data-editor-device-mode='cloud-touch']
   .animation-playback-link-select {
-  min-height: 44px;
+  min-height: var(--inspector-field-height, 44px);
   font-size: 13px;
 }

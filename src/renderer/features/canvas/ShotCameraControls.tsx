@@ -46,11 +46,11 @@ const easingLabels: Readonly<Record<AnimationInterpolation, string>> = {
 };
 
 const poseFields = [
-  ['centerX', '中心 X'], ['centerY', '中心 Y'], ['zoom', '倍率'], ['rotationDeg', '旋转 °'],
+  ['centerX', '中心 X', 'X'], ['centerY', '中心 Y', 'Y'], ['zoom', '倍率', '×'], ['rotationDeg', '旋转 °', '°'],
 ] as const;
 
 const overrideTimeFields = [
-  ['startMs', '开始 ms'], ['endMs', '结束 ms'], ['blendInMs', '入场 ms'], ['blendOutMs', '出场 ms'],
+  ['startMs', '开始'], ['endMs', '结束'], ['blendInMs', '入场'], ['blendOutMs', '出场'],
 ] as const;
 
 const curveChart = { left: 20, top: 14, width: 280, height: 100 };
@@ -487,10 +487,11 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
               ))}
             </select></label>
             {selectedOverride && <div className="shot-camera-fields">
-              {overrideTimeFields.map(([field, label]) => <NumericField
-                key={`${selectedOverride.id}-${field}`}
-                label={label}
-                scrubLabel={label}
+              {overrideTimeFields.map(([field, label]) => <div className="shot-camera-field" key={`${selectedOverride.id}-${field}`}>
+                <span aria-hidden="true">{label}</span>
+                <NumericField
+                label={label + ' ms'}
+                scrubLabel="ms"
                 value={String(selectedOverride[field])}
                 scrubStartValue={selectedOverride[field]}
                 step={1}
@@ -514,7 +515,7 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
                     );
                   }
                 }}
-              />)}
+              /></div>)}
             </div>}
           </>}
         </>}
@@ -535,7 +536,9 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
           {keys.map((entry) => <option key={entry.timeMs} value={entry.timeMs}>{formatTimecode(entry.timeMs)}</option>)}
         </select></label>
         <div className="shot-camera-fields">
-          {poseFields.map(([field, label]) => <NumericField key={field} label={label} scrubLabel={label}
+          {poseFields.map(([field, label, unit]) => <div className="shot-camera-field" key={field}>
+            {embedded && <span aria-hidden="true">{field === 'rotationDeg' ? '旋转' : label}</span>}
+            <NumericField label={label} scrubLabel={embedded ? unit : label}
             value={String(pose[field])} scrubStartValue={pose[field]} step={field === 'zoom' ? 0.01 : 1}
             min={field === 'zoom' ? 0.0001 : undefined} disabled={readOnly}
             scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentSnapshot()?.revision, shot.id, time])}
@@ -548,7 +551,8 @@ export function ShotCameraControls({ shot, timeMs, throughCamera, onViewChange, 
                   shotId: shot.id, keyTimeMs: time, timeMs: time });
               } catch { onCurveDraft?.(null); }
             }}
-            onCancel={() => onCurveDraft?.(null)} onCommit={value => setKey({ [field]: value })} />)}
+            onCancel={() => onCurveDraft?.(null)} onCommit={value => setKey({ [field]: value })} />
+          </div>)}
         </div>
         {key && nextKey && inspectedCurve && <div className="shot-camera-curve">
           <label>缓动<select aria-label="相机缓动" value={curveSelectValue} onChange={(event) => {

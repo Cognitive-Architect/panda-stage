@@ -1,6 +1,6 @@
-import { NumericField } from '../../ui/NumericField';
+import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
 import { InspectorPropertyMenu } from './InspectorPropertyMenu';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useContext, useEffect, useState, useSyncExternalStore, type CSSProperties } from 'react';
 import {
   resolveBackgroundSourceDimensions,
   type Layer,
@@ -64,12 +64,48 @@ export function isOpacitySliderKey(key: string): boolean {
 export function LayerOpacityControl({
   controller,
   imagePropertyMenu = false,
+  docked = false,
 }: {
   controller: LayerTransformController;
   imagePropertyMenu?: boolean;
+  docked?: boolean;
 }): React.JSX.Element {
   const opacityPercent = formatOpacityPercent(Number(controller.draft.opacity));
   const disabled = !controller.layer || controller.layer.locked || controller.temporalInspection || controller.editingSuspended;
+  const sliderFill = { '--opacity-fill': `${opacityPercent || '0'}%` } as CSSProperties;
+  const slider = (
+    <input
+      aria-label="不透明度"
+      data-testid="layer-opacity-range"
+      disabled={disabled}
+      id="layer-opacity-range"
+      max="100"
+      min="0"
+      onChange={event => controller.updateOpacityPercentDraft(event.target.value)}
+      onKeyDown={event => {
+        if (event.key === 'Escape') {
+          event.stopPropagation();
+          controller.cancelOpacityPreview();
+        } else if (isOpacitySliderKey(event.key)) {
+          controller.beginOpacityPreview('keyboard');
+        }
+      }}
+      onKeyUp={(event) => {
+        if (isOpacitySliderKey(event.key)) controller.finishOpacityPreview();
+      }}
+      onPointerDown={event => {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        controller.beginOpacityPreview('pointer');
+      }}
+      onPointerUp={() => controller.finishOpacityPreview()}
+      onPointerCancel={() => controller.cancelOpacityPreview()}
+      onLostPointerCapture={() => controller.cancelOpacityPreview()}
+      step="0.1"
+      style={sliderFill}
+      type="range"
+      value={opacityPercent || '0'}
+    />
+  );
   return (
     <div className="layer-opacity-control" data-testid="layer-opacity-control">
       <div className="layer-opacity-label-row">
@@ -93,44 +129,14 @@ export function LayerOpacityControl({
           disabled={disabled} scope={controller.numericScope ?? ''} testId="layer-opacity-value"
           onPreview={value => controller.previewNumeric?.('opacity', value)}
           onCommit={value => controller.commitNumeric?.('opacity', value)} onCancel={controller.cancelNumeric} />
+        {docked && slider}
       </div>
-      <input
-        aria-label="不透明度"
-        data-testid="layer-opacity-range"
-        disabled={disabled}
-        id="layer-opacity-range"
-        max="100"
-        min="0"
-        onChange={(event) =>
-          controller.updateOpacityPercentDraft(event.target.value)
-        }
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') {
-            event.stopPropagation();
-            controller.cancelOpacityPreview();
-          } else if (isOpacitySliderKey(event.key)) {
-            controller.beginOpacityPreview('keyboard');
-          }
-        }}
-        onKeyUp={(event) => {
-          if (isOpacitySliderKey(event.key)) controller.finishOpacityPreview();
-        }}
-        onPointerDown={(event) => {
-          event.currentTarget.setPointerCapture(event.pointerId);
-          controller.beginOpacityPreview('pointer');
-        }}
-        onPointerUp={() => controller.finishOpacityPreview()}
-        onPointerCancel={() => controller.cancelOpacityPreview()}
-        onLostPointerCapture={() => controller.cancelOpacityPreview()}
-        step="0.1"
-        type="range"
-        value={opacityPercent || '0'}
-      />
-      <div aria-hidden="true" className="layer-opacity-scale">
+      {!docked && slider}
+      {!docked && <div aria-hidden="true" className="layer-opacity-scale">
         <span>0%</span>
         <span>50%</span>
         <span>100%</span>
-      </div>
+      </div>}
     </div>
   );
 }
@@ -270,6 +276,7 @@ export function LayerBackgroundControl({
   transformController,
   imagePropertyMenu,
 }: LayerBackgroundControlProps = {}): React.JSX.Element {
+  const docked = useContext(InspectorNumericFields);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -398,7 +405,7 @@ export function LayerBackgroundControl({
               </div>
             ) : null}
             {transformController?.layer ? (
-              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} />
+              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} docked={docked} />
             ) : (
               <p className="layer-appearance-empty">请先在画布中选择一个对象。</p>
             )}
@@ -501,7 +508,7 @@ export function LayerBackgroundControl({
               </div>
             ) : null}
             {transformController?.layer ? (
-              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} />
+              <LayerOpacityControl controller={transformController} imagePropertyMenu={imagePropertyMenu} docked={docked} />
             ) : (
               <p className="layer-appearance-empty">请先在画布中选择一个对象。</p>
             )}

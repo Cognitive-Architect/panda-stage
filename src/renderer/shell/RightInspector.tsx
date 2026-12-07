@@ -1,4 +1,5 @@
 import { ShotCameraControls } from '../features/canvas/ShotCameraControls';
+import { InspectorNumericFields } from '../ui/NumericField';
 import type { ShotCameraCurveDraft } from '../features/canvas/ShotCameraCurveDraft';
 import { SetCanvasPropertyPreviewContext } from '../features/properties/CanvasPropertyPreview';
 import { StandaloneAudioInspector } from '../features/properties/StandaloneAudioInspector';
@@ -79,6 +80,7 @@ import {
   Palette,
   SlidersHorizontal,
   SquareDashedMousePointer,
+  UserRound,
   X,
 } from 'lucide-react';
 
@@ -742,10 +744,11 @@ export function RightInspector({
               <GraphicFacePreview source={layerSummary.graphicSource} label={selection.layer.name} />
             ) : selectionThumbnail?.status === 'ready' ? (
               <img alt="" src={selectionThumbnail.dataUrl} />
-            ) : ordinaryImage ? (
-              <DecorativeIcon icon={ImageIcon} size={16} />
-            ) : graphicInstance ? (
-              <DecorativeIcon icon={Layers3} size={16} />
+            ) : embedded ? (
+              <DecorativeIcon size={16} icon={graphicInstance ? Layers3
+                : selection.layer.source.kind === 'character' ? UserRound
+                : selection.layer.source.kind === 'control' ? SlidersHorizontal
+                : ImageIcon} />
             ) : (
               <span aria-hidden="true">
                 {selectionThumbnail?.status === 'loading'
@@ -810,7 +813,7 @@ export function RightInspector({
           </span>
         </>
       )}
-      {selection.layer && !structuredSelection.target && selection.message && (!compactTarget || selection.state !== 'selected') ? (
+      {selection.layer && !structuredSelection.target && selection.message && (!embedded || selection.state !== 'selected') ? (
         <span
           className="right-inspector-selection-message"
           data-testid="right-inspector-selection-message"
@@ -1222,7 +1225,7 @@ export function RightInspector({
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >
-          {inspectorContent}
+          <InspectorNumericFields.Provider value={true}>{inspectorContent}</InspectorNumericFields.Provider>
         </div>
       </aside>
     );

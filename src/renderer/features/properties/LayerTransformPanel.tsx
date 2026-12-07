@@ -1192,16 +1192,14 @@ function LayerTransformPanelView({
         : temporalInspection && !positionAuthoringActive),
   );
 
-  const propertyLabel = (label: string, property: ImageTransformProperty, disabled: boolean) => {
+  const propertyStatus = (label: string, property: ImageTransformProperty, disabled: boolean) => {
     const state = directNumericEditing ? controller.propertyAnimationStates?.[property] : undefined;
-    if (!state) return <span className="layer-transform-control-label">{label}</span>;
-    if (state === 'static') {
-      return <span className="layer-transform-control-label" data-animation-state="static">{label}</span>;
-    }
+    if (!state || (state === 'static' && !supportedLayerMotion && property !== 'position')) return null;
     const target = disabled || controller.editingSuspended ? '只读'
       : property === 'position' && positionAuthoringActive ? '编辑位置关键帧'
       : supportedLayerMotion && layerMotionAutoKey ? '自动记录关键帧' : '修改基础值';
     const descriptions = {
+      static: '静态值',
       evaluated: '动画求值',
       key: '当前有键',
       draft: '位置草稿',
@@ -1209,11 +1207,8 @@ function LayerTransformPanelView({
     const description = label + ' · ' + descriptions[state] + ' · ' + target;
     const Icon = state === 'draft' ? Pencil : Diamond;
     return (
-      <span className="layer-transform-control-label" data-animation-state={state}>
-        {label}
-        <span className="image-property-animation-status" data-animation-state={state} role="img" aria-label={description} title={description}>
-          <DecorativeIcon icon={Icon} size={12} fill={state === 'key' ? 'currentColor' : 'none'} />
-        </span>
+      <span className="image-property-animation-status" data-animation-state={state} role="img" aria-label={description} title={description}>
+        <DecorativeIcon icon={Icon} size={12} fill={state === 'key' ? 'currentColor' : 'none'} />
       </span>
     );
   };
@@ -1408,9 +1403,10 @@ function LayerTransformPanelView({
                 className="layer-transform-control-row layer-transform-position-row"
                 data-testid="layer-transform-position"
               >
-                {propertyLabel('位置', 'position', positionControlsDisabled)}
+                <span className="layer-transform-control-label">位置</span>
                 {numericField('x', 'X（中心）', 'X', draft.x, 1, positionControlsDisabled, 'layer-transform-x')}
                 {numericField('y', 'Y（中心）', 'Y', draft.y, 1, positionControlsDisabled, 'layer-transform-y')}
+                {propertyStatus('位置', 'position', positionControlsDisabled)}
               </div>
               <div
                 className="position-authoring-entry"
@@ -1449,13 +1445,15 @@ function LayerTransformPanelView({
                 className="layer-transform-control-row layer-transform-stepper-row"
                 data-testid="layer-transform-scale"
               >
-                {propertyLabel('缩放', 'scale', baseTransformControlsDisabled)}
+                <span className="layer-transform-control-label">缩放</span>
                 {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
                   undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
+                {propertyStatus('缩放', 'scale', baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
-                {propertyLabel('旋转', 'rotation', baseTransformControlsDisabled)}
+                <span className="layer-transform-control-label">旋转</span>
                 {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
+                {propertyStatus('旋转', 'rotation', baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-action-row">
                 {flipButton}

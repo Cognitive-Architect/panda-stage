@@ -9,7 +9,7 @@
   gap: 8px;
   width: 100%;
   height: auto;
-  min-height: 36px;
+  min-height: 28px;
   padding: 4px 0;
   border: 0;
   background: transparent;
@@ -41,15 +41,12 @@
 
 .shot-camera-control[data-embedded] .shot-camera-fields {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr);
 }
+
+.shot-camera-control:not([data-embedded]) .shot-camera-field { display: contents; }
+.shot-camera-control:not([data-embedded]) .shot-camera-field > span { display: none; }
 
 .shot-camera-control[data-embedded] .shot-camera-actions {
   flex-wrap: wrap;
-}
-
-@container (max-width: 188px) {
-  .shot-camera-control[data-embedded] .shot-camera-fields {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }

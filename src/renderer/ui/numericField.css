@@ -35,8 +35,43 @@
 
 .ui-numeric-field:focus-within { border-color: var(--ui-color-focus-ring); }
 
+.ui-numeric-field[data-inspector-field] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 29px;
+  background: var(--ui-color-surface-work);
+}
+
+.ui-numeric-field[data-inspector-field] > input {
+  min-height: 27px;
+  padding: 3px 4px 3px 6px;
+  outline: 0;
+  font-size: 13px;
+}
+
+.ui-numeric-field[data-inspector-field] > button {
+  padding-inline: 4px;
+  border-inline-start: 1px solid var(--ui-color-border);
+  font-size: 12px;
+}
+
+.ui-numeric-field[data-inspector-field] > button:hover:enabled {
+  background: var(--ui-color-action-hover);
+}
+
+.ui-numeric-field[data-inspector-field]:has(input:disabled) {
+  background: var(--ui-color-disabled-surface);
+}
+
+.ui-numeric-field[data-inspector-field] > :disabled {
+  color: var(--ui-color-disabled-text);
+}
+
 .editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field > :is(button, input) {
   min-height: 44px;
+}
+
+.editor-shell[data-editor-device-mode='cloud-touch'] .ui-numeric-field[data-inspector-field] > :is(button, input) {
+  min-height: 27px;
 }
 
 .ui-numeric-field[data-invalid] {

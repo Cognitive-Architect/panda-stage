@@ -164,6 +164,19 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       expect(getLayer(IDS.layerAsset)?.x).toBe(512);
       expect(host.querySelector('[data-testid="layer-transform-status"]')?.textContent ?? '').toBe('');
 
+      const revision = editorProjectStore.getSnapshot()!.revision;
+      await act(async () => setNativeInput(xInput(), 'invalid'));
+      await act(async () => {
+        xInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      expect(xInput().value).toBe('invalid');
+      expect(xInput().getAttribute('aria-invalid')).toBe('true');
+      expect(editorProjectStore.getSnapshot()!.revision).toBe(revision);
+      await act(async () => {
+        xInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(xInput().value).toBe('512');
+
       // F023: Compact identity "更多" menu locks, disables delete when locked, unlocks, and deletes in 1 History + Undo
       const objMenuTrigger = () => host.querySelector<HTMLButtonElement>('[data-testid="right-inspector-object-menu-trigger"]')!;
       expect(objMenuTrigger()).not.toBeNull();
@@ -238,11 +251,10 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
         ),
       );
 
-      // F020: Static rows are clean — zero grey Circle clutter badges
-      expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(0);
-      expect(
-        [...host.querySelectorAll<HTMLElement>('.layer-transform-control-label')].map((el) => el.dataset.animationState),
-      ).toEqual(['static', 'static', 'static']);
+      const positionRow = host.querySelector('[data-testid="layer-transform-position"]')!;
+      expect(positionRow.lastElementChild?.getAttribute('data-animation-state')).toBe('static');
+      expect(positionRow.querySelector('.ui-numeric-field')?.firstElementChild?.tagName).toBe('INPUT');
+      expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(1);
 
       // F021: At 0:00 with no keys, stays honest Base (no fake 0s key, no fake depth)
       expect(keySection().textContent).toContain('0:00 基础姿态 · 非零帧可加键');
@@ -382,7 +394,7 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       const keySection = () => host.querySelector<HTMLElement>('[data-testid="inspector-image-keyframes"]')!;
       const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
       expect(keySection().textContent).toContain('未设关键帧');
-      expect(host.querySelectorAll('.image-property-animation-status')).toHaveLength(0);
+      expect(host.querySelector('[data-testid="layer-transform-position"] .image-property-animation-status')?.getAttribute('data-animation-state')).toBe('static');
 
       // Add key at t=0 via real UI menu
       await openDropdown(trigger());

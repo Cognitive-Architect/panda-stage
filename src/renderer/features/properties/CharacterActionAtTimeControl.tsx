@@ -17,7 +17,7 @@ import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, Clapperboard, Pencil, Trash2 } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
 
 interface CharacterActionAtTimeControlProps {
@@ -249,8 +249,11 @@ export function CharacterActionAtTimeControl({
       <div className="expression-at-time character-action-at-time">
         {inspectedEvent ? (
           <div className="character-part-identity" data-testid="character-action-inspector-context">
+            <DecorativeIcon icon={Clapperboard} size={20} />
             <div className="character-part-identity-copy">
-              <strong>{actionDisplayName(allActions.find(action => action.id === inspectedEvent.actionId))}</strong>
+              <strong title={actionDisplayName(allActions.find(action => action.id === inspectedEvent.actionId))}>
+                {actionDisplayName(allActions.find(action => action.id === inspectedEvent.actionId))}
+              </strong>
               <span>{formatTimecode(inspectedEvent.startMs)} – {formatTimecode(inspectedEvent.endMs)}</span>
             </div>
             <IconButton aria-label="返回角色动作列表" variant="secondary"
@@ -303,7 +306,7 @@ export function CharacterActionAtTimeControl({
                   <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
                 </button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                  aria-label={`编辑动作段 ${name}`} onClick={() => {
+                  aria-label={`编辑动作段 ${name}`} title="编辑动作段" onClick={() => {
                     if (editing?.id === event.id) {
                       startInput.current?.focus();
                       return;
@@ -311,9 +314,11 @@ export function CharacterActionAtTimeControl({
                     focusStartInput.current = true;
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
-                  }}>编辑</button>
+                  }}>{docked ? <DecorativeIcon icon={Pencil} size={14} /> : '编辑'}</button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                  aria-label={`删除动作段 ${name}`} onClick={() => remove(event.id)}>删除</button>
+                  aria-label={`删除动作段 ${name}`} title="删除动作段" onClick={() => remove(event.id)}>
+                  {docked ? <DecorativeIcon icon={Trash2} size={14} /> : '删除'}
+                </button>
               </div>
               <div className="character-action-instance-row">
                 {baked

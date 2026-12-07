@@ -1,5 +1,7 @@
 import './numericField.css';
-import { useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactElement, type ReactNode } from 'react';
+import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactElement, type ReactNode } from 'react';
+
+export const InspectorNumericFields = createContext(false);
 
 interface NumericFieldProps {
   label: string;
@@ -40,6 +42,7 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
 
 export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, wrapScrubControl = control => control, placeholder, onEmptyCommit,
   onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  const inInspector = useContext(InspectorNumericFields);
   const errorId = useId();
   const [error, setError] = useState('');
   const composing = useRef(false);
@@ -136,9 +139,13 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     const baseline = committedValue;
     if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
     if (!onTextChange) lastTextCommit.current = raw;
-    setText(null);
-    if (!onTextChange) input.value = value;
+    const resetText = () => {
+      setText(null);
+      if (!onTextChange) input.value = value;
+    };
+    if (!inInspector) resetText();
     if (!raw.trim()) {
+      if (inInspector && onEmptyCommit) resetText();
       if (!onEmptyCommit && baseline.trim()) setError('请输入数值。');
       (onEmptyCommit ?? onInvalid)?.();
       return;
@@ -149,12 +156,12 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onInvalid?.();
       return;
     }
+    if (inInspector) resetText();
     setError('');
     if (!baseline.trim() || next !== Number(baseline)) onCommit(next);
   };
 
-  return <div className="ui-numeric-field" data-invalid={Boolean(error) || undefined}>
-    {wrapScrubControl(<button type="button" aria-label={label + '拖动调值'} disabled={disabled}
+  const scrubControl = wrapScrubControl(<button type="button" aria-label={label + '拖动调值'} disabled={disabled}
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
         if (event.pointerId !== scrub.current?.pointer) return;
@@ -162,7 +169,10 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
-    </button>)}
+    </button>);
+
+  return <div className="ui-numeric-field" data-inspector-field={inInspector || undefined} data-invalid={Boolean(error) || undefined}>
+    {!inInspector && scrubControl}
     <input ref={inputRef} id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
       aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }}
@@ -217,6 +227,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           if (next !== current) onCommit(next);
         }
       }} />
+    {inInspector && scrubControl}
     {error && <span id={errorId} className="ui-numeric-field-error" role="status">{error}</span>}
   </div>;
 }
