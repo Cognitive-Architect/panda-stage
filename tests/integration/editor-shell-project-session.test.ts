@@ -880,7 +880,10 @@ describe('EditorShell project session integration', () => {
       ...structuredClone(exampleProject),
       name: 'Historical Recovery A',
     });
-    const recoveryCandidate = candidate(recoveredProject);
+    const recoveryCandidate: RecoveryCandidate = {
+      ...candidate(recoveredProject),
+      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+    };
     const store = new EditorProjectStore();
     const update = vi.fn(async () => ({ ok: true as const }));
     let resolveDelayedRestore!: (value: { ok: true; candidate: RecoveryCandidate }) => void;
@@ -1046,5 +1049,117 @@ describe('EditorShell project session integration', () => {
     expect(staleMarkup).toContain('data-testid="recovery-stale-badge"');
     expect(staleMarkup).toContain('data-testid="recovery-stale-message"');
     expect(staleMarkup).toContain('data-testid="recovery-discard-request"');
+  });
+
+  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async () => {
+    const recoveredProject = migrateProject({
+      ...structuredClone(exampleProject),
+      name: 'Recovered Snapshot A',
+    });
+    const recoveryCandidate: RecoveryCandidate = {
+      ...candidate(recoveredProject),
+      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+    };
+    const store = new EditorProjectStore();
+    const autosave = new AutosaveService({
+      recoveryService: {
+        writeRecovery: vi.fn().mockResolvedValue(undefined),
+      } as unknown as RecoveryService,
+      clock: inertClock,
+    });
+    const update = vi.fn(async (request) => {
+      autosave.update(request);
+      return { ok: true as const };
+    });
+    const sessionApi: ProjectSessionApi = {
+      open: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        value: {
+          projectRoot,
+          projectFilePath: `${projectRoot}\\project.json`,
+          project: PROJECT,
+          migrated: false,
+          sourceVersion: 1 as const,
+        },
+      })),
+      openRecent: vi.fn(),
+      track: vi.fn(async (request) => {
+        autosave.track(request);
+        return { ok: true as const };
+      }),
+      stop: vi.fn(async (projectRoot) => {
+        await autosave.stop(projectRoot);
+        return { ok: true as const };
+      }),
+      detect: vi.fn(async () => ({
+        ok: true as const,
+        candidate: recoveryCandidate,
+      })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'saved' as const })),
+    };
+    let settledOnSave: ReadonlySet<string> | null = null;
+    const session = new EditorShellSession({
+      store,
+      sessionApi,
+      autosaveApi: { update, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: {
+        restore: vi.fn(async () => {
+          const adoptionToken = autosave.issueRestoreAdoptionToken(
+            PROJECT_ROOT,
+            recoveryCandidate,
+          );
+          return {
+            ok: true as const,
+            candidate: recoveryCandidate,
+            ...(adoptionToken ? { adoptionToken } : {}),
+          };
+        }),
+        ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+        discard: vi.fn(async () => ({ ok: true as const, discarded: true as const })),
+      },
+      projectSaveApi: {
+        save: vi.fn(async (req) => {
+          settledOnSave = autosave.getSettledRecoveryFileNames(
+            req.projectRoot,
+            'explicit-save',
+          );
+          if (settledOnSave && settledOnSave.size > 0) {
+            autosave.markRecoverySettled(req.projectRoot, settledOnSave);
+          }
+          autosave.markFormalSaved(req.projectRoot, req.project, req.revision ?? 0);
+          return {
+            ok: true as const,
+            value: {
+              projectRoot: req.projectRoot,
+              projectFilePath: `${req.projectRoot}\\project.json`,
+              project: req.project,
+              migrated: false,
+              sourceVersion: 1 as const,
+            },
+          };
+        }),
+      },
+    });
+
+    await session.switchProject(PROJECT_ROOT);
+    const restored = await session.restoreRecovery();
+    expect(restored.ok).toBe(true);
+
+    // Immediately make a follow-up user edit BEFORE calling saveCurrentProject() (without any extra manual syncAutosave between restore and edit).
+    store.updateProject(
+      { ...recoveredProject, name: 'Recovered A + Fast User Edit' },
+      'Fast edit after restore',
+    );
+    const saveResult = await session.saveCurrentProject();
+    expect(saveResult).toMatchObject({ ok: true, acknowledgement: 'current' });
+    // Restore adoption MUST have been synced on the restored snapshot before the fast follow-up edit, so A IS settled on save!
+    expect(settledOnSave).toEqual(
+      new Set([`${PROJECT.id}.4102444800000.recovery.json`]),
+    );
+    expect(store.getSnapshot()).toMatchObject({
+      project: { name: 'Recovered A + Fast User Edit' },
+      dirty: false,
+    });
+    await autosave.stopAll();
   });
 });

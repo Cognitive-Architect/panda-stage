@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { ProjectSchema, type Project } from '../../domain';
+import {
+  ProjectSchema,
+  reconcileFlaGraphicLayerOverrides,
+  type Project,
+} from '../../domain';
 import {
   AUTOSAVE_INTERVAL_MS,
   type AutosaveTrackRequest,
@@ -26,6 +30,7 @@ interface IssuedRestoreReceipt {
   recoveryFilePath: string;
   fileName: string;
   issuedAtRevision: number;
+  restoredProject: Project;
 }
 
 type IntervalHandle = ReturnType<typeof setInterval>;
@@ -137,6 +142,8 @@ export class AutosaveService {
     ) {
       return null;
     }
+    const restoredProject = ProjectSchema.parse(candidate.project);
+    if (restoredProject.id !== session.project.id) return null;
     const token = randomUUID();
     session.issuedRestoreReceipts.set(token, {
       token,
@@ -146,6 +153,7 @@ export class AutosaveService {
       recoveryFilePath,
       fileName,
       issuedAtRevision: session.revision,
+      restoredProject,
     });
     return token;
   }
@@ -559,6 +567,15 @@ export class AutosaveService {
       (receipt.openInstanceId === session.openInstanceId &&
         (request.openInstanceId === undefined ||
           receipt.openInstanceId === request.openInstanceId));
+    const contentMatches =
+      projectsEqual(request.project, receipt.restoredProject) ||
+      projectsEqual(
+        request.project,
+        reconcileFlaGraphicLayerOverrides(
+          session.project,
+          receipt.restoredProject,
+        ),
+      );
     const valid =
       receipt.projectRoot === session.projectRoot &&
       receipt.projectId === session.project.id &&
@@ -566,7 +583,8 @@ export class AutosaveService {
       sameInstance &&
       session.revision === receipt.issuedAtRevision &&
       request.revision > receipt.issuedAtRevision &&
-      request.dirty;
+      request.dirty &&
+      contentMatches;
     if (!valid) return;
     session.issuedRestoreReceipts.delete(token);
     session.adoptedRecoveryFileNames.add(receipt.fileName);
@@ -631,6 +649,47 @@ export class AutosaveService {
   }
 }
 
+function areJsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    left === null ||
+    right === null ||
+    typeof left !== 'object' ||
+    typeof right !== 'object'
+  ) {
+    return false;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right)) return false;
+    if (left.length !== right.length) return false;
+    for (let index = 0; index < left.length; index += 1) {
+      if (!areJsonValuesEqual(left[index], right[index])) return false;
+    }
+    return true;
+  }
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord).filter(
+    (key) => leftRecord[key] !== undefined,
+  );
+  const rightKeys = Object.keys(rightRecord).filter(
+    (key) => rightRecord[key] !== undefined,
+  );
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (
+      !Object.prototype.hasOwnProperty.call(rightRecord, key) ||
+      rightRecord[key] === undefined
+    ) {
+      return false;
+    }
+    if (!areJsonValuesEqual(leftRecord[key], rightRecord[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function projectsEqual(left: Project, right: Project): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return areJsonValuesEqual(left, right);
 }

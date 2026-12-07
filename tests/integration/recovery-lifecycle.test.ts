@@ -1566,6 +1566,9 @@ describe('crash recovery lifecycle', () => {
       { onlyFileNames: new Set() },
     );
     const snapshotAName = path.basename(snapshotA.recoveryFilePath);
+    const snapshotAHash = sha256(
+      await readFile(snapshotA.recoveryFilePath, 'utf8'),
+    );
 
     const autosave = new AutosaveService({
       recoveryService,
@@ -1648,19 +1651,67 @@ describe('crash recovery lifecycle', () => {
       [snapshotAName, snapshotXName].sort(),
     );
 
-    // 3. Legitimate restore A + immediate adoption with valid Main-issued token -> explicit formal save settles ONLY A, preserving X!
-    const validToken = autosave.issueRestoreAdoptionToken(projectRoot, restoredA);
-    expect(validToken).toBeTruthy();
+    // 2b. Valid token minted for A, but renderer submits independent divergent content B -> A MUST NOT be adopted or deleted when saving B!
+    const contentMismatchToken = autosave.issueRestoreAdoptionToken(
+      projectRoot,
+      restoredA,
+    );
+    expect(contentMismatchToken).toBeTruthy();
+    const independentB = { ...forgedProject, name: 'Independent Content B' };
     autosave.update({
       projectRoot,
-      project: restoredA.project,
+      project: independentB,
       dirty: true,
       revision: 4,
       openInstanceId: 3,
       adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
+      adoptedRecoveryToken: contentMismatchToken!,
+    });
+    await projectService.save(projectRoot, independentB, 4);
+    expect((await projectService.open(projectRoot)).project.name).toBe(
+      'Independent Content B',
+    );
+    expect((await readdir(path.join(projectRoot, 'recovery'))).sort()).toEqual(
+      [snapshotAName, snapshotXName].sort(),
+    );
+    expect(sha256(await readFile(snapshotA.recoveryFilePath, 'utf8'))).toBe(
+      snapshotAHash,
+    );
+    expect(sha256(await readFile(snapshotX.recoveryFilePath, 'utf8'))).toBe(
+      snapshotXHash,
+    );
+
+    // 3. Legitimate restore A through EditorProjectStore normalization + valid Main-issued token + follow-up edit -> explicit formal save saves the follow-up edit and settles ONLY A, preserving X!
+    const store = new EditorProjectStore();
+    store.open(projectRoot, independentB);
+    const validToken = autosave.issueRestoreAdoptionToken(projectRoot, restoredA);
+    expect(validToken).toBeTruthy();
+    store.restore(restoredA.project);
+    const normalizedRestoredA = store.getSnapshot()!.project;
+    autosave.update({
+      projectRoot,
+      project: normalizedRestoredA,
+      dirty: true,
+      revision: 5,
+      openInstanceId: 3,
+      adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
       adoptedRecoveryToken: validToken!,
     });
-    await projectService.save(projectRoot, restoredA.project, 4);
+    const editedAfterRestore = {
+      ...normalizedRestoredA,
+      name: 'Restored A Plus Follow-Up Edit',
+    };
+    autosave.update({
+      projectRoot,
+      project: editedAfterRestore,
+      dirty: true,
+      revision: 6,
+      openInstanceId: 3,
+    });
+    await projectService.save(projectRoot, editedAfterRestore, 6);
+    expect((await projectService.open(projectRoot)).project.name).toBe(
+      'Restored A Plus Follow-Up Edit',
+    );
     expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([
       snapshotXName,
     ]);

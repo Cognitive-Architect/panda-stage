@@ -8,6 +8,7 @@ import {
 import { AUTOSAVE_INTERVAL_MS } from '../../src/shared/recovery-api';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 
 const PROJECT_ROOT = 'D:\\projects\\autosave.pandastage';
 
@@ -691,15 +692,18 @@ describe('AutosaveService', () => {
       service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
     ).toEqual(new Set());
 
-    // 3. Issue a real receipt at revision 4, try wrong path (histXPath) -> rejected; then use matching path -> accepted ONCE!
-    const validToken = service.issueRestoreAdoptionToken(PROJECT_ROOT, {
+    // 3. Issue a real receipt for restoredA at revision 4:
+    //    - wrong path (histXPath) -> rejected
+    //    - valid token/path/identity/revision/dirty BUT divergent independent content B -> rejected (A NOT adopted, update B still succeeds!)
+    const restoredA = project('Restored A');
+    const mismatchedContentToken = service.issueRestoreAdoptionToken(PROJECT_ROOT, {
       projectRoot: PROJECT_ROOT,
       recoveryFilePath: histAPath,
       projectId: base.id,
       savedAtMs: 4_102_444_800_000,
-      project: project('Restored A'),
+      project: restoredA,
     });
-    expect(validToken).toBeTruthy();
+    expect(mismatchedContentToken).toBeTruthy();
     service.update({
       projectRoot: PROJECT_ROOT,
       project: project('Wrong Path Attempt'),
@@ -707,7 +711,7 @@ describe('AutosaveService', () => {
       revision: 4,
       openInstanceId: 7,
       adoptedRecoveryFilePath: histXPath,
-      adoptedRecoveryToken: validToken!,
+      adoptedRecoveryToken: mismatchedContentToken!,
     });
     expect(
       service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
@@ -715,22 +719,38 @@ describe('AutosaveService', () => {
 
     service.update({
       projectRoot: PROJECT_ROOT,
-      project: project('Legitimate Restore A'),
+      project: project('Independent Divergent Content B'),
       dirty: true,
       revision: 5,
       openInstanceId: 7,
       adoptedRecoveryFilePath: histAPath,
-      adoptedRecoveryToken: validToken!,
+      adoptedRecoveryToken: mismatchedContentToken!,
     });
+    expect(service.getProjectSnapshot(PROJECT_ROOT)?.project.name).toBe(
+      'Independent Divergent Content B',
+    );
     expect(
       service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
-    ).toEqual(new Set([histAName]));
+    ).toEqual(new Set());
 
-    // 4. Mark settled, then try replaying the already-consumed token -> rejected!
-    service.markRecoverySettled(PROJECT_ROOT, new Set([histAName]));
+    // 4. Issue a fresh receipt at revision 5 and submit matching restoredA content (with different key order) -> accepted ONCE!
+    //    Subsequent legitimate edit C keeps A in explicit-save settlement set.
+    const validToken = service.issueRestoreAdoptionToken(PROJECT_ROOT, {
+      projectRoot: PROJECT_ROOT,
+      recoveryFilePath: histAPath,
+      projectId: base.id,
+      savedAtMs: 4_102_444_800_000,
+      project: restoredA,
+    });
+    expect(validToken).toBeTruthy();
+    const reorderedRestoredA: Project = {
+      ...restoredA,
+      name: restoredA.name,
+      id: restoredA.id,
+    };
     service.update({
       projectRoot: PROJECT_ROOT,
-      project: project('Replay Attempt'),
+      project: reorderedRestoredA,
       dirty: true,
       revision: 6,
       openInstanceId: 7,
@@ -739,9 +759,35 @@ describe('AutosaveService', () => {
     });
     expect(
       service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
+    ).toEqual(new Set([histAName]));
+
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: project('Post-Restore Legitimate Edit'),
+      dirty: true,
+      revision: 7,
+      openInstanceId: 7,
+    });
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
+    ).toEqual(new Set([histAName]));
+
+    // 5. Mark settled, then try replaying the already-consumed token -> rejected!
+    service.markRecoverySettled(PROJECT_ROOT, new Set([histAName]));
+    service.update({
+      projectRoot: PROJECT_ROOT,
+      project: restoredA,
+      dirty: true,
+      revision: 8,
+      openInstanceId: 7,
+      adoptedRecoveryFilePath: histAPath,
+      adoptedRecoveryToken: validToken!,
+    });
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
     ).toEqual(new Set());
 
-    // 5. Foreign path traversal or different projectId cannot even mint a receipt.
+    // 6. Foreign path traversal or different projectId cannot even mint a receipt.
     expect(
       service.issueRestoreAdoptionToken(PROJECT_ROOT, {
         projectRoot: PROJECT_ROOT,
@@ -760,6 +806,91 @@ describe('AutosaveService', () => {
         project: project('Wrong ID'),
       }),
     ).toBeNull();
+
+    await service.stop(PROJECT_ROOT);
+  });
+
+  it('accepts EditorProjectStore restore normalization (reconcileFlaGraphicLayerOverrides) while still rejecting divergent content (#1611 R10)', async () => {
+    const base = project('Normalized Restore Base');
+    const shot = base.shots[0]!;
+    const layer = shot.layers[0]!;
+    const histAName = `${base.id}.4102444800000.recovery.json`;
+    const histAPath = `${PROJECT_ROOT}\\recovery\\${histAName}`;
+    // Build a recovery snapshot whose layer source changed relative to `base` while carrying stale FLA transform overrides that EditorProjectStore.restore() strips.
+    const alternateImageAsset = base.assets.find(
+      (asset) =>
+        asset.kind === 'image' &&
+        (layer.source.kind !== 'asset' || asset.id !== layer.source.assetId),
+    )!;
+    expect(alternateImageAsset).toBeDefined();
+    const rawRestoredA: Project = {
+      ...base,
+      name: 'Restored A With Stale Overrides',
+      shots: [
+        {
+          ...shot,
+          layers: [
+            {
+              ...layer,
+              source: { kind: 'asset', assetId: alternateImageAsset.id },
+              flaGraphicInstanceTransformOverrides: {
+                '0': {
+                  '["node-1"]': { a: 1, b: 0, c: 0, d: 1, tx: 10, ty: 20 },
+                },
+              },
+            },
+            ...shot.layers.slice(1),
+          ],
+        },
+        ...base.shots.slice(1),
+      ],
+    };
+
+    const store = new EditorProjectStore();
+    store.open(PROJECT_ROOT, base);
+    const service = new AutosaveService({
+      recoveryService: {
+        writeRecovery: vi.fn().mockResolvedValue({}),
+      } as unknown as RecoveryService,
+    });
+    service.track({
+      projectRoot: PROJECT_ROOT,
+      project: base,
+      dirty: false,
+      revision: 0,
+      openInstanceId: store.getProjectInstanceId() ?? undefined,
+    });
+
+    const token = service.issueRestoreAdoptionToken(PROJECT_ROOT, {
+      projectRoot: PROJECT_ROOT,
+      recoveryFilePath: histAPath,
+      projectId: base.id,
+      savedAtMs: 4_102_444_800_000,
+      project: rawRestoredA,
+    });
+    expect(token).toBeTruthy();
+
+    // EditorProjectStore.restore normalizes rawRestoredA by stripping stale FLA overrides.
+    store.restore(rawRestoredA);
+    const normalizedSnapshot = store.getSnapshot()!;
+    expect(
+      normalizedSnapshot.project.shots[0]!.layers[0]!
+        .flaGraphicInstanceTransformOverrides,
+    ).toBeUndefined();
+    expect(JSON.stringify(normalizedSnapshot.project)).not.toBe(
+      JSON.stringify(rawRestoredA),
+    );
+
+    // Main MUST accept the store-normalized restored snapshot!
+    service.update({
+      ...normalizedSnapshot,
+      openInstanceId: store.getProjectInstanceId() ?? undefined,
+      adoptedRecoveryFilePath: histAPath,
+      adoptedRecoveryToken: token!,
+    });
+    expect(
+      service.getSettledRecoveryFileNames(PROJECT_ROOT, 'explicit-save'),
+    ).toEqual(new Set([histAName]));
 
     await service.stop(PROJECT_ROOT);
   });

@@ -314,7 +314,9 @@ export class EditorShellSession {
   private readonly projectSaveApi: ProjectSaveApi;
   private autosaveErrorUnsubscribe: (() => void) | null = null;
   private lastAutosaveSnapshot: EditorProjectSnapshot | null = null;
+  private lastQueuedAutosaveSnapshot: EditorProjectSnapshot | null = null;
   private pendingAdoptedRecovery: {
+    snapshot: EditorProjectSnapshot;
     filePath: string;
     token?: string;
   } | null = null;
@@ -381,14 +383,22 @@ export class EditorShellSession {
     if (
       !snapshot ||
       this.controllerTransitionDepth > 0 ||
-      (snapshot === this.lastAutosaveSnapshot &&
-        this.pendingAdoptedRecovery === null) ||
       snapshot.projectRoot !== this.getSnapshot().trackedProjectRoot
     ) {
       return null;
     }
+    const adoptedRecovery =
+      this.pendingAdoptedRecovery?.snapshot === snapshot
+        ? this.pendingAdoptedRecovery
+        : null;
+    if (
+      snapshot === this.lastQueuedAutosaveSnapshot ||
+      (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null)
+    ) {
+      return null;
+    }
+    this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
-    const adoptedRecovery = this.pendingAdoptedRecovery;
     const request = {
       ...snapshot,
       ...(openInstanceId === null ? {} : { openInstanceId }),
@@ -406,6 +416,9 @@ export class EditorShellSession {
     );
     this.autosaveUpdateQueue = update.then(
       (response) => {
+        if (this.lastQueuedAutosaveSnapshot === snapshot) {
+          this.lastQueuedAutosaveSnapshot = null;
+        }
         if (response.ok) {
           this.lastAutosaveSnapshot = snapshot;
           if (
@@ -420,6 +433,9 @@ export class EditorShellSession {
           : new Error(response.error.message);
       },
       (error: unknown) => {
+        if (this.lastQueuedAutosaveSnapshot === snapshot) {
+          this.lastQueuedAutosaveSnapshot = null;
+        }
         this.autosaveUpdateFailure =
           error instanceof Error ? error : new Error(String(error));
       },
@@ -465,6 +481,7 @@ export class EditorShellSession {
       this.controller.switchProject(projectRoot),
     );
     this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
     return snapshot;
   }
@@ -483,6 +500,7 @@ export class EditorShellSession {
       ),
     );
     this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
     return snapshot;
   }
@@ -496,6 +514,7 @@ export class EditorShellSession {
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     return this.runControllerTransition(() =>
       this.controller.closeProject(),
     );
@@ -594,11 +613,18 @@ export class EditorShellSession {
     }
 
     this.store.restore(response.candidate.project);
-    this.pendingAdoptedRecovery = {
-      filePath: response.candidate.recoveryFilePath,
-      ...(response.adoptionToken ? { token: response.adoptionToken } : {}),
-    };
+    const restoredSnapshot = this.store.getSnapshot();
+    if (restoredSnapshot) {
+      this.pendingAdoptedRecovery = {
+        snapshot: restoredSnapshot,
+        filePath: response.candidate.recoveryFilePath,
+        ...(response.adoptionToken ? { token: response.adoptionToken } : {}),
+      };
+    }
     this.controller.clearRecoveryCandidate();
+    if (restoredSnapshot) {
+      await this.syncAutosave(restoredSnapshot).catch(() => undefined);
+    }
     return response;
   }
 
