@@ -39,6 +39,18 @@ export interface RecoveryAssertDiscardedOptions {
   onlyFileNames?: ReadonlySet<string>;
 }
 
+export interface SessionRecoveryCleanupFailure {
+  fileName: string;
+  message: string;
+  cause?: unknown;
+}
+
+export interface SessionRecoveryWriteResult {
+  candidate: RecoveryCandidate;
+  removedFileNames: string[];
+  cleanupFailures: SessionRecoveryCleanupFailure[];
+}
+
 interface ParsedRecoveryCandidate {
   candidate: RecoveryCandidate;
   baseFormalModifiedAtMs: number | undefined;
@@ -121,10 +133,71 @@ export class RecoveryService {
     rawProjectRoot: string,
     rawProject: Project,
     ownedFileNames: ReadonlySet<string>,
-  ): Promise<RecoveryCandidate> {
-    return this.writeRecovery(rawProjectRoot, rawProject, {
-      onlyFileNames: ownedFileNames,
-    });
+  ): Promise<SessionRecoveryWriteResult> {
+    const projectRoot = path.resolve(rawProjectRoot);
+    const project = ProjectSchema.parse(rawProject);
+    const savedAtMs = Math.trunc(this.nowMs());
+    const fileName = this.fileName(project.id, savedAtMs);
+
+    let candidate: RecoveryCandidate;
+    try {
+      const baseFormalModifiedAtMs =
+        await this.fileSystem.projectModifiedAtMs(projectRoot);
+      const envelope = RecoveryEnvelopeSchema.parse({
+        schemaVersion: RECOVERY_SCHEMA_VERSION,
+        projectId: project.id,
+        savedAtMs,
+        baseFormalModifiedAtMs,
+        project,
+      });
+      const recoveryFilePath =
+        await this.fileSystem.writeRecoveryAtomically(
+          projectRoot,
+          fileName,
+          `${JSON.stringify(envelope, null, 2)}\n`,
+        );
+      candidate = RecoveryCandidateSchema.parse({
+        projectRoot,
+        recoveryFilePath,
+        projectId: project.id,
+        savedAtMs,
+        project,
+      });
+    } catch (error) {
+      throw this.mapError(
+        'RECOVERY_WRITE_FAILED',
+        projectRoot,
+        'write recovery snapshot',
+        error,
+      );
+    }
+
+    const targets = [...ownedFileNames].filter(
+      (name) =>
+        name !== fileName &&
+        RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === project.id,
+    );
+    const removedFileNames: string[] = [];
+    const cleanupFailures: SessionRecoveryCleanupFailure[] = [];
+    const recoveryDir = this.fileSystem.recoveryDirectory(projectRoot);
+    for (const targetName of targets) {
+      try {
+        await this.fileSystem.removeFile(path.join(recoveryDir, targetName));
+        removedFileNames.push(targetName);
+      } catch (error) {
+        cleanupFailures.push({
+          fileName: targetName,
+          message: error instanceof Error ? error.message : String(error),
+          cause: error,
+        });
+      }
+    }
+
+    return {
+      candidate,
+      removedFileNames,
+      cleanupFailures,
+    };
   }
 
   async detectLatest(
@@ -136,6 +209,10 @@ export class RecoveryService {
     const formalProject = ProjectSchema.parse(rawFormalProject);
     const excludeFileNames = options?.excludeFileNames;
     const knownPendingFileNames = options?.knownPendingFileNames;
+    const parsedCreatedAt = Date.parse(formalProject.createdAt);
+    const formalCreatedAtMs = Number.isFinite(parsedCreatedAt)
+      ? Math.trunc(parsedCreatedAt)
+      : null;
     try {
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
@@ -162,20 +239,30 @@ export class RecoveryService {
           if (!latestFresh || candidate.savedAtMs > latestFresh.savedAtMs) {
             latestFresh = candidate;
           }
-        } else if (
-          (baseFormalModifiedAtMs !== undefined &&
-            candidate.savedAtMs > baseFormalModifiedAtMs) ||
-          knownPendingFileNames?.has(name)
-        ) {
-          const staleCandidate = RecoveryCandidateSchema.parse({
-            ...candidate,
-            staleAgainstFormal: true,
-          });
+        } else {
+          const isUnsettledNewEnvelope =
+            baseFormalModifiedAtMs !== undefined &&
+            candidate.savedAtMs > baseFormalModifiedAtMs;
+          const isUnsettledLegacyEnvelope =
+            baseFormalModifiedAtMs === undefined &&
+            candidate.savedAtMs > 0 &&
+            (formalCreatedAtMs === null ||
+              candidate.savedAtMs >= formalCreatedAtMs - 1_000);
           if (
-            !latestStale ||
-            staleCandidate.savedAtMs > latestStale.savedAtMs
+            isUnsettledNewEnvelope ||
+            isUnsettledLegacyEnvelope ||
+            knownPendingFileNames?.has(name)
           ) {
-            latestStale = staleCandidate;
+            const staleCandidate = RecoveryCandidateSchema.parse({
+              ...candidate,
+              staleAgainstFormal: true,
+            });
+            if (
+              !latestStale ||
+              staleCandidate.savedAtMs > latestStale.savedAtMs
+            ) {
+              latestStale = staleCandidate;
+            }
           }
         }
       }

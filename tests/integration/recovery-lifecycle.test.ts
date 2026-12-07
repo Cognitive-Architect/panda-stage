@@ -1271,12 +1271,18 @@ describe('crash recovery lifecycle', () => {
       snapshotA.recoveryFilePath,
       formalProject.id,
     );
+    const adoptionToken = autosave3.issueRestoreAdoptionToken(
+      projectRoot,
+      restoredA,
+    );
+    expect(adoptionToken).toBeTruthy();
     autosave3.update({
       projectRoot,
       project: restoredA.project,
       dirty: true,
       revision: 1,
       adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
+      adoptedRecoveryToken: adoptionToken!,
     });
     await saveService.save(projectRoot, restoredA.project, 1);
 
@@ -1292,5 +1298,375 @@ describe('crash recovery lifecycle', () => {
     );
     expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([]);
     await autosave3.stop(projectRoot);
+  });
+
+  it('tracks B2 and retains B1 for retry when superseded rotation cleanup fails without resurrecting B (#1611 R07)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    let recoveryTime = RECOVERY_TIME;
+    let lockedFileName: string | null = null;
+    const fileSystem = new RecoveryFileSystemService({
+      beforeRemoveFile: (filePath) => {
+        if (lockedFileName && path.basename(filePath) === lockedFileName) {
+          throw Object.assign(
+            new Error(`EACCES: locked ${lockedFileName}`),
+            { code: 'EACCES' },
+          );
+        }
+      },
+    });
+    const recoveryService = new RecoveryService({
+      fileSystem,
+      nowMs: () => recoveryTime,
+    });
+
+    // Historical A already exists before this session starts.
+    const snapshotA = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Historical A',
+    });
+    const snapshotAName = path.basename(snapshotA.recoveryFilePath);
+    const snapshotAHash = sha256(
+      await readFile(snapshotA.recoveryFilePath, 'utf8'),
+    );
+
+    const autosave = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    autosave.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+
+    // Tick 1 writes B1.
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session Edit B1' },
+      dirty: true,
+      revision: 1,
+    });
+    await autosave.tick(projectRoot);
+    const ownedAfterB1 = autosave.getSessionWrittenRecoveryFileNames(projectRoot);
+    expect(ownedAfterB1.size).toBe(1);
+    const [b1Name] = [...ownedAfterB1];
+
+    // Lock B1 so Tick 2 writes B2 atomically, but deleting B1 fails with EACCES.
+    lockedFileName = b1Name!;
+    recoveryTime += 30_000;
+    autosave.update({
+      projectRoot,
+      project: { ...formalProject, name: 'Session Edit B2' },
+      dirty: true,
+      revision: 2,
+    });
+    await expect(autosave.tick(projectRoot)).rejects.toMatchObject({
+      code: 'RECOVERY_CLEANUP_FAILED',
+      projectRoot: path.resolve(projectRoot),
+    });
+
+    // B2 MUST be on disk AND registered in sessionWrittenFileNames; B1 MUST remain tracked; A untouched!
+    const ownedAfterB2 = autosave.getSessionWrittenRecoveryFileNames(projectRoot);
+    expect(ownedAfterB2.size).toBe(2);
+    expect(ownedAfterB2.has(b1Name!)).toBe(true);
+    const b2Name = [...ownedAfterB2].find((name) => name !== b1Name)!;
+    const filesOnDisk = (await readdir(path.join(projectRoot, 'recovery'))).sort();
+    expect(filesOnDisk).toEqual([snapshotAName, b1Name!, b2Name].sort());
+    expect(sha256(await readFile(snapshotA.recoveryFilePath, 'utf8'))).toBe(
+      snapshotAHash,
+    );
+
+    // Excluding session-owned files excludes BOTH B1 and B2, so detectLatest still finds historical A (never resurrects B2!).
+    const detected = await recoveryService.detectLatest(
+      projectRoot,
+      formalProject,
+      { excludeFileNames: ownedAfterB2 },
+    );
+    expect(detected?.recoveryFilePath).toBe(snapshotA.recoveryFilePath);
+
+    // Release the lock on B1, then discard session -> BOTH B1 and B2 are cleaned while historical A stays intact!
+    lockedFileName = null;
+    await autosave.discard(projectRoot, formalProject.id);
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([
+      snapshotAName,
+    ]);
+    expect(sha256(await readFile(snapshotA.recoveryFilePath, 'utf8'))).toBe(
+      snapshotAHash,
+    );
+    expect(
+      (await recoveryService.detectLatest(projectRoot, formalProject))
+        ?.recoveryFilePath,
+    ).toBe(snapshotA.recoveryFilePath);
+  });
+
+  it('keeps genuine legacy pre-upgrade recovery envelopes discoverable as stale after AssetImport and full restart without mutating bytes (#1611 R08)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+
+    // Write a genuine legacy pre-upgrade recovery envelope (strictly WITHOUT baseFormalModifiedAtMs!).
+    const legacySavedAtMs = Date.now() + 100;
+    const legacyFileName = `${formalProject.id}.${legacySavedAtMs}.recovery.json`;
+    const legacyFilePath = path.join(projectRoot, 'recovery', legacyFileName);
+    const legacyProject: Project = {
+      ...formalProject,
+      name: 'Legacy Pre-Upgrade Recovery A',
+    };
+    const legacyEnvelope = {
+      schemaVersion: 1,
+      projectId: formalProject.id,
+      savedAtMs: legacySavedAtMs,
+      project: legacyProject,
+    };
+    await writeFile(
+      legacyFilePath,
+      `${JSON.stringify(legacyEnvelope, null, 2)}\n`,
+      'utf8',
+    );
+    const legacyHashBefore = sha256(await readFile(legacyFilePath, 'utf8'));
+    expect(await readFile(legacyFilePath, 'utf8')).not.toContain(
+      'baseFormalModifiedAtMs',
+    );
+
+    // Initial detect before AssetImport discovers legacy A as normal (not stale).
+    const initialDetected = await new RecoveryService().detectLatest(
+      projectRoot,
+      formalProject,
+    );
+    expect(initialDetected?.recoveryFilePath).toBe(legacyFilePath);
+    expect(initialDetected?.staleAgainstFormal).toBeUndefined();
+
+    // Advance wall clock so AssetImport formal write strictly advances project.json mtime past legacySavedAtMs.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const recoveryServiceBeforeRestart = new RecoveryService();
+    const autosaveBeforeRestart = new AutosaveService({
+      recoveryService: recoveryServiceBeforeRestart,
+      clock: inertClock,
+      coordinator,
+    });
+    const projectServiceBeforeRestart = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: (root) =>
+        autosaveBeforeRestart.getProjectSnapshot(root),
+      onProjectSaved: async (root, savedProject, revision, context) => {
+        const source = context?.source ?? 'explicit-save';
+        const settled = autosaveBeforeRestart.getSettledRecoveryFileNames(
+          root,
+          source,
+        );
+        if (settled && settled.size > 0) {
+          await recoveryServiceBeforeRestart.cleanupAfterFormalSave(
+            root,
+            savedProject.id,
+            { onlyFileNames: settled },
+          );
+          autosaveBeforeRestart.markRecoverySettled(root, settled);
+        }
+        if (revision !== undefined) {
+          autosaveBeforeRestart.markFormalSaved(root, savedProject, revision);
+        }
+      },
+    });
+    autosaveBeforeRestart.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+    });
+    const importService = new AssetImportService({
+      projectService: projectServiceBeforeRestart,
+      getCurrentProjectSnapshot: (root) =>
+        autosaveBeforeRestart.getProjectSnapshot(root),
+    });
+    const fixturePng = path.resolve(
+      process.cwd(),
+      'demo-project/assets/bamboo-background.png',
+    );
+    const imported = await importService.importCandidates({
+      projectRoot,
+      baseRevision: 0,
+      project: formalProject,
+      candidates: [{ sourcePath: fixturePng, declaredMimeType: 'image/png' }],
+    });
+    expect(imported.projectChanged).toBe(true);
+    await autosaveBeforeRestart.stop(projectRoot);
+
+    // Simulate full app restart: brand-new services with zero in-memory knownPendingFileNames!
+    const restartedProjectService = new ProjectService();
+    const restartedRecoveryService = new RecoveryService();
+    const reopened = await restartedProjectService.open(projectRoot);
+    expect(reopened.project.assets).toHaveLength(1);
+
+    // Legacy file bytes MUST be completely untouched (no silent file mutation).
+    expect(sha256(await readFile(legacyFilePath, 'utf8'))).toBe(
+      legacyHashBefore,
+    );
+
+    // Restarted detectLatest MUST still discover legacy A with staleAgainstFormal: true!
+    const detectedAfterRestart = await restartedRecoveryService.detectLatest(
+      projectRoot,
+      reopened.project,
+    );
+    expect(detectedAfterRestart?.recoveryFilePath).toBe(legacyFilePath);
+    expect(detectedAfterRestart?.staleAgainstFormal).toBe(true);
+    expect(detectedAfterRestart?.project.name).toBe(
+      'Legacy Pre-Upgrade Recovery A',
+    );
+
+    // Direct restore MUST still reject with RECOVERY_STALE so imported assets cannot be silently overwritten.
+    await expect(
+      restartedRecoveryService.restore(
+        projectRoot,
+        legacyFilePath,
+        reopened.project.id,
+      ),
+    ).rejects.toMatchObject({ code: 'RECOVERY_STALE' });
+
+    // Explicit user-authorized discard cleans legacy A and subsequent detect returns null.
+    await restartedRecoveryService.discardCandidate(
+      projectRoot,
+      legacyFilePath,
+      reopened.project.id,
+    );
+    expect(
+      await restartedRecoveryService.detectLatest(projectRoot, reopened.project),
+    ).toBeNull();
+    expect(
+      (await restartedProjectService.open(projectRoot)).project.assets,
+    ).toHaveLength(1);
+  });
+
+  it('rejects forged or stale adoption claims on Main without deleting historical files or blocking legitimate autosave (#1611 R10)', async () => {
+    const projectRoot = await newProjectRoot();
+    const { project: formalProject } = await createProject(projectRoot);
+    const coordinator = new ProjectOperationCoordinator();
+    let recoveryTime = RECOVERY_TIME;
+    const recoveryService = new RecoveryService({
+      nowMs: () => recoveryTime,
+    });
+
+    const snapshotX = await recoveryService.writeRecovery(projectRoot, {
+      ...formalProject,
+      name: 'Unrestored Historical X',
+    });
+    const snapshotXName = path.basename(snapshotX.recoveryFilePath);
+    const snapshotXHash = sha256(
+      await readFile(snapshotX.recoveryFilePath, 'utf8'),
+    );
+    recoveryTime += 10_000;
+    const snapshotA = await recoveryService.writeRecovery(
+      projectRoot,
+      { ...formalProject, name: 'Historical A' },
+      { onlyFileNames: new Set() },
+    );
+    const snapshotAName = path.basename(snapshotA.recoveryFilePath);
+
+    const autosave = new AutosaveService({
+      recoveryService,
+      clock: inertClock,
+      coordinator,
+    });
+    const projectService = new ProjectService({
+      coordinator,
+      getCurrentProjectSnapshot: (root) => autosave.getProjectSnapshot(root),
+      onProjectSaved: async (root, savedProject, revision, context) => {
+        const source = context?.source ?? 'explicit-save';
+        const settled = autosave.getSettledRecoveryFileNames(root, source);
+        if (settled && settled.size > 0) {
+          await recoveryService.cleanupAfterFormalSave(root, savedProject.id, {
+            onlyFileNames: settled,
+          });
+          autosave.markRecoverySettled(root, settled);
+        }
+        if (revision !== undefined) {
+          autosave.markFormalSaved(root, savedProject, revision);
+        }
+      },
+    });
+    autosave.track({
+      projectRoot,
+      project: formalProject,
+      dirty: false,
+      revision: 0,
+      openInstanceId: 3,
+    });
+
+    // 1. Forged claim targeting un-restored X (without a Main-issued token) -> locally rejected; edit + formal save still succeed!
+    const forgedProject = { ...formalProject, name: 'Normal Edit With Forged Claim' };
+    autosave.update({
+      projectRoot,
+      project: forgedProject,
+      dirty: true,
+      revision: 1,
+      openInstanceId: 3,
+      adoptedRecoveryFilePath: snapshotX.recoveryFilePath,
+      adoptedRecoveryToken: '00000000-0000-4000-8000-000000000042',
+    });
+    await projectService.save(projectRoot, forgedProject, 1);
+
+    // Neither X nor A may be deleted by the forged claim!
+    expect((await readdir(path.join(projectRoot, 'recovery'))).sort()).toEqual(
+      [snapshotAName, snapshotXName].sort(),
+    );
+    expect(sha256(await readFile(snapshotX.recoveryFilePath, 'utf8'))).toBe(
+      snapshotXHash,
+    );
+
+    // 2. Restore A to get a real token, but perform an intervening edit before trying to adopt -> stale token rejected!
+    const restoredA = await recoveryService.restore(
+      projectRoot,
+      snapshotA.recoveryFilePath,
+      formalProject.id,
+    );
+    const staleToken = autosave.issueRestoreAdoptionToken(projectRoot, restoredA);
+    expect(staleToken).toBeTruthy();
+    autosave.update({
+      projectRoot,
+      project: { ...forgedProject, name: 'Intervening Edit' },
+      dirty: true,
+      revision: 2,
+      openInstanceId: 3,
+    });
+    const afterStaleAdopt = { ...forgedProject, name: 'Late Stale Adoption' };
+    autosave.update({
+      projectRoot,
+      project: afterStaleAdopt,
+      dirty: true,
+      revision: 3,
+      openInstanceId: 3,
+      adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
+      adoptedRecoveryToken: staleToken!,
+    });
+    await projectService.save(projectRoot, afterStaleAdopt, 3);
+    expect((await readdir(path.join(projectRoot, 'recovery'))).sort()).toEqual(
+      [snapshotAName, snapshotXName].sort(),
+    );
+
+    // 3. Legitimate restore A + immediate adoption with valid Main-issued token -> explicit formal save settles ONLY A, preserving X!
+    const validToken = autosave.issueRestoreAdoptionToken(projectRoot, restoredA);
+    expect(validToken).toBeTruthy();
+    autosave.update({
+      projectRoot,
+      project: restoredA.project,
+      dirty: true,
+      revision: 4,
+      openInstanceId: 3,
+      adoptedRecoveryFilePath: snapshotA.recoveryFilePath,
+      adoptedRecoveryToken: validToken!,
+    });
+    await projectService.save(projectRoot, restoredA.project, 4);
+    expect(await readdir(path.join(projectRoot, 'recovery'))).toEqual([
+      snapshotXName,
+    ]);
+    expect(sha256(await readFile(snapshotX.recoveryFilePath, 'utf8'))).toBe(
+      snapshotXHash,
+    );
+    await autosave.stop(projectRoot);
   });
 });

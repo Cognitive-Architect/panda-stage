@@ -320,4 +320,37 @@ describe('recovery IPC handlers', () => {
       new Set([`${project.id}.4102444800000.recovery.json`]),
     );
   });
+
+  it('issues and returns a Main-side adoptionToken on successful RECOVERY_RESTORE (#1611 R10)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    const candidate = {
+      projectRoot,
+      recoveryFilePath,
+      projectId: project.id,
+      savedAtMs: 4_102_444_800_000,
+      project,
+    };
+    const token = '11111111-2222-4333-8444-555555555555';
+    services.recoveryService.restore = vi.fn().mockResolvedValue(candidate);
+    services.autosaveService.issueRestoreAdoptionToken = vi
+      .fn()
+      .mockReturnValue(token);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_RESTORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({
+      ok: true,
+      candidate,
+      adoptionToken: token,
+    });
+    expect(
+      services.autosaveService.issueRestoreAdoptionToken,
+    ).toHaveBeenCalledWith(projectRoot, candidate);
+  });
 });

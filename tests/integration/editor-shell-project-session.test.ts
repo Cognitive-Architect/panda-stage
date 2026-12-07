@@ -964,10 +964,19 @@ describe('EditorShell project session integration', () => {
     expect(store.history.getSnapshot().undoCount).toBe(2);
     expect(session.getSnapshot().recoveryCandidate).toEqual(recoveryCandidate);
 
-    // 3. Retry with explicit authorization and stable revision -> restores cleanly and flushes adoptedRecoveryFilePath on save.
-    restore.mockResolvedValueOnce({ ok: true, candidate: recoveryCandidate });
+    // 3. Retry with explicit authorization and stable revision -> restores cleanly and flushes adoptedRecoveryFilePath + adoptedRecoveryToken on save.
+    const adoptionToken = '11111111-2222-4333-8444-555555555555';
+    restore.mockResolvedValueOnce({
+      ok: true,
+      candidate: recoveryCandidate,
+      adoptionToken,
+    });
     const restored = await session.restoreRecovery({ allowDirtyOverwrite: true });
-    expect(restored).toEqual({ ok: true, candidate: recoveryCandidate });
+    expect(restored).toEqual({
+      ok: true,
+      candidate: recoveryCandidate,
+      adoptionToken,
+    });
     expect(store.getSnapshot()).toMatchObject({
       project: { name: 'Historical Recovery A' },
       dirty: true,
@@ -978,6 +987,7 @@ describe('EditorShell project session integration', () => {
     expect(update).toHaveBeenCalledWith(
       expect.objectContaining({
         adoptedRecoveryFilePath: recoveryCandidate.recoveryFilePath,
+        adoptedRecoveryToken: adoptionToken,
       }),
     );
   });

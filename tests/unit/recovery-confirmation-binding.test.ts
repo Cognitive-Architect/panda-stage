@@ -1,0 +1,637 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import exampleProject from '../../demo-project/project-v1.example.json';
+import { migrateProject, type Project } from '../../src/domain';
+import {
+  EditorShell,
+  EditorShellSession,
+  createRecoveryConfirmationTarget,
+} from '../../src/renderer/shell/EditorShell';
+import {
+  EditorProjectStore,
+  editorProjectStore,
+} from '../../src/renderer/stores/EditorProjectStore';
+import type { ProjectSessionApi } from '../../src/renderer/features/recovery/ProjectSessionController';
+import type { RecoveryCandidate } from '../../src/shared/recovery-api';
+
+const PROJECT_A_ROOT = 'D:\\projects\\r09-a.pandastage';
+const PROJECT_B_ROOT = 'D:\\projects\\r09-b.pandastage';
+const PROJECT_A = migrateProject({
+  ...structuredClone(exampleProject),
+  id: 'a0000000-0000-4000-8000-000000000011',
+  name: 'Project A Formal',
+});
+const PROJECT_B = migrateProject({
+  ...structuredClone(exampleProject),
+  id: 'b0000000-0000-4000-8000-000000000022',
+  name: 'Project B Formal',
+});
+
+function makeCandidate(
+  project: Project,
+  projectRoot: string,
+  savedAtMs: number,
+  staleAgainstFormal?: boolean,
+): RecoveryCandidate {
+  return {
+    projectRoot,
+    recoveryFilePath: `${projectRoot}\\recovery\\${project.id}.${savedAtMs}.recovery.json`,
+    projectId: project.id,
+    savedAtMs,
+    project,
+    ...(staleAgainstFormal ? { staleAgainstFormal: true } : {}),
+  };
+}
+
+function installDomShims(): void {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
+    true;
+  if (typeof globalThis.IntersectionObserver !== 'function') {
+    globalThis.IntersectionObserver = class {
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof IntersectionObserver;
+  }
+  if (typeof globalThis.ResizeObserver !== 'function') {
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+      unobserve() {}
+    } as unknown as typeof ResizeObserver;
+  }
+  if (typeof window.matchMedia !== 'function') {
+    window.matchMedia = (() => ({
+      matches: false,
+      media: '',
+      onchange: null,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+  }
+  if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = () => undefined;
+  }
+  if (typeof HTMLCanvasElement !== 'undefined') {
+    HTMLCanvasElement.prototype.getContext = (() =>
+      new Proxy(
+        {
+          measureText: () => ({ width: 0 }),
+          createLinearGradient: () => ({ addColorStop: () => undefined }),
+          createRadialGradient: () => ({ addColorStop: () => undefined }),
+          createPattern: () => null,
+          getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+        } as Record<string, unknown>,
+        {
+          get(target, prop) {
+            if (typeof prop === 'string' && prop in target) return target[prop];
+            return () => undefined;
+          },
+        },
+      )) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+  }
+}
+
+async function flushMicrotasks(rounds = 8): Promise<void> {
+  for (let index = 0; index < rounds; index += 1) {
+    await Promise.resolve();
+  }
+}
+
+function createWindowMock(options: {
+  openProject: (projectRoot: string) => Project;
+  detectCandidate: () => RecoveryCandidate | null;
+  restoreToken?: string;
+}) {
+  const restore = vi.fn(
+    async (request: { projectRoot: string; recoveryFilePath: string }) => {
+      const candidate = options.detectCandidate();
+      if (!candidate || candidate.recoveryFilePath !== request.recoveryFilePath) {
+        return {
+          ok: false as const,
+          error: {
+            code: 'RECOVERY_NOT_FOUND' as const,
+            projectRoot: request.projectRoot,
+            message: 'Candidate not found.',
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        candidate,
+        ...(options.restoreToken ? { adoptionToken: options.restoreToken } : {}),
+      };
+    },
+  );
+  const discard = vi.fn(async () => ({
+    ok: true as const,
+    discarded: true as const,
+  }));
+  const autosaveUpdate = vi.fn(async () => ({ ok: true as const }));
+  const detect = vi.fn(async () => ({
+    ok: true as const,
+    candidate: options.detectCandidate(),
+  }));
+
+  const pandaStage = {
+    app: { ping: vi.fn(async () => ({ ok: true, pong: true })) },
+    project: {
+      chooseDirectory: vi.fn(async () => ({
+        status: 'selected' as const,
+        projectRoot: PROJECT_A_ROOT,
+      })),
+      openFolder: vi.fn(async () => ({ ok: true as const })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'discarded' as const })),
+      create: vi.fn(),
+      createAt: vi.fn(),
+      open: vi.fn(async ({ projectRoot }: { projectRoot: string }) => {
+        const project = options.openProject(projectRoot);
+        return {
+          ok: true as const,
+          value: {
+            projectRoot,
+            projectFilePath: `${projectRoot}\\project.json`,
+            project,
+            migrated: false,
+            sourceVersion: 1 as const,
+          },
+        };
+      }),
+      save: vi.fn(async () => ({ ok: true as const })),
+    },
+    assets: {
+      choose: vi.fn(),
+      importDropped: vi.fn(),
+      refreshMetadata: vi.fn(),
+      cancelMetadata: vi.fn(async () => ({ cancelled: true })),
+      delete: vi.fn(),
+      readThumbnail: vi.fn(async () => ({
+        ok: true as const,
+        value: {
+          kind: 'thumbnail' as const,
+          status: 'ready' as const,
+          dataUrl:
+            'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+        },
+      })),
+      readCanvasImage: vi.fn(),
+      readAudio: vi.fn(),
+      analyzeDialogueSilence: vi.fn(async () => null),
+      getAudioInfo: vi.fn(),
+    },
+    recentProjects: {
+      list: vi.fn(async () => ({
+        ok: true as const,
+        entries: [
+          {
+            projectRoot: PROJECT_A_ROOT,
+            projectId: PROJECT_A.id,
+            name: PROJECT_A.name,
+            lastOpenedAt: '2026-07-24T00:00:00.000Z',
+            available: true,
+          },
+        ],
+      })),
+      open: vi.fn(
+        async ({ projectRoot }: { projectRoot: string; expectedProjectId: string }) => {
+          const project = options.openProject(projectRoot);
+          return {
+            ok: true as const,
+            document: {
+              projectRoot,
+              projectFilePath: `${projectRoot}\\project.json`,
+              project,
+              migrated: false,
+              sourceVersion: 1 as const,
+            },
+          };
+        },
+      ),
+      remove: vi.fn(),
+      relocate: vi.fn(),
+    },
+    autosave: {
+      track: vi.fn(async () => ({ ok: true as const })),
+      update: autosaveUpdate,
+      stop: vi.fn(async () => ({ ok: true as const })),
+      onError: vi.fn(() => () => undefined),
+    },
+    nativeClose: {
+      onSyncRequest: vi.fn(() => () => undefined),
+      respondSync: vi.fn(),
+    },
+    recovery: {
+      detect,
+      restore,
+      ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+      discard,
+    },
+    export: {
+      startProbe: vi.fn(),
+      startFormal: vi.fn(),
+      cancel: vi.fn(async () => ({ accepted: true })),
+      revealOutput: vi.fn(async () => ({ opened: true })),
+      onUpdate: vi.fn(() => () => undefined),
+    },
+    exportPreparation: {
+      selectOutput: vi.fn(async () => ({ status: 'cancelled' as const })),
+      prepare: vi.fn(),
+      cancel: vi.fn(async () => ({ accepted: true })),
+      discard: vi.fn(async () => ({ discarded: true })),
+      getSnapshotRetryStatus: vi.fn(async () => ({ available: false })),
+    },
+    templates: {
+      list: vi.fn(async () => ({ ok: true as const, templates: [] })),
+      save: vi.fn(),
+      createProject: vi.fn(),
+      delete: vi.fn(),
+    },
+    fla: {
+      queryPending: vi.fn(async () => ({ ok: true as const, status: 'none' })),
+    },
+  };
+
+  return { pandaStage, restore, discard, autosaveUpdate, detect };
+}
+
+describe('Recovery confirmation target binding in EditorShell (#1611 R09)', () => {
+  let container: HTMLDivElement | null = null;
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    installDomShims();
+    editorProjectStore.clear();
+  });
+
+  afterEach(async () => {
+    if (root) {
+      await act(async () => {
+        root!.unmount();
+        await flushMicrotasks();
+      });
+      root = null;
+    }
+    container?.remove();
+    container = null;
+    editorProjectStore.clear();
+    delete (window as { pandaStage?: unknown }).pandaStage;
+  });
+
+  it('auto-invalidates dirty overwrite confirmation on edit or candidate switch in real EditorShell and executes only for stable target', async () => {
+    const candidateA1 = makeCandidate(
+      { ...PROJECT_A, name: 'Recovery Snapshot A1' },
+      PROJECT_A_ROOT,
+      4_102_444_800_000,
+    );
+    const candidateA2 = makeCandidate(
+      { ...PROJECT_A, name: 'Recovery Snapshot A2' },
+      PROJECT_A_ROOT,
+      4_102_444_860_000,
+    );
+    const adoptionToken = '22222222-3333-4444-8555-666666666666';
+    let currentCandidate: RecoveryCandidate | null = candidateA1;
+
+    const { pandaStage, restore, autosaveUpdate } = createWindowMock({
+      openProject: () => PROJECT_A,
+      detectCandidate: () => currentCandidate,
+      restoreToken: adoptionToken,
+    });
+    (window as { pandaStage?: unknown }).pandaStage = pandaStage;
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(createElement(EditorShell));
+      await flushMicrotasks();
+    });
+
+    // Open Project A through the real launcher "打开项目" button so EditorShell opens & detects candidateA1.
+    const openBtn = container.querySelector(
+      '[data-testid="open-project"]',
+    ) as HTMLButtonElement | null;
+    expect(openBtn).not.toBeNull();
+    await act(async () => {
+      openBtn!.click();
+      await flushMicrotasks(12);
+    });
+
+    expect(editorProjectStore.getSnapshot()?.projectRoot).toBe(PROJECT_A_ROOT);
+    expect(container.querySelector('.recovery-prompt')).not.toBeNull();
+
+    // Create dirty edit B (revision 1), then click 「恢复」 -> dirty conflict confirmation appears.
+    await act(async () => {
+      editorProjectStore.updateProject(
+        { ...PROJECT_A, name: 'Unsaved Edit B1' },
+        'Edit B1',
+      );
+      await flushMicrotasks();
+    });
+    const restoreButton = [...container.querySelectorAll('.recovery-prompt button')].find(
+      (btn) => btn.textContent?.trim() === '恢复',
+    ) as HTMLButtonElement;
+    expect(restoreButton).not.toBeUndefined();
+    await act(async () => {
+      restoreButton.click();
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-dirty-conflict"]'),
+    ).not.toBeNull();
+    expect(restore).not.toHaveBeenCalled();
+
+    // 1. User performs another edit (revision advances 1 -> 2): old overwrite confirmation MUST auto-invalidate!
+    await act(async () => {
+      editorProjectStore.updateProject(
+        { ...PROJECT_A, name: 'Unsaved Edit B2' },
+        'Edit B2',
+      );
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-dirty-conflict"]'),
+    ).toBeNull();
+    expect(restore).not.toHaveBeenCalled();
+
+    // 2. Re-open confirmation at rev=2 bound to candidateA1, then a background formal transaction save triggers automatic redetect switching to candidateA2 -> old confirmation auto-invalidates!
+    const restoreButton2 = [...container.querySelectorAll('.recovery-prompt button')].find(
+      (btn) => btn.textContent?.trim() === '恢复',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      restoreButton2.click();
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-dirty-conflict"]'),
+    ).not.toBeNull();
+
+    currentCandidate = candidateA2;
+    await act(async () => {
+      editorProjectStore.markSaved(editorProjectStore.getSnapshot()!.project, 2);
+      await flushMicrotasks(12);
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-dirty-conflict"]'),
+    ).toBeNull();
+    expect(restore).not.toHaveBeenCalled();
+
+    // 3. Make a dirty edit B3 at rev=3, then confirm overwrite on stable candidateA2 -> executes restore for A2 and propagates adoptionToken!
+    await act(async () => {
+      editorProjectStore.updateProject(
+        { ...PROJECT_A, name: 'Unsaved Edit B3' },
+        'Edit B3',
+      );
+      await flushMicrotasks();
+    });
+    const restoreButton3 = [...container.querySelectorAll('.recovery-prompt button')].find(
+      (btn) => btn.textContent?.trim() === '恢复',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      restoreButton3.click();
+      await flushMicrotasks();
+    });
+    const confirmOverwriteBtn = container.querySelector(
+      '[data-testid="recovery-conflict-confirm"]',
+    ) as HTMLButtonElement;
+    expect(confirmOverwriteBtn).not.toBeNull();
+    await act(async () => {
+      confirmOverwriteBtn.click();
+      await flushMicrotasks(12);
+    });
+
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(restore).toHaveBeenCalledWith({
+      projectRoot: PROJECT_A_ROOT,
+      recoveryFilePath: candidateA2.recoveryFilePath,
+    });
+    expect(editorProjectStore.getSnapshot()).toMatchObject({
+      project: { name: 'Recovery Snapshot A2' },
+      dirty: true,
+    });
+    expect(container.querySelector('.recovery-prompt')).toBeNull();
+    expect(autosaveUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adoptedRecoveryFilePath: candidateA2.recoveryFilePath,
+        adoptedRecoveryToken: adoptionToken,
+      }),
+    );
+  });
+
+  it('auto-invalidates stale discard confirmation when candidate changes in real EditorShell and deletes only the explicitly confirmed target', async () => {
+    const staleA1 = makeCandidate(
+      { ...PROJECT_A, name: 'Stale A1' },
+      PROJECT_A_ROOT,
+      4_102_444_800_000,
+      true,
+    );
+    const staleA2 = makeCandidate(
+      { ...PROJECT_A, name: 'Stale A2' },
+      PROJECT_A_ROOT,
+      4_102_444_860_000,
+      true,
+    );
+    let currentCandidate: RecoveryCandidate | null = staleA1;
+
+    const { pandaStage, discard } = createWindowMock({
+      openProject: () => PROJECT_A,
+      detectCandidate: () => currentCandidate,
+    });
+    (window as { pandaStage?: unknown }).pandaStage = pandaStage;
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root!.render(createElement(EditorShell));
+      await flushMicrotasks();
+    });
+
+    const openBtn = container.querySelector(
+      '[data-testid="open-project"]',
+    ) as HTMLButtonElement | null;
+    expect(openBtn).not.toBeNull();
+    await act(async () => {
+      openBtn!.click();
+      await flushMicrotasks(12);
+    });
+
+    const requestDiscardBtn = container.querySelector(
+      '[data-testid="recovery-discard-request"]',
+    ) as HTMLButtonElement;
+    expect(requestDiscardBtn).not.toBeNull();
+    await act(async () => {
+      requestDiscardBtn.click();
+      await flushMicrotasks();
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-discard-confirm"]'),
+    ).not.toBeNull();
+
+    // Candidate switches to staleA2 via re-detect -> previous discard confirmation for staleA1 MUST invalidate!
+    currentCandidate = staleA2;
+    const redetectBtn = container.querySelector(
+      '[data-testid="recovery-redetect"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      redetectBtn.click();
+      await flushMicrotasks(12);
+    });
+    expect(
+      container.querySelector('[data-testid="recovery-discard-confirm"]'),
+    ).toBeNull();
+    expect(discard).not.toHaveBeenCalled();
+
+    // Explicitly re-request and confirm discard on staleA2 -> deletes ONLY staleA2.
+    const requestDiscardBtn2 = container.querySelector(
+      '[data-testid="recovery-discard-request"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      requestDiscardBtn2.click();
+      await flushMicrotasks();
+    });
+    const confirmDiscardBtn = container.querySelector(
+      '[data-testid="recovery-discard-confirm"]',
+    ) as HTMLButtonElement;
+    expect(confirmDiscardBtn).not.toBeNull();
+    await act(async () => {
+      confirmDiscardBtn.click();
+      await flushMicrotasks(12);
+    });
+
+    expect(discard).toHaveBeenCalledTimes(1);
+    expect(discard).toHaveBeenCalledWith({
+      projectRoot: PROJECT_A_ROOT,
+      recoveryFilePath: staleA2.recoveryFilePath,
+    });
+    expect(container.querySelector('.recovery-prompt')).toBeNull();
+    expect(editorProjectStore.getSnapshot()?.project.name).toBe(PROJECT_A.name);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  });
+
+  it('rejects stale expectedTarget at execution time across candidate change, revision edit, and project switch', async () => {
+    const candidateA1 = makeCandidate(
+      { ...PROJECT_A, name: 'Candidate A1' },
+      PROJECT_A_ROOT,
+      4_102_444_800_000,
+    );
+    const candidateA2 = makeCandidate(
+      { ...PROJECT_A, name: 'Candidate A2' },
+      PROJECT_A_ROOT,
+      4_102_444_860_000,
+    );
+    const candidateB = makeCandidate(
+      { ...PROJECT_B, name: 'Candidate B' },
+      PROJECT_B_ROOT,
+      4_102_444_900_000,
+    );
+    let activeCandidate: RecoveryCandidate | null = candidateA1;
+
+    const store = new EditorProjectStore();
+    const restore = vi.fn(async () => ({
+      ok: true as const,
+      candidate: activeCandidate!,
+    }));
+    const discard = vi.fn(async () => ({
+      ok: true as const,
+      discarded: true as const,
+    }));
+    const sessionApi: ProjectSessionApi = {
+      open: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        value: {
+          projectRoot,
+          projectFilePath: `${projectRoot}\\project.json`,
+          project: projectRoot === PROJECT_B_ROOT ? PROJECT_B : PROJECT_A,
+          migrated: false,
+          sourceVersion: 1 as const,
+        },
+      })),
+      openRecent: vi.fn(),
+      track: vi.fn(async () => ({ ok: true as const })),
+      stop: vi.fn(async () => ({ ok: true as const })),
+      detect: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        candidate: projectRoot === PROJECT_B_ROOT ? candidateB : activeCandidate,
+      })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'discarded' as const })),
+    };
+    const session = new EditorShellSession({
+      store,
+      sessionApi,
+      autosaveApi: {
+        update: vi.fn(async () => ({ ok: true as const })),
+        onError: vi.fn(() => () => undefined),
+      },
+      recoveryApi: {
+        restore,
+        ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+        discard,
+      },
+      projectSaveApi: { save: vi.fn() },
+    });
+
+    await session.switchProject(PROJECT_A_ROOT);
+    store.updateProject({ ...PROJECT_A, name: 'Dirty B1' }, 'Edit B1');
+    const conflict = await session.restoreRecovery();
+    expect(conflict).toMatchObject({ ok: false, conflict: 'dirty' });
+    const targetA1Rev1 = 'target' in conflict ? conflict.target : undefined;
+    expect(targetA1Rev1).toBeDefined();
+
+    // 1. Revision edit invalidates restore targetA1Rev1.
+    store.updateProject({ ...PROJECT_A, name: 'Dirty B2' }, 'Edit B2');
+    const beforeHistory = store.history.getSnapshot().undoCount;
+    await expect(
+      session.restoreRecovery({
+        allowDirtyOverwrite: true,
+        expectedTarget: targetA1Rev1,
+      }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'RECOVERY_CONTEXT_CHANGED' },
+    });
+    expect(restore).not.toHaveBeenCalled();
+    expect(store.getSnapshot()?.project.name).toBe('Dirty B2');
+    expect(store.history.getSnapshot().undoCount).toBe(beforeHistory);
+
+    // 2. Candidate switch via background redetect invalidates discard target bound to A1.
+    const discardTargetA1 = createRecoveryConfirmationTarget(
+      candidateA1,
+      store.getSnapshot()!,
+      store.getProjectInstanceId(),
+      false,
+    );
+    activeCandidate = candidateA2;
+    await session.redetectRecovery();
+    await expect(
+      session.discardRecovery({ expectedTarget: discardTargetA1 }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'RECOVERY_CONTEXT_CHANGED' },
+    });
+    expect(discard).not.toHaveBeenCalled();
+
+    // 3. Project switch invalidates targets from Project A.
+    const discardTargetA2 = createRecoveryConfirmationTarget(
+      candidateA2,
+      store.getSnapshot()!,
+      store.getProjectInstanceId(),
+      false,
+    );
+    await session.switchProject(PROJECT_B_ROOT);
+    await expect(
+      session.discardRecovery({ expectedTarget: discardTargetA2 }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: { code: 'RECOVERY_CONTEXT_CHANGED' },
+    });
+    expect(discard).not.toHaveBeenCalled();
+    expect(session.getSnapshot().recoveryCandidate).toEqual(candidateB);
+  });
+});

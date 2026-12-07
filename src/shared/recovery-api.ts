@@ -59,6 +59,7 @@ export const AutosaveTrackRequestSchema = z
     revision: RevisionSchema,
     openInstanceId: z.number().int().positive().optional(),
     adoptedRecoveryFilePath: FileSystemPathSchema.optional(),
+    adoptedRecoveryToken: z.uuid().optional(),
   })
   .strict();
 
@@ -108,6 +109,7 @@ export const RecoveryRestoreResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       candidate: RecoveryCandidateSchema,
+      adoptionToken: z.uuid().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),

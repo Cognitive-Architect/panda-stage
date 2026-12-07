@@ -258,7 +258,16 @@ export function registerRecoveryIpcHandlers(
         const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
         projectRoot = parsed.projectRoot;
         const { candidate } = await loadSelectedRecovery(parsed);
-        return RecoveryRestoreResponseSchema.parse({ ok: true, candidate });
+        const adoptionToken =
+          dependencies.autosaveService.issueRestoreAdoptionToken?.(
+            parsed.projectRoot,
+            candidate,
+          ) ?? undefined;
+        return RecoveryRestoreResponseSchema.parse({
+          ok: true,
+          candidate,
+          ...(adoptionToken ? { adoptionToken } : {}),
+        });
       } catch (error) {
         return RecoveryRestoreResponseSchema.parse({
           ok: false,

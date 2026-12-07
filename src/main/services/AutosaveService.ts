@@ -1,16 +1,32 @@
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { ProjectSchema, type Project } from '../../domain';
 import {
   AUTOSAVE_INTERVAL_MS,
   type AutosaveTrackRequest,
+  type RecoveryCandidate,
   type RecoveryError,
 } from '../../shared/recovery-api';
 import {
   RecoveryService,
   RecoveryServiceError,
 } from './RecoveryService';
+import { RECOVERY_DIRECTORY_NAME } from './RecoveryFileSystemService';
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import type { ProjectSaveSource } from './ProjectService';
+
+const RECOVERY_FILE_PATTERN =
+  /^(?<projectId>[0-9a-f-]{36})\.(?<savedAtMs>\d+)\.recovery\.json$/iu;
+
+interface IssuedRestoreReceipt {
+  token: string;
+  projectRoot: string;
+  projectId: string;
+  openInstanceId: number | null;
+  recoveryFilePath: string;
+  fileName: string;
+  issuedAtRevision: number;
+}
 
 type IntervalHandle = ReturnType<typeof setInterval>;
 
@@ -35,6 +51,7 @@ interface AutosaveSession {
   sessionWrittenFileNames: Set<string>;
   adoptedRecoveryFileNames: Set<string>;
   knownPendingHistoricalFileNames: Set<string>;
+  issuedRestoreReceipts: Map<string, IssuedRestoreReceipt>;
 }
 
 export interface AutosaveServiceOptions {
@@ -96,8 +113,41 @@ export class AutosaveService {
       sessionWrittenFileNames: new Set<string>(),
       adoptedRecoveryFileNames: new Set<string>(),
       knownPendingHistoricalFileNames: new Set<string>(),
+      issuedRestoreReceipts: new Map<string, IssuedRestoreReceipt>(),
     };
     this.sessions.set(projectRoot, session);
+  }
+
+  issueRestoreAdoptionToken(
+    rawProjectRoot: string,
+    candidate: RecoveryCandidate,
+  ): string | null {
+    const projectRoot = path.resolve(rawProjectRoot);
+    const session = this.sessions.get(projectRoot);
+    if (!session || session.project.id !== candidate.projectId) return null;
+    const recoveryFilePath = path.resolve(candidate.recoveryFilePath);
+    const recoveryDirectory = path.resolve(
+      path.join(projectRoot, RECOVERY_DIRECTORY_NAME),
+    );
+    const fileName = path.basename(recoveryFilePath);
+    const match = RECOVERY_FILE_PATTERN.exec(fileName);
+    if (
+      path.dirname(recoveryFilePath) !== recoveryDirectory ||
+      match?.groups?.projectId !== session.project.id
+    ) {
+      return null;
+    }
+    const token = randomUUID();
+    session.issuedRestoreReceipts.set(token, {
+      token,
+      projectRoot,
+      projectId: session.project.id,
+      openInstanceId: session.openInstanceId,
+      recoveryFilePath,
+      fileName,
+      issuedAtRevision: session.revision,
+    });
+    return token;
   }
 
   recordKnownPendingHistoricalFile(
@@ -184,31 +234,66 @@ export class AutosaveService {
         const revision = current.revision;
         const project = structuredClone(current.project);
         const previousSessionFiles = new Set(current.sessionWrittenFileNames);
-        const written =
-          typeof this.recoveryService.writeSessionRecovery === 'function'
-            ? await this.recoveryService.writeSessionRecovery(
-                projectRoot,
-                project,
-                previousSessionFiles,
-              )
-            : await this.recoveryService.writeRecovery(projectRoot, project);
-        const latest = this.sessions.get(projectRoot);
-        if (!latest) return;
-        const writtenFileName = written?.recoveryFilePath
-          ? path.basename(written.recoveryFilePath)
-          : null;
-        for (const oldName of previousSessionFiles) {
-          if (oldName !== writtenFileName) {
-            latest.sessionWrittenFileNames.delete(oldName);
+        if (typeof this.recoveryService.writeSessionRecovery === 'function') {
+          const result = await this.recoveryService.writeSessionRecovery(
+            projectRoot,
+            project,
+            previousSessionFiles,
+          );
+          const latest = this.sessions.get(projectRoot);
+          if (!latest) return;
+          const writtenFileName = result.candidate?.recoveryFilePath
+            ? path.basename(result.candidate.recoveryFilePath)
+            : null;
+          for (const removedName of result.removedFileNames) {
+            if (removedName !== writtenFileName) {
+              latest.sessionWrittenFileNames.delete(removedName);
+            }
           }
+          if (writtenFileName) {
+            latest.sessionWrittenFileNames.add(writtenFileName);
+          }
+          latest.lastSavedRevision = Math.max(
+            latest.lastSavedRevision,
+            revision,
+          );
+          if (result.cleanupFailures.length > 0) {
+            const summary = result.cleanupFailures
+              .map((failure) => `${failure.fileName}: ${failure.message}`)
+              .join('; ');
+            throw new RecoveryServiceError(
+              'RECOVERY_CLEANUP_FAILED',
+              projectRoot,
+              `New recovery snapshot saved, but failed to rotate superseded session recovery files: ${summary}`,
+              {
+                cause: result.cleanupFailures[0]?.cause,
+                details: summary,
+              },
+            );
+          }
+        } else {
+          const written = await this.recoveryService.writeRecovery(
+            projectRoot,
+            project,
+          );
+          const latest = this.sessions.get(projectRoot);
+          if (!latest) return;
+          const writtenFileName = written?.recoveryFilePath
+            ? path.basename(written.recoveryFilePath)
+            : null;
+          for (const oldName of previousSessionFiles) {
+            if (oldName !== writtenFileName) {
+              latest.sessionWrittenFileNames.delete(oldName);
+            }
+          }
+          if (writtenFileName) {
+            latest.sessionWrittenFileNames.add(writtenFileName);
+          }
+          latest.lastSavedRevision = Math.max(
+            latest.lastSavedRevision,
+            revision,
+          );
         }
-        if (writtenFileName) {
-          latest.sessionWrittenFileNames.add(writtenFileName);
-        }
-        latest.lastSavedRevision = Math.max(
-          latest.lastSavedRevision,
-          revision,
-        );
       })
       .finally(() => {
         const current = this.sessions.get(projectRoot);
@@ -254,7 +339,7 @@ export class AutosaveService {
     session.discarding = true;
     this.clock.clearInterval(session.timer);
     try {
-      await session.inFlight;
+      await session.inFlight?.catch(() => undefined);
       await this.coordinator.runExclusive(projectRoot, async () => {
         const sessionOwned = new Set(session.sessionWrittenFileNames);
         if (sessionOwned.size > 0) {
@@ -346,6 +431,7 @@ export class AutosaveService {
         `Formal save revision must be a non-negative integer at ${projectRoot}.`,
       );
     }
+    session.issuedRestoreReceipts.clear();
     if (
       revision < session.revision ||
       (revision === session.revision &&
@@ -434,15 +520,21 @@ export class AutosaveService {
     ) {
       session.openInstanceId = request.openInstanceId;
     }
-    if (request.adoptedRecoveryFilePath) {
-      const adoptedName = path.basename(request.adoptedRecoveryFilePath);
-      session.adoptedRecoveryFileNames.add(adoptedName);
-      session.knownPendingHistoricalFileNames.delete(adoptedName);
+    if (
+      request.adoptedRecoveryFilePath !== undefined ||
+      request.adoptedRecoveryToken !== undefined
+    ) {
+      this.tryConsumeRestoreReceipt(session, request);
     }
     const wasDirty = session.dirty;
     session.project = request.project;
     session.dirty = request.dirty;
     session.revision = request.revision;
+    for (const [token, receipt] of session.issuedRestoreReceipts) {
+      if (receipt.issuedAtRevision < session.revision) {
+        session.issuedRestoreReceipts.delete(token);
+      }
+    }
     if (
       wasDirty &&
       !request.dirty &&
@@ -450,6 +542,35 @@ export class AutosaveService {
     ) {
       this.scheduleRecoveryCleanup(session);
     }
+  }
+
+  private tryConsumeRestoreReceipt(
+    session: AutosaveSession,
+    request: AutosaveTrackRequest,
+  ): void {
+    const token = request.adoptedRecoveryToken;
+    const rawFilePath = request.adoptedRecoveryFilePath;
+    if (!token || !rawFilePath) return;
+    const receipt = session.issuedRestoreReceipts.get(token);
+    if (!receipt) return;
+    const resolvedPath = path.resolve(rawFilePath);
+    const sameInstance =
+      receipt.openInstanceId === null ||
+      (receipt.openInstanceId === session.openInstanceId &&
+        (request.openInstanceId === undefined ||
+          receipt.openInstanceId === request.openInstanceId));
+    const valid =
+      receipt.projectRoot === session.projectRoot &&
+      receipt.projectId === session.project.id &&
+      receipt.recoveryFilePath === resolvedPath &&
+      sameInstance &&
+      session.revision === receipt.issuedAtRevision &&
+      request.revision > receipt.issuedAtRevision &&
+      request.dirty;
+    if (!valid) return;
+    session.issuedRestoreReceipts.delete(token);
+    session.adoptedRecoveryFileNames.add(receipt.fileName);
+    session.knownPendingHistoricalFileNames.delete(receipt.fileName);
   }
 
   /**
