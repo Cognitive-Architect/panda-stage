@@ -26,6 +26,35 @@ export interface SavedEditorProjectSnapshot {
 
 export type SaveAcknowledgement = 'current' | 'stale';
 
+export interface EditorProjectStaleGuard {
+  readonly snapshot: EditorProjectSnapshot;
+  readonly projectInstanceId?: number | null;
+  readonly projectJson?: string;
+  readonly onStale: () => Error;
+}
+
+export interface EditorProjectEditOptions {
+  readonly label?: string;
+  readonly history?: ExecuteHistoryOptions;
+  readonly replayEffects?: HistoryReplayEffects;
+  readonly guard?: EditorProjectStaleGuard;
+  readonly noProjectMessage?: string;
+}
+
+export interface EditorProjectTransformResult<T> {
+  readonly project: Project;
+  readonly value: T;
+  readonly label?: string;
+  readonly history?: ExecuteHistoryOptions;
+  readonly replayEffects?: HistoryReplayEffects;
+}
+
+export interface EditorProjectEditResult<T> {
+  readonly project: Project;
+  readonly changed: boolean;
+  readonly value: T;
+}
+
 export interface EditorProjectOperationLease {
   readonly projectRoot: string;
   readonly projectId: string;
@@ -172,6 +201,78 @@ export class EditorProjectStore {
     this.emit();
   }
 
+  assertSnapshotCurrent(guard: EditorProjectStaleGuard): EditorProjectSnapshot {
+    const current = this.snapshot;
+    if (
+      !current ||
+      current !== guard.snapshot ||
+      current.project !== guard.snapshot.project ||
+      (guard.projectInstanceId !== undefined &&
+        this.activeProjectInstanceId !== guard.projectInstanceId) ||
+      current.projectRoot !== guard.snapshot.projectRoot ||
+      current.project.id !== guard.snapshot.project.id ||
+      current.revision !== guard.snapshot.revision ||
+      (guard.projectJson !== undefined &&
+        JSON.stringify(current.project) !== guard.projectJson)
+    ) {
+      throw guard.onStale();
+    }
+    return current;
+  }
+
+  editProject(
+    transform: (project: Project, snapshot: EditorProjectSnapshot) => Project,
+    labelOrOptions: string | EditorProjectEditOptions = 'Edit project',
+  ): Project {
+    return this.editProjectWithResult(
+      (project, snapshot) => ({ project: transform(project, snapshot), value: undefined }),
+      labelOrOptions,
+    ).project;
+  }
+
+  editProjectWithResult<T>(
+    transform: (
+      project: Project,
+      snapshot: EditorProjectSnapshot,
+    ) => EditorProjectTransformResult<T>,
+    labelOrOptions: string | EditorProjectEditOptions = 'Edit project',
+  ): EditorProjectEditResult<T> {
+    this.assertNoProjectOperation();
+    const opts = typeof labelOrOptions === 'string' ? { label: labelOrOptions } : labelOrOptions;
+    const current = this.requireSnapshot(opts.noProjectMessage);
+    if (opts.guard) {
+      this.assertSnapshotCurrent(opts.guard);
+    }
+    const instanceId = this.activeProjectInstanceId;
+    const beforeJson = opts.guard ? JSON.stringify(current.project) : undefined;
+    const result = transform(current.project, current);
+    if (opts.guard) {
+      this.assertSnapshotCurrent({
+        ...opts.guard,
+        snapshot: current,
+        projectInstanceId: instanceId,
+        projectJson: opts.guard.projectJson ?? beforeJson,
+      });
+    } else if (
+      this.snapshot !== current ||
+      this.activeProjectInstanceId !== instanceId
+    ) {
+      throw new Error('The open Project changed during the edit.');
+    }
+    const committed = this.commitProject(
+      current,
+      result.project,
+      result.label ?? opts.label ?? 'Edit project',
+      result.history ?? opts.history,
+      result.replayEffects ?? opts.replayEffects,
+    );
+    return {
+      project: committed.project,
+      changed: committed.changed,
+      value: result.value,
+    };
+  }
+
   updateProject(
     rawProject: Project,
     label = 'Edit project',
@@ -180,10 +281,25 @@ export class EditorProjectStore {
   ): void {
     this.assertNoProjectOperation();
     const current = this.requireSnapshot();
+    this.commitProject(current, rawProject, label, options, replayEffects);
+  }
+
+  private commitProject(
+    current: EditorProjectSnapshot,
+    rawProject: Project,
+    label: string,
+    options: ExecuteHistoryOptions = {},
+    replayEffects: HistoryReplayEffects = {},
+  ): { project: Project; changed: boolean } {
+    if (rawProject === current.project) {
+      return { project: current.project, changed: false };
+    }
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
-    if (JSON.stringify(project) === JSON.stringify(current.project)) return;
+    if (JSON.stringify(project) === JSON.stringify(current.project)) {
+      return { project: current.project, changed: false };
+    }
     this.history.execute(
       new ProjectCommand(
         label,
@@ -194,6 +310,7 @@ export class EditorProjectStore {
       ),
       options,
     );
+    return { project, changed: true };
   }
 
   restore(rawProject: Project): void {
@@ -520,8 +637,8 @@ export class EditorProjectStore {
     this.emit();
   }
 
-  private requireSnapshot(): EditorProjectSnapshot {
-    if (!this.snapshot) throw new Error('No project is open.');
+  private requireSnapshot(message = 'No project is open.'): EditorProjectSnapshot {
+    if (!this.snapshot) throw new Error(message);
     return this.snapshot;
   }
 

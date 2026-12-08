@@ -262,4 +262,79 @@ describe('EditorProjectStore', () => {
       revision: 4,
     });
   });
+
+  it('commits formal edits through editProject / editProjectWithResult and preserves redo on net-zero edits', () => {
+    const store = new EditorProjectStore();
+    const project = { ...migrateProject(exampleProject), name: 'Edit Transaction' };
+    store.open('C:/projects/edit-tx', project);
+
+    const edited = store.editProject(
+      (current) => ({ ...current, name: 'Renamed' }),
+      'Rename project',
+    );
+    expect(edited.name).toBe('Renamed');
+    expect(store.getSnapshot()?.revision).toBe(1);
+    expect(store.getSnapshot()?.dirty).toBe(true);
+
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project.name).toBe('Edit Transaction');
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+
+    // Reference-equal and value-equal net-zero edits must not bump revision or wipe redo.
+    const revisionBefore = store.getSnapshot()!.revision;
+    const sameRef = store.editProjectWithResult(
+      (current) => ({ project: current, value: 'ref-noop' }),
+      'No-op ref',
+    );
+    expect(sameRef.changed).toBe(false);
+    expect(sameRef.value).toBe('ref-noop');
+    expect(store.getSnapshot()?.revision).toBe(revisionBefore);
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+
+    const sameValue = store.editProjectWithResult(
+      (current) => ({ project: { ...current }, value: 'val-noop' }),
+      'No-op val',
+    );
+    expect(sameValue.changed).toBe(false);
+    expect(store.getSnapshot()?.revision).toBe(revisionBefore);
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+  });
+
+  it('enforces EditorProjectStaleGuard across revision/reopen changes without blocking valid edits', () => {
+    const store = new EditorProjectStore();
+    const project = { ...migrateProject(exampleProject), name: 'Guarded' };
+    store.open('C:/projects/guarded', project);
+    const captured = store.getSnapshot()!;
+    const instanceId = store.getProjectInstanceId();
+    const capturedJson = JSON.stringify(captured.project);
+
+    // Valid guarded edit succeeds.
+    const next = store.editProject(
+      (current) => ({ ...current, name: 'Guarded v2' }),
+      {
+        label: 'Guarded rename',
+        guard: {
+          snapshot: captured,
+          projectInstanceId: instanceId,
+          projectJson: capturedJson,
+          onStale: () => new Error('STALE_EDIT'),
+        },
+      },
+    );
+    expect(next.name).toBe('Guarded v2');
+
+    // Reusing the old captured snapshot must throw STALE_EDIT without modifying state.
+    expect(() =>
+      store.editProject((current) => ({ ...current, name: 'Late write' }), {
+        label: 'Late rename',
+        guard: {
+          snapshot: captured,
+          projectInstanceId: instanceId,
+          projectJson: capturedJson,
+          onStale: () => new Error('STALE_EDIT'),
+        },
+      }),
+    ).toThrow('STALE_EDIT');
+    expect(store.getSnapshot()?.project.name).toBe('Guarded v2');
+  });
 });
