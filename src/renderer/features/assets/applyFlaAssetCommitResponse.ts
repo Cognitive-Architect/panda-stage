@@ -3,6 +3,7 @@ import type {
   FlaAssetCommitResult,
 } from '../../../shared/fla-asset-commit-api';
 import type { EditorProjectStore } from '../../stores/EditorProjectStore';
+import { acknowledgeFlaCommit } from './flaCommitAcknowledgement';
 
 export interface FlaAssetCommitUiOutcome {
   status: string;
@@ -59,18 +60,12 @@ export function applyFlaAssetCommitResponse(
   const importedAssets = response.results
     .filter((result) => result.status === 'imported')
     .map((result) => result.asset);
-  const acknowledgement = store.applyAssetImport(
-    response.project,
+  const outcome = acknowledgeFlaCommit(store, {
+    status,
+    project: response.project,
     importedAssets,
-    response.baseRevision,
-    response.savedRevision,
-  );
-  return {
-    status:
-      acknowledgement === 'current'
-        ? status
-        : `导入已保存，但期间存在新的编辑；${status}`,
-    results: response.results,
-    applied: true,
-  };
+    baseRevision: response.baseRevision,
+    savedRevision: response.savedRevision,
+  });
+  return { ...outcome, results: response.results };
 }

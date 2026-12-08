@@ -1,5 +1,6 @@
 import type { FlaStaticSnapshotCommitResponse } from '../../../shared/fla-static-snapshot-api';
 import type { EditorProjectStore } from '../../stores/EditorProjectStore';
+import { acknowledgeFlaCommit } from './flaCommitAcknowledgement';
 
 export interface FlaStaticSnapshotCommitUiOutcome {
   status: string;
@@ -40,17 +41,11 @@ export function applyFlaStaticSnapshotCommitResponse(
   }
   const importedAssets =
     response.result.status === 'imported' ? [response.result.asset] : [];
-  const acknowledgement = store.applyAssetImport(
-    response.project,
+  return acknowledgeFlaCommit(store, {
+    status,
+    project: response.project,
     importedAssets,
-    response.baseRevision,
-    response.savedRevision,
-  );
-  return {
-    status:
-      acknowledgement === 'current'
-        ? status
-        : `导入已保存，但期间存在新的编辑；${status}`,
-    applied: true,
-  };
+    baseRevision: response.baseRevision,
+    savedRevision: response.savedRevision,
+  });
 }
