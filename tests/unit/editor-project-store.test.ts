@@ -336,5 +336,19 @@ describe('EditorProjectStore', () => {
       }),
     ).toThrow('STALE_EDIT');
     expect(store.getSnapshot()?.project.name).toBe('Guarded v2');
+
+    // Closing the project must also route guarded edits through onStale rather than generic no-project error.
+    const latest = store.getSnapshot()!;
+    store.clear();
+    expect(() =>
+      store.editProject((current) => ({ ...current, name: 'After close' }), {
+        label: 'After close',
+        guard: {
+          snapshot: latest,
+          projectInstanceId: instanceId,
+          onStale: () => new Error('STALE_AFTER_CLOSE'),
+        },
+      }),
+    ).toThrow('STALE_AFTER_CLOSE');
   });
 });

@@ -239,10 +239,9 @@ export class EditorProjectStore {
   ): EditorProjectEditResult<T> {
     this.assertNoProjectOperation();
     const opts = typeof labelOrOptions === 'string' ? { label: labelOrOptions } : labelOrOptions;
-    const current = this.requireSnapshot(opts.noProjectMessage);
-    if (opts.guard) {
-      this.assertSnapshotCurrent(opts.guard);
-    }
+    const current = opts.guard
+      ? this.assertSnapshotCurrent(opts.guard)
+      : this.requireSnapshot(opts.noProjectMessage);
     const instanceId = this.activeProjectInstanceId;
     const beforeJson = opts.guard
       ? (opts.guard.projectJson ?? JSON.stringify(current.project))

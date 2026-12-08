@@ -56,7 +56,7 @@ export function transformActionPresetApplication(
 
   const validation = validatePresetApplication(project, shotId, layerId, events);
   if (!validation.ok) {
-    return validation;
+    return { ok: false, errors: validation.errors };
   }
 
   return {

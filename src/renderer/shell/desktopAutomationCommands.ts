@@ -216,18 +216,25 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });
     }
     if (command.name === 'script.apply') {
-      const { value } = editorProjectStore.editProjectWithResult((project) => {
+      type ScriptApplyOutcome =
+        | { readonly ok: false; readonly message: string }
+        | {
+            readonly ok: true;
+            readonly plan: ScriptPerformancePlan;
+            readonly applied: Extract<ReturnType<typeof applyScriptPerformancePlan>, { ok: true }>;
+          };
+      const { value } = editorProjectStore.editProjectWithResult<ScriptApplyOutcome>((project) => {
         const plan = buildScriptPlanFromCommand(project, command);
         const applied = applyScriptPerformancePlan(project, plan, {
           allowPartialConfirm: command.allowPartialConfirm ?? false,
         });
         if (!applied.ok) {
-          return { project, value: { ok: false as const, message: applied.message } };
+          return { project, value: { ok: false, message: applied.message } };
         }
         const label = plan.parsed.hasDialogueOrPerformance
           ? `剧本表演生成（${applied.createdShotIds.length} 镜头 / ${applied.scheduledDialogueCount} 对白 / ${applied.readyPerformanceCount} 动作）`
           : `自动布景（${applied.createdShotIds.length} 个镜头）`;
-        return { project: applied.project, label, value: { ok: true as const, plan, applied } };
+        return { project: applied.project, label, value: { ok: true, plan, applied } };
       });
       if (!value.ok) return fail('COMMAND_FAILED', value.message);
       dialoguePerformanceLinkStore.capture(
