@@ -674,35 +674,21 @@ function buildStyleAwareShapeRepresentation(
       const code = decoded.error.includes('budget') ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED';
       return { ok: false, code, message: `Shape ${shapeId}: ${decoded.error}` };
     }
-    for (const change of decoded.styleChanges) {
-      if (change.fillStyle1 !== 0 && !fillStyles.has(change.fillStyle1)) {
-        return {
-          ok: false,
-          code: 'RENDER_FAILED',
-          message: `Shape ${shapeId} Edge ${edgeIndex} mid-edge change references missing fillStyle1 ${change.fillStyle1}`,
-        };
-      }
-      if (styleChanges.length >= MAX_STYLE_RUNS_PER_SHAPE) {
-        return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
-      }
-      styleChanges.push({
-        edgeIndex,
-        commandIndex: change.commandIndex,
-        fillStyle1: change.fillStyle1 === 0 ? null : change.fillStyle1,
-      });
-    }
+    // Issue #691: `S1`..`S7` are non-rendering selection hints. Authored style
+    // ownership comes only from Edge attributes, so an edge never carries a
+    // mid-edge fillStyle1 change and there is nothing to validate or retain.
 
     const commandOffset = commands.length;
     if (commandOffset + decoded.commands.length > MAX_PATH_COMMANDS_PER_SHAPE) {
       return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape path-command budget exceeded' };
     }
     commands.push(...decoded.commands);
-    let currentRefs: EdgeStyleReferences = {
+    const currentRefs: EdgeStyleReferences = {
       fillStyle0: edge.fillStyle0,
       fillStyle1: edge.fillStyle1,
       strokeStyle: edge.strokeStyle,
     };
-    let runStart = 0;
+    const runStart = 0;
     let runBudgetExceeded = false;
     const appendRun = (start: number, end: number): void => {
       if (end <= start || runBudgetExceeded) return;
@@ -719,17 +705,6 @@ function buildStyleAwareShapeRepresentation(
         ...currentRefs,
       });
     };
-    for (const change of decoded.styleChanges) {
-      appendRun(runStart, change.commandIndex);
-      if (runBudgetExceeded) {
-        return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
-      }
-      currentRefs = {
-        ...currentRefs,
-        fillStyle1: change.fillStyle1 === 0 ? null : change.fillStyle1,
-      };
-      runStart = change.commandIndex;
-    }
     appendRun(runStart, decoded.commands.length);
     if (runBudgetExceeded) {
       return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
