@@ -377,14 +377,14 @@ describe('coverage mask evaluation and geometry (#1454)', () => {
 
   it('follows the animated mask transform so the real coverage region moves', () => {
     const animatedMask = maskLayer(MASK_LAYER_ID, [IDS.layerChar], {
-      layerMotionTracks: [{
+      shotMotion: { tracks: [{
         target: { kind: 'layer', layerId: MASK_LAYER_ID },
         property: 'transform.offsetX',
         keys: [
           { timeMs: 0, value: 0, interpolationToNext: 'linear' },
           { timeMs: 1_000, value: 400, interpolationToNext: 'linear' },
         ],
-      }],
+      }] },
     });
     const project = projectWithMaskLayers([animatedMask]);
     expect(evaluatedLayer(project, 0, MASK_LAYER_ID).x).toBeCloseTo(960);

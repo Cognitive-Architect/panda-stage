@@ -8,6 +8,8 @@ import {
   ProjectSchema,
   UnsupportedSchemaVersionError,
   migrateProject,
+  detectSchemaVersion,
+  type DetectedSchemaVersion,
   type Project,
 } from '../../domain';
 import {
@@ -270,10 +272,8 @@ export class ProjectService {
     }
 
     try {
-      // Only the current formal schema is readable; retired versions are
-      // rejected as UNSUPPORTED_VERSION without rewriting the source file.
-      const project = migrateProject(input);
-      return this.document(projectRoot, project);
+      const sourceVersion = detectSchemaVersion(input);
+      return this.document(projectRoot, migrateProject(input), sourceVersion);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -500,13 +500,17 @@ export class ProjectService {
     return projectRoot;
   }
 
-  private document(projectRoot: string, project: Project): ProjectDocument {
+  private document(
+    projectRoot: string,
+    project: Project,
+    sourceVersion: DetectedSchemaVersion = PROJECT_SCHEMA_VERSION,
+  ): ProjectDocument {
     return {
       projectRoot,
       projectFilePath: this.fileSystem.projectFilePath(projectRoot),
       project,
-      migrated: false,
-      sourceVersion: PROJECT_SCHEMA_VERSION,
+      migrated: sourceVersion !== PROJECT_SCHEMA_VERSION,
+      sourceVersion,
     };
   }
 

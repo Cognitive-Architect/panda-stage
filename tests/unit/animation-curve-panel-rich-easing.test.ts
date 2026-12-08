@@ -178,7 +178,7 @@ describe('AnimationCurvePanel Rich Easing (#1292 C01)', () => {
     expect(drafts.at(-1)).toBeNull();
 
     const layer = after.project.shots[0]!.layers.find((candidate) => candidate.id === layerId)!;
-    const track = layer.animationClip?.tracks.find((candidate) => candidate.property === 'transform.offsetX');
+    const track = layer.shotMotion?.tracks.find((candidate) => candidate.property === 'transform.offsetX');
     expect(track).toBeDefined();
     expect(track!.keys.length).toBeGreaterThan(3);
     // Anchor keyframes at 0, 500, 1000 preserved.
@@ -272,7 +272,7 @@ describe('AnimationCurvePanel Rich Easing (#1292 C01)', () => {
 
     const bakedTrack = afterBake.project.shots[0]!.layers
       .find((candidate) => candidate.id === layerId)!
-      .animationClip!.tracks.find((candidate) => candidate.property === 'transform.offsetX')!;
+      .shotMotion!.tracks.find((candidate) => candidate.property === 'transform.offsetX')!;
     // Earlier segment 0..542ms must have NO baked intermediate keys.
     expect(bakedTrack.keys.filter((k) => k.timeMs > 0 && k.timeMs < 542)).toEqual([]);
     // Selected segment 542..1042ms must have baked intermediate keys and preserve endpoints.
@@ -374,7 +374,7 @@ describe('AnimationCurvePanel Rich Easing (#1292 C01)', () => {
     await setSelectValue(interpolation, 'ease-in');
     expect(editorProjectStore.getSnapshot()!.revision).toBe(afterUndo!.revision + 1);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers
-      .find((layer) => layer.id === layerId)!.animationClip!.tracks
+      .find((layer) => layer.id === layerId)!.shotMotion!.tracks
       .find(({ property }) => property === 'transform.offsetX')!.keys[0]!.interpolationToNext).toBe('ease-in');
   });
 
@@ -389,7 +389,7 @@ describe('AnimationCurvePanel Rich Easing (#1292 C01)', () => {
     expect(editorProjectStore.history.getSnapshot()).toMatchObject({ undoCount: 1, redoCount: 0 });
     const track = after.project.shots[0]!.layers
       .find((candidate) => candidate.id === layerId)!
-      .animationClip!.tracks.find((candidate) => candidate.property === 'transform.offsetX')!;
+      .shotMotion!.tracks.find((candidate) => candidate.property === 'transform.offsetX')!;
     expect(track.keys.filter((k) => k.timeMs > 0 && k.timeMs < 500).length).toBeGreaterThan(0);
 
     await act(async () => {

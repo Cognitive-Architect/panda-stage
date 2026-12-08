@@ -1648,18 +1648,21 @@ describe('FLA Shape S3-A / S3-B region extraction and vector editing', () => {
           l.id === healthyLayerId
             ? {
                 ...l,
-                animationClip: {
+                shotMotion: {
                   ...clip,
-                  targetBases: [
-                    {
-                      ...clip.targetBases[0]!,
-                      visualSource: {
-                        ...clip.targetBases[0]!.visualSource,
-                        regionRef: 'reg-nonexistent-999',
+                  adaptiveBasis: {
+                    ...clip.adaptiveBasis!,
+                    parts: [
+                      {
+                        ...clip.adaptiveBasis!.parts[0]!,
+                        visualSource: {
+                          ...clip.adaptiveBasis!.parts[0]!.visualSource,
+                          regionRef: 'reg-nonexistent-999',
+                        },
                       },
-                    },
-                    clip.targetBases[1]!,
-                  ],
+                      clip.adaptiveBasis!.parts[1]!,
+                    ],
+                  },
                 },
               }
             : l,
@@ -1670,7 +1673,7 @@ describe('FLA Shape S3-A / S3-B region extraction and vector editing', () => {
       ...healthyProject,
       shots: healthyProject.shots.map((s) => ({
         ...s,
-        layers: s.layers.map((l) => (l.id === healthyLayerId ? { ...l, animationClip: clip } : l)),
+        layers: s.layers.map((l) => (l.id === healthyLayerId ? { ...l, shotMotion: clip } : l)),
       })),
     });
     const clipEvalHealthy = resolveLayerVisualParts(

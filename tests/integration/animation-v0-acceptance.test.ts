@@ -24,9 +24,9 @@ function authoredFixture() {
   });
   project = authoring.apply(project, { shotId: IDS.shot, layerId: fixture.layerId, partId: fixture.imagePartId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': 270 });
   project = authoring.apply(project, { shotId: IDS.shot, layerId: placed.layer.id, partId: fixture.graphicPartId, timeMs: 500, autoKey: true }, { 'transform.offsetY': -80 });
-  const clip = project.shots[0]!.layers.find(l => l.id === fixture.layerId)!.animationClip!;
-  if (clip.version !== 1) throw new Error('fixture');
-  const basis = clip.targetBases[1]!;
+  const clip = project.shots[0]!.layers.find(l => l.id === fixture.layerId)!.shotMotion!;
+  if (!clip.adaptiveBasis) throw new Error('fixture');
+  const basis = clip.adaptiveBasis!.parts[1]!;
   if (basis.visualSource.kind !== 'fla-graphic') throw new Error('fixture');
   basis.visualSource.instanceTransformOverrides = { '2': { '["group-2","arm-2","leaf-2"]': { a: 2, b: 0, c: 0, d: 3, tx: 15, ty: 7 } } };
   return { ...fixture, project: ProjectSchema.parse(project), secondLayerId: placed.layer.id };
@@ -66,12 +66,12 @@ describe('V0-04 persistence, isolation and same-time production seams', () => {
     try {
       const root = path.join(parent, 'acceptance.pandastage'); await mkdir(root);
       const initial = structuredClone(before);
-      initial.shots.forEach(shot => shot.layers.forEach(layer => { delete layer.animationClip; }));
+      initial.shots.forEach(shot => shot.layers.forEach(layer => { delete layer.shotMotion; }));
       await writeFile(path.join(root, 'project.json'), JSON.stringify(initial));
       await new ProjectService().save(root, before, 1);
       const reopened = (await new ProjectService().open(root)).project;
       expect(reopened).toEqual(before);
-      expect(reopened.shots[0]!.layers.find(l => l.id === fixture.layerId)!.animationClip).toEqual(before.shots[0]!.layers.find(l => l.id === fixture.layerId)!.animationClip);
+      expect(reopened.shots[0]!.layers.find(l => l.id === fixture.layerId)!.shotMotion).toEqual(before.shots[0]!.layers.find(l => l.id === fixture.layerId)!.shotMotion);
       const expected = at(before, 500);
       for (let index = 0; index < 20; index++) expect(at(reopened, 500)).toEqual(expected);
       const seek900 = at(reopened, 900); at(reopened, 250); expect(at(reopened, 900)).toEqual(seek900);
@@ -86,7 +86,7 @@ describe('V0-04 persistence, isolation and same-time production seams', () => {
       const changed = at(ProjectSchema.parse(updated), 500);
       for (const layerId of [fixture.layerId, fixture.secondLayerId]) {
         expect(changed.find(v => v.ownerLayerId === layerId)!.parts[1]!.flaGraphic!.layers![0]!.nodes[0]!.worldTransform.tx).toBe(70);
-        expect(updated.shots[0]!.layers.find(l => l.id === layerId)!.animationClip).toEqual(reopened.shots[0]!.layers.find(l => l.id === layerId)!.animationClip);
+        expect(updated.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion).toEqual(reopened.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion);
       }
     } finally { await rm(parent, { recursive: true, force: true }); }
   });
@@ -109,9 +109,9 @@ describe('V0-04 persistence, isolation and same-time production seams', () => {
     const originalLayer = fixture.project.shots[0]!.layers.find(l => l.id === fixture.layerId)!;
     const layer = duplicate.layers.find(l => l.name === originalLayer.name)!;
     expect(layer.id).not.toBe(originalLayer.id);
-    expect(layer.animationClip!.targetBases.every(b => b.target.layerId === layer.id)).toBe(true);
-    expect(layer.animationClip!.tracks.every(t => t.target.layerId === layer.id)).toBe(true);
-    expect(layer.animationClip!.tracks.map(t => t.keys)).toEqual(originalLayer.animationClip!.tracks.map(t => t.keys));
+    expect(layer.shotMotion!.adaptiveBasis!.parts.every(b => b.target.layerId === layer.id)).toBe(true);
+    expect(layer.shotMotion!.tracks.every(t => t.target.layerId === layer.id)).toBe(true);
+    expect(layer.shotMotion!.tracks.map(t => t.keys)).toEqual(originalLayer.shotMotion!.tracks.map(t => t.keys));
     const edited = new CharacterMotionService().apply(copied, { shotId: duplicate.id, layerId: layer.id, partId: fixture.graphicPartId, timeMs: 500, autoKey: true }, { 'transform.rotationDeg': -90 });
     expect(edited.shots[0]).toEqual(fixture.project.shots[0]);
     expect(edited.shots[1]).not.toEqual(copied.shots[1]);

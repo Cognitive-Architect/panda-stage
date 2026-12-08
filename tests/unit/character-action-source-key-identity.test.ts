@@ -460,7 +460,7 @@ describe('character action source key identity (#1506 F7)', () => {
       expect(rotationTrackOf(rig.project, rig.characterId).map((key) => key.timeMs))
         .toEqual([0, 42, 1000]);
       expect(deleted.shots[0]!.layers.find((layer) => layer.id === rig.layerId)!
-        .animationClip?.tracks ?? []).toEqual([]);
+        .shotMotion?.tracks ?? []).toEqual([]);
     }
   });
 
@@ -611,7 +611,7 @@ describe('character action source key identity (#1506 F7)', () => {
     // The edited Layer A private copy is the only action whose keys changed.
     expect(rotationTrackOf(edited, rig.characterId).map((key) => key.timeMs)).toEqual([0, 1000]);
     expect(edited.shots[0]!.layers.find((layer) => layer.id === rig.layerId)!
-      .animationClip?.tracks ?? []).toEqual([]);
+      .shotMotion?.tracks ?? []).toEqual([]);
   });
 
   it('round-trips the identity edits through Save / Reopen and keeps formal playback on the same clock', () => {

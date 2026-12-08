@@ -447,7 +447,7 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       expect(reopened.project).toEqual(authoredProject);
 
       const authoredLayer = reopened.project.shots[0]!.layers.find((l) => l.id === layerId)!;
-      expect(authoredLayer.animationClip?.version).toBe(2);
+      expect(authoredLayer.shotMotion?.graphicBasis).toBeDefined();
       expect(layerCompositeKeyTimes(authoredLayer)).toEqual([0, 500, 1_000]);
       expect(layerCompositeKeyEasing(authoredLayer, 500)).toBe('ease-in-out');
 
@@ -639,13 +639,13 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       const sourceLayer = shot.layers.find((l) => l.id === placed.layer.id)!;
       const dupLayer = shot.layers.find((l) => l.id === duplicated.id)!;
       expect(dupLayer.source).toEqual(sourceLayer.source);
-      expect(dupLayer.animationClip?.version).toBe(2);
-      expect(dupLayer.animationClip?.targetBases[0]?.target.layerId).toBe(duplicated.id);
-      expect(dupLayer.animationClip?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
+      expect(dupLayer.shotMotion?.graphicBasis).toBeDefined();
+      expect(dupLayer.shotMotion?.graphicBasis?.target.layerId).toBe(duplicated.id);
+      expect(dupLayer.shotMotion?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
       expect(layerCompositeKeyTimes(dupLayer)).toEqual([0, 500, 1_000]);
       expect(layerCompositeKeyEasing(dupLayer, 500)).toBe('ease-in-out');
       expect(
-        dupLayer.animationClip?.tracks
+        dupLayer.shotMotion?.tracks
           .find((t) => t.property === 'transform.offsetX')
           ?.keys.find((k) => k.timeMs === 500)?.curveToNext,
       ).toEqual({

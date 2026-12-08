@@ -25,8 +25,8 @@ export function characterTemplateHeadParts(character: Character, layer: Layer): 
   const protectedParts = characterFaceAndMouthPartIds(character);
   const knownHeads = new Set(character.headMotionBinding?.partIds);
   return character.parts.flatMap((part, index) => part.visible && knownHeads.has(part.partId) &&
-    !protectedParts.has(part.partId) && (layer.animationClip?.version !== 1 ||
-      layer.animationClip.targetBases.some(({ target, visible }) => target.partId === part.partId && visible))
+    !protectedParts.has(part.partId) && (!layer.shotMotion?.adaptiveBasis ||
+      layer.shotMotion.adaptiveBasis.parts.some(({ target, visible }) => target.partId === part.partId && visible))
     ? [{ id: part.partId, name: part.displayName ?? `部件 ${index + 1}` }] : []);
 }
 

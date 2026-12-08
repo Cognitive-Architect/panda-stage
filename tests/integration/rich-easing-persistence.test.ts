@@ -79,8 +79,8 @@ describe('Rich Easing persistence and Stage / Preview / Export alignment (#1292 
 
       // Verify overshoot on offsetX (> 200) and rebound on offsetY before manual edit.
       const bakedLayer = bakedXY.project.shots[0]!.layers.find((l) => l.id === layerId)!;
-      const xKeys = bakedLayer.animationClip!.tracks.find((t) => t.property === 'transform.offsetX')!.keys;
-      const yKeys = bakedLayer.animationClip!.tracks.find((t) => t.property === 'transform.offsetY')!.keys;
+      const xKeys = bakedLayer.shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!.keys;
+      const yKeys = bakedLayer.shotMotion!.tracks.find((t) => t.property === 'transform.offsetY')!.keys;
       const overshootKey = xKeys.find((k) => k.value > 200);
       expect(overshootKey).toBeDefined();
       const reboundIndex = yKeys.findIndex((k, idx) => idx > 0 && idx < yKeys.length - 1 && k.value < yKeys[idx - 1]!.value);
@@ -116,7 +116,7 @@ describe('Rich Easing persistence and Stage / Preview / Export alignment (#1292 
       const reopenedShot = reopened.project.shots[0]!;
       const reopenedLayer = reopenedShot.layers.find((l) => l.id === layerId)!;
       expect(
-        reopenedLayer.animationClip!.tracks
+        reopenedLayer.shotMotion!.tracks
           .find((t) => t.property === 'transform.offsetX')!
           .keys.find((k) => k.timeMs === manualKeyTime)?.value,
       ).toBe(111.5);

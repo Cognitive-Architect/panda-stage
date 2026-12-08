@@ -366,12 +366,12 @@ describe('final cross fixes (#1494)', () => {
         references: [
           {
             kind: 'shot-template-clip-visual',
-            path: 'shotTemplates[0].snapshot.layers[0].animationClip.targetBases[0].visualSource.assetId',
+            path: 'shotTemplates[0].snapshot.layers[0].shotMotion.adaptiveBasis!.parts[0].visualSource.assetId',
             label: '模板冻结视觉',
           },
           {
             kind: 'shot-clip-visual',
-            path: 'shots[0].layers[0].animationClip.targetBases[0].visualSource.assetId',
+            path: 'shots[0].layers[0].shotMotion.adaptiveBasis!.parts[0].visualSource.assetId',
             label: '镜头冻结视觉',
           },
         ],

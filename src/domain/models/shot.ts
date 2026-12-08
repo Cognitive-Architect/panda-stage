@@ -7,17 +7,17 @@ import { LayerSchema, type Layer } from './layer';
 import { TimelineEventSchema } from './timeline-event';
 import { ShotCameraSchema } from './shotCamera';
 
-function validateShotClipKeyTimes(
-  shot: { durationMs: number; layers: readonly { animationClip?: { tracks: readonly { keys: readonly { timeMs: number }[] }[] } }[] },
+function validateShotMotionKeyTimes(
+  shot: { durationMs: number; layers: readonly Pick<Layer, 'shotMotion'>[] },
   context: z.RefinementCtx,
 ): void {
   shot.layers.forEach((layer, layerIndex) => {
-    layer.animationClip?.tracks.forEach((track, trackIndex) => {
+    layer.shotMotion?.tracks.forEach((track, trackIndex) => {
       track.keys.forEach((key, keyIndex) => {
         if (key.timeMs > shot.durationMs) {
           context.addIssue({
             code: 'custom',
-            path: ['layers', layerIndex, 'animationClip', 'tracks', trackIndex, 'keys', keyIndex, 'timeMs'],
+            path: ['layers', layerIndex, 'shotMotion', 'tracks', trackIndex, 'keys', keyIndex, 'timeMs'],
             message: 'Animation key must be within the owning Shot duration.',
           });
         }
@@ -26,14 +26,7 @@ function validateShotClipKeyTimes(
   });
 }
 
-function validateShotRootKeyTimes(shot: { camera?: Pick<z.infer<typeof ShotCameraSchema>, 'keys'>; durationMs: number; layers: readonly Pick<Layer, 'layerMotionTracks'>[] }, context: z.RefinementCtx) {
-  shot.layers.forEach((layer, layerIndex) => layer.layerMotionTracks?.forEach((track, trackIndex) =>
-    track.keys.forEach((key, keyIndex) => {
-      if (key.timeMs > shot.durationMs) context.addIssue({
-        code: 'custom', path: ['layers', layerIndex, 'layerMotionTracks', trackIndex, 'keys', keyIndex, 'timeMs'],
-        message: 'Animation key must be within the owning Shot duration.',
-      });
-    })));
+function validateShotCameraKeyTimes(shot: { camera?: Pick<z.infer<typeof ShotCameraSchema>, 'keys'>; durationMs: number }, context: z.RefinementCtx) {
   shot.camera?.keys.forEach((key, index, keys) => {
     if (key.timeMs > shot.durationMs || (index > 0 && key.timeMs <= keys[index - 1]!.timeMs)) {
       context.addIssue({
@@ -117,8 +110,8 @@ export const ShotSchema = z
     backgroundLayerId: IdSchema.nullable(),
     camera: ShotCameraSchema.optional(),
   })
-  .superRefine(validateShotClipKeyTimes)
-  .superRefine(validateShotRootKeyTimes)
+  .superRefine(validateShotMotionKeyTimes)
+  .superRefine(validateShotCameraKeyTimes)
   .superRefine(validateShotDepthKeys)
   .superRefine(validateShotCameraOverrides)
   .superRefine(validateShotParentKeys);

@@ -86,23 +86,6 @@ export const AnimationTrackSchema = z.object({
   keys: z.array(AnimationKeySchema).min(1),
 }).strict().superRefine(validateAnimationTrack);
 
-export const CharacterNodeAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: CharacterNodeTargetRefSchema });
-
-/** Target union accepted by the current Character Clip v1: Part pose + Bone pose. */
-export const CharacterPoseTargetRefSchema = z.union([
-  CharacterPartTargetRefSchema,
-  CharacterBoneTargetRefSchema,
-]);
-
-/**
- * Current Character Clip v1 track. Bone pose tracks reuse the five existing
- * transform properties and carry no target basis: bones are defined on the
- * Character, not frozen per Layer instance.
- */
-export const CharacterPoseAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: CharacterPoseTargetRefSchema });
-
-export const LayerAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: LayerTargetRefSchema });
-
 export const TargetLocalPivotSchema = z.object({
   space: z.literal('target-local'),
   x: FiniteNumberSchema,
@@ -163,75 +146,61 @@ export function sameAnimationTarget(left: AnimationTargetRef, right: AnimationTa
   }
 }
 
-function validateUniqueClipTargetsAndTracks(
-  clip: {
-    targetBases: readonly { target: AnimationTargetRef }[];
-    tracks: readonly { target: AnimationTargetRef; property: AnimationProperty }[];
-  },
-  context: z.RefinementCtx,
-): void {
-  const bases = new Set<string>();
-  clip.targetBases.forEach((basis, index) => {
-    const identity = animationTargetIdentity(basis.target);
-    if (bases.has(identity)) {
-      context.addIssue({ code: 'custom', path: ['targetBases', index, 'target'], message: 'Duplicate target basis.' });
+/** The Shot time domain of one Layer. Regular Layer roots use the live transform. */
+export const ShotMotionSchema = z.object({
+  tracks: z.array(AnimationTrackSchema),
+  graphicBasis: LayerTargetBasisSchema.optional(),
+  adaptiveBasis: z.object({
+    fixedCharacterCenter: z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict(),
+    parts: z.array(CharacterPartTargetBasisSchema),
+  }).strict().optional(),
+  nodeBases: z.array(CharacterNodeTargetBasisSchema).optional(),
+}).strict().superRefine((motion, context) => {
+  const basisKinds = [motion.graphicBasis, motion.adaptiveBasis, motion.nodeBases].filter(Boolean);
+  if (basisKinds.length > 1) {
+    context.addIssue({ code: 'custom', message: 'Shot motion cannot mix incompatible frozen bases.' });
+  }
+  const basisField = motion.adaptiveBasis ? 'adaptiveBasis' : 'nodeBases';
+  const bases = motion.adaptiveBasis?.parts ?? motion.nodeBases ?? [];
+  const basisIds = new Set<string>();
+  bases.forEach(({ target }, index) => {
+    const identity = animationTargetIdentity(target);
+    if (basisIds.has(identity)) {
+      const path = basisField === 'adaptiveBasis' ? [basisField, 'parts', index] : [basisField, index];
+      context.addIssue({ code: 'custom', path: [...path, 'target'], message: 'Duplicate target basis.' });
     }
-    bases.add(identity);
+    basisIds.add(identity);
   });
   const tracks = new Set<string>();
-  clip.tracks.forEach((track, index) => {
-    const identity = JSON.stringify([animationTargetIdentity(track.target), track.property]);
+  motion.tracks.forEach(({ target, property }, index) => {
+    const targetId = animationTargetIdentity(target);
+    const identity = JSON.stringify([targetId, property]);
     if (tracks.has(identity)) {
       context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Duplicate target + property track.' });
     }
     tracks.add(identity);
-    // Bone pose tracks are defined by the Character Bone tree, so they carry no
-    // frozen Layer target basis. Every other target kind still requires one.
-    if (track.target.kind !== 'character-bone' && !bases.has(animationTargetIdentity(track.target))) {
+    const hasOwner = target.kind === 'layer' || (target.kind === 'character-bone'
+      ? motion.adaptiveBasis !== undefined
+      : basisIds.has(targetId));
+    if (!hasOwner) {
       context.addIssue({ code: 'custom', path: ['tracks', index, 'target'], message: 'Animation track requires a matching target basis.' });
     }
   });
+});
+
+export type ShotMotion = z.infer<typeof ShotMotionSchema>;
+export type AdaptiveShotMotion = ShotMotion & { adaptiveBasis: NonNullable<ShotMotion['adaptiveBasis']> };
+
+export function hasAdaptiveBasis(motion: ShotMotion | undefined): motion is AdaptiveShotMotion {
+  return motion?.adaptiveBasis !== undefined;
 }
-
-/**
- * Current Character Clip v1: Part pose tracks plus Bone pose tracks that reuse
- * the same five transform properties and need no frozen target basis.
- */
-export const CharacterPoseAnimationClipV0Schema = z.object({
-  version: z.literal(1),
-  fixedCharacterCenter: z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict(),
-  targetBases: z.array(CharacterPartTargetBasisSchema),
-  tracks: z.array(CharacterPoseAnimationTrackSchema),
-}).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
-export const LayerAnimationClipSchema = z.object({
-  version: z.literal(2),
-  targetBases: z.array(LayerTargetBasisSchema),
-  tracks: z.array(LayerAnimationTrackSchema),
-}).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
-export const CharacterNodeAnimationClipSchema = z.object({
-  version: z.literal(3),
-  targetBases: z.array(CharacterNodeTargetBasisSchema),
-  tracks: z.array(CharacterNodeAnimationTrackSchema),
-}).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
-/** Current clip union, including Bone pose tracks on Character Clip v1. */
-export const AnimationClipSchema = z.discriminatedUnion('version', [
-  CharacterPoseAnimationClipV0Schema,
-  LayerAnimationClipSchema,
-  CharacterNodeAnimationClipSchema,
-]);
 
 export type CharacterNodeId = z.infer<typeof CharacterNodeIdSchema>;
 export type CharacterNodeTargetRef = z.infer<typeof CharacterNodeTargetRefSchema>;
 export type CharacterNodeTargetBasis = z.infer<typeof CharacterNodeTargetBasisSchema>;
-export type CharacterNodeAnimationClip = z.infer<typeof CharacterNodeAnimationClipSchema>;
 export type LayerTargetRef = z.infer<typeof LayerTargetRefSchema>;
 export type CharacterPartTargetRef = z.infer<typeof CharacterPartTargetRefSchema>;
 export type CharacterBoneTargetRef = z.infer<typeof CharacterBoneTargetRefSchema>;
-export type CharacterPoseTargetRef = z.infer<typeof CharacterPoseTargetRefSchema>;
-export type CharacterPoseAnimationTrack = z.infer<typeof CharacterPoseAnimationTrackSchema>;
 export type AnimationTargetRef = z.infer<typeof AnimationTargetRefSchema>;
 export type AnimationProperty = z.infer<typeof AnimationPropertySchema>;
 export type AnimationInterpolation = z.infer<typeof AnimationInterpolationSchema>;
@@ -240,10 +209,6 @@ export type AnimationCurve = z.infer<typeof AnimationCurveSchema>;
 export type AnimationKey = z.infer<typeof AnimationKeySchema>;
 export type AnimationTrack = z.infer<typeof AnimationTrackSchema>;
 export type CharacterPartAnimationTrack = AnimationTrack & { target: CharacterPartTargetRef };
-export type LayerAnimationTrack = z.infer<typeof LayerAnimationTrackSchema>;
 export type TargetLocalPivot = z.infer<typeof TargetLocalPivotSchema>;
 export type CharacterPartTargetBasis = z.infer<typeof CharacterPartTargetBasisSchema>;
 export type LayerTargetBasis = z.infer<typeof LayerTargetBasisSchema>;
-export type AnimationClipV0 = z.infer<typeof CharacterPoseAnimationClipV0Schema>;
-export type LayerAnimationClip = z.infer<typeof LayerAnimationClipSchema>;
-export type AnimationClip = z.infer<typeof AnimationClipSchema>;

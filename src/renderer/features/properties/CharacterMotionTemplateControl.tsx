@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import { useContext, useEffect, useRef, useState } from 'react';
 import { frameTimeMs, resolveTimelineFrameTime, TIMELINE_FPS, type Layer, type Project, type Shot } from '../../../domain';
 import {
@@ -71,7 +72,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer }: {
   const appearance = kind === 'appearance' || kind === 'baked-appearance';
   const gait = kind === 'walk' || kind === 'run';
   const gaitParts = character?.mode === 'adaptive-parts'
-    ? gaitPartOptions(character, layer.animationClip?.version === 1 ? layer.animationClip : undefined) : [];
+    ? gaitPartOptions(character, hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined) : [];
   const completeLegs = [legs.left, legs.right].every(({ thigh, shin, foot }) =>
     [thigh, shin, foot].every((id) => gaitParts.some((part) => part.id === id)));
   const backdrop = kind === 'backdrop';

@@ -45,7 +45,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
   const protectedParts = characterFaceAndMouthPartIds(character);
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
-    (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(({ target, visible }) => visible && target.partId === partId)));
+    (!layer.shotMotion?.adaptiveBasis || layer.shotMotion.adaptiveBasis.parts.some(({ target, visible }) => visible && target.partId === partId)));
   const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
     preview.timeMs === timeMs && preview.poseId === pose?.id ? preview : undefined;
 

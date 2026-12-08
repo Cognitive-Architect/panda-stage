@@ -17,7 +17,7 @@ import { timelineUiStore } from './timelineUiStore';
 
 function layerKeyTimes(layer: Layer, shot: Shot): number[] {
   const timeKeys = new Set(layerCompositeKeyTimes(layer));
-  for (const track of layer.animationClip?.tracks ?? []) for (const key of track.keys) timeKeys.add(key.timeMs);
+  for (const track of layer.shotMotion?.tracks ?? []) for (const key of track.keys) timeKeys.add(key.timeMs);
   for (const key of layer.parentKeys ?? []) timeKeys.add(key.timeMs);
   for (const key of layer.depthKeys ?? []) timeKeys.add(key.timeMs);
   for (const event of shot.timelineEvents) {
@@ -31,10 +31,10 @@ function layerKeyTimes(layer: Layer, shot: Shot): number[] {
 function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean {
   if (!layerCompositeKeyTimes(layer).includes(timeMs)) return false;
   const otherTimes = new Set<number>();
-  for (const track of layer.animationClip?.tracks ?? []) {
+  for (const track of layer.shotMotion?.tracks ?? []) {
     // Clip v2 layer-target tracks are the root identity itself, not a second
     // source merely because the same key also occurs in the summary union.
-    if (layer.animationClip?.version === 2 && track.target.kind === 'layer' && track.target.layerId === layer.id) continue;
+    if (track.target.kind === 'layer' && track.target.layerId === layer.id) continue;
     for (const key of track.keys) otherTimes.add(key.timeMs);
   }
   for (const key of layer.parentKeys ?? []) otherTimes.add(key.timeMs);

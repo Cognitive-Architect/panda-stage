@@ -126,8 +126,8 @@ describe('character bone tree schema', () => {
   it('keeps legacy part-only tracks strict and accepts Bone pose tracks without a basis', () => {
     const { project, characterId, partIds, shotId, layerId } = buildBoneFixture(3) as ReturnType<typeof buildBoneFixture>;
     const withTree = withClip(withBones(project, characterId, [rootBone(partIds[0])]), shotId, layerId);
-    const clip = withTree.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = withTree.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const boneTrack = {
       target: { kind: 'character-bone' as const, layerId, boneId: BONE_ROOT },
       property: 'transform.rotationDeg' as const,
@@ -141,7 +141,7 @@ describe('character bone tree schema', () => {
       shots: withTree.shots.map((shot) => shot.id === shotId ? {
         ...shot,
         layers: shot.layers.map((layer) =>
-          layer.id === layerId ? { ...layer, animationClip: { ...clip, tracks: [...clip.tracks, boneTrack] } } : layer),
+          layer.id === layerId ? { ...layer, shotMotion: { ...clip, tracks: [...clip.tracks, boneTrack] } } : layer),
       } : shot),
     });
     expect(withBoneTrack).not.toBe(withTree);
@@ -152,7 +152,7 @@ describe('character bone tree schema', () => {
         ...shot,
         layers: shot.layers.map((layer) => layer.id === layerId ? {
           ...layer,
-          animationClip: { ...clip, tracks: [{ ...boneTrack, target: { kind: 'character-part', layerId, partId: UNKNOWN_ID } }] },
+          shotMotion: { ...clip, tracks: [{ ...boneTrack, target: { kind: 'character-part', layerId, partId: UNKNOWN_ID } }] },
         } : layer),
       } : shot),
     })).toThrow(/matching target basis/);
@@ -252,20 +252,20 @@ describe('bone pose track contract', () => {
     const posed = service.applyBonePose(withTree, {
       shotId, layerId, boneId: BONE_ROOT, timeMs: 0,
     }, { 'transform.rotationDeg': 30 });
-    const clip = posed.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = posed.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     expect(clip.tracks).toContainEqual(expect.objectContaining({
       target: { kind: 'character-bone', layerId, boneId: BONE_ROOT },
       property: 'transform.rotationDeg',
     }));
     expect(migrateProject(JSON.parse(JSON.stringify(posed))).shots[0]!.layers
-      .find(({ id }) => id === layerId)!.animationClip).toEqual(clip);
+      .find(({ id }) => id === layerId)!.shotMotion).toEqual(clip);
     const keyed = service.applyBonePose(posed, {
       shotId, layerId, boneId: BONE_ROOT, timeMs: 1000,
     }, { 'transform.rotationDeg': 75 });
     expect(service.deleteBoneKey(keyed, {
       shotId, layerId, boneId: BONE_ROOT, timeMs: 1000,
-    }).shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip?.tracks
+    }).shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion?.tracks
       .find((track) => track.target.kind === 'character-bone')!.keys).toEqual([
       { timeMs: 0, value: 30, interpolationToNext: 'linear' },
     ]);

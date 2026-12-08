@@ -57,8 +57,8 @@ export function planMappedCharacterMotion(project: Project, shotId: string, laye
   const rules = checked.data.rules;
   const targetPartIds = new Set(usableParts(target).map(({ partId }) => partId));
   const sourcePartIds = new Set(usableParts(source).map(({ partId }) => partId));
-  if (layer.animationClip?.version === 1) {
-    const bases = new Set(layer.animationClip.targetBases.filter(basis => basis.visible).map(({ target }) => target.partId));
+  if (layer.shotMotion?.adaptiveBasis) {
+    const bases = new Set(layer.shotMotion.adaptiveBasis.parts.filter(basis => basis.visible).map(({ target }) => target.partId));
     for (const id of targetPartIds) if (!bases.has(id)) targetPartIds.delete(id);
   }
   const bySource = new Map(rules.map(rule => [rule.sourcePartId, rule]));

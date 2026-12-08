@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { ProjectSchema, type Project } from '../../domain';
+import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
   RECOVERY_SCHEMA_VERSION,
   RecoveryCandidateSchema,
@@ -288,6 +289,12 @@ export class RecoveryService {
         `Recovery file is not valid JSON: ${recoveryFilePath}`,
         { cause: error },
       );
+    }
+    if (raw && typeof raw === 'object' && 'project' in raw) {
+      const legacy = raw.project;
+      if (legacy && typeof legacy === 'object' && 'schemaVersion' in legacy && legacy.schemaVersion === 48) {
+        raw = { ...raw, project: upgradeV48ShotMotion(legacy) };
+      }
     }
     const envelope = RecoveryEnvelopeSchema.parse(raw);
     return RecoveryCandidateSchema.parse({

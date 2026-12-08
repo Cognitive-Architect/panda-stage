@@ -1,5 +1,5 @@
 import { evaluateAnimationTrackAtTime, sliceAnimationCurve } from './evaluate-animation-core';
-import type { AnimationKey, AnimationProperty, AnimationTrack, LayerAnimationClip } from './models/animationCore';
+import type { AnimationKey, AnimationProperty, AnimationTrack, ShotMotion } from './models/animationCore';
 import { UserMotionPresetSchema, type UserMotionPreset } from './models/userMotionPreset';
 import { frameDurationMs, frameTimeMs, TIMELINE_FPS } from './timeline/frame-grid';
 
@@ -52,8 +52,8 @@ export function captureMotionTrackRange(track: AnimationTrack, startMs: number, 
   return { property: track.property, keys };
 }
 
-export function captureUserMotionPreset(clip: LayerAnimationClip, id: string, name: string, startMs: number, endMs: number): UserMotionPreset {
-  const tracks = clip.tracks.map((track) => captureMotionTrackRange(track, startMs, endMs, true))
+export function captureUserMotionPreset(clip: ShotMotion, id: string, name: string, startMs: number, endMs: number): UserMotionPreset {
+  const tracks = clip.tracks.filter(({ target }) => target.kind === 'layer').map((track) => captureMotionTrackRange(track, startMs, endMs, true))
     .filter(({ property, keys }) => keys.some(({ value }) => value !== (scaleProperty(property) ? 1 : 0)));
   if (!tracks.length) throw new Error('这个时段内没有可保存的运动。');
   return UserMotionPresetSchema.parse({ id, name, durationFrames: frameNumber(endMs) - frameNumber(startMs), tracks });
@@ -78,11 +78,11 @@ export function userMotionPresetContinuationSpanMs(preset: UserMotionPreset): nu
 }
 
 export function applyUserMotionPresetTracks(
-  clip: LayerAnimationClip, layerId: string, preset: UserMotionPreset, startMs: number, shotDurationMs: number,
-): LayerAnimationClip['tracks'] {
+  clip: ShotMotion, layerId: string, preset: UserMotionPreset, startMs: number, shotDurationMs: number,
+): ShotMotion['tracks'] {
   const startFrame = frameNumber(startMs);
   const { endMs, restoreAtMs } = userMotionPresetRange(preset, startMs, shotDurationMs);
-  const existing = new Map(clip.tracks.map((track) => [track.property, track]));
+  const existing = new Map(clip.tracks.filter(({ target }) => target.kind === 'layer' && target.layerId === layerId).map((track) => [track.property, track]));
   const conflicts = preset.tracks.filter(({ property }) => {
     const keys = existing.get(property)?.keys;
     return keys && keys.length > 1 && keys.at(-1)!.timeMs >= startMs;
@@ -105,5 +105,5 @@ export function applyUserMotionPresetTracks(
     const restore: AnimationKey[] = restoreAtMs === null ? [] : [{ timeMs: restoreAtMs, value: baseline, interpolationToNext: 'step' }];
     existing.set(property, { target: { kind: 'layer', layerId }, property, keys: [...earlier, ...authored, ...restore] });
   }
-  return [...existing.values()];
+  return [...clip.tracks.filter(({ target }) => target.kind !== 'layer'), ...existing.values()];
 }

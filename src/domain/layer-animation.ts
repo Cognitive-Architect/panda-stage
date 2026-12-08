@@ -5,11 +5,10 @@ import {
 } from './animation-track-ops';
 import { isFlaGraphicDefinition } from './models/animation';
 import {
-  LayerAnimationClipSchema,
+  LayerTargetBasisSchema,
   TargetLocalPivotSchema,
   sameAnimationTarget,
-  type AnimationClip,
-  type LayerAnimationClip,
+  type ShotMotion,
   type LayerTargetBasis,
   type LayerTargetRef,
   type TargetLocalPivot,
@@ -31,7 +30,7 @@ export function canAuthorLayerRootMotion(layer: Layer): boolean {
     layer.parentLayerId ||
     layer.parentSpaceOffset ||
     layer.parentKeys?.length ||
-    layer.layerMotionTracks?.length ||
+    layer.shotMotion?.tracks.some(({ target }) => target.kind === 'layer') ||
     layer.depth !== undefined ||
     layer.depthKeys?.length ||
     layer.cameraSpace === 'screen',
@@ -45,110 +44,88 @@ export function findLayerMotionGraphic(project: Project, layer: Layer) {
   return definition && isFlaGraphicDefinition(definition) ? definition : undefined;
 }
 
-/** A centered working basis lets ordinary Layer roots reuse the existing track operations. */
-export function centeredLayerMotionClip(layer: Layer): LayerAnimationClip {
-  const { id, x, y, scaleX, scaleY, rotationDeg } = layer;
-  return {
-    version: 2,
-    targetBases: [{
-      target: { kind: 'layer', layerId: id },
-      animationId: id,
-      baseTransform: { x, y, scaleX, scaleY, rotationDeg },
-      sourceCanvas: { width: 2, height: 2 },
-      pivot: { space: 'target-local', x: 1, y: 1 },
-    }],
-    tracks: [...(layer.layerMotionTracks ?? [])],
-  };
+export function layerRootMotionClip(layer: Layer): ShotMotion | undefined {
+  const motion = layer.shotMotion;
+  return motion?.graphicBasis || motion?.tracks.some(({ target }) => target.kind === 'layer') ? motion : undefined;
 }
 
-export function layerRootMotionClip(layer: Layer): LayerAnimationClip | undefined {
-  if (layer.animationClip?.version === 2) return layer.animationClip;
-  return layer.layerMotionTracks?.length ? centeredLayerMotionClip(layer) : undefined;
+export function withoutLiveLayerRootTracks(motion: ShotMotion | undefined): ShotMotion | undefined {
+  if (!motion || motion.graphicBasis) return motion;
+  const tracks = motion.tracks.filter(({ target }) => target.kind !== 'layer');
+  return tracks.length || motion.adaptiveBasis || motion.nodeBases ? { ...motion, tracks } : undefined;
 }
 
-export function remapLayerMotionOwner(layer: Layer, layerId: string): Pick<Layer, 'animationClip' | 'layerMotionTracks'> {
+export function remapLayerMotionOwner(layer: Layer, layerId: string): Pick<Layer, 'shotMotion'> {
+  const motion = layer.shotMotion;
+  return motion ? { shotMotion: remapShotMotionOwner(motion, layerId) } : {};
+}
+
+function remapShotMotionOwner(motion: ShotMotion, layerId: string): ShotMotion {
   const remap = <T extends { target: { layerId: string } }>(entry: T): T => ({
     ...entry, target: { ...entry.target, layerId },
   });
-  const remapClip = (clip: AnimationClip): AnimationClip => {
-    switch (clip.version) {
-      case 1: return { ...clip, targetBases: clip.targetBases.map(remap), tracks: clip.tracks.map(remap) };
-      case 2: return { ...clip, targetBases: clip.targetBases.map(remap), tracks: clip.tracks.map(remap) };
-      case 3: return { ...clip, targetBases: clip.targetBases.map(remap), tracks: clip.tracks.map(remap) };
-    }
-  };
   return {
-    ...(layer.animationClip ? { animationClip: remapClip(layer.animationClip) } : {}),
-    ...(layer.layerMotionTracks ? { layerMotionTracks: layer.layerMotionTracks.map(remap) } : {}),
+    tracks: motion.tracks.map(remap),
+    ...(motion.graphicBasis ? { graphicBasis: remap(motion.graphicBasis) } : {}),
+    ...(motion.adaptiveBasis ? {
+      adaptiveBasis: { ...motion.adaptiveBasis, parts: motion.adaptiveBasis.parts.map(remap) },
+    } : {}),
+    ...(motion.nodeBases ? { nodeBases: motion.nodeBases.map(remap) } : {}),
   };
 }
 
-/** Freeze a Layer Instance's static transform and source-canvas center pivot into Clip v2. */
-export function createLayerAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-): LayerAnimationClip {
-  const layer = project.shots
-    .find((shot) => shot.id === shotId)
-    ?.layers.find((entry) => entry.id === layerId);
+/** Freeze the real Graphic basis. Ordinary Layer roots continue to use their live transform. */
+export function createLayerAnimationClip(project: Project, shotId: string, layerId: string): ShotMotion {
+  const layer = project.shots.find((shot) => shot.id === shotId)?.layers.find((entry) => entry.id === layerId);
   const definition = layer && findLayerMotionGraphic(project, layer);
-  if (layer && !definition && canAuthorLayerRootMotion(layer)) return centeredLayerMotionClip(layer);
+  if (layer && !definition && canAuthorLayerRootMotion(layer)) return { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] };
   if (!layer || layer.source.kind !== 'animation') {
     throw new Error('对象动作关键帧需要普通动画图层。');
   }
   if (!definition) {
     throw new Error('对象动作关键帧仅支持 FLA 图形（Graphic）图层。');
   }
-  if (layer.animationClip) {
-    if (layer.animationClip.version !== 2) {
-      throw new Error('当前图层动画容器不是 Layer Clip v2。');
-    }
-    return structuredClone(layer.animationClip);
-  }
-  return LayerAnimationClipSchema.parse({
-    version: 2,
-    targetBases: [
-      {
-        target: { kind: 'layer', layerId },
-        animationId: definition.id,
-        baseTransform: {
-          x: layer.x,
-          y: layer.y,
-          scaleX: layer.scaleX,
-          scaleY: layer.scaleY,
-          rotationDeg: layer.rotationDeg,
-        },
-        sourceCanvas: {
-          width: definition.source.canvas.width,
-          height: definition.source.canvas.height,
-        },
-        pivot: {
-          space: 'target-local',
-          x: definition.source.canvas.width / 2,
-          y: definition.source.canvas.height / 2,
-        },
+  if (layer.shotMotion?.graphicBasis) return { ...layer.shotMotion };
+  return {
+    tracks: layer.shotMotion?.tracks ?? [],
+    graphicBasis: LayerTargetBasisSchema.parse({
+      target: { kind: 'layer', layerId },
+      animationId: definition.id,
+      baseTransform: {
+        x: layer.x,
+        y: layer.y,
+        scaleX: layer.scaleX,
+        scaleY: layer.scaleY,
+        rotationDeg: layer.rotationDeg,
       },
-    ],
-    tracks: [],
-  });
+      sourceCanvas: {
+        width: definition.source.canvas.width,
+        height: definition.source.canvas.height,
+      },
+      pivot: {
+        space: 'target-local',
+        x: definition.source.canvas.width / 2,
+        y: definition.source.canvas.height / 2,
+      },
+    }),
+  };
 }
 
-export function resolveLayerAnimationBasis(
-  clip: LayerAnimationClip,
-  target: LayerTargetRef,
-): LayerTargetBasis {
-  const basis = clip.targetBases.find((entry) =>
-    sameAnimationTarget(entry.target, target),
-  );
-  if (!basis) {
-    throw new Error(`Unknown Layer animation target ${target.layerId}.`);
+export function resolveLayerAnimationBasis(motion: ShotMotion, target: LayerTargetRef): LayerTargetBasis {
+  const basis = motion.graphicBasis;
+  if (!basis || !sameAnimationTarget(basis.target, target)) {
+    throw new Error('Unknown Layer animation target ' + target.layerId + '.');
   }
   return basis;
 }
 
+export function rootMotionLocalPivot(motion: ShotMotion): { x: number; y: number } {
+  const basis = motion.graphicBasis;
+  return basis ? layerPivotLocalOffset(basis.pivot, basis.sourceCanvas) : { x: 0, y: 0 };
+}
+
 /** Recalibrating the frozen pivot is allowed only before non-neutral keys are authored. */
-export function layerHasNonNeutralMotion(clip: LayerAnimationClip, target: LayerTargetRef): boolean {
+export function layerHasNonNeutralMotion(clip: ShotMotion, target: LayerTargetRef): boolean {
   return clip.tracks.some(
     (track) =>
       sameAnimationTarget(track.target, target) &&
@@ -164,11 +141,11 @@ export function layerHasNonNeutralMotion(clip: LayerAnimationClip, target: Layer
 }
 
 export function recalibrateLayerAnimationPivot(
-  clip: LayerAnimationClip,
+  clip: ShotMotion,
   target: LayerTargetRef,
   pivot: TargetLocalPivot,
-): LayerAnimationClip {
-  resolveLayerAnimationBasis(clip, target);
+): ShotMotion {
+  const basis = resolveLayerAnimationBasis(clip, target);
   if (layerHasNonNeutralMotion(clip, target)) {
     throw new Error(
       'Animation pivot is fixed after non-neutral animation is authored; clear the target animation before recalibrating.',
@@ -177,57 +154,27 @@ export function recalibrateLayerAnimationPivot(
   const safePivot = TargetLocalPivotSchema.parse(pivot);
   return {
     ...clip,
-    targetBases: clip.targetBases.map((basis) =>
-      sameAnimationTarget(basis.target, target)
-        ? { ...basis, pivot: safePivot }
-        : basis,
-    ),
+    graphicBasis: { ...basis, pivot: safePivot },
   };
 }
 
 export function syncLayerAnimationClipBasis(
-  clip: LayerAnimationClip,
+  clip: ShotMotion,
   layerId: string,
   baseTransform: LayerBasePose,
-): LayerAnimationClip {
-  return LayerAnimationClipSchema.parse({
+): ShotMotion {
+  const basis = clip.graphicBasis;
+  if (!basis || basis.target.layerId !== layerId) return clip;
+  const { x, y, scaleX, scaleY, rotationDeg } = baseTransform;
+  return {
     ...clip,
-    targetBases: clip.targetBases.map((basis) =>
-      basis.target.layerId === layerId
-        ? {
-            ...basis,
-            baseTransform: {
-              x: baseTransform.x,
-              y: baseTransform.y,
-              scaleX: baseTransform.scaleX,
-              scaleY: baseTransform.scaleY,
-              rotationDeg: baseTransform.rotationDeg,
-            },
-          }
-        : basis,
-    ),
-  });
+    graphicBasis: LayerTargetBasisSchema.parse({ ...basis, baseTransform: { x, y, scaleX, scaleY, rotationDeg } }),
+  };
 }
 
-/** Deep-clone a Layer Clip v2 for a duplicated Layer, remapping target ownership and syncing its baseTransform. */
-export function duplicateLayerAnimationClip(
-  clip: LayerAnimationClip,
-  targetLayerId: string,
-  baseTransform: LayerBasePose,
-): LayerAnimationClip {
-  const cloned = structuredClone(clip);
-  const remapped: LayerAnimationClip = {
-    ...cloned,
-    targetBases: cloned.targetBases.map((basis) => ({
-      ...basis,
-      target: { ...basis.target, layerId: targetLayerId },
-    })),
-    tracks: cloned.tracks.map((track) => ({
-      ...track,
-      target: { ...track.target, layerId: targetLayerId },
-    })),
-  };
-  return syncLayerAnimationClipBasis(remapped, targetLayerId, baseTransform);
+/** Copy the Graphic motion under a new Layer owner and synchronize its static transform. */
+export function duplicateLayerAnimationClip(clip: ShotMotion, targetLayerId: string, baseTransform: LayerBasePose): ShotMotion {
+  return syncLayerAnimationClipBasis(remapShotMotionOwner(structuredClone(clip), targetLayerId), targetLayerId, baseTransform);
 }
 
 /** Center-anchor mapping from target-local source-canvas coordinates to Layer-local space. */
@@ -307,17 +254,17 @@ function motionValuesFromEvaluated(
  * (`Static/Basis -> legacy Move/Scale -> legacy Shake`) around the frozen pivot.
  */
 export function composeAnimatedLayerTransform(
-  basis: LayerTargetBasis,
+  basis: LayerTargetBasis | LayerTargetRef,
   preTrackPose: LayerBasePose,
   flipX: boolean,
   values: readonly EvaluatedAnimationValue[],
 ): LayerBasePose {
-  const motion = motionValuesFromEvaluated(basis.target, values);
+  const motion = motionValuesFromEvaluated('target' in basis ? basis.target : basis, values);
   const rotationDeg =
     preTrackPose.rotationDeg + motion['transform.rotationDeg'];
   const scaleX = preTrackPose.scaleX * motion['transform.scaleX'];
   const scaleY = preTrackPose.scaleY * motion['transform.scaleY'];
-  const localPivot = layerPivotLocalOffset(basis.pivot, basis.sourceCanvas);
+  const localPivot = 'pivot' in basis ? layerPivotLocalOffset(basis.pivot, basis.sourceCanvas) : { x: 0, y: 0 };
   const vBase = layerPivotStageVector(
     localPivot,
     preTrackPose.rotationDeg,
@@ -384,7 +331,7 @@ export function solveLayerRelativeOffsetForStagePoint(
 
 /** Read current relative Layer motion values at `timeMs` without allocating a Clip. */
 export function evaluateLayerRelativeMotionValues(
-  clip: LayerAnimationClip | undefined,
+  clip: ShotMotion | undefined,
   layerId: string,
   timeMs: number,
 ): AnimationMotionValues {

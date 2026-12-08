@@ -166,7 +166,7 @@ import {
   lastValidFrameTime,
   TIMELINE_FPS,
 } from '../timeline/frame-grid';
-import type { AnimationKey, LayerAnimationClip } from '../models/animationCore';
+import type { AnimationKey, ShotMotion } from '../models/animationCore';
 import { PositionProjectService } from './PositionProjectService';
 import {
   batchBaseParentEditCreatesCycle,
@@ -174,7 +174,7 @@ import {
   parentKeyEditCreatesCycle,
   validLayerParentTargets,
 } from '../layer-parent-space';
-import { remapLayerMotionOwner, syncLayerAnimationClipBasis } from '../layer-animation';
+import { layerRootMotionClip, remapLayerMotionOwner, syncLayerAnimationClipBasis, withoutLiveLayerRootTracks } from '../layer-animation';
 
 function clampLayerDepth(depth: number): number {
   return Math.max(LAYER_DEPTH_MIN, Math.min(LAYER_DEPTH_MAX, depth));
@@ -878,7 +878,7 @@ export class LayerService {
       );
     }
     if (shot.backgroundLayerId === layer.id) {
-      if (layer.locked && !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentKeys?.length && !layer.layerMotionTracks && layer.cameraSpace !== 'screen') return project;
+      if (layer.locked && !layer.parentLayerId && !layer.parentSpaceOffset && !layer.parentKeys?.length && (!layerRootMotionClip(layer) || layer.shotMotion?.graphicBasis) && layer.cameraSpace !== 'screen') return project;
       const layers = [...shot.layers];
       const { parentKeys: _clearedParentKeys, ...layerWithoutParentKeys } = layer;
       void _clearedParentKeys;
@@ -887,7 +887,7 @@ export class LayerService {
         parentLayerId: undefined,
         parentAttachment: undefined,
         parentSpaceOffset: undefined,
-        layerMotionTracks: undefined,
+        shotMotion: withoutLiveLayerRootTracks(layer.shotMotion),
         cameraSpace: undefined,
         locked: true,
         zIndex: 0,
@@ -956,7 +956,7 @@ export class LayerService {
     ];
     const changed =
       backgroundIndex !== 0 ||
-      Boolean(background.parentLayerId || background.parentSpaceOffset || background.parentKeys?.length || background.layerMotionTracks || background.cameraSpace === 'screen') ||
+      Boolean(background.parentLayerId || background.parentSpaceOffset || background.parentKeys?.length || (!background.shotMotion?.graphicBasis && layerRootMotionClip(background)) || background.cameraSpace === 'screen') ||
       background.x !== filledBackground.x ||
       background.y !== filledBackground.y ||
       background.scaleX !== filledBackground.scaleX ||
@@ -4266,7 +4266,7 @@ export class LayerService {
       normalizeLayerRotation(layer.rotationDeg) !== 0 ||
       !layer.visible ||
       layer.opacity !== 1 ||
-      (layer.animationClip && (layer.animationClip.version !== 2 || layer.animationClip.tracks.length > 0)) ||
+      (layer.shotMotion && (!layer.shotMotion.graphicBasis || layer.shotMotion.tracks.length > 0)) ||
       shot.timelineEvents.some((event) => event.layerId === layerId)
     ) {
       throw new Error('请使用从第 0 帧开始、可见且不透明的单帧保持素材，清除外部动作并将旋转设为 0°。');
@@ -4291,7 +4291,7 @@ export class LayerService {
     const shot = this.shot(project, shotId);
     const source = shot.layers[this.layerIndex(shot, layerId)]!;
     const usedIds = this.projectIds(project);
-    const basis = input.mode === 'loop' ? createLayerAnimationClip(project, shotId, layerId).targetBases[0]! : null;
+    const basis = input.mode === 'loop' ? createLayerAnimationClip(project, shotId, layerId).graphicBasis! : null;
     const createdLayers: Layer[] = [];
     const reverse = input.mode === 'loop' && (input.direction === 'right' || input.direction === 'down');
 
@@ -4336,9 +4336,8 @@ export class LayerService {
         }
         createdLayers.push({
           ...layer,
-          animationClip: {
-            version: 2,
-            targetBases: [{ ...basis, target, baseTransform }],
+          shotMotion: {
+            graphicBasis: { ...basis, target, baseTransform },
             tracks: [
               { target, property: 'transform.offsetX', keys: offsetX },
               { target, property: 'transform.offsetY', keys: offsetY },
@@ -4509,7 +4508,7 @@ export class LayerService {
     const evaluated = evaluateShotAtTime(shot, frameTimeMs(startFrame), project);
     const pose = evaluated.layers.find((entry) => entry.id === source.id);
     if (!pose?.visible || pose.opacity <= 0) throw new Error('模板在起帧不可见，请选择可见的模板或调整起帧。');
-    const basis = createLayerAnimationClip(project, shot.id, source.id).targetBases[0]!;
+    const basis = createLayerAnimationClip(project, shot.id, source.id).graphicBasis!;
     const baseTransform: LayerBasePose = {
       ...clampLayerPosition({ x: pose.x, y: pose.y }),
       rotationDeg: normalizeLayerRotation(pose.rotationDeg),
@@ -4560,7 +4559,7 @@ export class LayerService {
       if (sample.rotationDeg !== undefined) rotation.push({ ...key, value: normalizeNegativeZero(rotationDeg) });
       if (sample.scaleMultiplier !== undefined) scale.push({ ...key, value: multiplier });
     }
-    const tracks: LayerAnimationClip['tracks'] = [
+    const tracks: ShotMotion['tracks'] = [
       { target, property: 'transform.offsetX', keys: offsetX },
       { target, property: 'transform.offsetY', keys: offsetY },
     ];
@@ -4571,7 +4570,7 @@ export class LayerService {
     }
     const layer: Layer = {
       ...duplicate.layer, ...baseTransform, flipX: pose.flipX, opacity: pose.opacity, visible: false,
-      animationClip: { version: 2, targetBases: [{ ...basis, target, baseTransform }], tracks },
+      shotMotion: { graphicBasis: { ...basis, target, baseTransform }, tracks },
     };
     const addedEvents = events.map((event): TimelineEvent => {
       const id = this.nextUniqueId(usedIds);
@@ -4798,16 +4797,16 @@ export class LayerService {
         event.type !== 'opacity' &&
         event.type !== 'visibility',
     );
-    const baseClipTemplate: LayerAnimationClip =
-      layer.animationClip?.version === 2
-        ? structuredClone(layer.animationClip)
+    const baseClipTemplate: ShotMotion =
+      layer.shotMotion?.graphicBasis
+        ? structuredClone(layer.shotMotion)
         : createLayerAnimationClip(project, shot.id, layer.id);
     const nonPositionTracks = baseClipTemplate.tracks.filter(
       (track) =>
         track.property !== 'transform.offsetX' &&
         track.property !== 'transform.offsetY',
     );
-    const basisTemplate = baseClipTemplate.targetBases[0]!;
+    const basisTemplate = baseClipTemplate.graphicBasis!;
     const localPivot = layerPivotLocalOffset(
       basisTemplate.pivot,
       basisTemplate.sourceCanvas,
@@ -4901,7 +4900,7 @@ export class LayerService {
         opacity: initialAlpha,
         visible: false,
         locked: false,
-        animationClip: remappedClip,
+        shotMotion: remappedClip,
       };
 
       // Back-solve relative offsetX/Y for each active frame against the replica's own pre-track + non-position tracks.
@@ -4953,7 +4952,7 @@ export class LayerService {
       }
 
       const target = { kind: 'layer' as const, layerId: replicaId };
-      const finalClip: LayerAnimationClip = {
+      const finalClip: ShotMotion = {
         ...remappedClip,
         tracks: [
           ...remappedClip.tracks,
@@ -5029,7 +5028,7 @@ export class LayerService {
 
       createdLayers.push({
         ...replicaBaseLayer,
-        animationClip: finalClip,
+        shotMotion: finalClip,
       });
       createdEvents.push(...replicaPreservedEvents, ...gatingEvents, ...opacityEvents);
     }
@@ -5204,15 +5203,15 @@ export class LayerService {
     const initOpacity = clampAlpha01(evaluatedAtStart.opacity);
 
     const sourceCanvas =
-      layer.animationClip?.version === 2
-        ? { ...layer.animationClip.targetBases[0]!.sourceCanvas }
+      layer.shotMotion?.graphicBasis
+        ? { ...layer.shotMotion.graphicBasis!.sourceCanvas }
         : {
             width: definition.source.canvas.width,
             height: definition.source.canvas.height,
           };
     const pivot =
-      layer.animationClip?.version === 2
-        ? { ...layer.animationClip.targetBases[0]!.pivot }
+      layer.shotMotion?.graphicBasis
+        ? { ...layer.shotMotion.graphicBasis!.pivot }
         : {
             space: 'target-local' as const,
             x: sourceCanvas.width / 2,
@@ -5338,24 +5337,21 @@ export class LayerService {
       }
 
       const target = { kind: 'layer' as const, layerId: replicaId };
-      const tracks: LayerAnimationClip['tracks'] = [
+      const tracks: ShotMotion['tracks'] = [
         { target, property: 'transform.offsetX', keys: offsetXKeys },
         { target, property: 'transform.offsetY', keys: offsetYKeys },
         ...(hasRotation
           ? [{ target, property: 'transform.rotationDeg' as const, keys: rotationKeys }]
           : []),
       ];
-      const clip: LayerAnimationClip = {
-        version: 2,
-        targetBases: [
-          {
-            target,
-            animationId,
-            baseTransform: { ...basePose },
-            sourceCanvas: { ...sourceCanvas },
-            pivot: { ...pivot },
-          },
-        ],
+      const clip: ShotMotion = {
+        graphicBasis: {
+          target,
+          animationId,
+          baseTransform: { ...basePose },
+          sourceCanvas: { ...sourceCanvas },
+          pivot: { ...pivot },
+        },
         tracks,
       };
 
@@ -5388,7 +5384,7 @@ export class LayerService {
         visible: false,
         locked: false,
         zIndex: nextZIndex,
-        animationClip: clip,
+        shotMotion: clip,
       };
       nextZIndex += 1;
 
@@ -5567,8 +5563,8 @@ export class LayerService {
     // relationship would give one target several masks and change output.
     if (duplicate.maskTargets !== undefined) delete duplicate.maskTargets;
     const motionBasis = { x: position.x, y: position.y, rotationDeg, scaleX: layer.scaleX, scaleY: layer.scaleY };
-    if (duplicate.animationClip?.version === 2) {
-      duplicate.animationClip = syncLayerAnimationClipBasis(duplicate.animationClip, duplicateId, motionBasis);
+    if (duplicate.shotMotion?.graphicBasis) {
+      duplicate.shotMotion = syncLayerAnimationClipBasis(duplicate.shotMotion, duplicateId, motionBasis);
     }
     const events = this.cloneEventsPreservingOrder(
       sourceEvents,
@@ -5676,7 +5672,7 @@ export class LayerService {
       parentLayerId: undefined,
       parentAttachment: undefined,
       parentSpaceOffset: undefined,
-      layerMotionTracks: undefined,
+      shotMotion: withoutLiveLayerRootTracks(layer.shotMotion),
       cameraSpace: undefined,
       x: PROJECT_WIDTH / 2,
       y: PROJECT_HEIGHT / 2,

@@ -199,7 +199,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
     const shot = applied.project.shots.at(-1)!;
     expect(shot).toEqual(plan.candidateProject!.shots.at(-1));
     expect(shot.durationMs).toBe(2_000);
-    expect(shot.layers[0]!.layerMotionTracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 2_000]);
+    expect(shot.layers[0]!.shotMotion?.tracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 2_000]);
   });
 
   it('reports actual offset and restore frames in motion-only and mixed recipes', () => {
@@ -218,7 +218,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
       const layer = shot.layers[0]!;
       expect(shot.durationMs).toBe(3_000);
       // 160ms rounds to frame 4; the 48-frame segment ends at frame 52.
-      expect(layer.layerMotionTracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 167, 2167, 2208]);
+      expect(layer.shotMotion?.tracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 167, 2167, 2208]);
       expect(plan.performances[0]).toMatchObject({ status: 'ready', startMs: 167, endMs: 2208 });
       expect(shot.timelineEvents).toHaveLength(steps.length - 1);
     }
@@ -232,7 +232,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
     const shot = late.candidateProject!.shots.at(-1)!;
     expect(late.performances[0]).toMatchObject({ status: 'ready', startMs: 1667, endMs: 3667 });
     expect(shot.durationMs).toBe(3667);
-    expect(shot.layers[0]!.layerMotionTracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 1667, 3667]);
+    expect(shot.layers[0]!.shotMotion?.tracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 1667, 3667]);
   });
 
   it('skips bound-out motion, rejects missing or overlapping steps atomically, and catches preset changes', () => {
@@ -259,7 +259,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
     });
     expect(skipped.performances[0]).toMatchObject({ status: 'ready', endMs: 0 });
     expect(skipped.blocks[0]!.finalDurationMs).toBe(1_500);
-    expect(skipped.candidateProject!.shots.at(-1)!.layers[0]!.layerMotionTracks).toBeUndefined();
+    expect(skipped.candidateProject!.shots.at(-1)!.layers[0]!.shotMotion?.tracks).toBeUndefined();
     expect(isScriptPerformancePlanStale(updated, skipped).stale).toBe(false);
 
     const conflict = saveActionRecipe(project, {
@@ -276,7 +276,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
       if (!result.ok) throw new Error(result.message);
       const shot = result.project.shots.at(-1)!;
       expect(shot.durationMs).toBe(1_500);
-      expect(shot.layers[0]!.layerMotionTracks).toBeUndefined();
+      expect(shot.layers[0]!.shotMotion?.tracks).toBeUndefined();
       expect(shot.timelineEvents.map((event) => event.type)).toEqual(['shake']);
     }
   });

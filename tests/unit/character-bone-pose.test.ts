@@ -176,19 +176,19 @@ describe('character bone FK evaluation', () => {
     expect(rotationAt(750)).toBeCloseTo(67.5, 6);
     expect(rotationAt(1000)).toBeCloseTo(90, 6);
     // Re-seek and re-evaluate must produce the exact same matrices.
-    const clip = shot.layers.find(({ id }) => id === base.layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = shot.layers.find(({ id }) => id === base.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const first = characterBonePartDeltas({
       character: adaptiveCharacterOf(project, base.characterId),
       values: evaluateAnimationClipAtTime(clip, 500),
       layerId: base.layerId,
-      fixedCharacterCenter: clip.fixedCharacterCenter,
+      fixedCharacterCenter: clip.adaptiveBasis!.fixedCharacterCenter,
     }).get(base.partIds[1]!)!;
     const again = characterBonePartDeltas({
       character: adaptiveCharacterOf(project, base.characterId),
       values: evaluateAnimationClipAtTime(clip, 500),
       layerId: base.layerId,
-      fixedCharacterCenter: clip.fixedCharacterCenter,
+      fixedCharacterCenter: clip.adaptiveBasis!.fixedCharacterCenter,
     }).get(base.partIds[1]!)!;
     expect(again).toEqual(first);
   });
@@ -209,16 +209,16 @@ describe('character bone FK evaluation', () => {
     const shot = project.shots[0]!;
     const evaluated = evaluateShotAtTime(shot, 0, project).layers.find(({ id }) => id === base.layerId)!;
     const visuals = resolveLayerVisualParts(project, shot, evaluated, 0);
-    const clip = shot.layers.find(({ id }) => id === base.layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = shot.layers.find(({ id }) => id === base.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const values = evaluateAnimationClipAtTime(clip, 0);
-    const basis = clip.targetBases.find(({ target }) => target.partId === base.partIds[1]!)!;
-    const local = composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, values);
+    const basis = clip.adaptiveBasis!.parts.find(({ target }) => target.partId === base.partIds[1]!)!;
+    const local = composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis!.fixedCharacterCenter, values);
     const delta = characterBonePartDeltas({
       character: adaptiveCharacterOf(project, base.characterId),
       values,
       layerId: base.layerId,
-      fixedCharacterCenter: clip.fixedCharacterCenter,
+      fixedCharacterCenter: clip.adaptiveBasis!.fixedCharacterCenter,
       protectedPartIds: characterBoneProtectedPartIds(adaptiveCharacterOf(project, base.characterId)),
     }).get(base.partIds[1]!)!;
     const finalPivot = applyPoint(partMatrix(visuals, base.partIds[1]!), 320, 320);
@@ -292,14 +292,14 @@ describe('character bone FK evaluation', () => {
 
     const shot = project.shots[0]!;
     const evaluated = evaluateShotAtTime(shot, 0, project).layers.find(({ id }) => id === base.layerId)!;
-    const clip = shot.layers.find(({ id }) => id === base.layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = shot.layers.find(({ id }) => id === base.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const values = evaluateAnimationClipAtTime(clip, 0);
     const deltas = characterBonePartDeltas({
       character,
       values,
       layerId: base.layerId,
-      fixedCharacterCenter: clip.fixedCharacterCenter,
+      fixedCharacterCenter: clip.adaptiveBasis!.fixedCharacterCenter,
       protectedPartIds: protectedIds,
     });
     expect(deltas.has(base.partIds[0]!)).toBe(true);
@@ -357,7 +357,7 @@ describe('legacy no-bones evaluation golden', () => {
       shots: base.project.shots.map((shot) => shot.id === base.shotId ? {
         ...shot,
         layers: shot.layers.map((layer) =>
-          layer.id === base.layerId ? { ...layer, animationClip: clip } : layer),
+          layer.id === base.layerId ? { ...layer, shotMotion: clip } : layer),
       } : shot),
     });
     project = new CharacterMotionService().apply(project, {
@@ -368,17 +368,17 @@ describe('legacy no-bones evaluation golden', () => {
     expect(evaluated.characterBonePose).toBeUndefined();
     const visual = resolveLayerVisualParts(project, shot, evaluated, 1000);
     const layer = shot.layers.find(({ id }) => id === base.layerId)!;
-    const storedClip = layer.animationClip!;
-    if (storedClip.version !== 1) throw new Error('Expected Clip v1');
+    const storedClip = layer.shotMotion!;
+    if (!storedClip.adaptiveBasis) throw new Error('Expected Clip v1');
     const values = evaluateAnimationClipAtTime(storedClip, 1000);
-    const basis = storedClip.targetBases.find(({ target }) => target.partId === base.partIds[0]!)!;
-    const expected = composeAnimatedCharacterPartTransform(basis, storedClip.fixedCharacterCenter, values);
+    const basis = storedClip.adaptiveBasis!.parts.find(({ target }) => target.partId === base.partIds[0]!)!;
+    const expected = composeAnimatedCharacterPartTransform(basis, storedClip.adaptiveBasis!.fixedCharacterCenter, values);
     // Full 640x640 crop with sourceRoot identity: the crop mapping is identity.
     expect(partMatrix(visual, base.partIds[0]!)).toEqual(expected);
     // Untouched legacy Parts keep their frozen rest matrices exactly.
-    const untouched = clip.targetBases.find(({ target }) => target.partId === base.partIds[2]!)!;
+    const untouched = clip.adaptiveBasis!.parts.find(({ target }) => target.partId === base.partIds[2]!)!;
     expect(partMatrix(visual, base.partIds[2]!))
-      .toEqual(composeAnimatedCharacterPartTransform(untouched, clip.fixedCharacterCenter, []));
+      .toEqual(composeAnimatedCharacterPartTransform(untouched, clip.adaptiveBasis!.fixedCharacterCenter, []));
     // A legacy Project with no bones and no clip still parses and creates the same Anchor.
     const legacyParts = adaptivePartsFixture(IDS.assetChar).slice(0, 3);
     expect(legacyParts.length).toBe(3);

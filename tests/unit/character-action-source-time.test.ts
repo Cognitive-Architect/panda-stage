@@ -417,7 +417,7 @@ describe('character action source-time editing (#1492)', () => {
     }
     // The formatted Layer clip is never used as the competing source for this Part.
     const editedLayerA = shot(edited).layers.find((layer) => layer.id === rig.layerA)!;
-    expect(editedLayerA.animationClip?.tracks ?? []).toEqual([]);
+    expect(editedLayerA.shotMotion?.tracks ?? []).toEqual([]);
     // Out-of-segment playback and the protected face Part stay intact.
     expect(partVisual(edited, rig.layerA, rig.facePartId, 1500)).toEqual(partVisual(project, rig.layerA, rig.facePartId, 1500));
     const resolved = resolveCharacterActionInstanceEditForInput(edited, {
@@ -525,7 +525,7 @@ describe('character action source-time editing (#1492)', () => {
     expect(deletedTrack.keys[0]!.timeMs).toBe(0);
     expect(deletedTrack.keys.some((key) => key.timeMs === 917)).toBe(false);
     // Legacy Layer clip and the shared source stay untouched by every operation.
-    expect(shot(deleted).layers.find((layer) => layer.id === rig.layerA)!.animationClip?.tracks ?? []).toEqual([]);
+    expect(shot(deleted).layers.find((layer) => layer.id === rig.layerA)!.shotMotion?.tracks ?? []).toEqual([]);
     expect(layeredAction(deleted, rig.characterId, ACTION_ID)).toEqual(layeredAction(project, rig.characterId, ACTION_ID));
   });
 

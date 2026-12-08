@@ -2132,7 +2132,7 @@ export function CanvasStage({
           return pose ? { x: pose.offsetX, y: pose.offsetY } : { x: 0, y: 0 };
         }
         const clip = createCharacterPartAnimationClip(snapshot.project, shot.id, motionLayer.id);
-        const basis = clip.targetBases.find((b) => b.target.partId === targetId)!;
+        const basis = clip.adaptiveBasis.parts.find((b) => b.target.partId === targetId)!;
         if (!basis) return { x: 0, y: 0 };
         const values = evaluateAnimationClipAtTime(clip, timelineUi.currentTimeMs);
         const characterId = motionLayer.source.kind === 'character' ? motionLayer.source.characterId : undefined;
@@ -2145,13 +2145,13 @@ export function CanvasStage({
               character,
               values,
               layerId: motionLayer.id,
-              fixedCharacterCenter: clip.fixedCharacterCenter,
+              fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter,
               protectedPartIds: characterBoneProtectedPartIds(character),
             }).get(targetId)
           : undefined;
         const posed = composeAnimatedCharacterPartTransform(
           basis,
-          clip.fixedCharacterCenter,
+          clip.adaptiveBasis.fixedCharacterCenter,
           values,
         );
         const matrix = boneDelta ? multiplyAffineMatrices(boneDelta, posed) : posed;
@@ -2312,7 +2312,7 @@ export function CanvasStage({
       !activeCurveMotion &&
       !flaGraphicEditActive &&
       (editableBoneCharacter.bones?.length ?? 0) > 0 &&
-      (!selectedStageLayer.layer.animationClip ||
+      (!selectedStageLayer.layer.shotMotion?.adaptiveBasis ||
         Boolean(selectedStageLayer.evaluated.characterBonePose?.length)),
   );
   const setCharacterBonePreviewProject = (project: Project | null): void => {

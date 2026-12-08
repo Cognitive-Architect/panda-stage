@@ -125,7 +125,7 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
     }
     try {
       const clip = createCharacterPartAnimationClip(snapshot.project, shot.id, layer.id);
-      const pivot = clip.targetBases.find(({ target }) => target.partId === partId)?.pivot;
+      const pivot = clip.adaptiveBasis.parts.find(({ target }) => target.partId === partId)?.pivot;
       setDraft(replaceArmChainPart(draft, index, partId, pivot));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法读取部件支点。');

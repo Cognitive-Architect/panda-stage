@@ -1,22 +1,12 @@
-import type { AnimationClip } from '../models/animationCore';
-import type { Layer } from '../models/layer';
+import type { ShotMotion } from '../models/animationCore';
 import { ProjectSchema, type Project } from '../models/project';
-
-export function replaceLayerAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-  animationClip: AnimationClip,
-): Project {
-  return replaceLayerAnimation(project, shotId, layerId, { animationClip });
-}
 
 /** Validate animation changes in project context and replace only the edited layer. */
 export function replaceLayerAnimation(
   project: Project,
   shotId: string,
   layerId: string,
-  animation: Pick<Layer, 'animationClip' | 'layerMotionTracks'>,
+  shotMotion: ShotMotion,
 ): Project {
   const shotIndex = project.shots.findIndex((shot) => shot.id === shotId);
   const shot = project.shots[shotIndex];
@@ -26,7 +16,7 @@ export function replaceLayerAnimation(
 
   const layers = [...shot.layers];
   const shots = [...project.shots];
-  layers[layerIndex] = { ...layer, ...animation };
+  layers[layerIndex] = { ...layer, shotMotion };
   shots[shotIndex] = { ...shot, layers };
   const candidate = { ...project, shots };
   layers[layerIndex] = ProjectSchema.parse(candidate).shots[shotIndex]!.layers[layerIndex]!;

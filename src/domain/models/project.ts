@@ -73,58 +73,26 @@ function shotAndTemplateLayers<T>(project: {
   ];
 }
 
-function validateAdaptiveClipOwnership(
-  project: {
-    characters: ProjectData['characters'];
-    shots: readonly {
-      layers: readonly {
-        source: { kind: string; characterId?: string };
-        animationClip?: { version: number };
-      }[];
-    }[];
-    shotTemplates?: ProjectData['shotTemplates'];
-  },
+function validateMotionBasisReferences(
+  project: Pick<ProjectData, 'animations' | 'characters' | 'shots' | 'shotTemplates'>,
   context: z.RefinementCtx,
 ): void {
   shotAndTemplateLayers(project).forEach(({ layers, path }) => {
-    layers.forEach((layer, layerIndex) => {
-      if (!layer.animationClip || layer.animationClip.version !== 1 || layer.source.kind !== 'character') {
-        return;
-      }
-      const character = project.characters.find((entry) => entry.id === layer.source.characterId);
-      if (character?.mode !== 'adaptive-parts') {
+    layers.forEach(({ shotMotion, source }, index) => {
+      if (shotMotion?.adaptiveBasis && source.kind === 'character' &&
+          project.characters.find((entry) => entry.id === source.characterId)?.mode !== 'adaptive-parts') {
         context.addIssue({
-          code: 'custom',
-          path: [...path, 'layers', layerIndex, 'animationClip'],
-          message: 'Animation Core V0 requires an Adaptive Parts Character.',
+          code: 'custom', path: [...path, 'layers', index, 'shotMotion', 'adaptiveBasis'],
+          message: 'Frozen Part motion requires an Adaptive Parts Character.',
         });
       }
-    });
-  });
-}
-
-function validateLayerClipOwnership(
-  project: Pick<ProjectData, 'animations' | 'shots' | 'shotTemplates'>,
-  context: z.RefinementCtx,
-): void {
-  shotAndTemplateLayers(project).forEach(({ layers, path }) => {
-    layers.forEach((layer, layerIndex) => {
-      if (!layer.animationClip || layer.animationClip.version !== 2) return;
-      if (layer.source.kind !== 'animation') {
-        context.addIssue({
-          code: 'custom',
-          path: [...path, 'layers', layerIndex, 'animationClip'],
-          message: 'Layer animation clip requires an animation Layer.',
-        });
-        return;
-      }
-      const animationId = layer.source.animationId;
-      const definition = project.animations.find((entry) => entry.id === animationId);
+      const graphic = shotMotion?.graphicBasis;
+      if (!graphic) return;
+      const definition = project.animations.find((entry) => entry.id === graphic.animationId);
       if (!definition || !isFlaGraphicDefinition(definition)) {
         context.addIssue({
-          code: 'custom',
-          path: [...path, 'layers', layerIndex, 'animationClip'],
-          message: 'Layer animation clip requires an FLA Graphic Definition.',
+          code: 'custom', path: [...path, 'layers', index, 'shotMotion', 'graphicBasis'],
+          message: 'Graphic motion basis requires an FLA Graphic Definition.',
         });
       }
     });
@@ -133,8 +101,7 @@ function validateLayerClipOwnership(
 
 /** The single formal project schema; unsupported versions are rejected by `migrateProject`. */
 export const ProjectSchema = ProjectDataSchema.superRefine(validateProjectReferences)
-  .superRefine(validateAdaptiveClipOwnership)
-  .superRefine(validateLayerClipOwnership);
+  .superRefine(validateMotionBasisReferences);
 
 export type ProjectData = z.infer<typeof ProjectDataSchema>;
 export type Project = z.infer<typeof ProjectSchema>;

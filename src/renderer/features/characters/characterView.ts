@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import {
   characterNodeTransformCapabilities,
   resolveCharacterBoneTree,
@@ -61,8 +62,8 @@ export function resolveCharacterView(
   switch (character.mode) {
     case 'adaptive-parts': {
       // An authored v1 instance uses its frozen Part targets, as does its visual projection.
-      const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
-      const parts = clip?.targetBases.map((basis) => ({
+      const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
+      const parts = clip?.adaptiveBasis.parts.map((basis) => ({
         partId: basis.target.partId,
         displayName: basis.displayName,
       })) ?? character.parts;

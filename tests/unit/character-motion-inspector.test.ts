@@ -247,10 +247,10 @@ it.each((['image', 'graphic'] as const).flatMap(source => [true, false].map(auto
     const after = editorProjectStore.getSnapshot()!.project;
     const layer = after.shots[0]!.layers.find(l => l.id === data.layerId)!;
     if (autoKey) {
-      expect(layer.animationClip!.tracks.map(t => t.property)).toEqual(['transform.rotationDeg']);
-      expect(layer.animationClip!.tracks[0]!.keys).toHaveLength(2);
+      expect(layer.shotMotion!.tracks.map(t => t.property)).toEqual(['transform.rotationDeg']);
+      expect(layer.shotMotion!.tracks[0]!.keys).toHaveLength(2);
       expect(element.querySelector('.character-motion-keys button[aria-current="true"]')).not.toBeNull();
-    } else { expect(layer.animationClip).toBeUndefined(); expect(after.shots).toEqual(data.project.shots); }
+    } else { expect(layer.shotMotion).toBeUndefined(); expect(after.shots).toEqual(data.project.shots); }
     const partId = selectionStore.getSelectedCharacterPartId()!;
     await act(async () => new CharacterMotionGesture(editorProjectStore, { shotId: IDS.shot, layerId: data.layerId, partId, timeMs: 500, autoKey }, () => true).commit({ 'transform.offsetX': 40 }));
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
@@ -289,7 +289,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     await act(async () => { input.focus(); props(input).onChange!({ target: { value: '125' } }); });
     await act(async () => props(input).onKeyDown!({ key: 'Enter', currentTarget: input, preventDefault() {} }));
     const authored = editorProjectStore.getSnapshot()!.project;
-    const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip!;
+    const clip = authored.shots[0]!.layers.find(l => l.id === data.layerId)!.shotMotion!;
     expect(clip.tracks.map(t => t.property)).toEqual(['transform.scaleX', 'transform.scaleY']);
     expect(clip.tracks.map(t => t.keys[1]!.value)).toEqual([1.25, 1.25]);
     const committed = editorProjectStore.getSnapshot();
@@ -315,7 +315,7 @@ it('commits uniform scale once on Enter and keeps frozen targets usable after Li
     expect(element.querySelector('[role="alert"]')).toBeNull();
     expect(element.querySelector<HTMLInputElement>('[aria-label="缩放 %"]')!.value).toBe('125');
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(history);
-    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === data.layerId)!.animationClip).toEqual(clip);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === data.layerId)!.shotMotion).toEqual(clip);
   } finally { await act(async () => root.unmount()); element.remove(); }
 });
 it.each([true, false])('commits numeric steps, Apply and Reset once through the same facade (autoKey=%s)', async autoKey => {

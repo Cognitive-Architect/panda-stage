@@ -76,11 +76,11 @@ export function resolveCharacterArmAssemblyParts(
   const layered = evaluated.layeredCharacterAction
     ? resolveLayeredCharacterPartTransforms(clip, character, values, evaluated.layeredCharacterAction)
     : undefined;
-  for (const basis of clip.targetBases) {
+  for (const basis of clip.adaptiveBasis.parts) {
     const { partId } = basis.target;
     if (!basis.visible || excluded.has(partId) || boneBound.has(partId) ||
       !character.parts.some(part => part.partId === partId && part.visible)) continue;
-    const local = layered?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, values);
+    const local = layered?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis.fixedCharacterCenter, values);
     const toStage = multiplyAffineMatrices(localToStage, local);
     const toPart = invertAffineMatrix(toStage);
     if (toPart) parts.set(partId, {
@@ -110,7 +110,7 @@ function calibrate(project: Project, address: CharacterArmIkAddress, instance: R
   const protectedIds = characterFaceAndMouthPartIds(character);
   const boneBound = boneBoundPartIds(character);
   const segments = chain.segments.map(segment => {
-    const basis = clip.targetBases.find(({ target, visible }) => visible && target.partId === segment.partId);
+    const basis = clip.adaptiveBasis.parts.find(({ target, visible }) => visible && target.partId === segment.partId);
     if (!basis || protectedIds.has(segment.partId)) throw new Error('骨链包含缺失、隐藏或由脸嘴系统控制的部件。');
     if (boneBound.has(segment.partId)) {
       throw new Error('骨链部件已绑定骨骼；骨架 IK 暂不支持骨骼绑定部件，请改用骨骼摆姿势或先解除骨骼绑定。');
@@ -120,9 +120,9 @@ function calibrate(project: Project, address: CharacterArmIkAddress, instance: R
     // write-back must start from that exact same basis.
     const calibratedBasis = resolveCharacterActionPartBasis(basis, actionEdit?.action, protectedIds);
     const values = characterMotionValues(project, motionInput(address, segment.partId, actionEdit));
-    const restMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.fixedCharacterCenter, []);
+    const restMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.adaptiveBasis.fixedCharacterCenter, []);
     const current = (Object.keys(values) as AnimationProperty[]).map(property => ({ target: calibratedBasis.target, property, value: values[property] }));
-    const currentMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.fixedCharacterCenter, current);
+    const currentMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.adaptiveBasis.fixedCharacterCenter, current);
     return { segment, basis: calibratedBasis, values, restMatrix, currentMatrix };
   });
   const last = segments.at(-1)!;
@@ -272,7 +272,7 @@ export function planCharacterArmIk(
   segments.forEach(({ segment, basis, values }, index) => {
     const rotation = solved.rotationsDeg[index]!;
     const target = basis.target;
-    const rotated = composeAnimatedCharacterPartTransform(basis, instance.clip.fixedCharacterCenter, [
+    const rotated = composeAnimatedCharacterPartTransform(basis, instance.clip.adaptiveBasis.fixedCharacterCenter, [
       { target, property: 'transform.rotationDeg', value: rotation },
       { target, property: 'transform.scaleX', value: values['transform.scaleX'] },
       { target, property: 'transform.scaleY', value: values['transform.scaleY'] },

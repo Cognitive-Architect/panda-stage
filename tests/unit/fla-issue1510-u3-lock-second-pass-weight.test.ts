@@ -198,18 +198,18 @@ function handPartStagePoint(
 ): { x: number; y: number } {
   const shot = project.shots.find(({ id }) => id === fixture.shotId)!;
   const source = shot.layers.find(({ id }) => id === fixture.layerId)!;
-  if (source.animationClip?.version !== 1) throw new Error('Expected a Character Clip v1');
-  const clip = source.animationClip;
+  if (!source.shotMotion?.adaptiveBasis) throw new Error('Expected a Character Clip v1');
+  const clip = source.shotMotion;
   const character = project.characters.find(({ id }) => id === fixture.characterId)!;
   if (character.mode !== 'adaptive-parts') throw new Error('Expected an adaptive-parts character');
-  const basis = clip.targetBases.find(({ target }) => target.partId === fixture.handPartId)!;
+  const basis = clip.adaptiveBasis!.parts.find(({ target }) => target.partId === fixture.handPartId)!;
   const values = layer.animationValues ?? [];
-  const posed = composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, values);
+  const posed = composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis!.fixedCharacterCenter, values);
   const deltas = characterBonePartDeltas({
     character,
     values,
     layerId: fixture.layerId,
-    fixedCharacterCenter: clip.fixedCharacterCenter,
+    fixedCharacterCenter: clip.adaptiveBasis!.fixedCharacterCenter,
     protectedPartIds: characterBoneProtectedPartIds(character),
     ...(layer.characterBonePose ? { poses: characterBonePoseMap(layer.characterBonePose) } : {}),
   });

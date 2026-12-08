@@ -203,7 +203,7 @@ export const ProjectDocumentSchema = z
     projectFilePath: FileSystemPathSchema,
     project: ProjectSchema,
     migrated: z.boolean(),
-    sourceVersion: z.literal(PROJECT_SCHEMA_VERSION),
+    sourceVersion: z.literal([48, PROJECT_SCHEMA_VERSION]),
   })
   .strict();
 

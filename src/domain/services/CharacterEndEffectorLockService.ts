@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   applyCharacterEndEffectorLocksToValues,
   characterEndEffectorLayerStageMatrix,
@@ -289,7 +290,7 @@ export class CharacterEndEffectorLockService {
   ): { readonly project: Project; readonly lock: CharacterEndEffectorLock } {
     const context = requireEditableContext(project, address);
     requireFrame(context, address.timeMs);
-    if (context.layer.animationClip?.version !== 1) {
+    if (!hasAdaptiveBasis(context.layer.shotMotion)) {
       throw new Error('请先为角色记录基础姿势或关键帧。');
     }
     const chain = resolveCharacterEndEffectorLockChain(context.character, { boneId: input.boneId });
@@ -299,7 +300,7 @@ export class CharacterEndEffectorLockService {
     const characterPoint = { x: pose.world.tx, y: pose.world.ty };
     const localToStage = characterEndEffectorLayerStageMatrix(
       { ...evaluated, parentSpace: evaluated.parentSpace },
-      context.layer.animationClip.fixedCharacterCenter,
+      context.layer.shotMotion.adaptiveBasis.fixedCharacterCenter,
     );
     const target = input.space === 'stage'
       ? transformPoint(localToStage, characterPoint)
@@ -336,10 +337,10 @@ export class CharacterEndEffectorLockService {
     if (!evaluated || !pose) return undefined;
     const characterAngle = Math.atan2(pose.world.b, pose.world.a) * 180 / Math.PI;
     if (space === 'character') return characterAngle;
-    if (context.layer.animationClip?.version !== 1) return undefined;
+    if (!hasAdaptiveBasis(context.layer.shotMotion)) return undefined;
     const localToStage = characterEndEffectorLayerStageMatrix(
       { ...evaluated, parentSpace: evaluated.parentSpace },
-      context.layer.animationClip.fixedCharacterCenter,
+      context.layer.shotMotion.adaptiveBasis.fixedCharacterCenter,
     );
     return directionAngle(localToStage, characterAngle);
   }
@@ -355,9 +356,9 @@ export class CharacterEndEffectorLockService {
     const evaluated = evaluatedLayerAt(project, context, address.timeMs);
     const residuals = new Map((evaluated?.endEffectorResiduals ?? []).map((entry) => [entry.lockId, entry]));
     const poses = new Map((evaluated?.characterBonePose ?? []).map((pose) => [pose.boneId, pose]));
-    const clip = context.layer.animationClip?.version === 1 ? context.layer.animationClip : undefined;
+    const clip = hasAdaptiveBasis(context.layer.shotMotion) ? context.layer.shotMotion : undefined;
     const localToStage = evaluated && clip
-      ? characterEndEffectorLayerStageMatrix(evaluated, clip.fixedCharacterCenter)
+      ? characterEndEffectorLayerStageMatrix(evaluated, clip.adaptiveBasis.fixedCharacterCenter)
       : undefined;
     return locks.map((lock) => {
       const residual = residuals.get(lock.id);
@@ -386,8 +387,8 @@ export class CharacterEndEffectorLockService {
   solveAtFrame(project: Project, address: CharacterEndEffectorLockFrameAddress): Project {
     const context = requireEditableContext(project, address);
     requireFrame(context, address.timeMs);
-    const clip = context.layer.animationClip;
-    if (clip?.version !== 1) return project;
+    const clip = context.layer.shotMotion;
+    if (!hasAdaptiveBasis(clip)) return project;
     const activeLocks = (context.layer.endEffectorLocks ?? [])
       .filter((lock) => characterEndEffectorLockActiveAt(lock, address.timeMs));
     if (activeLocks.length === 0) return project;
@@ -395,7 +396,7 @@ export class CharacterEndEffectorLockService {
     if (!evaluated) return project;
     const localToStage = characterEndEffectorLayerStageMatrix(
       { ...evaluated, parentSpace: evaluated.parentSpace },
-      clip.fixedCharacterCenter,
+      clip.adaptiveBasis.fixedCharacterCenter,
     );
     const applied = applyCharacterEndEffectorLocksToValues({
       character: context.character,
@@ -433,7 +434,7 @@ export class CharacterEndEffectorLockService {
         ? {
             ...shot,
             layers: shot.layers.map((layer) => layer.id === address.layerId
-              ? { ...layer, animationClip: { ...clip, tracks } }
+              ? { ...layer, shotMotion: { ...clip, tracks } }
               : layer),
           }
         : shot),

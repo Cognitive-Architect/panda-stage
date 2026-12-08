@@ -474,7 +474,7 @@ describe('Adaptive Parts templates resource protection (#1484 P2-05)', () => {
                   ? layer
                   : {
                       ...layer,
-                      animationClip: {
+                      shotMotion: {
                         ...clip,
                         tracks: [
                           {
@@ -593,16 +593,16 @@ describe('Adaptive Parts templates resource protection (#1484 P2-05)', () => {
     const characterLayer = template.snapshot.layers.find(
       (layer) => layer.name === placed.layer.name,
     );
-    if (!characterLayer || characterLayer.animationClip?.version !== 1) {
+    if (!characterLayer || !characterLayer.shotMotion?.adaptiveBasis) {
       throw new Error('Expected the template Character clip.');
     }
     expect(
-      characterLayer.animationClip.targetBases.some(
+      characterLayer.shotMotion.adaptiveBasis!.parts.some(
         (basis) => basis.target.partId === partId,
       ),
     ).toBe(false);
     expect(
-      characterLayer.animationClip.tracks.some(
+      characterLayer.shotMotion.tracks.some(
         (track) => track.target.kind === 'character-part' && track.target.partId === partId,
       ),
     ).toBe(false);

@@ -481,10 +481,10 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       .toEqual(buildStageRenderModel(opened, mid.evaluated, urls).layers);
     expect(mid.evaluated.layers.find(({ id: layerId }) => layerId === two.layer.id)?.layeredCharacterAction).toBeUndefined();
     const clip = createCharacterPartAnimationClip(opened, IDS.shot, two.layer.id);
-    const basis = clip.targetBases.find(({ target: partTarget }) => partTarget.partId === bodyId)!;
+    const basis = clip.adaptiveBasis!.parts.find(({ target: partTarget }) => partTarget.partId === bodyId)!;
     const destinationClip = recalibrateCharacterPartAnimationPivot(clip, basis.target, { ...basis.pivot, x: basis.pivot.x + 6 });
     const withDestinationPivot = ProjectSchema.parse({ ...opened, shots: opened.shots.map(shot => ({ ...shot,
-      layers: shot.layers.map(layer => layer.id === two.layer.id ? { ...layer, animationClip: destinationClip } : layer),
+      layers: shot.layers.map(layer => layer.id === two.layer.id ? { ...layer, shotMotion: destinationClip } : layer),
     })) });
     const withPose = saveCharacterBodyPose(withDestinationPivot, { shotId: IDS.shot, layerId: oneId, timeMs: 750 },
       'Calibrated pose', [bodyId]);
@@ -639,11 +639,11 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       withRest, setup.characterId, removeAdaptivePartFromDefinition(definition, PART_FACE),
     );
     const removedShot = withoutFace.shots[0]!;
-    const beforeClip = restShot.layers.find(({ id }) => id === setup.layerId)!.animationClip;
-    const afterClip = removedShot.layers.find(({ id }) => id === setup.layerId)!.animationClip;
-    expect(beforeClip?.version).toBe(1);
-    expect(afterClip?.version).toBe(1);
-    if (beforeClip?.version !== 1 || afterClip?.version !== 1) throw new Error('Expected Clip v1');
+    const beforeClip = restShot.layers.find(({ id }) => id === setup.layerId)!.shotMotion;
+    const afterClip = removedShot.layers.find(({ id }) => id === setup.layerId)!.shotMotion;
+    expect(beforeClip?.adaptiveBasis).toBeDefined();
+    expect(afterClip?.adaptiveBasis).toBeDefined();
+    if (!beforeClip?.adaptiveBasis || !afterClip?.adaptiveBasis) throw new Error('Expected Clip v1');
     expect(afterClip.tracks).toEqual(beforeClip.tracks.filter((track) =>
       !(track.target.kind === 'character-part' && track.target.partId === PART_FACE)));
     expect(removedShot.timelineEvents).toEqual(restShot.timelineEvents);

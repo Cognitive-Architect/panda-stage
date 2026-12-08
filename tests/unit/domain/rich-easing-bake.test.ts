@@ -23,7 +23,7 @@ import {
   richEasingPresetId,
   type AnimationKey,
   type AnimationProperty,
-  type LayerAnimationClip,
+  type ShotMotion,
   type Project,
   type RichEasingDirection,
   type RichEasingFamily,
@@ -98,23 +98,20 @@ function buildLayerClipProject(options: {
   const templateLayer = shot.layers.find((entry) => entry.id === IDS.layerAsset)!;
   const baseScaleX = options.baseScaleX ?? 1;
   const baseScaleY = options.baseScaleY ?? 1;
-  const clip: LayerAnimationClip = {
-    version: 2,
-    targetBases: [
-      {
-        target: { kind: 'layer', layerId: IDS.animationLayer },
-        animationId: FACE_GRAPHIC_ID,
-        baseTransform: {
-          x: 500,
-          y: 400,
-          scaleX: baseScaleX,
-          scaleY: baseScaleY,
-          rotationDeg: 0,
-        },
-        sourceCanvas: { width: 1000, height: 1000 },
-        pivot: { space: 'target-local', x: 500, y: 500 },
+  const clip: ShotMotion = {
+    graphicBasis: {
+      target: { kind: 'layer', layerId: IDS.animationLayer },
+      animationId: FACE_GRAPHIC_ID,
+      baseTransform: {
+        x: 500,
+        y: 400,
+        scaleX: baseScaleX,
+        scaleY: baseScaleY,
+        rotationDeg: 0,
       },
-    ],
+      sourceCanvas: { width: 1000, height: 1000 },
+      pivot: { space: 'target-local', x: 500, y: 500 },
+    },
     tracks: options.tracks.map((entry) => ({
       target: { kind: 'layer', layerId: IDS.animationLayer },
       property: entry.property,
@@ -133,7 +130,7 @@ function buildLayerClipProject(options: {
     startTimeMs: 0,
     animationFirstFrame: 2,
     animationPlayback: { mode: 'loop' as const, endBehavior: 'hold' as const },
-    animationClip: clip,
+    shotMotion: clip,
   };
   const project = ProjectSchema.parse({
     ...base,
@@ -281,7 +278,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(firstBake.preservedAnchorTimesMs).toEqual([0, 125]);
     const trackAfterFirst = firstBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks[0]!;
+      .shotMotion!.tracks[0]!;
     expect(trackAfterFirst.keys.map((key) => key.timeMs)).toEqual([0, 42, 83, 125, 167, 500]);
     for (const key of trackAfterFirst.keys) {
       expect(isValidFrameTime(key.timeMs)).toBe(true);
@@ -307,7 +304,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(shortBake.preservedAnchorTimesMs).toEqual([125, 167]);
     const trackAfterShort = shortBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks[0]!;
+      .shotMotion!.tracks[0]!;
     expect(trackAfterShort.keys.map((key) => key.timeMs)).toEqual([0, 42, 83, 125, 167, 500]);
     expect(trackAfterShort.keys[3]).toEqual({ timeMs: 125, value: 120, interpolationToNext: 'linear' });
     expect(trackAfterShort.keys[4]).toEqual({ timeMs: 167, value: 160, interpolationToNext: 'ease-in-out' });
@@ -323,7 +320,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(nonZeroBake.insertedKeys).toBe(7); // frames 5, 6, 7, 8, 9, 10, 11
     const trackAfterNonZero = nonZeroBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks[0]!;
+      .shotMotion!.tracks[0]!;
     const expectedNonZeroTimes = [5, 6, 7, 8, 9, 10, 11].map((frame) => frameTimeMs(frame));
     for (const timeMs of expectedNonZeroTimes) {
       const bakedKey = trackAfterNonZero.keys.find((key) => key.timeMs === timeMs)!;
@@ -377,8 +374,8 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
 
     const shot = result.project.shots[0]!;
     const layer = shot.layers.find((entry) => entry.id === layerId)!;
-    const xTrack = layer.animationClip!.tracks.find((t) => t.property === 'transform.offsetX')!;
-    const yTrack = layer.animationClip!.tracks.find((t) => t.property === 'transform.offsetY')!;
+    const xTrack = layer.shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!;
+    const yTrack = layer.shotMotion!.tracks.find((t) => t.property === 'transform.offsetY')!;
 
     // 0ms base key & pre-selection external segment (0->250) completely preserved
     expect(xTrack.keys[0]).toEqual({ timeMs: 0, value: 10, interpolationToNext: 'ease-in', curveToNext: externalCurve });
@@ -404,10 +401,10 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     );
 
     // Other property track untouched
-    expect(yTrack).toEqual(beforeSnapshot.shots[0]!.layers.find((entry) => entry.id === layerId)!.animationClip!.tracks[1]);
+    expect(yTrack).toEqual(beforeSnapshot.shots[0]!.layers.find((entry) => entry.id === layerId)!.shotMotion!.tracks[1]);
     // Target basis, timeline events (opacity + graphic-frame), source assets, and Graphic playback untouched
-    expect(layer.animationClip!.targetBases).toEqual(
-      beforeSnapshot.shots[0]!.layers.find((entry) => entry.id === layerId)!.animationClip!.targetBases,
+    expect(layer.shotMotion!.graphicBasis).toEqual(
+      beforeSnapshot.shots[0]!.layers.find((entry) => entry.id === layerId)!.shotMotion!.graphicBasis,
     );
     expect(shot.timelineEvents).toEqual(beforeSnapshot.shots[0]!.timelineEvents);
     expect(layer.animationFirstFrame).toBe(2);
@@ -440,7 +437,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     // Verify true back overshoot is preserved on rotation (> 90 deg)
     const bakedTrack = baked.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks[0]!;
+      .shotMotion!.tracks[0]!;
     const maxRotation = Math.max(...bakedTrack.keys.map((k) => k.value));
     expect(maxRotation).toBeGreaterThan(90);
 
@@ -495,7 +492,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(scaleBake.clampedScaleSamples).toBeGreaterThan(0);
     const scaleTrack = scaleBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks.find((t) => t.property === 'transform.scaleX')!;
+      .shotMotion!.tracks.find((t) => t.property === 'transform.scaleX')!;
     expect(scaleTrack.keys[0]!.value).toBe(0.06);
     expect(scaleTrack.keys.at(-1)!.value).toBe(2.0);
     for (const key of scaleTrack.keys) {
@@ -506,10 +503,10 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     // Unrelated offsetX track untouched
     const offsetTrackBefore = project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks.find((t) => t.property === 'transform.offsetX')!;
+      .shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!;
     const offsetTrackAfter = scaleBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks.find((t) => t.property === 'transform.offsetX')!;
+      .shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!;
     expect(offsetTrackAfter).toEqual(offsetTrackBefore);
 
     // 2) Position offsetX with back-in DOES preserve negative overshoot (not clamped)
@@ -523,13 +520,13 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(offsetBake.clampedScaleSamples).toBe(0);
     const bakedOffsetTrack = offsetBake.project.shots[0]!.layers
       .find((entry) => entry.id === layerId)!
-      .animationClip!.tracks.find((t) => t.property === 'transform.offsetX')!;
+      .shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!;
     expect(Math.min(...bakedOffsetTrack.keys.map((k) => k.value))).toBeLessThan(0);
 
     // 3) Character-part clip v1: scaleY from 1.0 -> 19.8 with back-out clamps upper overshoot to CHARACTER_PART_MAX_SCALE (20)
     const partFixture = animationCoreFixture();
     const partLayer = partFixture.project.shots[0]!.layers.find((entry) => entry.id === partFixture.layerId)!;
-    const partTarget = partLayer.animationClip!.tracks[0]!.target;
+    const partTarget = partLayer.shotMotion!.tracks[0]!.target;
     const partProject = ProjectSchema.parse({
       ...partFixture.project,
       shots: partFixture.project.shots.map((shot, idx) =>
@@ -540,10 +537,10 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
                 layer.id === partFixture.layerId
                   ? {
                       ...layer,
-                      animationClip: {
-                        ...layer.animationClip!,
+                      shotMotion: {
+                        ...layer.shotMotion!,
                         tracks: [
-                          ...layer.animationClip!.tracks,
+                          ...layer.shotMotion!.tracks,
                           {
                             target: partTarget,
                             property: 'transform.scaleY' as const,
@@ -572,7 +569,7 @@ describe('bakeRichEasingToPropertySegments (AN-PROD-C01)', () => {
     expect(partScaleBake.clampedScaleSamples).toBeGreaterThan(0);
     const partScaleTrack = partScaleBake.project.shots[0]!.layers
       .find((entry) => entry.id === partFixture.layerId)!
-      .animationClip!.tracks.find((t) => t.property === 'transform.scaleY')!;
+      .shotMotion!.tracks.find((t) => t.property === 'transform.scaleY')!;
     expect(partScaleTrack.keys[0]!.value).toBe(1.0);
     expect(partScaleTrack.keys.at(-1)!.value).toBe(19.8);
     for (const key of partScaleTrack.keys) {
@@ -741,7 +738,7 @@ it('fills only vacant frames without changing the trajectory, and requires expli
   });
   const address = { shotId, target: { kind: 'layer' as const, layerId }, property: 'transform.offsetX' as const };
   const tracks = (state: Project) => state.shots.find(({ id }) => id === shotId)!.layers
-    .find(({ id }) => id === layerId)!.animationClip!.tracks;
+    .find(({ id }) => id === layerId)!.shotMotion!.tracks;
   const filled = editAnimationPropertyRange(project, address, { kind: 'insert', startMs: 0, endMs: 1000, count: 4 });
   const [x, y] = tracks(filled);
   expect(y!.keys).toEqual(yKeys);

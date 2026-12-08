@@ -260,7 +260,7 @@ export class CharacterVectorSkinService {
     const character = adaptiveCharacter(project, layer.source.characterId);
     const skins = character.vectorSkins ?? [];
     if (skins.length === 0) return [];
-    const requiresAnimationClip = layer.animationClip?.version !== 1;
+    const requiresAnimationClip = !layer.shotMotion?.adaptiveBasis;
     const evaluated = evaluateShotAtTime(shot, input.timeMs, project)
       .layers.find((candidate) => candidate.id === layer.id);
     let statusByPartId = new Map<string, LayerVisualPartVectorSkinStatus>();

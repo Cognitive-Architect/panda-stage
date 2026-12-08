@@ -175,7 +175,7 @@ describe('Character Node face motion domain & service (#1158)', () => {
     expect(Object.keys(basis)).toEqual(['target', 'baseTransform', 'pivot']);
 
     const clip = createCharacterNodeFaceAnimationClip(project, shotId, layerId);
-    expect(clip.version).toBe(3);
+    expect(clip.nodeBases).toBeDefined();
     expect(resolveCharacterNodeBasis(clip, { kind: 'character-node', layerId, nodeId: 'face' })).toEqual(basis);
 
     // Reading or applying a no-op change with Auto-Key ON must NOT materialize Clip v3.
@@ -185,7 +185,7 @@ describe('Character Node face motion domain & service (#1158)', () => {
       { 'transform.offsetX': 12 },
     );
     expect(unchanged).toBe(project);
-    expect(unchanged.shots[0]!.layers.find((l) => l.id === layerId)!.animationClip).toBeUndefined();
+    expect(unchanged.shots[0]!.layers.find((l) => l.id === layerId)!.shotMotion).toBeUndefined();
   });
 
   it('writes static FacePlacement in Auto-Key OFF without creating Clip v3 or Shot changes', () => {
@@ -199,7 +199,7 @@ describe('Character Node face motion domain & service (#1158)', () => {
     });
     const layer = updated.shots[0]!.layers.find((l) => l.id === layerId)!;
     const character = updated.characters[0]!;
-    expect(layer.animationClip).toBeUndefined();
+    expect(layer.shotMotion).toBeUndefined();
     expect(updated.shots).toEqual(project.shots);
     expect(character.mode === 'composite' && character.facePlacement).toEqual({
       offsetX: 28,
@@ -235,9 +235,9 @@ describe('Character Node face motion domain & service (#1158)', () => {
       },
     );
     const layer = step1.shots[0]!.layers.find((l) => l.id === layerId)!;
-    const clip = layer.animationClip!;
-    expect(clip.version).toBe(3);
-    if (clip.version !== 3) throw new Error('expected v3');
+    const clip = layer.shotMotion!;
+    expect(clip.nodeBases).toBeDefined();
+    if (!clip.nodeBases) throw new Error('expected v3');
     const tracks = targetTracks(clip.tracks, { kind: 'character-node', layerId, nodeId: 'face' });
     expect(tracks.map((t) => t.property).sort()).toEqual([
       'transform.offsetX',

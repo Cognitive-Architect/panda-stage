@@ -1,5 +1,5 @@
 import { evaluateAnimationTrackAtTime } from './evaluate-animation-core';
-import type { AnimationKey, AnimationProperty, LayerAnimationClip } from './models/animationCore';
+import type { AnimationKey, AnimationProperty, ShotMotion } from './models/animationCore';
 import { frameTimeMs, TIMELINE_FPS } from './timeline/frame-grid';
 
 export interface AudioMotionLevel {
@@ -49,10 +49,10 @@ function boundaryKey(keys: readonly AnimationKey[], timeMs: number, value: numbe
   return { timeMs, value, interpolationToNext: 'step' };
 }
 
-export function buildAudioMotionTracks(clip: LayerAnimationClip, layerId: string, draft: AudioMotionDraft): LayerAnimationClip['tracks'] {
+export function buildAudioMotionTracks(clip: ShotMotion, layerId: string, draft: AudioMotionDraft): ShotMotion['tracks'] {
   const affected: readonly AnimationProperty[] = draft.property === 'vertical'
     ? ['transform.offsetY'] : ['transform.scaleX', 'transform.scaleY'];
-  const tracks = new Map(clip.tracks.map((track) => [track.property, track]));
+  const tracks = new Map(clip.tracks.filter(({ target }) => target.kind === 'layer' && target.layerId === layerId).map((track) => [track.property, track]));
   for (const property of affected) {
     const track = tracks.get(property);
     const keys = track?.keys ?? [];
@@ -78,5 +78,5 @@ export function buildAudioMotionTracks(clip: LayerAnimationClip, layerId: string
       ...keys.filter(({ timeMs }) => timeMs > draft.endMs),
     ] });
   }
-  return [...tracks.values()];
+  return [...clip.tracks.filter(({ target }) => target.kind !== 'layer'), ...tracks.values()];
 }

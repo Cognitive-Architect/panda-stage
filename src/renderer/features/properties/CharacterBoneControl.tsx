@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import {
   CHARACTER_PART_MAX_SCALE,
@@ -111,7 +112,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
   // Bone pose tracks live in the Character Clip v1. A Layer animated by another
   // Clip version degrades locally with an explicit reason instead of failing on commit.
   const canvasBonePosingSupported =
-    !layer.animationClip || layer.animationClip.version === 1;
+    !layer.shotMotion?.nodeBases;
   const selectBone = (boneId: string): void => {
     try {
       selectionStore.selectBone(boneId);
@@ -134,7 +135,7 @@ function CharacterBoneForm({ snapshot, shot, layer, character }: CharacterBoneCo
   const boundPart = selected?.partId
     ? character.parts.find((part) => part.partId === selected.partId)
     : undefined;
-  const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+  const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
   const boundPartHasKeys = Boolean(selected?.partId && clip?.tracks.some((track) =>
     track.target.kind === 'character-part' && track.target.partId === selected.partId));
 

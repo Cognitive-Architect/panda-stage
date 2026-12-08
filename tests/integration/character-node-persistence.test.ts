@@ -18,7 +18,7 @@ import {
   ShotService,
   targetTracks,
   upsertMouthCueEventAtTime,
-  type CharacterNodeAnimationClip,
+  type ShotMotion,
   type CharacterNodeId,
 } from '../../src/domain';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
@@ -33,7 +33,7 @@ const v22File = new URL('../fixtures/project-v22-mixed-character-motion.json', i
 const v22Input = JSON.parse(await readFile(v22File, 'utf8'));
 
 function mixedProject() {
-  const project = migrateProject({ ...v22Input, schemaVersion: PROJECT_SCHEMA_VERSION });
+  const project = migrateProject({ ...v22Input, schemaVersion: 48 });
   const composite = project.characters.find((character) => character.mode === 'composite')!;
   const layer = project.shots[0]!.layers.find((entry) =>
     entry.source.kind === 'character' && entry.source.characterId === composite.id,
@@ -46,9 +46,8 @@ function nodeProject(nodeId: CharacterNodeId = 'face') {
   const shot = project.shots[0]!;
   const layer = shot.layers.find((entry) => entry.id === layerId)!;
   const target = { kind: 'character-node' as const, layerId, nodeId };
-  const clip: CharacterNodeAnimationClip = {
-    version: 3,
-    targetBases: [{
+  const clip: ShotMotion = {
+    nodeBases: [{
       target,
       baseTransform: { x: 12, y: -8, scaleX: 1.2, scaleY: 1.2, rotationDeg: 15 },
       pivot: { space: 'target-local', x: 40, y: 35 },
@@ -61,7 +60,7 @@ function nodeProject(nodeId: CharacterNodeId = 'face') {
       ],
     }],
   };
-  layer.animationClip = clip;
+  layer.shotMotion = clip;
   return { project, shot, layer, clip, target, compositeId };
 }
 
@@ -73,7 +72,7 @@ describe('Character Node Project persistence (#1155)', () => {
       await mkdir(root);
       const { project, shot, layer, clip, target } = nodeProject();
       const before = structuredClone(project);
-      delete before.shots[0]!.layers.find((entry) => entry.id === layer.id)!.animationClip;
+      delete before.shots[0]!.layers.find((entry) => entry.id === layer.id)!.shotMotion;
       const file = path.join(root, 'project.json');
       await writeFile(file, JSON.stringify(before));
       const service = new ProjectService();
@@ -84,7 +83,7 @@ describe('Character Node Project persistence (#1155)', () => {
       expect(reopened).toMatchObject({ sourceVersion: PROJECT_SCHEMA_VERSION, migrated: false });
       expect(reopened.project).toStrictEqual(project);
       expect(ProjectOperationResponseSchema.parse({ ok: true, value: reopened })).toEqual({ ok: true, value: reopened });
-      const reopenedClip = reopened.project.shots[0]!.layers.find((entry) => entry.id === layer.id)!.animationClip!;
+      const reopenedClip = reopened.project.shots[0]!.layers.find((entry) => entry.id === layer.id)!.shotMotion!;
       expect(reopenedClip).toEqual(clip);
       expect(animationTargetIdentity(reopenedClip.tracks[0]!.target)).toBe(animationTargetIdentity(target));
 
@@ -131,7 +130,7 @@ describe('Character Node Project persistence (#1155)', () => {
   it('accepts reserved IDs and valid part UUIDs even when the Character lacks the node', () => {
     const { project, clip, target } = nodeProject('head');
     const part = { ...target, nodeId: 'part:71000000-0000-4000-8000-000000000002' as const };
-    clip.targetBases.push({ ...clip.targetBases[0]!, target: part });
+    clip.nodeBases!.push({ ...clip.nodeBases![0]!, target: part });
     clip.tracks.push({ ...clip.tracks[0]!, target: part });
     expect(ProjectSchema.parse(project)).toEqual(project);
     expect(targetTracks(clip.tracks, target)).toEqual([clip.tracks[0]]);
@@ -148,7 +147,7 @@ describe('Character Node Project persistence (#1155)', () => {
   it.each(['Face', 'part:1', 'part:custom', 'part:', IDS.assetChar, IDS.layerChar + ':face',
     'part:71000000-0000-0000-0000-000000000002'])('rejects malformed node ID %s in a project', (nodeId) => {
     const { project, clip } = nodeProject();
-    Object.assign(clip.targetBases[0]!.target, { nodeId });
+    Object.assign(clip.nodeBases![0]!.target, { nodeId });
     expect(() => ProjectSchema.parse(project)).toThrow();
   });
 
@@ -156,30 +155,30 @@ describe('Character Node Project persistence (#1155)', () => {
     const { project, shot, layer, clip, target } = nodeProject();
     const graphic = shot.layers.find((entry) => entry.source.kind === 'animation')!;
     const graphicTarget = { ...target, layerId: graphic.id };
-    graphic.animationClip = {
+    graphic.shotMotion = {
       ...clip,
-      targetBases: [{ ...clip.targetBases[0]!, target: graphicTarget }],
+      nodeBases: [{ ...clip.nodeBases![0]!, target: graphicTarget }],
       tracks: [{ ...clip.tracks[0]!, target: graphicTarget }],
     };
     expect(() => ProjectSchema.parse(project)).toThrow('Only Character layers');
-    delete graphic.animationClip;
-    clip.targetBases[0]!.target = { ...target, layerId: IDS.layerChar };
+    delete graphic.shotMotion;
+    clip.nodeBases![0]!.target = { ...target, layerId: IDS.layerChar };
     expect(() => ProjectSchema.parse(project)).toThrow('Animation target must belong to its owning Layer.');
-    clip.targetBases[0]!.target = target;
+    clip.nodeBases![0]!.target = target;
     clip.tracks[0]!.target = { ...target, layerId: IDS.layerChar };
     expect(() => ProjectSchema.parse(project)).toThrow('Animation target must belong to its owning Layer.');
-    expect(layer.animationClip).toBe(clip);
+    expect(layer.shotMotion).toBe(clip);
   });
 
   it('enforces matching and unique bases, unique properties, protected keys and Shot bounds', () => {
     const { project, shot, clip } = nodeProject();
-    const basis = clip.targetBases[0]!;
+    const basis = clip.nodeBases![0]!;
     const track = clip.tracks[0]!;
-    clip.targetBases = [];
+    clip.nodeBases = [];
     expect(() => ProjectSchema.parse(project)).toThrow('Animation track requires a matching target basis.');
-    clip.targetBases = [basis, basis];
+    clip.nodeBases = [basis, basis];
     expect(() => ProjectSchema.parse(project)).toThrow('Duplicate target basis.');
-    clip.targetBases = [basis];
+    clip.nodeBases = [basis];
     clip.tracks.push(track);
     expect(() => ProjectSchema.parse(project)).toThrow('Duplicate target + property track.');
     clip.tracks.pop();
@@ -202,7 +201,7 @@ describe('Character Node Project persistence (#1155)', () => {
   it.each(['assetId', 'animationId', 'expressionId', 'visualSource', 'png', 'graphic'])(
     'rejects extra v3 basis field %s', (key) => {
       const { project, clip } = nodeProject();
-      Object.assign(clip.targetBases[0]!, { [key]: 'visual' });
+      Object.assign(clip.nodeBases![0]!, { [key]: 'visual' });
       expect(() => ProjectSchema.parse(project)).toThrow('Unrecognized key');
     },
   );
@@ -216,7 +215,7 @@ describe('Character Node Project persistence (#1155)', () => {
     const next = new CharacterService().setExpressionVisualSource(project, compositeId, replacementExpression, faceSource(1));
     const nextLayer = next.shots[0]!.layers.find((entry) => entry.id === layer.id)!;
     expect(nextLayer.source).toMatchObject({ expressionId: replacementExpression });
-    expect(nextLayer.animationClip).toStrictEqual(clip);
+    expect(nextLayer.shotMotion).toStrictEqual(clip);
     expect(next.characters.find((entry) => entry.id === compositeId)).toMatchObject({
       expressions: expect.arrayContaining([expect.objectContaining({
         id: replacementExpression, visualSource: faceSource(1),
@@ -227,10 +226,10 @@ describe('Character Node Project persistence (#1155)', () => {
   it('remaps the copied Layer owner and preserves the semantic node in both collections', () => {
     const { project, shot, clip } = nodeProject();
     const duplicated = new ShotService().duplicate(project, shot.id).shots[1]!;
-    const layer = duplicated.layers.find((entry) => entry.animationClip?.version === 3)!;
-    const copiedClip = layer.animationClip!;
+    const layer = duplicated.layers.find((entry) => entry.shotMotion?.nodeBases)!;
+    const copiedClip = layer.shotMotion!;
     expect(layer.id).not.toBe(clip.tracks[0]!.target.layerId);
-    expect(copiedClip.targetBases[0]!.target).toEqual({ ...clip.targetBases[0]!.target, layerId: layer.id });
+    expect(copiedClip.nodeBases![0]!.target).toEqual({ ...clip.nodeBases![0]!.target, layerId: layer.id });
     expect(copiedClip.tracks[0]!.target).toEqual({ ...clip.tracks[0]!.target, layerId: layer.id });
   });
 
@@ -249,7 +248,7 @@ describe('Character Node Project persistence (#1155)', () => {
         { shotId, layerId, nodeId: 'face', timeMs: 0, autoKey: false },
         { 'transform.offsetX': 18, 'transform.offsetY': -12, 'transform.rotationDeg': 10, 'transform.scaleX': 1.25, 'transform.scaleY': 1.25 },
       );
-      expect(authored.shots[0]!.layers.find((l) => l.id === layerId)!.animationClip).toBeUndefined();
+      expect(authored.shots[0]!.layers.find((l) => l.id === layerId)!.shotMotion).toBeUndefined();
 
       // 2. Auto-Key ON writes Clip v3 keys at 500ms + Expression switch at 400ms + easing at 0ms.
       const compositeChar = authored.characters.find((c) => c.id === compositeId)!;

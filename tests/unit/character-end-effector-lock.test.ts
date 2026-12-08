@@ -66,14 +66,14 @@ function legFixture(): LegFixture {
     base.layerId,
   );
   const layer = project.shots.find(({ id }) => id === base.shotId)!.layers.find(({ id }) => id === base.layerId)!;
-  if (layer.animationClip?.version !== 1) throw new Error('Expected Clip v1');
+  if (!layer.shotMotion?.adaptiveBasis) throw new Error('Expected Clip v1');
   return {
     project,
     shotId: base.shotId,
     layerId: base.layerId,
     characterId: base.characterId,
     partIds: base.partIds,
-    clipCenter: layer.animationClip.fixedCharacterCenter,
+    clipCenter: layer.shotMotion.adaptiveBasis!.fixedCharacterCenter,
   };
 }
 
@@ -261,8 +261,8 @@ describe('character end-effector lock schema', () => {
     const deleted = new CharacterBoneService().deleteBone(saved, fixture.characterId, SHIN);
     expect(deleted.shots[0]!.layers[index]!.endEffectorLocks).toEqual(expectedLocks);
     expect(deleted.shotTemplates![0]!.snapshot.layers[index]!.endEffectorLocks).toEqual(expectedLocks);
-    expect(deleted.shotTemplates![0]!.snapshot.layers[index]!.animationClip)
-      .toEqual(beforeTemplate.snapshot.layers[index]!.animationClip);
+    expect(deleted.shotTemplates![0]!.snapshot.layers[index]!.shotMotion)
+      .toEqual(beforeTemplate.snapshot.layers[index]!.shotMotion);
     expect(deleted.shotTemplates![0]!.snapshot.layers.filter((_, i) => i !== index))
       .toEqual(beforeTemplate.snapshot.layers.filter((_, i) => i !== index));
 
@@ -402,11 +402,11 @@ describe('character end-effector lock evaluation', () => {
     }, { boneId: FOOT, space: 'character' });
     const shot = project.shots[0]!;
     const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
-    expect(layer.animationClip).toEqual(fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.animationClip);
-    expect(layer.animationClip!.tracks.some(track => track.target.kind === 'character-bone')).toBe(false);
+    expect(layer.shotMotion).toEqual(fixture.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.shotMotion);
+    expect(layer.shotMotion!.tracks.some(track => track.target.kind === 'character-bone')).toBe(false);
     for (const timeMs of [0, 500, 2500]) {
       const evaluated = evaluateShotAtTime(shot, timeMs, project).layers.find(({ id }) => id === layer.id)!;
-      expect(evaluated.animationValues!.length).toBeGreaterThan(layer.animationClip!.tracks.length);
+      expect(evaluated.animationValues!.length).toBeGreaterThan(layer.shotMotion!.tracks.length);
       expect(resolveLayerVisualParts(project, shot, evaluated).parts).toHaveLength(fixture.partIds.length);
       const values = evaluated.animationValues!;
       for (const invalid of [
@@ -426,8 +426,8 @@ describe('character end-effector lock evaluation', () => {
     const evaluated = evaluateShotAtTime(shot, 500, fixture.project)
       .layers.find(({ id }) => id === fixture.layerId)!;
     expect(evaluated.endEffectorResiduals).toBeUndefined();
-    const clip = shot.layers.find(({ id }) => id === fixture.layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = shot.layers.find(({ id }) => id === fixture.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     expect(evaluated.characterBonePose).toEqual(evaluatedCharacterBonePoseList(evaluateCharacterBonePose({
       character: adaptiveCharacterOf(fixture.project, fixture.characterId),
       values: evaluateAnimationClipAtTime(clip, 500),
@@ -557,7 +557,7 @@ describe('character end-effector lock evaluation', () => {
     const firstShot = next.shots.find(({ id }) => id === fixture.shotId)!;
     const firstLayer = firstShot.layers.find(({ id }) => id === fixture.layerId)!;
     const secondLayer = firstShot.layers.find(({ id }) => id === second.layer.id)!;
-    expect(firstLayer.animationClip).not.toEqual(secondLayer.animationClip);
+    expect(firstLayer.shotMotion).not.toEqual(secondLayer.shotMotion);
   });
 
   it('solves the highest-priority leaf first and reports a shared-ancestor residual for the other endpoint', () => {
@@ -583,11 +583,11 @@ describe('character end-effector lock evaluation', () => {
       base.layerId,
     );
     const character = adaptiveCharacterOf(project, base.characterId);
-    const clip = project.shots[0]!.layers.find(({ id }) => id === base.layerId)!.animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = project.shots[0]!.layers.find(({ id }) => id === base.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const evaluated = evaluateShotAtTime(project.shots[0]!, 0, project)
       .layers.find(({ id }) => id === base.layerId)!;
-    const localToStage = characterEndEffectorLayerStageMatrix(evaluated, clip.fixedCharacterCenter);
+    const localToStage = characterEndEffectorLayerStageMatrix(evaluated, clip.adaptiveBasis!.fixedCharacterCenter);
     const poseOf = (boneId: string) => evaluated.characterBonePose!.find(({ boneId: id }) => id === boneId)!;
     const rightTarget = applyPoint(localToStage, { x: poseOf(RIGHT_HAND).world.tx, y: poseOf(RIGHT_HAND).world.ty });
     // Pull the left hand up, which rotates the shared spine/chest ancestors.
@@ -637,8 +637,8 @@ describe('character end-effector lock evaluation', () => {
     store.updateProject(next, '骨盆下蹲（末端锁定）');
     expect(store.history.getSnapshot().undoCount).toBe(undoBefore + 1);
     const layer = next.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!;
-    if (layer.animationClip?.version !== 1) throw new Error('Expected Clip v1');
-    const storedClip = layer.animationClip;
+    if (!layer.shotMotion?.adaptiveBasis) throw new Error('Expected Clip v1');
+    const storedClip = layer.shotMotion;
     // One gesture wrote the pelvis offset key and real pose keys for the solved leg Bones.
     const hasKey = (boneId: string, property: string) =>
       storedClip.tracks.some((track) =>
@@ -657,7 +657,7 @@ describe('character end-effector lock evaluation', () => {
     expect(evaluateShotAtTime(reopened.shots[0]!, 500, reopened))
       .toEqual(evaluateShotAtTime(next.shots[0]!, 500, next));
     store.undo();
-    expect(store.getSnapshot()!.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.animationClip)
-      .toEqual(locked.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.animationClip);
+    expect(store.getSnapshot()!.project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.shotMotion)
+      .toEqual(locked.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.shotMotion);
   });
 });

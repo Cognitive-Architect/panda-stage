@@ -114,9 +114,9 @@ async function inspectorButton(label) {
     await inspectorEdit('旋转 °','90');
     const after=await page('motionAcceptance.inspect()');
     assert.equal(after.history.undoCount,before.history.undoCount+1,'Inspector Enter is exactly one command');
-    const layer=after.project.shots[0].layers.find(l=>l.animationClip);
-    assert.deepEqual(layer.animationClip.tracks.map(t=>t.property),['transform.rotationDeg']);
-    assert.equal(layer.animationClip.tracks[0].keys.at(-1).value,90);
+    const layer=after.project.shots[0].layers.find(l=>l.shotMotion);
+    assert.deepEqual(layer.shotMotion.tracks.map(t=>t.property),['transform.rotationDeg']);
+    assert.equal(layer.shotMotion.tracks[0].keys.at(-1).value,90);
     await page('motionAcceptance.undo()');assert.deepEqual((await page('motionAcceptance.inspect()')).project,before.project);
     await page('motionAcceptance.redo()');assert.deepEqual((await page('motionAcceptance.inspect()')).project,after.project);
     await inspectorEdit('位置 X','12',false);
@@ -139,7 +139,7 @@ async function inspectorButton(label) {
     await page('motionAcceptance.undo()');assert.deepEqual((await page('motionAcceptance.inspect()')).project,rotateStep.project);
     await inspectorEdit('缩放 %','125');
     const scaled=await page('motionAcceptance.inspect()');
-    const scales=scaled.project.shots[0].layers.find(l=>l.animationClip).animationClip.tracks.filter(t=>t.property.startsWith('transform.scale'));
+    const scales=scaled.project.shots[0].layers.find(l=>l.shotMotion).shotMotion.tracks.filter(t=>t.property.startsWith('transform.scale'));
     assert.deepEqual(scales.map(t=>t.keys.at(-1).value),[1.25,1.25]);
     await page(`document.querySelector('.character-motion-controls button').click()`);
     await inspectorEdit('位置 X','40');
@@ -174,8 +174,8 @@ async function inspectorButton(label) {
     results.push({ kind, undoCount: after.history.undoCount });
   }
   const current = await page('motionAcceptance.inspect()');
-  const layer = current.project.shots[0].layers.find(layer => layer.id === current.selectedPartId || layer.animationClip);
-  assert.deepEqual(new Set(layer.animationClip.tracks.map(track => track.property)), new Set(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY']));
+  const layer = current.project.shots[0].layers.find(layer => layer.id === current.selectedPartId || layer.shotMotion);
+  assert.deepEqual(new Set(layer.shotMotion.tracks.map(track => track.property)), new Set(['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY']));
   assert.equal(await page(`document.querySelector('.character-motion-keys button[aria-current="true"]').textContent`), '◆');
   await fs.writeFile(path.join(evidenceRoot, 'after.png'), (await window.webContents.capturePage()).toPNG());
   await page('motionAcceptance.singleImage()');
@@ -185,8 +185,8 @@ async function inspectorButton(label) {
   await drag('move', 25, 15);
   const image = await page('motionAcceptance.inspect()');
   assert.equal(image.history.undoCount, 1, 'single Image Part uses the same gesture path');
-  const imageLayer = image.project.shots[0].layers.find(layer => layer.animationClip);
-  assert.deepEqual(imageLayer.animationClip.tracks.map(track => track.property), ['transform.offsetX', 'transform.offsetY']);
+  const imageLayer = image.project.shots[0].layers.find(layer => layer.shotMotion);
+  assert.deepEqual(imageLayer.shotMotion.tracks.map(track => track.property), ['transform.offsetX', 'transform.offsetY']);
   for(const [kind,dx,dy] of [['rotate',35,10],['scale',25,0]]) {
     const before=await page('motionAcceptance.inspect()');
     await drag(kind,dx,dy);

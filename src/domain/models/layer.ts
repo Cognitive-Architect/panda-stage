@@ -3,7 +3,7 @@ import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
 import { FlaInstanceColorSchema } from '../../shared/fla-instance-color';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
-import { AnimationClipSchema, LayerAnimationTrackSchema, type AnimationClip } from './animationCore';
+import { ShotMotionSchema, type ShotMotion } from './animationCore';
 import { LAYER_ANCHOR } from '../constants';
 import { LAYER_DEPTH_MAX, LAYER_DEPTH_MIN } from '../constants';
 import { AnimationKeySchema } from './animationKeys';
@@ -158,69 +158,40 @@ function validateAnimationLayerFields(
   }
 }
 
-function validateClipOwnership(
-  layer: {
-    id: string;
-    source: { kind: string; animationId?: string };
-    animationClip?: AnimationClip;
-  },
+function validateShotMotionOwnership(
+  layer: { id: string; source: { kind: string; animationId?: string }; shotMotion?: ShotMotion },
   context: z.RefinementCtx,
 ): void {
-  const clip = layer.animationClip;
-  if (!clip) return;
-  if (clip.version === 1 || clip.version === 3) {
-    if (layer.source.kind !== 'character') {
-      context.addIssue({ code: 'custom', path: ['animationClip'], message: 'Only Character layers may contain a Character animation clip.' });
-    }
-  } else {
-    if (layer.source.kind !== 'animation') {
-      context.addIssue({ code: 'custom', path: ['animationClip'], message: 'Layer animation clips require an animation Layer.' });
-    }
-    if (clip.targetBases.length !== 1) {
-      context.addIssue({ code: 'custom', path: ['animationClip', 'targetBases'], message: 'Layer animation clip requires exactly one Layer target basis.' });
-    }
-    if (layer.source.kind === 'animation') {
-      const animationId = layer.source.animationId;
-      clip.targetBases.forEach((basis, index) => {
-        if (basis.animationId !== animationId) {
-          context.addIssue({ code: 'custom', path: ['animationClip', 'targetBases', index, 'animationId'], message: 'Layer animation basis must match its owning Layer animation Definition.' });
-        }
-      });
-    }
-  }
-  for (const collection of ['targetBases', 'tracks'] as const) {
-    clip[collection].forEach((entry, index) => {
-      if (entry.target.layerId !== layer.id) {
-        context.addIssue({ code: 'custom', path: ['animationClip', collection, index, 'target', 'layerId'], message: 'Animation target must belong to its owning Layer.' });
-      }
+  const motion = layer.shotMotion;
+  if (!motion) return;
+  if (motion.graphicBasis && (layer.source.kind !== 'animation' ||
+      motion.graphicBasis.animationId !== layer.source.animationId)) {
+    context.addIssue({
+      code: 'custom', path: ['shotMotion', 'graphicBasis'],
+      message: 'Graphic motion basis must match its owning Layer animation Definition.',
     });
   }
+  if ((motion.adaptiveBasis || motion.nodeBases) && layer.source.kind !== 'character') {
+    context.addIssue({ code: 'custom', path: ['shotMotion'], message: 'Only Character layers may contain frozen Character motion.' });
+  }
+  const checkOwner = (entry: { target: { layerId: string } }, path: (string | number)[]) => {
+    if (entry.target.layerId !== layer.id) {
+      context.addIssue({
+        code: 'custom', path: ['shotMotion', ...path, 'target', 'layerId'],
+        message: 'Animation target must belong to its owning Layer.',
+      });
+    }
+  };
+  if (motion.graphicBasis) checkOwner(motion.graphicBasis, ['graphicBasis']);
+  motion.adaptiveBasis?.parts.forEach((basis, index) => checkOwner(basis, ['adaptiveBasis', 'parts', index]));
+  motion.nodeBases?.forEach((basis, index) => checkOwner(basis, ['nodeBases', index]));
+  motion.tracks.forEach((track, index) => checkOwner(track, ['tracks', index]));
 }
 
 export const LayerSpaceMatrixSchema = z.object({
   a: FiniteNumberSchema, b: FiniteNumberSchema, c: FiniteNumberSchema,
   d: FiniteNumberSchema, tx: FiniteNumberSchema, ty: FiniteNumberSchema,
 }).strict();
-
-function validateLayerRootTracks(
-  layer: {
-    id: string;
-    layerMotionTracks?: readonly z.output<typeof LayerAnimationTrackSchema>[];
-    animationClip?: AnimationClip;
-  },
-  context: z.RefinementCtx,
-) {
-  const properties = new Set<string>();
-  layer.layerMotionTracks?.forEach((track, index) => {
-    if (track.target.layerId !== layer.id || properties.has(track.property) || layer.animationClip?.version === 2) {
-      context.addIssue({
-        code: 'custom', path: ['layerMotionTracks', index],
-        message: 'Root motion requires a unique track on its owning layer and cannot duplicate a Layer Clip.',
-      });
-    }
-    properties.add(track.property);
-  });
-}
 
 const LayerAttachmentPathSchema = z.array(z.string().min(1)).min(1).max(128);
 
@@ -357,12 +328,11 @@ export const LayerSchema = z
     flaGraphicInstanceShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
-    animationClip: AnimationClipSchema.optional(),
+    shotMotion: ShotMotionSchema.optional(),
     parentLayerId: IdSchema.optional(),
     /** Maps authored local animation into the current parent's space (or world when detached). */
     parentSpaceOffset: LayerSpaceMatrixSchema.optional(),
     /** Local root motion for layers without a Graphic Layer Clip. */
-    layerMotionTracks: z.array(LayerAnimationTrackSchema).optional(),
     /** Absent values inherit the parent's effective depth and camera space. */
     depth: LayerDepthSchema.optional(),
     depthKeys: z.array(AnimationKeySchema.extend({ value: LayerDepthSchema })).nonempty().max(4096).optional(),
@@ -389,7 +359,7 @@ export const LayerSchema = z
   })
   .superRefine((layer, context) => {
     validateAnimationLayerFields(layer, context);
-    validateClipOwnership(layer, context);
+    validateShotMotionOwnership(layer, context);
     if (layer.animationSourceRange && layer.source.kind !== 'animation') {
       context.addIssue({
         code: 'custom',
@@ -411,8 +381,7 @@ export const LayerSchema = z
         message: '图层不能遮罩自身。',
       });
     }
-  })
-  .superRefine(validateLayerRootTracks);
+  });
 
 export type LayerSource = z.infer<typeof LayerSourceSchema>;
 export type AnimationPlayback = z.infer<typeof AnimationPlaybackSchema>;

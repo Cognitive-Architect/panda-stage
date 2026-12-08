@@ -98,7 +98,7 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
               ...shot,
               layers: shot.layers.map((layer) =>
                 layer.id === placed.layer.id
-                  ? { ...layer, animationClip: layerClip }
+                  ? { ...layer, shotMotion: layerClip }
                   : layer,
               ),
             },
@@ -217,19 +217,16 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
     expect(animationSource.animationId).toBe(
       candidate.animationIdMap.get(FACE_GRAPHIC_ID),
     );
-    expect(animationLayer.animationClip?.version).toBe(2);
-    const layerClipBasis = animationLayer.animationClip as Extract<
-      NonNullable<typeof animationLayer.animationClip>,
-      { version: 2 }
-    >;
-    expect(layerClipBasis.targetBases[0]!.animationId).toBe(
+    expect(animationLayer.shotMotion?.graphicBasis).toBeDefined();
+    const layerClipBasis = animationLayer.shotMotion!;
+    expect(layerClipBasis.graphicBasis!.animationId).toBe(
       animationSource.animationId,
     );
 
     const characterLayer = shot.layers.find(
       (layer) =>
         layer.source.kind === 'character' &&
-        layer.animationClip?.version === 1,
+        layer.shotMotion?.adaptiveBasis,
     )!;
     const characterSource = characterLayer.source;
     if (characterSource.kind !== 'character') {
@@ -244,11 +241,8 @@ describe('cross-project template Animation Core mapping (#1484 P2-01)', () => {
         ? importedCharacter.parts.map((part) => part.partId)
         : [],
     );
-    const characterClip = characterLayer.animationClip as Extract<
-      NonNullable<typeof characterLayer.animationClip>,
-      { version: 1 }
-    >;
-    for (const basis of characterClip.targetBases) {
+    const characterClip = characterLayer.shotMotion!;
+    for (const basis of characterClip.adaptiveBasis!.parts) {
       expect(partIds.has(basis.target.partId)).toBe(true);
     }
     for (const track of characterClip.tracks) {

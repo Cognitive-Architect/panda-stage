@@ -92,7 +92,7 @@ function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
         ...(evaluatedLayer?.characterBonePose
           ? { characterBonePose: evaluatedLayer.characterBonePose }
           : {}),
-        ...(layer.animationClip ? {
+        ...(layer.shotMotion ? {
           animationValues: evaluatedLayer?.animationValues,
           animationTimeMs: 0,
           ...(evaluatedLayer?.faceTransform
@@ -110,24 +110,24 @@ function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
         mouthOverrideAssetId: null,
         anchor: layer.anchor,
         x:
-          layer.animationClip?.version === 2 && animationAtZero
+          layer.shotMotion?.graphicBasis && animationAtZero
             ? animationAtZero.x
             : layer.x,
         y:
-          layer.animationClip?.version === 2 && animationAtZero
+          layer.shotMotion?.graphicBasis && animationAtZero
             ? animationAtZero.y
             : layer.y,
         scaleX:
-          layer.animationClip?.version === 2 && animationAtZero
+          layer.shotMotion?.graphicBasis && animationAtZero
             ? animationAtZero.scaleX
             : layer.scaleX,
         scaleY:
-          layer.animationClip?.version === 2 && animationAtZero
+          layer.shotMotion?.graphicBasis && animationAtZero
             ? animationAtZero.scaleY
             : layer.scaleY,
         flipX: layer.flipX,
         rotationDeg:
-          layer.animationClip?.version === 2 && animationAtZero
+          layer.shotMotion?.graphicBasis && animationAtZero
             ? animationAtZero.rotationDeg
             : layer.rotationDeg,
         opacity: layer.opacity,
@@ -208,8 +208,8 @@ export function evaluateEditorCanvasShot(
       })()
     : baseEditorShot;
   const members = new Set(shot.layers
-    .filter(({ parentLayerId, parentSpaceOffset, parentKeys, layerMotionTracks }) =>
-      parentLayerId || parentSpaceOffset || parentKeys?.length || layerMotionTracks?.length)
+    .filter(({ parentLayerId, parentSpaceOffset, parentKeys, shotMotion }) =>
+      parentLayerId || parentSpaceOffset || parentKeys?.length || shotMotion?.tracks.some(({ target }) => target.kind === 'layer'))
     .flatMap((layer) => [layer.id, layer.parentLayerId, ...(layer.parentKeys?.map((key) => key.parentLayerId ?? undefined) ?? [])]));
   if (members.size) {
     const formal = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, 0, project), activeDialogueId, dialogueSilence);

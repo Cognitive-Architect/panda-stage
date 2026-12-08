@@ -482,7 +482,7 @@ function upsertInstanceActionTrack(
 /**
  * Writes Part transform values into the instance copy's action tracks at
  * action-local time. This is the data actually consumed by layered-action
- * playback; the layer `animationClip` is never touched.
+ * playback; the layer `shotMotion` is never touched.
  */
 export function writeCharacterActionInstanceValues(
   project: Project,
@@ -514,7 +514,7 @@ export function writeCharacterActionInstanceValues(
     throw new Error('源关键帧不在可编辑的源时间范围内。');
   }
   const sourceTimeMs = frameTimeMs(sourceFrameIndex);
-  const clipTracks = layer.animationClip?.version === 1 ? layer.animationClip.tracks : [];
+  const clipTracks = layer.shotMotion?.tracks ?? [];
   // The 0 ms seed key represents the un-overridden pose at the Shot time that
   // maps to source 0. For a trimmed source window that Shot time lies before
   // the segment start, so the trimmed start cannot masquerade as source 0.

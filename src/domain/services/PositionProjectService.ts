@@ -17,6 +17,7 @@ import {
 } from '../position-chain';
 import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
+  layerRootMotionClip,
   syncLayerAnimationClipBasis,
 } from '../layer-animation';
 import {
@@ -233,11 +234,11 @@ export class PositionProjectService {
     const positionChanged = layer.x !== patch.x || layer.y !== patch.y;
     const baseMergedLayer: Layer = { ...layer, ...patch };
     const nextLayer: Layer =
-      baseMergedLayer.animationClip?.version === 2
+      baseMergedLayer.shotMotion?.graphicBasis
         ? {
             ...baseMergedLayer,
-            animationClip: syncLayerAnimationClipBasis(
-              baseMergedLayer.animationClip,
+            shotMotion: syncLayerAnimationClipBasis(
+              baseMergedLayer.shotMotion,
               layer.id,
               {
                 x: baseMergedLayer.x,
@@ -251,7 +252,7 @@ export class PositionProjectService {
         : baseMergedLayer;
     const layerChanged = JSON.stringify(nextLayer) !== JSON.stringify(layer);
     if (
-      (nextLayer.animationClip?.version === 2 || nextLayer.layerMotionTracks?.length) &&
+      layerRootMotionClip(nextLayer) &&
       (layer.scaleX !== nextLayer.scaleX || layer.scaleY !== nextLayer.scaleY)
     ) {
       assertLayerClipFinalScalesInBounds(shot, nextLayer, project);

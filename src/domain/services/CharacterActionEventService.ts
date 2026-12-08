@@ -31,8 +31,8 @@ export function saveLayeredCharacterAction(project: Project, shotId: string, lay
 }, createId: () => string = () => crypto.randomUUID()): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const character = project.characters.find(({ id }) => id === characterId);
-  const clip = shot.layers.find(({ id }) => id === layerId)?.animationClip;
-  if (character?.mode !== 'adaptive-parts' || clip?.version !== 1) throw new Error('请先为分件角色编排部件动作。');
+  const clip = shot.layers.find(({ id }) => id === layerId)?.shotMotion;
+  if (character?.mode !== 'adaptive-parts' || !clip?.adaptiveBasis) throw new Error('请先为分件角色编排部件动作。');
   const { startMs, endMs } = input;
   if (!isValidFrameTime(startMs) || !isValidFrameTime(endMs) || startMs >= endMs || endMs > shot.durationMs) {
     throw new Error('请选择镜头内的起止关键帧。');

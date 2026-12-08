@@ -66,11 +66,11 @@ describe('native Layer parenting', () => {
     expectMatrix(evaluatedLayerWorldMatrix(pose(rebound, shot.id, tip.id)), evaluatedLayerWorldMatrix(local));
     const detached = service.setParent(rebound, shot.id, tip.id, null, time);
     expectMatrix(evaluatedLayerWorldMatrix(pose(detached, shot.id, tip.id)), evaluatedLayerWorldMatrix(local));
-    expect(migrateProject(JSON.parse(JSON.stringify(detached))).shots[0]?.layers.find(({ id }) => id === tip.id)?.layerMotionTracks)
-      .toEqual(edited.shots[0]?.layers.find(({ id }) => id === tip.id)?.layerMotionTracks);
+    expect(migrateProject(JSON.parse(JSON.stringify(detached))).shots[0]?.layers.find(({ id }) => id === tip.id)?.shotMotion?.tracks)
+      .toEqual(edited.shots[0]?.layers.find(({ id }) => id === tip.id)?.shotMotion?.tracks);
     const copy = service.duplicateLayer(rebound, shot.id, tip.id);
     expect(copy.layer.parentLayerId).toBe(middle.id);
-    expect(copy.layer.layerMotionTracks?.every(({ target }) => target.layerId === copy.layer.id)).toBe(true);
+    expect(copy.layer.shotMotion?.tracks?.every(({ target }) => target.layerId === copy.layer.id)).toBe(true);
     const shots = new ShotService();
     const withDestination = shots.create(rebound, { name: 'Copy destination', durationMs: shot.durationMs });
     const destination = withDestination.shots.at(-1)!;
@@ -80,7 +80,7 @@ describe('native Layer parenting', () => {
     const duplicate = shots.duplicate(rebound, shot.id).shots[1]!;
     const remapped = duplicate.layers.find(({ name }) => name === tip.name)!;
     expect(duplicate.layers.find(({ id }) => id === remapped.parentLayerId)?.name).toBe(middle.name);
-    expect(remapped.layerMotionTracks?.every(({ target }) => target.layerId === remapped.id)).toBe(true);
+    expect(remapped.shotMotion?.tracks?.every(({ target }) => target.layerId === remapped.id)).toBe(true);
   });
 
   it('rejects using an unusable affine parent while healthy relationships remain possible', () => {
@@ -128,7 +128,7 @@ describe('native Layer parenting', () => {
     const source = mode === 'bound' ? animated : service.setParent(animated, shot.id, tip.id, null, 500);
     const sourceLayer = source.shots[0]!.layers.find(({ id }) => id === tip.id)!;
     expect(sourceLayer.parentSpaceOffset).toBeDefined();
-    expect(sourceLayer.layerMotionTracks).toHaveLength(5);
+    expect(sourceLayer.shotMotion?.tracks).toHaveLength(5);
     const cover = service.setBackground(source, shot.id, tip.id);
     const store = new EditorProjectStore();
     store.open('D:/background-parenting.pandastage', source);
@@ -142,7 +142,7 @@ describe('native Layer parenting', () => {
     expect(covered).toMatchObject({ locked: true, zIndex: 0, x: 960, y: 540, rotationDeg: 0 });
     expect(covered.parentLayerId).toBeUndefined();
     expect(covered.parentSpaceOffset).toBeUndefined();
-    expect(covered.layerMotionTracks).toBeUndefined();
+    expect(covered.shotMotion?.tracks).toBeUndefined();
     for (const timeMs of [0, 750, 1000]) {
       const formal = evaluateShotAtTime(coverShot, timeMs, reopened).layers.find(({ id }) => id === tip.id)!;
       expectMatrix(evaluatedLayerWorldMatrix(formal), layerPoseMatrix(covered));
@@ -166,12 +166,12 @@ describe('native Layer parenting', () => {
       { shotId: shot.id, layerId: tip.id, timeMs: 750, autoKey: true },
       { x: 845, rotationDeg: 15 },
     );
-    const tracks = animated.shots[0]!.layers.find(({ id }) => id === tip.id)!.layerMotionTracks;
+    const tracks = animated.shots[0]!.layers.find(({ id }) => id === tip.id)!.shotMotion?.tracks;
     const stale = ProjectSchema.parse({
       ...covered,
       shots: covered.shots.map((current) => ({
         ...current,
-        layers: current.layers.map((layer) => layer.id === tip.id ? { ...layer, layerMotionTracks: tracks } : layer),
+        layers: current.layers.map((layer) => layer.id === tip.id ? { ...layer, shotMotion: { tracks: tracks } } : layer),
       })),
     });
     const repaired = mode === 'fill' ? service.fillBackground(stale, shot.id) : service.setBackground(stale, shot.id, tip.id);
@@ -786,7 +786,7 @@ describe('native Layer parenting', () => {
         { shotId: shot.id, layerId: tip.id, timeMs: 750, autoKey: true },
         { rotationDeg: 45, scaleX: 1.2 },
       );
-      const tracksBeforeHandoff = animatedTip.shots[0]!.layers.find(({ id }) => id === tip.id)!.layerMotionTracks;
+      const tracksBeforeHandoff = animatedTip.shots[0]!.layers.find(({ id }) => id === tip.id)!.shotMotion?.tracks;
       const beforeHandoff500 = worldAt(animatedTip, 500);
 
       // Handoff to `other` at t2 = 500ms without rewriting earlier segments or child local tracks.
@@ -794,7 +794,7 @@ describe('native Layer parenting', () => {
       expectMatrix(worldAt(handedOff, 0), worldAt(animatedTip, 0));
       expectMatrix(worldAt(handedOff, 250), worldAt(animatedTip, 250));
       expectMatrix(worldAt(handedOff, 500), beforeHandoff500);
-      expect(handedOff.shots[0]!.layers.find(({ id }) => id === tip.id)!.layerMotionTracks).toEqual(tracksBeforeHandoff);
+      expect(handedOff.shots[0]!.layers.find(({ id }) => id === tip.id)!.shotMotion?.tracks).toEqual(tracksBeforeHandoff);
 
       // Drop (detach) at t3 = 750ms preserving exact world matrix at 750ms.
       const beforeDrop750 = worldAt(handedOff, 750);

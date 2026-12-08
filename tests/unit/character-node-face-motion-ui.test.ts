@@ -344,7 +344,7 @@ describe('Composite Face Node Motion Canvas + Inspector + Timeline UI (#1158)', 
         await act(async () => editor.undo());
         await act(async () => editor.undo());
         await act(async () => editor.undo());
-        expect(editor.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.animationClip).toBeUndefined();
+        expect(editor.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.shotMotion).toBeUndefined();
       } finally {
         await act(async () => root.unmount());
         element.remove();
@@ -411,7 +411,7 @@ describe('Composite Face Node Motion Canvas + Inspector + Timeline UI (#1158)', 
         element.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
         xInput().blur();
       });
-      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.animationClip).toBeUndefined();
+      expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.shotMotion).toBeUndefined();
       const charOff = editorProjectStore.getSnapshot()!.project.characters[0]!;
       expect(charOff.mode === 'composite' && charOff.facePlacement.offsetX).toBe(25);
 
@@ -430,7 +430,7 @@ describe('Composite Face Node Motion Canvas + Inspector + Timeline UI (#1158)', 
         xInput().blur();
       });
       const layerAfterAuto = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!;
-      expect(layerAfterAuto.animationClip?.version).toBe(3);
+      expect(layerAfterAuto.shotMotion?.nodeBases).toBeDefined();
 
       // Timeline face lane displays diamonds at 0ms and 500ms!
       const faceLane = () =>
@@ -541,7 +541,7 @@ describe('Composite Face Node Motion Canvas + Inspector + Timeline UI (#1158)', 
         await act(async () => editorProjectStore.undo());
       }
       expect(
-        editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.animationClip,
+        editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === IDS.layerChar)!.shotMotion,
       ).toBeUndefined();
     } finally {
       await act(async () => root.unmount());

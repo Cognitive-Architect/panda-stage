@@ -282,8 +282,8 @@ describe('character bone composite key authoring', () => {
       'transform.scaleX': 1.25,
       'transform.scaleY': 1.25,
     });
-    expect(layerOf(pasted, input.layerId).animationClip).not.toBe(
-      layerOf(project, input.layerId).animationClip,
+    expect(layerOf(pasted, input.layerId).shotMotion).not.toBe(
+      layerOf(project, input.layerId).shotMotion,
     );
   });
 
@@ -318,7 +318,7 @@ describe('character bone composite key authoring', () => {
     expect(readCharacterBoneAuthoredKeyValues(layerOf(pasted, input.layerId), BONE_CHILD, 0))
       .toMatchObject({ 'transform.rotationDeg': 90 });
     // Other Bones gain no copied track, and the Schema is untouched.
-    expect(layerOf(pasted, input.layerId).animationClip!.tracks.some((track) =>
+    expect(layerOf(pasted, input.layerId).shotMotion!.tracks.some((track) =>
       track.target.kind === 'character-bone' && track.target.boneId === BONE_ROOT)).toBe(false);
     expect(ProjectSchema.parse(JSON.parse(JSON.stringify(pasted)))).toEqual(pasted);
     // The shared formal evaluation and the Bone track agree at the pasted frame.

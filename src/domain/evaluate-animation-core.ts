@@ -1,5 +1,5 @@
 import type {
-  AnimationBezier, AnimationClip, AnimationCurve, AnimationInterpolation, AnimationKey, AnimationProperty,
+  AnimationBezier, AnimationCurve, AnimationInterpolation, AnimationKey, AnimationProperty,
   AnimationTargetRef, AnimationTrack,
 } from './models/animationCore';
 
@@ -262,7 +262,7 @@ export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>
   return track.keys.at(-1)!.value;
 }
 
-export function evaluateAnimationClipAtTime(clip: AnimationClip, timeMs: number): EvaluatedAnimationValue[] {
+export function evaluateAnimationClipAtTime(clip: { tracks: readonly AnimationTrack[] }, timeMs: number): EvaluatedAnimationValue[] {
   return clip.tracks.map((track) => ({
     target: { ...track.target },
     property: track.property,

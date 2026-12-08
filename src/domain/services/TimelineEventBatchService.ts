@@ -1532,10 +1532,8 @@ export class TimelineEventBatchService {
           reason: '末端锁时间范围尚未纳入 Spacer，已保留原位。',
         });
       }
-      const clip = layer.animationClip;
-      const affectedTracks = clip && clip.version !== 2
-        ? clip.tracks.filter((track) => track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs))
-        : [];
+      const affectedTracks = layer.shotMotion?.tracks.filter((track) =>
+        track.target.kind !== 'layer' && track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs)) ?? [];
       if (affectedTracks.length > 0) {
         const hasBonePose = affectedTracks.some((track) => track.target.kind === 'character-bone');
         const hasOtherKeys = affectedTracks.some((track) => track.target.kind !== 'character-bone');

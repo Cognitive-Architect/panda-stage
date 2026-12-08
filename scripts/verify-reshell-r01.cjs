@@ -1161,7 +1161,7 @@ async function run() {
     const shot = persisted.shots[0];
     const layer = shot.layers.find(layer => layer.id === sync05Rig.layerId);
     assert.equal(layer.endEffectorLocks.length, 2);
-    assert.equal(layer.animationClip.version, 1);
+    assert.ok(layer.shotMotion.adaptiveBasis);
     for (const time of [0, 500, 1250, 2500]) {
       const evaluated = evaluateShotAtTime(shot, time, persisted).layers.find(layer => layer.id === sync05Rig.layerId);
       assert.equal(evaluated.characterBonePose.length, 7);
@@ -1513,7 +1513,7 @@ async function run() {
     const undoCount = n => waitFor(count => document.querySelector('[data-testid="history-controls"]').dataset.undoCount === String(count), n);
     const authored = () => js(id => {
       const layer = JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.layerJson).find(item => item.id === id);
-      return layer.animationClip.tracks[0].keys[0].curveToNext?.bezier ?? null;
+      return layer.shotMotion.tracks[0].keys[0].curveToNext?.bezier ?? null;
     }, curveLayerId);
     const evaluated = () => js(id => JSON.parse(document.querySelector('[data-testid="project-canvas-stage"]').dataset.evaluatedLayerJson).find(item => item.id === id).x, curveLayerId);
     await click(chosen);

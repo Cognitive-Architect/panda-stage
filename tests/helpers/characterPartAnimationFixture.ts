@@ -1,6 +1,6 @@
-import {
+import { hasAdaptiveBasis,
   CharacterService, LayerService, ProjectSchema, createCharacterPartAnimationClip,
-  type AnimationClipV0, type AnimationProperty, type FlaGraphicDefinition, type Project,
+  type AdaptiveShotMotion, type AnimationProperty, type FlaGraphicDefinition, type Project,
 } from '../../src/domain';
 import { adaptivePartsFixture } from './adaptivePartsFixtures';
 import { graphicFaceProject, FACE_GRAPHIC_ID } from './graphicFaceProject';
@@ -39,14 +39,14 @@ export function characterPartAnimationFixture() {
 export function addTestAnimation(project: Project, layerId: string, partId: string, property: AnimationProperty, endValue: number, startValue = 0): Project {
   const next = structuredClone(project);
   const layer = next.shots[0]!.layers.find(entry => entry.id === layerId)!;
-  const clip: AnimationClipV0 = layer.animationClip?.version === 1
-    ? layer.animationClip
+  const clip: AdaptiveShotMotion = hasAdaptiveBasis(layer.shotMotion)
+    ? layer.shotMotion
     : createCharacterPartAnimationClip(next, IDS.shot, layerId);
   clip.tracks = clip.tracks.filter(track => !(track.target.kind === 'character-part' && track.target.partId === partId && track.property === property));
   clip.tracks.push({ target: { kind: 'character-part', layerId, partId }, property, keys: [
     { timeMs: 0, value: startValue, interpolationToNext: 'linear' },
     { timeMs: 1000, value: endValue, interpolationToNext: 'linear' },
   ] });
-  layer.animationClip = clip;
+  layer.shotMotion = clip;
   return ProjectSchema.parse(next);
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  CharacterPoseAnimationClipV0Schema, AnimationKeySchema, AnimationTrackSchema,
+  ShotMotionSchema, AnimationKeySchema, AnimationTrackSchema,
   AnimationTargetRefSchema, AnimationPropertySchema, LayerSchema,
   ProjectSchema,
   evaluateAnimationTrackAtTime, evaluateAnimationClipAtTime, migrateProject,
@@ -38,12 +38,12 @@ describe('Animation Core V0 persisted contract', () => {
       timeMs, value: index * 10, interpolationToNext: 'linear',
     }));
     const layer = project.shots[0]!.layers.find(({ id }) => id === layerId)!;
-    layer.animationClip = clip;
+    layer.shotMotion = clip;
     const address = { shotId: IDS.shot, target: track.target, property: track.property };
     const range = { startMs: 500, endMs: 1000 };
     function keys(mode: 'move' | 'scale' | 'hold', frames: number) {
       const edited = retimeAnimationPropertyRange(project, address, { ...range, mode, frames });
-      return edited.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!.tracks[0]!.keys;
+      return edited.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!.tracks[0]!.keys;
     }
     expect(keys('move', 6).map(({ timeMs }) => timeMs)).toEqual([0, 750, 1000, 1250, 2000]);
     expect(keys('scale', 24).map(({ timeMs }) => timeMs)).toEqual([0, 500, 1000, 1500, 2000]);
@@ -57,25 +57,25 @@ describe('Animation Core V0 persisted contract', () => {
   it('inserts one sampled key per selected track while preserving curved and stepped motion', () => {
     const { project, layerId } = animationCoreFixture();
     const layer = project.shots[0]!.layers.find(({ id }) => id === layerId)!;
-    const clip = layer.animationClip!;
+    const clip = layer.shotMotion!;
     const first = clip.tracks[0]!;
     const target = first.target;
     const last = first.keys[1]!.timeMs;
     const at = 250;
     expect(last).toBeGreaterThan(at);
     first.keys[0]!.curveToNext = { bezier: { x1: 0.15, y1: 0.8, x2: 0.65, y2: 0.95 } };
-    if (clip.version !== 1 || target.kind !== 'character-part') throw new Error('Expected part clip fixture.');
+    if (!clip.adaptiveBasis || target.kind !== 'character-part') throw new Error('Expected part clip fixture.');
     clip.tracks.push({ target, property: 'transform.offsetY', keys: [
       { timeMs: 0, value: 15, interpolationToNext: 'step' },
       { timeMs: last, value: 140, interpolationToNext: 'linear' },
     ] });
     const second = { ...target, partId: '71000000-0000-4000-8000-000000000002' };
-    clip.targetBases.push({ ...clip.targetBases[0]!, target: second, drawOrder: 1 });
+    clip.adaptiveBasis!.parts.push({ ...clip.adaptiveBasis!.parts[0]!, target: second, drawOrder: 1 });
     clip.tracks.push({ ...clip.tracks[0]!, target: second });
     const skipped = { ...target, partId: IDS.layerAsset };
     const result = keySelectedAnimationTargets(project, IDS.shot, layerId, [target, second, skipped], at);
     expect(result).toMatchObject({ inserted: 3, skipped: 1 });
-    const edited = result.project.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
+    const edited = result.project.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!;
     for (const time of [last, 18, 239, 250, 294, 0, last + 50]) {
       const before = evaluateAnimationClipAtTime(clip, time);
       const after = evaluateAnimationClipAtTime(edited, time);
@@ -87,13 +87,13 @@ describe('Animation Core V0 persisted contract', () => {
     const { project, clip, layerId } = animationCoreFixture();
     const propertyTrack = clip.tracks[0]!;
     const address = { shotId: IDS.shot, target: propertyTrack.target, property: propertyTrack.property, keyTimeMs: 0 };
-    const before = project.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
+    const before = project.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!;
     expect(before).toEqual(clip);
     const next = editAnimationPropertyKey(project, address, {
       curveToNext: { bezier: { x1: 1 / 3, y1: 0, x2: 2 / 3, y2: 1 / 3 } },
     });
     const parsed = migrateProject(JSON.parse(JSON.stringify(next)));
-    const track = parsed.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!.tracks[0]!;
+    const track = parsed.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!.tracks[0]!;
     const keys = track.keys;
     const from = keys[0]!;
     const to = keys[1]!;
@@ -101,27 +101,27 @@ describe('Animation Core V0 persisted contract', () => {
     const p = Math.round(halfTime) / (to.timeMs - from.timeMs);
     expect(evaluateAnimationTrackAtTime(track, halfTime)).toBeCloseTo(from.value + (to.value - from.value) * p ** 2, 4);
     expect(track.target).toEqual(propertyTrack.target);
-    expect(parsed.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!.tracks.slice(1)).toEqual(before.tracks.slice(1));
+    expect(parsed.shots[0]!.layers.find(({ id }) => id === layerId)!.shotMotion!.tracks.slice(1)).toEqual(before.tracks.slice(1));
     expect(() => editAnimationPropertyKey(next, address, { timeMs: 42 })).toThrow('起始键固定');
   });
   it('parses the current Project and preserves the full container through JSON', () => {
     const { project, clip } = animationCoreFixture();
     expect(ProjectSchema.parse(JSON.parse(JSON.stringify(project)))).toEqual(project);
-    expect(CharacterPoseAnimationClipV0Schema.parse(clip)).toEqual(clip);
+    expect(ShotMotionSchema.parse(clip)).toEqual(clip);
     expect(clip.tracks[0]).not.toHaveProperty('id');
     expect(clip.tracks[0]!.keys[0]).not.toHaveProperty('id');
   });
   it('persists a Graphic basis with overrides without image aliases', () => {
     const { clip } = animationCoreFixture();
-    clip.targetBases[0]!.visualSource = { kind: 'fla-graphic', animationId: IDS.animation };
-    expect(CharacterPoseAnimationClipV0Schema.parse(clip)).toEqual(clip);
-    expect(clip.targetBases[0]!.visualSource).not.toHaveProperty('imageMapping');
+    clip.adaptiveBasis!.parts[0]!.visualSource = { kind: 'fla-graphic', animationId: IDS.animation };
+    expect(ShotMotionSchema.parse(clip)).toEqual(clip);
+    expect(clip.adaptiveBasis!.parts[0]!.visualSource).not.toHaveProperty('imageMapping');
   });
   it.each(['asset', 'animation'])('rejects a clip on a %s layer', kind => {
     const { project, clip, layerId } = animationCoreFixture();
     const layer = project.shots[0]!.layers.find(l => l.id === layerId)!;
     const source = kind === 'asset' ? { kind, assetId: IDS.assetBg } : { kind, animationId: IDS.animation };
-    expect(LayerSchema.safeParse({ ...layer, source, animationClip: clip,
+    expect(LayerSchema.safeParse({ ...layer, source, shotMotion: clip,
       ...(kind === 'animation' ? { startTimeMs: 0, animationPlayback: { mode: 'once', endBehavior: 'hold' } } : {}),
     }).success).toBe(false);
   });
@@ -129,15 +129,17 @@ describe('Animation Core V0 persisted contract', () => {
     const { project, clip } = animationCoreFixture();
     const layer = project.shots[0]!.layers.find(l => l.id === IDS.layerChar)!;
     const next = structuredClone(project);
-    next.shots[0]!.layers.find(l => l.id === layer.id)!.animationClip = {
-      ...clip, targetBases: [], tracks: [],
+    next.shots[0]!.layers.find(l => l.id === layer.id)!.shotMotion = {
+      ...clip, adaptiveBasis: { ...clip.adaptiveBasis, parts: [] }, tracks: [],
     };
     expect(ProjectSchema.safeParse(next).success).toBe(false);
   });
-  it.each(['targetBases', 'tracks'] as const)('rejects foreign owner in %s', collection => {
+  it.each(['parts', 'tracks'] as const)('rejects foreign owner in %s', collection => {
     const { project, layerId } = animationCoreFixture();
     const layer = project.shots[0]!.layers.find(l => l.id === layerId)!;
-    layer.animationClip![collection][0]!.target.layerId = IDS.layerAsset;
+    const motion = layer.shotMotion!;
+    const entries = collection === 'parts' ? motion.adaptiveBasis!.parts : motion.tracks;
+    entries[0]!.target.layerId = IDS.layerAsset;
     expect(LayerSchema.safeParse(layer).success).toBe(false);
   });
   it.each(['camera', 'layer', 'prop'])('rejects invalid target kind %s with character-part shape', kind => {
@@ -162,10 +164,10 @@ describe('Animation Core V0 persisted contract', () => {
   });
   it('rejects duplicate tracks/bases and missing bases, allows different properties', () => {
     const { clip } = animationCoreFixture();
-    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, ...clip.tracks] }).success).toBe(false);
-    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, targetBases: [...clip.targetBases, ...clip.targetBases] }).success).toBe(false);
-    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, targetBases: [] }).success).toBe(false);
-    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, {
+    expect(ShotMotionSchema.safeParse({ ...clip, tracks: [...clip.tracks, ...clip.tracks] }).success).toBe(false);
+    expect(ShotMotionSchema.safeParse({ ...clip, adaptiveBasis: { ...clip.adaptiveBasis, parts: [...clip.adaptiveBasis.parts, ...clip.adaptiveBasis.parts] } }).success).toBe(false);
+    expect(ShotMotionSchema.safeParse({ ...clip, adaptiveBasis: { ...clip.adaptiveBasis, parts: [] } }).success).toBe(false);
+    expect(ShotMotionSchema.safeParse({ ...clip, tracks: [...clip.tracks, {
       ...clip.tracks[0], property: 'transform.scaleX',
       keys: clip.tracks[0]!.keys.map(key => ({ ...key, value: 1 })),
     }] }).success).toBe(true);
@@ -186,7 +188,7 @@ describe('Animation Core V0 persisted contract', () => {
   });
   it('enforces Shot duration and permits a non-neutral protected base', () => {
     const { project, layerId } = animationCoreFixture();
-    const track = project.shots[0]!.layers.find(l => l.id === layerId)!.animationClip!.tracks[0]!;
+    const track = project.shots[0]!.layers.find(l => l.id === layerId)!.shotMotion!.tracks[0]!;
     track.keys[0]!.value = 37;
     expect(ProjectSchema.safeParse(project).success).toBe(true);
     track.keys[1]!.timeMs = 4000;

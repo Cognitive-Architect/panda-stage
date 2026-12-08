@@ -377,7 +377,7 @@ describe('instance-scoped editable action copy (#1449)', () => {
     const plan = planCharacterArmIk(project, address, goal);
     expect(plan.project).not.toBe(project);
     // The edit is persisted on the instance copy, not on the layer clip.
-    expect(plan.project.shots[0]!.layers.find((layer) => layer.id === rig.layerA)?.animationClip).toBeUndefined();
+    expect(plan.project.shots[0]!.layers.find((layer) => layer.id === rig.layerA)?.shotMotion).toBeUndefined();
     const actual = characterArmTipOnStage(plan.project, address);
     expect(Math.hypot(actual.x - goal.x, actual.y - goal.y)).toBeLessThan(0.5);
     expect(partVisual(plan.project, rig.layerB, rig.armId, 500)).toEqual(bBefore);

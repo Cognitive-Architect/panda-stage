@@ -133,7 +133,7 @@ describe('rigid arm IK', () => {
     expect(actual.y).toBeCloseTo(plan.tip.y, 6);
     expect(opened.shots[0]!.layers.find(({ id }) => id === two.layer.id)).toEqual(two.layer);
     expect(opened.shots[0]!.layers.find(({ id }) => id === one.layer.id)).toMatchObject(mirror);
-    expect(project.shots[0]!.layers.find(({ id }) => id === one.layer.id)?.animationClip).toBeUndefined();
+    expect(project.shots[0]!.layers.find(({ id }) => id === one.layer.id)?.shotMotion).toBeUndefined();
 
     const shot = opened.shots[0]!;
     const renderedParts = (frame: ReturnType<typeof evaluateShotAtTime>) =>
