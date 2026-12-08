@@ -5,6 +5,7 @@ import {
   validatePresetApplication,
   type ActionPresetId,
   type CreatePresetEventsParams,
+  type Project,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
@@ -15,20 +16,68 @@ export interface ApplyPresetResult {
   errors?: string[];
 }
 
+export type ActionPresetTransformResult =
+  | { readonly ok: true; readonly project: Project; readonly label: string; readonly eventIds: readonly string[] }
+  | { readonly ok: false; readonly errors: string[] };
+
 /**
- * Bridge between the UI and the domain layer. It reads the current editor
- * selection, builds the preset events, validates them, and — only when valid —
- * appends them through `editorProjectStore.updateProject` so the change is
- * recorded by history (undo/redo for free). Invalid or locked selections are
- * rejected without producing a revision.
+ * Shared GUI/CLI domain transform for applying an Action Preset to an explicit
+ * `(shotId, layerId)` target. Validates target existence/lock/background and
+ * preset applicability without writing to Project or History.
+ */
+export function transformActionPresetApplication(
+  project: Project,
+  shotId: string,
+  layerId: string,
+  presetId: ActionPresetId,
+  params: CreatePresetEventsParams = {},
+): ActionPresetTransformResult {
+  const shot = project.shots.find((candidate) => candidate.id === shotId);
+  const layer = shot?.layers.find((candidate) => candidate.id === layerId);
+  if (!shot || !layer) {
+    return { ok: false, errors: ['当前镜头或图层已不存在。'] };
+  }
+  if (shot.backgroundLayerId === layerId) {
+    return { ok: false, errors: ['背景图层不能应用动作预设。'] };
+  }
+  if (layer.locked) {
+    return { ok: false, errors: ['该图层已锁定，无法应用动作预设。'] };
+  }
+
+  let events;
+  try {
+    events = createPresetEvents(project, shotId, layerId, presetId, params);
+  } catch (error) {
+    return {
+      ok: false,
+      errors: [error instanceof Error ? error.message : '无法生成事件。'],
+    };
+  }
+
+  const validation = validatePresetApplication(project, shotId, layerId, events);
+  if (!validation.ok) {
+    return validation;
+  }
+
+  return {
+    ok: true,
+    project: applyPresetEvents(project, shotId, events),
+    label: `应用动作预设：${ACTION_PRESET_BY_ID[presetId].label}`,
+    eventIds: events.map(({ id }) => id),
+  };
+}
+
+/**
+ * Bridge between the UI and the domain layer. Reads the current editor
+ * selection and commits through `editorProjectStore.editProjectWithResult`
+ * using the shared `transformActionPresetApplication` rule.
  */
 export class ActionPresetStore {
   apply(
     presetId: ActionPresetId,
     params: CreatePresetEventsParams = {},
   ): ApplyPresetResult {
-    const snapshot = editorProjectStore.getSnapshot();
-    if (!snapshot) {
+    if (!editorProjectStore.getSnapshot()) {
       return { ok: false, errors: ['尚未打开项目。'] };
     }
     const shotId = shotStore.getCurrentShotId();
@@ -40,45 +89,18 @@ export class ActionPresetStore {
       return { ok: false, errors: ['请先选择一个非背景图层。'] };
     }
 
-    const project = snapshot.project;
-    const shot = project.shots.find((candidate) => candidate.id === shotId);
-    const layer = shot?.layers.find((candidate) => candidate.id === layerId);
-    if (!shot || !layer) {
-      return { ok: false, errors: ['当前镜头或图层已不存在。'] };
-    }
-    if (shot.backgroundLayerId === layerId) {
-      return { ok: false, errors: ['背景图层不能应用动作预设。'] };
-    }
-    if (layer.locked) {
-      return { ok: false, errors: ['该图层已锁定，无法应用动作预设。'] };
-    }
-
-    let events;
-    try {
-      events = createPresetEvents(project, shotId, layerId, presetId, params);
-    } catch (error) {
+    const { value } = editorProjectStore.editProjectWithResult<ApplyPresetResult>((project) => {
+      const transformed = transformActionPresetApplication(project, shotId, layerId, presetId, params);
+      if (!transformed.ok) {
+        return { project, value: { ok: false, errors: transformed.errors } };
+      }
       return {
-        ok: false,
-        errors: [error instanceof Error ? error.message : '无法生成事件。'],
+        project: transformed.project,
+        label: transformed.label,
+        value: { ok: true },
       };
-    }
-
-    const validation = validatePresetApplication(
-      project,
-      shotId,
-      layerId,
-      events,
-    );
-    if (!validation.ok) {
-      return validation;
-    }
-
-    const next = applyPresetEvents(project, shotId, events);
-    editorProjectStore.updateProject(
-      next,
-      `应用动作预设：${ACTION_PRESET_BY_ID[presetId].label}`,
-    );
-    return { ok: true };
+    });
+    return value;
   }
 }
 
