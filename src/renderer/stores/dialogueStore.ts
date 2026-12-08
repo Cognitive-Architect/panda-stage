@@ -61,43 +61,37 @@ export class DialogueStore {
   }
 
   duplicate(dialogueId: string): void {
-    const { project, shotId } = this.context();
-    const result = this.service.duplicate(project, shotId, dialogueId);
-    this.editorStore.updateProject(result.project, '复制对白');
-    this.dialogueSelection.select(result.dialogueId);
+    const { value: createdId } = this.editShotWithResult(
+      (project, shotId) => {
+        const result = this.service.duplicate(project, shotId, dialogueId);
+        return { project: result.project, value: result.dialogueId };
+      },
+      '复制对白',
+    );
+    this.dialogueSelection.select(createdId);
   }
 
   create(characterId: string, text: string): string {
-    const { project, shotId } = this.context();
-    const pointTimeMs = this.timelineUi.getSnapshot().currentTimeMs;
-    const next = this.service.create(project, {
-      shotId,
-      characterId,
-      text,
-      pointTimeMs,
-    });
-    this.editorStore.updateProject(next, 'Add dialogue');
-    const shot = next.shots.find((candidate) => candidate.id === shotId)!;
-    const created = shot.dialogues[shot.dialogues.length - 1]!;
-    this.dialogueSelection.select(created.id);
-    return created.id;
+    return this.createOne({ characterId, text }, 'Add dialogue');
   }
 
   /** Creates one narration line: a formless speaker with real audio support. */
   createNarrator(text: string): string {
-    const { project, shotId } = this.context();
-    const pointTimeMs = this.timelineUi.getSnapshot().currentTimeMs;
-    const next = this.service.create(project, {
-      shotId,
-      speakerType: 'narrator',
-      text,
-      pointTimeMs,
-    });
-    this.editorStore.updateProject(next, 'Add narration');
-    const shot = next.shots.find((candidate) => candidate.id === shotId)!;
-    const created = shot.dialogues[shot.dialogues.length - 1]!;
-    this.dialogueSelection.select(created.id);
-    return created.id;
+    return this.createOne({ speakerType: 'narrator', text }, 'Add narration');
+  }
+
+  private createOne(
+    speaker: { characterId: string; text: string } | { speakerType: 'narrator'; text: string },
+    label: string,
+  ): string {
+    const { value: createdId } = this.editShotWithResult((project, shotId) => {
+      const pointTimeMs = this.timelineUi.getSnapshot().currentTimeMs;
+      const next = this.service.create(project, { shotId, pointTimeMs, ...speaker });
+      const shot = next.shots.find((candidate) => candidate.id === shotId)!;
+      return { project: next, value: shot.dialogues[shot.dialogues.length - 1]!.id };
+    }, label);
+    this.dialogueSelection.select(createdId);
+    return createdId;
   }
 
   /**
@@ -112,16 +106,15 @@ export class DialogueStore {
     }>,
   ): void {
     if (lines.length === 0) return;
-    const { project, shotId } = this.context();
-    const pointTimeMs = this.timelineUi.getSnapshot().currentTimeMs;
-    const next = this.service.createMany(project, {
-      shotId,
-      pointTimeMs,
-      lines,
-    });
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Paste dialogues');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.createMany(project, {
+          shotId,
+          pointTimeMs: this.timelineUi.getSnapshot().currentTimeMs,
+          lines,
+        }),
+      'Paste dialogues',
+    );
   }
 
   /**
@@ -134,20 +127,16 @@ export class DialogueStore {
     rows: readonly DialogueAudioScheduleRowInput[];
     extendShotToMs?: number;
   }): ApplyDialogueAudioScheduleResult {
-    const { project, shotId } = this.context();
-    const startMs =
-      input.startMs ?? this.timelineUi.getSnapshot().currentTimeMs;
-    const result = this.autoSubtitleAudio.apply(project, {
-      shotId,
-      startMs,
-      rows: input.rows,
-      ...(input.extendShotToMs !== undefined
-        ? { extendShotToMs: input.extendShotToMs }
-        : {}),
-    });
-    if (result.project !== project) {
-      this.editorStore.updateProject(result.project, '生成字幕与配音');
-    }
+    const { value: result } = this.editShotWithResult((project, shotId) => {
+      const startMs = input.startMs ?? this.timelineUi.getSnapshot().currentTimeMs;
+      const applied = this.autoSubtitleAudio.apply(project, {
+        shotId,
+        startMs,
+        rows: input.rows,
+        ...(input.extendShotToMs !== undefined ? { extendShotToMs: input.extendShotToMs } : {}),
+      });
+      return { project: applied.project, value: applied };
+    }, '生成字幕与配音');
     if (result.dialogueIds.length > 0) {
       this.dialogueSelection.select(result.dialogueIds[0]!);
     }
@@ -162,78 +151,69 @@ export class DialogueStore {
       text?: string;
     },
   ): void {
-    const { project, shotId } = this.context();
-    const next = this.service.update(project, {
-      shotId,
-      dialogueId,
-      ...input,
-    });
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Edit dialogue');
-    }
+    this.editShot(
+      (project, shotId) => this.service.update(project, { shotId, dialogueId, ...input }),
+      'Edit dialogue',
+    );
   }
 
   setTiming(dialogueId: string, startMs: number, endMs: number): void {
-    const { project, shotId } = this.context();
-    const input: SetDialogueTimingInput = {
-      shotId,
-      dialogueId,
-      startMs,
-      endMs,
-    };
-    const next = this.service.setTiming(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Set dialogue timing');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.setTiming(project, { shotId, dialogueId, startMs, endMs } satisfies SetDialogueTimingInput),
+      'Set dialogue timing',
+    );
   }
 
   replaceText(scope: 'shot' | 'project', query: string, replacement: string, match?: DialogueTextMatch): void {
-    const snapshot = this.editorStore.getSnapshot();
     const shotId = this.shotSelection.getCurrentShotId();
-    if (!snapshot || (scope === 'shot' && !shotId)) return;
-    const next = this.service.replaceText(snapshot.project,
-      { query, shotId: scope === 'shot' ? shotId : null }, replacement, match);
-    if (next !== snapshot.project) this.editorStore.updateProject(next, '替换台词');
+    if (!this.editorStore.getSnapshot() || (scope === 'shot' && !shotId)) return;
+    this.editorStore.editProject(
+      (project) =>
+        this.service.replaceText(
+          project,
+          { query, shotId: scope === 'shot' ? shotId : null },
+          replacement,
+          match,
+        ),
+      '替换台词',
+    );
   }
 
   bindAudio(dialogueId: string, assetId: string): void {
-    const { project, shotId } = this.context();
-    const input: BindDialogueAudioInput = { shotId, dialogueId, assetId };
-    const next = this.service.bindAudio(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Bind dialogue audio');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.bindAudio(project, { shotId, dialogueId, assetId } satisfies BindDialogueAudioInput),
+      'Bind dialogue audio',
+    );
   }
 
   unbindAudio(dialogueId: string): void {
-    const { project, shotId } = this.context();
-    const next = this.service.unbindAudio(project, shotId, dialogueId);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Remove dialogue audio');
-    }
+    this.editShot(
+      (project, shotId) => this.service.unbindAudio(project, shotId, dialogueId),
+      'Remove dialogue audio',
+    );
   }
 
   resizeBoundAudioEnd(dialogueId: string, endMs: number): void {
-    const { project, shotId } = this.context();
-    const input: ResizeBoundAudioEndInput = { shotId, dialogueId, endMs };
-    const next = this.service.resizeBoundAudioEnd(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Trim dialogue audio');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.resizeBoundAudioEnd(project, { shotId, dialogueId, endMs } satisfies ResizeBoundAudioEndInput),
+      'Trim dialogue audio',
+    );
   }
 
   arrange(dialogueId: string, frameSpanMs: number, startMs?: number): void {
-    const { project, shotId } = this.context();
-    const input: ArrangeDialogueInput = {
-      shotId,
-      dialogueId,
-      frameSpanMs,
-      ...(startMs === undefined ? {} : { startMs }),
-    };
-    const next = this.service.arrange(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Arrange dialogue');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.arrange(project, {
+          shotId,
+          dialogueId,
+          frameSpanMs,
+          ...(startMs === undefined ? {} : { startMs }),
+        } satisfies ArrangeDialogueInput),
+      'Arrange dialogue',
+    );
   }
 
   /** Resolve the existing arrangement rule without touching Project/History. */
@@ -261,10 +241,11 @@ export class DialogueStore {
   }
 
   move(dialogueId: string, deltaMs: number): void {
-    const { project, shotId } = this.context();
-    const input: MoveDialogueInput = { shotId, dialogueId, deltaMs };
-    const next = this.service.move(project, input);
-    if (next !== project) this.editorStore.updateProject(next, 'Move dialogue');
+    this.editShot(
+      (project, shotId) =>
+        this.service.move(project, { shotId, dialogueId, deltaMs } satisfies MoveDialogueInput),
+      'Move dialogue',
+    );
   }
 
   /** Read-only batch shift preview; never writes to Project or History. */
@@ -277,18 +258,7 @@ export class DialogueStore {
     } = {},
   ): DialogueBatchMovePlan {
     const { project, shotId } = this.context();
-    const input: MoveManyDialoguesInput = {
-      shotId,
-      dialogueIds,
-      deltaMs,
-      ...(options.sharedClipPolicy !== undefined
-        ? { sharedClipPolicy: options.sharedClipPolicy }
-        : {}),
-      ...(options.boundaryMode !== undefined
-        ? { boundaryMode: options.boundaryMode }
-        : {}),
-    };
-    return this.service.planMoveMany(project, input);
+    return this.service.planMoveMany(project, this.buildMoveManyInput(shotId, dialogueIds, deltaMs, options));
   }
 
   /** Commits a batch dialogue shift as a single History command. */
@@ -300,22 +270,11 @@ export class DialogueStore {
       boundaryMode?: BatchBoundaryMode;
     } = {},
   ): void {
-    const { project, shotId } = this.context();
-    const input: MoveManyDialoguesInput = {
-      shotId,
-      dialogueIds,
-      deltaMs,
-      ...(options.sharedClipPolicy !== undefined
-        ? { sharedClipPolicy: options.sharedClipPolicy }
-        : {}),
-      ...(options.boundaryMode !== undefined
-        ? { boundaryMode: options.boundaryMode }
-        : {}),
-    };
-    const next = this.service.moveMany(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Batch move dialogues');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.moveMany(project, this.buildMoveManyInput(shotId, dialogueIds, deltaMs, options)),
+      'Batch move dialogues',
+    );
   }
 
   resize(
@@ -323,37 +282,68 @@ export class DialogueStore {
     edge: ResizeDialogueInput['edge'],
     timeMs: number,
   ): void {
-    const { project, shotId } = this.context();
-    const input: ResizeDialogueInput = { shotId, dialogueId, edge, timeMs };
-    const next = this.service.resize(project, input);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Resize dialogue');
-    }
+    this.editShot(
+      (project, shotId) =>
+        this.service.resize(project, { shotId, dialogueId, edge, timeMs } satisfies ResizeDialogueInput),
+      'Resize dialogue',
+    );
   }
 
   remove(dialogueId: string): void {
-    const { project, shotId } = this.context();
-    const next = this.service.remove(project, shotId, dialogueId);
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Delete dialogue');
-    }
+    this.editShot(
+      (project, shotId) => this.service.remove(project, shotId, dialogueId),
+      'Delete dialogue',
+    );
   }
 
-  private context(): {
-    project: Project;
-    projectRoot: string;
-    shotId: string;
-  } {
+  private buildMoveManyInput(
+    shotId: string,
+    dialogueIds: readonly string[],
+    deltaMs: number,
+    options: {
+      sharedClipPolicy?: SharedAudioClipPolicy;
+      boundaryMode?: BatchBoundaryMode;
+    },
+  ): MoveManyDialoguesInput {
+    return {
+      shotId,
+      dialogueIds,
+      deltaMs,
+      ...(options.sharedClipPolicy !== undefined ? { sharedClipPolicy: options.sharedClipPolicy } : {}),
+      ...(options.boundaryMode !== undefined ? { boundaryMode: options.boundaryMode } : {}),
+    };
+  }
+
+  private editShot(mutation: (project: Project, shotId: string) => Project, label: string): void {
+    this.editorStore.editProject((project) => mutation(project, this.requireShotId()), {
+      label,
+      noProjectMessage: '请先打开项目并选择镜头。',
+    });
+  }
+
+  private editShotWithResult<T>(
+    mutation: (project: Project, shotId: string) => { project: Project; value: T },
+    label: string,
+  ): { project: Project; value: T; changed: boolean } {
+    return this.editorStore.editProjectWithResult((project) => mutation(project, this.requireShotId()), {
+      label,
+      noProjectMessage: '请先打开项目并选择镜头。',
+    });
+  }
+
+  private requireShotId(): string {
+    const shotId = this.shotSelection.getCurrentShotId();
+    if (!shotId) throw new Error('请先打开项目并选择镜头。');
+    return shotId;
+  }
+
+  private context(): { project: Project; shotId: string } {
     const snapshot = this.editorStore.getSnapshot();
     const shotId = this.shotSelection.getCurrentShotId();
     if (!snapshot || !shotId) {
       throw new Error('请先打开项目并选择镜头。');
     }
-    return {
-      project: snapshot.project,
-      projectRoot: snapshot.projectRoot,
-      shotId,
-    };
+    return { project: snapshot.project, shotId };
   }
 }
 

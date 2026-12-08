@@ -168,37 +168,41 @@ export class ShotStore {
   }
 
   move(shotId: string, targetIndex: number): Project {
-    const current = this.project();
-    const next = this.service.move(current, shotId, targetIndex);
-    if (next === current) return current;
-    this.editorStore.updateProject(next, 'Reorder shot');
-    return next;
+    return this.apply(
+      (current) => this.service.move(current, shotId, targetIndex),
+      'Reorder shot',
+    );
   }
 
   remove(shotId: string): Project {
-    const current = this.project();
-    const removedIndex = current.shots.findIndex(
-      (shot) => shot.id === shotId,
+    const { project, value: nextShotId } = this.editorStore.editProjectWithResult(
+      (current) => {
+        const removedIndex = current.shots.findIndex((shot) => shot.id === shotId);
+        const next = this.service.remove(current, shotId);
+        return {
+          project: next,
+          value:
+            this.currentShotId === shotId
+              ? next.shots[removedIndex]?.id ?? next.shots[removedIndex - 1]?.id ?? null
+              : undefined,
+        };
+      },
+      { label: 'Delete shot', noProjectMessage: '请先打开项目。' },
     );
-    const next = this.service.remove(current, shotId);
-    if (this.currentShotId === shotId) {
-      this.setCurrentShotId(
-        next.shots[removedIndex]?.id ??
-          next.shots[removedIndex - 1]?.id ??
-          null,
-      );
+    if (nextShotId !== undefined) {
+      this.setCurrentShotId(nextShotId);
     }
-    this.editorStore.updateProject(next, 'Delete shot');
-    return next;
+    return project;
   }
 
   private apply(
     mutation: (project: Project) => Project,
     label: string,
   ): Project {
-    const project = mutation(this.project());
-    this.editorStore.updateProject(project, label);
-    return project;
+    return this.editorStore.editProject(mutation, {
+      label,
+      noProjectMessage: '请先打开项目。',
+    });
   }
 
   private project(): Project {

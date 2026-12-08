@@ -10,7 +10,6 @@ import {
 } from '../../../src/domain';
 import { SubtitleRenderer } from '../../../src/renderer/features/subtitles/SubtitleRenderer';
 import { EditorProjectStore } from '../../../src/renderer/stores/EditorProjectStore';
-import { SubtitleStyleStore } from '../../../src/renderer/stores/subtitleStyleStore';
 import { DEFAULT_SUBTITLE_STYLE } from '../../../src/shared/preview/subtitle-layout';
 import { buildProject, IDS } from './testProject';
 
@@ -174,14 +173,14 @@ describe('SubtitleStyle R5 V1', () => {
     const project = projectWithSharedDialogues();
     const editor = new EditorProjectStore();
     editor.open('D:\\r5-style.pandastage', project);
-    const store = new SubtitleStyleStore(
-      editor,
-      new SubtitleStyleService({
-        now: () => new Date('2026-09-13T14:01:00.000Z'),
-      }),
-    );
+    const service = new SubtitleStyleService({
+      now: () => new Date('2026-09-13T14:01:00.000Z'),
+    });
 
-    store.update(IDS.subtitle, { strokeColor: '#000000', strokeWidth: 6 });
+    editor.editProject(
+      (current) => service.update(current, IDS.subtitle, { strokeColor: '#000000', strokeWidth: 6 }),
+      'Edit subtitle style',
+    );
     expect(editor.getSnapshot()).toMatchObject({
       dirty: true,
       revision: 1,

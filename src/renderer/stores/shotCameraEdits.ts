@@ -5,5 +5,5 @@ import { shotStore } from './shotStore';
 
 export function commitCameraFrame(snapshot: EditorProjectSnapshot, shotId: string, timeMs: number, pose: ManualCameraPose): void {
   if (editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shotId) return;
-  editorProjectStore.updateProject(setShotCameraKey(snapshot.project, shotId, timeMs, pose), '编辑相机框');
+  editorProjectStore.editProject((project) => setShotCameraKey(project, shotId, timeMs, pose), '编辑相机框');
 }

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
 import {
   getBoundAudioEndRange,
+  SubtitleStyleService,
   type AudioAsset,
   type Character,
   type SubtitleStylePatch,
@@ -11,7 +12,7 @@ import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
 import { shotStore } from '../../stores/shotStore';
-import { subtitleStyleStore } from '../../stores/subtitleStyleStore';
+const subtitleStyleService = new SubtitleStyleService();
 import { DecorativeIcon } from '../../ui';
 import { SubtitleStyleControls } from '../subtitles/SubtitleStyleControls';
 import {
@@ -347,7 +348,11 @@ export function DialogueInspector({
   const updateSubtitleStyle = (patch: SubtitleStylePatch): void => {
     report(
       'style',
-      () => subtitleStyleStore.update(dialogue.subtitleStyleId, patch),
+      () =>
+        editorProjectStore.editProject(
+          (current) => subtitleStyleService.update(current, dialogue.subtitleStyleId, patch),
+          { label: 'Edit subtitle style', noProjectMessage: '请先打开项目。' },
+        ),
       '字幕样式更新失败。',
     );
   };
