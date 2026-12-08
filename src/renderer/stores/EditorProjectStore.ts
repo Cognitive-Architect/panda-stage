@@ -244,14 +244,16 @@ export class EditorProjectStore {
       this.assertSnapshotCurrent(opts.guard);
     }
     const instanceId = this.activeProjectInstanceId;
-    const beforeJson = opts.guard ? JSON.stringify(current.project) : undefined;
+    const beforeJson = opts.guard
+      ? (opts.guard.projectJson ?? JSON.stringify(current.project))
+      : undefined;
     const result = transform(current.project, current);
     if (opts.guard) {
       this.assertSnapshotCurrent({
         ...opts.guard,
         snapshot: current,
         projectInstanceId: instanceId,
-        projectJson: opts.guard.projectJson ?? beforeJson,
+        projectJson: beforeJson,
       });
     } else if (
       this.snapshot !== current ||
@@ -265,6 +267,7 @@ export class EditorProjectStore {
       result.label ?? opts.label ?? 'Edit project',
       result.history ?? opts.history,
       result.replayEffects ?? opts.replayEffects,
+      beforeJson,
     );
     return {
       project: committed.project,
@@ -290,6 +293,7 @@ export class EditorProjectStore {
     label: string,
     options: ExecuteHistoryOptions = {},
     replayEffects: HistoryReplayEffects = {},
+    beforeJson?: string,
   ): { project: Project; changed: boolean } {
     if (rawProject === current.project) {
       return { project: current.project, changed: false };
@@ -297,7 +301,8 @@ export class EditorProjectStore {
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
-    if (JSON.stringify(project) === JSON.stringify(current.project)) {
+    const nextJson = JSON.stringify(project);
+    if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };
     }
     this.history.execute(
@@ -305,7 +310,7 @@ export class EditorProjectStore {
         label,
         current.project,
         project,
-        (next) => this.applyHistoryProject(next),
+        (next) => this.applyHistoryProject(next, next === project ? nextJson : undefined),
         replayEffects,
       ),
       options,
@@ -656,13 +661,13 @@ export class EditorProjectStore {
     }
   }
 
-  private applyHistoryProject(project: Project): void {
+  private applyHistoryProject(project: Project, projectJson?: string): void {
     const current = this.requireSnapshot();
     this.assertSameProject(current.project, project);
     this.snapshot = {
       ...current,
       project,
-      dirty: JSON.stringify(project) !== this.savedProjectJson,
+      dirty: (projectJson ?? JSON.stringify(project)) !== this.savedProjectJson,
       revision: current.revision + 1,
     };
     this.emit();
