@@ -1,12 +1,10 @@
 /**
  * Single shared decoder for the XFL `Edge@edges` / `Edge@cubics` grammar.
  *
- * C01-C (#1622) retired the two parallel decoders that lived in
- * `src/renderer/fla-import/parser-core/edge-decoder.ts` and
- * `src/main/services/fla-static-snapshot-svg-builder.ts`. Both re-implemented
- * twip coordinates, hex two's-complement decoding, tokenizing and the
- * move/line/quadratic/cubic/style-change command grammar. They now call this
- * module, which is the only implementation.
+ * C01-C (#1622 / #1623) retired the two parallel decoders that lived in
+ * `src/renderer/fla-import/parser-core/edge-decoder.ts` (deleted once sandbox
+ * shape rendering retired) and `src/main/services/fla-static-snapshot-svg-builder.ts`.
+ * This module is the sole XFL edge decoder.
  *
  * Grammar (twips, 1/20 px):
  *   `!` x y              absolute move
@@ -82,14 +80,6 @@ export interface FlaEdgeDecodeOptions {
    * decoding. Defaults to the shape path-command budget used by Main.
    */
   maxCommands?: number;
-  /**
-   * When `true` (sandbox inspection parser), malformed or out-of-range `S`
-   * selection markers still record `error` as a diagnostic but allow decoding
-   * to continue at subsequent valid geometry (R002). Slash errors (#745) and
-   * command-budget overflow always stop decoding. Defaults to `false` (strict
-   * fail-closed for Main rendering).
-   */
-  recoverSelectionErrors?: boolean;
 }
 
 /** Tokens that terminate a coordinate run. */
@@ -247,15 +237,12 @@ export function decodeFlaEdgeData(
   options: FlaEdgeDecodeOptions = {},
 ): FlaDecodedEdges {
   const maxCommands = options.maxCommands ?? FLA_EDGE_DEFAULT_MAX_COMMANDS;
-  const recoverSelectionErrors = options.recoverSelectionErrors === true;
   const commands: FlaPathCommand[] = [];
   const styleChanges: FlaEdgeStyleChange[] = [];
   let error: string | null = null;
-  let stop = false;
   const pushCommand = (command: FlaPathCommand): void => {
     if (commands.length >= maxCommands) {
       error ??= BUDGET_ERROR;
-      stop = true;
       return;
     }
     commands.push(command);
@@ -276,7 +263,7 @@ export function decodeFlaEdgeData(
     return true;
   };
 
-  while (i < tokens.length && !stop) {
+  while (i < tokens.length && !error) {
     const token = tokens[i] as string;
     switch (token) {
       case '!': {
@@ -409,7 +396,7 @@ export function decodeFlaEdgeData(
         i++;
         while (
           i < tokens.length &&
-          !stop &&
+          !error &&
           tokens[i] !== ');' &&
           tokens[i] !== ')' &&
           tokens[i] !== '!' &&
@@ -423,24 +410,19 @@ export function decodeFlaEdgeData(
       case 'S': {
         if (i + 1 >= tokens.length) {
           error ??= MALFORMED_SELECTION_ERROR;
-          if (!recoverSelectionErrors) stop = true;
           i++;
           break;
         }
         const selectionToken = tokens[i + 1] as string;
         if (!/^\d+$/u.test(selectionToken)) {
           error ??= MALFORMED_SELECTION_ERROR;
-          if (!recoverSelectionErrors) stop = true;
-          // If the next token is already a command (e.g. `S!200 200`), only
-          // consume `S` so the subsequent command is not swallowed.
-          i += FLA_EDGE_COMMAND_TOKENS.has(selectionToken) ? 1 : 2;
+          i += 2;
           break;
         }
         const selectionMask = Number(selectionToken);
         if (!Number.isSafeInteger(selectionMask) || selectionMask < 1 || selectionMask > 7) {
           error ??=
             selectionMask === 0 ? UNSUPPORTED_SELECTION_ZERO_ERROR : UNSUPPORTED_SELECTION_ERROR;
-          if (!recoverSelectionErrors) stop = true;
           i += 2;
           break;
         }
@@ -469,7 +451,6 @@ export function decodeFlaEdgeData(
           error ??= xToken === undefined || FLA_EDGE_COMMAND_TOKENS.has(xToken)
             ? BARE_SLASH_ERROR
             : MALFORMED_SLASH_ERROR;
-          stop = true;
           i++;
           break;
         }
@@ -486,7 +467,6 @@ export function decodeFlaEdgeData(
           Number.isNaN(startY)
         ) {
           error ??= MALFORMED_SLASH_ERROR;
-          stop = true;
           i++;
           break;
         }
@@ -506,7 +486,7 @@ export function decodeFlaEdgeData(
   }
 
   // A path that ends exactly on its subpath start is closed by the author.
-  if (!stop && currentX === startX && currentY === startY) {
+  if (!error && currentX === startX && currentY === startY) {
     const last = commands[commands.length - 1];
     if (last && last.type !== 'Z') pushCommand({ type: 'Z' });
   }

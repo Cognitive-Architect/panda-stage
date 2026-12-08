@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import { FLAParser } from '../../src/renderer/fla-import/parser-core/fla-parser';
-import { decodeFlaEdgeCoordinate } from '../../src/shared/fla-edge-decoder';
-import { decodeEdgesWithStyleChanges } from '../../src/renderer/fla-import/parser-core/edge-decoder';
+import { decodeFlaEdgeCoordinate, decodeFlaEdgeData } from '../../src/shared/fla-edge-decoder';
 import { vi } from 'vitest';
 
 const fixedPointCases: Array<[string, number]> = [
@@ -112,7 +111,7 @@ async function parseMorphDocument(coordinate: string, attributes: Record<string,
 
 describe('XFL signed fixed-point coordinate decoding', () => {
   it.each(fixedPointCases)('decodes edge coordinate %s', (coordinate, expected) => {
-    const { commands } = decodeEdgesWithStyleChanges(`!${coordinate} 0`);
+    const { commands } = decodeFlaEdgeData(`!${coordinate} 0`);
     expect(commands[0]).toEqual({ type: 'M', x: expected, y: 0 });
   });
 
