@@ -104,7 +104,9 @@ describe('OPT-01B (#1394): eliminate duplicate Shot eval in formal export', () =
   it('evaluates the Shot once per formal export frame (down from 2) while preserving author-frame clock, subtitles, and object export', () => {
     const { project, shot, dialogueIdA, dialogueIdB } = buildFormalExportFixture();
     const subtitleCues = buildDialogueSubtitleCues(shot.dialogues);
-    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
+    // #1616: the one-per-frame Shot evaluation now runs over the prepared
+    // structure; the count contract is unchanged.
+    const evalSpy = vi.spyOn(evaluateShotModule, 'evaluatePreparedShotAtTime');
 
     // Test boundary, 24fps, and 60fps fractional timestamps.
     const testCases: Array<{ timeMs: number; expectedDialogueId: string | null }> = [
@@ -122,9 +124,11 @@ describe('OPT-01B (#1394): eliminate duplicate Shot eval in formal export', () =
       evalSpy.mockClear();
       const result = evaluateFormalExportFrame(project, shot, timeMs, subtitleCues);
 
-      // Exactly 1 evaluateShotAtTime call per formal export frame (eliminated the redundant pre-eval for subtitle timeMs).
+      // Exactly 1 Shot evaluation per formal export frame, over the prepared
+      // structure for this frozen snapshot (no redundant pre-eval).
       expect(evalSpy).toHaveBeenCalledTimes(1);
-      expect(evalSpy).toHaveBeenCalledWith(shot, timeMs, project, {
+      expect(evalSpy.mock.calls[0]![1]).toBe(timeMs);
+      expect(evalSpy.mock.calls[0]![2]).toEqual({
         graphicFrameTimeMs: resolveExportFrameAuthoringTime(timeMs, shot.durationMs),
       });
 
@@ -215,6 +219,7 @@ describe('OPT-01B (#1394): eliminate duplicate Shot eval in formal export', () =
     } as unknown as Shot;
     const project = { width: 1920, height: 1080, characters: [], shots: [shot] } as unknown as Project;
 
+    // Speaker-focus camera preparation still samples the pure Shot entry.
     const evalSpy = vi.spyOn(evaluateShotModule, 'evaluateShotAtTime');
     const plan = prepareSpeakerFocusCamera(project, shot);
 

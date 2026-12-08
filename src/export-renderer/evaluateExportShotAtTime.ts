@@ -1,9 +1,11 @@
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
   normalizeShotTimeMs,
+  prepareShot,
   projectShotDialogueVisual,
   resolveExportFrameAuthoringTime,
   type EvaluatedShot,
+  type PreparedShot,
   type Project,
   type Shot,
 } from '../domain';
@@ -24,11 +26,12 @@ export function evaluateExportShotAtTime(
   activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
+  preparedShot: PreparedShot = prepareShot(project, shot),
 ): EvaluatedShot {
   const visual = projectShotDialogueVisual(
     project,
     shot,
-    evaluateShotAtTime(shot, requestedTimeMs, project, {
+    evaluatePreparedShotAtTime(preparedShot, requestedTimeMs, {
       graphicFrameTimeMs: resolveExportFrameAuthoringTime(requestedTimeMs, shot.durationMs),
     }),
     activeDialogueId,
@@ -53,6 +56,7 @@ export function evaluateFormalExportFrame(
   subtitleCues: readonly SubtitleCue[],
   dialogueSilence?: DialogueSilence,
   outputLayerId?: string,
+  preparedShot?: PreparedShot,
 ): ExportFrameEvaluation {
   const subtitle = evaluateSubtitleAtTime(
     subtitleCues,
@@ -66,6 +70,7 @@ export function evaluateFormalExportFrame(
       subtitle?.id ?? null,
       dialogueSilence,
       outputLayerId,
+      preparedShot,
     ),
   );
   return { subtitle, evaluatedShot };

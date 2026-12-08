@@ -543,7 +543,11 @@ describe('SelectableLayer interaction adapter', () => {
     expect(resources).toContain('disposeResource');
     expect(stage).toContain('listShotRuntimeImageAssets');
     expect(stage).toContain('buildEditorTemporalCanvasModel');
-    expect(temporalModel).toContain('evaluateShotAtTime(');
+    // #1616: the Canvas consumes the one formal PreparedShot evaluation seam
+    // and never bypasses it with an ad-hoc per-call preparation.
+    expect(temporalModel).toContain('evaluatePreparedShotAtTime(');
+    expect(temporalModel).toContain('prepareShotCached(');
+    expect(temporalModel).not.toContain('evaluateShotAtTime(');
     expect(temporalModel).toContain('projectShotDialogueVisual(');
     expect(stage).toContain('data-temporal-inspection');
     expect(stage).toContain('dropDisabled={!snapshot || !shot}');

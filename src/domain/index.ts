@@ -31,6 +31,7 @@ export * from './animation-time-link';
 export {
   assertLayerClipFinalScalesInBounds,
   evaluateLayerPreTrackState,
+  evaluatePreparedShotAtTime,
   evaluateShotAtTime,
   normalizeShotTimeMs,
   resolveEffectiveMouthCue,
@@ -39,7 +40,10 @@ export type {
   EvaluatedLayer,
   EvaluatedLayerPreTrackState,
   EvaluatedShot,
+  LayerEvaluationIndex,
+  ShotEvaluationOptions,
 } from './evaluate-shot-at-time';
+export * from './prepared-shot';
 
 export * from './animation-track-ops';
 export * from './evaluate-animation-core';

@@ -537,7 +537,11 @@ describe('Product Preview mouth integration - Phase 3 C', () => {
       'utf8',
     );
 
-    expect(overlay).toContain('evaluateShotAtTime(');
+    // #1616: one preparation per Snapshot feeds the formal evaluator; the
+    // overlay must not fall back to a per-frame ad-hoc preparation.
+    expect(overlay).toContain('evaluatePreparedShotAtTime(');
+    expect(overlay).toContain('prepareShotCached(');
+    expect(overlay).not.toContain('evaluateShotAtTime(');
     expect(overlay).toContain('evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)');
     expect(overlay).toContain('projectProductPreviewDialogue(');
     expect(overlay).toContain('activeCue?.id ?? null');

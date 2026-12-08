@@ -9,7 +9,8 @@ import {
 } from './models/flaGraphicStructure';
 import { evaluateFlaGraphicVisual } from './evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
-import { evaluateShotAtTime } from './evaluate-shot-at-time';
+import { evaluatePreparedShotAtTime } from './evaluate-shot-at-time';
+import { prepareShot } from './prepared-shot';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
 import { resolveLayerVisualParts } from './selectors/visualParts';
@@ -202,11 +203,12 @@ function characterVisibleDuringMouthOpen(
     ]),
   ].sort((left, right) => left - right);
 
+  const preparedShot = prepareShot(project, shot);
   for (let index = 0; index < stateChangeTimes.length; index += 1) {
     const segmentStartMs = stateChangeTimes[index]!;
     const segmentEndMs = stateChangeTimes[index + 1] ?? activeEndMs;
     if (segmentStartMs >= segmentEndMs) continue;
-    const visible = evaluateShotAtTime(shot, segmentStartMs, project).layers.some(
+    const visible = evaluatePreparedShotAtTime(preparedShot, segmentStartMs).layers.some(
       (layer) => characterLayerIds.has(layer.id) && layer.visible,
     );
     if (!visible) continue;
@@ -236,8 +238,9 @@ function addShotVisualAssets(
     const asset = project.assets.find((candidate) => candidate.id === assetId);
     if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage);
   }
+  const preparedShot = prepareShot(project, shot);
   for (const timeMs of shotVisualSampleTimes(shot)) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(preparedShot, timeMs);
     const projected = projectShotMouth(project, shot, evaluatedShot, null);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
       const poseLayer = projected.layers[layerIndex];
@@ -392,8 +395,9 @@ function addShotAnimationMedia(
     }
     return bucket;
   };
+  const preparedShot = prepareShot(project, shot);
   for (const timeMs of [...sampleTimes].sort((left, right) => left - right)) {
-    const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
+    const evaluatedShot = evaluatePreparedShotAtTime(preparedShot, timeMs);
     for (const evaluatedLayer of evaluatedShot.layers) {
       if (!evaluatedLayer.visible || (outputLayerId && evaluatedLayer.id !== outputLayerId)) continue;
       const layer = shot.layers.find((candidate) => candidate.id === evaluatedLayer.id);
