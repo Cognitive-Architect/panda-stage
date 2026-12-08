@@ -664,22 +664,5 @@ export function retimeTargetKeySpanDuration<TTrack extends AnimationTrack>(
 ): TTrack[] {
   const plan = planTargetKeySpanDuration(tracks, target, shotDurationMs, input);
   if (!plan.changed) return tracks as TTrack[];
-  const moveMap = new Map(
-    plan.moves.map((move) => [move.fromTimeMs, move.toTimeMs]),
-  );
-  return tracks.map((track) => {
-    if (!sameAnimationTarget(track.target, target)) return track;
-    if (!track.keys.some((key) => moveMap.has(key.timeMs))) return track;
-    return AnimationTrackSchema.parse({
-      ...track,
-      keys: track.keys
-        .map((key) => {
-          const nextTimeMs = moveMap.get(key.timeMs);
-          return nextTimeMs !== undefined
-            ? { ...key, timeMs: nextTimeMs }
-            : key;
-        })
-        .sort((left, right) => left.timeMs - right.timeMs),
-    }) as TTrack;
-  });
+  return applyTargetKeyMoves(tracks, target, plan.moves);
 }
