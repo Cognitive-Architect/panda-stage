@@ -44,6 +44,7 @@ import type {
   FlaStaticSnapshotDisplaySource,
   FlaStaticSnapshotDisplaySourceExecution,
 } from './fla-static-snapshot-display-list-adapter';
+import type { FlaArchiveEntry } from './fla-import-preflight-service';
 import { createFlaStaticSnapshotBitmapMediaLookup } from './fla-static-snapshot-media-resolver';
 import {
   FLA_STATIC_SNAPSHOT_LIMITS,
@@ -108,6 +109,8 @@ export interface FlaStaticSnapshotSource {
   sha256: string;
   /** SHA-256 of the selected FLA file before any in-memory recovery. */
   originalSourceSha256?: string;
+  /** Main-owned preflight-validated ZIP entries bound to `bytes` (R003). */
+  archiveEntries?: readonly FlaArchiveEntry[];
   /** Main-owned bitmap metadata or legacy decoded inspection media. */
   media?: FlaInspectionIR['media'];
   loadMedia?: () => Promise<FlaInspectionIR['media']>;
@@ -270,7 +273,12 @@ export class FlaStaticSnapshotRenderSession {
     }
     if (cached) this.clearPreparedDisplaySource();
     const epochAtStart = this.preparedDisplaySourceEpoch;
-    const prepared = await prepareFlaStaticSnapshotDisplaySource(source.bytes, operation, execution);
+    const prepared = await prepareFlaStaticSnapshotDisplaySource(
+      source.bytes,
+      operation,
+      execution,
+      source.archiveEntries,
+    );
     if (!prepared.ok) {
       finishIssue762Profile('fla.snapshot.prepared-source.cache-miss', cacheStartedAt, {
         sourceSha256: source.sha256,
@@ -474,7 +482,17 @@ export class FlaStaticSnapshotRenderSession {
     // supersede can interrupt the SVG build or rasterization below.
     this.active.set(requestId, active);
 
-    const prepared = await this.getPreparedDisplaySource(sessionId, source, 'preview', true);
+    const previewExecution: FlaStaticSnapshotDisplaySourceExecution = {
+      shouldContinue: () => !active.settled,
+      yieldToEventLoop: () => new Promise<void>((resolve) => setImmediate(resolve)),
+    };
+    const prepared = await this.getPreparedDisplaySource(
+      sessionId,
+      source,
+      'preview',
+      true,
+      previewExecution,
+    );
     if (active.settled) return active.settledPromise;
     if (!prepared.ok) {
       this.settleActive(active, this.previewError(prepared.code, prepared.message, requestId));

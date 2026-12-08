@@ -222,4 +222,40 @@ describe('parser adapter delegates to the shared decoder', () => {
     expect(adapter.commands).toEqual(shared.commands);
     expect(adapter.styleChanges).toEqual(shared.styleChanges);
   });
+
+  it('recovers subsequent valid geometry after malformed selection markers in sandbox mode while Main stays strict (R002)', () => {
+    const edge = '!0 0|100 0S9!200 200|300 300';
+    const strict = decodeFlaEdgeData(edge);
+    expect(strict.error).toBe('Unsupported mid-edge selection marker');
+    expect(strict.commands).toEqual([
+      { type: 'M', x: 0, y: 0 },
+      { type: 'L', x: 5, y: 0 },
+    ]);
+
+    const recovered = decodeFlaEdgeData(edge, { recoverSelectionErrors: true });
+    expect(recovered.error).toBe('Unsupported mid-edge selection marker');
+    expect(recovered.commands).toEqual([
+      { type: 'M', x: 0, y: 0 },
+      { type: 'L', x: 5, y: 0 },
+      { type: 'M', x: 10, y: 10 },
+      { type: 'L', x: 15, y: 15 },
+    ]);
+
+    const adapter = decodeRendererEdges(edge);
+    expect(adapter.commands).toEqual(recovered.commands);
+    expect(adapter.error).toBe('Unsupported mid-edge selection marker');
+
+    // Bare slash and budget overflow still stop decoding even in recovery mode.
+    const bareSlash = decodeFlaEdgeData('!0 0|100 0/!200 200|300 300', {
+      recoverSelectionErrors: true,
+    });
+    expect(bareSlash.error).toBe('Unsupported bare slash command');
+    expect(bareSlash.commands).toHaveLength(2);
+
+    const budget = decodeFlaEdgeData('!0 0|100 0S9!200 200|300 300', {
+      maxCommands: 3,
+      recoverSelectionErrors: true,
+    });
+    expect(budget.commands).toHaveLength(3);
+  });
 });

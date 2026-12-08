@@ -670,6 +670,7 @@ function toSnapshotSource(
     basename,
     sha256: sha256.toLowerCase(),
     originalSourceSha256: session.originalSourceSha256?.toLowerCase() ?? sha256.toLowerCase(),
+    archiveEntries: session.archiveEntries,
     media: session.ir.media,
     loadMedia: session.loadMedia,
   };

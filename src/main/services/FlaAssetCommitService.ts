@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import type { FlaArchiveEntry } from './fla-import-preflight-service';
 import {
   FlaInspectionIRSchema,
   FlaBitmapMediaIRSchema,
@@ -51,6 +52,8 @@ export interface FlaAssetCommitSession {
    * renderable source".
    */
   sourceBytes?: Uint8Array;
+  /** Main-owned preflight-validated ZIP entries bound to `sourceBytes` (R003). */
+  archiveEntries?: readonly FlaArchiveEntry[];
 }
 
 export interface FlaAssetCommitProjectSnapshot {

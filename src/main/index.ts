@@ -685,25 +685,27 @@ async function initialize(): Promise<void> {
   // existing FLA inspection session to obtain source bytes (same
   // sessionId), and delegates rasterization to a sandboxed window.
   const flaSnapshotWindowManager = new FlaStaticSnapshotWindowManager();
+  const flaSessionSourceLookup = {
+    getSource: (sessionId: string) => {
+      const session = flaImportService.getSession(sessionId);
+      if (!session) return null;
+      const { sourceBytes } = session;
+      const { basename, sha256 } = session.ir.source;
+      if (!sourceBytes || !basename || !sha256) return null;
+      return {
+        bytes: sourceBytes,
+        basename,
+        sha256,
+        originalSourceSha256: session.originalSourceSha256 ?? sha256,
+        archiveEntries: session.archiveEntries,
+        media: session.ir.media,
+        loadMedia: session.loadMedia,
+      };
+    },
+  };
   const flaSnapshotSession = new FlaStaticSnapshotRenderSession({
     rasterizer: flaSnapshotWindowManager,
-    sourceLookup: {
-      getSource: (sessionId) => {
-        const session = flaImportService.getSession(sessionId);
-        if (!session) return null;
-        const { sourceBytes } = session;
-        const { basename, sha256 } = session.ir.source;
-        if (!sourceBytes || !basename || !sha256) return null;
-        return {
-          bytes: sourceBytes,
-          basename,
-          sha256,
-          originalSourceSha256: session.originalSourceSha256 ?? sha256,
-          media: session.ir.media,
-          loadMedia: session.loadMedia,
-        };
-      },
-    },
+    sourceLookup: flaSessionSourceLookup,
   });
   flaSnapshotRenderSession = flaSnapshotSession;
   flaPartPreviewService = new FlaPartPreviewService({
@@ -818,16 +820,7 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     sequenceService: flaFrameSequenceService,
     commitService: flaFrameSequenceCommitService,
-    sourceLookup: {
-      getSource: (sessionId) => {
-        const session = flaImportService.getSession(sessionId);
-        if (!session) return null;
-        const { sourceBytes } = session;
-        const { basename, sha256 } = session.ir.source;
-        if (!sourceBytes || !basename || !sha256) return null;
-        return { bytes: sourceBytes, basename, sha256, media: session.ir.media, loadMedia: session.loadMedia };
-      },
-    },
+    sourceLookup: flaSessionSourceLookup,
   });
   flaGraphicInstanceCommitService = new FlaGraphicInstanceCommitService({
     projectService,

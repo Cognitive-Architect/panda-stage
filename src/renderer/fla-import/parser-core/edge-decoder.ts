@@ -20,10 +20,11 @@ import { decodeFlaEdgeData, type FlaEdgeStyleChange } from '../../../shared/fla-
 /** Style change record for tracking mid-path style changes. */
 export type StyleChange = FlaEdgeStyleChange;
 
-/** Extended edge result with style changes. */
+/** Extended edge result with style changes and optional diagnostic error. */
 export interface EdgeWithStyleChanges {
   commands: PathCommand[];
   styleChanges: StyleChange[];
+  error?: string | null;
 }
 
 let DEBUG_EDGES = false;
@@ -49,7 +50,9 @@ export function decodeEdges(edgeStr: string, debug?: boolean): PathCommand[] {
 }
 
 export function decodeEdgesWithStyleChanges(edgeStr: string, debug?: boolean): EdgeWithStyleChanges {
-  const { commands, styleChanges } = decodeFlaEdgeData(edgeStr);
+  const { commands, styleChanges, error } = decodeFlaEdgeData(edgeStr, {
+    recoverSelectionErrors: true,
+  });
   if (debug ?? DEBUG_EDGES) {
     if (commands.length > 0) {
       const count = (type: PathCommand['type']): number =>
@@ -59,8 +62,11 @@ export function decodeEdgesWithStyleChanges(edgeStr: string, debug?: boolean): E
         console.log(`Style changes: ${styleChanges.length}`);
       }
     }
+    if (error) {
+      console.warn(`Edge decode diagnostic: ${error}`);
+    }
   }
-  return { commands, styleChanges };
+  return error ? { commands, styleChanges, error } : { commands, styleChanges };
 }
 
 /** Parse a complete edge element from XML, returning a single edge. */
@@ -88,7 +94,9 @@ export function parseEdgeWithStyleChanges(edgeElement: globalThis.Element): Edge
 
   // `cubics` is higher fidelity than `edges` when both are authored.
   const dataAttr = edgeElement.getAttribute('cubics') ?? edgeElement.getAttribute('edges') ?? '';
-  const { commands, styleChanges } = decodeFlaEdgeData(dataAttr);
+  const { commands, styleChanges } = decodeFlaEdgeData(dataAttr, {
+    recoverSelectionErrors: true,
+  });
 
   if (styleChanges.length === 0 || !EDGE_SPLITTING_ON_STYLE_CHANGE) {
     return [

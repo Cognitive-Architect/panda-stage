@@ -344,6 +344,7 @@ export class FlaImportService {
       originalSourceSha256:
         session.trace?.originalSourceSha256 ?? session.ir.source.sha256,
       sourceBytes: session.workerSource.bytes,
+      archiveEntries: session.archiveEntries,
       loadMedia: () => this.loadMedia(session),
       hydrateMedia: (mediaId) => this.hydrateMedia(session, mediaId),
     };

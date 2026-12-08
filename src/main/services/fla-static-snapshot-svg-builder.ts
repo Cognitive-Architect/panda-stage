@@ -35,7 +35,7 @@ import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaPreflightError,
   indexFlaArchive,
-  readFlaArchiveEntryText,
+  readFlaArchiveEntryTextAsync,
   type FlaArchiveEntry,
 } from './fla-import-preflight-service';
 import {
@@ -247,37 +247,42 @@ async function parseArchive(
   bytes: Uint8Array,
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  prevalidatedEntries?: readonly FlaArchiveEntry[],
 ): Promise<{ ok: true; archive: ParsedArchive } | { ok: false; code: FlaStaticSnapshotPreviewErrorCode; message: string }> {
   if (bytes.byteLength > MAX_SOURCE_BYTES) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'FLA source exceeds the byte limit' };
   }
-  const eocd = detectEocdDiscrepancy(bytes);
-  if (!eocd.eocdFound) {
-    return { ok: false, code: 'RENDER_FAILED', message: 'EOCD signature not found' };
-  }
-  if (eocd.centralDirectoryDeclaredBytes !== null && eocd.centralDirectoryActualBytes !== null &&
-      eocd.centralDirectoryDeclaredBytes > eocd.centralDirectoryActualBytes) {
-    return { ok: false, code: 'RENDER_FAILED', message: 'EOCD over-declares central directory size' };
-  }
-  // One archive index for the whole product (C01-C #1622). Main used to re-open
-  // the source with its own ZIP reader here, duplicating the import preflight's
-  // entry walk with weaker checks. The index below is the same validated index
-  // the import path uses: path safety and collision, compression method,
-  // encryption, local-versus-central agreement and per-entry budgets.
+  // Reuse the live FlaImportService session's preflight-validated entry index
+  // when available (R003), avoiding a second ZIP central-directory walk.
+  // Standalone bytes callers fall back to `indexFlaArchive(bytes)` so they
+  // still run the exact same structural and budget checks.
   let entries: readonly FlaArchiveEntry[];
   const zipStartedAt = startIssue762Profile();
-  try {
-    entries = indexFlaArchive(bytes).entries;
-  } catch (error) {
-    return {
-      ok: false,
-      code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
-      message: `Failed to open FLA archive: ${String(error)}`,
-    };
+  if (prevalidatedEntries) {
+    entries = prevalidatedEntries;
+  } else {
+    const eocd = detectEocdDiscrepancy(bytes);
+    if (!eocd.eocdFound) {
+      return { ok: false, code: 'RENDER_FAILED', message: 'EOCD signature not found' };
+    }
+    if (eocd.centralDirectoryDeclaredBytes !== null && eocd.centralDirectoryActualBytes !== null &&
+        eocd.centralDirectoryDeclaredBytes > eocd.centralDirectoryActualBytes) {
+      return { ok: false, code: 'RENDER_FAILED', message: 'EOCD over-declares central directory size' };
+    }
+    try {
+      entries = indexFlaArchive(bytes).entries;
+    } catch (error) {
+      return {
+        ok: false,
+        code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+        message: `Failed to open FLA archive: ${String(error)}`,
+      };
+    }
   }
   finishIssue762Profile(`fla.${operation}.zip-open`, zipStartedAt, {
     sourceByteLength: bytes.byteLength,
     sourceEntryCount: entries.length,
+    reusedSessionIndex: Boolean(prevalidatedEntries),
   });
   const docDocEntry = entries.find((entry) => entry.name === 'DOMDocument.xml');
   if (!docDocEntry) {
@@ -289,7 +294,7 @@ async function parseArchive(
   }
   let docXml: string;
   try {
-    docXml = readFlaArchiveEntryText(bytes, docDocEntry, MAX_XML_BYTES);
+    docXml = await readFlaArchiveEntryTextAsync(bytes, docDocEntry, MAX_XML_BYTES);
   } catch (error) {
     return {
       ok: false,
@@ -309,7 +314,7 @@ async function parseArchive(
     }
     let xml: string;
     try {
-      xml = readFlaArchiveEntryText(bytes, entry, MAX_XML_BYTES);
+      xml = await readFlaArchiveEntryTextAsync(bytes, entry, MAX_XML_BYTES);
     } catch (error) {
       return {
         ok: false,
@@ -2646,8 +2651,9 @@ export async function prepareFlaStaticSnapshotDisplaySource(
   bytes: Uint8Array,
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  prevalidatedEntries?: readonly FlaArchiveEntry[],
 ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
-  const archive = await parseArchive(bytes, operation, execution);
+  const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries);
   if (!archive.ok) return archive;
   const adaptStartedAt = startIssue762Profile();
   const adapted = await displaySourceFromArchive(archive.archive, execution);

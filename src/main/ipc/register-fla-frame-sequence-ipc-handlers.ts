@@ -102,7 +102,12 @@ const defaultBuildFrameSource = async function* buildFrameSource(
   // for the selected logical target on both calls.
   const media = source.loadMedia ? await source.loadMedia() : source.media;
   const resolveBitmapMedia = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
-  const prepared = await prepareFlaStaticSnapshotDisplaySource(source.bytes, 'catalog');
+  const prepared = await prepareFlaStaticSnapshotDisplaySource(
+    source.bytes,
+    'catalog',
+    undefined,
+    source.archiveEntries,
+  );
   if (!prepared.ok) {
     throw new Error(`R2 display source preparation failed: ${prepared.message}`);
   }
