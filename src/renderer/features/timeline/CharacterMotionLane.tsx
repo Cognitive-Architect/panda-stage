@@ -1,3 +1,4 @@
+import { editMotionKeys } from './editMotionKeys';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
   useEffect,
@@ -701,10 +702,12 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const next = deleteMouthCueEvent(snapshot.project, shot.id, layer.id, eventId);
-      if (next !== snapshot.project) {
-        editorProjectStore.updateProject(next, '删除角色嘴型');
-      }
+      editMotionKeys(
+        snapshot,
+        instanceId,
+        '删除角色嘴型',
+        (project) => deleteMouthCueEvent(project, shot.id, layer.id, eventId),
+      );
       setSelectedMouthCueId((current) => (current === eventId ? null : current));
     } catch (operationError) {
       setError(errorText(operationError));
@@ -1190,16 +1193,18 @@ export function CharacterMotionLane({
     }
     try {
       setError(null);
-      const next = activeTargetAdapter.pastePose(snapshot.project, {
-        shotId: shot.id,
-        layerId: layer.id,
-        targetId: activeTarget,
-        targetTimeMs: currentTimeMs,
-        pose: clipboard.pose,
-      });
-      if (next !== snapshot.project) {
-        editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.paste);
-      }
+      const next = editMotionKeys(
+        snapshot,
+        instanceId,
+        activeTargetAdapter.undoLabels.paste,
+        (project) => activeTargetAdapter.pastePose(project, {
+          shotId: shot.id,
+          layerId: layer.id,
+          targetId: activeTarget,
+          targetTimeMs: currentTimeMs,
+          pose: clipboard.pose,
+        }),
+      );
       // #1506 F7 / #1507 G1: keep the selection identity-based inside an instance copy.
       const pastedEdit = instanceEdit
         ? resolveCharacterActionInstanceEditForInput(next, {
@@ -1292,28 +1297,35 @@ export function CharacterMotionLane({
       // #1506 F7: instance-copy deletes address the SOURCE frame identity, never
       // the (possibly off-grid or seek-snapped) Shot projection.
       if (instanceSelectionActive && singleSelectedSourceFrameTimeMs !== null) {
-        if (!activeTargetAdapter.instanceDeleteKey) return;
+        const { instanceDeleteKey } = activeTargetAdapter;
+        if (!instanceDeleteKey) return;
         const selectionEdit = resolveSelectionInstanceEdit(snapshot.project);
-        const next = activeTargetAdapter.instanceDeleteKey(
-          snapshot.project,
-          selectionEdit,
-          activeTarget,
-          singleSelectedSourceFrameTimeMs,
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          activeTargetAdapter.undoLabels.delete,
+          (project) => instanceDeleteKey(
+            project,
+            selectionEdit,
+            activeTarget,
+            singleSelectedSourceFrameTimeMs,
+          ),
         );
-        if (next !== snapshot.project) {
-          editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.delete);
-        }
         setSelectedKey(null);
         return;
       }
       if (singleSelectedKeyTime === null) return;
-      const next = activeTargetAdapter.deleteKey(snapshot.project, {
-        shotId: shot.id,
-        layerId: layer.id,
-        targetId: activeTarget,
-        timeMs: singleSelectedKeyTime,
-      });
-      editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.delete);
+      editMotionKeys(
+        snapshot,
+        instanceId,
+        activeTargetAdapter.undoLabels.delete,
+        (project) => activeTargetAdapter.deleteKey(project, {
+          shotId: shot.id,
+          layerId: layer.id,
+          targetId: activeTarget,
+          timeMs: singleSelectedKeyTime,
+        }),
+      );
       setSelectedKey(null);
     } catch (operationError) {
       setError(errorText(operationError));
@@ -1343,30 +1355,35 @@ export function CharacterMotionLane({
     try {
       setError(null);
       if (instanceSelectionActive && singleSelectedSourceFrameTimeMs !== null) {
-        if (!activeTargetAdapter.instanceSetEasing) return;
+        const { instanceSetEasing } = activeTargetAdapter;
+        if (!instanceSetEasing) return;
         const selectionEdit = resolveSelectionInstanceEdit(snapshot.project);
-        const next = activeTargetAdapter.instanceSetEasing(
-          snapshot.project,
-          selectionEdit,
-          activeTarget,
-          singleSelectedSourceFrameTimeMs,
-          interpolationToNext,
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          activeTargetAdapter.undoLabels.easing,
+          (project) => instanceSetEasing(
+            project,
+            selectionEdit,
+            activeTarget,
+            singleSelectedSourceFrameTimeMs,
+            interpolationToNext,
+          ),
         );
-        if (next !== snapshot.project) {
-          editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.easing);
-        }
         return;
       }
-      const next = activeTargetAdapter.setEasing(snapshot.project, {
-        shotId: shot.id,
-        layerId: layer.id,
-        targetId: activeTarget,
-        timeMs: singleSelectedKeyTime,
-        interpolationToNext,
-      });
-      if (next !== snapshot.project) {
-        editorProjectStore.updateProject(next, activeTargetAdapter.undoLabels.easing);
-      }
+      editMotionKeys(
+        snapshot,
+        instanceId,
+        activeTargetAdapter.undoLabels.easing,
+        (project) => activeTargetAdapter.setEasing(project, {
+          shotId: shot.id,
+          layerId: layer.id,
+          targetId: activeTarget,
+          timeMs: singleSelectedKeyTime,
+          interpolationToNext,
+        }),
+      );
     } catch (operationError) {
       setError(errorText(operationError));
     }
@@ -1543,7 +1560,8 @@ export function CharacterMotionLane({
             // #1506 F7: a projected source-key drag commits the exact source
             // frame delta and re-selects the real new source identities.
             if (instanceRow && instanceRefs && instanceEdit && detail?.sourceDeltaFrames !== undefined) {
-              if (detail.sourceDeltaFrames === 0) return;
+              const { sourceDeltaFrames } = detail;
+              if (sourceDeltaFrames === 0) return;
               if (!isCurrentCharacterMotionContext({
                 adapter: targetAdapter,
                 snapshot,
@@ -1558,7 +1576,8 @@ export function CharacterMotionLane({
                 reportStale();
                 return;
               }
-              if (!targetAdapter.instanceRetimeKeys) return;
+              const { instanceRetimeKeys } = targetAdapter;
+              if (!instanceRetimeKeys) return;
               // #1507 G1: commit through the gesture's captured identity; a
               // re-rendered copy must not inherit an older gesture's drag.
               const capturedIdentity = detail.sourceIdentity;
@@ -1597,26 +1616,25 @@ export function CharacterMotionLane({
                 reportStale();
                 return;
               }
-              const next = targetAdapter.instanceRetimeKeys(
-                snapshot.project,
-                commitEdit,
-                targetKey,
-                fromFrames as number[],
-                detail.sourceDeltaFrames,
+              editMotionKeys(
+                snapshot,
+                instanceId,
+                fromTimesMs.length === 1
+                  ? targetAdapter.undoLabels.retimeSingle
+                  : targetAdapter.undoLabels.retimeBatch,
+                (project) => instanceRetimeKeys(
+                  project,
+                  commitEdit,
+                  targetKey,
+                  fromFrames as number[],
+                  sourceDeltaFrames,
+                ),
               );
-              if (next !== snapshot.project) {
-                editorProjectStore.updateProject(
-                  next,
-                  fromTimesMs.length === 1
-                    ? targetAdapter.undoLabels.retimeSingle
-                    : targetAdapter.undoLabels.retimeBatch,
-                );
-              }
               const movedFrames = (fromFrames as number[])
                 .map((sourceFrameTimeMs) =>
                   frameTimeMs(
                     Math.round((sourceFrameTimeMs * TIMELINE_FPS) / 1_000)
-                      + detail.sourceDeltaFrames!,
+                      + sourceDeltaFrames,
                   ))
                 .sort((left, right) => left - right);
               const movedShots = movedFrames
@@ -1642,30 +1660,34 @@ export function CharacterMotionLane({
               return;
             }
             if (fromTimesMs.length === 1) {
-              const next = targetAdapter.retimeKey(snapshot.project, {
-                shotId: shot.id,
-                layerId: layer.id,
-                targetId: targetKey,
-                fromTimeMs: fromTimesMs[0]!,
-                toTimeMs: anchorNext,
-              });
-              if (next !== snapshot.project) {
-                editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeSingle);
-              }
+              editMotionKeys(
+                snapshot,
+                instanceId,
+                targetAdapter.undoLabels.retimeSingle,
+                (project) => targetAdapter.retimeKey(project, {
+                  shotId: shot.id,
+                  layerId: layer.id,
+                  targetId: targetKey,
+                  fromTimeMs: fromTimesMs[0]!,
+                  toTimeMs: anchorNext,
+                }),
+              );
               setSelectedKey({ targetId: targetKey, timesMs: [anchorNext] });
               timelineUiStore.seek(anchorNext, shot.durationMs);
               return;
             }
-            const next = targetAdapter.retimeKeys(snapshot.project, {
-              shotId: shot.id,
-              layerId: layer.id,
-              targetId: targetKey,
-              fromTimesMs,
-              deltaFrames,
-            });
-            if (next !== snapshot.project) {
-              editorProjectStore.updateProject(next, targetAdapter.undoLabels.retimeBatch);
-            }
+            editMotionKeys(
+              snapshot,
+              instanceId,
+              targetAdapter.undoLabels.retimeBatch,
+              (project) => targetAdapter.retimeKeys(project, {
+                shotId: shot.id,
+                layerId: layer.id,
+                targetId: targetKey,
+                fromTimesMs,
+                deltaFrames,
+              }),
+            );
             const movedTimes = fromTimesMs
               .map((origin) =>
                 frameTimeMs(Math.round((origin * TIMELINE_FPS) / 1_000) + deltaFrames),

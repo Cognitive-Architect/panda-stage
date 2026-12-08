@@ -1,3 +1,4 @@
+import { editMotionKeys } from './editMotionKeys';
 import { useEffect, useState } from 'react';
 import {
   frameTimeMs,
@@ -37,12 +38,6 @@ interface LayerPoseClipboard {
 }
 
 const layerMotionService = new LayerMotionService();
-
-function commitMotionProject(next: EditorProjectSnapshot['project'], label: string): void {
-  const current = editorProjectStore.getSnapshot();
-  if (!current || next === current.project) return;
-  editorProjectStore.updateProject(next, label);
-}
 
 /**
  * Single「对象动作」Timeline lane for a selected standalone FLA Graphic Layer.
@@ -101,21 +96,29 @@ export function LayerMotionLane({
         setClipboard({ scopeKey, pose });
       }}
       onDeleteKey={(timeMs) => {
-        const next = layerMotionService.deleteKey(snapshot.project, {
-          shotId: shot.id,
-          layerId: layer.id,
-          timeMs,
-        });
-        commitMotionProject(next, '删除对象动作关键帧');
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          '删除对象动作关键帧',
+          (project) => layerMotionService.deleteKey(project, {
+            shotId: shot.id,
+            layerId: layer.id,
+            timeMs,
+          }),
+        );
       }}
       onPastePose={(targetTimeMs) => {
         if (!clipboard || clipboard.scopeKey !== scopeKey) return;
-        const next = layerMotionService.pastePoseSnapshot(
-          snapshot.project,
-          { shotId: shot.id, layerId: layer.id, timeMs: targetTimeMs },
-          clipboard.pose,
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          '粘贴对象姿势',
+          (project) => layerMotionService.pastePoseSnapshot(
+            project,
+            { shotId: shot.id, layerId: layer.id, timeMs: targetTimeMs },
+            clipboard.pose,
+          ),
         );
-        commitMotionProject(next, '粘贴对象姿势');
       }}
       onRetimeKeys={(fromTimesMs, deltaFrames) => {
         if (fromTimesMs.length === 1) {
@@ -123,33 +126,45 @@ export function LayerMotionLane({
           const toTimeMs = frameTimeMs(
             Math.round((fromTimeMs * TIMELINE_FPS) / 1_000) + deltaFrames,
           );
-          const next = layerMotionService.retimeKey(snapshot.project, {
-            shotId: shot.id,
-            layerId: layer.id,
-            fromTimeMs,
-            toTimeMs,
-          });
-          commitMotionProject(next, '调整对象动作关键帧时间');
+          editMotionKeys(
+            snapshot,
+            instanceId,
+            '调整对象动作关键帧时间',
+            (project) => layerMotionService.retimeKey(project, {
+              shotId: shot.id,
+              layerId: layer.id,
+              fromTimeMs,
+              toTimeMs,
+            }),
+          );
           return [toTimeMs];
         }
-        const next = layerMotionService.retimeKeys(snapshot.project, {
-          shotId: shot.id,
-          layerId: layer.id,
-          fromTimesMs,
-          deltaFrames,
-        });
-        commitMotionProject(next, '批量移动对象动作关键帧');
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          '批量移动对象动作关键帧',
+          (project) => layerMotionService.retimeKeys(project, {
+            shotId: shot.id,
+            layerId: layer.id,
+            fromTimesMs,
+            deltaFrames,
+          }),
+        );
         return fromTimesMs.map((timeMs) =>
           frameTimeMs(Math.round((timeMs * TIMELINE_FPS) / 1_000) + deltaFrames),
         );
       }}
       onSetEasing={(timeMs, easing) => {
-        const next = layerMotionService.setKeyEasing(
-          snapshot.project,
-          { shotId: shot.id, layerId: layer.id, timeMs },
-          easing,
+        editMotionKeys(
+          snapshot,
+          instanceId,
+          '修改对象动作关键帧补间',
+          (project) => layerMotionService.setKeyEasing(
+            project,
+            { shotId: shot.id, layerId: layer.id, timeMs },
+            easing,
+          ),
         );
-        commitMotionProject(next, '修改对象动作关键帧补间');
       }}
       pixelsPerMs={pixelsPerMs}
       productPreviewOpen={productPreviewOpen}
