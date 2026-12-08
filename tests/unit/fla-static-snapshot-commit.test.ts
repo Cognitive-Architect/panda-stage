@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import {
   FlaStaticSnapshotCommitService,
@@ -454,5 +455,32 @@ describe('FlaStaticSnapshotCommitService', () => {
     // Either the atomic save failed or rollback was triggered; no asset must persist.
     const files = await assetEntries(h.projectRoot);
     expect(files).toHaveLength(0);
+  });
+
+  it('surfaces ROLLBACK_FAILED with residualPaths when cleanup fails (R005)', async () => {
+    const h = await harness();
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const fs = new AssetImportFileSystemService({
+      beforeFlaCleanupRemove: () => {
+        throw new Error('simulated locked file');
+      },
+    });
+    const service = new FlaStaticSnapshotCommitService({
+      projectService: h.projectService,
+      getCurrentProjectSnapshot: () => h.current,
+      previewStore: previewStore(confirmed),
+      fileSystem: fs,
+      faults: {
+        beforeProjectSave: () => {
+          throw new Error('injected save fault');
+        },
+      },
+    });
+    const response = await service.commit(request(h, confirmed));
+    expect(response.ok).toBe(false);
+    if (response.ok) throw new Error('expected failure');
+    expect(response.error.code).toBe('ROLLBACK_FAILED');
+    expect(response.error.residualPaths?.length).toBeGreaterThan(0);
   });
 });

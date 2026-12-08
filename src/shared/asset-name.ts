@@ -10,7 +10,10 @@ export type AssetFileExtension =
   | '.jpg'
   | '.jpeg'
   | '.mp3'
-  | '.wav';
+  | '.wav'
+  | '.mp4'
+  | '.mov'
+  | '.webm';
 
 export interface AssetNameAnalysis {
   sourceName: string;

@@ -47,8 +47,8 @@ import {
   buildRenderableTargetCatalog,
   buildSvgForRenderTarget,
   prepareFlaStaticSnapshotDisplaySource,
-  type FlaStaticSnapshotDisplaySourceExecution,
 } from '../services/fla-static-snapshot-svg-builder';
+import type { FlaStaticSnapshotDisplaySourceExecution } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
 

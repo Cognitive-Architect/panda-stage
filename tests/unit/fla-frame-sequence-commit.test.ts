@@ -20,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import {
   FlaFrameSequenceCommitService,
@@ -592,6 +593,35 @@ describe('R2-G frame sequence commit: rollback', () => {
     expect(entries).toEqual([]);
     // Project revision is still 0 (no save happened).
     expect(h.current.revision).toBe(0);
+  });
+
+  it('surfaces ROLLBACK_FAILED with residualPaths when cleanup fails (R005)', async () => {
+    const h = await harness();
+    const frames = [makeFrame(0, 1), makeFrame(1, 2)];
+    const store = fakeSequenceStore(frames);
+    const fs = new AssetImportFileSystemService({
+      beforeFlaCleanupRemove: () => {
+        throw new Error('simulated locked file');
+      },
+    });
+    const service = new FlaFrameSequenceCommitService({
+      projectService: h.projectService,
+      getCurrentProjectSnapshot: () => h.current,
+      getAnimationContext: async () => ANIMATION_CONTEXT,
+      sequenceStore: store,
+      fileSystem: fs,
+      faults: {
+        beforeProjectSave: () => {
+          throw new Error('disk full');
+        },
+      },
+    });
+    const r = await service.commit(request(h, frames));
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.error.code).toBe('ROLLBACK_FAILED');
+      expect(r.error.residualPaths?.length).toBeGreaterThan(0);
+    }
   });
 });
 

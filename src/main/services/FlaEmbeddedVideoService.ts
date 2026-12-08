@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -14,7 +14,6 @@ import {
 } from '../../domain';
 import { sanitizeAssetFileName } from '../../shared/asset-name';
 import { EXPORT_VIDEO_FRAME_CACHE_LIMIT, storeExportVideoFrame, touchExportVideoFrame } from '../../shared/export-video-frame-cache';
-import type { AssetFileExtension } from '../../shared/asset-name';
 import {
   evaluateFlaVideoClock,
   parseFlaVideoFrameAssetKey,
@@ -28,9 +27,13 @@ import {
   type FlaVideoImportErrorCode,
   type FlaVideoImportResponse,
 } from '../../shared/fla-video-api';
+import { allocateAssetTargetName } from './AssetImportService';
+import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FlaImportService } from './FlaImportService';
 import {
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
   extractRequestProjectRoot,
   isStaleProjectRevisionError,
 } from './fla-commit-primitives';
@@ -134,36 +137,6 @@ function extensionForVideoMime(mimeType: string): '.mp4' | '.mov' | '.webm' {
   return '.mp4';
 }
 
-async function writeUniqueProjectAsset(
-  projectRoot: string,
-  baseName: string,
-  extension: '.mp4' | '.mov' | '.webm' | '.wav',
-  bytes: Uint8Array,
-): Promise<{ readonly relativePath: string; readonly fullPath: string }> {
-  const assetsDir = path.join(projectRoot, 'assets');
-  await mkdir(assetsDir, { recursive: true });
-  const sanitizedBase = sanitizeAssetFileName(baseName, '.wav' as AssetFileExtension);
-  const parsedBase = path.parse(sanitizedBase);
-  for (let suffix = 0; suffix < 1_000; suffix += 1) {
-    const candidateName = suffix === 0
-      ? `${parsedBase.name}${extension}`
-      : `${parsedBase.name}-${suffix + 1}${extension}`;
-    const candidatePath = path.join(assetsDir, candidateName);
-    const exists = await stat(candidatePath).then(() => true, () => false);
-    if (exists) continue;
-    const tempPath = path.join(assetsDir, `.tmp-${randomUUID()}${extension}`);
-    try {
-      await writeFile(tempPath, bytes, { flag: 'wx' });
-      await rename(tempPath, candidatePath);
-      return { relativePath: `assets/${candidateName}`, fullPath: candidatePath };
-    } catch (error) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
-  }
-  throw new Error('Unable to allocate a unique asset path in project assets directory.');
-}
-
 /**
  * Formal embedded-video lifecycle owner (E-F04 / E-F06 / E-F07 / E-F10 / E-F11):
  * - Ingests native FLA embedded video into formal project assets + Video Layer
@@ -180,19 +153,23 @@ export class FlaEmbeddedVideoService {
   private readonly framePngCache = new Map<string, { readonly bytes: Uint8Array; lastUsedAt: number }>();
   private readonly latestTokenByAsset = new Map<string, number>();
   private readonly activeImportsBySession = new Map<string, Set<AbortController>>();
+  private readonly fileSystem: AssetImportFileSystemService;
 
   constructor(
     private readonly deps: {
       readonly flaImportService?: Pick<FlaImportService, 'prepareEmbeddedVideo'>;
       readonly projectService?: Pick<ProjectService, 'transact'>;
       readonly getCurrentProjectSnapshot?: (projectRoot: string) => FlaEmbeddedVideoProjectSnapshot | null;
+      readonly fileSystem?: AssetImportFileSystemService;
       readonly ffmpegAdapter: Pick<
         FFmpegAdapter,
         'probeFlaNativeVideo' | 'decodeFlaVideoFramesSequential' | 'extractFlaVideoAudioTrack' | 'probeAudioFile'
       >;
       readonly audioClipService?: AudioClipService;
     },
-  ) {}
+  ) {
+    this.fileSystem = deps.fileSystem ?? new AssetImportFileSystemService();
+  }
 
   cancelImportsForSession(sessionId: string): boolean {
     const active = this.activeImportsBySession.get(sessionId);
@@ -427,7 +404,43 @@ export class FlaEmbeddedVideoService {
           ),
         );
 
-        const writtenAssetFullPaths: string[] = [];
+        const occupiedNames = collectFlaAssetFileNameIndex(authoritativeBase);
+        const ownedCommitFiles: Array<{
+          temporaryFileName: string;
+          targetFileName: string;
+          targetCreated: boolean;
+        }> = [];
+        const stageAndFinalizeAsset = async (
+          baseName: string,
+          extension: '.mp4' | '.mov' | '.webm' | '.wav',
+          sha256: string,
+          bytes: Uint8Array,
+        ): Promise<{ readonly relativePath: string }> => {
+          const preferredName = sanitizeAssetFileName(baseName, extension);
+          const targetFileName = await allocateAssetTargetName(
+            this.fileSystem,
+            input.projectRoot,
+            preferredName,
+            sha256,
+            occupiedNames,
+          );
+          const temporaryFileName = `.fla-video-commit.${randomUUID()}.tmp`;
+          const owned: { temporaryFileName: string; targetFileName: string; targetCreated: boolean } = {
+            temporaryFileName,
+            targetFileName,
+            targetCreated: false,
+          };
+          ownedCommitFiles.push(owned);
+          await this.fileSystem.writeFlaCommitTemporary(input.projectRoot, bytes, temporaryFileName);
+          await this.fileSystem.finalizeFlaCommitTemporary(
+            input.projectRoot,
+            temporaryFileName,
+            targetFileName,
+          );
+          owned.targetCreated = true;
+          occupiedNames.add(targetFileName.toLowerCase());
+          return { relativePath: `assets/${targetFileName}` };
+        };
         let projectSaved = false;
         try {
           const existingVideo = authoritativeBase.assets.find(
@@ -447,13 +460,12 @@ export class FlaEmbeddedVideoService {
             }
             reusedVideoAsset = true;
           } else {
-            const written = await writeUniqueProjectAsset(
-              input.projectRoot,
+            const written = await stageAndFinalizeAsset(
               input.videoName,
               ext,
+              mediaSha256,
               prepared.bytes,
             );
-            writtenAssetFullPaths.push(written.fullPath);
             videoAsset = {
               id: randomUUID(),
               kind: 'video',
@@ -529,13 +541,12 @@ export class FlaEmbeddedVideoService {
                 const probeAudio = await this.deps.ffmpegAdapter.probeAudioFile(tempWavPath, signal);
                 throwIfCancelled();
                 const audioDurationMs = Math.max(1, Math.round(probeAudio.durationSeconds * 1_000));
-                const writtenAudio = await writeUniqueProjectAsset(
-                  input.projectRoot,
+                const writtenAudio = await stageAndFinalizeAsset(
                   `${input.videoName}-audio`,
                   '.wav',
+                  wavSha256,
                   wavBytes,
                 );
-                writtenAssetFullPaths.push(writtenAudio.fullPath);
                 audioAsset = {
                   id: randomUUID(),
                   kind: 'audio',
@@ -643,10 +654,12 @@ export class FlaEmbeddedVideoService {
             reusedVideoAsset,
           };
         } catch (error) {
-          if (!projectSaved) {
-            for (const filePath of writtenAssetFullPaths) {
-              await rm(filePath, { force: true }).catch(() => undefined);
-            }
+          if (!projectSaved && ownedCommitFiles.length > 0) {
+            await cleanupFlaCommitFiles(
+              this.fileSystem,
+              input.projectRoot,
+              [...ownedCommitFiles].reverse(),
+            );
           }
           throw error;
         }

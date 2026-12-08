@@ -656,7 +656,7 @@ export class FlaFrameSequenceCommitService {
       } catch (error) {
         const residual = fileSystemOps.flatMap((op) => [
           ...(op.targetCreated ? [`assets/${op.targetFileName}`] : []),
-          op.temporaryFileName,
+          `assets/${op.temporaryFileName}`,
         ]);
         throw new FlaFrameSequenceCommitServiceError(
           'ROLLBACK_FAILED',
@@ -666,7 +666,19 @@ export class FlaFrameSequenceCommitService {
         );
       }
     }
-    await cleanupFlaCommitFiles(this.fileSystem, transaction.projectRoot, fileSystemOps);
+    const residualPaths = await cleanupFlaCommitFiles(
+      this.fileSystem,
+      transaction.projectRoot,
+      fileSystemOps,
+    );
+    if (residualPaths.length > 0) {
+      throw new FlaFrameSequenceCommitServiceError(
+        'ROLLBACK_FAILED',
+        transaction.projectRoot,
+        'The sequence commit failed and left residual files that require cleanup.',
+        { residualPaths },
+      );
+    }
   }
 
   private currentSnapshot(projectRoot: string): FlaFrameSequenceProjectSnapshot | null {

@@ -355,6 +355,7 @@ export class FlaStaticSnapshotCommitService {
     });
 
     let projectSaved = false;
+    let targetCreated = false;
     try {
       await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, bytes, temporaryFileName);
       await this.fileSystem.finalizeFlaCommitTemporary(
@@ -362,6 +363,7 @@ export class FlaStaticSnapshotCommitService {
         temporaryFileName,
         targetFileName,
       );
+      targetCreated = true;
       await this.faults.beforeProjectSave?.(nextProject);
       const savedDocument = await transaction.save(nextProject, current.revision + 1, () => {
         this.assertCurrentRevision(transaction.projectRoot, current.project, current.revision);
@@ -402,7 +404,14 @@ export class FlaStaticSnapshotCommitService {
         },
       } satisfies FlaStaticSnapshotCommitResponse);
     } catch (error) {
-      await this.rollbackAfterFailure(transaction, temporaryFileName, targetFileName, projectSaved, current.revision);
+      await this.rollbackAfterFailure(
+        transaction,
+        temporaryFileName,
+        targetFileName,
+        targetCreated,
+        projectSaved,
+        current.revision,
+      );
       return this.failure('ASSET_COMMIT_FAILED', transaction.projectRoot, 'The snapshot could not be committed.', { cause: error });
     }
   }
@@ -433,6 +442,7 @@ export class FlaStaticSnapshotCommitService {
     transaction: ProjectTransaction,
     temporaryFileName: string,
     targetFileName: string,
+    targetCreated: boolean,
     projectSaved: boolean,
     baseRevision: number,
   ): Promise<void> {
@@ -444,16 +454,31 @@ export class FlaStaticSnapshotCommitService {
           'ROLLBACK_FAILED',
           transaction.projectRoot,
           'The snapshot commit failed and the Project could not be rolled back safely.',
-          { cause: error, residualPaths: [`assets/${targetFileName}`, `assets/${temporaryFileName}`] },
+          {
+            cause: error,
+            residualPaths: [
+              ...(targetCreated ? [`assets/${targetFileName}`] : []),
+              `assets/${temporaryFileName}`,
+            ],
+          },
         );
       }
     }
     // finalizeFlaCommitTemporary hard-links the temporary to the target and
     // deletes the temporary, so when the save faults only the finalized target
-    // file remains on disk. Remove both so a failed commit leaves no asset.
-    await cleanupFlaCommitFiles(this.fileSystem, transaction.projectRoot, [
-      { temporaryFileName, targetFileName },
+    // file remains on disk. Only remove files owned by this commit and surface
+    // any residual paths if cleanup fails.
+    const residualPaths = await cleanupFlaCommitFiles(this.fileSystem, transaction.projectRoot, [
+      { temporaryFileName, targetFileName, targetCreated },
     ]);
+    if (residualPaths.length > 0) {
+      throw new FlaStaticSnapshotCommitServiceError(
+        'ROLLBACK_FAILED',
+        transaction.projectRoot,
+        'The snapshot commit failed and left residual files that require cleanup.',
+        { residualPaths },
+      );
+    }
   }
 
   private currentSnapshot(projectRoot: string): FlaStaticSnapshotProjectSnapshot | null {
