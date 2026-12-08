@@ -82,8 +82,18 @@ export class CharacterBonePoseGesture {
     this.candidate = null;
     if (!candidate || candidate === this.before.project) return 'noop';
     if (this.stale()) return 'stale';
-    this.editor.updateProject(candidate, '摆骨骼姿势');
-    return 'committed';
+    const { changed } = this.editor.editProjectWithResult(
+      () => ({ project: candidate, value: undefined }),
+      {
+        label: '摆骨骼姿势',
+        guard: {
+          snapshot: this.before,
+          projectInstanceId: this.instanceId,
+          onStale: () => new Error(STALE_MESSAGE),
+        },
+      },
+    );
+    return changed ? 'committed' : 'noop';
   }
 
   /** Drops the draft without touching Project, revision, dirty flag or History. */

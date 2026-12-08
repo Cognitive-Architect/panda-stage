@@ -65,12 +65,16 @@ export class CharacterMotionGesture {
   commit(changes: Partial<CharacterMotionValues>): void {
     if (this.finished) return;
     this.finished = true;
-    const next = this.preview(changes);
-    if (next !== this.before.project) {
-      const label = isCharacterNodeMotionInput(this.input)
-        ? this.input.autoKey ? '编辑脸部动作' : '编辑脸部默认姿势'
-        : this.input.autoKey ? '编辑部件动作' : '编辑角色默认姿势';
-      this.editor.updateProject(next, label);
-    }
+    const label = isCharacterNodeMotionInput(this.input)
+      ? this.input.autoKey ? '编辑脸部动作' : '编辑脸部默认姿势'
+      : this.input.autoKey ? '编辑部件动作' : '编辑角色默认姿势';
+    this.editor.editProject(() => this.preview(changes), {
+      label,
+      guard: {
+        snapshot: this.before,
+        projectInstanceId: this.instanceId,
+        onStale: () => new Error('工程、镜头、部件或时间已变化，操作已取消。'),
+      },
+    });
   }
 }

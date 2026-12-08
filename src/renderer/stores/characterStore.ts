@@ -31,9 +31,6 @@ export class CharacterStoreStaleError extends Error {
 interface AdaptivePartsDraftBinding {
   snapshot: EditorProjectSnapshot;
   projectInstanceId: number;
-  projectRoot: string;
-  projectId: string;
-  revision: number;
   projectJson: string;
 }
 
@@ -90,9 +87,6 @@ export class CharacterStore {
     this.adaptivePartsDraftBindings.set(definition, {
       snapshot,
       projectInstanceId,
-      projectRoot: snapshot.projectRoot,
-      projectId: snapshot.project.id,
-      revision: snapshot.revision,
       projectJson: JSON.stringify(snapshot.project),
     });
     return definition;
@@ -113,6 +107,7 @@ export class CharacterStore {
       'Apply Adaptive Parts definition',
       binding.snapshot,
       binding.projectInstanceId,
+      binding.projectJson,
     );
   }
 
@@ -469,40 +464,24 @@ export class CharacterStore {
     label: string,
     expectedSnapshot?: EditorProjectSnapshot,
     expectedProjectInstanceId?: number,
+    expectedProjectJson?: string,
   ): Project {
-    const snapshot = this.editorStore.getSnapshot();
-    if (!snapshot) throw new Error('请先打开项目。');
+    const snapshot = this.requireSnapshot();
     const projectInstanceId = this.editorStore.getProjectInstanceId();
-    if (
-      expectedSnapshot &&
-      (snapshot !== expectedSnapshot ||
-        (expectedProjectInstanceId !== undefined &&
-          projectInstanceId !== expectedProjectInstanceId))
-    ) {
-      throw new CharacterStoreStaleError();
-    }
-
-    const project = mutation(snapshot.project);
-    const current = this.editorStore.getSnapshot();
-    if (
-      !current ||
-      current !== snapshot ||
-      this.editorStore.getProjectInstanceId() !== projectInstanceId ||
-      current.projectRoot !== snapshot.projectRoot ||
-      current.project.id !== snapshot.project.id ||
-      current.revision !== snapshot.revision ||
-      JSON.stringify(current.project) !== JSON.stringify(snapshot.project)
-    ) {
-      throw new CharacterStoreStaleError();
-    }
-    if (
-      project === snapshot.project ||
-      JSON.stringify(project) === JSON.stringify(snapshot.project)
-    ) {
-      return snapshot.project;
-    }
-    this.editorStore.updateProject(project, label);
-    return project;
+    return this.editorStore.editProject(mutation, {
+      label,
+      noProjectMessage: '请先打开项目。',
+      guard: {
+        snapshot: expectedSnapshot ?? snapshot,
+        ...(expectedSnapshot
+          ? expectedProjectInstanceId !== undefined
+            ? { projectInstanceId: expectedProjectInstanceId }
+            : {}
+          : { projectInstanceId }),
+        ...(expectedProjectJson !== undefined ? { projectJson: expectedProjectJson } : {}),
+        onStale: () => new CharacterStoreStaleError(),
+      },
+    });
   }
 
   private requireCurrentAdaptivePartsDraft(
@@ -512,19 +491,13 @@ export class CharacterStore {
       throw new CharacterStoreStaleError();
     }
     const binding = this.adaptivePartsDraftBindings.get(definition);
-    const current = this.editorStore.getSnapshot();
-    if (
-      !binding ||
-      !current ||
-      current !== binding.snapshot ||
-      this.editorStore.getProjectInstanceId() !== binding.projectInstanceId ||
-      current.projectRoot !== binding.projectRoot ||
-      current.project.id !== binding.projectId ||
-      current.revision !== binding.revision ||
-      JSON.stringify(current.project) !== binding.projectJson
-    ) {
-      throw new CharacterStoreStaleError();
-    }
+    if (!binding) throw new CharacterStoreStaleError();
+    this.editorStore.assertSnapshotCurrent({
+      snapshot: binding.snapshot,
+      projectInstanceId: binding.projectInstanceId,
+      projectJson: binding.projectJson,
+      onStale: () => new CharacterStoreStaleError(),
+    });
     return binding;
   }
 

@@ -138,34 +138,16 @@ export class PositionStore {
   ): Project {
     const before = this.editorStore.getSnapshot();
     if (!before) throw new Error('No project is open.');
-    if (expectedSnapshot && before !== expectedSnapshot) {
-      throw new Error(
-        'Position command target became stale before it could be committed.',
-      );
-    }
-
-    const result = this.service.applyOperation(
-      before.project,
-      shotId,
-      layerId,
-      operation,
+    return this.editorStore.editProject(
+      (project) => this.service.applyOperation(project, shotId, layerId, operation).project,
+      {
+        label,
+        guard: {
+          snapshot: expectedSnapshot ?? before,
+          onStale: () => new Error('Position command target became stale before it could be committed.'),
+        },
+      },
     );
-    const current = this.editorStore.getSnapshot();
-    if (
-      !current ||
-      current !== before ||
-      current.project !== before.project ||
-      current.projectRoot !== before.projectRoot ||
-      current.project.id !== before.project.id ||
-      current.revision !== before.revision ||
-      JSON.stringify(current.project) !== JSON.stringify(before.project)
-    ) {
-      throw new Error(
-        'Position command target became stale before it could be committed.',
-      );
-    }
-    this.editorStore.updateProject(result.project, label);
-    return result.project;
   }
 }
 

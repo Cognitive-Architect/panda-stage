@@ -57,11 +57,10 @@ export class TimelineBatchStore {
       readonly boundaryMode?: BatchBoundaryMode;
     },
   ): void {
-    const { project, shotId } = this.context();
-    const next = this.service.apply(project, { shotId, ...input });
-    if (next !== project) {
-      this.editorStore.updateProject(next, HISTORY_LABEL[input.edit.action]);
-    }
+    this.editShot(
+      (project, shotId) => this.service.apply(project, { shotId, ...input }),
+      HISTORY_LABEL[input.edit.action],
+    );
   }
 
   planInsertGap(input: {
@@ -80,11 +79,10 @@ export class TimelineBatchStore {
     readonly layerIds?: readonly string[];
     readonly sharedClipPolicy?: SharedAudioClipPolicy;
   }): void {
-    const { project, shotId } = this.context();
-    const next = this.service.applyInsertGap(project, { shotId, ...input });
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Insert timeline gap');
-    }
+    this.editShot(
+      (project, shotId) => this.service.applyInsertGap(project, { shotId, ...input }),
+      'Insert timeline gap',
+    );
   }
 
   planCrossTypeShift(input: {
@@ -107,11 +105,21 @@ export class TimelineBatchStore {
     readonly sharedClipPolicy?: SharedAudioClipPolicy;
     readonly boundaryMode?: BatchBoundaryMode;
   }): void {
-    const { project, shotId } = this.context();
-    const next = this.service.applyCrossTypeShift(project, { shotId, ...input });
-    if (next !== project) {
-      this.editorStore.updateProject(next, 'Batch shift timeline items');
-    }
+    this.editShot(
+      (project, shotId) => this.service.applyCrossTypeShift(project, { shotId, ...input }),
+      'Batch shift timeline items',
+    );
+  }
+
+  private editShot(mutation: (project: Project, shotId: string) => Project, label: string): void {
+    this.editorStore.editProject(
+      (project) => {
+        const shotId = this.shotSelection.getCurrentShotId();
+        if (!shotId) throw new Error('请先打开项目并选择镜头。');
+        return mutation(project, shotId);
+      },
+      { label, noProjectMessage: '请先打开项目并选择镜头。' },
+    );
   }
 
   private context(): { project: Project; shotId: string } {
