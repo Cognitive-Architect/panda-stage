@@ -5,7 +5,7 @@ import {
   RecentProjectsRelocateRequestSchema,
   RecentProjectsRelocateResponseSchema,
 } from '../../src/shared/recent-projects-api';
-import { migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, migrateProject } from '../../src/domain';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
 describe('recent projects API contracts', () => {
@@ -48,7 +48,7 @@ describe('recent projects API contracts', () => {
           projectFilePath: 'D:\\moved.pandastage\\project.json',
           project,
           migrated: false,
-          sourceVersion: 1,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
         entries: [
           {

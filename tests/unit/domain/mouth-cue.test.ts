@@ -8,21 +8,13 @@ import {
   DialogueService,
   evaluateShotAtTime,
   listShotRuntimeImageAssets,
-  migrateProject,
   MouthCueEventSchema,
   ProjectSchema,
-  PROJECT_SCHEMA_VERSION,
-  ProjectV26Schema,
-  ProjectV22Schema,
   resolveEffectiveMouthCue,
   resolveLayerVisualParts,
   resolveMouthPoseEvent,
   selectMouthPoseGeneration,
   setManualMouthPose,
-  ShotV20Schema,
-  ShotV21Schema,
-  ShotV22Schema,
-  TimelineEventV22Schema,
   upsertMouthCueEventAtTime,
   type Project,
 } from '../../../src/domain';
@@ -234,10 +226,6 @@ describe('Editable mouth poses (#1226)', () => {
     expect(resolveMouthPoseEvent(shot, IDS.layerChar, 959)?.poseId).toBe(pose);
     expect(resolveMouthPoseEvent(shot, IDS.layerChar, 960)).toBeUndefined();
     expect(resolveMouthPoseEvent(shot, other, 600)).toEqual(otherEvent);
-    expect(ProjectV26Schema.safeParse({ ...project, schemaVersion: 26 }).success).toBe(false);
-    const legacy = { ...buildMouthProject(), schemaVersion: 26 };
-    expect(ProjectV26Schema.safeParse(legacy).success).toBe(true);
-    expect(migrateProject(legacy).schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
   });
 
   it('resolves the same frozen Graphic pose in Stage, Preview, and Export with old cue and manual priority', () => {
@@ -411,20 +399,6 @@ describe('Mouth Cue rest/open domain & evaluator (#1159)', () => {
     });
     expect(v23WithCue.shots[0]!.timelineEvents).toEqual([event]);
 
-    expect(() => TimelineEventV22Schema.parse(event)).toThrow();
-    expect(() =>
-      ShotV22Schema.parse({ ...v23WithCue.shots[0]!, layers: [] }),
-    ).toThrow();
-    expect(() =>
-      ShotV21Schema.parse({ ...v23WithCue.shots[0]!, layers: [] }),
-    ).toThrow();
-    expect(() =>
-      ShotV20Schema.parse({ ...v23WithCue.shots[0]!, layers: [] }),
-    ).toThrow();
-    expect(() =>
-      ProjectV22Schema.parse({ ...v23WithCue, schemaVersion: 22 }),
-    ).toThrow();
-
     // Invalid state, span endMs !== startMs, and non-character layer are rejected.
     expect(() =>
       MouthCueEventSchema.parse({ ...event, endMs: 600 }),
@@ -444,12 +418,6 @@ describe('Mouth Cue rest/open domain & evaluator (#1159)', () => {
         shots: [{ ...project.shots[0]!, timelineEvents: [{ ...event, startMs: 2_500, endMs: 2_500 }] }],
       }),
     ).toThrow('Timeline event must end within the shot duration.');
-  });
-
-  it('does not synthesize mouth cues during v22 -> v23 migration', () => {
-    const v22 = ProjectV22Schema.parse({ ...buildProject(), schemaVersion: 22 });
-    const migrated = migrateProject(v22);
-    expect(migrated.shots[0]!.timelineEvents).toEqual([]);
   });
 
   it('authors, snaps, updates same-time, deletes, and guards MouthCueEventService', () => {

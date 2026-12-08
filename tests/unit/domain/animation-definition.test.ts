@@ -2,11 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AnimationDefinitionSchema,
   FlaGraphicDefinitionSchema,
-  PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV16Schema,
-  ProjectV22Schema,
-  migrateProject,
   scanAssetReferences,
   type AnimationDefinition,
 } from '../../../src/domain';
@@ -102,14 +98,6 @@ describe('formal AnimationDefinition', () => {
     expect(ProjectSchema.parse(projectWithAnimation(scene)).animations[0]?.frames).toHaveLength(256);
     expect(AnimationDefinitionSchema.safeParse(definitionWithFrameCount(257)).success).toBe(false);
 
-    const oldProject = ProjectV22Schema.parse({
-      ...projectWithAnimation(definitionWithFrameCount(24)), schemaVersion: 22,
-    });
-    expect(migrateProject(oldProject).animations).toEqual(oldProject.animations);
-    expect(ProjectV22Schema.safeParse({
-      ...projectWithAnimation(definitionWithFrameCount(25)), schemaVersion: 22,
-    }).success).toBe(false);
-
     const graphic = {
       ...definitionWithFrameCount(65),
       kind: 'fla-graphic' as const,
@@ -118,24 +106,6 @@ describe('formal AnimationDefinition', () => {
     expect(FlaGraphicDefinitionSchema.safeParse({
       ...definitionWithFrameCount(257),
       kind: 'fla-graphic',
-    }).success).toBe(false);
-  });
-
-  it('migrates a strict v16 project to the new schema without changing its animation data', () => {
-    const projectV16 = ProjectV16Schema.parse({
-      ...projectWithAnimation(),
-      schemaVersion: 16,
-    });
-    const migrated = migrateProject(projectV16);
-
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(migrated.animations).toEqual(projectV16.animations);
-    expect(migrated.shots).toEqual(projectV16.shots);
-    expect(ProjectV16Schema.safeParse({
-      ...projectV16,
-      assets: projectV16.assets.map((asset) => asset.id === IDS.assetBg
-        ? { ...asset, flaGraphicFrame: { definitionId: IDS.animation, ordinal: 0 } }
-        : asset),
     }).success).toBe(false);
   });
 

@@ -25,6 +25,8 @@ function projectWithUnusedAsset() {
         kind: 'image',
         width: 16,
         height: 12,
+        usage: 'uncategorized',
+        keywords: [],
       },
     ],
   });

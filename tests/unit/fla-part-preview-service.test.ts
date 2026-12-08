@@ -889,7 +889,7 @@ describe('F1-02 Main part preview service', () => {
       if (!('kind' in legacyDefinition) || legacyDefinition.kind !== 'fla-graphic') throw new Error('Expected Graphic definition');
       const editedNode = legacyDefinition.structure!.frames[0]!.layers[0]!.nodes[0]!;
       editedNode.localTransform = { ...editedNode.localTransform, tx: editedNode.localTransform.tx + 9 };
-      const legacyProject = migrateProject({ ...legacy, schemaVersion: 41 });
+      const legacyProject = ProjectSchema.parse(legacy);
       await projectService.save(root, legacyProject, revision + 1);
       const alphaUnit = held.units.find((unit) => unit.worldTransform.tx === 10)!;
       const alphaLayer = legacyProject.shots[0]!.layers.find((layer) =>

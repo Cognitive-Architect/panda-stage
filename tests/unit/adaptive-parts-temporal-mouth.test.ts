@@ -33,7 +33,6 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   evaluateShotAtTime,
-  migrateProject,
   projectShotDialogueVisual,
   resolveLayerVisualParts,
   setManualMouthPose,
@@ -515,7 +514,6 @@ it('loops a shared talking animation on the clip clock and restores the current 
         text: '你好', startMs: 100, endMs: 700 }],
     })),
   });
-  expect(migrateProject({ ...project, schemaVersion: 24 })).toEqual(project);
   editorProjectStore.open('C:/temp/talking-animation.pandastage', project);
   characterStore.setTalkingAnimation(setup.characterId, animationId);
   const configured = editorProjectStore.getSnapshot()!.project;
@@ -524,7 +522,6 @@ it('loops a shared talking animation on the clip clock and restores the current 
   editorProjectStore.redo();
   project = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
   expect(project).toEqual(configured);
-  expect(() => migrateProject({ ...project, schemaVersion: 24 })).toThrow();
   expect(() => new CharacterService().setTalkingAnimation(project, setup.characterId, 'missing')).toThrow();
   expect(ProjectSchema.safeParse({
     ...project, characters: project.characters.map(character =>
@@ -651,8 +648,6 @@ it('samples a six-frame talking source in a custom inclusive range and restores 
   expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
   editorProjectStore.redo();
   expect(editorProjectStore.getSnapshot()!.project).toEqual(configured);
-  expect(migrateProject({ ...project, schemaVersion: 25 })).toEqual(project);
-  expect(() => migrateProject({ ...configured, schemaVersion: 25 })).toThrow();
 
   const shot = configured.shots[0]!;
   const resolve = (time: number) => {

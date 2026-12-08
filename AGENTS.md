@@ -37,7 +37,7 @@ Panda Stage 是面向个人创作者的 Windows 桌面 2D 动画制作工作台�
 
 技术栈：Electron、React、TypeScript、Vite、Dockview、Konva / react-konva、Zod、Vitest、ESLint、pnpm；媒体输出使用 FFmpeg / ffprobe。实际依赖、运行环境和命令以 `package.json` 为准。
 
-正式编辑路径使用 `src/domain/`；`src/shared/domain/` 是历史探针兼容模型，不用于新增正式编辑能力。
+正式编辑路径统一使用 `src/domain/`。
 
 ## 4. 架构与状态所有权
 

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AnimationClipV0Schema, AnimationKeySchema, AnimationTrackSchema,
   AnimationTargetRefSchema, AnimationPropertySchema, LayerSchema,
-  ProjectSchema, ProjectV20Schema, PROJECT_SCHEMA_VERSION,
+  ProjectSchema,
   evaluateAnimationTrackAtTime, evaluateAnimationClipAtTime, migrateProject,
   editAnimationPropertyKey, editOpacityEventKey, evaluateShotAtTime,
   keySelectedAnimationTargets,
@@ -21,12 +21,10 @@ describe('Animation Core V0 persisted contract', () => {
       from: 0, to: 1, easing: 'ease-in-out' });
     const opacity = (snapshot: typeof project, timeMs: number) =>
       evaluateShotAtTime(snapshot.shots[0]!, timeMs, snapshot).layers.find(layer => layer.id === layerId)?.opacity;
-    const migrated = migrateProject({ ...project, schemaVersion: 33 });
-    expect(opacity(migrated, 500)).toBeCloseTo(0.5);
-    const edited = editOpacityEventKey(migrated, shot.id, layerId, id, 0, {
+    expect(opacity(project, 500)).toBeCloseTo(0.5);
+    const edited = editOpacityEventKey(project, shot.id, layerId, id, 0, {
       curveToNext: { bezier: { x1: 1 / 3, y1: 0, x2: 2 / 3, y2: 1 / 3 } },
     });
-    expect(() => migrateProject({ ...edited, schemaVersion: 33 })).toThrow();
     const reloaded = migrateProject(JSON.parse(JSON.stringify(edited)));
     expect(reloaded.shots[0]!.timelineEvents.at(-1)?.id).toBe(id);
     expect(opacity(reloaded, 1000)).toBeCloseTo(1);
@@ -89,14 +87,11 @@ describe('Animation Core V0 persisted contract', () => {
     const { project, clip, layerId } = animationCoreFixture();
     const propertyTrack = clip.tracks[0]!;
     const address = { shotId: IDS.shot, target: propertyTrack.target, property: propertyTrack.property, keyTimeMs: 0 };
-    const data = { ...project, schemaVersion: 32 };
-    const migrated = migrateProject(data);
-    const before = migrated.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
+    const before = project.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!;
     expect(before).toEqual(clip);
-    const next = editAnimationPropertyKey(migrated, address, {
+    const next = editAnimationPropertyKey(project, address, {
       curveToNext: { bezier: { x1: 1 / 3, y1: 0, x2: 2 / 3, y2: 1 / 3 } },
     });
-    expect(() => migrateProject({ ...next, schemaVersion: 32 })).toThrow();
     const parsed = migrateProject(JSON.parse(JSON.stringify(next)));
     const track = parsed.shots[0]!.layers.find(({ id }) => id === layerId)!.animationClip!.tracks[0]!;
     const keys = track.keys;
@@ -196,26 +191,6 @@ describe('Animation Core V0 persisted contract', () => {
     expect(ProjectSchema.safeParse(project).success).toBe(true);
     track.keys[1]!.timeMs = 4000;
     expect(ProjectSchema.safeParse(project).success).toBe(false);
-  });
-});
-
-describe('v20 -> v21 migration', () => {
-  it('upgrades only the envelope, preserving Character, Graphic and Background data', () => {
-    const { project, layerId } = animationCoreFixture();
-    delete project.shots[0]!.layers.find(l => l.id === layerId)!.animationClip;
-    const historical = { ...project, schemaVersion: 20 };
-    const before = structuredClone(historical);
-    expect(ProjectV20Schema.parse(historical)).toEqual(historical);
-    expect(migrateProject(historical)).toEqual({ ...historical, schemaVersion: PROJECT_SCHEMA_VERSION });
-    expect(historical).toEqual(before);
-    expect(migrateProject(migrateProject(historical))).toEqual(migrateProject(historical));
-  });
-  it.each([17, 18, 19, 20])('keeps v%s reader closed to Core and unpublished pose data', schemaVersion => {
-    const { project } = animationCoreFixture();
-    expect(() => migrateProject({ ...project, schemaVersion })).toThrow();
-    project.shots[0]!.layers.forEach(layer => { delete layer.animationClip; });
-    Object.assign(project.shots[0]!.layers[0]!, { poseAnimation: { version: 1, tracks: [] } });
-    expect(() => migrateProject({ ...project, schemaVersion })).toThrow();
   });
 });
 

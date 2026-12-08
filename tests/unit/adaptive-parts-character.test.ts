@@ -1,18 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  AdaptivePartsCharacterSchema,
   CharacterService,
   CharacterServiceError,
   LayerService,
   LayerServiceError,
-  PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV14Schema,
   ShotService,
   buildEditorStageRenderModel,
   createCharacterPartAnimationClip,
   evaluateShotAtTime,
-  migrateProject,
   scanAdaptivePartReferences,
   scanAssetReferences,
   visualPartRenderTransform,
@@ -278,31 +274,6 @@ describe('Adaptive Parts Character C1 model', () => {
         definitionFor(unsafeSourcePath),
       ),
     );
-  });
-
-  it('keeps v14 strict and migrates its legacy Character shape to v15 unchanged', () => {
-    const base = buildProject();
-    const version14 = ProjectV14Schema.parse({
-      ...base,
-      schemaVersion: 14,
-    });
-
-    const migrated = migrateProject(version14);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(migrated.characters).toEqual(version14.characters);
-    expect(() => migrateProject({ ...version14, unknownFutureField: true })).toThrow();
-
-    const adaptive = createAdaptivePartsProject().project.characters.at(-1)!;
-    expect(adaptive.mode).toBe('adaptive-parts');
-    expect(
-      AdaptivePartsCharacterSchema.safeParse(adaptive).success,
-    ).toBe(true);
-    expect(
-      ProjectV14Schema.safeParse({
-        ...version14,
-        characters: [adaptive],
-      }).success,
-    ).toBe(false);
   });
 
   it('renders Adaptive Parts through the formal Stage model without weakening identity checks', () => {

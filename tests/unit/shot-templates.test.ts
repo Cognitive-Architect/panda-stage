@@ -4,8 +4,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   CharacterService,
   CharacterServiceError,
-  migrateProject,
-  PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   scanAssetReferences,
   scanCharacterReferences,
@@ -359,20 +357,13 @@ describe('named in-project Shot templates (#1442)', () => {
     expect(renamed.shots).toEqual(withTemplate.shots);
   });
 
-  it('round-trips templates through JSON and migrates v47 projects without templates', () => {
+  it('round-trips templates through JSON', () => {
     const service = new ShotService({ createId: sequentialIds(), now: fixedNow });
     const withTemplate = saveTemplate(service, templateReadyProject());
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(withTemplate)));
     expect(reopened).toEqual(withTemplate);
     expect(reopened.shotTemplates).toHaveLength(1);
-
-    const v47Body: Record<string, unknown> = { ...withTemplate };
-    delete v47Body.shotTemplates;
-    const migrated = migrateProject({ ...v47Body, schemaVersion: 47 });
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(migrated.shotTemplates).toBeUndefined();
-    expect(migrated.shots).toEqual(withTemplate.shots);
-    expect(new ShotService().duplicate(migrated, migrated.shots[0]!.id).shots).toHaveLength(2);
+    expect(new ShotService().duplicate(reopened, reopened.shots[0]!.id).shots).toHaveLength(2);
   });
 
   it('protects project definitions referenced only by a template', () => {

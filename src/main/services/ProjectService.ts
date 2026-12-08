@@ -7,9 +7,7 @@ import {
   PROJECT_WIDTH,
   ProjectSchema,
   UnsupportedSchemaVersionError,
-  detectSchemaVersion,
   migrateProject,
-  type DetectedSchemaVersion,
   type Project,
 } from '../../domain';
 import {
@@ -237,7 +235,7 @@ export class ProjectService {
         await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath));
       }
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project));
-      return this.document(projectRoot, project, false, PROJECT_SCHEMA_VERSION);
+      return this.document(projectRoot, project);
     } catch (error) {
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);
       throw error;
@@ -272,17 +270,10 @@ export class ProjectService {
     }
 
     try {
-      const sourceVersion = detectSchemaVersion(input);
-      // Single authoritative pipeline for every persisted project schema.
-      // Current input is validated unchanged; historical normalization and
-      // explicit version upgrades are owned by migrateProject.
+      // Only the current formal schema is readable; retired versions are
+      // rejected as UNSUPPORTED_VERSION without rewriting the source file.
       const project = migrateProject(input);
-      return this.document(
-        projectRoot,
-        project,
-        sourceVersion !== PROJECT_SCHEMA_VERSION,
-        sourceVersion,
-      );
+      return this.document(projectRoot, project);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -385,12 +376,7 @@ export class ProjectService {
       } catch (error) {
         this.onPostSaveError(error);
       }
-      return this.document(
-        projectRoot,
-        project,
-        false,
-        PROJECT_SCHEMA_VERSION,
-      );
+      return this.document(projectRoot, project);
     } catch (error) {
       if (error instanceof AtomicWriteCommitRejectedError) {
         if (error.cause instanceof ProjectServiceError) {
@@ -514,18 +500,13 @@ export class ProjectService {
     return projectRoot;
   }
 
-  private document(
-    projectRoot: string,
-    project: Project,
-    migrated: boolean,
-    sourceVersion: DetectedSchemaVersion,
-  ): ProjectDocument {
+  private document(projectRoot: string, project: Project): ProjectDocument {
     return {
       projectRoot,
       projectFilePath: this.fileSystem.projectFilePath(projectRoot),
       project,
-      migrated,
-      sourceVersion,
+      migrated: false,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     };
   }
 

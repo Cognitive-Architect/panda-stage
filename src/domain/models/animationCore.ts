@@ -1,14 +1,7 @@
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
-import {
-  CharacterPartTransformV22Schema,
-  CharacterPartVisualSourceSchema,
-  CharacterPartVisualSourceV22Schema,
-} from './character';
-import {
-  AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationKeySchema,
-  AnimationKeyV32Schema, AnimationPropertySchema,
-} from './animationKeys';
+import { CharacterPartTransformV22Schema, CharacterPartVisualSourceSchema } from './character';
+import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationKeySchema, AnimationPropertySchema } from './animationKeys';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 
 export { AnimationKeySchema, AnimationPropertySchema, AnimationInterpolationSchema, AnimationCurveSchema, AnimationBezierSchema } from './animationKeys';
@@ -134,17 +127,6 @@ export const TargetLocalPivotSchema = z.object({
   y: FiniteNumberSchema,
 }).strict();
 
-export const CharacterPartTargetBasisV22Schema = z.object({
-  target: CharacterPartTargetRefSchema,
-  visualSource: CharacterPartVisualSourceV22Schema,
-  /** Frozen source-local -> Character-local transform; no runtime composition here. */
-  baseTransform: CharacterPartTransformV22Schema,
-  pivot: TargetLocalPivotSchema,
-  drawOrder: z.number().int().nonnegative().max(1_000_000),
-  visible: z.boolean(),
-  displayName: NameSchema.optional(),
-}).strict();
-
 export const CharacterPartTargetBasisSchema = z.object({
   target: CharacterPartTargetRefSchema,
   visualSource: CharacterPartVisualSourceSchema,
@@ -229,13 +211,6 @@ function validateUniqueClipTargetsAndTracks(
   });
 }
 
-export const AnimationClipV0V22Schema = z.object({
-  version: z.literal(1),
-  fixedCharacterCenter: z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict(),
-  targetBases: z.array(CharacterPartTargetBasisV22Schema),
-  tracks: z.array(CharacterPartAnimationTrackSchema.safeExtend({ keys: z.array(AnimationKeyV32Schema).min(1) })),
-}).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
 /** Frozen Character Clip v1 reader: Part pose tracks only, before Bone pose tracks. */
 export const AnimationClipV0Schema = z.object({
   version: z.literal(1),
@@ -261,38 +236,11 @@ export const LayerAnimationClipSchema = z.object({
   tracks: z.array(LayerAnimationTrackSchema),
 }).strict().superRefine(validateUniqueClipTargetsAndTracks);
 
-const LayerAnimationClipV32Schema = LayerAnimationClipSchema.safeExtend({
-  tracks: z.array(LayerAnimationTrackSchema.safeExtend({ keys: z.array(AnimationKeyV32Schema).min(1) })),
-});
-
-/** Frozen v22 clip union. */
-export const AnimationClipV22Schema = z.discriminatedUnion('version', [
-  AnimationClipV0V22Schema,
-  LayerAnimationClipV32Schema,
-]);
-
 export const CharacterNodeAnimationClipSchema = z.object({
   version: z.literal(3),
   targetBases: z.array(CharacterNodeTargetBasisSchema),
   tracks: z.array(CharacterNodeAnimationTrackSchema),
 }).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
-export const AnimationClipV32Schema = z.discriminatedUnion('version', [
-  AnimationClipV0Schema.safeExtend({
-    tracks: z.array(CharacterPartAnimationTrackSchema.safeExtend({ keys: z.array(AnimationKeyV32Schema).min(1) })),
-  }),
-  LayerAnimationClipV32Schema,
-  CharacterNodeAnimationClipSchema.safeExtend({
-    tracks: z.array(CharacterNodeAnimationTrackSchema.safeExtend({ keys: z.array(AnimationKeyV32Schema).min(1) })),
-  }),
-]);
-
-/** Frozen v41 clip union: Character Clip v1 with curve keys, before Bone pose tracks. */
-export const AnimationClipV41Schema = z.discriminatedUnion('version', [
-  AnimationClipV0Schema,
-  LayerAnimationClipSchema,
-  CharacterNodeAnimationClipSchema,
-]);
 
 /** Current clip union, including Bone pose tracks on Character Clip v1. */
 export const AnimationClipSchema = z.discriminatedUnion('version', [

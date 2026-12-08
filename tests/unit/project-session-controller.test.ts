@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { type Project, migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, type Project, migrateProject } from '../../src/domain';
 import {
   AutosaveService,
   type AutosaveClock,
@@ -114,7 +114,7 @@ function createHarness(): Harness {
         projectFilePath: `${normalizedRoot}\\project.json`,
         project,
         migrated: false,
-        sourceVersion: 1 as const,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       },
     };
   });

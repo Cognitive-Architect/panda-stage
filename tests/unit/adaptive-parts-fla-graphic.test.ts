@@ -5,9 +5,7 @@ import * as graphicEvaluator from '../../src/domain/evaluate-fla-graphic';
 import {
   CharacterService,
   CharacterSchema,
-  CharacterV22Schema,
   LayerService,
-  PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   adaptiveCharacterSourceAnchor,
   buildEditorStageRenderModel,
@@ -16,7 +14,6 @@ import {
   characterPartTransformFromStaticAdjustment,
   evaluateShotAtTime,
   listShotRuntimeImageAssets,
-  migrateProject,
   resolveCharacterPartVisualSource,
   resolveLayerVisualParts,
   resolveShotVisualParts,
@@ -271,22 +268,6 @@ describe('Adaptive Parts with structured FLA Graphic visual source (Issue #1100)
     });
     expect(withFakeMapping.success).toBe(false);
 
-    const rejectedInV22 = CharacterV22Schema.safeParse({
-      ...character,
-      parts: [
-        bodyPart,
-        {
-          ...headPart,
-          visualSource: {
-            kind: 'fla-graphic',
-            animationId: GRAPHIC_DEF_ID,
-            nodePath: ['bmp-ear'],
-          },
-        },
-      ],
-    });
-    expect(rejectedInV22.success).toBe(false);
-
     const acceptedWithSubtreePath = CharacterSchema.safeParse({
       ...character,
       parts: [
@@ -335,29 +316,6 @@ describe('Adaptive Parts with structured FLA Graphic visual source (Issue #1100)
         ],
       }),
     ).toThrow(/unstructured FLA Graphic Definition/);
-  });
-
-  it('migrates v17 image-only adaptive-parts projects to v18 without mutating parts', () => {
-    const base = buildProject();
-    const service = new CharacterService();
-    const withPngAdaptive = service.createAdaptiveParts(base, {
-      name: 'Legacy PNG Parts',
-      sourceRootTransform: adaptivePartsSourceRootTransform(),
-      parts: adaptivePartsFixture(IDS.assetChar),
-    });
-    const v17Payload = {
-      ...withPngAdaptive,
-      schemaVersion: 17,
-    };
-    const migrated = migrateProject(v17Payload);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    const adaptive = migrated.characters.find((c) => c.mode === 'adaptive-parts');
-    expect(adaptive?.mode).toBe('adaptive-parts');
-    if (adaptive?.mode === 'adaptive-parts') {
-      expect(adaptive.parts).toHaveLength(6);
-      expect(adaptive.parts[0]?.assetId).toBe(IDS.assetChar);
-      expect(adaptive.parts[0]?.visualSource).toBeUndefined();
-    }
   });
 
   it('computes placement and static adjustments for Graphic parts and scans references safely', () => {

@@ -121,9 +121,7 @@ describe('rigid arm IK', () => {
     const address = { shotId: IDS.shot, layerId: one.layer.id, timeMs: 500 };
     const draft = { segments: parts.map(({ partId }, index) => ({ partId, joint: { x: 0, y: 0 }, ...limits[index]! })),
       tip: { x: 55, y: 0 } };
-    expect(migrateProject({ ...project, schemaVersion: 36 })).toEqual(project);
     project = saveCharacterArmChain(project, address, draft);
-    expect(() => migrateProject({ ...project, schemaVersion: 36 })).toThrow();
     const neutral = characterArmTipOnStage(project, address);
     const delta = layerPivotStageVector({ x: -36, y: 28 }, mirror.rotationDeg, mirror.scaleX, mirror.scaleY, mirror.flipX);
     const goal = { x: neutral.x + delta.x, y: neutral.y + delta.y };

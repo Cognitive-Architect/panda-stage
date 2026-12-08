@@ -57,8 +57,6 @@ export const ShotCameraSchema = z.object({
 }).strict();
 
 export type ManualCameraPose = z.infer<typeof ManualCameraPoseSchema>;
-export type ShotCameraModeV45 = z.infer<typeof ShotCameraModeV45Schema>;
-export type ShotCameraV45 = z.infer<typeof ShotCameraV45Schema>;
 export type ShotCameraMode = z.infer<typeof ShotCameraModeSchema>;
 export type ShotCameraKey = z.infer<typeof ShotCameraKeySchema>;
 export type ShotCameraOverride = z.infer<typeof ShotCameraOverrideSchema>;

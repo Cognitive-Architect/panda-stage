@@ -139,9 +139,7 @@ export class ProjectSessionController {
           { cause: opened.error },
         );
       }
-      // Persisted document ingestion routes through the single migration
-      // pipeline; the real document is already v6 (migrated by ProjectService
-      // on open), but a legacy envelope is migrated here too.
+      // Validate the opened project document against the current formal schema.
       const preparedProject = migrateProject(opened.document.project);
       if (
         currentEditor &&

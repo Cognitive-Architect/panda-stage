@@ -25,7 +25,7 @@ import {
   ProjectServiceError,
   type ProjectService,
 } from '../../src/main/services/ProjectService';
-import { ProjectSchema, migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject } from '../../src/domain';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
@@ -82,7 +82,7 @@ describe('project IPC handlers', () => {
     const service = projectService();
     const project = migrateProject(exampleProject);
     const projectRoot = 'D:/projects/Series.pandastage-template';
-    const document = { projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: 1 as const };
+    const document = { projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION };
     vi.spyOn(service, 'saveAsTemplate').mockResolvedValue(document);
     const onProjectAccessed = vi.fn();
     const onProjectContextChanged = vi.fn();
@@ -136,7 +136,7 @@ describe('project IPC handlers', () => {
       projectFilePath: 'D:\\projects\\新项目.pandastage\\project.json',
       project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     };
     vi.spyOn(service, 'createAt').mockResolvedValue(document);
     const onProjectAccessed = vi.fn();
@@ -376,7 +376,7 @@ describe('project IPC handlers', () => {
       projectFilePath: 'D:\\projects\\demo.pandastage\\project.json',
       project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     };
     vi.spyOn(service, 'open').mockResolvedValue(document);
     const onProjectAccessed = vi

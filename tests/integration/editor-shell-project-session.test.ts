@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import {
   AutosaveService,
   type AutosaveClock,
@@ -101,7 +101,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
       projectFilePath: `${request.projectRoot}\\project.json`,
       project: request.project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     },
   }));
   const sessionApi: ProjectSessionApi = {
@@ -114,7 +114,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
           projectFilePath: `${projectRoot}\\project.json`,
           project: PROJECT,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       };
     }),
@@ -130,7 +130,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
             id: expectedProjectId,
           }),
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       };
     }),
@@ -501,7 +501,7 @@ describe('EditorShell project session integration', () => {
           projectFilePath: `${projectRoot}\\project.json`,
           project: PROJECT,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       })),
       openRecent: vi.fn(async (projectRoot) => ({
@@ -511,7 +511,7 @@ describe('EditorShell project session integration', () => {
           projectFilePath: `${projectRoot}\\project.json`,
           project: projectB,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       })),
       track: vi.fn(async (request) => {

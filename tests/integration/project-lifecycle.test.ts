@@ -21,7 +21,6 @@ import {
   ProjectService,
   ProjectServiceError,
 } from '../../src/main/services/ProjectService';
-import { PROBE_PROJECT } from '../../src/shared/probe/probe-project';
 
 const FIXED_NOW = '2026-07-23T12:00:00.000Z';
 const IDS = [
@@ -195,87 +194,23 @@ describe('project directory lifecycle', () => {
     ).toBe(false);
   });
 
-  it('migrates v0 in memory and saves the migrated project to the same root', async () => {
+  it('rejects opening or saving over a retired schema version without modifying project.json', async () => {
     const projectRoot = await newProjectRoot();
-    await service().create(projectRoot, { name: 'Migration root' });
+    const created = await service().create(projectRoot, { name: 'Retired root' });
     const filePath = path.join(projectRoot, PROJECT_FILE_NAME);
-    const probe = structuredClone(PROBE_PROJECT);
-    // PROBE_PROJECT is a v5 project; downgrade it to a valid v0 envelope so
-    // the migration path is actually exercised (v0 has no characters, voice
-    // profiles, subtitle styles, and uses assetId layers + durationMs move
-    // events rather than the v5 source shape + startMs/endMs).
-    const v0 = {
-      schemaVersion: 0,
-      id: probe.id,
-      name: probe.name,
-      width: probe.width,
-      height: probe.height,
-      fps: probe.fps,
-      assets: probe.assets.map((asset) => {
-        if (asset.kind !== 'image') return asset;
-        const { usage: _usage, keywords: _keywords, ...version0Asset } = asset;
-        void _usage;
-        void _keywords;
-        return version0Asset;
-      }),
-      createdAt: probe.createdAt,
-      updatedAt: probe.updatedAt,
-      shots: probe.shots.map((shot) => ({
-        id: shot.id,
-        name: shot.name,
-        durationMs: shot.durationMs,
-        backgroundLayerId: shot.backgroundLayerId,
-        layers: shot.layers.map((layer) => ({
-          id: layer.id,
-          assetId:
-            layer.source.kind === 'asset' || layer.source.kind === 'video'
-              ? layer.source.assetId
-              : layer.source.kind === 'character'
-                ? layer.source.characterId
-                : layer.source.kind === 'animation' ? layer.source.animationId : undefined,
-          name: layer.name,
-          anchor: layer.anchor,
-          x: layer.x,
-          y: layer.y,
-          scaleX: layer.scaleX,
-          scaleY: layer.scaleY,
-          rotationDeg: layer.rotationDeg,
-          opacity: layer.opacity,
-          visible: layer.visible,
-          zIndex: layer.zIndex,
-        })),
-        timelineEvents: shot.timelineEvents
-          .filter((event) => event.type === 'move')
-          .map((event) => ({
-            id: event.id,
-            type: 'move',
-            layerId: event.layerId,
-            startMs: event.startMs,
-            durationMs: event.endMs - event.startMs,
-            from: event.from,
-            to: event.to,
-            easing: event.easing,
-          })),
-      })),
-    };
-    const source = `${JSON.stringify(v0, null, 2)}\n`;
+    const source = `${JSON.stringify({ ...created.project, schemaVersion: 0 }, null, 2)}\n`;
     await writeFile(filePath, source, 'utf8');
     const beforeHash = sha256(await readFile(filePath, 'utf8'));
 
-    const opened = await service().open(projectRoot);
-    const afterHash = sha256(await readFile(filePath, 'utf8'));
-
-    expect(opened.sourceVersion).toBe(0);
-    expect(opened.migrated).toBe(true);
-    expect(opened.project.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(afterHash).toBe(beforeHash);
-
-    await service().save(projectRoot, opened.project);
-    const reopened = await service().open(projectRoot);
-
-    expect(reopened.migrated).toBe(false);
-    expect(reopened.project.id).toBe(opened.project.id);
-    expect(reopened.project).toEqual(opened.project);
+    await expectServiceError(service().open(projectRoot), 'UNSUPPORTED_VERSION');
+    await expectServiceError(
+      service().save(projectRoot, created.project),
+      'UNSUPPORTED_VERSION',
+    );
+    expect(sha256(await readFile(filePath, 'utf8'))).toBe(beforeHash);
+    expect(
+      (await readdir(projectRoot)).some((entry) => entry.endsWith('.tmp')),
+    ).toBe(false);
   });
 
   it('rejects opening or saving over invalid JSON without side effects', async () => {
@@ -305,7 +240,7 @@ describe('project directory lifecycle', () => {
       name: 'Schema invalid root',
     });
     const filePath = path.join(projectRoot, PROJECT_FILE_NAME);
-    const source = '{"schemaVersion":1,"id":"not-a-uuid"}\n';
+    const source = `{"schemaVersion":${PROJECT_SCHEMA_VERSION},"id":"not-a-uuid"}\n`;
     await writeFile(filePath, source, 'utf8');
     const beforeHash = sha256(source);
 

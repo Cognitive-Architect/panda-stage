@@ -45,11 +45,6 @@ const dialogueBaseShape: DialogueBaseShape = {
   text: NonEmptyTextSchema,
 };
 
-interface DialogueCharacterShape {
-  characterId: typeof IdSchema;
-  voiceProfileId: typeof IdSchema;
-}
-
 function refineDialogueDuration(
   dialogue: { startMs: number; endMs: number },
   context: z.RefinementCtx,
@@ -159,23 +154,3 @@ export const DialogueV18Schema = z
   })
   .strict()
   .superRefine(refineDialogueDuration);
-
-/**
- * Historical v5 Dialogue schema. At v5 `audioClipId` was mandatory because the
- * only dialogue path was audio-backed, and every speaker was a Character. Kept
- * as the exact v5 shape so `ProjectV5Schema` can recognise a project the v5
- * product wrote and migrate it forward without silently relaxing the original
- * contract.
- */
-export const DialogueV5Schema = z
-  .object({
-    ...dialogueBaseShape,
-    ...({
-      characterId: IdSchema,
-      voiceProfileId: IdSchema,
-    } satisfies DialogueCharacterShape),
-  })
-  .strict()
-  .superRefine(refineDialogueDuration);
-
-export type DialogueV5 = z.infer<typeof DialogueV5Schema>;

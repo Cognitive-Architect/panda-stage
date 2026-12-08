@@ -111,10 +111,8 @@ describe('export frame schedule', () => {
 
   it('round-trips portable output preferences independently from an output location or Shot', () => {
     const project = buildProject();
-    expect(migrateProject({ ...project, schemaVersion: 38 })).toEqual(project);
     const changed = { ...project, exportPreferences: { format: 'png-sequence', rangeMode: 'range', transparent: true } };
     expect(migrateProject(JSON.parse(JSON.stringify(changed)))).toEqual(changed);
-    expect(() => migrateProject({ ...changed, schemaVersion: 38 })).toThrow();
     expect(() => migrateProject({ ...changed, exportPreferences: { ...changed.exportPreferences, directory: 'D:/output' } })).toThrow();
   });
 

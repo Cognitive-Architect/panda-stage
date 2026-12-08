@@ -135,29 +135,6 @@ describe('Day 19 character persistence', () => {
     expect(serialized).not.toContain('data:image');
   });
 
-  it('opens a formal v1 project as migrated v2 without modifying project.json until save', async () => {
-    const root = await projectRoot();
-    const projectService = new ProjectService();
-    await projectService.create(root, { name: 'migration root' });
-    const filePath = path.join(root, PROJECT_FILE_NAME);
-    const v1Source = `${JSON.stringify(exampleProject, null, 2)}\n`;
-    await writeFile(filePath, v1Source, 'utf8');
-
-    const opened = await projectService.open(root);
-
-    expect(opened.sourceVersion).toBe(1);
-    expect(opened.migrated).toBe(true);
-    expect(opened.project.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(opened.project.characters[0]).toMatchObject({
-      defaultExpressionId:
-        exampleProject.characters[0]!.expressions[0]!.id,
-      defaultScale: 1,
-      defaultFlipX: false,
-      baseAssetId: exampleProject.characters[0]!.baseAssetId,
-    });
-    expect(await readFile(filePath, 'utf8')).toBe(v1Source);
-  });
-
   it('keeps a referenced expression ID while replacing its asset and persists the new mapping', async () => {
     const root = await projectRoot();
     const projectService = new ProjectService();

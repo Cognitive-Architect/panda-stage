@@ -9,16 +9,13 @@ import {
   CharacterService,
   deleteMouthCueEvent,
   evaluateShotAtTime,
-  LayerV22Schema,
   migrateProject,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV22Schema,
   resolveEffectiveMouthCue,
   resolveLayerVisualParts,
   sameAnimationTarget,
   ShotService,
-  ShotV22Schema,
   targetTracks,
   upsertMouthCueEventAtTime,
   type CharacterNodeAnimationClip,
@@ -36,7 +33,7 @@ const v22File = new URL('../fixtures/project-v22-mixed-character-motion.json', i
 const v22Input = JSON.parse(await readFile(v22File, 'utf8'));
 
 function mixedProject() {
-  const project = migrateProject(v22Input);
+  const project = migrateProject({ ...v22Input, schemaVersion: PROJECT_SCHEMA_VERSION });
   const composite = project.characters.find((character) => character.mode === 'composite')!;
   const layer = project.shots[0]!.layers.find((entry) =>
     entry.source.kind === 'character' && entry.source.characterId === composite.id,
@@ -69,50 +66,6 @@ function nodeProject(nodeId: CharacterNodeId = 'face') {
 }
 
 describe('Character Node Project persistence (#1155)', () => {
-  it('opens a mixed V0 v22 file and migrates only its envelope', async () => {
-    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-v22-'));
-    try {
-      const root = path.join(parent, 'mixed-v0.pandastage');
-      await mkdir(root);
-      const frozen = ProjectV22Schema.parse(v22Input);
-      expect(frozen).toStrictEqual(v22Input);
-      expect(frozen.characters.map((character) => character.mode)).toEqual([
-        'single-image', 'adaptive-parts', 'composite',
-      ]);
-      expect(frozen.shots[0]!.layers.flatMap((layer) => layer.animationClip ? [layer.animationClip.version] : []))
-        .toEqual([1, 2]);
-      await writeFile(path.join(root, 'project.json'), await readFile(v22File));
-      const opened = await new ProjectService().open(root);
-      expect(opened).toMatchObject({ sourceVersion: 22, migrated: true });
-      expect(opened.project).toStrictEqual({ ...v22Input, schemaVersion: PROJECT_SCHEMA_VERSION });
-      expect(ProjectOperationResponseSchema.parse({ ok: true, value: opened })).toEqual({ ok: true, value: opened });
-    } finally {
-      await rm(parent, { recursive: true, force: true });
-    }
-  });
-
-  it('preserves populated v22 audio and timeline data through migration (#1157)', () => {
-    const project = ProjectV22Schema.parse(v22Input);
-    const audioAssetId = '91000000-0000-4000-8000-000000001157';
-    const audioClipId = '92000000-0000-4000-8000-000000001157';
-    project.assets.push({
-      id: audioAssetId, kind: 'audio', name: 'Dialogue audio',
-      relativePath: 'assets/dialogue.wav', mimeType: 'audio/wav', durationMs: 700,
-    });
-    const shot = project.shots[0]!;
-    shot.audioClips.push({
-      id: audioClipId, name: 'Voice', assetId: audioAssetId, role: 'dialogue',
-      startMs: 250, endMs: 750, offsetMs: 100, volume: 0.75,
-    });
-    shot.dialogues[0]!.audioClipId = audioClipId;
-    shot.timelineEvents.push({
-      id: '93000000-0000-4000-8000-000000001157', layerId: IDS.layerChar,
-      type: 'visibility', startMs: 750, endMs: 1000, visible: false,
-    });
-    expect(ProjectV22Schema.parse(project)).toStrictEqual(project);
-    expect(migrateProject(project)).toStrictEqual({ ...project, schemaVersion: PROJECT_SCHEMA_VERSION });
-  });
-
   it('round-trips a v3 face target through ProjectService and evaluates Composite Face motion', async () => {
     const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-v23-'));
     try {
@@ -173,15 +126,6 @@ describe('Character Node Project persistence (#1155)', () => {
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
-  });
-
-  it('rejects v3 in every frozen v22 reader and in the migration path', () => {
-    const { project, shot, layer } = nodeProject();
-    expect(LayerV22Schema.safeParse(layer).success).toBe(false);
-    expect(ShotV22Schema.safeParse(shot).success).toBe(false);
-    const mislabeled = { ...project, schemaVersion: 22 };
-    expect(ProjectV22Schema.safeParse(mislabeled).success).toBe(false);
-    expect(() => migrateProject(mislabeled)).toThrow();
   });
 
   it('accepts reserved IDs and valid part UUIDs even when the Character lacks the node', () => {
@@ -470,9 +414,6 @@ describe('Character Node Project persistence (#1155)', () => {
       await service.save(root, authored, 1);
       const reopened = await service.open(root);
       expect(reopened.project).toStrictEqual(authored);
-
-      // Reopened v23 project preserves cue & frozen v22 reader still rejects it.
-      expect(() => ProjectV22Schema.parse({ ...reopened.project, schemaVersion: 22 })).toThrow();
 
       for (const [sampleMs, expectedSource] of [
         [400, 'mouth'],      // Simple Mouth open fallback (none)

@@ -9,11 +9,8 @@ import {
   LayerMotionService,
   LayerSchema,
   LayerService,
-  PROJECT_SCHEMA_VERSION,
   PositionProjectService,
   ProjectSchema,
-  ProjectV20Schema,
-  ProjectV21Schema,
   ShotService,
   editAnimationPropertyKey,
   evaluateAnimationEase,
@@ -28,7 +25,6 @@ import {
   layerCompositeKeyEasing,
   layerCompositeKeyTimes,
   hasLayerCompositeKeyOutgoingInterval,
-  migrateProject,
   normalizeAngleDeg360,
   recognizePositionChain,
   resolveLayerVisualParts,
@@ -363,33 +359,6 @@ describe('AnimationTargetRef and v21 migration contract (#1140)', () => {
     ).toBe(false);
   });
 
-  it('upgrades v21 Character Clip v1 losslessly to the current Project version and keeps v21 closed to Layer Clip v2', () => {
-    const currentCharacter = animationCoreFixture().project;
-    const v21Character = { ...structuredClone(currentCharacter), schemaVersion: 21 };
-    expect(ProjectV21Schema.parse(v21Character)).toEqual(v21Character);
-    expect(ProjectV20Schema.safeParse({ ...currentCharacter, schemaVersion: 20 }).success).toBe(false);
-
-    const migrated = migrateProject(v21Character);
-    expect(migrated).toEqual({ ...v21Character, schemaVersion: PROJECT_SCHEMA_VERSION });
-    expect(migrateProject(migrated)).toEqual(migrated);
-
-    // Existing Character v1 path continues evaluating properly post-migration.
-    const charLayer = migrated.shots[0]!.layers.find((l) => l.animationClip?.version === 1)!;
-    const evaluated = evaluateShotAtTime(migrated.shots[0]!, 500, migrated).layers.find(
-      (l) => l.id === charLayer.id,
-    )!;
-    expect(evaluated.animationValues?.[0]?.value).toBe(135);
-
-    // Frozen v21 reader rejects Layer Clip v2.
-    const { project, shotId, layerId } = zeroCharacterGraphicProject();
-    const withV2Clip = service.applyKeys(
-      project,
-      { shotId, layerId, timeMs: 500 },
-      { 'transform.offsetX': 25 },
-    );
-    expect(ProjectV21Schema.safeParse({ ...withV2Clip, schemaVersion: 21 }).success).toBe(false);
-    expect(() => migrateProject({ ...withV2Clip, schemaVersion: 21 })).toThrow();
-  });
 });
 
 describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', () => {

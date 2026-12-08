@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, migrateProject } from '../../src/domain';
 import { saveCurrentProject } from '../../src/renderer/features/recovery/saveCurrentProject';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { ProjectOperationResponse } from '../../src/shared/project-api';
@@ -44,7 +44,7 @@ describe('saveCurrentProject', () => {
         projectFilePath: 'D:\\project.pandastage\\project.json',
         project: revisionTwo,
         migrated: false,
-        sourceVersion: 1,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       },
     });
     const result = await saving;

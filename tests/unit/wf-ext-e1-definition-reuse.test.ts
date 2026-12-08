@@ -409,7 +409,6 @@ describe('WF-EXT-E1: cross-project definition-level compatibility & safe reuse (
     };
     const sourceProject = migrateProject({
       ...project,
-      schemaVersion: 47,
       animations: [native],
       assets: [bitmap],
       characters: [],

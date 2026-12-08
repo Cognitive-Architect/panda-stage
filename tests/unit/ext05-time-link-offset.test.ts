@@ -5,7 +5,6 @@ import {
   LayerService,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV45Schema,
   resolveLayerAnimationTimeLink,
   setLayerAnimationTimeLink,
   ShotService,
@@ -383,7 +382,6 @@ describe('EXT-05 signed offsetMs on LayerAnimationTimeLink (#1403)', () => {
     expect(linked.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
 
     // Frozen v45 rejects animationTimeLink with offsetMs
-    expect(ProjectV45Schema.safeParse({ ...linked, schemaVersion: 45 }).success).toBe(false);
 
     // Same-shot layer duplicate preserves valid ref + offsetMs
     const layerService = new LayerService();

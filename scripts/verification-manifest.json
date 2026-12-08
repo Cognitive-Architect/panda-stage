@@ -22,7 +22,7 @@
     "manual",
     "unknown"
   ],
-  "count": 116,
+  "count": 115,
   "gates": [
     {
       "id": "issue660-export-audio-mix",
@@ -539,18 +539,6 @@
       "owner": "unassigned",
       "supersedes": null,
       "notes": "Runnable verifier (scripts/verify-day03.cjs). Not wired into any subsystem wrapper or CI in this checkout — owner to confirm current role (active vs historical)."
-    },
-    {
-      "id": "day04",
-      "script": "verify:day04",
-      "suite": "day04",
-      "subsystem": "general",
-      "status": "needs-review",
-      "platform": "windows",
-      "runIn": "unknown",
-      "owner": "unassigned",
-      "supersedes": null,
-      "notes": "Runnable verifier (scripts/verify-day04.cjs). Not wired into any subsystem wrapper or CI in this checkout — owner to confirm current role (active vs historical)."
     },
     {
       "id": "day05",

@@ -3,8 +3,6 @@ import { IdSchema, NameSchema } from './common';
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicStructureV1Schema } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
-
-const ANIMATION_V22_MAX_FRAMES = 24;
 export const ANIMATION_MAX_FRAMES = 256;
 export const FLA_GRAPHIC_MAX_FRAMES = 256;
 
@@ -142,22 +140,6 @@ function validateAnimationDefinition(
       });
     }
 }
-
-export const AnimationDefinitionV22Schema = z
-  .object({
-    ...AnimationDefinitionShape,
-    frames: z.array(AnimationFrameV22Schema).min(1).max(ANIMATION_V22_MAX_FRAMES),
-  })
-  .strict()
-  .superRefine(validateAnimationDefinition);
-
-const FlaGraphicDefinitionBaseObject = z.object({
-  ...AnimationDefinitionShape,
-  kind: z.literal('fla-graphic'),
-  frames: z.array(AnimationFrameV22Schema).min(1).max(FLA_GRAPHIC_MAX_FRAMES),
-  /** Optional so older SVG-only Definitions keep loading unchanged. */
-  structure: FlaGraphicStructureV1Schema.optional(),
-});
 
 function validateFlaGraphicDefinition(
   definition: {
@@ -350,16 +332,6 @@ function validateLatestFlaGraphicDefinition(
   });
 }
 
-/** Frozen v22 FLA Graphic Definition reader before shared Shape vector edits. */
-const FlaGraphicDefinitionV22Schema = FlaGraphicDefinitionBaseObject
-  .strict()
-  .superRefine(validateFlaGraphicDefinition);
-
-export const ProjectAnimationDefinitionV22Schema = z.union([
-  AnimationDefinitionV22Schema,
-  FlaGraphicDefinitionV22Schema,
-]);
-
 export const AnimationFrameSchema = AnimationFrameV22Schema;
 export const AnimationDefinitionSchema = z
   .object({
@@ -369,12 +341,6 @@ export const AnimationDefinitionSchema = z
   })
   .strict()
   .superRefine(validateAnimationDefinition);
-const FlaGraphicDefinitionV28Schema = FlaGraphicDefinitionBaseObject
-  .extend({
-    flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
-  })
-  .strict()
-  .superRefine(validateFlaGraphicDefinition);
 /** Latest readable FLA Graphic Definition: V28 shape plus optional native provenance. */
 export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .extend({
@@ -397,13 +363,6 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
       seen.add(label.sourceFrameIndex);
     }
   });
-export const ProjectAnimationDefinitionV28Schema = z.union([
-  AnimationDefinitionSchema, FlaGraphicDefinitionV28Schema,
-]);
-export const ProjectAnimationDefinitionLegacyCapacitySchema = z.union([
-  AnimationDefinitionV22Schema,
-  FlaGraphicDefinitionV28Schema,
-]);
 export const ProjectAnimationDefinitionSchema = z.union([
   AnimationDefinitionSchema,
   FlaGraphicDefinitionSchema,

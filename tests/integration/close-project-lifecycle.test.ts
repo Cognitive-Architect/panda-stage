@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, type Project } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, ProjectSchema, type Project } from '../../src/domain';
 import {
   AutosaveService,
   type AutosaveClock,
@@ -94,7 +94,7 @@ async function createHarness(): Promise<Harness> {
         projectFilePath: path.join(root, 'project.json'),
         project: created.project,
         migrated: false,
-        sourceVersion: 1 as const,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       },
     })),
     openRecent: vi.fn(),

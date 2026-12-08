@@ -74,7 +74,6 @@
     "verify:fla-v1-5-c3": "pnpm build && node scripts/fla-c3-electron-acceptance.cjs",
     "verify:fla-v1-5-c4": "pnpm build && node scripts/fla-c4-electron-acceptance.cjs",
     "verify:day03": "pnpm build && electron scripts/verify-day03.cjs",
-    "verify:day04": "pnpm build && electron scripts/verify-day04.cjs",
     "verify:day05": "pnpm build && electron scripts/verify-day05.cjs",
     "verify:day06": "pnpm build && electron scripts/verify-day06.cjs",
     "verify:day07": "pnpm build && electron scripts/verify-day07.cjs",

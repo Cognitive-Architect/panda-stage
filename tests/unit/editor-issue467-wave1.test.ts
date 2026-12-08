@@ -80,12 +80,10 @@ describe('Issue #467 Wave 1 subtitle and feedback cleanup', () => {
     const drawer = source('src/renderer/shell/WorkbenchCommandBar.tsx');
     const layout = source('src/shared/preview/subtitle-layout.ts');
     const project = source('src/main/services/ProjectService.ts');
-    const migration = source('src/domain/migrations/index.ts');
 
     expect(drawer).toContain('data-save-state={saveState}');
     expect(drawer).toContain('saveTitle');
     expect(layout).toContain("DEFAULT_BACKGROUND_COLOR = '#0a141100'");
     expect(project).toContain("backgroundColor: '#0a141100'");
-    expect(migration).toContain("backgroundColor: '#0a141100'");
   });
 });

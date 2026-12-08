@@ -8,8 +8,8 @@ import { ProjectOperationResponseSchema } from '../../src/shared/project-api';
 import { animationCoreFixture } from '../helpers/animationCoreFixture';
 import { graphicFaceProject, FACE_GRAPHIC_ID } from '../helpers/graphicFaceProject';
 
-describe('Animation Core v21 file persistence', () => {
-  it('upgrades a v20 file, saves/reopens image and Graphic bases with identical seek results', async () => {
+describe('Animation Core file persistence', () => {
+  it('saves and reopens image and Graphic bases with identical seek results', async () => {
     const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-core-'));
     try {
       const root = path.join(parent, 'core.pandastage');
@@ -20,13 +20,12 @@ describe('Animation Core v21 file persistence', () => {
       project.animations = graphic.animations;
       const layer = project.shots[0]!.layers.find(l => l.id === layerId)!;
       delete layer.animationClip;
-      const historical = { ...project, schemaVersion: 20 };
       const file = path.join(root, 'project.json');
-      await writeFile(file, JSON.stringify(historical));
+      await writeFile(file, JSON.stringify(project));
       const opened = await new ProjectService().open(root);
-      expect(opened.sourceVersion).toBe(20);
-      expect(opened.migrated).toBe(true);
-      expect(opened.project).toEqual({ ...historical, schemaVersion: PROJECT_SCHEMA_VERSION });
+      expect(opened.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
+      expect(opened.migrated).toBe(false);
+      expect(opened.project).toEqual(project);
       expect(ProjectOperationResponseSchema.safeParse({ ok: true, value: opened }).success).toBe(true);
       const target = { ...clip.targetBases[0]!.target, partId: '71000000-0000-4000-8000-000000000002' };
       clip.targetBases.push({ ...clip.targetBases[0]!, target, drawOrder: 1,

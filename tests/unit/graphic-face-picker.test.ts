@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CharacterService, DialogueService, LayerService, PROJECT_SCHEMA_VERSION, ProjectSchema, ProjectV19Schema, migrateProject, evaluateShotAtTime, projectShotDialogueVisual, resolveShotVisualParts, scanAssetReferences, type Project } from '../../src/domain';
+import { CharacterService, DialogueService, LayerService, ProjectSchema, evaluateShotAtTime, projectShotDialogueVisual, resolveShotVisualParts, scanAssetReferences, type Project } from '../../src/domain';
 import { collectExportPreparationMedia } from '../../src/domain/export-preparation';
 import { resolveEditorTemporalAssetResolution } from '../../src/renderer/features/canvas/temporalVisualContinuity';
 import { applyProductPreviewMouthFallback, buildProductPreviewImagePlan } from '../../src/renderer/shell/productPreviewModel';
@@ -10,7 +10,6 @@ import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 import { CharacterStore } from '../../src/renderer/stores/characterStore';
 import { graphicFaceProject, faceSource } from '../helpers/graphicFaceProject';
 import { IDS } from './domain/testProject';
-import historicalV18 from '../fixtures/project-v18-character-dialogue.json';
 
 const service = new CharacterService();
 function graphicProject() {
@@ -39,7 +38,6 @@ describe('Graphic expressions and mouth single-frame selection (#1112)', () => {
     expect(character).not.toHaveProperty('baseAssetId');
     expect(character).toHaveProperty('expressions.0.visualSource', faceSource(0));
     expect(ProjectSchema.safeParse({ ...project, schemaVersion: 19 }).success).toBe(false);
-    expect(ProjectV19Schema.safeParse({ ...project, schemaVersion: 19 }).success).toBe(false);
     const image = service.setExpressionAsset(project, IDS.character, IDS.expressionNormal, IDS.assetChar);
     expect(image.characters[0]).toHaveProperty('baseAssetId', IDS.assetChar);
     expect(image.characters[0]).not.toHaveProperty('expressions.0.visualSource');
@@ -82,12 +80,6 @@ describe('Graphic expressions and mouth single-frame selection (#1112)', () => {
     project = service.applyCompositeUpdate(project, IDS.character, { mouthOpenVisualSource: faceSource(2) });
     expect(project.characters[0]).not.toHaveProperty('mouthOpenAssetId');
     expect(project.characters[0]).toHaveProperty('mouthOpenVisualSource', faceSource(2));
-  });
-  it('upgrades genuine v19 images without injecting or rewriting face/audio/narrator data', () => {
-    const historical = { ...structuredClone(historicalV18), schemaVersion: 19 };
-    expect(ProjectV19Schema.safeParse(historical).success).toBe(true);
-    expect(migrateProject(historical)).toEqual({ ...historical, schemaVersion: PROJECT_SCHEMA_VERSION });
-    expect(() => migrateProject({ ...graphicProject(), schemaVersion: 19 })).toThrow();
   });
   it('routes Graphic source edits through existing project history', () => {
     const editor = new EditorProjectStore();

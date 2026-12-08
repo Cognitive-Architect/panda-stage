@@ -9,7 +9,7 @@ import {
   ProjectSaveRequestSchema,
   projectNameIssue,
 } from '../../src/shared/project-api';
-import { migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, migrateProject } from '../../src/domain';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
 describe('project API contracts', () => {
@@ -144,17 +144,26 @@ describe('project API contracts', () => {
     ).toBeTruthy();
   });
 
-  it('accepts source schema version 9 for a migrated project document', () => {
+  it('accepts current schema version and rejects retired source versions in project documents', () => {
     const project = migrateProject(exampleProject);
     expect(
       ProjectDocumentSchema.parse({
+        projectRoot: 'D:\\作品\\当前项目.pandastage',
+        projectFilePath: 'D:\\作品\\当前项目.pandastage\\project.json',
+        project,
+        migrated: false,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
+      }).sourceVersion,
+    ).toBe(PROJECT_SCHEMA_VERSION);
+    expect(
+      ProjectDocumentSchema.safeParse({
         projectRoot: 'D:\\作品\\旧项目.pandastage',
         projectFilePath: 'D:\\作品\\旧项目.pandastage\\project.json',
         project,
         migrated: true,
         sourceVersion: 9,
-      }).sourceVersion,
-    ).toBe(9);
+      }).success,
+    ).toBe(false);
   });
 
   it('validates standardized operation errors', () => {

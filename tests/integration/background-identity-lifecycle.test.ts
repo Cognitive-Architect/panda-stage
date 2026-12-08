@@ -27,7 +27,7 @@ afterEach(async () => {
 });
 
 describe('explicit background identity lifecycle', () => {
-  it('migrates v2, saves, copies, removes, and reopens without a dangling background', async () => {
+  it('opens, saves, copies, removes, and reopens without a dangling background', async () => {
     const parent = await mkdtemp(
       path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-stage-background-v3-'),
     );
@@ -35,47 +35,17 @@ describe('explicit background identity lifecycle', () => {
     const root = path.join(parent, 'background.pandastage');
     await mkdir(root, { recursive: true });
     const current = migrateProject(exampleProject);
-    const { animations: _animations, ...legacyCurrent } = current;
-    void _animations;
-    const legacyAssets = structuredClone(current.assets);
-    for (const asset of legacyAssets) {
-      if (asset.kind !== 'image') continue;
-      Reflect.deleteProperty(asset, 'usage');
-      Reflect.deleteProperty(asset, 'keywords');
-    }
-    const version2 = {
-      ...legacyCurrent,
-      schemaVersion: 2,
-      assets: legacyAssets,
-      characters: current.characters.map((character) => {
-        const { mode, ...historicalCharacter } = character;
-        void mode;
-        return historicalCharacter;
-      }),
-      shots: current.shots.map(({ backgroundLayerId, ...shot }) => {
-        void backgroundLayerId;
-        return {
-          ...shot,
-          audioClips: shot.audioClips.map(({ role, ...clip }) => { void role; return clip; }),
-          layers: shot.layers.map(({ locked, flipX, ...layer }) => {
-            void locked;
-            void flipX;
-            return layer;
-          }),
-        };
-      }),
-    };
     await writeFile(
       path.join(root, 'project.json'),
-      `${JSON.stringify(version2, null, 2)}\n`,
+      `${JSON.stringify(current, null, 2)}\n`,
       'utf8',
     );
     const projectService = new ProjectService();
 
     const migrated = await projectService.open(root);
     expect(migrated).toMatchObject({
-      migrated: true,
-      sourceVersion: 2,
+      migrated: false,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
       project: { schemaVersion: PROJECT_SCHEMA_VERSION },
     });
     const source = migrated.project.shots[0]!;

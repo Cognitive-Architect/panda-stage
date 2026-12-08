@@ -1,5 +1,5 @@
 import { asExpressionCharacter } from '../helpers/characterAssertions';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -12,7 +12,6 @@ import {
   ShotService,
 } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
-import { PROJECT_FILE_NAME } from '../../src/main/services/ProjectFileSystemService';
 import { CharacterStore } from '../../src/renderer/stores/characterStore';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { LayerStore } from '../../src/renderer/stores/layerStore';
@@ -287,92 +286,5 @@ describe('BFM-S02 composite Character lifecycle', () => {
       ),
     ).toBe(true);
     shots.dispose();
-  });
-
-  it('opens a persisted v8 composite as v14 without changing Body/Face visuals', async () => {
-    const parent = await mkdtemp(
-      path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-stage-v8-migration-'),
-    );
-    temporaryParents.push(parent);
-    const projectRoot = path.join(parent, 'v8-composite.pandastage');
-    const projectService = new ProjectService();
-    const created = await projectService.create(projectRoot, {
-      name: 'v8 migration acceptance',
-    });
-    const base = buildProject();
-    const current = ProjectSchema.parse({
-      ...base,
-      id: created.project.id,
-      name: created.project.name,
-      createdAt: created.project.createdAt,
-      updatedAt: created.project.updatedAt,
-      characters: [
-        {
-          ...asExpressionCharacter(base.characters[0]!),
-          mode: 'composite',
-          bodyAssetId: IDS.assetBg,
-          facePlacement: { offsetX: 21, offsetY: -13, scale: 0.85 },
-        },
-      ],
-    });
-    const { animations: _animations, ...legacyCurrent } = current;
-    void _animations;
-    const currentCharacter = asExpressionCharacter(current.characters[0]!);
-    if (currentCharacter.mode !== 'composite') {
-      throw new Error('Expected the v8 fixture to be composite.');
-    }
-    const {
-      bodyPlacement: _bodyPlacement,
-      talkingHeadMotionIntensityPercent: _intensityPercent,
-      ...v8Character
-    } = {
-      ...currentCharacter,
-      facePlacement: {
-        offsetX: currentCharacter.facePlacement.offsetX,
-        offsetY: currentCharacter.facePlacement.offsetY,
-        scale: currentCharacter.facePlacement.scale,
-      },
-    };
-    expect(_intensityPercent).toBe(100);
-    expect(_bodyPlacement).toEqual({ offsetX: 0, offsetY: 0, scale: 1 });
-    const legacyAssets = structuredClone(current.assets);
-    for (const asset of legacyAssets) {
-      if (asset.kind !== 'image') continue;
-      Reflect.deleteProperty(asset, 'usage');
-      Reflect.deleteProperty(asset, 'keywords');
-    }
-    const v8 = {
-      ...legacyCurrent,
-      schemaVersion: 8 as const,
-      assets: legacyAssets,
-      characters: [v8Character],
-    };
-    const shot = current.shots[0]!;
-    const evaluated = evaluateShotAtTime(shot, 0, current).layers.find(
-      (layer) => layer.id === IDS.layerChar,
-    );
-    if (!evaluated) throw new Error('Expected a Character layer.');
-    const expectedVisual = resolveLayerVisualParts(current, shot, evaluated);
-
-    await writeFile(
-      path.join(projectRoot, PROJECT_FILE_NAME),
-      JSON.stringify(v8),
-      'utf8',
-    );
-    const opened = await projectService.open(projectRoot);
-
-    expect(opened).toMatchObject({ migrated: true, sourceVersion: 8 });
-    expect(opened.project).toEqual(current);
-    expect(opened.project.characters[0]).not.toHaveProperty('head');
-    const migratedShot = opened.project.shots[0]!;
-    const migratedEvaluated = evaluateShotAtTime(
-      migratedShot,
-      0,
-      opened.project,
-    ).layers.find((layer) => layer.id === IDS.layerChar);
-    if (!migratedEvaluated) throw new Error('Expected a migrated Character layer.');
-    expect(
-      resolveLayerVisualParts(opened.project, migratedShot, migratedEvaluated),
-    ).toEqual(expectedVisual);
   });
 });

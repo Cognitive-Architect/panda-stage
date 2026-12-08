@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import demo from '../../demo-project/project-v1.example.json';
 import {
   cameraLayerTransform, evaluateShotAtTime, evaluatedLayerWorldMatrix, isFlaGraphicDefinition, layerAttachmentWorldMatrix, layerPoseMatrix, LayerMotionService, LayerService,
-  migrateProject, prepareShotCamera, PROJECT_SCHEMA_VERSION, projectShotDialogueVisual, ProjectSchema, ProjectV44Schema,
+  migrateProject, prepareShotCamera, projectShotDialogueVisual, ProjectSchema,
   resolveLayerAttachmentLocalMatrix, resolveLayerAttachmentTargets, resolveLayerCameraTransform, setLayerDepth, setLayerDepthKey, setShotCameraKey, setShotCameraMode, ShotService, type Layer, type TimelineEvent,
 } from '../../src/domain';
 import { multiplyAffineMatrices, type AffineMatrix2D } from '../../src/shared/affine-matrix';
@@ -659,49 +659,6 @@ describe('native Layer parenting', () => {
     expect(hijackedPose.parentAttachmentFallback).toBe(true);
     expectMatrix(evaluatedLayerWorldMatrix(hijackedPose), evaluatedLayerWorldMatrix(left0));
 
-    // Frozen v44 schema rejects v45 identityPath, while migrateProject upgrades provable v44 nodePath and keeps unprovable ones repairable.
-    expect(ProjectV44Schema.safeParse({ ...boundBoth, schemaVersion: 44 }).success).toBe(false);
-    const propOpaque = service.duplicateLayer(boundBoth, IDS.shot, IDS.layerAsset);
-    const fallbackMatrix = boundBoth.shots[0]!.layers.find(({ id }) => id === IDS.layerAsset)!.parentAttachment!.ownerLocalFallback;
-    const v44Payload = {
-      ...propOpaque.project,
-      schemaVersion: 44,
-      shots: propOpaque.project.shots.map((shot) => ({
-        ...shot,
-        layers: shot.layers.map((layer) => {
-          if (layer.id === IDS.layerAsset) {
-            return { ...layer, parentAttachment: { target: { kind: 'graphic-node', nodePath: ['f0-left', 'hand'] }, ownerLocalFallback: fallbackMatrix } };
-          }
-          if (layer.id === propRight.layer.id) {
-            return { ...layer, parentAttachment: { target: { kind: 'graphic-node', nodePath: ['f0-opaque'] }, ownerLocalFallback: fallbackMatrix } };
-          }
-          if (layer.id === propOpaque.layer.id) {
-            return {
-              ...layer,
-              parentLayerId: ownerLayer.layer.id,
-              parentAttachment: { target: { kind: 'graphic-node', nodePath: ['f0-anon'] }, ownerLocalFallback: fallbackMatrix },
-            };
-          }
-          return layer;
-        }),
-      })),
-    };
-    const migrated = migrateProject(v44Payload);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    const upgradedLeft = migrated.shots[0]!.layers.find(({ id }) => id === IDS.layerAsset)!;
-    const keptOpaque = migrated.shots[0]!.layers.find(({ id }) => id === propRight.layer.id)!;
-    const keptAnon = migrated.shots[0]!.layers.find(({ id }) => id === propOpaque.layer.id)!;
-    expect(upgradedLeft.parentAttachment?.target).toEqual({ kind: 'graphic-node', identityPath: ['addr:Rig/LeftArm', 'addr:Arm/hand'] });
-    expect(keptOpaque.parentAttachment?.target).toEqual({ kind: 'graphic-node', nodePath: ['f0-opaque'] });
-    expect(keptAnon.parentAttachment?.target).toEqual({ kind: 'graphic-node', nodePath: ['f0-anon'] });
-    expect(evaluate(migrated, 250, IDS.layerAsset).parentAttachmentFallback).toBeUndefined();
-    expect(evaluatedLayerWorldMatrix(evaluate(migrated, 250, IDS.layerAsset)).tx - evaluatedLayerWorldMatrix(left0).tx).toBeCloseTo(120, 6);
-    expect(evaluate(migrated, 0, propRight.layer.id).parentAttachmentFallback).toBe(true);
-    expect(evaluate(migrated, 0, propOpaque.layer.id).parentAttachmentFallback).toBe(true);
-    // Unprovable legacy targets remain cleanly repairable by detaching or rebinding to root.
-    const repaired = service.setParent(migrated, IDS.shot, propRight.layer.id, ownerLayer.layer.id, 0);
-    expect(repaired.shots[0]!.layers.find(({ id }) => id === propRight.layer.id)?.parentAttachment).toBeUndefined();
-
     // Two distinct owner Layers sharing the same Graphic Definition never cross-bind.
     const secondOwner = service.duplicateLayer(boundBoth, IDS.shot, ownerLayer.layer.id);
     const movedSecond = service.updatePosition(secondOwner.project, IDS.shot, secondOwner.layer.id, { x: 1_500, y: 800 });
@@ -709,8 +666,9 @@ describe('native Layer parenting', () => {
       evaluatedLayerWorldMatrix(evaluate(movedSecond, 250, IDS.layerAsset)),
       evaluatedLayerWorldMatrix(left1),
     );
-    const duplicatedShot = new ShotService().duplicate(migrated, IDS.shot).shots[1]!;
-    const copiedProp = duplicatedShot.layers.find(({ name }) => name === upgradedLeft.name)!;
+    const duplicatedShot = new ShotService().duplicate(boundBoth, IDS.shot).shots[1]!;
+    const propName = boundBoth.shots[0]!.layers.find(({ id }) => id === IDS.layerAsset)!.name;
+    const copiedProp = duplicatedShot.layers.find(({ name }) => name === propName)!;
     expect(copiedProp.parentAttachment?.target).toEqual({ kind: 'graphic-node', identityPath: ['addr:Rig/LeftArm', 'addr:Arm/hand'] });
   });
 

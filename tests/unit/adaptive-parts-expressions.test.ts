@@ -5,10 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterService,
   LayerService,
-  PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV23Schema,
-  migrateProject,
   removeAdaptivePartFromDefinition,
   resolveLayerVisualParts,
   scanAssetReferences,
@@ -279,26 +276,6 @@ it('registers the first action from the character list and protects a pending as
 });
 
 describe('Phase A: AdaptiveParts face binding & static expressions (#1211)', () => {
-  it('migrates v23 adaptive-parts without adding binding keys and isolates v24 fields from ProjectV23Schema', () => {
-    const { project, characterId } = buildAdaptiveExpressionProject();
-    const v23Project = ProjectV23Schema.parse({
-      ...project,
-      schemaVersion: 23,
-    });
-    const migrated = migrateProject(v23Project);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    const adaptiveAfter = migrated.characters.find((c) => c.id === characterId) as AdaptivePartsCharacter;
-    expect(adaptiveAfter.faceBinding).toBeUndefined();
-    expect(adaptiveAfter.expressions).toBeUndefined();
-
-    const bound = service.setAdaptivePartsFaceBinding(migrated, characterId, {
-      targetPartId: PART_FACE,
-    });
-    expect(() =>
-      ProjectV23Schema.parse({ ...bound, schemaVersion: 23 }),
-    ).toThrow();
-  });
-
   it('rejects expression authoring before faceBinding, switches PNG & Graphic SingleFrame expressions with fixed anchor and preserved drawOrder', () => {
     const { project: seed, characterId, layerId } = buildAdaptiveExpressionProject();
     expect(() =>
