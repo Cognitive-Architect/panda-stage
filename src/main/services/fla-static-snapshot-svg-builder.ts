@@ -17,12 +17,12 @@
  *   - nodeIntegration = false
  *   - no arbitrary renderer FS / network / ActionScript
  *
- * The edge decoder below follows the accepted command grammar from
- * src/renderer/fla-import/parser-core/edge-decoder.ts at commit
- * 3c47a4ee8af07e834338b223fcb3260a4c6dddbc. Per Issue #691, S1..S7 are
- * validated and ignored as non-rendering selection hints; authored style
- * ownership comes only from Edge attributes. S0 is rejected as unsupported.
- * Main does not read the parser's mutable debug or experimental globals.
+ * The edge grammar is decoded by `src/shared/fla-edge-decoder.ts`, the single
+ * implementation shared with the sandbox parser (C01-C, #1622). Per Issue
+ * #691, S1..S7 are validated and ignored as non-rendering selection hints;
+ * authored style ownership comes only from Edge attributes. S0 is rejected as
+ * unsupported. Main does not read the parser's mutable debug or experimental
+ * globals.
  *
  * This module is a pure function on FLA bytes + a target identity.
  * It performs NO filesystem access, NO network access, NO
@@ -33,6 +33,11 @@ import crypto from 'node:crypto';
 import { FLA_GRAPHIC_MAX_FRAMES } from '../../domain/models/animation';
 import JSZip from 'jszip';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
+import {
+  decodeFlaEdgeData,
+  FLA_EDGE_COORDINATE_SCALE,
+  type FlaPathCommand,
+} from '../../shared/fla-edge-decoder';
 import { applyFlaRgbaTransform, isFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
 import { planFlaScale9Slices } from '../../shared/fla-scale9';
 import type {
@@ -351,336 +356,29 @@ function extractSelfClosingTags(xml: string, tag: string): string[] {
   return xml.match(re) ?? [];
 }
 
-// ---- Main-local bounded edge decoder based on the pinned parser grammar ----
-const COORD_SCALE = 20;
-function decodeCoord(value: string): number {
-  if (value.startsWith('#')) {
-    const hex = value.substring(1);
-    const dotIndex = hex.indexOf('.');
-    let intHex: string;
-    let fracHex: string | null = null;
-    if (dotIndex !== -1) {
-      intHex = hex.substring(0, dotIndex);
-      fracHex = hex.substring(dotIndex + 1);
-    } else {
-      intHex = hex;
-    }
-    if (intHex.length === 0) intHex = '0';
-    const intPart = parseInt(intHex, 16);
-    if (Number.isNaN(intPart)) return NaN;
-    const numChars = intHex.length;
-    let signed = intPart;
-    if (numChars >= 6) {
-      const bitWidth = numChars * 4;
-      const signBit = 1 << (bitWidth - 1);
-      if (signed >= signBit) signed = signed - (1 << bitWidth);
-    }
-    let fracPart = 0;
-    if (fracHex && fracHex.length > 0) {
-      const fracValue = parseInt(fracHex, 16);
-      if (!Number.isNaN(fracValue)) {
-        const fracBits = fracHex.length * 4;
-        fracPart = fracValue / (1 << fracBits);
-      }
-    }
-    // The integer part carries the sign; the fractional magnitude is unsigned.
-    return (signed + fracPart) / COORD_SCALE;
-  }
-  const parsed = parseFloat(value);
-  if (Number.isNaN(parsed)) return NaN;
-  return parsed / COORD_SCALE;
-}
-
-const EDGE_COMMAND_TOKENS = new Set(['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';']);
-
-function isCoordinateToken(value: string): boolean {
-  if (value.startsWith('#')) {
-    return /^#(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)$/iu.test(value);
-  }
-  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu.test(value);
-}
-
-function tokenize(edgeStr: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let i = 0;
-  const isCommandChar = (c: string): boolean =>
-    c === '!' || c === '|' || c === '[' || c === '/' || c === 'S' || c === 'q' || c === 'Q';
-  while (i < edgeStr.length) {
-    const char = edgeStr[i] as string;
-    if (char === '(' && i + 1 < edgeStr.length && edgeStr[i + 1] === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push('(;');
-      current = '';
-      i += 2;
-      continue;
-    }
-    if (char === ')' && i + 1 < edgeStr.length && edgeStr[i + 1] === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(');');
-      current = '';
-      i += 2;
-      continue;
-    }
-    if (char === '(') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push('(');
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ')') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(')');
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(';');
-      current = '';
-      i++;
-      continue;
-    }
-    if (isCommandChar(char)) {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(char);
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ' ' || char === '\n' || char === '\r' || char === '\t') {
-      if (current.trim()) tokens.push(current.trim());
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ',') {
-      if (current.trim()) tokens.push(current.trim());
-      current = '';
-      i++;
-      continue;
-    }
-    current += char;
-    i++;
-  }
-  if (current.trim()) tokens.push(current.trim());
-  return tokens;
-}
-
+// ---- Edge grammar: one shared decoder, Main-side policy only ----
 interface DecodedStyleChange {
   readonly commandIndex: number;
   readonly fillStyle1: number;
 }
 
 interface DecodedEdges {
-  commands: Array<
-    | { type: 'M'; x: number; y: number }
-    | { type: 'L'; x: number; y: number }
-    | { type: 'Q'; cx: number; cy: number; x: number; y: number }
-    | { type: 'C'; c1x: number; c1y: number; c2x: number; c2y: number; x: number; y: number }
-    | { type: 'Z' }
-  >;
+  commands: FlaPathCommand[];
   styleChanges: DecodedStyleChange[];
   error: string | null;
 }
 
+/**
+ * Main-side projection of the shared XFL edge decoder (`src/shared/fla-edge-decoder.ts`).
+ *
+ * Per Issue #691, `S1`..`S7` are non-rendering selection hints and authored
+ * style ownership comes only from Edge attributes, so Main drops the
+ * `styleChanges` the shared decoder reports for the parser-side adapter. The
+ * decode itself, and its error strings, are the single shared implementation.
+ */
 function decodeEdgesWithStyleChanges(edgeStr: string): DecodedEdges {
-  const commands: DecodedEdges['commands'] = [];
-  const styleChanges: DecodedStyleChange[] = [];
-  let error: string | null = null;
-  const pushCommand = (command: DecodedEdges['commands'][number]): void => {
-    if (commands.length >= MAX_PATH_COMMANDS_PER_SHAPE) {
-      error ??= 'Shape path-command budget exceeded';
-      return;
-    }
-    commands.push(command);
-  };
-  const tokens = tokenize(edgeStr);
-  let i = 0;
-  let currentX = NaN;
-  let currentY = NaN;
-  let startX = NaN;
-  let startY = NaN;
-  const MAX_COORD = 200_000;
-  while (i < tokens.length && !error) {
-    const token = tokens[i] as string;
-    switch (token) {
-      case '!': {
-        if (i + 2 < tokens.length) {
-          const x = decodeCoord(tokens[i + 1] as string);
-          const y = decodeCoord(tokens[i + 2] as string);
-          if (!Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 3; break; }
-          // Preserve authored subpath boundaries; a visual epsilon changes topology.
-          if (Number.isNaN(currentX) || Number.isNaN(startX) || x !== currentX || y !== currentY) {
-            pushCommand({ type: 'M', x, y });
-            startX = x; startY = y;
-          }
-          currentX = x; currentY = y;
-          i += 3;
-        } else { i++; }
-        break;
-      }
-      case '|': {
-        if (i + 2 < tokens.length) {
-          const x = decodeCoord(tokens[i + 1] as string);
-          const y = decodeCoord(tokens[i + 2] as string);
-          if (!Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 3; break; }
-          // Keep every non-zero authored line even when its rendered length is tiny.
-          if (!Number.isNaN(currentX) && (x !== currentX || y !== currentY)) {
-            pushCommand({ type: 'L', x, y });
-            currentX = x; currentY = y;
-          }
-          i += 3;
-        } else { i++; }
-        break;
-      }
-      case '[': {
-        if (i + 4 < tokens.length) {
-          const cx = decodeCoord(tokens[i + 1] as string);
-          const cy = decodeCoord(tokens[i + 2] as string);
-          const x = decodeCoord(tokens[i + 3] as string);
-          const y = decodeCoord(tokens[i + 4] as string);
-          if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(cx) > MAX_COORD || Math.abs(cy) > MAX_COORD ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 5; break; }
-          pushCommand({ type: 'Q', cx, cy, x, y });
-          currentX = x; currentY = y;
-          i += 5;
-        } else { i++; }
-        break;
-      }
-      case '(;': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== 'q' && tokens[i] !== 'Q' &&
-               tokens[i] !== ');' && tokens[i] !== ')') {
-          if (i + 5 < tokens.length) {
-            const next = [tokens[i], tokens[i+1], tokens[i+2], tokens[i+3], tokens[i+4], tokens[i+5]];
-            const allCoords = next.every(t => !['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';'].includes(t as string));
-            if (allCoords) {
-              const c1x = decodeCoord(tokens[i] as string);
-              const c1y = decodeCoord(tokens[i+1] as string);
-              const c2x = decodeCoord(tokens[i+2] as string);
-              const c2y = decodeCoord(tokens[i+3] as string);
-              const x = decodeCoord(tokens[i+4] as string);
-              const y = decodeCoord(tokens[i+5] as string);
-              if ([c1x,c1y,c2x,c2y,x,y].some(c => !Number.isFinite(c) || Math.abs(c) > MAX_COORD)) { i += 6; continue; }
-              pushCommand({ type: 'C', c1x, c1y, c2x, c2y, x, y });
-              currentX = x; currentY = y;
-              i += 6;
-            } else break;
-          } else break;
-        }
-        break;
-      }
-      case '(': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== ';') i++;
-        if (i < tokens.length && tokens[i] === ';') i++;
-        while (i < tokens.length && !error && tokens[i] !== 'q' && tokens[i] !== 'Q' &&
-               tokens[i] !== ');' && tokens[i] !== ')') {
-          if (i + 5 < tokens.length) {
-            const next = [tokens[i], tokens[i+1], tokens[i+2], tokens[i+3], tokens[i+4], tokens[i+5]];
-            const allCoords = next.every(t => !['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';'].includes(t as string));
-            if (allCoords) {
-              const c1x = decodeCoord(tokens[i] as string);
-              const c1y = decodeCoord(tokens[i+1] as string);
-              const c2x = decodeCoord(tokens[i+2] as string);
-              const c2y = decodeCoord(tokens[i+3] as string);
-              const x = decodeCoord(tokens[i+4] as string);
-              const y = decodeCoord(tokens[i+5] as string);
-              if ([c1x,c1y,c2x,c2y,x,y].some(c => !Number.isFinite(c) || Math.abs(c) > MAX_COORD)) { i += 6; continue; }
-              pushCommand({ type: 'C', c1x, c1y, c2x, c2y, x, y });
-              currentX = x; currentY = y;
-              i += 6;
-            } else break;
-          } else break;
-        }
-        break;
-      }
-      case ';': i++; break;
-      case 'q':
-      case 'Q': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== ');' && tokens[i] !== ')' &&
-               tokens[i] !== '!' && tokens[i] !== '|' && tokens[i] !== '[') i++;
-        break;
-      }
-      case ');':
-      case ')': i++; break;
-      case 'S': {
-        if (i + 1 < tokens.length) {
-          const selectionToken = tokens[i + 1] as string;
-          if (!/^\d+$/u.test(selectionToken)) {
-            error ??= 'Malformed mid-edge selection marker';
-            i += 2;
-            break;
-          }
-          const selectionMask = Number(selectionToken);
-          if (!Number.isSafeInteger(selectionMask) || selectionMask < 1 || selectionMask > 7) {
-            error ??= selectionMask === 0
-              ? 'Unsupported S0 edge marker'
-              : 'Unsupported mid-edge selection marker';
-            i += 2;
-            break;
-          }
-          // Selection hints do not change authored Edge style ownership or rendering.
-          i += 2;
-        } else {
-          error ??= 'Malformed mid-edge selection marker';
-          i++;
-        }
-        break;
-      }
-      case '/': {
-        const xToken = tokens[i + 1];
-        const yToken = tokens[i + 2];
-        const nextToken = tokens[i + 3];
-        if (!xToken || EDGE_COMMAND_TOKENS.has(xToken)) {
-          error ??= 'Unsupported bare slash command';
-          i++;
-          break;
-        }
-        if (!yToken || EDGE_COMMAND_TOKENS.has(yToken) ||
-            !isCoordinateToken(xToken) || !isCoordinateToken(yToken) ||
-            (nextToken !== undefined && !EDGE_COMMAND_TOKENS.has(nextToken))) {
-          error ??= 'Malformed coordinate-bearing slash command';
-          i++;
-          break;
-        }
-        const x = decodeCoord(xToken);
-        const y = decodeCoord(yToken);
-        if (!Number.isFinite(x) || !Number.isFinite(y) ||
-            Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD ||
-            Number.isNaN(currentX) || Number.isNaN(currentY) ||
-            Number.isNaN(startX) || Number.isNaN(startY)) {
-          error ??= 'Malformed coordinate-bearing slash command';
-          i++;
-          break;
-        }
-        // Coordinate-bearing slash records are authored straight Lines. Keep
-        // the active subpath and pass non-zero geometry through the same path
-        // command budget as the ordinary line operator.
-        if (x !== currentX || y !== currentY) {
-          pushCommand({ type: 'L', x, y });
-          currentX = x;
-          currentY = y;
-        }
-        i += 3;
-        break;
-      }
-      default: i++;
-    }
-  }
-  // Exact endpoint equality adds no geometry; near-equality must stay open.
-  if (!error && currentX === startX && currentY === startY) {
-    const last = commands[commands.length - 1];
-    if (last && last.type !== 'Z') pushCommand({ type: 'Z' });
-  }
-  return { commands, styleChanges, error };
+  const decoded = decodeFlaEdgeData(edgeStr, { maxCommands: MAX_PATH_COMMANDS_PER_SHAPE });
+  return { commands: decoded.commands, styleChanges: [], error: decoded.error };
 }
 
 function commandsToSvgPath(commands: DecodedEdges['commands']): string {
@@ -1073,10 +771,10 @@ function parseBitmapFillPaint(
     // Translation is already in shape-local pixels (verified on C-real).
     const attrs = value.attributes;
     matrix = {
-      a: Number(attrs.a ?? 1) / COORD_SCALE,
-      b: Number(attrs.b ?? 0) / COORD_SCALE,
-      c: Number(attrs.c ?? 0) / COORD_SCALE,
-      d: Number(attrs.d ?? 1) / COORD_SCALE,
+      a: Number(attrs.a ?? 1)  / FLA_EDGE_COORDINATE_SCALE,
+      b: Number(attrs.b ?? 0)  / FLA_EDGE_COORDINATE_SCALE,
+      c: Number(attrs.c ?? 0)  / FLA_EDGE_COORDINATE_SCALE,
+      d: Number(attrs.d ?? 1)  / FLA_EDGE_COORDINATE_SCALE,
       tx: Number(attrs.tx ?? 0),
       ty: Number(attrs.ty ?? 0),
     };
