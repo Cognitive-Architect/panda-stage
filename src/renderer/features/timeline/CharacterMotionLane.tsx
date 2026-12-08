@@ -1,4 +1,4 @@
-import { editMotionKeys } from './editMotionKeys';
+import { canPasteMotionKeyAt, editMotionKeys, isCurrentMotionLane, toggleMotionKeyTime } from './editMotionKeys';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import {
   useEffect,
@@ -37,8 +37,6 @@ import {
   hasCharacterBoneCompositeKeyOutgoingInterval,
   hasCharacterNodeCompositeKeyOutgoingInterval,
   hasCompositeKeyOutgoingInterval,
-  isValidFrameTime,
-  lastValidFrameTime,
   resolveCharacterActionInstanceEditForInput,
   resolveCharacterEndEffectorBoneCoverage,
   TIMELINE_FPS,
@@ -59,7 +57,6 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { shotStore } from '../../stores/shotStore';
 import { characterMotionParts } from '../canvas/characterMotionContext';
 import {
   adaptivePartIdForNodeId,
@@ -96,7 +93,6 @@ export interface CharacterMotionLaneProps {
 
 interface PoseClipboard {
   scope: string;
-  sourceTimeMs: number;
   pose: CharacterMotionValues;
 }
 
@@ -476,11 +472,7 @@ function isCurrentCharacterMotionContext(input: {
     keyTimesMs,
   } = input;
   if (
-    !snapshot ||
-    editorProjectStore.getSnapshot() !== snapshot ||
-    editorProjectStore.getProjectInstanceId() !== instanceId ||
-    shotStore.getCurrentShotId() !== shotId ||
-    selectionStore.getSelectedLayerId() !== layerId ||
+    !isCurrentMotionLane(snapshot, instanceId, shotId, layerId) ||
     (requireSelectedTarget && !adapter.isSelected(targetId))
   ) {
     return false;
@@ -1049,11 +1041,10 @@ export function CharacterMotionLane({
   const canDeleteSelectedKey = instanceSelectionActive
     ? singleSelectedSourceFrameTimeMs !== null && singleSelectedSourceFrameTimeMs !== 0
     : singleSelectedKeyTime !== null && singleSelectedKeyTime !== 0;
-  const clipboardMatches = clipboard?.scope === scopeKey;
-  const validPasteTime =
-    shot.durationMs > 0 &&
-    isValidFrameTime(currentTimeMs) &&
-    currentTimeMs <= lastValidFrameTime(shot.durationMs);
+  const sourceClipboardEdit = activeTarget?.startsWith(BONE_TARGET_PREFIX) ? undefined : instanceEdit;
+  const clipboardScope = JSON.stringify([scopeKey, sourceClipboardEdit?.event.id, sourceClipboardEdit?.actionId]);
+  const clipboardMatches = clipboard?.scope === clipboardScope;
+  const validPasteTime = canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
 
   const adapterForTarget = (targetKey: string): MotionTargetAdapter =>
     targetKey.startsWith(BONE_TARGET_PREFIX) ? ADAPTERS.bone : adapter;
@@ -1116,9 +1107,7 @@ export function CharacterMotionLane({
             };
           }
           const currentFrames = current.instance?.sourceFrameTimesMs ?? [];
-          const nextFrames = currentFrames.includes(sourceFrameTimeMs)
-            ? currentFrames.filter((candidate) => candidate !== sourceFrameTimeMs)
-            : [...currentFrames, sourceFrameTimeMs].sort((left, right) => left - right);
+          const nextFrames = toggleMotionKeyTime(currentFrames, sourceFrameTimeMs);
           return nextFrames.length > 0
             ? {
                 targetId: targetKey,
@@ -1147,9 +1136,7 @@ export function CharacterMotionLane({
       if (!current || current.targetId !== targetKey || current.instance) {
         return { targetId: targetKey, timesMs: [timeMs] };
       }
-      const nextTimes = current.timesMs.includes(timeMs)
-        ? current.timesMs.filter((candidate) => candidate !== timeMs)
-        : [...current.timesMs, timeMs].sort((left, right) => left - right);
+      const nextTimes = toggleMotionKeyTime(current.timesMs, timeMs);
       return nextTimes.length > 0 ? { targetId: targetKey, timesMs: nextTimes } : null;
     });
   };
@@ -1165,7 +1152,7 @@ export function CharacterMotionLane({
         activeTarget,
         singleSelectedKeyTime,
       );
-      setClipboard({ scope: scopeKey, sourceTimeMs: singleSelectedKeyTime, pose });
+      setClipboard({ scope: clipboardScope, pose });
     } catch (operationError) {
       setError(errorText(operationError));
     }
@@ -1485,7 +1472,7 @@ export function CharacterMotionLane({
         {...(lockSegments ? { lockSegments } : {})}
         {...(dragStrategy ? { dragStrategy } : {})}
         isContextCurrent={(requiredTimesMs, sourceIdentity) => {
-          if (authoringSuspended) return false;
+          if (productPreviewOpen || playbackActive || authoringSuspended) return false;
           if (!isCurrentCharacterMotionContext({
             adapter: targetAdapter,
             snapshot,
