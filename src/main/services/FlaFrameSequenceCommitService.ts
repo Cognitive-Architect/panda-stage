@@ -516,6 +516,7 @@ export class FlaFrameSequenceCommitService {
           current.project,
           request.animationName ??
             assetDisplayName(stripFlaExtension(request.source.basename)),
+          { fallback: 'Animation', maxLength: 200, throwOnExhausted: true },
         ),
         source: {
           basename: animationContext.source.basename,

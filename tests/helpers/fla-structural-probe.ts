@@ -18,8 +18,6 @@
  *
  * The pinned parser core reads these exact entries in:
  *  - src/renderer/fla-import/parser-core/fla-parser.ts
- *  - src/renderer/fla-import/parser-core/binary-timeline-decoder.ts
- *  - src/renderer/fla-import/parser-core/binary-instance-decoder.ts
  * and the adapter exposes only a subset via AnimationImportIR (media,
  * timelines/layers/frames/instances, summary.placed/libraryOnly, compatibility).
  */

@@ -95,18 +95,6 @@ export async function checkSavedFlaImageAsset(
   return fileHash.hex === expectation.sha256 ? 'ok' : 'hash-mismatch';
 }
 
-/** Shared typed error base for FLA commit services. */
-export class FlaCommitError<TCode extends string> extends Error {
-  constructor(
-    readonly code: TCode,
-    message: string,
-    readonly cleanupResidualPaths: string[] = [],
-  ) {
-    super(message);
-    this.name = 'FlaCommitError';
-  }
-}
-
 /** Extract a candidate `projectRoot` string from an unparsed IPC request for error receipts. */
 export function extractRequestProjectRoot(
   rawRequest: unknown,

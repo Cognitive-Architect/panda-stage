@@ -220,6 +220,12 @@ export async function readFlaArchiveEntryTextAsync(
       `Unsupported or unsafe ZIP compression method for ${entry.name}`,
     );
   }
+  if (data.byteLength > maximum) {
+    fail(
+      'XML_LIMIT_EXCEEDED',
+      `ZIP entry exceeds the bounded XML size limit: ${entry.name}`,
+    );
+  }
   return new TextDecoder('utf-8', { fatal: false }).decode(data);
 }
 
