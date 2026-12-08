@@ -122,6 +122,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     resolveBitmapMedia,
     {},
     prepared.source,
+    execution,
   );
   if (execution && !execution.shouldContinue()) return;
   if (!catalog.ok) {

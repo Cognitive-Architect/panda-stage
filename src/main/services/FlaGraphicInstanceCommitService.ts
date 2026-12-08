@@ -34,10 +34,7 @@ import {
 } from './AssetImportService';
 import { hasUnresolvedFlaStaticTextPlaceholder } from '../../shared/fla-static-text';
 import { isSafeGeneratedFlaSvg } from './AssetCanvasImageService';
-import {
-  AssetImportFileSystemService,
-  AssetImportFileSystemCleanupError,
-} from './AssetImportFileSystemService';
+import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
 import {
   allocateUniqueAnimationName,
@@ -683,16 +680,14 @@ export class FlaGraphicInstanceCommitService {
           const operation: PendingFrameFile = { temporaryFileName, targetFileName, targetCreated: false };
           pendingFiles.push(operation);
           await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, item.bytes, temporaryFileName);
-          try {
-            await this.fileSystem.finalizeFlaCommitTemporary(transaction.projectRoot, temporaryFileName, targetFileName);
-          } catch (error) {
-            const targetPath = this.fileSystem.assetPath(transaction.projectRoot, targetFileName);
-            if (error instanceof AssetImportFileSystemCleanupError && error.residualPaths.includes(targetPath)) {
+          await this.fileSystem.finalizeFlaCommitTemporary(
+            transaction.projectRoot,
+            temporaryFileName,
+            targetFileName,
+            () => {
               operation.targetCreated = true;
-            }
-            throw error;
-          }
-          operation.targetCreated = true;
+            },
+          );
           const asset = ImageAssetSchema.parse({
             id: this.createId(),
             name: `${assetDisplayName(sourceStem)} ${path.basename(item.key)}`.slice(0, 100),
@@ -730,16 +725,14 @@ export class FlaGraphicInstanceCommitService {
           pendingFiles.push(operation);
           const bytes = Buffer.from(frame.svg, 'utf8');
           await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, bytes, temporaryFileName);
-          try {
-            await this.fileSystem.finalizeFlaCommitTemporary(transaction.projectRoot, temporaryFileName, targetFileName);
-          } catch (error) {
-            const targetPath = this.fileSystem.assetPath(transaction.projectRoot, targetFileName);
-            if (error instanceof AssetImportFileSystemCleanupError && error.residualPaths.includes(targetPath)) {
+          await this.fileSystem.finalizeFlaCommitTemporary(
+            transaction.projectRoot,
+            temporaryFileName,
+            targetFileName,
+            () => {
               operation.targetCreated = true;
-            }
-            throw error;
-          }
-          operation.targetCreated = true;
+            },
+          );
           const asset = ImageAssetSchema.parse({
             id: this.createId(),
             name: `${assetDisplayName(sourceStem)} ${batch.target.name} ${String(frame.ordinal + 1).padStart(3, '0')}`.slice(0, 100),

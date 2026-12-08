@@ -440,29 +440,11 @@ export class FlaFrameSequenceCommitService {
           transaction.projectRoot,
           temporaryFileName,
           targetFileName,
+          () => {
+            fileSystemOp.targetCreated = true;
+          },
         );
-        fileSystemOp.targetCreated = true;
       } catch (error) {
-        // If finalization linked the target and then failed while cleaning
-        // its temporary file or reporting completion, only roll back the
-        // target when the temporary is gone and its bytes match this frame.
-        try {
-          const temporaryExists = await this.fileSystem.fileExists(
-            path.resolve(transaction.projectRoot, 'assets', temporaryFileName),
-          );
-          const targetExists = await this.fileSystem.fileExists(
-            path.resolve(transaction.projectRoot, 'assets', targetFileName),
-          );
-          if (!temporaryExists && targetExists) {
-            const targetHash = await this.hashService.hashFile(
-              path.resolve(transaction.projectRoot, 'assets', targetFileName),
-            );
-            fileSystemOp.targetCreated = targetHash.hex === frame.sha256;
-          }
-        } catch {
-          // The main rollback still removes the unique temporary name; an
-          // unverified target is left untouched and reported for review.
-        }
         throw new FlaFrameSequenceCommitServiceError(
           'ASSET_COMMIT_FAILED',
           transaction.projectRoot,

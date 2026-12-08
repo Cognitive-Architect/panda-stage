@@ -104,7 +104,11 @@ function event(senderId = 42): IpcMainInvokeEvent {
 }
 
 interface Mocks {
-  sequenceService: { renderSequence: ReturnType<typeof vi.fn>; cancel: ReturnType<typeof vi.fn> };
+  sequenceService: {
+    renderSequence: ReturnType<typeof vi.fn>;
+    cancel: ReturnType<typeof vi.fn>;
+    isRequestActive: ReturnType<typeof vi.fn>;
+  };
   commitService: { commit: ReturnType<typeof vi.fn> };
   sourceLookup: { getSource: ReturnType<typeof vi.fn> };
   buildFrameSource?: () => AsyncIterable<{ frameIndex: number; svg: string }>;
@@ -115,6 +119,7 @@ function makeMocks(overrides: Partial<Mocks> = {}): Mocks {
     sequenceService: {
       renderSequence: vi.fn(async () => successResponse),
       cancel: vi.fn(() => true),
+      isRequestActive: vi.fn(() => true),
     },
     commitService: { commit: vi.fn(async () => ({ ok: true, status: 'completed', project: migratedProject, baseRevision: 0, savedRevision: 1, projectChanged: true, result: { items: [], summary: { requestedFrameCount: 1, importedCount: 1, duplicateCount: 0, renamedCount: 0, netNewImageAssetCount: 1 } } })) },
     sourceLookup: { getSource: vi.fn(() => source) },
@@ -415,6 +420,69 @@ describe('R2-H.1 frame sequence render IPC', () => {
       'Untrusted FLA frame sequence IPC sender',
     );
     expect(mocks.sequenceService.renderSequence).not.toHaveBeenCalled();
+  });
+
+  it('passes execution cancellation handle into buildRenderableTargetCatalog and stops when superseded (R007)', async () => {
+    const bytes = await buildMultiFrameGraphicFla();
+    const initialCatalog = await buildRenderableTargetCatalog(bytes);
+    expect(initialCatalog.ok).toBe(true);
+    if (!initialCatalog.ok) return;
+    const target = initialCatalog.entries.find((e) => e.target.kind === 'graphic-symbol')!.target;
+
+    let active = true;
+    const mocks = makeMocks();
+    mocks.sequenceService.isRequestActive.mockImplementation(() => active);
+    mocks.sourceLookup.getSource = vi.fn((): FlaStaticSnapshotSource => ({
+      bytes,
+      basename: 'r007-cancel.fla',
+      sha256: 'd'.repeat(64),
+    }));
+    const catalogSpy = vi.spyOn(flaSvgBuilder, 'buildRenderableTargetCatalog');
+    const collected: Array<{ frameIndex: number; svg: string }> = [];
+    mocks.sequenceService.renderSequence.mockImplementation(async (
+      _session: string,
+      _requestedRange: FlaFrameSequenceRange,
+      sourceIterable: AsyncIterable<{ frameIndex: number; svg: string }>,
+    ) => {
+      active = false;
+      for await (const frame of sourceIterable) collected.push(frame);
+      return successResponse;
+    });
+    register(mocks);
+
+    await handler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER)(event(), {
+      ...validRenderRequest,
+      range: { renderTargetId: target.renderTargetId, startFrameIndex: 0, endFrameIndex: 2 },
+    });
+    expect(collected).toHaveLength(0);
+    expect(catalogSpy).not.toHaveBeenCalled();
+
+    // When active during prepare, buildRenderableTargetCatalog receives the execution handle
+    // wired to isRequestActive, and cancelling after the first frame stops remaining frames.
+    active = true;
+    catalogSpy.mockClear();
+    mocks.sequenceService.renderSequence.mockImplementation(async (
+      _session: string,
+      _requestedRange: FlaFrameSequenceRange,
+      sourceIterable: AsyncIterable<{ frameIndex: number; svg: string }>,
+    ) => {
+      for await (const frame of sourceIterable) {
+        collected.push(frame);
+        active = false;
+      }
+      return successResponse;
+    });
+    await handler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER)(event(), {
+      ...validRenderRequest,
+      range: { renderTargetId: target.renderTargetId, startFrameIndex: 0, endFrameIndex: 2 },
+    });
+    expect(catalogSpy).toHaveBeenCalledTimes(1);
+    const executionArg = catalogSpy.mock.calls[0]?.[4];
+    expect(executionArg).toBeDefined();
+    expect(typeof executionArg?.shouldContinue).toBe('function');
+    expect(executionArg?.shouldContinue()).toBe(false);
+    expect(collected).toHaveLength(1);
+    catalogSpy.mockRestore();
   });
 });
 

@@ -50,6 +50,7 @@ export interface FlaEmbeddedVideoProjectSnapshot {
 export class FlaEmbeddedVideoImportError extends Error {
   readonly currentProject?: Project;
   readonly currentRevision?: number;
+  readonly residualPaths: readonly string[];
 
   constructor(
     readonly code: FlaVideoImportErrorCode,
@@ -59,12 +60,14 @@ export class FlaEmbeddedVideoImportError extends Error {
       cause?: unknown;
       currentProject?: Project;
       currentRevision?: number;
+      residualPaths?: readonly string[];
     } = {},
   ) {
     super(message, { cause: details.cause });
     this.name = 'FlaEmbeddedVideoImportError';
     this.currentProject = details.currentProject;
     this.currentRevision = details.currentRevision;
+    this.residualPaths = details.residualPaths ? [...details.residualPaths] : [];
   }
 }
 
@@ -249,6 +252,7 @@ export class FlaEmbeddedVideoService {
             projectRoot: error.projectRoot,
             ...(error.currentProject ? { currentProject: error.currentProject } : {}),
             ...(error.currentRevision !== undefined ? { currentRevision: error.currentRevision } : {}),
+            ...(error.residualPaths.length > 0 ? { residualPaths: [...error.residualPaths] } : {}),
           },
         });
       }
@@ -436,8 +440,10 @@ export class FlaEmbeddedVideoService {
             input.projectRoot,
             temporaryFileName,
             targetFileName,
+            () => {
+              owned.targetCreated = true;
+            },
           );
-          owned.targetCreated = true;
           occupiedNames.add(targetFileName.toLowerCase());
           return { relativePath: `assets/${targetFileName}` };
         };
@@ -655,11 +661,19 @@ export class FlaEmbeddedVideoService {
           };
         } catch (error) {
           if (!projectSaved && ownedCommitFiles.length > 0) {
-            await cleanupFlaCommitFiles(
+            const residualPaths = await cleanupFlaCommitFiles(
               this.fileSystem,
               input.projectRoot,
               [...ownedCommitFiles].reverse(),
             );
+            if (residualPaths.length > 0) {
+              throw new FlaEmbeddedVideoImportError(
+                'VIDEO_IMPORT_FAILED',
+                input.projectRoot,
+                `FLA embedded video import failed and left residual files that require cleanup: ${residualPaths.join(', ')}`,
+                { cause: error, residualPaths },
+              );
+            }
           }
           throw error;
         }

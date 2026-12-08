@@ -362,8 +362,10 @@ export class FlaStaticSnapshotCommitService {
         transaction.projectRoot,
         temporaryFileName,
         targetFileName,
+        () => {
+          targetCreated = true;
+        },
       );
-      targetCreated = true;
       await this.faults.beforeProjectSave?.(nextProject);
       const savedDocument = await transaction.save(nextProject, current.revision + 1, () => {
         this.assertCurrentRevision(transaction.projectRoot, current.project, current.revision);
