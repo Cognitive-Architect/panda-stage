@@ -86,17 +86,7 @@ export const AnimationTrackSchema = z.object({
   keys: z.array(AnimationKeySchema).min(1),
 }).strict().superRefine(validateAnimationTrack);
 
-export const CharacterPartAnimationTrackSchema = z.object({
-  target: CharacterPartTargetRefSchema,
-  property: AnimationPropertySchema,
-  keys: z.array(AnimationKeySchema).min(1),
-}).strict().superRefine(validateAnimationTrack);
-
-export const CharacterNodeAnimationTrackSchema = z.object({
-  target: CharacterNodeTargetRefSchema,
-  property: AnimationPropertySchema,
-  keys: z.array(AnimationKeySchema).min(1),
-}).strict().superRefine(validateAnimationTrack);
+export const CharacterNodeAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: CharacterNodeTargetRefSchema });
 
 /** Target union accepted by the current Character Clip v1: Part pose + Bone pose. */
 export const CharacterPoseTargetRefSchema = z.union([
@@ -109,17 +99,9 @@ export const CharacterPoseTargetRefSchema = z.union([
  * transform properties and carry no target basis: bones are defined on the
  * Character, not frozen per Layer instance.
  */
-export const CharacterPoseAnimationTrackSchema = z.object({
-  target: CharacterPoseTargetRefSchema,
-  property: AnimationPropertySchema,
-  keys: z.array(AnimationKeySchema).min(1),
-}).strict().superRefine(validateAnimationTrack);
+export const CharacterPoseAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: CharacterPoseTargetRefSchema });
 
-export const LayerAnimationTrackSchema = z.object({
-  target: LayerTargetRefSchema,
-  property: AnimationPropertySchema,
-  keys: z.array(AnimationKeySchema).min(1),
-}).strict().superRefine(validateAnimationTrack);
+export const LayerAnimationTrackSchema = AnimationTrackSchema.safeExtend({ target: LayerTargetRefSchema });
 
 export const TargetLocalPivotSchema = z.object({
   space: z.literal('target-local'),
@@ -211,14 +193,6 @@ function validateUniqueClipTargetsAndTracks(
   });
 }
 
-/** Frozen Character Clip v1 reader: Part pose tracks only, before Bone pose tracks. */
-export const AnimationClipV0Schema = z.object({
-  version: z.literal(1),
-  fixedCharacterCenter: z.object({ x: FiniteNumberSchema, y: FiniteNumberSchema }).strict(),
-  targetBases: z.array(CharacterPartTargetBasisSchema),
-  tracks: z.array(CharacterPartAnimationTrackSchema),
-}).strict().superRefine(validateUniqueClipTargetsAndTracks);
-
 /**
  * Current Character Clip v1: Part pose tracks plus Bone pose tracks that reuse
  * the same five transform properties and need no frozen target basis.
@@ -265,7 +239,7 @@ export type AnimationBezier = z.infer<typeof AnimationBezierSchema>;
 export type AnimationCurve = z.infer<typeof AnimationCurveSchema>;
 export type AnimationKey = z.infer<typeof AnimationKeySchema>;
 export type AnimationTrack = z.infer<typeof AnimationTrackSchema>;
-export type CharacterPartAnimationTrack = z.infer<typeof CharacterPartAnimationTrackSchema>;
+export type CharacterPartAnimationTrack = AnimationTrack & { target: CharacterPartTargetRef };
 export type LayerAnimationTrack = z.infer<typeof LayerAnimationTrackSchema>;
 export type TargetLocalPivot = z.infer<typeof TargetLocalPivotSchema>;
 export type CharacterPartTargetBasis = z.infer<typeof CharacterPartTargetBasisSchema>;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  AnimationClipV0Schema, AnimationKeySchema, AnimationTrackSchema,
+  CharacterPoseAnimationClipV0Schema, AnimationKeySchema, AnimationTrackSchema,
   AnimationTargetRefSchema, AnimationPropertySchema, LayerSchema,
   ProjectSchema,
   evaluateAnimationTrackAtTime, evaluateAnimationClipAtTime, migrateProject,
@@ -107,14 +107,14 @@ describe('Animation Core V0 persisted contract', () => {
   it('parses the current Project and preserves the full container through JSON', () => {
     const { project, clip } = animationCoreFixture();
     expect(ProjectSchema.parse(JSON.parse(JSON.stringify(project)))).toEqual(project);
-    expect(AnimationClipV0Schema.parse(clip)).toEqual(clip);
+    expect(CharacterPoseAnimationClipV0Schema.parse(clip)).toEqual(clip);
     expect(clip.tracks[0]).not.toHaveProperty('id');
     expect(clip.tracks[0]!.keys[0]).not.toHaveProperty('id');
   });
   it('persists a Graphic basis with overrides without image aliases', () => {
     const { clip } = animationCoreFixture();
     clip.targetBases[0]!.visualSource = { kind: 'fla-graphic', animationId: IDS.animation };
-    expect(AnimationClipV0Schema.parse(clip)).toEqual(clip);
+    expect(CharacterPoseAnimationClipV0Schema.parse(clip)).toEqual(clip);
     expect(clip.targetBases[0]!.visualSource).not.toHaveProperty('imageMapping');
   });
   it.each(['asset', 'animation'])('rejects a clip on a %s layer', kind => {
@@ -162,10 +162,10 @@ describe('Animation Core V0 persisted contract', () => {
   });
   it('rejects duplicate tracks/bases and missing bases, allows different properties', () => {
     const { clip } = animationCoreFixture();
-    expect(AnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, ...clip.tracks] }).success).toBe(false);
-    expect(AnimationClipV0Schema.safeParse({ ...clip, targetBases: [...clip.targetBases, ...clip.targetBases] }).success).toBe(false);
-    expect(AnimationClipV0Schema.safeParse({ ...clip, targetBases: [] }).success).toBe(false);
-    expect(AnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, {
+    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, ...clip.tracks] }).success).toBe(false);
+    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, targetBases: [...clip.targetBases, ...clip.targetBases] }).success).toBe(false);
+    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, targetBases: [] }).success).toBe(false);
+    expect(CharacterPoseAnimationClipV0Schema.safeParse({ ...clip, tracks: [...clip.tracks, {
       ...clip.tracks[0], property: 'transform.scaleX',
       keys: clip.tracks[0]!.keys.map(key => ({ ...key, value: 1 })),
     }] }).success).toBe(true);

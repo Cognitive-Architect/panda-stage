@@ -1,7 +1,7 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../shared/affine-matrix';
 import { characterPartSourceBounds } from './geometry/characterPartLayout';
 import {
-  AnimationClipV0Schema, TargetLocalPivotSchema, sameAnimationTarget,
+  CharacterPoseAnimationClipV0Schema, TargetLocalPivotSchema, sameAnimationTarget,
   type AnimationClipV0, type CharacterPartTargetBasis, type CharacterPartTargetRef,
   type TargetLocalPivot,
 } from './models/animationCore';
@@ -61,7 +61,7 @@ export function captureCharacterPartAnimationBasis(project: Project, character: 
     };
   });
   const xs = sourcePosePoints.map(p => p.x), ys = sourcePosePoints.map(p => p.y);
-  return AnimationClipV0Schema.parse({
+  return CharacterPoseAnimationClipV0Schema.parse({
     version: 1,
     fixedCharacterCenter: { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 },
     targetBases, tracks: [],
