@@ -2,14 +2,14 @@ import { replaceLayerAnimationClip } from './replaceLayerAnimation';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
-  applyTargetKeyMoves,
+  characterKeyRetimeInput,
   compositeKeyTimesForTarget,
   deleteTargetKeyAtTime,
   evaluateTargetMotionValues,
   hasTargetOutgoingInterval,
   NEUTRAL_ANIMATION_MOTION,
   pasteTargetKeySnapshotAtTime,
-  planTargetKeysRetime,
+  retimeTargetKeys,
   readTargetAuthoredKeyValues,
   setTargetKeyEasing,
   targetCompositeKeyEasing,
@@ -536,25 +536,12 @@ export class CharacterBoneService {
       boneId: input.boneId,
       timeMs: input.fromTimeMs,
     });
-    if (!isValidFrameTime(input.fromTimeMs)) throw new Error('源关键帧时间必须在项目帧网格上。');
-    if (!isValidFrameTime(input.toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
-    if (input.fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
-    if (input.toTimeMs === 0) throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
+    const retime = characterKeyRetimeInput(input.fromTimeMs, input.toTimeMs);
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
-    if (!clip) throw new Error('找不到要移动的骨骼关键帧。');
-    const target = characterBoneTargetRef(layer.id, input.boneId);
-    const plan = planTargetKeysRetime(
-      clip.tracks,
-      target,
-      shot.durationMs,
-      { fromTimesMs: [input.fromTimeMs], deltaMs: input.toTimeMs - input.fromTimeMs },
-      CHARACTER_BONE_RETIME_POLICY,
-    );
-    if (!plan.changed) return project;
-    return replaceLayerAnimationClip(project, input.shotId, input.layerId, {
-      ...clip,
-      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
-    });
+    if (!clip) throw new Error('?????????????');
+    const tracks = retimeTargetKeys(clip.tracks, characterBoneTargetRef(layer.id, input.boneId), shot.durationMs, retime, CHARACTER_BONE_RETIME_POLICY);
+    if (tracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, input.shotId, input.layerId, { ...clip, tracks });
   }
 
   /** Atomically batch-shifts selected Pose Keys of one Bone with full-set validation. */
@@ -566,19 +553,15 @@ export class CharacterBoneService {
       timeMs: 0,
     });
     const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
-    const target = characterBoneTargetRef(layer.id, input.boneId);
-    const plan = planTargetKeysRetime(
-      boneClipTracks(layer),
-      target,
+    const tracks = retimeTargetKeys(
+      clip?.tracks ?? [],
+      characterBoneTargetRef(layer.id, input.boneId),
       shot.durationMs,
       { fromTimesMs: input.fromTimesMs, deltaFrames: input.deltaFrames },
       CHARACTER_BONE_RETIME_POLICY,
     );
-    if (!plan.changed || !clip) return project;
-    return replaceLayerAnimationClip(project, input.shotId, input.layerId, {
-      ...clip,
-      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
-    });
+    if (!clip || tracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, input.shotId, input.layerId, { ...clip, tracks });
   }
 
   /** Atomically writes the full copied Bone pose onto another frame as one update. */

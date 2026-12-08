@@ -1,13 +1,14 @@
 import { replaceLayerAnimationClip } from './replaceLayerAnimation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import {
-  applyTargetKeyMoves,
+  characterKeyRetimeInput,
   compositeKeyTimesForTarget,
   deleteTargetKeyAtTime,
   evaluateTargetMotionValues,
   NEUTRAL_ANIMATION_MOTION,
   pasteTargetKeySnapshotAtTime,
   planTargetKeysRetime,
+  retimeTargetKeys,
   setTargetKeyEasing,
   targetCompositeKeyEasing,
   hasTargetOutgoingInterval,
@@ -456,33 +457,12 @@ export class CharacterNodeMotionService {
     input: CharacterNodeMotionKeyTargetInput & { fromTimeMs: number; toTimeMs: number },
   ): Project {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
-    if (!isValidFrameTime(input.fromTimeMs)) {
-      throw new Error('源关键帧时间必须在项目帧网格上。');
-    }
-    if (!isValidFrameTime(input.toTimeMs)) {
-      throw new Error('目标时间必须在项目帧网格上。');
-    }
-    if (input.fromTimeMs === 0) {
-      throw new Error('0 秒基础姿势关键帧不可移动。');
-    }
-    if (input.toTimeMs === 0) {
-      throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
-    }
+    const retime = characterKeyRetimeInput(input.fromTimeMs, input.toTimeMs);
     const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
-    if (!clip) throw new Error('找不到要移动的动作关键帧。');
-    const target = characterNodeTargetRef(layer.id, input.nodeId);
-    const plan = planTargetKeysRetime(
-      clip.tracks,
-      target,
-      shot.durationMs,
-      { fromTimesMs: [input.fromTimeMs], deltaMs: input.toTimeMs - input.fromTimeMs },
-      CHARACTER_RETIME_POLICY,
-    );
-    if (!plan.changed) return project;
-    return replaceLayerAnimationClip(project, shot.id, layer.id, {
-      ...clip,
-      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
-    });
+    if (!clip) throw new Error('?????????????');
+    const tracks = retimeTargetKeys(clip.tracks, characterNodeTargetRef(layer.id, input.nodeId), shot.durationMs, retime, CHARACTER_RETIME_POLICY);
+    if (tracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   /** Plan an atomic multi-key shift on this Character Node, rejecting the whole batch on invalid target. */
@@ -511,20 +491,20 @@ export class CharacterNodeMotionService {
     project: Project,
     input: CharacterNodeMotionBatchRetimeInput,
   ): Project {
-    const plan = this.planCompositeKeysRetime(project, input);
-    if (!plan.changed) return project;
     const { shot, layer } = requireEditableNodeClipContext(project, input);
     const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
-    if (!clip) throw new Error('找不到要移动的动作关键帧。');
-    const nextTracks = applyTargetKeyMoves(
-      clip.tracks,
+    const tracks = retimeTargetKeys(
+      clip?.tracks ?? [],
       characterNodeTargetRef(layer.id, input.nodeId),
-      plan.moves,
+      shot.durationMs,
+      {
+        fromTimesMs: input.fromTimesMs,
+        ...(input.deltaFrames !== undefined ? { deltaFrames: input.deltaFrames } : { deltaMs: input.deltaMs }),
+      },
+      CHARACTER_RETIME_POLICY,
     );
-    return replaceLayerAnimationClip(project, shot.id, layer.id, {
-      ...clip,
-      tracks: nextTracks,
-    });
+    if (!clip || tracks === clip.tracks) return project;
+    return replaceLayerAnimationClip(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   /** Atomically write/update all 5 transform Property Tracks at `targetTimeMs` from a copied evaluated pose. */
