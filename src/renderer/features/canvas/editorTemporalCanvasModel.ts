@@ -1,8 +1,10 @@
 import {
   applyResolvedCoverageMasks,
-  evaluateLayerMotionAtTime,
+  evaluateLayerMotionFromEvents,
   buildEditorStageRenderModel,
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
+  prepareShotCached,
+  preparedLayerEvents,
   projectShotDialogueVisual,
   resolveLayerImageAsset,
   resolveShotCoverageMasks,
@@ -11,6 +13,7 @@ import {
   type EvaluatedShot,
   type LayerVisualParts,
   type Point,
+  type PreparedShot,
   type Project,
   type Shot,
 } from '../../../domain';
@@ -66,9 +69,13 @@ export interface EditorTemporalCanvasModel {
  * Inspector edits agree. Authored Expression events at 0:00 are projected
  * separately; Preview and Export use the formal runtime evaluator.
  */
-function buildBaseEditorShot(project: Project, shot: Shot): EvaluatedShot {
+function buildBaseEditorShot(
+  project: Project,
+  shot: Shot,
+  preparedShot: PreparedShot,
+): EvaluatedShot {
   const evaluatedAtZero = new Map(
-    evaluateShotAtTime(shot, 0, project).layers.map((layer) => [layer.id, layer]),
+    evaluatePreparedShotAtTime(preparedShot, 0).layers.map((layer) => [layer.id, layer]),
   );
   const layers = [...shot.layers]
     .sort((left, right) => left.zIndex - right.zIndex)
@@ -152,17 +159,18 @@ export function evaluateEditorCanvasShot(
   activeDialogueId: string | null,
   dialogueSilence?: DialogueSilence,
   cameraViewActive = false,
+  preparedShot: PreparedShot = prepareShotCached(project, shot),
 ): EvaluatedShot {
   if (cameraViewActive || currentTimeMs !== 0) {
     return projectShotDialogueVisual(
       project,
       shot,
-      evaluateShotAtTime(shot, currentTimeMs, project),
+      evaluatePreparedShotAtTime(preparedShot, currentTimeMs),
       activeDialogueId,
       dialogueSilence,
     );
   }
-  const baseEditorShot = buildBaseEditorShot(project, shot);
+  const baseEditorShot = buildBaseEditorShot(project, shot, preparedShot);
   // Keep base transform editing at 0:00, while showing any formally authored
   // Expression switch or configured talking face at zero. Only the face
   // state is projected so the base transforms remain editable.
@@ -180,7 +188,7 @@ export function evaluateEditorCanvasShot(
       event.startMs === 0,
   )
     ? (() => {
-        const atZero = evaluateShotAtTime(shot, 0, project);
+        const atZero = evaluatePreparedShotAtTime(preparedShot, 0);
         const formal = hasConfiguredTalkingFace || manualAtZero.size > 0
           ? projectShotDialogueVisual(project, shot, atZero, activeDialogueId, dialogueSilence) : atZero;
         return {
@@ -212,7 +220,7 @@ export function evaluateEditorCanvasShot(
       parentLayerId || parentSpaceOffset || parentKeys?.length || layerMotionTracks?.length)
     .flatMap((layer) => [layer.id, layer.parentLayerId, ...(layer.parentKeys?.map((key) => key.parentLayerId ?? undefined) ?? [])]));
   if (members.size) {
-    const formal = projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, 0, project), activeDialogueId, dialogueSilence);
+    const formal = projectShotDialogueVisual(project, shot, evaluatePreparedShotAtTime(preparedShot, 0), activeDialogueId, dialogueSilence);
     const evaluatedById = new Map(formal.layers.map((layer) => [layer.id, layer]));
     return { ...zeroTimeExpressionShot, layers: zeroTimeExpressionShot.layers.map((layer) =>
       members.has(layer.id) ? evaluatedById.get(layer.id)! : layer) };
@@ -240,7 +248,19 @@ export function buildEditorTemporalCanvasModel({
   positionDraft,
 }: EditorTemporalCanvasModelInput): EditorTemporalCanvasModel {
   const temporalInspection = cameraViewActive || currentTimeMs !== 0;
-  const evaluatedShot = evaluateEditorCanvasShot(project, shot, currentTimeMs, activeDialogueId, dialogueSilence, cameraViewActive);
+  // One preparation per fixed Project/Shot snapshot: the 0:00 base view and
+  // every temporal inspection frame below reuse the same grouping, ordering,
+  // ID indexes and coverage-mask relations (#1616).
+  const preparedShot = prepareShotCached(project, shot);
+  const evaluatedShot = evaluateEditorCanvasShot(
+    project,
+    shot,
+    currentTimeMs,
+    activeDialogueId,
+    dialogueSilence,
+    cameraViewActive,
+    preparedShot,
+  );
   // Base Edit View owns 0:00 transforms and the continuity resolver owns image
   // transitions. At 0:00 we retain the previous complete visual
   // until the new Face is ready.
@@ -267,9 +287,13 @@ export function buildEditorTemporalCanvasModel({
         ) {
           return null;
         }
-        return evaluateLayerMotionAtTime(
+        // The draft only needs the runtime Shake offset; reuse the prepared
+        // Move/Shake groups instead of re-filtering the Shot events.
+        const layerEvents = preparedLayerEvents(preparedShot, positionDraft.layerId);
+        return evaluateLayerMotionFromEvents(
           layer,
-          shot.timelineEvents,
+          layerEvents.moves,
+          layerEvents.shakes,
           currentTimeMs,
         ).shakeOffset;
       })()

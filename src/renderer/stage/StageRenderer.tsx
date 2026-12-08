@@ -21,6 +21,7 @@ import {
 import {
   buildStageRenderModel,
   type StageAssetUrlMap,
+  type StageFrameVisuals,
   type StageRenderPart,
   type StageRenderResource,
   type StageRenderLayer,
@@ -97,6 +98,11 @@ interface StageRendererProps {
   /** The fixed stage label is Preview chrome and is omitted from formal MP4 frames. */
   showStageLabel?: boolean;
   drawMode?: ExportDrawMode;
+  /**
+   * Logical visuals the owning surface already resolved for this exact frame
+   * (#1616). Reused only when they describe this same evaluated frame.
+   */
+  visuals?: StageFrameVisuals;
 }
 
 async function waitForSubtitleFonts(
@@ -510,6 +516,7 @@ export function StageRenderer({
   drawMode = 'legacy-raf',
   solidClear = false,
   layerEffectPreview,
+  visuals,
 }: StageRendererProps): React.JSX.Element {
   const renderStartedAt = previewDiagnosticNow();
   const [failedExpressionUrls, setFailedExpressionUrls] = useState<ReadonlyMap<string, string>>(
@@ -545,7 +552,10 @@ export function StageRenderer({
           .filter(([assetId, url]) => assetUrls[assetId] === url)
           .map(([assetId]) => assetId),
       );
-      const model = buildStageRenderModel(project, evaluatedShot, assetUrls, failedImageAssetIds, { camera });
+      const model = buildStageRenderModel(project, evaluatedShot, assetUrls, failedImageAssetIds, {
+        camera,
+        ...(visuals ? { visuals } : {}),
+      });
       recordPreviewDuration('stage-render-model', startedAt, {
         timeMs: evaluatedShot.timeMs,
         layerCount: model.layers.length,
@@ -560,7 +570,7 @@ export function StageRenderer({
         error: error instanceof Error ? error : new Error('舞台模型无效。'),
       };
     }
-  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project]);
+  }, [assetUrls, camera, evaluatedShot, failedExpressionUrls, project, visuals]);
   const layers = modelResult.model?.layers ?? [];
   const imageSourceKey = buildStageImageSourceKey(
     buildStagePartSources(layers, project.id),

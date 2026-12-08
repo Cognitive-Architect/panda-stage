@@ -1,0 +1,331 @@
+import { describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import {
+  evaluateAnimationTrackAtTime,
+  evaluateLayerMotionAtTime,
+  evaluateLayerMotionFromEvents,
+  evaluatePreparedShotAtTime,
+  evaluateShotAtTime,
+  preparedLayerEvents,
+  prepareShot,
+  prepareShotCached,
+  ProjectSchema,
+  type AnimationTrack,
+  type Project,
+  type TimelineEvent,
+} from '../../../src/domain';
+import { buildProjectWithAnimation, IDS } from './testProject';
+
+/**
+ * #1616: PreparedShot must be a pure preparation, never a second evaluator.
+ * Every frame of a fixed Shot has to stay byte-identical to the pure entry
+ * while the grouping/ordering/ID lookups happen once per Snapshot.
+ */
+
+function addAnimationLayer(project: Project, shotId: string): Project {
+  const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+  return ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map((candidate) =>
+      candidate.id !== shotId
+        ? candidate
+        : {
+            ...shot,
+            layers: [
+              ...shot.layers,
+              {
+                id: randomUUID(),
+                name: '序列动画',
+                source: { kind: 'animation', animationId: IDS.animation },
+                anchor: 'center',
+                x: 700,
+                y: 500,
+                scaleX: 1,
+                scaleY: 1,
+                rotationDeg: 0,
+                opacity: 1,
+                visible: true,
+                zIndex: 3,
+                locked: false,
+                flipX: false,
+                startTimeMs: 200,
+                animationPlayback: { mode: 'loop', endBehavior: 'hold' },
+              },
+            ],
+          },
+    ),
+  });
+}
+
+/** Events of every authored kind over the fixture layers. */
+function addEvents(project: Project, shotId: string, layerIds: {
+  asset: string;
+  character: string;
+}): Project {
+  const events: TimelineEvent[] = [
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'move',
+      startMs: 0,
+      endMs: 480,
+      from: { x: 0, y: 0 },
+      to: { x: 320, y: 180 },
+      easing: 'ease-in-out',
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'move',
+      startMs: 600,
+      endMs: 900,
+      from: { x: 320, y: 180 },
+      to: { x: -40, y: 60 },
+      easing: 'linear',
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'shake',
+      startMs: 120,
+      endMs: 720,
+      amplitudeX: 6,
+      amplitudeY: 3,
+      frequencyHz: 4,
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'scale',
+      startMs: 240,
+      endMs: 960,
+      from: { x: 1, y: 1 },
+      to: { x: 1.4, y: 1.2 },
+      easing: 'ease-in-out',
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'opacity',
+      startMs: 0,
+      endMs: 240,
+      from: 1,
+      to: 0.25,
+      easing: 'ease-in-out',
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.asset,
+      type: 'flip',
+      startMs: 480,
+      endMs: 480,
+      axis: 'horizontal',
+      flipped: true,
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.character,
+      type: 'visibility',
+      startMs: 720,
+      endMs: 720,
+      visible: false,
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.character,
+      type: 'expression',
+      startMs: 360,
+      endMs: 360,
+      expressionId: IDS.expressionAngry,
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.character,
+      type: 'mouth-cue',
+      startMs: 200,
+      endMs: 200,
+      state: 'open',
+    },
+    {
+      id: randomUUID(),
+      layerId: layerIds.character,
+      type: 'mouth-cue',
+      startMs: 840,
+      endMs: 840,
+      state: 'rest',
+    },
+  ];
+  return ProjectSchema.parse({
+    ...project,
+    shots: project.shots.map((candidate) =>
+      candidate.id === shotId
+        ? { ...candidate, timelineEvents: events, durationMs: 1_920 }
+        : candidate,
+    ),
+  });
+}
+
+function buildFixture(): { project: Project; shotId: string } {
+  const base = addAnimationLayer(buildProjectWithAnimation(), IDS.shot);
+  const shot = base.shots[0]!;
+  const assetLayerId = shot.layers.find((layer) => layer.source.kind === 'asset')!.id;
+  const characterLayerId = shot.layers.find((layer) => layer.source.kind === 'character')!.id;
+  return {
+    project: addEvents(base, IDS.shot, { asset: assetLayerId, character: characterLayerId }),
+    shotId: IDS.shot,
+  };
+}
+
+const SAMPLE_TIMES = [0, 1, 120, 240, 360, 480, 600, 720, 840, 960, 1_200, 1_919, 1_920, 2_400];
+
+describe('PreparedShot preparation seam (#1616)', () => {
+  it('orders Layers once by author zIndex and exposes per-layer event groups', () => {
+    const { project, shotId } = buildFixture();
+    const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+    const prepared = prepareShot(project, shot);
+
+    expect(prepared.layers.map((layer) => layer.id)).toEqual(
+      [...shot.layers].sort((left, right) => left.zIndex - right.zIndex).map((layer) => layer.id),
+    );
+    expect(prepared.layersById.size).toBe(shot.layers.length);
+    // Indexes come from this exact snapshot, never a copy.
+    expect(prepared.project).toBe(project);
+    expect(prepared.shot).toBe(shot);
+
+    const assetLayer = shot.layers.find((layer) => layer.source.kind === 'asset')!;
+    const groups = preparedLayerEvents(prepared, assetLayer.id);
+    expect(groups.moves).toHaveLength(2);
+    expect(groups.shakes).toHaveLength(1);
+    // Formal Move order is (startMs, id); Shake keeps its payload order.
+    expect(groups.moves.map((event) => event.startMs)).toEqual([0, 600]);
+    expect(groups.all.map((event) => event.startMs)).toEqual(
+      [...groups.all].sort((left, right) => left.startMs - right.startMs || left.id.localeCompare(right.id))
+        .map((event) => event.startMs),
+    );
+
+    const characterLayer = shot.layers.find((layer) => layer.source.kind === 'character')!;
+    expect(preparedLayerEvents(prepared, characterLayer.id).mouthCues?.map((event) => event.startMs))
+      .toEqual([200, 840]);
+    // Layers without events share the empty record instead of allocating.
+    expect(preparedLayerEvents(prepared, 'missing-layer')).toBe(prepared.emptyLayerEvents);
+  });
+
+  it('evaluates every frame identically to the pure entry', () => {
+    const { project, shotId } = buildFixture();
+    const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+    const prepared = prepareShot(project, shot);
+
+    for (const timeMs of SAMPLE_TIMES) {
+      expect(evaluatePreparedShotAtTime(prepared, timeMs)).toEqual(
+        evaluateShotAtTime(shot, timeMs, project),
+      );
+    }
+  });
+
+  it('keeps Shake exclusion and the export Graphic authoring clock identical', () => {
+    const { project, shotId } = buildFixture();
+    const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+    const prepared = prepareShot(project, shot);
+
+    for (const timeMs of SAMPLE_TIMES) {
+      expect(evaluatePreparedShotAtTime(prepared, timeMs, { includeShake: false })).toEqual(
+        evaluateShotAtTime(shot, timeMs, project, { includeShake: false }),
+      );
+      expect(
+        evaluatePreparedShotAtTime(prepared, timeMs, { graphicFrameTimeMs: timeMs + 40 }),
+      ).toEqual(
+        evaluateShotAtTime(shot, timeMs, project, { graphicFrameTimeMs: timeMs + 40 }),
+      );
+    }
+  });
+
+  it('reuses one preparation per snapshot and rebuilds for a new revision', () => {
+    const { project, shotId } = buildFixture();
+    const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+
+    const first = prepareShotCached(project, shot);
+    expect(prepareShotCached(project, shot)).toBe(first);
+
+    // A revision replaces the Project snapshot; the prepared structure must
+    // follow it instead of serving stale indexes.
+    const revised = ProjectSchema.parse({ ...project, updatedAt: '2026-02-02T00:00:00.000Z' });
+    const revisedShot = revised.shots.find((candidate) => candidate.id === shotId)!;
+    const second = prepareShotCached(revised, revisedShot);
+    expect(second).not.toBe(first);
+    expect(second.project).toBe(revised);
+    expect(evaluatePreparedShotAtTime(second, 480)).toEqual(
+      evaluateShotAtTime(revisedShot, 480, revised),
+    );
+  });
+
+  it('resolves Position + Shake from grouped events without changing the result', () => {
+    const { project, shotId } = buildFixture();
+    const shot = project.shots.find((candidate) => candidate.id === shotId)!;
+    const prepared = prepareShot(project, shot);
+    const assetLayer = shot.layers.find((layer) => layer.source.kind === 'asset')!;
+    const groups = preparedLayerEvents(prepared, assetLayer.id);
+
+    for (const timeMs of SAMPLE_TIMES) {
+      expect(
+        evaluateLayerMotionFromEvents(assetLayer, groups.moves, groups.shakes, timeMs),
+      ).toEqual(evaluateLayerMotionAtTime(assetLayer, shot.timelineEvents, timeMs));
+    }
+  });
+});
+
+/** The pre-#1616 linear scan, kept as the reference for the binary lookup. */
+function referenceTrackValue(track: Pick<AnimationTrack, 'keys'>, requestedTimeMs: number): number {
+  const timeMs = Number.isFinite(requestedTimeMs) ? Math.max(0, Math.round(requestedTimeMs)) : 0;
+  const keys = track.keys;
+  const first = keys[0]!;
+  if (timeMs <= first.timeMs) return first.value;
+  for (let index = 0; index < keys.length - 1; index += 1) {
+    const from = keys[index]!;
+    const to = keys[index + 1]!;
+    if (timeMs > to.timeMs) continue;
+    if (timeMs === to.timeMs) return to.value;
+    const progress = Math.min(1, Math.max(0, (timeMs - from.timeMs) / Math.max(1, to.timeMs - from.timeMs)));
+    if (from.interpolationToNext === 'step') return progress < 1 ? from.value : to.value;
+    return from.value + (to.value - from.value) * progress;
+  }
+  return keys[keys.length - 1]!.value;
+}
+
+describe('Animation track key lookup (#1616)', () => {
+  it('matches the linear reference for exact keys, steps, gaps and out-of-range times', () => {
+    const track: Pick<AnimationTrack, 'keys'> = {
+      keys: [
+        { timeMs: 0, value: 10, interpolationToNext: 'linear' },
+        { timeMs: 0, value: 10, interpolationToNext: 'linear' },
+        { timeMs: 240, value: 90, interpolationToNext: 'step' },
+        { timeMs: 480, value: -30, interpolationToNext: 'linear' },
+        { timeMs: 1_440, value: 120, interpolationToNext: 'linear' },
+      ],
+    };
+    for (let timeMs = -50; timeMs <= 1_600; timeMs += 7) {
+      expect(evaluateAnimationTrackAtTime(track, timeMs)).toBe(referenceTrackValue(track, timeMs));
+    }
+    expect(evaluateAnimationTrackAtTime(track, 1_440)).toBe(120);
+    expect(evaluateAnimationTrackAtTime(track, 4_000)).toBe(120);
+    expect(evaluateAnimationTrackAtTime(track, 240)).toBe(90);
+  });
+
+  it('evaluates a single-key and a dense track without scanning past the key', () => {
+    const single: Pick<AnimationTrack, 'keys'> = {
+      keys: [{ timeMs: 0, value: 6, interpolationToNext: 'linear' }],
+    };
+    expect(evaluateAnimationTrackAtTime(single, 0)).toBe(6);
+    expect(evaluateAnimationTrackAtTime(single, 9_999)).toBe(6);
+
+    const dense: Pick<AnimationTrack, 'keys'> = {
+      keys: Array.from({ length: 500 }, (_, index) => ({
+        timeMs: index * 10,
+        value: index * 2,
+        interpolationToNext: 'linear' as const,
+      })),
+    };
+    for (let timeMs = 0; timeMs <= 4_990; timeMs += 37) {
+      expect(evaluateAnimationTrackAtTime(dense, timeMs)).toBe(referenceTrackValue(dense, timeMs));
+    }
+  });
+});

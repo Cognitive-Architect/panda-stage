@@ -24,10 +24,12 @@ import {
   useState,
 } from 'react';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
   mapProjectTime,
+  prepareShotCached,
   prepareShotCamera,
   projectDurationMs,
+  resolveShotVisualParts,
   type CameraView,
   type Project,
 } from '../../domain';
@@ -507,18 +509,24 @@ export function ProductPreviewOverlay({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [closePreview, handoffPhase]);
 
+  // One preparation per fixed Project/Shot snapshot: every playback frame
+  // below reuses the same grouping, ordering, ID indexes and mask relations.
+  const preparedShot = useMemo(
+    () => (shot ? prepareShotCached(project, shot) : null),
+    [project, shot],
+  );
   const evaluatedShot = useMemo(
     () => {
-      if (!shot) return null;
+      if (!preparedShot) return null;
       const startedAt = previewDiagnosticNow();
-      const evaluated = evaluateShotAtTime(shot, activeShotTimeMs, project);
+      const evaluated = evaluatePreparedShotAtTime(preparedShot, activeShotTimeMs);
       recordPreviewDuration('evaluate-shot', startedAt, {
         timeMs: activeShotTimeMs,
         layerCount: evaluated.layers.length,
       });
       return evaluated;
     },
-    [activeShotTimeMs, project, shot],
+    [activeShotTimeMs, preparedShot],
   );
   const activeCue = evaluatedShot
     ? evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)
@@ -548,6 +556,17 @@ export function ProductPreviewOverlay({
   );
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
+  // The image plan and the Stage model consume one logical visual resolution
+  // per frame instead of resolving Body/Head/Face/Mouth twice (#1616).
+  const stageVisuals = useMemo(() => {
+    if (!shot || !renderedShot) return undefined;
+    const byLayer = new Map(
+      resolveShotVisualParts(project, shot, renderedShot, {
+        ...(preparedShot ? { lookup: { ...preparedShot.lookups, layersById: preparedShot.layersById } } : {}),
+      }).map((visual) => [visual.ownerLayerId, visual] as const),
+    );
+    return { evaluatedShot: renderedShot, byLayer };
+  }, [preparedShot, project, renderedShot, shot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {
@@ -560,13 +579,18 @@ export function ProductPreviewOverlay({
         };
       }
       const startedAt = previewDiagnosticNow();
-      const plan = buildProductPreviewImagePlan(project, shot, renderedShot);
+      const plan = buildProductPreviewImagePlan(
+        project,
+        shot,
+        renderedShot,
+        stageVisuals ? [...stageVisuals.byLayer.values()] : undefined,
+      );
       recordPreviewDuration('image-plan', startedAt, {
         timeMs: renderedShot.timeMs,
       });
       return plan;
     },
-    [assetIds, project, renderedShot, shot],
+    [assetIds, project, renderedShot, shot, stageVisuals],
   );
   const expressionFallbacks = imagePlan.expressionFallbacks ?? [];
   const isExpressionFallbackFailure = useCallback((failure: StageImageResourceFailure): boolean =>
@@ -1008,6 +1032,7 @@ export function ProductPreviewOverlay({
                           : undefined
                       }
                       project={project}
+                      visuals={stageVisuals}
                     />
                     {(assets.optionalFailedAssetIds?.length ?? 0) > 0 ? (
                       <div

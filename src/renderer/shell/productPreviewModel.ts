@@ -20,6 +20,7 @@ import {
   resolveLayerVisualParts,
   resolveShotVisualParts,
   type EvaluatedShot,
+  type LayerVisualParts,
   type Project,
   type Shot,
   type SubtitleStyle,
@@ -327,6 +328,12 @@ export function buildProductPreviewImagePlan(
   project: Project,
   shot: Shot,
   evaluatedShot: EvaluatedShot,
+  /**
+   * Logical visuals the caller already resolved for this exact frame (#1616).
+   * The Preload/Stage model consumes the same list, so the Preview does not
+   * resolve Body/Head/Face/Mouth meaning twice per frame.
+   */
+  resolvedVisuals?: readonly LayerVisualParts[],
 ): ProductPreviewImagePlan {
   const requiredAssetIds: string[] = [];
   const fallbackAssetIds: string[] = [];
@@ -336,7 +343,8 @@ export function buildProductPreviewImagePlan(
   const expressionFallbacks: NonNullable<ProductPreviewImagePlan['expressionFallbacks']> = [];
   const requiredWithoutExpressionFallback = new Set<string>();
 
-  for (const visual of resolveShotVisualParts(project, shot, evaluatedShot)) {
+  const visuals = resolvedVisuals ?? resolveShotVisualParts(project, shot, evaluatedShot);
+  for (const visual of visuals) {
     const activeFace = visual.activeFace;
     const evaluatedLayer = evaluatedShot.layers.find(layer => layer.id === visual.ownerLayerId);
     const talking = evaluatedLayer?.talkingAnimationElapsedMs !== undefined;

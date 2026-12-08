@@ -241,25 +241,41 @@ export function insertAnimationTrackSample(keys: AnimationKey[], timeMs: number)
   return next;
 }
 
+/**
+ * First index whose authored time is greater than or equal to `timeMs`.
+ * Keys are validated in ascending `timeMs` order, so the steady-state lookup
+ * is O(log K) instead of a per-frame linear scan.
+ */
+function firstKeyAtOrAfter(keys: readonly AnimationKey[], timeMs: number): number {
+  let low = 0;
+  let high = keys.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (keys[middle]!.timeMs < timeMs) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
 /** Evaluate a validated track at absolute Shot time, without playback state. */
 export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>, requestedTimeMs: number): number {
   const timeMs = Number.isFinite(requestedTimeMs)
     ? Math.max(0, Math.round(requestedTimeMs)) : 0;
-  const first = track.keys[0]!;
+  const keys = track.keys;
+  const first = keys[0]!;
   if (timeMs <= first.timeMs) return first.value;
-  for (let index = 0; index < track.keys.length - 1; index += 1) {
-    const from = track.keys[index]!;
-    const to = track.keys[index + 1]!;
-    if (timeMs > to.timeMs) continue;
-    // Exact keys retain their authored value even across a step boundary.
-    if (timeMs === to.timeMs) return to.value;
-    const progress = evaluateAnimationEase(Math.min(1, Math.max(0,
-      (timeMs - from.timeMs) / Math.max(1, to.timeMs - from.timeMs),
-    )), from.interpolationToNext, from.curveToNext);
-    // Continuous authored rotation; never normalize to the shortest arc.
-    return from.value + (to.value - from.value) * progress;
-  }
-  return track.keys.at(-1)!.value;
+  const nextIndex = firstKeyAtOrAfter(keys, timeMs);
+  // Past the last authored key the track holds its terminal value.
+  if (nextIndex >= keys.length) return keys[keys.length - 1]!.value;
+  const to = keys[nextIndex]!;
+  // Exact keys retain their authored value even across a step boundary.
+  if (timeMs === to.timeMs) return to.value;
+  const from = keys[nextIndex - 1]!;
+  const progress = evaluateAnimationEase(Math.min(1, Math.max(0,
+    (timeMs - from.timeMs) / Math.max(1, to.timeMs - from.timeMs),
+  )), from.interpolationToNext, from.curveToNext);
+  // Continuous authored rotation; never normalize to the shortest arc.
+  return from.value + (to.value - from.value) * progress;
 }
 
 export function evaluateAnimationClipAtTime(clip: AnimationClip, timeMs: number): EvaluatedAnimationValue[] {

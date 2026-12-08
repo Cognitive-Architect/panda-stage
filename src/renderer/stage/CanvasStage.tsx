@@ -3,7 +3,7 @@ import type Konva from 'konva';
 import { calculateViewportTransform } from '../../domain';
 import type { CameraView, EvaluatedShot, Project, SubtitleStyle } from '../../domain';
 import type { ExportDrawMode } from '../../shared/export-draw-mode';
-import type { StageAssetUrlMap } from '../../shared/stage/render-model';
+import type { StageAssetUrlMap, StageFrameVisuals } from '../../shared/stage/render-model';
 import type { LayerEffectPreview } from './LayerEffectPreview';
 import { StageRenderer } from './StageRenderer';
 import {
@@ -30,6 +30,8 @@ interface CanvasStageProps {
   drawMode?: ExportDrawMode;
   solidClear?: boolean;
   layerEffectPreview?: LayerEffectPreview;
+  /** Logical visuals already resolved for this exact frame by the owner. */
+  visuals?: StageFrameVisuals;
 }
 
 export function CanvasStage(props: CanvasStageProps): React.JSX.Element {

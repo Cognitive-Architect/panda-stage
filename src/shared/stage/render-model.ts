@@ -7,6 +7,7 @@ import {
   type EvaluatedFlaGraphicVisual,
   type EvaluatedLayer,
   type EvaluatedShot,
+  type LayerVisualLookup,
   type LayerVisualPart,
   type LayerVisualParts,
   type Project as FormalProject,
@@ -101,10 +102,13 @@ function imageAsset(
   project: RenderModelProject,
   assetId: string,
   layerId: string,
+  assetsById?: ReadonlyMap<string, RenderModelAsset>,
 ): RenderModelAsset {
   const videoFrame = parseFlaVideoFrameAssetKey(assetId);
   if (videoFrame) {
-    const videoAsset = project.assets.find((candidate) => candidate.id === videoFrame.assetId);
+    const videoAsset = assetsById
+      ? assetsById.get(videoFrame.assetId)
+      : project.assets.find((candidate) => candidate.id === videoFrame.assetId);
     if (
       videoAsset &&
       videoAsset.kind === 'video' &&
@@ -119,7 +123,9 @@ function imageAsset(
       };
     }
   }
-  const asset = project.assets.find((candidate) => candidate.id === assetId);
+  const asset = assetsById
+    ? assetsById.get(assetId)
+    : project.assets.find((candidate) => candidate.id === assetId);
   if (
     !asset ||
     asset.kind !== 'image' ||
@@ -267,12 +273,50 @@ function buildLegacyStageRenderModel(
   };
 }
 
+/**
+ * Logical visuals resolved once by the owning surface for one exact evaluated
+ * frame (#1616). The pair carries its own provenance so a stale frame can
+ * never be reused for a different time or revision.
+ */
+export interface StageFrameVisuals {
+  readonly evaluatedShot: EvaluatedShot;
+  readonly byLayer: ReadonlyMap<string, LayerVisualParts | null>;
+}
+
+export interface StageRenderModelOptions {
+  collectCandidates?: boolean;
+  camera?: CameraView;
+  visuals?: StageFrameVisuals;
+  /** Snapshot ID indexes from the owning surface's PreparedShot (#1616). */
+  lookup?: LayerVisualLookup;
+}
+
+/**
+ * A provided visual was resolved without an availability predicate, so it may
+ * only stand in for the authoritative resolution when every asset it names has
+ * a loadable URL and no image failure is active for this frame.
+ */
+function providedVisualIsReusable(
+  visual: LayerVisualParts,
+  assetUrls: StageAssetUrlMap,
+): boolean {
+  const referenced: string[] = [];
+  for (const part of visual.parts) {
+    if (part.assetId) referenced.push(part.assetId);
+    if (part.flaGraphic) referenced.push(...part.flaGraphic.resourceAssetIds);
+  }
+  for (const resource of visual.resources.required) referenced.push(resource.assetId);
+  for (const resource of visual.resources.fallback) referenced.push(resource.assetId);
+  for (const resource of visual.resources.candidates) referenced.push(resource.assetId);
+  return referenced.every((assetId) => Boolean(assetUrls[assetId]));
+}
+
 function buildFormalStageRenderModel(
   project: FormalProject,
   evaluatedShot: EvaluatedShot,
   assetUrls: StageAssetUrlMap,
   failedImageAssetIds?: ReadonlySet<string>,
-  options?: { collectCandidates?: boolean; camera?: CameraView },
+  options?: StageRenderModelOptions,
 ): StageRenderModel {
   const shot = project.shots.find(
     (candidate) => candidate.id === evaluatedShot.shotId,
@@ -284,18 +328,30 @@ function buildFormalStageRenderModel(
     );
   }
 
+  const assetsById = new Map(project.assets.map((asset) => [asset.id, asset] as const));
+  const providedVisuals =
+    options?.visuals?.evaluatedShot === evaluatedShot &&
+    !(failedImageAssetIds && failedImageAssetIds.size > 0)
+      ? options.visuals.byLayer
+      : undefined;
   const drawingLayers = evaluatedShot.layers
     .filter((layer) => !layer.control && resolveLayerCameraTransform(layer, options?.camera, project.width, project.height) !== null)
     .sort(compareCameraDrawingLayers);
   const layers = drawingLayers.map((layer) => {
-    const visual = resolveLayerVisualParts(
-      project,
-      shot,
-      layer,
-      evaluatedShot.timeMs,
-      (assetId) => !assetUrls[assetId] || (failedImageAssetIds?.has(assetId) ?? false),
-      options,
-    );
+    const provided = providedVisuals?.get(layer.id);
+    const visual = provided && providedVisualIsReusable(provided, assetUrls)
+      ? provided
+      : resolveLayerVisualParts(
+          project,
+          shot,
+          layer,
+          evaluatedShot.timeMs,
+          (assetId) => !assetUrls[assetId] || (failedImageAssetIds?.has(assetId) ?? false),
+          {
+            collectCandidates: options?.collectCandidates,
+            ...(options?.lookup ? { lookup: options.lookup } : {}),
+          },
+        );
     const primaryPart = visual.parts[0];
     if (!primaryPart) {
       throw new StageAssetError(
@@ -313,7 +369,7 @@ function buildFormalStageRenderModel(
       height: part.localRect.height,
     });
     const primaryAsset = primaryPart.assetId
-      ? imageAsset(project, primaryPart.assetId, layer.id)
+      ? imageAsset(project, primaryPart.assetId, layer.id, assetsById)
       : syntheticGraphicAsset(primaryPart);
     const render = buildStageLayerRenderInstruction(
       {
@@ -349,7 +405,7 @@ function buildFormalStageRenderModel(
           render: partRender,
         };
       }
-      const asset = imageAsset(project, part.assetId!, layer.id);
+      const asset = imageAsset(project, part.assetId!, layer.id, assetsById);
       // Export freezes the structured resources. The baked frame is optional
       // when none of the frame's drawable nodes use it.
       const graphic = visual.flaGraphic;
@@ -381,7 +437,7 @@ function buildFormalStageRenderModel(
             )
         : [];
     const resources: StageRenderResource[] = resourceAssetIds.map((assetId) => {
-      const asset = imageAsset(project, assetId, layer.id);
+      const asset = imageAsset(project, assetId, layer.id, assetsById);
       return {
         id: layer.id + ':fla-graphic-resource:' + asset.id,
         asset,
@@ -419,7 +475,7 @@ export function buildStageRenderModel(
   evaluatedShot: EvaluatedShot,
   assetUrls: StageAssetUrlMap,
   failedImageAssetIds?: ReadonlySet<string>,
-  options?: { collectCandidates?: boolean; camera?: CameraView },
+  options?: StageRenderModelOptions,
 ): StageRenderModel {
   if (!project.shots.some((shot) => shot.id === evaluatedShot.shotId)) {
     throw new StageAssetError(

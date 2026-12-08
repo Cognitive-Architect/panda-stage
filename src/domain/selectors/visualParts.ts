@@ -1513,15 +1513,35 @@ export function resolveCharacterActionRootPatch(
  * uses its Character-local placement, while Head and Face use their existing
  * Character-local placements. Head and Face share one internal Head Group.
  */
+export interface LayerVisualLookup {
+  readonly layersById?: ReadonlyMap<string, Layer>;
+  readonly charactersById?: ReadonlyMap<string, Project['characters'][number]>;
+  readonly assetsById?: ReadonlyMap<string, Project['assets'][number]>;
+  readonly animationsById?: ReadonlyMap<string, Project['animations'][number]>;
+}
+
+export interface LayerVisualOptions {
+  collectCandidates?: boolean;
+  /**
+   * Snapshot ID indexes from PreparedShot (#1616). When present the repeated
+   * Layer/Character/Animation/Asset scans on the visual hot path become single
+   * map reads.
+   */
+  lookup?: LayerVisualLookup;
+}
+
 export function resolveLayerVisualParts(
   project: Project,
   shot: { layers: readonly Layer[] },
   evaluated: EvaluatedLayer,
   timeMs = 0,
   isImageUnavailable?: (assetId: string) => boolean,
-  options?: { collectCandidates?: boolean },
+  options?: LayerVisualOptions,
 ): LayerVisualParts {
-  const layer = shot.layers.find((candidate) => candidate.id === evaluated.id);
+  const lookup = options?.lookup;
+  const layer = lookup?.layersById
+    ? lookup.layersById.get(evaluated.id)
+    : shot.layers.find((candidate) => candidate.id === evaluated.id);
   if (!layer) {
     throw new Error(`Cannot resolve visual owner Layer ${evaluated.id}.`);
   }
@@ -1542,6 +1562,7 @@ export function resolveLayerVisualParts(
       actionEvaluated,
       timeMs,
       isImageUnavailable,
+      options,
     );
   }
 
@@ -1581,7 +1602,9 @@ export function resolveLayerVisualParts(
   }
 
   if (source.kind === 'video') {
-    const videoAsset = project.assets.find((candidate) => candidate.id === source.assetId);
+    const videoAsset = lookup?.assetsById
+      ? lookup.assetsById.get(source.assetId)
+      : project.assets.find((candidate) => candidate.id === source.assetId);
     if (!videoAsset || videoAsset.kind !== 'video') {
       throw new Error('Cannot resolve video asset ' + source.assetId + ' for layer ' + layer.id + '.');
     }
@@ -1625,9 +1648,11 @@ export function resolveLayerVisualParts(
   }
 
   if (source.kind === 'animation') {
-    const animation = project.animations.find(
-      (candidate) => candidate.id === source.animationId,
-    );
+    const animation = lookup?.animationsById
+      ? lookup.animationsById.get(source.animationId)
+      : project.animations.find(
+          (candidate) => candidate.id === source.animationId,
+        );
     if (animation && 'kind' in animation && animation.kind === 'fla-graphic') {
       const frameOrdinal =
         evaluated.animationFrame?.animationId === animation.id
@@ -1799,9 +1824,11 @@ export function resolveLayerVisualParts(
     };
   }
 
-  const character = project.characters.find(
-    (candidate) => candidate.id === source.characterId,
-  );
+  const character = lookup?.charactersById
+    ? lookup.charactersById.get(source.characterId)
+    : project.characters.find(
+        (candidate) => candidate.id === source.characterId,
+      );
   if (!character) {
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }
@@ -2206,8 +2233,9 @@ export function resolveShotVisualParts(
   project: Project,
   shot: { layers: readonly Layer[] },
   evaluated: EvaluatedShot,
+  options?: LayerVisualOptions,
 ): LayerVisualParts[] {
   return evaluated.layers.map((layer) =>
-    resolveLayerVisualParts(project, shot, layer, evaluated.timeMs),
+    resolveLayerVisualParts(project, shot, layer, evaluated.timeMs, undefined, options),
   );
 }

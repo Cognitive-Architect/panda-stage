@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Konva from 'konva';
 import {
-  evaluateShotAtTime,
+  evaluatePreparedShotAtTime,
   mapProjectTime,
+  prepareShotCached,
   prepareShotCamera,
   resolveExportFrameAuthoringTime,
   type Project,
@@ -199,6 +200,9 @@ export function ExportRendererApp(): React.JSX.Element {
     () => formalRequest ? buildDialogueSubtitleCues(shot.dialogues) : PROBE_SUBTITLE_CUES,
     [formalRequest, shot.dialogues],
   );
+  // One preparation per frozen export snapshot + Shot; every requested frame
+  // of this Job reuses it instead of rebuilding event groups and ID indexes.
+  const preparedShot = useMemo(() => prepareShotCached(project, shot), [project, shot]);
   const { subtitle, evaluatedShot } = useMemo(() => {
     if (formalRequest) {
       return evaluateFormalExportFrame(
@@ -208,15 +212,17 @@ export function ExportRendererApp(): React.JSX.Element {
         subtitleCues,
         formalRequest.dialogueSilence,
         formalRequest.outputLayerId,
+        preparedShot,
       );
     }
-    const evaluatedBaseShot = evaluateShotAtTime(shot, shotLocalTimeMs, project);
+    const evaluatedBaseShot = evaluatePreparedShotAtTime(preparedShot, shotLocalTimeMs);
     return {
       subtitle: evaluateSubtitleAtTime(subtitleCues, evaluatedBaseShot.timeMs),
       evaluatedShot: evaluatedBaseShot,
     };
   }, [
     formalRequest,
+    preparedShot,
     project,
     shot,
     shotLocalTimeMs,
