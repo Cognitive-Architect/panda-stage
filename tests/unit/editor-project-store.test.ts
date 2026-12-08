@@ -351,4 +351,33 @@ describe('EditorProjectStore', () => {
       }),
     ).toThrow('STALE_AFTER_CLOSE');
   });
+
+  it('preserves coalescing, saved baseline dirty tracking, and Undo/Redo without retaining transient commit JSON (B-R001)', () => {
+    const store = new EditorProjectStore();
+    const initial = { ...migrateProject(exampleProject), name: 'Initial' };
+    store.open('C:/projects/br001', initial);
+
+    // Coalesced gesture updates collapse into one History entry.
+    store.editProject((current) => ({ ...current, name: 'Drag Step 1' }), {
+      label: 'Rename gesture',
+      history: { coalescing: { key: 'rename-gesture', gestureId: 'gesture-1' } },
+    });
+    store.editProject((current) => ({ ...current, name: 'Drag Step 2' }), {
+      label: 'Rename gesture',
+      history: { coalescing: { key: 'rename-gesture', gestureId: 'gesture-1' } },
+    });
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, revision: 2, project: { name: 'Drag Step 2' } });
+
+    // Mark saved at Drag Step 2, then Undo -> dirty must become true (differs from saved baseline).
+    store.markSaved(store.getSnapshot()!.project, store.getSnapshot()!.revision);
+    expect(store.getSnapshot()?.dirty).toBe(false);
+
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, revision: 3, project: { name: 'Initial' } });
+
+    // Redo back to Drag Step 2 -> dirty must become false again against the saved baseline.
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ dirty: false, revision: 4, project: { name: 'Drag Step 2' } });
+  });
 });

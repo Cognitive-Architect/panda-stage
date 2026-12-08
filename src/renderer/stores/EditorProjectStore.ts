@@ -150,6 +150,7 @@ export class EditorProjectStore {
   private nextProjectInstanceId = 0;
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
+  private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
   private readonly listeners = new Set<Listener>();
 
   constructor(readonly history = new HistoryStore()) {}
@@ -304,16 +305,21 @@ export class EditorProjectStore {
     if (nextJson === (beforeJson ?? JSON.stringify(current.project))) {
       return { project: current.project, changed: false };
     }
-    this.history.execute(
-      new ProjectCommand(
-        label,
-        current.project,
-        project,
-        (next) => this.applyHistoryProject(next, next === project ? nextJson : undefined),
-        replayEffects,
-      ),
-      options,
-    );
+    this.pendingCommitJson = { project, json: nextJson };
+    try {
+      this.history.execute(
+        new ProjectCommand(
+          label,
+          current.project,
+          project,
+          (next) => this.applyHistoryProject(next),
+          replayEffects,
+        ),
+        options,
+      );
+    } finally {
+      this.pendingCommitJson = null;
+    }
     return { project, changed: true };
   }
 
@@ -660,13 +666,16 @@ export class EditorProjectStore {
     }
   }
 
-  private applyHistoryProject(project: Project, projectJson?: string): void {
+  private applyHistoryProject(project: Project): void {
     const current = this.requireSnapshot();
     this.assertSameProject(current.project, project);
+    const pending = this.pendingCommitJson;
+    this.pendingCommitJson = null;
+    const projectJson = pending && pending.project === project ? pending.json : JSON.stringify(project);
     this.snapshot = {
       ...current,
       project,
-      dirty: (projectJson ?? JSON.stringify(project)) !== this.savedProjectJson,
+      dirty: projectJson !== this.savedProjectJson,
       revision: current.revision + 1,
     };
     this.emit();

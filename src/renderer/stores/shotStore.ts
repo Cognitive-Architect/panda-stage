@@ -33,6 +33,7 @@ export class ShotStore {
   private projectInstanceId: number | null = null;
   private selectedCameraKeyTimeMs: number | null = null;
   private selectedCameraOverrideId: string | null = null;
+  private pendingRemovedShotFallbackId: string | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeEditor: () => void;
 
@@ -175,24 +176,22 @@ export class ShotStore {
   }
 
   remove(shotId: string): Project {
-    const { project, value: nextShotId } = this.editorStore.editProjectWithResult(
-      (current) => {
-        const removedIndex = current.shots.findIndex((shot) => shot.id === shotId);
-        const next = this.service.remove(current, shotId);
-        return {
-          project: next,
-          value:
+    try {
+      return this.editorStore.editProject(
+        (current) => {
+          const removedIndex = current.shots.findIndex((shot) => shot.id === shotId);
+          const next = this.service.remove(current, shotId);
+          this.pendingRemovedShotFallbackId =
             this.currentShotId === shotId
               ? next.shots[removedIndex]?.id ?? next.shots[removedIndex - 1]?.id ?? null
-              : undefined,
-        };
-      },
-      { label: 'Delete shot', noProjectMessage: '请先打开项目。' },
-    );
-    if (nextShotId !== undefined) {
-      this.setCurrentShotId(nextShotId);
+              : null;
+          return next;
+        },
+        { label: 'Delete shot', noProjectMessage: '请先打开项目。' },
+      );
+    } finally {
+      this.pendingRemovedShotFallbackId = null;
     }
-    return project;
   }
 
   private apply(
@@ -225,11 +224,17 @@ export class ShotStore {
     const projectChanged = projectRoot !== this.currentProjectRoot || instance !== this.projectInstanceId;
     this.projectInstanceId = instance;
     this.currentProjectRoot = projectRoot;
+    const plannedShotId = this.pendingRemovedShotFallbackId;
+    this.pendingRemovedShotFallbackId = null;
     const nextId =
       !projectChanged &&
       project?.shots.some((shot) => shot.id === this.currentShotId)
         ? this.currentShotId
-        : project?.shots[0]?.id ?? null;
+        : !projectChanged &&
+            plannedShotId !== null &&
+            project?.shots.some((shot) => shot.id === plannedShotId)
+          ? plannedShotId
+          : project?.shots[0]?.id ?? null;
     const shotChanged = nextId !== this.currentShotId;
     const nextShot = nextId ? project?.shots.find((shot) => shot.id === nextId) : undefined;
     const nextOverrideId =
