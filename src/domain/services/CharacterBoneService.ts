@@ -538,7 +538,7 @@ export class CharacterBoneService {
     });
     const retime = characterKeyRetimeInput(input.fromTimeMs, input.toTimeMs);
     const clip = layer.shotMotion;
-    if (!clip) throw new Error('?????????????');
+    if (!clip) throw new Error('找不到要移动的骨骼关键帧。');
     const tracks = retimeTargetKeys(clip.tracks, characterBoneTargetRef(layer.id, input.boneId), shot.durationMs, retime, CHARACTER_BONE_RETIME_POLICY);
     if (tracks === clip.tracks) return project;
     return replaceLayerAnimation(project, input.shotId, input.layerId, { ...clip, tracks });

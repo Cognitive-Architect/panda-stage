@@ -459,7 +459,7 @@ export class CharacterNodeMotionService {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
     const retime = characterKeyRetimeInput(input.fromTimeMs, input.toTimeMs);
     const clip = layer.shotMotion;
-    if (!clip) throw new Error('?????????????');
+    if (!clip) throw new Error('找不到要移动的动作关键帧。');
     const tracks = retimeTargetKeys(clip.tracks, characterNodeTargetRef(layer.id, input.nodeId), shot.durationMs, retime, CHARACTER_RETIME_POLICY);
     if (tracks === clip.tracks) return project;
     return replaceLayerAnimation(project, shot.id, layer.id, { ...clip, tracks });
