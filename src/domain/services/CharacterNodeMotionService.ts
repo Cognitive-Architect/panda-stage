@@ -1,3 +1,4 @@
+import { replaceLayerAnimationClip } from './replaceLayerAnimation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import {
   applyTargetKeyMoves,
@@ -27,16 +28,14 @@ import {
 import { layerPivotStageVector } from '../layer-animation';
 import {
   AnimationInterpolationSchema,
-  CharacterNodeAnimationClipSchema,
   sameAnimationTarget,
   type AnimationInterpolation,
   type AnimationProperty,
-  type CharacterNodeAnimationClip,
   type CharacterNodeId,
 } from '../models/animationCore';
 import type { Character } from '../models/character';
 import type { Layer } from '../models/layer';
-import { ProjectSchema, type Project } from '../models/project';
+import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { isValidFrameTime, lastValidFrameTime } from '../timeline/frame-grid';
 import {
@@ -155,28 +154,6 @@ function requireEditableNodeClipContext(
     throw new Error('角色图层已锁定。');
   }
   return resolved;
-}
-
-function replaceLayerNodeAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-  clip: CharacterNodeAnimationClip,
-): Project {
-  const validatedClip = CharacterNodeAnimationClipSchema.parse(clip);
-  return ProjectSchema.parse({
-    ...project,
-    shots: project.shots.map((shot) =>
-      shot.id === shotId
-        ? {
-            ...shot,
-            layers: shot.layers.map((layer) =>
-              layer.id === layerId ? { ...layer, animationClip: validatedClip } : layer,
-            ),
-          }
-        : shot,
-    ),
-  });
 }
 
 function activeClipBasisForFace(
@@ -442,7 +419,7 @@ export class CharacterNodeMotionService {
       validatedRelChanges,
     );
     if (nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -467,7 +444,7 @@ export class CharacterNodeMotionService {
         missingMessage: '找不到要删除的动作关键帧。',
       },
     );
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -502,7 +479,7 @@ export class CharacterNodeMotionService {
       CHARACTER_RETIME_POLICY,
     );
     if (!plan.changed) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
     });
@@ -544,7 +521,7 @@ export class CharacterNodeMotionService {
       characterNodeTargetRef(layer.id, input.nodeId),
       plan.moves,
     );
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -640,7 +617,7 @@ export class CharacterNodeMotionService {
       { invalidFrameMessage: '请先将播放头移到镜头内的有效帧。' },
     );
     if (layer.animationClip && nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -670,7 +647,7 @@ export class CharacterNodeMotionService {
       { missingOutgoingMessage: '当前关键帧没有可修改的补间区间。' },
     );
     if (nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimationClip(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });

@@ -1,3 +1,4 @@
+import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
@@ -1017,21 +1018,12 @@ export class LayerMotionService {
     clip: LayerAnimationClip,
     extraCheckTimesMs: readonly number[] = [],
   ): Project {
-    const nextProject = ProjectSchema.parse({
-      ...project,
-      shots: project.shots.map((shot) =>
-        shot.id === shotId
-          ? {
-              ...shot,
-              layers: shot.layers.map((layer) =>
-                layer.id !== layerId ? layer : findLayerMotionGraphic(project, layer)
-                  ? { ...layer, animationClip: clip }
-                  : { ...layer, layerMotionTracks: clip.tracks },
-              ),
-            }
-          : shot,
-      ),
-    });
+    const layer = project.shots.find((shot) => shot.id === shotId)!
+      .layers.find((entry) => entry.id === layerId)!;
+    const animation = findLayerMotionGraphic(project, layer)
+      ? { animationClip: clip }
+      : { layerMotionTracks: clip.tracks };
+    const nextProject = replaceLayerAnimation(project, shotId, layerId, animation);
     const nextShot = nextProject.shots.find((shot) => shot.id === shotId)!;
     const nextLayer = nextShot.layers.find((layer) => layer.id === layerId)!;
     assertLayerClipFinalScalesInBounds(

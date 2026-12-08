@@ -1,3 +1,4 @@
+import { replaceLayerAnimationClip } from './replaceLayerAnimation';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
@@ -27,8 +28,6 @@ import { pruneCharacterVectorSkins } from '../character-vector-skin';
 import { characterPartSourceBounds } from '../geometry/characterPartLayout';
 import {
   AnimationInterpolationSchema,
-  CharacterPoseAnimationClipV0Schema,
-  type AnimationClipV0,
   type AnimationInterpolation,
   type AnimationProperty,
 } from '../models/animationCore';
@@ -302,25 +301,6 @@ export function hasAuthoredCharacterBoneMotion(
           key.value !== NEUTRAL_ANIMATION_MOTION[track.property] || key.interpolationToNext !== 'linear')),
     ),
   );
-}
-
-function replaceLayerAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-  clip: AnimationClipV0,
-): Project {
-  const validatedClip = CharacterPoseAnimationClipV0Schema.parse(clip);
-  return ProjectSchema.parse({
-    ...project,
-    shots: project.shots.map((shot) => shot.id === shotId
-      ? {
-          ...shot,
-          layers: shot.layers.map((layer) =>
-            layer.id === layerId ? { ...layer, animationClip: validatedClip } : layer),
-        }
-      : shot),
-  });
 }
 
 function requireEditableBonePoseContext(project: Project, input: CharacterBonePoseInput) {

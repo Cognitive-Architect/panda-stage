@@ -1,3 +1,4 @@
+import { replaceLayerAnimationClip } from './replaceLayerAnimation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import {
   applyTargetKeyMoves,
@@ -19,14 +20,12 @@ import {
 } from '../character-part-animation';
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import {
-  CharacterPoseAnimationClipV0Schema,
   AnimationInterpolationSchema,
-  type AnimationClipV0,
   type AnimationInterpolation,
   type AnimationProperty,
   type CharacterPartTargetRef,
 } from '../models/animationCore';
-import { ProjectSchema, type Project } from '../models/project';
+import type { Project } from '../models/project';
 import { CharacterService } from './CharacterService';
 import {
   deleteCharacterActionInstanceKey,
@@ -210,28 +209,6 @@ export function characterCompositeKeyEasing(
     partTargetRef(layer.id, partId),
     timeMs,
   );
-}
-
-function replaceLayerAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-  clip: AnimationClipV0,
-): Project {
-  const validatedClip = CharacterPoseAnimationClipV0Schema.parse(clip);
-  return ProjectSchema.parse({
-    ...project,
-    shots: project.shots.map((shot) =>
-      shot.id === shotId
-        ? {
-            ...shot,
-            layers: shot.layers.map((layer) =>
-              layer.id === layerId ? { ...layer, animationClip: validatedClip } : layer,
-            ),
-          }
-        : shot,
-    ),
-  });
 }
 
 function requireEditableClipContext(project: Project, input: CharacterMotionKeyTargetInput) {
