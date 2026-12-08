@@ -45,9 +45,14 @@ import {
   type FlaPreparedPartBatch,
   flaPreparedPartBatchMetadata,
 } from './FlaPartPreviewService';
+import {
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  isStaleProjectRevisionError,
+} from './fla-commit-primitives';
 import { HashService } from './HashService';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
-import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
+import { ProjectService, type ProjectTransaction } from './ProjectService';
 
 export interface FlaCharacterCreateProjectSnapshot {
   projectRoot: string;
@@ -509,7 +514,7 @@ export class FlaCharacterCreateService {
     batch: FlaPreparedPartBatch,
   ): Promise<{ parts: PlannedPart[]; createdAssets: ImageAsset[] }> {
     const hashToAsset = await this.hashExistingImageAssets(projectRoot, project.assets);
-    const occupiedNames = new Set(project.assets.map((asset) => path.basename(asset.relativePath).toLowerCase()));
+    const occupiedNames = collectFlaAssetFileNameIndex(project);
     const createdAssets: ImageAsset[] = [];
     const plans: PlannedPart[] = [];
     for (const part of batch.parts) {
@@ -633,19 +638,7 @@ export class FlaCharacterCreateService {
   }
 
   private async removeOwnedFiles(projectRoot: string, journal: FlaCharacterCreateJournal): Promise<void> {
-    const failures: string[] = [];
-    for (const entry of journal.files) {
-      for (const [fileName, kind] of [
-        [entry.targetFileName, 'target'],
-        [entry.temporaryFileName, 'temporary'],
-      ] as const) {
-        try {
-          await this.fileSystem.removeFlaCommitFile(projectRoot, fileName, kind);
-        } catch {
-          failures.push(`assets/${fileName}`);
-        }
-      }
-    }
+    const failures = await cleanupFlaCommitFiles(this.fileSystem, projectRoot, journal.files);
     if (failures.length) throw new AssetImportFileSystemCleanupError(failures);
   }
 
@@ -669,7 +662,7 @@ export class FlaCharacterCreateService {
   private normalizeFailure(error: unknown): FlaCharacterCreateServiceError {
     if (error instanceof FlaCharacterCreateServiceError) return error;
     if (error instanceof Error && error.cause instanceof FlaCharacterCreateServiceError) return error.cause;
-    if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
+    if (isStaleProjectRevisionError(error)) {
       return new FlaCharacterCreateServiceError('STALE_PROJECT', 'The open Project changed before the character could be saved. Refresh and retry.', { cause: error });
     }
     if (error instanceof AssetImportFileSystemCleanupError) {

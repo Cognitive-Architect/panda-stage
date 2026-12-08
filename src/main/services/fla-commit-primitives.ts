@@ -15,10 +15,16 @@
  * never writes a file.
  */
 
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
+import type { z } from 'zod';
 import type { ImageAsset, Project } from '../../domain';
+import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
+import { validatePngEncodedImage } from './PngThumbnailValidator';
 import type { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import type { HashService } from './HashService';
+import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
+import { ProjectServiceError } from './ProjectService';
 
 /**
  * Lowercased base names of every Asset file already referenced by the Project.
@@ -87,4 +93,199 @@ export async function checkSavedFlaImageAsset(
   if (!(await deps.fileSystem.fileExists(absolutePath))) return 'missing';
   const fileHash = await deps.hashService.hashFile(absolutePath);
   return fileHash.hex === expectation.sha256 ? 'ok' : 'hash-mismatch';
+}
+
+/** Shared typed error base for FLA commit services. */
+export class FlaCommitError<TCode extends string> extends Error {
+  constructor(
+    readonly code: TCode,
+    message: string,
+    readonly cleanupResidualPaths: string[] = [],
+  ) {
+    super(message);
+    this.name = 'FlaCommitError';
+  }
+}
+
+/** Extract a candidate `projectRoot` string from an unparsed IPC request for error receipts. */
+export function extractRequestProjectRoot(
+  rawRequest: unknown,
+  fallback = 'unknown',
+): string {
+  if (
+    typeof rawRequest === 'object' &&
+    rawRequest !== null &&
+    'projectRoot' in rawRequest &&
+    typeof rawRequest.projectRoot === 'string' &&
+    rawRequest.projectRoot.trim().length > 0
+  ) {
+    return rawRequest.projectRoot.trim().slice(0, 32_767);
+  }
+  return fallback;
+}
+
+/** Whether an error from `ProjectService.transact` / atomic save is a stale-revision conflict. */
+export function isStaleProjectRevisionError(error: unknown): boolean {
+  const candidate =
+    error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+  return (
+    candidate instanceof ProjectServiceError &&
+    candidate.code === 'PROJECT_SAVE_STALE_REVISION'
+  );
+}
+
+/** Guard against concurrent commits on the same FLA inspection session. */
+export async function runExclusiveFlaSessionCommit<TResult>(
+  activeSessions: Set<string>,
+  sessionId: string,
+  onBusy: () => TResult,
+  run: () => Promise<TResult>,
+): Promise<TResult> {
+  if (activeSessions.has(sessionId)) {
+    return onBusy();
+  }
+  activeSessions.add(sessionId);
+  try {
+    return await run();
+  } finally {
+    activeSessions.delete(sessionId);
+  }
+}
+
+export interface FlaOwnedCommitFile {
+  readonly temporaryFileName: string;
+  readonly targetFileName: string;
+  /** Defaults to `true`; set `false` when the target was not yet finalized. */
+  readonly targetCreated?: boolean;
+}
+
+/**
+ * Clean up only the files owned by a failed/aborted commit (both finalized
+ * target and staged temporary names). Returns any relative paths whose removal
+ * failed so callers can surface `cleanupResidualPaths`.
+ */
+export async function cleanupFlaCommitFiles(
+  fileSystem: Pick<AssetImportFileSystemService, 'removeFlaCommitFile'>,
+  projectRoot: string,
+  ownedFiles: readonly FlaOwnedCommitFile[],
+): Promise<string[]> {
+  const residualPaths: string[] = [];
+  for (const file of ownedFiles) {
+    const targets: Array<[string, 'target' | 'temporary']> = [
+      ...(file.targetCreated === false ? [] : [[file.targetFileName, 'target'] as [string, 'target']]),
+      [file.temporaryFileName, 'temporary'],
+    ];
+    for (const [fileName, kind] of targets) {
+      try {
+        await fileSystem.removeFlaCommitFile(projectRoot, fileName, kind);
+      } catch {
+        residualPaths.push(`assets/${fileName}`);
+      }
+    }
+  }
+  return residualPaths;
+}
+
+/** Strip a trailing `.fla` / `.xfl` extension for human-readable Asset/Animation names. */
+export function stripFlaExtension(basename: string, fallback = 'FLA 动画'): string {
+  return basename.replace(/\.(?:fla|xfl)$/iu, '').trim() || fallback;
+}
+
+/** Allocate a unique animation definition name within a Project. */
+export function allocateUniqueAnimationName(
+  project: Project,
+  rawBaseName: string,
+  options: { fallback?: string; maxLength?: number; baseSliceLength?: number; throwOnExhausted?: boolean } = {},
+): string {
+  const maxLength = options.maxLength ?? 120;
+  const baseSliceLength = options.baseSliceLength ?? maxLength;
+  const baseName = rawBaseName.trim().slice(0, baseSliceLength) || (options.fallback ?? 'FLA 动画');
+  const existing = new Set(project.animations.map((animation) => animation.name.toLocaleLowerCase()));
+  if (!existing.has(baseName.toLocaleLowerCase())) return baseName;
+  for (let suffix = 2; suffix <= 10_000; suffix += 1) {
+    const tag = ` (${suffix})`;
+    const candidate = `${baseName.slice(0, Math.max(1, maxLength - tag.length))}${tag}`;
+    if (!existing.has(candidate.toLocaleLowerCase())) return candidate;
+  }
+  if (options.throwOnExhausted) {
+    throw new Error('Unable to allocate a unique FLA Graphic Definition name.');
+  }
+  return baseName;
+}
+
+/** Validate PNG bytes against the shared FLA import dimension/pixel/byte budgets. */
+export function validateBoundedFlaPng(bytes: Uint8Array) {
+  return validatePngEncodedImage(Buffer.from(bytes), {
+    maxWidth: FLA_IMPORT_LIMITS.maxImageWidth,
+    maxHeight: FLA_IMPORT_LIMITS.maxImageHeight,
+    maxPixels: FLA_IMPORT_LIMITS.maxImagePixels,
+    maxEncodedBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes,
+  });
+}
+
+export interface DurableJsonWriteOptions<T> {
+  readonly targetPath: string;
+  readonly temporaryPath: string;
+  readonly maxBytes: number;
+  readonly label: string;
+  readonly flag?: 'w' | 'wx';
+  readonly beforeWrite?: (value: T) => void | Promise<void>;
+  readonly afterSync?: (value: T) => void | Promise<void>;
+}
+
+/**
+ * Atomic, fsynced, size-bounded JSON write shared by FLA recovery journals.
+ */
+export async function writeDurableJsonFile<T>(
+  value: T,
+  options: DurableJsonWriteOptions<T>,
+): Promise<void> {
+  const serialized = `${JSON.stringify(value)}\n`;
+  if (Buffer.byteLength(serialized, 'utf8') > options.maxBytes) {
+    throw new Error(`${options.label} exceeds its bounded size.`);
+  }
+  await mkdir(path.dirname(options.targetPath), { recursive: true });
+  let handle: Awaited<ReturnType<typeof open>> | null = null;
+  let temporaryExists = false;
+  try {
+    await options.beforeWrite?.(value);
+    handle = await open(options.temporaryPath, options.flag ?? 'wx', 0o600);
+    temporaryExists = true;
+    await handle.writeFile(serialized, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await options.afterSync?.(value);
+    await rename(options.temporaryPath, options.targetPath);
+    temporaryExists = false;
+  } finally {
+    await handle?.close().catch(() => undefined);
+    if (temporaryExists) {
+      await rm(options.temporaryPath, { force: true }).catch(() => undefined);
+    }
+  }
+}
+
+/**
+ * Size-bounded JSON read with `ENOENT => null` and schema validation, shared
+ * by FLA recovery journals.
+ */
+export async function readBoundedJsonFile<T>(
+  filePath: string,
+  maxBytes: number,
+  schema: z.ZodType<T>,
+  label: string,
+): Promise<T | null> {
+  let bytes: Buffer;
+  try {
+    const fileStats = await stat(filePath);
+    if (!fileStats.isFile() || fileStats.size > maxBytes) {
+      throw new Error(`${label} is invalid or too large.`);
+    }
+    bytes = await readFile(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  return schema.parse(JSON.parse(bytes.toString('utf8')));
 }

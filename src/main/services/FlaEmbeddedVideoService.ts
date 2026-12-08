@@ -30,7 +30,11 @@ import {
 } from '../../shared/fla-video-api';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FlaImportService } from './FlaImportService';
-import { ProjectServiceError, type ProjectService, type ProjectTransaction } from './ProjectService';
+import {
+  extractRequestProjectRoot,
+  isStaleProjectRevisionError,
+} from './fla-commit-primitives';
+import { type ProjectService, type ProjectTransaction } from './ProjectService';
 import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
 import { resolveProjectAssetPath } from './project-asset-path';
 
@@ -160,19 +164,6 @@ async function writeUniqueProjectAsset(
   throw new Error('Unable to allocate a unique asset path in project assets directory.');
 }
 
-function requestProjectRootFromRaw(rawRequest: unknown): string {
-  if (
-    typeof rawRequest === 'object' &&
-    rawRequest !== null &&
-    'projectRoot' in rawRequest &&
-    typeof rawRequest.projectRoot === 'string' &&
-    rawRequest.projectRoot.trim()
-  ) {
-    return rawRequest.projectRoot;
-  }
-  return '(unknown project)';
-}
-
 /**
  * Formal embedded-video lifecycle owner (E-F04 / E-F06 / E-F07 / E-F10 / E-F11):
  * - Ingests native FLA embedded video into formal project assets + Video Layer
@@ -193,7 +184,7 @@ export class FlaEmbeddedVideoService {
   constructor(
     private readonly deps: {
       readonly flaImportService?: Pick<FlaImportService, 'prepareEmbeddedVideo'>;
-      readonly projectService?: Pick<ProjectService, 'open' | 'save'> & Partial<Pick<ProjectService, 'transact'>>;
+      readonly projectService?: Pick<ProjectService, 'transact'>;
       readonly getCurrentProjectSnapshot?: (projectRoot: string) => FlaEmbeddedVideoProjectSnapshot | null;
       readonly ffmpegAdapter: Pick<
         FFmpegAdapter,
@@ -225,7 +216,7 @@ export class FlaEmbeddedVideoService {
    * snapshot, and returns a validated discriminated union response.
    */
   async importFromFlaSessionRequest(rawRequest: unknown): Promise<FlaVideoImportResponse> {
-    const fallbackRoot = requestProjectRootFromRaw(rawRequest);
+    const fallbackRoot = extractRequestProjectRoot(rawRequest, '(unknown project)');
     const parsed = FlaVideoImportRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return FlaVideoImportResponseSchema.parse({
@@ -377,11 +368,6 @@ export class FlaEmbeddedVideoService {
 
       // Fail fast on stale revision before running ffprobe or touching disk.
       this.assertTrackedSnapshotCurrent(input);
-      if (input.openInstanceId !== undefined && !this.deps.projectService.transact) {
-        throw new FlaEmbeddedVideoImportError(
-          'VIDEO_IMPORT_FAILED', input.projectRoot, 'Formal video import requires a Project transaction.',
-        );
-      }
 
       const prepared = await this.deps.flaImportService.prepareEmbeddedVideo(
         input.sessionId,
@@ -667,52 +653,44 @@ export class FlaEmbeddedVideoService {
       };
 
       const projectService = this.deps.projectService;
-      if (typeof projectService.transact === 'function') {
-        try {
-          return await projectService.transact(
+      try {
+        return await projectService.transact(
+          input.projectRoot,
+          async (transaction: ProjectTransaction) =>
+            executeMutation(transaction.existingDocument.project, async (project, savedRevision) => {
+              const saved = await transaction.save(project, savedRevision, () => {
+                throwIfCancelled();
+                this.assertTrackedSnapshotCurrent(input);
+              });
+              return saved.project;
+            }),
+        );
+      } catch (error) {
+        const cause = error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+        if (cause instanceof FlaEmbeddedVideoImportError) throw cause;
+        if (isStaleProjectRevisionError(error)) {
+          const tracked = this.deps.getCurrentProjectSnapshot?.(input.projectRoot) ?? null;
+          throw new FlaEmbeddedVideoImportError(
+            'STALE_PROJECT_REVISION',
             input.projectRoot,
-            async (transaction: ProjectTransaction) =>
-              executeMutation(transaction.existingDocument.project, async (project, savedRevision) => {
-                const saved = await transaction.save(project, savedRevision, () => {
-                  throwIfCancelled();
-                  this.assertTrackedSnapshotCurrent(input);
-                });
-                return saved.project;
-              }),
+            'The Project changed before the FLA embedded video could be saved. Refresh and retry.',
+            {
+              cause: error,
+              currentProject: tracked?.project,
+              currentRevision: tracked?.revision,
+            },
           );
-        } catch (error) {
-          const cause = error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
-          if (cause instanceof FlaEmbeddedVideoImportError) throw cause;
-          if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
-            const tracked = this.deps.getCurrentProjectSnapshot?.(input.projectRoot) ?? null;
-            throw new FlaEmbeddedVideoImportError(
-              'STALE_PROJECT_REVISION',
-              input.projectRoot,
-              'The Project changed before the FLA embedded video could be saved. Refresh and retry.',
-              {
-                cause: error,
-                currentProject: tracked?.project,
-                currentRevision: tracked?.revision,
-              },
-            );
-          }
-          if (signal.aborted) {
-            throw new FlaEmbeddedVideoImportError(
-              'VIDEO_IMPORT_CANCELLED',
-              input.projectRoot,
-              'FLA embedded video import was cancelled.',
-              { cause: error },
-            );
-          }
-          throw error;
         }
+        if (signal.aborted) {
+          throw new FlaEmbeddedVideoImportError(
+            'VIDEO_IMPORT_CANCELLED',
+            input.projectRoot,
+            'FLA embedded video import was cancelled.',
+            { cause: error },
+          );
+        }
+        throw error;
       }
-
-      const opened = await projectService.open(input.projectRoot);
-      return await executeMutation(opened.project, async (project) => {
-        const saved = await projectService.save(input.projectRoot, project);
-        return saved.project;
-      });
     } catch (error) {
       if (error instanceof FlaEmbeddedVideoImportError) throw error;
       if (signal.aborted) {

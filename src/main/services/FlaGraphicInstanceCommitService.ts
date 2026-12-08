@@ -37,10 +37,17 @@ import { isSafeGeneratedFlaSvg } from './AssetCanvasImageService';
 import {
   AssetImportFileSystemService,
   AssetImportFileSystemCleanupError,
-  type AssetCopyCleanupKind,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
-import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex } from './fla-commit-primitives';
+import {
+  allocateUniqueAnimationName,
+  checkSavedFlaImageAsset,
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  isStaleProjectRevisionError,
+  runExclusiveFlaSessionCommit,
+  stripFlaExtension,
+} from './fla-commit-primitives';
 import type { FlaGraphicDefinitionFrameBatch } from './FlaPartPreviewService';
 import {
   FlaPartPreviewService,
@@ -76,18 +83,6 @@ interface PendingFrameFile {
   readonly temporaryFileName: string;
   readonly targetFileName: string;
   targetCreated: boolean;
-}
-
-function uniqueAnimationName(project: Project, baseName: string): string {
-  const base = baseName.trim().slice(0, 92) || 'FLA Graphic';
-  const existing = new Set(project.animations.map((animation) => animation.name.toLocaleLowerCase()));
-  if (!existing.has(base.toLocaleLowerCase())) return base;
-  for (let counter = 2; counter <= 10_000; counter += 1) {
-    const suffix = ` (${counter})`;
-    const candidate = `${base.slice(0, 100 - suffix.length)}${suffix}`;
-    if (!existing.has(candidate.toLocaleLowerCase())) return candidate;
-  }
-  throw new Error('Unable to allocate a unique FLA Graphic Definition name.');
 }
 
 function bindFallbackAssetToStructure(
@@ -510,68 +505,69 @@ export class FlaGraphicInstanceCommitService {
     if (this.recoverySessions.has(request.plan.sessionId)) {
       return this.failure('ROLLBACK_FAILED', request.projectRoot, 'This import session requires Project recovery. Reopen the Project before importing again.', request);
     }
-    if (this.activeSessions.has(request.plan.sessionId)) {
-      return this.failure('COMMIT_BUSY', request.projectRoot, 'This FLA instance import is already being committed.', request);
-    }
-    this.activeSessions.add(request.plan.sessionId);
-    try {
-      const current = this.assertCurrentSnapshot(request);
-      if (!current) {
-        return this.failure(
-          'PROJECT_NOT_TRACKED',
-          request.projectRoot,
-          'The project is no longer open in the Main Process.',
-          request,
-        );
-      }
-      const shot = current.project.shots.find((candidate) => candidate.id === request.shotId);
-      if (request.shotId && (!shot || request.startTimeMs > shot.durationMs)) {
-        return this.failure('SHOT_NOT_FOUND', request.projectRoot, 'The selected Shot is unavailable.', request);
-      }
-      const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch({
-        sessionId: request.plan.sessionId,
-        planId: request.plan.planId,
-        generation: request.plan.generation,
-        poseIdentity: request.plan.poseIdentity,
-        unitId: request.plan.unitId,
-      });
-      if (!rendered.ok) {
-        return this.failure(
-          rendered.code === 'STALE_PLAN'
-            ? 'STALE_PLAN'
-            : rendered.code === 'UNSUPPORTED_SOURCE'
-              ? 'UNSUPPORTED_SOURCE'
-              : 'FRAME_RENDER_FAILED',
-          request.projectRoot,
-          rendered.message,
-          request,
-        );
-      }
-      this.assertCurrentPlan(request);
-      return await this.projectService.transact(
-        request.projectRoot,
-        async (transaction) => this.commitInTransaction(transaction, request, rendered.batch),
-      );
-    } catch (error) {
-      if (error instanceof FlaGraphicInstanceCommitError) {
-        return this.failure(error.code, request.projectRoot, error.message, request, {
-          currentProject: error.currentProject,
-          currentRevision: error.currentRevision,
-          openInstanceId: error.openInstanceId,
-        });
-      }
-      if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
-        const current = this.currentSnapshot(request.projectRoot);
-        return this.failure('STALE_PROJECT_REVISION', request.projectRoot, 'The Project changed before the FLA instance could be saved.', request, {
-          currentProject: current?.project,
-          currentRevision: current?.revision,
-          openInstanceId: current?.openInstanceId ?? undefined,
-        });
-      }
-      return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The FLA Graphic instance could not be committed.', request);
-    } finally {
-      this.activeSessions.delete(request.plan.sessionId);
-    }
+    return runExclusiveFlaSessionCommit(
+      this.activeSessions,
+      request.plan.sessionId,
+      () => this.failure('COMMIT_BUSY', request.projectRoot, 'This FLA instance import is already being committed.', request),
+      async () => {
+        try {
+          const current = this.assertCurrentSnapshot(request);
+          if (!current) {
+            return this.failure(
+              'PROJECT_NOT_TRACKED',
+              request.projectRoot,
+              'The project is no longer open in the Main Process.',
+              request,
+            );
+          }
+          const shot = current.project.shots.find((candidate) => candidate.id === request.shotId);
+          if (request.shotId && (!shot || request.startTimeMs > shot.durationMs)) {
+            return this.failure('SHOT_NOT_FOUND', request.projectRoot, 'The selected Shot is unavailable.', request);
+          }
+          const rendered = await this.partPreviewService.buildGraphicDefinitionFrameBatch({
+            sessionId: request.plan.sessionId,
+            planId: request.plan.planId,
+            generation: request.plan.generation,
+            poseIdentity: request.plan.poseIdentity,
+            unitId: request.plan.unitId,
+          });
+          if (!rendered.ok) {
+            return this.failure(
+              rendered.code === 'STALE_PLAN'
+                ? 'STALE_PLAN'
+                : rendered.code === 'UNSUPPORTED_SOURCE'
+                  ? 'UNSUPPORTED_SOURCE'
+                  : 'FRAME_RENDER_FAILED',
+              request.projectRoot,
+              rendered.message,
+              request,
+            );
+          }
+          this.assertCurrentPlan(request);
+          return await this.projectService.transact(
+            request.projectRoot,
+            async (transaction) => this.commitInTransaction(transaction, request, rendered.batch),
+          );
+        } catch (error) {
+          if (error instanceof FlaGraphicInstanceCommitError) {
+            return this.failure(error.code, request.projectRoot, error.message, request, {
+              currentProject: error.currentProject,
+              currentRevision: error.currentRevision,
+              openInstanceId: error.openInstanceId,
+            });
+          }
+          if (isStaleProjectRevisionError(error)) {
+            const current = this.currentSnapshot(request.projectRoot);
+            return this.failure('STALE_PROJECT_REVISION', request.projectRoot, 'The Project changed before the FLA instance could be saved.', request, {
+              currentProject: current?.project,
+              currentRevision: current?.revision,
+              openInstanceId: current?.openInstanceId ?? undefined,
+            });
+          }
+          return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The FLA Graphic instance could not be committed.', request);
+        }
+      },
+    );
   }
 
   private async commitInTransaction(
@@ -633,7 +629,7 @@ export class FlaGraphicInstanceCommitService {
       const isolatedAssetMap = new Map<string, string>();
       const newBitmapAssets: ImageAsset[] = [];
       const occupiedNames = collectFlaAssetFileNameIndex(current.project);
-      const sourceStem = path.basename(batch.source.basename).replace(/\.(?:fla|xfl)$/iu, '') || 'fla-graphic';
+      const sourceStem = stripFlaExtension(path.basename(batch.source.basename), 'fla-graphic');
 
       const resources = existingLayer && !upgradeStructure ? [] : [
         ...(batch.bitmaps ?? []).map((item) => ({
@@ -764,7 +760,11 @@ export class FlaGraphicInstanceCommitService {
         batch,
         assets.filter((asset) => asset.flaGraphicFrame?.definitionId === definitionId).map((asset) => asset.id),
         definitionId,
-        uniqueAnimationName(current.project, `${path.basename(batch.source.basename).replace(/\.(?:fla|xfl)$/iu, '')} ${batch.target.name}`),
+        allocateUniqueAnimationName(
+          current.project,
+          `${stripFlaExtension(path.basename(batch.source.basename), '')} ${batch.target.name}`,
+          { fallback: 'FLA Graphic', maxLength: 100, baseSliceLength: 92, throwOnExhausted: true },
+        ),
         bitmapAssetMap,
         isolatedAssetMap,
       );
@@ -942,7 +942,7 @@ export class FlaGraphicInstanceCommitService {
       const cause = error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
       return this.failure(
         residualPaths.length ? 'ROLLBACK_FAILED' : cause instanceof FlaGraphicInstanceCommitError
-          ? cause.code : cause instanceof ProjectServiceError && cause.code === 'PROJECT_SAVE_STALE_REVISION'
+          ? cause.code : isStaleProjectRevisionError(error)
             ? 'STALE_PROJECT_REVISION' : 'ASSET_COMMIT_FAILED',
         transaction.projectRoot,
         residualPaths.length
@@ -1056,21 +1056,7 @@ export class FlaGraphicInstanceCommitService {
   }
 
   private async rollbackFiles(projectRoot: string, files: readonly PendingFrameFile[]): Promise<string[]> {
-    const residual: string[] = [];
-    for (const file of [...files].reverse()) {
-      const targets: Array<[string, AssetCopyCleanupKind]> = [
-        [file.temporaryFileName, 'temporary'],
-        ...(file.targetCreated ? [[file.targetFileName, 'target'] as [string, AssetCopyCleanupKind]] : []),
-      ];
-      for (const [fileName, kind] of targets) {
-        try {
-          await this.fileSystem.removeFlaCommitFile(projectRoot, fileName, kind);
-        } catch {
-          residual.push(`assets/${fileName}`);
-        }
-      }
-    }
-    return residual;
+    return cleanupFlaCommitFiles(this.fileSystem, projectRoot, [...files].reverse());
   }
 }
 

@@ -31,10 +31,17 @@ import {
 } from './AssetImportFileSystemService';
 import { FlaAssetCommitJournalService, type FlaAssetCommitJournal } from './FlaAssetCommitJournalService';
 import { HashService } from './HashService';
-import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex } from './fla-commit-primitives';
-import { validatePngEncodedImage } from './PngThumbnailValidator';
+import {
+  checkSavedFlaImageAsset,
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  extractRequestProjectRoot,
+  isStaleProjectRevisionError,
+  runExclusiveFlaSessionCommit,
+  validateBoundedFlaPng,
+} from './fla-commit-primitives';
 import { resolveProjectAssetPath } from './project-asset-path';
-import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
+import { ProjectService, type ProjectTransaction } from './ProjectService';
 
 export interface FlaAssetCommitSession {
   sessionId: string;
@@ -182,51 +189,51 @@ export class FlaAssetCommitService {
     } catch (error) {
       throw new FlaAssetCommitServiceError(
         'INVALID_REQUEST',
-        this.requestProjectRoot(rawRequest),
+        extractRequestProjectRoot(rawRequest, '(unknown project)'),
         'FLA Asset import request is invalid.',
         { cause: error },
       );
     }
-    if (this.activeSessions.has(request.sessionId)) {
-      throw new FlaAssetCommitServiceError(
-        'COMMIT_BUSY',
-        request.projectRoot,
-        'This FLA import is already being committed.',
-      );
-    }
-    this.activeSessions.add(request.sessionId);
-    try {
-      return await this.projectService.transact(
-        request.projectRoot,
-        async (transaction) => this.commitInTransaction(transaction, request),
-      );
-    } catch (error) {
-      if (error instanceof FlaAssetCommitServiceError) throw error;
-      const stale = this.currentSnapshot(request.projectRoot);
-      if (
-        error instanceof ProjectServiceError &&
-        error.code === 'PROJECT_SAVE_STALE_REVISION'
-      ) {
+    return runExclusiveFlaSessionCommit(
+      this.activeSessions,
+      request.sessionId,
+      () => {
         throw new FlaAssetCommitServiceError(
-          'STALE_PROJECT_REVISION',
+          'COMMIT_BUSY',
           request.projectRoot,
-          'The Project changed before the FLA import could be saved. Refresh and retry.',
-          {
-            cause: error,
-            currentProject: stale?.project,
-            currentRevision: stale?.revision,
-          },
+          'This FLA import is already being committed.',
         );
-      }
-      throw new FlaAssetCommitServiceError(
-        'ASSET_COMMIT_FAILED',
-        request.projectRoot,
-        'The selected FLA Assets could not be committed.',
-        { cause: error },
-      );
-    } finally {
-      this.activeSessions.delete(request.sessionId);
-    }
+      },
+      async () => {
+        try {
+          return await this.projectService.transact(
+            request.projectRoot,
+            async (transaction) => this.commitInTransaction(transaction, request),
+          );
+        } catch (error) {
+          if (error instanceof FlaAssetCommitServiceError) throw error;
+          const stale = this.currentSnapshot(request.projectRoot);
+          if (isStaleProjectRevisionError(error)) {
+            throw new FlaAssetCommitServiceError(
+              'STALE_PROJECT_REVISION',
+              request.projectRoot,
+              'The Project changed before the FLA import could be saved. Refresh and retry.',
+              {
+                cause: error,
+                currentProject: stale?.project,
+                currentRevision: stale?.revision,
+              },
+            );
+          }
+          throw new FlaAssetCommitServiceError(
+            'ASSET_COMMIT_FAILED',
+            request.projectRoot,
+            'The selected FLA Assets could not be committed.',
+            { cause: error },
+          );
+        }
+      },
+    );
   }
 
   async recoverProjectArtifacts(
@@ -446,12 +453,7 @@ export class FlaAssetCommitService {
           'The selected FLA image batch exceeds the bounded import budget.',
         );
       }
-      const validatedPng = validatePngEncodedImage(bytes, {
-        maxWidth: FLA_IMPORT_LIMITS.maxImageWidth,
-        maxHeight: FLA_IMPORT_LIMITS.maxImageHeight,
-        maxPixels: FLA_IMPORT_LIMITS.maxImagePixels,
-        maxEncodedBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes,
-      });
+      const validatedPng = validateBoundedFlaPng(bytes);
       if (
         !validatedPng ||
         validatedPng.width !== media.width ||
@@ -617,23 +619,11 @@ export class FlaAssetCommitService {
       }
     }
 
-    const residualPaths: string[] = [];
-    for (const entry of prepared.journal.entries) {
-      for (const [fileName, kind] of [
-        [entry.targetFileName, 'target' as const],
-        [entry.temporaryFileName, 'temporary' as const],
-      ] as const) {
-        try {
-          await this.fileSystem.removeFlaCommitFile(
-            transaction.projectRoot,
-            fileName,
-            kind,
-          );
-        } catch {
-          residualPaths.push(`assets/${fileName}`);
-        }
-      }
-    }
+    const residualPaths = await cleanupFlaCommitFiles(
+      this.fileSystem,
+      transaction.projectRoot,
+      prepared.journal.entries,
+    );
     if (residualPaths.length > 0) {
       throw new FlaAssetCommitServiceError(
         'ROLLBACK_FAILED',
@@ -674,7 +664,7 @@ export class FlaAssetCommitService {
       );
     }
     const stale = this.currentSnapshot(projectRoot);
-    if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
+    if (isStaleProjectRevisionError(error)) {
       return new FlaAssetCommitServiceError(
         'STALE_PROJECT_REVISION',
         projectRoot,
@@ -791,18 +781,6 @@ export class FlaAssetCommitService {
         renamedCount: results.filter((result) => result.renamed).length,
       },
     };
-  }
-
-  private requestProjectRoot(rawRequest: unknown): string {
-    if (
-      typeof rawRequest === 'object' &&
-      rawRequest !== null &&
-      'projectRoot' in rawRequest &&
-      typeof rawRequest.projectRoot === 'string'
-    ) {
-      return rawRequest.projectRoot.slice(0, 32_767);
-    }
-    return '(unknown project)';
   }
 }
 

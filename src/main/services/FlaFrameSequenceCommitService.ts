@@ -49,7 +49,6 @@
 
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaFrameSequenceCommitRequestSchema,
   FlaFrameSequenceCommitResponseSchema,
@@ -71,14 +70,20 @@ import {
   allocateAssetTargetName,
   sanitizeAssetFileName,
 } from './AssetImportService';
-import {
-  AssetImportFileSystemService,
-  type AssetCopyCleanupKind,
-} from './AssetImportFileSystemService';
+import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
-import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex, findFirstFlaImageAssetBySha256 } from './fla-commit-primitives';
-import { validatePngEncodedImage } from './PngThumbnailValidator';
-import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
+import {
+  allocateUniqueAnimationName,
+  checkSavedFlaImageAsset,
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  findFirstFlaImageAssetBySha256,
+  isStaleProjectRevisionError,
+  runExclusiveFlaSessionCommit,
+  stripFlaExtension,
+  validateBoundedFlaPng,
+} from './fla-commit-primitives';
+import { ProjectService, type ProjectTransaction } from './ProjectService';
 import type {
   ConfirmedSequenceFrame,
 } from './fla-frame-sequence-service';
@@ -199,37 +204,38 @@ export class FlaFrameSequenceCommitService {
     } catch (error) {
       return this.failure('INVALID_REQUEST', '(unknown project)', String(error));
     }
-    if (this.activeSessions.has(request.sessionId)) {
-      return this.failure('COMMIT_BUSY', request.projectRoot, 'This sequence import is already being committed.');
-    }
-    this.activeSessions.add(request.sessionId);
-    try {
-      return await this.projectService.transact(
-        request.projectRoot,
-        async (transaction) => this.commitInTransaction(transaction, request),
-      );
-    } catch (error) {
-      if (error instanceof FlaFrameSequenceCommitServiceError) {
-        return this.failure(error.code, error.projectRoot, error.message, {
-          cause: error,
-          currentProject: error.currentProject,
-          currentRevision: error.currentRevision,
-          residualPaths: error.residualPaths,
-        });
-      }
-      const stale = this.currentSnapshot(request.projectRoot);
-      if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
-        return this.failure(
-          'STALE_PROJECT_REVISION',
-          request.projectRoot,
-          'The Project changed before the sequence could be saved. Refresh and retry.',
-          { cause: error, currentProject: stale?.project, currentRevision: stale?.revision },
-        );
-      }
-      return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The sequence could not be committed.', { cause: error });
-    } finally {
-      this.activeSessions.delete(request.sessionId);
-    }
+    return runExclusiveFlaSessionCommit(
+      this.activeSessions,
+      request.sessionId,
+      () => this.failure('COMMIT_BUSY', request.projectRoot, 'This sequence import is already being committed.'),
+      async () => {
+        try {
+          return await this.projectService.transact(
+            request.projectRoot,
+            async (transaction) => this.commitInTransaction(transaction, request),
+          );
+        } catch (error) {
+          if (error instanceof FlaFrameSequenceCommitServiceError) {
+            return this.failure(error.code, error.projectRoot, error.message, {
+              cause: error,
+              currentProject: error.currentProject,
+              currentRevision: error.currentRevision,
+              residualPaths: error.residualPaths,
+            });
+          }
+          const stale = this.currentSnapshot(request.projectRoot);
+          if (isStaleProjectRevisionError(error)) {
+            return this.failure(
+              'STALE_PROJECT_REVISION',
+              request.projectRoot,
+              'The Project changed before the sequence could be saved. Refresh and retry.',
+              { cause: error, currentProject: stale?.project, currentRevision: stale?.revision },
+            );
+          }
+          return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The sequence could not be committed.', { cause: error });
+        }
+      },
+    );
   }
 
   private async commitInTransaction(
@@ -335,12 +341,7 @@ export class FlaFrameSequenceCommitService {
     for (let i = 0; i < confirmed.length; i++) {
       const frame = confirmed[i];
       if (!frame) continue;
-      const validated = validatePngEncodedImage(Buffer.from(frame.pngBytes), {
-        maxWidth: FLA_IMPORT_LIMITS.maxImageWidth,
-        maxHeight: FLA_IMPORT_LIMITS.maxImageHeight,
-        maxPixels: FLA_IMPORT_LIMITS.maxImagePixels,
-        maxEncodedBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes,
-      });
+      const validated = validateBoundedFlaPng(frame.pngBytes);
       if (
         !validated ||
         validated.width !== frame.width ||
@@ -511,7 +512,7 @@ export class FlaFrameSequenceCommitService {
       const frameDurationMs = 1_000 / animationContext.sourceFps;
       animation = AnimationDefinitionSchema.parse({
         id: this.createId(),
-        name: uniqueAnimationName(
+        name: allocateUniqueAnimationName(
           current.project,
           request.animationName ??
             assetDisplayName(stripFlaExtension(request.source.basename)),
@@ -664,19 +665,7 @@ export class FlaFrameSequenceCommitService {
         );
       }
     }
-    const cleanupTargets: Array<[string, AssetCopyCleanupKind]> = [];
-    for (const op of fileSystemOps) {
-      if (op.targetCreated) cleanupTargets.push([op.targetFileName, 'target']);
-      cleanupTargets.push([op.temporaryFileName, 'temporary']);
-    }
-    for (const [fileName, kind] of cleanupTargets) {
-      try {
-        await this.fileSystem.removeFlaCommitFile(transaction.projectRoot, fileName, kind);
-      } catch {
-        // best-effort cleanup; residual paths are reported in the
-        // outer failure response if the commit ultimately fails.
-      }
-    }
+    await cleanupFlaCommitFiles(this.fileSystem, transaction.projectRoot, fileSystemOps);
   }
 
   private currentSnapshot(projectRoot: string): FlaFrameSequenceProjectSnapshot | null {
@@ -710,26 +699,6 @@ export class FlaFrameSequenceCommitService {
 }
 
 // ---- helpers ----
-
-function stripFlaExtension(basename: string): string {
-  // .fla files are the only accepted source for R2; strip the
-  // .fla extension so the asset name reads naturally.
-  return basename.replace(/\.(?:fla|xfl)$/iu, '');
-}
-
-function uniqueAnimationName(project: Project, requestedName: string): string {
-  const base = requestedName.trim().slice(0, 200) || 'Animation';
-  const names = new Set(
-    project.animations.map((animation) => animation.name.toLocaleLowerCase()),
-  );
-  if (!names.has(base.toLocaleLowerCase())) return base;
-  for (let suffixIndex = 2; suffixIndex <= 10_000; suffixIndex += 1) {
-    const suffix = ` (${suffixIndex})`;
-    const candidate = `${base.slice(0, 200 - suffix.length)}${suffix}`;
-    if (!names.has(candidate.toLocaleLowerCase())) return candidate;
-  }
-  throw new Error('Unable to allocate a unique animation name.');
-}
 
 function buildAnimationGeometry(
   confirmed: readonly ConfirmedSequenceFrame[],

@@ -24,7 +24,6 @@
 
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
 import {
   FlaStaticSnapshotCommitRequestSchema,
   FlaStaticSnapshotCommitResponseSchema,
@@ -45,14 +44,18 @@ import {
   sanitizeAssetFileName,
 } from './AssetImportService';
 import { safeUtf16Slice } from '../../shared/asset-name';
-import {
-  AssetImportFileSystemService,
-  type AssetCopyCleanupKind,
-} from './AssetImportFileSystemService';
+import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
-import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex, findFirstFlaImageAssetBySha256 } from './fla-commit-primitives';
-import { validatePngEncodedImage } from './PngThumbnailValidator';
-import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
+import {
+  checkSavedFlaImageAsset,
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  findFirstFlaImageAssetBySha256,
+  isStaleProjectRevisionError,
+  runExclusiveFlaSessionCommit,
+  validateBoundedFlaPng,
+} from './fla-commit-primitives';
+import { ProjectService, type ProjectTransaction } from './ProjectService';
 import type {
   FlaStaticSnapshotRenderSession,
 } from './fla-static-snapshot-render-session';
@@ -171,37 +174,38 @@ export class FlaStaticSnapshotCommitService {
     } catch (error) {
       return this.failure('INVALID_REQUEST', '(unknown project)', String(error));
     }
-    if (this.activeSessions.has(request.sessionId)) {
-      return this.failure('COMMIT_BUSY', request.projectRoot, 'This snapshot import is already being committed.');
-    }
-    this.activeSessions.add(request.sessionId);
-    try {
-      return await this.projectService.transact(
-        request.projectRoot,
-        async (transaction) => this.commitInTransaction(transaction, request),
-      );
-    } catch (error) {
-      if (error instanceof FlaStaticSnapshotCommitServiceError) {
-        return this.failure(error.code, error.projectRoot, error.message, {
-          cause: error,
-          currentProject: error.currentProject,
-          currentRevision: error.currentRevision,
-          residualPaths: error.residualPaths,
-        });
-      }
-      const stale = this.currentSnapshot(request.projectRoot);
-      if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
-        return this.failure(
-          'STALE_PROJECT_REVISION',
-          request.projectRoot,
-          'The Project changed before the snapshot could be saved. Refresh and retry.',
-          { cause: error, currentProject: stale?.project, currentRevision: stale?.revision },
-        );
-      }
-      return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The snapshot could not be committed.', { cause: error });
-    } finally {
-      this.activeSessions.delete(request.sessionId);
-    }
+    return runExclusiveFlaSessionCommit(
+      this.activeSessions,
+      request.sessionId,
+      () => this.failure('COMMIT_BUSY', request.projectRoot, 'This snapshot import is already being committed.'),
+      async () => {
+        try {
+          return await this.projectService.transact(
+            request.projectRoot,
+            async (transaction) => this.commitInTransaction(transaction, request),
+          );
+        } catch (error) {
+          if (error instanceof FlaStaticSnapshotCommitServiceError) {
+            return this.failure(error.code, error.projectRoot, error.message, {
+              cause: error,
+              currentProject: error.currentProject,
+              currentRevision: error.currentRevision,
+              residualPaths: error.residualPaths,
+            });
+          }
+          const stale = this.currentSnapshot(request.projectRoot);
+          if (isStaleProjectRevisionError(error)) {
+            return this.failure(
+              'STALE_PROJECT_REVISION',
+              request.projectRoot,
+              'The Project changed before the snapshot could be saved. Refresh and retry.',
+              { cause: error, currentProject: stale?.project, currentRevision: stale?.revision },
+            );
+          }
+          return this.failure('ASSET_COMMIT_FAILED', request.projectRoot, 'The snapshot could not be committed.', { cause: error });
+        }
+      },
+    );
   }
 
   private async commitInTransaction(
@@ -246,12 +250,7 @@ export class FlaStaticSnapshotCommitService {
     );
 
     const bytes = confirmed.pngBytes;
-    const validatedPng = validatePngEncodedImage(Buffer.from(bytes), {
-      maxWidth: FLA_IMPORT_LIMITS.maxImageWidth,
-      maxHeight: FLA_IMPORT_LIMITS.maxImageHeight,
-      maxPixels: FLA_IMPORT_LIMITS.maxImagePixels,
-      maxEncodedBytes: FLA_IMPORT_LIMITS.maxSingleEntryBytes,
-    });
+    const validatedPng = validateBoundedFlaPng(bytes);
     if (
       !validatedPng ||
       validatedPng.width !== confirmed.width ||
@@ -452,17 +451,9 @@ export class FlaStaticSnapshotCommitService {
     // finalizeFlaCommitTemporary hard-links the temporary to the target and
     // deletes the temporary, so when the save faults only the finalized target
     // file remains on disk. Remove both so a failed commit leaves no asset.
-    const cleanupTargets: Array<[string, AssetCopyCleanupKind]> = [
-      [targetFileName, 'target'],
-      [temporaryFileName, 'temporary'],
-    ];
-    for (const [fileName, kind] of cleanupTargets) {
-      try {
-        await this.fileSystem.removeFlaCommitFile(transaction.projectRoot, fileName, kind);
-      } catch {
-        // best-effort cleanup; the caller reports residual paths if needed
-      }
-    }
+    await cleanupFlaCommitFiles(this.fileSystem, transaction.projectRoot, [
+      { temporaryFileName, targetFileName },
+    ]);
   }
 
   private currentSnapshot(projectRoot: string): FlaStaticSnapshotProjectSnapshot | null {
