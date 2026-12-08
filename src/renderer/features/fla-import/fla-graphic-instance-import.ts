@@ -2,7 +2,15 @@ import type { FlaPartPreviewResponse } from '../../../shared/fla-part-preview-ap
 import type { AnimationImportIR } from '../../../shared/fla-import-api';
 import type { FlaRenderTarget } from '../../../shared/fla-static-snapshot-api';
 import type { FlaWorkbenchCandidate } from '../../fla-import/fla-workbench-candidates';
-import type { FlaGraphicInstanceCommitErrorCode } from '../../../shared/fla-graphic-instance-api';
+import type {
+  FlaGraphicInstanceCommitErrorCode,
+  FlaGraphicInstanceCommitRequest,
+  FlaGraphicInstanceCommitResponse,
+} from '../../../shared/fla-graphic-instance-api';
+import type {
+  EditorProjectSnapshot,
+  EditorProjectStore,
+} from '../../stores/EditorProjectStore';
 
 export class FlaGraphicImportError extends Error {
   constructor(readonly code: FlaGraphicInstanceCommitErrorCode, message: string) {
@@ -20,6 +28,109 @@ export type ImportFlaGraphicInstance = (
   preview: EditableFlaGraphicInstancePreview,
   unitId: string,
 ) => Promise<void>;
+
+export type FlaGraphicInstanceCommitSuccess = Extract<
+  FlaGraphicInstanceCommitResponse,
+  { ok: true }
+>;
+
+export interface CommitFlaGraphicInstanceWithLeaseOptions {
+  readonly store: EditorProjectStore;
+  readonly snapshot: EditorProjectSnapshot;
+  readonly openInstanceId: number;
+  readonly preview: EditableFlaGraphicInstancePreview;
+  readonly unitId: string;
+  readonly shotId?: string;
+  readonly startTimeMs: number;
+  readonly commandLabel: string;
+  readonly staleSnapshotMessage: string;
+  readonly mismatchedSessionMessage: string;
+  readonly beforeCommit?: (snapshot: EditorProjectSnapshot) => Promise<void>;
+  readonly commitGraphicInstance: (
+    request: FlaGraphicInstanceCommitRequest,
+  ) => Promise<FlaGraphicInstanceCommitResponse>;
+}
+
+/**
+ * Shared leased Graphic-instance commit flow (C01-C, #1622): acquires the
+ * Project operation lease, syncs Main, submits the Graphic commit, verifies the
+ * returned session identity against the lease, settles EditorProjectStore via
+ * `acceptSavedProjectCommand` / `markSaved`, and releases the lease.
+ */
+export async function commitFlaGraphicInstanceWithLease(
+  options: CommitFlaGraphicInstanceWithLeaseOptions,
+): Promise<FlaGraphicInstanceCommitSuccess> {
+  const { store, snapshot, openInstanceId, preview, unitId } = options;
+  if (
+    !preview.sessionId ||
+    !preview.generation ||
+    !preview.planId ||
+    !preview.poseIdentity
+  ) {
+    throw new FlaGraphicImportError('STALE_PLAN', 'FLA 对象预览已失效，请重新准备。');
+  }
+
+  const lease = store.acquireProjectOperationLease({
+    projectRoot: snapshot.projectRoot,
+    projectId: snapshot.project.id,
+    revision: snapshot.revision,
+    openInstanceId,
+  });
+  try {
+    await options.beforeCommit?.(snapshot);
+    if (store.getSnapshot() !== snapshot) {
+      throw new FlaGraphicImportError(
+        'STALE_PROJECT_REVISION',
+        options.staleSnapshotMessage,
+      );
+    }
+    const response = await options.commitGraphicInstance({
+      format: 'fla-graphic-instance-commit',
+      version: 1,
+      requestId: crypto.randomUUID(),
+      projectRoot: snapshot.projectRoot,
+      projectId: snapshot.project.id,
+      baseRevision: snapshot.revision,
+      openInstanceId,
+      ...(options.shotId ? { shotId: options.shotId } : {}),
+      startTimeMs: options.startTimeMs,
+      plan: {
+        sessionId: preview.sessionId,
+        planId: preview.planId,
+        generation: preview.generation,
+        poseIdentity: preview.poseIdentity,
+        unitId,
+      },
+    });
+    if (!response.ok) {
+      throw new FlaGraphicImportError(response.error.code, response.error.message);
+    }
+    if (
+      response.projectRoot !== lease.projectRoot ||
+      response.projectId !== lease.projectId ||
+      response.openInstanceId !== lease.openInstanceId ||
+      response.baseRevision !== lease.revision
+    ) {
+      throw new FlaGraphicImportError(
+        'STALE_PROJECT_REVISION',
+        options.mismatchedSessionMessage,
+      );
+    }
+    if (response.projectChanged) {
+      store.acceptSavedProjectCommand(
+        lease,
+        response.project,
+        response.savedRevision,
+        options.commandLabel,
+      );
+    } else {
+      store.markSaved(response.project, response.savedRevision);
+    }
+    return response;
+  } finally {
+    store.releaseProjectOperationLease(lease);
+  }
+}
 
 export function createFlaGraphicInstanceWorkbenchCandidates(
   preview: EditableFlaGraphicInstancePreview,

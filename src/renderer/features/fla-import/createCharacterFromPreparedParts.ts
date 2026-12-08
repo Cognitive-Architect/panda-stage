@@ -286,16 +286,6 @@ export async function createCharacterFromPreparedParts(
       return result;
     }
 
-    if (
-      result.projectRoot !== lease.projectRoot ||
-      result.projectId !== lease.projectId ||
-      result.openInstanceId !== lease.openInstanceId ||
-      result.baseRevision !== lease.revision ||
-      result.identity.planId !== options.preview.planId ||
-      result.identity.poseIdentity !== options.preview.poseIdentity
-    ) {
-      throw new Error('The Main Process result does not match the confirmed Project and FLA Part plan.');
-    }
     store.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '导入角色');
     return result;
   } finally {

@@ -79,7 +79,7 @@ import type {
   FlaCharacterCreateOperationState,
   QueryFlaCharacterCreateStatus,
 } from '../features/fla-import/FlaCharacterImportFlow';
-import { FlaGraphicImportError, type ImportFlaGraphicInstance } from '../features/fla-import/fla-graphic-instance-import';
+import { commitFlaGraphicInstanceWithLease, type ImportFlaGraphicInstance } from '../features/fla-import/fla-graphic-instance-import';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
 import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDialoguePlacement';
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
@@ -609,64 +609,26 @@ export function EditorShell({
       if (!snapshot || openInstanceId === null) {
         throw new Error('请先打开项目。');
       }
-      if (!preview.sessionId || !preview.generation || !preview.planId || !preview.poseIdentity) {
-        throw new Error('FLA 对象预览已失效，请重新准备。');
-      }
-      const lease = editorProjectStore.acquireProjectOperationLease({
-        projectRoot: snapshot.projectRoot,
-        projectId: snapshot.project.id,
-        revision: snapshot.revision,
+      const response = await commitFlaGraphicInstanceWithLease({
+        store: editorProjectStore,
+        snapshot,
         openInstanceId,
+        preview,
+        unitId,
+        ...(shot ? { shotId: shot.id } : {}),
+        startTimeMs: shot ? Math.min(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) : 0,
+        commandLabel: '导入 FLA 对象',
+        staleSnapshotMessage: '项目状态已更新，请重试导入。',
+        mismatchedSessionMessage: 'Main Process returned an FLA instance result for a different project session.',
+        beforeCommit: async (currentSnapshot) => {
+          const sync = await session.syncAutosave(currentSnapshot);
+          if (sync && !sync.ok) throw new Error(sync.error.message);
+          session.assertNoControllerTransition();
+        },
+        commitGraphicInstance: (request) => window.pandaStage.fla.commitGraphicInstance(request),
       });
-      try {
-        const sync = await session.syncAutosave(snapshot);
-        if (sync && !sync.ok) throw new Error(sync.error.message);
-        session.assertNoControllerTransition();
-        if (editorProjectStore.getSnapshot() !== snapshot) {
-          throw new Error('项目状态已更新，请重试导入。');
-        }
-        const response = await window.pandaStage.fla.commitGraphicInstance({
-          format: 'fla-graphic-instance-commit',
-          version: 1,
-          requestId: crypto.randomUUID(),
-          projectRoot: snapshot.projectRoot,
-          projectId: snapshot.project.id,
-          baseRevision: snapshot.revision,
-          openInstanceId,
-          ...(shot ? { shotId: shot.id } : {}),
-          startTimeMs: shot ? Math.min(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) : 0,
-          plan: {
-            sessionId: preview.sessionId,
-            planId: preview.planId,
-            generation: preview.generation,
-            poseIdentity: preview.poseIdentity,
-            unitId,
-          },
-        });
-        if (!response.ok) throw new FlaGraphicImportError(response.error.code, response.error.message);
-        if (
-          response.projectRoot !== lease.projectRoot ||
-          response.projectId !== lease.projectId ||
-          response.openInstanceId !== lease.openInstanceId ||
-          response.baseRevision !== lease.revision
-        ) {
-          throw new Error('Main Process returned an FLA instance result for a different project session.');
-        }
-        if (response.projectChanged) {
-          editorProjectStore.acceptSavedProjectCommand(
-            lease,
-            response.project,
-            response.savedRevision,
-            '导入 FLA 对象',
-          );
-        } else {
-          editorProjectStore.markSaved(response.project, response.savedRevision);
-        }
-        if (shot && response.layerId && shotStore.getCurrentShotId() === shot.id) {
-          selectionStore.select(response.layerId);
-        }
-      } finally {
-        editorProjectStore.releaseProjectOperationLease(lease);
+      if (shot && response.layerId && shotStore.getCurrentShotId() === shot.id) {
+        selectionStore.select(response.layerId);
       }
     },
     [session],
