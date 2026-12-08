@@ -47,6 +47,7 @@ import {
   buildRenderableTargetCatalog,
   buildSvgForRenderTarget,
   prepareFlaStaticSnapshotDisplaySource,
+  type FlaStaticSnapshotDisplaySourceExecution,
 } from '../services/fla-static-snapshot-svg-builder';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
@@ -60,6 +61,7 @@ export interface FlaFrameSequenceIpcDependencies {
   buildFrameSource?: (
     source: FlaStaticSnapshotSource,
     range: FlaFrameSequenceRange,
+    execution?: FlaStaticSnapshotDisplaySourceExecution,
   ) => AsyncIterable<SequenceFrameInput>;
 }
 
@@ -95,19 +97,23 @@ function makeErrorResponse(
 const defaultBuildFrameSource = async function* buildFrameSource(
   source: FlaStaticSnapshotSource,
   range: FlaFrameSequenceRange,
+  execution?: FlaStaticSnapshotDisplaySourceExecution,
 ): AsyncIterable<SequenceFrameInput> {
   // #309: this deliberately rebuilds the Main-owned catalog from the
   // session bytes. Catalog discovery and R2 rendering are separate calls;
   // the builder must therefore return the same Panda-owned target identity
   // for the selected logical target on both calls.
+  if (execution && !execution.shouldContinue()) return;
   const media = source.loadMedia ? await source.loadMedia() : source.media;
+  if (execution && !execution.shouldContinue()) return;
   const resolveBitmapMedia = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
   const prepared = await prepareFlaStaticSnapshotDisplaySource(
     source.bytes,
     'catalog',
-    undefined,
+    execution,
     source.archiveEntries,
   );
+  if (execution && !execution.shouldContinue()) return;
   if (!prepared.ok) {
     throw new Error(`R2 display source preparation failed: ${prepared.message}`);
   }
@@ -117,6 +123,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     {},
     prepared.source,
   );
+  if (execution && !execution.shouldContinue()) return;
   if (!catalog.ok) {
     // R2-F: a catalog failure aborts the whole sequence (we cannot
     // build any per-frame SVG without a target). The R2-C service
@@ -132,6 +139,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     );
   }
   for (let i = range.startFrameIndex; i <= range.endFrameIndex; i += 1) {
+    if (execution && !execution.shouldContinue()) return;
     const frameTarget: FlaRenderTarget = { ...baseTarget, selectedFrameIndex: i };
     const svg = await buildSvgForRenderTarget(
       source.bytes,
@@ -139,6 +147,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
       resolveBitmapMedia,
       prepared.source,
     );
+    if (execution && !execution.shouldContinue()) return;
     if (!svg.ok) {
       throw new Error(`R2 SVG build failed for frame ${i}: ${svg.message}`);
     }
@@ -193,7 +202,14 @@ export function registerFlaFrameSequenceIpcHandlers(
       );
     }
     try {
-      const sourceIterable = buildFrameSource(source, parsed.range);
+      const execution: FlaStaticSnapshotDisplaySourceExecution = {
+        shouldContinue: () =>
+          typeof sequenceService.isRequestActive === 'function'
+            ? sequenceService.isRequestActive(parsed.sessionId, parsed.requestId)
+            : true,
+        yieldToEventLoop: () => new Promise((resolve) => setImmediate(resolve)),
+      };
+      const sourceIterable = buildFrameSource(source, parsed.range, execution);
       const response = await sequenceService.renderSequence(
         parsed.sessionId,
         parsed.range,

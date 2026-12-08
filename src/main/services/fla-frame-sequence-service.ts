@@ -449,6 +449,13 @@ export class FlaFrameSequenceService {
     }
   }
 
+  /** Whether a specific sequence request is still active (not cancelled, superseded, or closed). */
+  isRequestActive(sessionId: string, requestId: string): boolean {
+    if (this.closed) return false;
+    const sequence = this.inFlight.get(sessionId);
+    return sequence !== undefined && !sequence.cancelled && sequence.sequenceRequestId === requestId;
+  }
+
   /**
    * Cancel an in-flight sequence. If requestId is given, only that
    * sequence is cancelled. If omitted, the latest in-flight

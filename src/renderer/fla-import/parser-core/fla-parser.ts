@@ -7,6 +7,8 @@ import type {
   Matrix, Symbol, BitmapItem, SoundItem, VideoItem, Point, Tween,
 } from './types';
 import { normalizePath, setWithNormalizedPath, hasWithNormalizedPath, getFilename } from './path-utils';
+import { multiplyAffineMatrices } from '../../../shared/affine-matrix';
+import { xflDefinitionSymbolType } from '../../../shared/fla-xfl-symbol-type';
 // Debug flag - enabled via ?debug=true URL parameter or setParserDebug(true)
 let DEBUG = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('debug') === 'true';
 
@@ -262,7 +264,7 @@ export class FLAParser {
         if (hasWithNormalizedPath(this.symbolCache, rawName)) return;
 
         const itemID = symbolRoot.getAttribute('itemID') || '';
-        const symbolType = (symbolRoot.getAttribute('symbolType') || 'graphic') as 'graphic' | 'movieclip' | 'button';
+        const symbolType = xflDefinitionSymbolType(symbolRoot.getAttribute('symbolType') ?? undefined);
 
         const timelines = await this.parseTimelines(symbolRoot);
         const timeline = timelines[0] || { name, layers: [], totalFrames: 1 };
@@ -510,7 +512,7 @@ export class FLAParser {
 
     // Get the group's own matrix and compose with ancestors for nested groups
     const groupMatrix = this.parseMatrix(group.querySelector(':scope > matrix > Matrix'));
-    const composedMatrix = this.composeMatrices(ancestorMatrix, groupMatrix);
+    const composedMatrix = multiplyAffineMatrices(ancestorMatrix, groupMatrix);
 
     // Parse children in document order to preserve z-ordering
     // Elements WITH matrix: use their matrix directly (Flash stores absolute matrices)
@@ -540,19 +542,6 @@ export class FLAParser {
       }
     }
   }
-
-  // Compose two matrices: result = parent * child
-  private composeMatrices(parent: Matrix, child: Matrix): Matrix {
-    return {
-      a: parent.a * child.a + parent.c * child.b,
-      b: parent.b * child.a + parent.d * child.b,
-      c: parent.a * child.c + parent.c * child.d,
-      d: parent.b * child.c + parent.d * child.d,
-      tx: parent.a * child.tx + parent.c * child.ty + parent.tx,
-      ty: parent.b * child.tx + parent.d * child.ty + parent.ty
-    };
-  }
-
 
   private parseSymbolInstance(el: globalThis.Element, composedMatrix?: Matrix): SymbolInstance {
     const libraryItemName = el.getAttribute('libraryItemName') || '';
