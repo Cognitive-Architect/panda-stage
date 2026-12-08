@@ -164,6 +164,27 @@ function readEntryData(bytes: Uint8Array, entry: FlaArchiveEntry, maximum: numbe
   );
 }
 
+/**
+ * Index the archive once, with every structural check the import preflight
+ * performs (path safety and collisions, compression method, encryption, local
+ * versus central agreement, per-entry and expanded budgets). XML entries are
+ * not inflated here: callers read only the entries they need through
+ * {@link readFlaArchiveEntryText}. This is the single archive reader used by
+ * both the import preflight and the Main-side source preparation.
+ */
+export function indexFlaArchive(bytes: Uint8Array): { readonly entries: readonly FlaArchiveEntry[] } {
+  return parseZip(bytes, false);
+}
+
+/** Read one archive entry as UTF-8 text through the validated entry index. */
+export function readFlaArchiveEntryText(
+  bytes: Uint8Array,
+  entry: FlaArchiveEntry,
+  maximum: number = FLA_IMPORT_LIMITS.maxXmlBytes,
+): string {
+  return new TextDecoder('utf-8', { fatal: false }).decode(readEntryData(bytes, entry, maximum));
+}
+
 export function readSelectedFlaArchiveEntry(bytes: Uint8Array, entry: FlaArchiveEntry, maximum: number): Uint8Array {
   if (entry.uncompressedSize > maximum || entry.compressedSize > maximum) {
     fail('MEDIA_LIMIT_EXCEEDED', 'The selected embedded media exceeds the import byte limit.');
@@ -316,7 +337,7 @@ function inspectXml(bytes: Uint8Array, entry: FlaArchiveEntry): boolean {
   return /<script(?:\s|>)/iu.test(text) || /actionscript|doabc/iu.test(text);
 }
 
-function parseZip(bytes: Uint8Array): {
+function parseZip(bytes: Uint8Array, inspectXmlEntries = true): {
   entries: FlaArchiveEntry[];
   containsActionScript: boolean;
 } {
@@ -436,7 +457,9 @@ function parseZip(bytes: Uint8Array): {
       isXml,
     };
     entries.push(entry);
-    containsActionScript = inspectXml(bytes, entry) || containsActionScript;
+    if (inspectXmlEntries) {
+      containsActionScript = inspectXml(bytes, entry) || containsActionScript;
+    }
     cursor += recordLength;
   }
 

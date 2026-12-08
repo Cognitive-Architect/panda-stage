@@ -31,8 +31,13 @@
 
 import crypto from 'node:crypto';
 import { FLA_GRAPHIC_MAX_FRAMES } from '../../domain/models/animation';
-import JSZip from 'jszip';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
+import {
+  FlaPreflightError,
+  indexFlaArchive,
+  readFlaArchiveEntryText,
+  type FlaArchiveEntry,
+} from './fla-import-preflight-service';
 import {
   decodeFlaEdgeData,
   FLA_EDGE_COORDINATE_SCALE,
@@ -254,43 +259,68 @@ async function parseArchive(
       eocd.centralDirectoryDeclaredBytes > eocd.centralDirectoryActualBytes) {
     return { ok: false, code: 'RENDER_FAILED', message: 'EOCD over-declares central directory size' };
   }
-  let zip: JSZip;
+  // One archive index for the whole product (C01-C #1622). Main used to re-open
+  // the source with its own ZIP reader here, duplicating the import preflight's
+  // entry walk with weaker checks. The index below is the same validated index
+  // the import path uses: path safety and collision, compression method,
+  // encryption, local-versus-central agreement and per-entry budgets.
+  let entries: readonly FlaArchiveEntry[];
   const zipStartedAt = startIssue762Profile();
   try {
-    zip = await JSZip.loadAsync(bytes);
+    entries = indexFlaArchive(bytes).entries;
   } catch (error) {
-    return { ok: false, code: 'RENDER_FAILED', message: `Failed to open FLA archive: ${String(error)}` };
+    return {
+      ok: false,
+      code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+      message: `Failed to open FLA archive: ${String(error)}`,
+    };
   }
   finishIssue762Profile(`fla.${operation}.zip-open`, zipStartedAt, {
     sourceByteLength: bytes.byteLength,
+    sourceEntryCount: entries.length,
   });
-  const names = Object.keys(zip.files);
-  const docDocEntry = zip.file('DOMDocument.xml');
+  const docDocEntry = entries.find((entry) => entry.name === 'DOMDocument.xml');
   if (!docDocEntry) {
     return { ok: false, code: 'RENDER_FAILED', message: 'FLA has no DOMDocument.xml' };
   }
   const xmlExtractionStartedAt = startIssue762Profile();
-  const docXml = await docDocEntry.async('string');
+  if (docDocEntry.uncompressedSize > MAX_XML_BYTES) {
+    return { ok: false, code: 'BUDGET_EXCEEDED', message: 'DOMDocument.xml too large' };
+  }
+  let docXml: string;
+  try {
+    docXml = readFlaArchiveEntryText(bytes, docDocEntry, MAX_XML_BYTES);
+  } catch (error) {
+    return {
+      ok: false,
+      code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+      message: `Failed to read DOMDocument.xml: ${String(error)}`,
+    };
+  }
   if (execution && !execution.shouldContinue()) {
     return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
   }
-  if (docXml.length > MAX_XML_BYTES) {
-    return { ok: false, code: 'BUDGET_EXCEEDED', message: 'DOMDocument.xml too large' };
-  }
   const libraryXmlEntries: Array<{ name: string; xml: string }> = [];
   let hasActionScript = false;
-  for (const name of names) {
-    if (!/^LIBRARY\//i.test(name) || !/\.xml$/i.test(name)) continue;
-    const entry = zip.files[name];
-    if (!entry) continue;
-    const xml = await entry.async('string');
+  for (const entry of entries) {
+    if (!/^LIBRARY\//i.test(entry.name) || !/\.xml$/i.test(entry.name)) continue;
+    if (entry.uncompressedSize > MAX_XML_BYTES) {
+      return { ok: false, code: 'BUDGET_EXCEEDED', message: `LIBRARY entry too large: ${entry.name}` };
+    }
+    let xml: string;
+    try {
+      xml = readFlaArchiveEntryText(bytes, entry, MAX_XML_BYTES);
+    } catch (error) {
+      return {
+        ok: false,
+        code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+        message: `Failed to read LIBRARY entry ${entry.name}: ${String(error)}`,
+      };
+    }
     if (execution && !execution.shouldContinue()) {
       return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
     }
-    if (xml.length > MAX_XML_BYTES) {
-      return { ok: false, code: 'BUDGET_EXCEEDED', message: `LIBRARY entry too large: ${name}` };
-    }
-    libraryXmlEntries.push({ name, xml });
+    libraryXmlEntries.push({ name: entry.name, xml });
     if (/<Script\b/.test(xml) || /<DOMScript\b/.test(xml) || /actionscript|doabc/iu.test(xml)) {
       hasActionScript = true;
     }
@@ -310,10 +340,16 @@ async function parseArchive(
   );
   finishIssue762Profile(`fla.${operation}.xml-extract`, xmlExtractionStartedAt, {
     libraryXmlEntryCount: libraryXmlEntries.length,
-    sourceEntryCount: names.length,
+    sourceEntryCount: entries.length,
     xmlByteLength,
   });
   return { ok: true, archive: { docXml, libraryXmlEntries, hasActionScript, xmlByteLength } };
+}
+
+function isArchiveBudgetError(error: unknown): boolean {
+  return error instanceof FlaPreflightError &&
+    (error.code === 'ARCHIVE_LIMIT_EXCEEDED' || error.code === 'XML_LIMIT_EXCEEDED' ||
+      error.code === 'MEDIA_LIMIT_EXCEEDED');
 }
 
 // ---- Balanced-block extractor (mirrors tests/helpers/fla-structural-probe.ts) ----
