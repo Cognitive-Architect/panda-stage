@@ -1819,10 +1819,11 @@ export function resolveLayerVisualParts(
       // the formal instance's evaluated Bone pose slots beyond the Clip.
       const matches = (a: EvaluatedAnimationValue, b: { target: EvaluatedAnimationValue['target']; property: EvaluatedAnimationValue['property'] }) =>
         sameAnimationTarget(a.target, b.target) && a.property === b.property;
-      if (clip.tracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
+      const authoredPoseTracks = clip.tracks.filter(({ target }) => target.kind !== 'layer');
+      if (authoredPoseTracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
         values.some(value => {
           if (values.filter(other => matches(other, value)).length !== 1) return true;
-          if (clip.tracks.some(track => matches(value, track))) return false;
+          if (authoredPoseTracks.some(track => matches(value, track))) return false;
           return !(layer.endEffectorLocks?.length &&
             value.target.kind === 'character-bone' && value.target.layerId === layer.id &&
             evaluated.characterBonePose?.some(pose => value.target.kind === 'character-bone' && pose.boneId === value.target.boneId) &&

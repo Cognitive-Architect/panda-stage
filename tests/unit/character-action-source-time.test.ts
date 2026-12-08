@@ -196,6 +196,31 @@ describe('character action source-time resolver (#1492)', () => {
     }
   });
 
+  it('evaluates Layer root motion with a layered action before and after a Part is keyed', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const layer = shot(project).layers.find(({ id }) => id === rig.layerA)!;
+    const timeMs = 500;
+    const before = partVisual(project, layer.id, rig.armId, timeMs);
+    layer.shotMotion = { tracks: [{
+      target: { kind: 'layer', layerId: layer.id },
+      property: 'transform.offsetX',
+      keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs, value: 60, interpolationToNext: 'linear' },
+      ],
+    }] };
+    const evaluate = (candidate: Project) => evaluateShotAtTime(shot(candidate), timeMs, candidate).layers
+      .find(({ id }) => id === layer.id)!;
+    expect(evaluate(project).x).toBe(layer.x + 60);
+    expect(partVisual(project, layer.id, rig.armId, timeMs)).toEqual(before);
+    const changed = new CharacterMotionService().apply(project, {
+      shotId: IDS.shot, layerId: layer.id, partId: rig.armId, timeMs, autoKey: true,
+    }, { 'transform.offsetY': 30 });
+    expect(evaluate(changed).x).toBe(layer.x + 60);
+    expect(partVisual(changed, layer.id, rig.armId, timeMs)).not.toEqual(before);
+  });
+
   it('maps a trimmed source window and holds the last source pose after it ends', () => {
     const rig = sourceRig();
     let project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });

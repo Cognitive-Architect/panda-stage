@@ -1025,9 +1025,11 @@ export function evaluateShotAtTime(
           ? options.graphicFrameTimeMs
           : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const animationValues = clip
-        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
-        : undefined;
+      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs) : undefined;
+      const animationValues = clip?.graphicBasis ? shotMotionValues
+        : clip?.adaptiveBasis || clip?.nodeBases
+          ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
+          : undefined;
       const faceTransform =
         clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
@@ -1057,7 +1059,7 @@ export function evaluateShotAtTime(
                 rotationDeg: preTrack.rotationDeg,
               },
               preTrack.flipX,
-              animationValues ?? [],
+              shotMotionValues ?? [],
             )
           : {
               x: preTrack.motion.displayPosition.x,
