@@ -12,7 +12,6 @@ import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Lock, MoreHorizontal, Trash2 } from 'lucide-react';
 import {
   frameTimeMs,
-  lastValidFrameTime,
   TIMELINE_FPS,
   type AnimationInterpolation,
   type Layer,

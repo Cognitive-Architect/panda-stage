@@ -8,6 +8,7 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  STALE_CHARACTER_ACTION_EDIT_MESSAGE,
   calibrateCharacterActionInstancePivot,
   characterActionSourceExtentMs,
   characterMotionValues,
@@ -428,6 +429,20 @@ describe('character action source-time editing (#1492)', () => {
     expect(characterMotionValues(edited, {
       shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2083, autoKey: true,
     })['transform.rotationDeg']).toBe(45);
+  });
+
+  it('keeps an explicit Shot edit separate from the private source and rejects a stale explicit source', () => {
+    const rig = sourceRig();
+    const project = copyForA(rig, placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 })).project;
+    const input = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2500, autoKey: true };
+    const source = resolveCharacterActionInstanceEditForInput(project, input)!;
+    const service = new CharacterMotionService();
+    const changed = service.apply(project, { ...input, actionEdit: null }, { 'transform.rotationDeg': 45 });
+    expect(characterMotionValues(changed, { ...input, actionEdit: null })['transform.rotationDeg']).toBe(45);
+    expect(layeredAction(changed, rig.characterId, COPY_ID)).toEqual(layeredAction(project, rig.characterId, COPY_ID));
+    expect(() => service.apply(changed, {
+      ...input, actionEdit: { ...source, eventId: EVENT_B },
+    }, { 'transform.rotationDeg': 90 })).toThrow(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
   });
 
   it('applies a looped edit to every cycle of the same private copy', () => {

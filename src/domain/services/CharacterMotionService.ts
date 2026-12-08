@@ -62,9 +62,9 @@ export interface CharacterMotionInput {
   shotId: string; layerId: string; partId: string; timeMs: number; autoKey: boolean;
   /**
    * Optional explicit instance-copy edit context. When omitted the service
-   * resolves the active instance-scoped action copy from the project itself.
+   * resolves the active instance-scoped action copy. Null selects Shot motion.
    */
-  actionEdit?: CharacterActionInstanceEdit;
+  actionEdit?: CharacterActionInstanceEdit | null;
 }
 export interface CharacterMotionKeyTargetInput {
   shotId: string; layerId: string; partId: string;
@@ -73,7 +73,7 @@ export interface CharacterMotionKeyTargetInput {
    * depend on the Shot projection passing the ordinary Shot frame grid; the
    * explicit edit carries the exact action/source frame the marker selected.
    */
-  actionEdit?: CharacterActionInstanceEdit;
+  actionEdit?: CharacterActionInstanceEdit | null;
 }
 export interface CharacterMotionBatchRetimeMove {
   fromTimeMs: number;
@@ -125,6 +125,16 @@ function context(project: Project, input: CharacterMotionInput) {
 
 export function characterMotionValues(project: Project, input: CharacterMotionInput): CharacterMotionValues {
   const { layer, character } = context(project, input);
+  const actionEdit = input.autoKey ? instanceActionEditFor(project, input, input.timeMs) : undefined;
+  return motionValuesForPart(layer, character, input, actionEdit);
+}
+
+function motionValuesForPart(
+  layer: ReturnType<typeof context>['layer'],
+  character: ReturnType<typeof context>['character'],
+  input: CharacterMotionInput,
+  actionEdit: ReturnType<typeof instanceActionEditFor>,
+): CharacterMotionValues {
   if (!input.autoKey) {
     const part = character.parts.find(p => p.partId === input.partId);
     if (!part) throw new Error('角色默认姿势中已没有此部件。');
@@ -143,7 +153,6 @@ export function characterMotionValues(project: Project, input: CharacterMotionIn
   // Instance-scoped copies are the only edit target inside an action segment:
   // their tracks are appended after base values by the shared evaluator.
   // Protected face/mouth Parts are excluded exactly like layered-action playback.
-  const actionEdit = resolveCharacterActionInstanceEditForInput(project, input);
   if (!actionEdit || characterFaceAndMouthPartIds(character).has(input.partId)) {
     return values;
   }
@@ -222,17 +231,22 @@ function requireEditableClipContext(project: Project, input: CharacterMotionKeyT
  * #1506 F7: prefer the explicit source-key identity, otherwise resolve the
  * active instance copy from the Shot time exactly as before.
  */
+export const STALE_CHARACTER_ACTION_EDIT_MESSAGE = '动作段编辑目标已失效，请重新选择后再操作。';
+
 function instanceActionEditFor(
   project: Project,
   input: CharacterMotionKeyTargetInput,
   timeMs: number,
 ): ReturnType<typeof resolveCharacterActionInstanceEditForInput> {
-  return resolveCharacterActionInstanceEditForInput(project, {
+  if (input.actionEdit === null) return undefined;
+  const resolved = resolveCharacterActionInstanceEditForInput(project, {
     shotId: input.shotId,
     layerId: input.layerId,
     timeMs,
-    ...(input.actionEdit ? { actionEdit: input.actionEdit } : {}),
+    actionEdit: input.actionEdit,
   });
+  if (input.actionEdit !== undefined && !resolved) throw new Error(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
+  return resolved;
 }
 
 /** Thin Property Track facade, adapted from #979 set-key semantics. */
@@ -246,7 +260,7 @@ export class CharacterMotionService {
     if (!actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
       throw new Error('请选择镜头内的有效帧。');
     }
-    const current = characterMotionValues(project, input);
+    const current = motionValuesForPart(layer, character, input, actionEdit);
     const properties = (Object.keys(changes) as AnimationProperty[]).filter(property => changes[property] !== current[property]);
     if (!properties.length) return project;
     if (!input.autoKey) {
