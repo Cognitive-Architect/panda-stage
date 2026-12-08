@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import JSZip from 'jszip';
 import { FLAParser } from '../../src/renderer/fla-import/parser-core/fla-parser';
+import { decodeFlaEdgeCoordinate } from '../../src/shared/fla-edge-decoder';
 import { decodeEdgesWithStyleChanges } from '../../src/renderer/fla-import/parser-core/edge-decoder';
 import { vi } from 'vitest';
 
@@ -115,9 +116,13 @@ describe('XFL signed fixed-point coordinate decoding', () => {
     expect(commands[0]).toEqual({ type: 'M', x: expected, y: 0 });
   });
 
-  it.each(fixedPointCases)('decodes morph coordinate %s', async (coordinate, expected) => {
-    const document = await parseMorphDocument(coordinate);
-    expect(document.timelines[0]?.layers[0]?.frames[0]?.morphShape?.segments[0]?.startPointA.x).toBe(expected);
+  it.each(fixedPointCases)('decodes shared fixed-point coordinate %s', (coordinate, expected) => {
+    expect(decodeFlaEdgeCoordinate(coordinate)).toBe(expected);
+  });
+
+  it('detects MorphShape presence on shape-tween frames without decoding unused segments', async () => {
+    const document = await parseMorphDocument('0');
+    expect(document.timelines[0]?.layers[0]?.frames[0]?.morphShape).toBeDefined();
   });
 });
 

@@ -31,34 +31,28 @@ async function archive() {
 
 type MediaLoaders = {
   loadBitmapImage: () => Promise<void>;
-  loadSoundAudio: () => Promise<void>;
-  loadVideoFLV: () => Promise<void>;
 };
 
 function spyOnMediaLoading() {
   const methods = FLAParser.prototype as unknown as MediaLoaders;
   return {
     bitmap: vi.spyOn(methods, 'loadBitmapImage').mockResolvedValue(),
-    sound: vi.spyOn(methods, 'loadSoundAudio').mockResolvedValue(),
-    video: vi.spyOn(methods, 'loadVideoFLV').mockResolvedValue(),
   };
 }
 
 afterEach(() => vi.restoreAllMocks());
 
 describe('FLA structure-first parsing and adaptation', () => {
-  it('preserves media metadata and structure while skipping all three media loaders', async () => {
+  it('preserves media metadata and structure while skipping bitmap loading in structureOnly mode', async () => {
     const media = spyOnMediaLoading();
     const file = new File([await archive()], 'media.fla');
     const structure = await new FLAParser().parse(file, undefined, undefined, { structureOnly: true });
     expect(media.bitmap).not.toHaveBeenCalled();
-    expect(media.sound).not.toHaveBeenCalled();
-    expect(media.video).not.toHaveBeenCalled();
     expect(structure.bitmaps.get('left/icon.png')).toMatchObject({
       href: 'left/icon.png', width: 8, height: 10,
     });
     expect(structure.sounds.get('audio/track')).toMatchObject({
-      href: 'library/track.wav', format: '44kHz 16bit Stereo', sampleRate: 44000, channels: 2,
+      href: 'library/track.wav', format: '44kHz 16bit Stereo',
     });
     expect(structure.videos.get('video/clip')).toMatchObject({
       href: 'clip.dat', width: 128, height: 96, fps: 12,
@@ -68,19 +62,16 @@ describe('FLA structure-first parsing and adaptation', () => {
 
     const full = await new FLAParser().parse(file);
     expect(media.bitmap).toHaveBeenCalledTimes(2);
-    expect(media.sound).toHaveBeenCalledOnce();
-    expect(media.video).toHaveBeenCalledOnce();
     expect(full).toEqual(structure);
   });
 
-  it('keeps sound loads out of the visual raster compatibility fallback', async () => {
-    const loaders = spyOnMediaLoading();
+  it('keeps sound metadata in the visual raster compatibility fallback', async () => {
+    spyOnMediaLoading();
     const bytes = new Uint8Array(await archive());
     const ir = await adaptFlaDocument({
       basename: 'media.fla', byteLength: bytes.length, sha256: 'a'.repeat(64),
       bytes, containsActionScript: false,
     }, () => undefined, () => false, 'raster-compatibility');
-    expect(loaders.sound).not.toHaveBeenCalled();
     expect(ir.sounds).toHaveLength(1);
   });
 
