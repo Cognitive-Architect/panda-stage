@@ -389,7 +389,7 @@ async function verifyDay23() {
   const ordinary = exampleProject.shots[0].layers[1];
   const project = migrateProject({
     ...exampleProject,
-    schemaVersion: 5,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     assets: exampleProject.assets.map((asset) =>
       asset.kind === 'image' ? { ...asset, sha256 } : asset,
     ),
@@ -454,8 +454,8 @@ async function verifyDay23() {
       projectRoot: request.projectRoot,
       projectFilePath: `${request.projectRoot}\\project.json`,
       project: savedProject ?? project,
-      migrated: !savedProject,
-      sourceVersion: savedProject?.schemaVersion ?? 5,
+      migrated: false,
+      sourceVersion: savedProject?.schemaVersion ?? PROJECT_SCHEMA_VERSION,
     },
   }));
   ipcMain.handle(IPC_CHANNELS.PROJECT_SAVE, (_event, request) => {

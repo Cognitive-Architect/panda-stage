@@ -1,37 +1,11 @@
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../constants';
-import { AudioClipSchema, AudioClipV7Schema } from './audio';
+import { AudioClipSchema } from './audio';
 import { IdSchema, NameSchema } from './common';
-import { DialogueSchema, DialogueV18Schema } from './dialogue';
-import { LayerSchema, LayerV46Schema, LayerV43Schema, LayerV20Schema, type Layer } from './layer';
-import { TimelineEventSchema, TimelineEventV22Schema } from './timeline-event';
-import { ShotCameraSchema, ShotCameraV45Schema } from './shotCamera';
-
-const ShotIdentityShape = {
-  id: IdSchema,
-  name: NameSchema,
-  durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
-  defaultSubtitleStyleId: IdSchema,
-};
-
-const ShotBaseShape = {
-  ...ShotIdentityShape,
-  dialogues: z.array(DialogueV18Schema),
-  audioClips: z.array(AudioClipV7Schema),
-  timelineEvents: z.array(TimelineEventV22Schema).default([]),
-};
-
-/** Frozen v20 Shot reader. */
-export const ShotV20Schema = z
-  .object({
-    ...ShotBaseShape,
-    dialogues: z.array(DialogueSchema),
-    audioClips: z.array(AudioClipSchema),
-    layers: z.array(LayerV20Schema),
-    /** The only layer rendered with the background cover contract. */
-    backgroundLayerId: IdSchema.nullable(),
-  })
-  .strict();
+import { DialogueSchema } from './dialogue';
+import { LayerSchema, type Layer } from './layer';
+import { TimelineEventSchema } from './timeline-event';
+import { ShotCameraSchema } from './shotCamera';
 
 function validateShotClipKeyTimes(
   shot: { durationMs: number; layers: readonly { animationClip?: { tracks: readonly { keys: readonly { timeMs: number }[] }[] } }[] },
@@ -51,13 +25,6 @@ function validateShotClipKeyTimes(
     });
   });
 }
-
-const ShotV43Shape = {
-  ...ShotV20Schema.shape,
-  timelineEvents: z.array(TimelineEventSchema).default([]),
-  layers: z.array(LayerV43Schema),
-  camera: ShotCameraV45Schema.optional(),
-};
 
 function validateShotRootKeyTimes(shot: { camera?: Pick<z.infer<typeof ShotCameraSchema>, 'keys'>; durationMs: number; layers: readonly Pick<Layer, 'layerMotionTracks'>[] }, context: z.RefinementCtx) {
   shot.layers.forEach((layer, layerIndex) => layer.layerMotionTracks?.forEach((track, trackIndex) =>
@@ -136,18 +103,24 @@ function validateShotParentKeys(
   }));
 }
 
-export const ShotV46Schema = z.strictObject({
-  ...ShotV43Shape,
-  camera: ShotCameraSchema.optional(),
-  layers: z.array(LayerV46Schema),
-}).superRefine(validateShotClipKeyTimes)
+export const ShotSchema = z
+  .strictObject({
+    id: IdSchema,
+    name: NameSchema,
+    durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
+    defaultSubtitleStyleId: IdSchema,
+    dialogues: z.array(DialogueSchema),
+    audioClips: z.array(AudioClipSchema),
+    timelineEvents: z.array(TimelineEventSchema).default([]),
+    layers: z.array(LayerSchema),
+    /** The only layer rendered with the background cover contract. */
+    backgroundLayerId: IdSchema.nullable(),
+    camera: ShotCameraSchema.optional(),
+  })
+  .superRefine(validateShotClipKeyTimes)
   .superRefine(validateShotRootKeyTimes)
   .superRefine(validateShotDepthKeys)
   .superRefine(validateShotCameraOverrides)
   .superRefine(validateShotParentKeys);
-
-export const ShotSchema = ShotV46Schema.safeExtend({
-  layers: z.array(LayerSchema),
-});
 
 export type Shot = z.infer<typeof ShotSchema>;

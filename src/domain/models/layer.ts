@@ -13,7 +13,7 @@ import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
 
-const AssetLayerSourceV22Schema = z
+export const AssetLayerSourceSchema = z
   .object({
     kind: z.literal('asset'),
     assetId: IdSchema,
@@ -29,7 +29,7 @@ export const CharacterLayerSourceSchema = z
   .strict();
 
 /** Adaptive Parts layers may reference a Character without an Expression. */
-export const CharacterLayerSourceV15Schema = z
+const CharacterLayerSourceWithOptionalExpressionSchema = z
   .object({
     kind: z.literal('character'),
     characterId: IdSchema,
@@ -37,20 +37,7 @@ export const CharacterLayerSourceV15Schema = z
   })
   .strict();
 
-/** Source variants accepted by persisted schemas through v14. */
-export const LayerSourceV14Schema = z.discriminatedUnion('kind', [
-  AssetLayerSourceV22Schema,
-  CharacterLayerSourceSchema,
-]);
-
-export const AnimationLayerSourceV15Schema = z
-  .object({
-    kind: z.literal('animation'),
-    animationId: IdSchema,
-  })
-  .strict();
-
-const AnimationLayerSourceV22Schema = z
+export const AnimationLayerSourceSchema = z
   .object({
     kind: z.literal('animation'),
     animationId: IdSchema,
@@ -60,67 +47,49 @@ const AnimationLayerSourceV22Schema = z
         sourceAddress: z.string().trim().min(1).max(1_000),
         adapterIdentity: z.string().trim().min(1).max(500),
         drawOrder: z.number().int().nonnegative().max(100_000),
+        instanceColor: FlaInstanceColorSchema.optional(),
       })
       .strict()
       .optional(),
   })
   .strict();
 
-/** Strict animation-era v15 source contract from the PR branch. */
-export const LayerSourceV15AnimationSchema = z.discriminatedUnion('kind', [
-  AssetLayerSourceV22Schema,
-  CharacterLayerSourceSchema,
-  AnimationLayerSourceV15Schema,
+export const VideoLayerSourceSchema = z
+  .object({
+    kind: z.literal('video'),
+    assetId: IdSchema,
+    playbackMode: z.enum(['play-once', 'loop', 'single-frame']).optional(),
+    trimStartMs: FiniteNumberSchema.nonnegative().optional(),
+    trimEndMs: FiniteNumberSchema.positive().optional(),
+    heldFrameIndex: FiniteNumberSchema.int().nonnegative().optional(),
+    sourceFps: FiniteNumberSchema.positive().max(1_000).optional(),
+    audioAssetId: IdSchema.optional(),
+  })
+  .strict();
+
+export const LayerSourceSchema = z.discriminatedUnion('kind', [
+  AssetLayerSourceSchema,
+  CharacterLayerSourceWithOptionalExpressionSchema,
+  AnimationLayerSourceSchema,
+  VideoLayerSourceSchema,
+  z.object({ kind: z.literal('control') }).strict(),
 ]);
 
-/** Layer source variants persisted in v22. */
-const LayerSourceV22Schema = z.discriminatedUnion('kind', [
-  AssetLayerSourceV22Schema,
-  CharacterLayerSourceV15Schema,
-  AnimationLayerSourceV22Schema,
-]);
-
-const AnimationPlaybackV22Schema = z
+export const AnimationPlaybackSchema = z
   .object({
     mode: z.enum(['once', 'loop', 'single-frame']),
     endBehavior: z.enum(['hold', 'hide']),
   })
   .strict();
 
-const LayerV3Shape = {
-  id: IdSchema,
-  name: NameSchema,
-  source: LayerSourceV14Schema,
-  /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
-  anchor: z.literal(LAYER_ANCHOR),
-  x: FiniteNumberSchema,
-  y: FiniteNumberSchema,
-  scaleX: FiniteNumberSchema.positive().default(1),
-  scaleY: FiniteNumberSchema.positive().default(1),
-  rotationDeg: FiniteNumberSchema.default(0),
-  opacity: FiniteNumberSchema.min(0).max(1).default(1),
-  visible: z.boolean().default(true),
-  zIndex: z.number().int().nonnegative(),
-};
-
-const LayerV15AnimationShape = {
-  ...LayerV3Shape,
-  source: LayerSourceV15AnimationSchema,
-  locked: z.boolean(),
-  flipX: z.boolean(),
-  /** Shot-local timeline start; only present on animation instances. */
-  startTimeMs: FiniteNumberSchema.nonnegative().optional(),
-};
-
 function validateAnimationLayerFields(
   layer: {
     source: LayerSource;
     startTimeMs?: number;
     animationFirstFrame?: number;
-    animationPlayback?: z.infer<typeof AnimationPlaybackV22Schema>;
+    animationPlayback?: z.infer<typeof AnimationPlaybackSchema>;
   },
   context: z.RefinementCtx,
-  requiresPlayback: boolean,
 ): void {
   if (layer.source.kind === 'animation') {
     if (layer.startTimeMs === undefined) {
@@ -130,7 +99,7 @@ function validateAnimationLayerFields(
         message: 'Animation layers require a persisted start time.',
       });
     }
-    if (requiresPlayback && layer.animationPlayback === undefined) {
+    if (layer.animationPlayback === undefined) {
       context.addIssue({
         code: 'custom',
         path: ['animationPlayback'],
@@ -189,53 +158,6 @@ function validateAnimationLayerFields(
   }
 }
 
-export const AssetLayerSourceSchema = AssetLayerSourceV22Schema;
-export const AnimationLayerSourceSchema = AnimationLayerSourceV22Schema.extend({
-  flaOccurrence: AnimationLayerSourceV22Schema.shape.flaOccurrence.unwrap().extend({
-    instanceColor: FlaInstanceColorSchema.optional(),
-  }).optional(),
-});
-export const VideoLayerSourceSchema = z
-  .object({
-    kind: z.literal('video'),
-    assetId: IdSchema,
-    playbackMode: z.enum(['play-once', 'loop', 'single-frame']).optional(),
-    trimStartMs: FiniteNumberSchema.nonnegative().optional(),
-    trimEndMs: FiniteNumberSchema.positive().optional(),
-    heldFrameIndex: FiniteNumberSchema.int().nonnegative().optional(),
-    sourceFps: FiniteNumberSchema.positive().max(1_000).optional(),
-    audioAssetId: IdSchema.optional(),
-  })
-  .strict();
-const LayerSourceV43Schema = z.discriminatedUnion('kind', [
-  AssetLayerSourceSchema,
-  CharacterLayerSourceV15Schema,
-  AnimationLayerSourceSchema,
-  VideoLayerSourceSchema,
-]);
-export const LayerSourceSchema = z.discriminatedUnion('kind', [
-  ...LayerSourceV43Schema.options,
-  z.object({ kind: z.literal('control') }).strict(),
-]);
-export const AnimationPlaybackSchema = AnimationPlaybackV22Schema;
-
-/** Frozen v20 Layer reader, before Animation Core. */
-export const LayerV20Schema = z
-  .object({
-    ...LayerV15AnimationShape,
-    source: LayerSourceV22Schema,
-    /** Authored first frame offset for Graphic or raster animation instances. */
-    animationFirstFrame: FiniteNumberSchema.int().nonnegative().optional(),
-    animationPlayback: AnimationPlaybackSchema.optional(),
-    /** Sparse transforms authored on this Layer instance, never on its Definition. */
-    flaGraphicInstanceTransformOverrides:
-      FlaGraphicInstanceTransformOverridesSchema.optional(),
-  })
-  .strict()
-  .superRefine((layer, context) => {
-    validateAnimationLayerFields(layer, context, true);
-  });
-
 function validateClipOwnership(
   layer: {
     id: string;
@@ -275,46 +197,10 @@ function validateClipOwnership(
   }
 }
 
-const LayerV42Shape = {
-    ...LayerV15AnimationShape,
-    source: LayerSourceV43Schema,
-    /** Authored first frame offset for Graphic or raster animation instances. */
-    animationFirstFrame: FiniteNumberSchema.int().nonnegative().optional(),
-    animationPlayback: AnimationPlaybackSchema.optional(),
-    /** Sparse transforms authored on this Layer instance, never on its Definition. */
-    flaGraphicInstanceTransformOverrides:
-      FlaGraphicInstanceTransformOverridesSchema.optional(),
-    flaGraphicInstanceShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
-    flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
-    animationSourceRange: AnimationSourceRangeSchema.optional(),
-    animationClip: AnimationClipSchema.optional(),
-};
-
-function validateModernLayer(layer: Omit<z.output<z.ZodObject<typeof LayerV42Shape>>, 'source'> & { source: LayerSource }, context: z.RefinementCtx) {
-    validateAnimationLayerFields(layer, context, true);
-    validateClipOwnership(layer, context);
-    if (layer.animationSourceRange && layer.source.kind !== 'animation') {
-      context.addIssue({
-        code: 'custom',
-        path: ['animationSourceRange'],
-        message: 'Animation source ranges require an animation layer.',
-      });
-    }
-  }
-
 export const LayerSpaceMatrixSchema = z.object({
   a: FiniteNumberSchema, b: FiniteNumberSchema, c: FiniteNumberSchema,
   d: FiniteNumberSchema, tx: FiniteNumberSchema, ty: FiniteNumberSchema,
 }).strict();
-
-const LayerV43Shape = {
-  ...LayerV42Shape,
-  parentLayerId: IdSchema.optional(),
-  /** Maps authored local animation into the current parent's space (or world when detached). */
-  parentSpaceOffset: LayerSpaceMatrixSchema.optional(),
-  /** Local root motion for layers without a Graphic Layer Clip. */
-  layerMotionTracks: z.array(LayerAnimationTrackSchema).optional(),
-};
 
 function validateLayerRootTracks(
   layer: {
@@ -336,39 +222,16 @@ function validateLayerRootTracks(
   });
 }
 
-export const LayerV43Schema = z.strictObject(LayerV43Shape).superRefine(validateModernLayer).superRefine(validateLayerRootTracks);
-
 const LayerAttachmentPathSchema = z.array(z.string().min(1)).min(1).max(128);
 
-/** Frozen v44 attachment target reader (Graphic attachments stored only `nodePath`). */
-export const LayerAttachmentTargetV44Schema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('character-part'), partId: z.string().min(1) }),
-  z.strictObject({ kind: z.literal('graphic-node'), nodePath: LayerAttachmentPathSchema }),
-]);
-
-const LayerParentAttachmentV44Schema = z.strictObject({
-  target: LayerAttachmentTargetV44Schema,
-  ownerLocalFallback: LayerSpaceMatrixSchema,
-});
-
 export const LayerDepthSchema = FiniteNumberSchema.min(LAYER_DEPTH_MIN).max(LAYER_DEPTH_MAX);
-
-const LayerV44Shape = {
-  ...LayerV43Shape,
-  source: LayerSourceSchema,
-  /** Absent values inherit the parent's effective depth and camera space. */
-  depth: LayerDepthSchema.optional(),
-  depthKeys: z.array(AnimationKeySchema.extend({ value: LayerDepthSchema })).nonempty().max(4096).optional(),
-  cameraSpace: z.enum(['world', 'screen']).optional(),
-  parentAttachment: LayerParentAttachmentV44Schema.optional(),
-};
 
 const GraphicNodeAttachmentTargetSchema = z
   .strictObject({
     kind: z.literal('graphic-node'),
     /** Stable cross-frame identity chain (nested symbol occurrences + target identity). */
     identityPath: LayerAttachmentPathSchema.optional(),
-    /** Legacy v44 nodePath retained only when migration cannot prove a stable identity. */
+    /** Legacy nodePath retained when a Graphic target cannot prove a stable identity. */
     nodePath: LayerAttachmentPathSchema.optional(),
   })
   .refine(
@@ -389,11 +252,6 @@ export const LayerParentAttachmentSchema = z.strictObject({
 export type LayerSpaceMatrix = z.infer<typeof LayerSpaceMatrixSchema>;
 export type LayerAttachmentTarget = z.infer<typeof LayerAttachmentTargetSchema>;
 export type LayerParentAttachment = z.infer<typeof LayerParentAttachmentSchema>;
-
-const LayerV45Shape = {
-  ...LayerV44Shape,
-  parentAttachment: LayerParentAttachmentSchema.optional(),
-};
 
 export const LayerParentKeyDepthModeSchema = z.enum(['inherit', 'preserve']);
 
@@ -417,20 +275,6 @@ export const LayerAnimationTimeLinkSchema = z.strictObject({
 export type LayerParentKeyDepthMode = z.infer<typeof LayerParentKeyDepthModeSchema>;
 export type LayerParentKey = z.infer<typeof LayerParentKeySchema>;
 export type LayerAnimationTimeLink = z.infer<typeof LayerAnimationTimeLinkSchema>;
-
-export const LayerV46Schema = z.strictObject({
-  ...LayerV45Shape,
-  parentKeys: z.array(LayerParentKeySchema).optional(),
-  animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
-}).superRefine(validateModernLayer).superRefine(validateLayerRootTracks).superRefine((layer, context) => {
-  if (layer.animationTimeLink && layer.source.kind !== 'animation') {
-    context.addIssue({
-      code: 'custom',
-      path: ['animationTimeLink'],
-      message: 'Animation time links require an animation layer.',
-    });
-  }
-});
 
 export const CHARACTER_END_EFFECTOR_LOCK_SPACES = ['character', 'stage'] as const;
 export type CharacterEndEffectorLockSpace = (typeof CHARACTER_END_EFFECTOR_LOCK_SPACES)[number];
@@ -485,32 +329,90 @@ export const CharacterEndEffectorLocksSchema = z
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;
 
-export const LayerSchema = LayerV46Schema.safeExtend({
-  visualEffects: LayerVisualEffectsSchema.optional(),
-  /**
-   * Author-level coverage mask targets (#1454). Present (possibly empty) means
-   * this Layer is a mask layer: it clips the listed layers and is never drawn as
-   * ordinary output content. Additive optional field; no schema version bump.
-   */
-  maskTargets: LayerCoverageMaskTargetsSchema.optional(),
-  /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
-  endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
-  /**
-   * Optional bitmap pin-warp mesh (#1460, R-D / R06 prototype). Additive
-   * per-Layer authoring data in layer-local image pixels; schema v47 stays
-   * unchanged and no migration is required. A Layer without this field renders
-   * exactly as before.
-   */
-  pinWarp: PinWarpSchema.optional(),
-}).superRefine((layer, context) => {
-  if (layer.maskTargets?.includes(layer.id)) {
-    context.addIssue({
-      code: 'custom',
-      path: ['maskTargets'],
-      message: '图层不能遮罩自身。',
-    });
-  }
-});
+export const LayerSchema = z
+  .strictObject({
+    id: IdSchema,
+    name: NameSchema,
+    source: LayerSourceSchema,
+    /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
+    anchor: z.literal(LAYER_ANCHOR),
+    x: FiniteNumberSchema,
+    y: FiniteNumberSchema,
+    scaleX: FiniteNumberSchema.positive().default(1),
+    scaleY: FiniteNumberSchema.positive().default(1),
+    rotationDeg: FiniteNumberSchema.default(0),
+    opacity: FiniteNumberSchema.min(0).max(1).default(1),
+    visible: z.boolean().default(true),
+    zIndex: z.number().int().nonnegative(),
+    locked: z.boolean(),
+    flipX: z.boolean(),
+    /** Shot-local timeline start; only present on animation instances. */
+    startTimeMs: FiniteNumberSchema.nonnegative().optional(),
+    /** Authored first frame offset for Graphic or raster animation instances. */
+    animationFirstFrame: FiniteNumberSchema.int().nonnegative().optional(),
+    animationPlayback: AnimationPlaybackSchema.optional(),
+    /** Sparse transforms authored on this Layer instance, never on its Definition. */
+    flaGraphicInstanceTransformOverrides:
+      FlaGraphicInstanceTransformOverridesSchema.optional(),
+    flaGraphicInstanceShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
+    flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
+    animationSourceRange: AnimationSourceRangeSchema.optional(),
+    animationClip: AnimationClipSchema.optional(),
+    parentLayerId: IdSchema.optional(),
+    /** Maps authored local animation into the current parent's space (or world when detached). */
+    parentSpaceOffset: LayerSpaceMatrixSchema.optional(),
+    /** Local root motion for layers without a Graphic Layer Clip. */
+    layerMotionTracks: z.array(LayerAnimationTrackSchema).optional(),
+    /** Absent values inherit the parent's effective depth and camera space. */
+    depth: LayerDepthSchema.optional(),
+    depthKeys: z.array(AnimationKeySchema.extend({ value: LayerDepthSchema })).nonempty().max(4096).optional(),
+    cameraSpace: z.enum(['world', 'screen']).optional(),
+    parentAttachment: LayerParentAttachmentSchema.optional(),
+    parentKeys: z.array(LayerParentKeySchema).optional(),
+    animationTimeLink: LayerAnimationTimeLinkSchema.optional(),
+    visualEffects: LayerVisualEffectsSchema.optional(),
+    /**
+     * Author-level coverage mask targets (#1454). Present (possibly empty) means
+     * this Layer is a mask layer: it clips the listed layers and is never drawn as
+     * ordinary output content. Additive optional field; no schema version bump.
+     */
+    maskTargets: LayerCoverageMaskTargetsSchema.optional(),
+    /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
+    endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
+    /**
+     * Optional bitmap pin-warp mesh (#1460, R-D / R06 prototype). Additive
+     * per-Layer authoring data in layer-local image pixels; schema stays
+     * unchanged and no migration is required. A Layer without this field renders
+     * exactly as before.
+     */
+    pinWarp: PinWarpSchema.optional(),
+  })
+  .superRefine((layer, context) => {
+    validateAnimationLayerFields(layer, context);
+    validateClipOwnership(layer, context);
+    if (layer.animationSourceRange && layer.source.kind !== 'animation') {
+      context.addIssue({
+        code: 'custom',
+        path: ['animationSourceRange'],
+        message: 'Animation source ranges require an animation layer.',
+      });
+    }
+    if (layer.animationTimeLink && layer.source.kind !== 'animation') {
+      context.addIssue({
+        code: 'custom',
+        path: ['animationTimeLink'],
+        message: 'Animation time links require an animation layer.',
+      });
+    }
+    if (layer.maskTargets?.includes(layer.id)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['maskTargets'],
+        message: '图层不能遮罩自身。',
+      });
+    }
+  })
+  .superRefine(validateLayerRootTracks);
 
 export type LayerSource = z.infer<typeof LayerSourceSchema>;
 export type AnimationPlayback = z.infer<typeof AnimationPlaybackSchema>;

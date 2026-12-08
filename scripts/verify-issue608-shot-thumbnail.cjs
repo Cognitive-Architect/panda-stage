@@ -1,3 +1,4 @@
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { app, ipcMain } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { deflateSync } = require('node:zlib');
@@ -144,6 +145,8 @@ function imageAsset(id, name, width, height) {
     width,
     height,
     sha256: hashFor(id),
+    usage: 'uncategorized',
+    keywords: [],
   };
 }
 
@@ -237,7 +240,7 @@ function createFixture() {
   };
   return migrateProject({
     ...base,
-    schemaVersion: 7,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     id: IDS.project,
     name: 'Issue 608 Shot thumbnail rendered-pixel proof',
     assets: [

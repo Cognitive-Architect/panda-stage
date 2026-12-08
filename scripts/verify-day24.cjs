@@ -8,6 +8,7 @@ const {
   IPC_CHANNELS,
 } = require('../dist-electron/shared/ipc/channels.js');
 const exampleProject = require('../demo-project/project-v1.example.json');
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 
 const repositoryRoot = path.join(__dirname, '..');
@@ -446,7 +447,7 @@ async function verifyDay24() {
   const sha256 = 'd'.repeat(64);
   const firstProject = migrateProject({
     ...exampleProject,
-    schemaVersion: 5,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     assets: exampleProject.assets.map((asset) =>
       asset.kind === 'image' ? { ...asset, sha256 } : asset,
     ),
@@ -506,8 +507,8 @@ async function verifyDay24() {
       projectFilePath: `${request.projectRoot}\\project.json`,
       project:
         request.projectRoot === secondRoot ? secondProject : firstProject,
-      migrated: true,
-      sourceVersion: 5,
+      migrated: false,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     },
   }));
   ipcMain.handle(IPC_CHANNELS.PROJECT_SAVE, (_event, request) => {
@@ -519,7 +520,7 @@ async function verifyDay24() {
         projectFilePath: `${request.projectRoot}\\project.json`,
         project: request.project,
         migrated: false,
-        sourceVersion: 6,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       },
     };
   });

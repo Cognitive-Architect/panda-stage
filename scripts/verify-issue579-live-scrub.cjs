@@ -12,6 +12,9 @@ const { createMainWindow } = require(
 const { IPC_CHANNELS } = require(
   '../dist-electron/shared/ipc/channels.js',
 );
+const { PROJECT_SCHEMA_VERSION } = require(
+  '../dist-electron/domain/constants.js',
+);
 const { detectSchemaVersion, migrateProject } = require(
   '../dist-electron/domain/migrations/index.js',
 );
@@ -90,7 +93,7 @@ function documentFor(root, candidate) {
 function createFixture() {
   const migrated = migrateProject({
     ...exampleProject,
-    schemaVersion: 5,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     id: 'c5790000-0000-4000-8000-000000000001',
     name: 'Issue 579 Base Edit View',
     assets: exampleProject.assets.map((asset) =>

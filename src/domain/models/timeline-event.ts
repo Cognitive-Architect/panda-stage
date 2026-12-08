@@ -120,26 +120,6 @@ export const MouthCueEventSchema = z
     }
   });
 
-export const TimelineEventV22Schema = z
-  .discriminatedUnion('type', [
-    MoveEventV22Schema,
-    ScaleEventV22Schema,
-    OpacityEventV22Schema,
-    ShakeEventV22Schema,
-    ExpressionEventV22Schema,
-    FlipEventV22Schema,
-    VisibilityEventV22Schema,
-  ])
-  .superRefine((event, context) => {
-    if (event.endMs < event.startMs) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Timeline event endMs must be greater than or equal to startMs.',
-        path: ['endMs'],
-      });
-    }
-  });
-
 export const MoveEventSchema = MoveEventV22Schema;
 export const ScaleEventSchema = ScaleEventV22Schema;
 export const OpacityEventSchema = OpacityEventV22Schema.extend({

@@ -143,14 +143,3 @@ export type CharacterDialogue = Dialogue & {
 export type NarratorDialogue = Dialogue & {
   speakerType: typeof DIALOGUE_SPEAKER_NARRATOR;
 };
-
-/** Exact v6-v18 character-only shape; no speakerType was persisted. */
-export const DialogueV18Schema = z
-  .object({
-    ...dialogueBaseShape,
-    characterId: IdSchema,
-    voiceProfileId: IdSchema,
-    audioClipId: IdSchema.optional(),
-  })
-  .strict()
-  .superRefine(refineDialogueDuration);

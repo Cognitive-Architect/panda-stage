@@ -435,7 +435,7 @@ async function verifyDay22() {
   const sha256 = 'b'.repeat(64);
   const project = migrateProject({
     ...exampleProject,
-    schemaVersion: 5,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     assets: [
       ...exampleProject.assets.map((asset) =>
         asset.kind === 'image' ? { ...asset, sha256 } : asset,
@@ -449,6 +449,8 @@ async function verifyDay22() {
         width: 200,
         height: 100,
         sha256,
+        usage: 'uncategorized',
+        keywords: [],
       },
     ],
     characters: exampleProject.characters.map((character) => ({
@@ -504,8 +506,8 @@ async function verifyDay22() {
         projectRoot: request.projectRoot,
         projectFilePath: `${request.projectRoot}\\project.json`,
         project: projectToOpen,
-        migrated: true,
-        sourceVersion: 5,
+        migrated: false,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       };
     })(),
   }));
@@ -519,7 +521,7 @@ async function verifyDay22() {
         projectFilePath: `${request.projectRoot}\\project.json`,
         project: request.project,
         migrated: false,
-        sourceVersion: 6,
+        sourceVersion: PROJECT_SCHEMA_VERSION,
       },
     };
   });
