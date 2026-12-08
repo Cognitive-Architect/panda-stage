@@ -40,6 +40,7 @@ import {
   type AssetCopyCleanupKind,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
+import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex } from './fla-commit-primitives';
 import type { FlaGraphicDefinitionFrameBatch } from './FlaPartPreviewService';
 import {
   FlaPartPreviewService,
@@ -631,9 +632,7 @@ export class FlaGraphicInstanceCommitService {
       const bitmapAssetMap = new Map<string, string>();
       const isolatedAssetMap = new Map<string, string>();
       const newBitmapAssets: ImageAsset[] = [];
-      const occupiedNames = new Set(
-        current.project.assets.map((asset) => path.basename(asset.relativePath).toLowerCase()),
-      );
+      const occupiedNames = collectFlaAssetFileNameIndex(current.project);
       const sourceStem = path.basename(batch.source.basename).replace(/\.(?:fla|xfl)$/iu, '') || 'fla-graphic';
 
       const resources = existingLayer && !upgradeStructure ? [] : [
@@ -896,13 +895,22 @@ export class FlaGraphicInstanceCommitService {
       projectSaved = true;
       committedProject = savedDocument.project;
       for (const asset of assets) {
-        const savedAsset = savedDocument.project.assets.find((candidate) => candidate.id === asset.id);
-        if (!savedAsset || savedAsset.kind !== 'image' || savedAsset.sha256 !== asset.sha256 ||
-            !(await this.fileSystem.fileExists(path.resolve(transaction.projectRoot, savedAsset.relativePath)))) {
+        const assetSha256 = asset.sha256;
+        if (!assetSha256) {
           throw new Error('The saved Project does not reference every FLA Graphic frame asset.');
         }
-        const hash = await this.hashService.hashFile(path.resolve(transaction.projectRoot, savedAsset.relativePath));
-        if (hash.hex !== asset.sha256) throw new Error('An FLA Graphic frame failed post-save hash verification.');
+        const check = await checkSavedFlaImageAsset(
+          transaction.projectRoot,
+          savedDocument.project,
+          { assetId: asset.id, sha256: assetSha256 },
+          { fileSystem: this.fileSystem, hashService: this.hashService },
+        );
+        if (check === 'missing') {
+          throw new Error('The saved Project does not reference every FLA Graphic frame asset.');
+        }
+        if (check === 'hash-mismatch') {
+          throw new Error('An FLA Graphic frame failed post-save hash verification.');
+        }
       }
       return this.success(
         request,

@@ -64,7 +64,6 @@ import {
   ImageAssetSchema,
   ProjectSchema,
   type AnimationDefinition,
-  type ImageAsset,
   type Project,
 } from '../../domain';
 import {
@@ -77,6 +76,7 @@ import {
   type AssetCopyCleanupKind,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
+import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex, findFirstFlaImageAssetBySha256 } from './fla-commit-primitives';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
 import type {
@@ -378,9 +378,7 @@ export class FlaFrameSequenceCommitService {
       if (!frame) {
         return this.failure('ASSET_COMMIT_FAILED', transaction.projectRoot, `Frame ${i} is missing from the confirmed sequence.`);
       }
-      const existing = nextProject.assets.find(
-        (asset) => asset.kind === 'image' && asset.sha256 === frame.sha256,
-      ) as ImageAsset | undefined;
+      const existing = findFirstFlaImageAssetBySha256(nextProject, frame.sha256);
       const sourceStem = stripFlaExtension(request.source.basename);
 
       if (existing) {
@@ -409,9 +407,7 @@ export class FlaFrameSequenceCommitService {
       const preferredFileName = sanitizeAssetFileName(baseName, '.png');
       let targetFileName: string;
       try {
-        const occupiedNames = new Set(
-          nextProject.assets.map((asset) => path.basename(asset.relativePath).toLowerCase()),
-        );
+        const occupiedNames = collectFlaAssetFileNameIndex(nextProject);
         targetFileName = await allocateAssetTargetName(
           this.fileSystem,
           transaction.projectRoot,
@@ -568,20 +564,16 @@ export class FlaFrameSequenceCommitService {
       for (const item of items) {
         if (checkedAssetIds.has(item.assetId)) continue;
         checkedAssetIds.add(item.assetId);
-        const savedAsset = savedDocument.project.assets.find((a) => a.id === item.assetId);
-        if (
-          !savedAsset ||
-          savedAsset.kind !== 'image' ||
-          savedAsset.relativePath !== item.asset.relativePath ||
-          savedAsset.sha256 !== item.sha256 ||
-          !(await this.fileSystem.fileExists(path.resolve(transaction.projectRoot, savedAsset.relativePath)))
-        ) {
+        const check = await checkSavedFlaImageAsset(
+          transaction.projectRoot,
+          savedDocument.project,
+          { assetId: item.assetId, sha256: item.sha256, relativePath: item.asset.relativePath },
+          { fileSystem: this.fileSystem, hashService: this.hashService },
+        );
+        if (check === 'missing') {
           throw new Error(`Saved Project does not reference frame ${item.frameIndex}.`);
         }
-        const fileHash = await this.hashService.hashFile(
-          path.resolve(transaction.projectRoot, savedAsset.relativePath),
-        );
-        if (fileHash.hex !== item.sha256) {
+        if (check === 'hash-mismatch') {
           throw new Error(`Finalized frame ${item.frameIndex} failed post-save hash verification.`);
         }
       }

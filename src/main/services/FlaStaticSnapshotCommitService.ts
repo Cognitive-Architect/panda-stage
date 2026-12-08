@@ -50,6 +50,7 @@ import {
   type AssetCopyCleanupKind,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
+import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex, findFirstFlaImageAssetBySha256 } from './fla-commit-primitives';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
 import type {
@@ -260,12 +261,8 @@ export class FlaStaticSnapshotCommitService {
     }
 
     const sha256 = this.hashService.hashBytes(Buffer.from(bytes)).hex;
-    const occupiedNames = new Set(
-      current.project.assets.map((asset) => path.basename(asset.relativePath).toLowerCase()),
-    );
-    const existing = current.project.assets.find(
-      (asset) => asset.kind === 'image' && asset.sha256 === sha256,
-    ) as ImageAsset | undefined;
+    const occupiedNames = collectFlaAssetFileNameIndex(current.project);
+    const existing = findFirstFlaImageAssetBySha256(current.project, sha256);
     const isFirst = !existing;
 
     // The Windows FFmpeg thumbnail path cannot reopen non-ASCII input names;
@@ -371,20 +368,16 @@ export class FlaStaticSnapshotCommitService {
         this.assertCurrentRevision(transaction.projectRoot, current.project, current.revision);
       });
       projectSaved = true;
-      const savedAsset = savedDocument.project.assets.find((a) => a.id === asset.id);
-      if (
-        !savedAsset ||
-        savedAsset.kind !== 'image' ||
-        savedAsset.relativePath !== asset.relativePath ||
-        savedAsset.sha256 !== sha256 ||
-        !(await this.fileSystem.fileExists(path.resolve(transaction.projectRoot, savedAsset.relativePath)))
-      ) {
+      const check = await checkSavedFlaImageAsset(
+        transaction.projectRoot,
+        savedDocument.project,
+        { assetId: asset.id, sha256, relativePath: asset.relativePath },
+        { fileSystem: this.fileSystem, hashService: this.hashService },
+      );
+      if (check === 'missing') {
         throw new Error('Saved Project does not reference the snapshot asset file.');
       }
-      const fileHash = await this.hashService.hashFile(
-        path.resolve(transaction.projectRoot, savedAsset.relativePath),
-      );
-      if (fileHash.hex !== sha256) {
+      if (check === 'hash-mismatch') {
         throw new Error('The finalized snapshot file failed post-save verification.');
       }
       this.previewStore.releasePreview(request.confirmedPreviewRequestId);

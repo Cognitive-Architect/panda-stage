@@ -30,6 +30,7 @@ import {
 } from './AssetImportFileSystemService';
 import { FlaAssetCommitJournalService, type FlaAssetCommitJournal } from './FlaAssetCommitJournalService';
 import { HashService } from './HashService';
+import { checkSavedFlaImageAsset, collectFlaAssetFileNameIndex } from './fla-commit-primitives';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
 import { resolveProjectAssetPath } from './project-asset-path';
 import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
@@ -425,11 +426,7 @@ export class FlaAssetCommitService {
 
     const candidatesByHash = indexImageAssetsByHash(baseProject.assets);
     const reusableByHash = new Map<string, ImageAsset>();
-    const occupiedNames = new Set(
-      baseProject.assets.map((asset) =>
-        path.basename(asset.relativePath).toLowerCase(),
-      ),
-    );
+    const occupiedNames = collectFlaAssetFileNameIndex(baseProject);
     const items: PlannedItem[] = [];
     let selectedByteLength = 0;
 
@@ -572,24 +569,20 @@ export class FlaAssetCommitService {
     newItems: readonly PlannedItem[],
   ): Promise<void> {
     for (const item of newItems) {
-      const savedAsset = project.assets.find(
-        (asset) => asset.id === item.asset.id,
+      const check = await checkSavedFlaImageAsset(
+        projectRoot,
+        project,
+        {
+          assetId: item.asset.id,
+          sha256: item.sha256,
+          relativePath: item.asset.relativePath,
+        },
+        { fileSystem: this.fileSystem, hashService: this.hashService },
       );
-      if (
-        !savedAsset ||
-        savedAsset.kind !== 'image' ||
-        savedAsset.relativePath !== item.asset.relativePath ||
-        savedAsset.sha256 !== item.sha256 ||
-        !(await this.fileSystem.fileExists(
-          path.resolve(projectRoot, savedAsset.relativePath),
-        ))
-      ) {
+      if (check === 'missing') {
         throw new Error('Saved Project does not reference every FLA Asset file.');
       }
-      const fileHash = await this.hashService.hashFile(
-        path.resolve(projectRoot, savedAsset.relativePath),
-      );
-      if (fileHash.hex !== item.sha256) {
+      if (check === 'hash-mismatch') {
         throw new Error('A finalized FLA Asset file failed post-save verification.');
       }
     }
