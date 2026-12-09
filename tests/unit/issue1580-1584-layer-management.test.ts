@@ -11,8 +11,10 @@ import {
   type Layer,
   type Project,
 } from '../../src/domain';
-import { analyzeLayerDeleteImpact } from '../../src/renderer/features/properties/layerDeleteSafety';
-import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
+import { analyzeLayerDeleteImpact, sameLayerDeleteImpact } from '../../src/renderer/features/properties/layerDeleteSafety';
+import { BatchLayerControls } from '../../src/renderer/features/properties/BatchLayerControls';
+import { LayerOrderControls, shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
+import { RightInspector } from '../../src/renderer/shell/RightInspector';
 import {
   encodeLayerDragPayload,
   getContentLayersDescending,
@@ -493,5 +495,290 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     expect(updatedLayers.find((l) => l.id === propB.id)!.parentLayerId).toBe(newControllerId);
     // Locked layer was NOT modified
     expect(updatedLayers.find((l) => l.id === lockedD.id)!.parentLayerId).toBeUndefined();
+  });
+
+  it('#1634 R01+R03: RightInspector and LayerOrderControls enforce dependency confirmation, re-check changed impact, and preserve remaining multi-selection', () => {
+    const { project, shotId, charA, propB, ctrlC } = createLayerFixture();
+    const service = new LayerService();
+    const withParent = service.setParent(project, shotId, propB.id, ctrlC.id, 0);
+    editorProjectStore.open('D:/p3-1634-r01-r03.pandastage', withParent);
+    shotStore.select(shotId);
+    selectionStore.setSelectedLayerIds([charA.id, propB.id, ctrlC.id], ctrlC.id);
+
+    // 1) LayerOrderControls delete of primary ctrlC (has child propB) -> opens confirm, preserves {charA, propB} after confirm
+    act(() => {
+      root.render(createElement(() => LayerOrderControls({ compact: false })));
+    });
+    const revBefore = editorProjectStore.getSnapshot()!.revision;
+    act(() => {
+      container.querySelector<HTMLButtonElement>('.layer-delete-button')!.click();
+    });
+    const confirmBar = container.querySelector('[data-testid="layer-order-delete-confirm"]');
+    expect(confirmBar).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revBefore);
+
+    // Mutate relationship while confirm is open (add charA -> ctrlC) -> confirming must re-prompt instead of deleting!
+    act(() => {
+      layerStore.setParent(charA.id, ctrlC.id, 0);
+    });
+    const revAfterRelationChange = editorProjectStore.getSnapshot()!.revision;
+    act(() => {
+      confirmBar!.querySelector<HTMLButtonElement>('[data-ui-variant="danger"]')!.click();
+    });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revAfterRelationChange);
+    expect(
+      container.querySelector('[data-testid="layer-order-delete-confirm"]')?.textContent,
+    ).toContain('2 个子图层');
+
+    // Second confirm against latest real impact succeeds, removes ONLY ctrlC, and preserves {charA, propB} selection!
+    act(() => {
+      container
+        .querySelector<HTMLButtonElement>(
+          '[data-testid="layer-order-delete-confirm"] [data-ui-variant="danger"]',
+        )!
+        .click();
+    });
+    const remainingIds = editorProjectStore.getSnapshot()!.project.shots[0]!.layers.map((l) => l.id);
+    expect(remainingIds).not.toContain(ctrlC.id);
+    expect(remainingIds).toContain(charA.id);
+    expect(remainingIds).toContain(propB.id);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id, propB.id]);
+    expect(selectionStore.getSelectedLayerId()).toBe(propB.id);
+
+    // 2) RightInspector embedded object menu uses the exact same dependency confirmation and does not clear multi-selection
+    act(() => {
+      layerStore.setParent(charA.id, propB.id, 0);
+    });
+    expect(
+      sameLayerDeleteImpact(
+        analyzeLayerDeleteImpact(editorProjectStore.getSnapshot()!.project.shots[0]!, propB.id)!,
+        analyzeLayerDeleteImpact(editorProjectStore.getSnapshot()!.project.shots[0]!, propB.id)!,
+      ),
+    ).toBe(true);
+    act(() => {
+      root.render(createElement(() => RightInspector({ embedded: true, layerListDocked: true })));
+    });
+    const trigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="right-inspector-object-menu-trigger"]',
+    );
+    expect(trigger).not.toBeNull();
+    act(() => {
+      trigger!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      trigger!.click();
+    });
+    const deleteMenuItem = Array.from(document.body.querySelectorAll('[role="menuitem"]')).find(
+      (el) => el.textContent?.includes('删除图层'),
+    ) as HTMLElement | undefined;
+    expect(deleteMenuItem).toBeDefined();
+    const revBeforeInspectorDelete = editorProjectStore.getSnapshot()!.revision;
+    act(() => {
+      deleteMenuItem!.click();
+    });
+    // Must show confirmation instead of deleting directly!
+    expect(container.querySelector('[data-testid="right-inspector-delete-confirm"]')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeInspectorDelete);
+
+    act(() => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="right-inspector-delete-confirm-apply"]')!
+        .click();
+    });
+    expect(
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some((l) => l.id === propB.id),
+    ).toBe(false);
+    // Remaining multi-selected layer charA stays selected!
+    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id]);
+    expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+  });
+
+  it('#1634 R02: collapsing BatchLayerControls preserves formal selection, primary, and range anchor', () => {
+    const { project, shotId, charA, propB, ctrlC } = createLayerFixture();
+    editorProjectStore.open('D:/p3-1634-r02-collapse.pandastage', project);
+    shotStore.select(shotId);
+    selectionStore.select(charA.id);
+    selectionStore.selectLayerRange(ctrlC.id, [ctrlC.id, propB.id, charA.id]);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([ctrlC.id, propB.id, charA.id]);
+    expect(selectionStore.getSelectionAnchorLayerId()).toBe(charA.id);
+
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const contentLayers = snapshot.project.shots[0]!.layers.filter(
+      (l) => l.id !== snapshot.project.shots[0]!.backgroundLayerId,
+    );
+
+    act(() => {
+      root.render(
+        createElement(BatchLayerControls, {
+          snapshot,
+          shotId,
+          layers: contentLayers,
+        }),
+      );
+    });
+
+    const details = container.querySelector<HTMLDetailsElement>(
+      '[data-testid="batch-layer-controls"]',
+    )!;
+    act(() => {
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    act(() => {
+      details.open = false;
+      details.dispatchEvent(new Event('toggle'));
+    });
+
+    // Formal selection, primary, and range anchor remain intact after collapsing details!
+    expect(selectionStore.getSelectedLayerIds()).toEqual([ctrlC.id, propB.id, charA.id]);
+    expect(selectionStore.getSelectedLayerId()).toBe(ctrlC.id);
+    expect(selectionStore.getSelectionAnchorLayerId()).toBe(charA.id);
+  });
+
+  it('#1634 R04: preserves active rename draft on A while operating on B, and never resurrects stale draft after delete + Undo', () => {
+    const { project, shotId, charA, propB, ctrlC } = createLayerFixture();
+    const service = new LayerService();
+    const withParent = service.setParent(project, shotId, propB.id, ctrlC.id, 0);
+    editorProjectStore.open('D:/p3-1634-r04-draft.pandastage', withParent);
+    shotStore.select(shotId);
+    selectionStore.select(charA.id);
+
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+
+    // Start inline rename on charA and type a draft
+    const charNameBtn = container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${charA.id}"] .workbench-layer-name`,
+    )!;
+    act(() => {
+      charNameBtn.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    const renameInput = container.querySelector<HTMLInputElement>(
+      '[data-testid="layer-inline-rename-input"]',
+    )!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(renameInput, '未提交草稿名');
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Trigger dependency-delete confirmation on ctrlC (different layer B) via Delete key after selecting ctrlC
+    act(() => {
+      selectionStore.select(ctrlC.id);
+    });
+    const panel = container.querySelector<HTMLElement>('[data-testid="shot-layer-list-panel"]')!;
+    act(() => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+    });
+    expect(container.querySelector(`[data-testid="layer-delete-confirm-${ctrlC.id}"]`)).not.toBeNull();
+    // charA's rename draft is STILL open and preserves user's text!
+    expect(
+      container.querySelector<HTMLInputElement>('[data-testid="layer-inline-rename-input"]')?.value,
+    ).toBe('未提交草稿名');
+
+    // Cancel ctrlC's delete confirmation -> charA's rename draft is still intact!
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-delete-confirm-cancel"]')!.click();
+    });
+    expect(
+      container.querySelector<HTMLInputElement>('[data-testid="layer-inline-rename-input"]')?.value,
+    ).toBe('未提交草稿名');
+
+    // Now delete charA itself -> draft is cleared; Undo restoring charA must NOT resurrect old draft!
+    act(() => {
+      layerStore.deleteLayer(charA.id, 0);
+    });
+    expect(container.querySelector('[data-testid="layer-inline-rename-input"]')).toBeNull();
+    act(() => {
+      editorProjectStore.undo();
+    });
+    expect(
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some((l) => l.id === charA.id),
+    ).toBe(true);
+    expect(container.querySelector('[data-testid="layer-inline-rename-input"]')).toBeNull();
+  });
+
+  it('#1634 R05: uses time-domain validLayerParentTargets for dynamic handoff and preserves attachment with 0 History on unchanged base parent confirm', () => {
+    const { project, shotId, charA, propB, ctrlC } = createLayerFixture();
+    const service = new LayerService();
+    // Set base parent propB -> charA with a synthetic attachment, and dynamically detach propB at 500ms
+    let nextProject = service.setParent(project, shotId, propB.id, charA.id, 0);
+    nextProject = service.setParentKey(nextProject, shotId, propB.id, 500, null);
+    const attachmentStub = {
+      target: { kind: 'character-part' as const, partId: 'hand-right' },
+      ownerLocalFallback: { a: 1, b: 0, c: 0, d: 1, tx: 10, ty: 5 },
+    };
+    nextProject = ProjectSchema.parse({
+      ...nextProject,
+      shots: nextProject.shots.map((s) =>
+        s.id !== shotId
+          ? s
+          : {
+              ...s,
+              layers: s.layers.map((l) =>
+                l.id === propB.id ? { ...l, parentAttachment: attachmentStub } : l,
+              ),
+            },
+      ),
+    });
+
+    editorProjectStore.open('D:/p3-1634-r05-parent.pandastage', nextProject);
+    shotStore.select(shotId);
+    timelineUiStore.seek(600, 3000);
+
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+
+    // 1) Open dynamic parent picker on charA at t=600ms: propB is detached at 500ms+,
+    // so propB IS a valid dynamic parent target for charA at 600ms (would be rejected by static batch targets!)
+    const charMore = container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${charA.id}"] [data-testid="layer-row-more-trigger"]`,
+    )!;
+    act(() => {
+      charMore.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      charMore.click();
+    });
+    const dynamicItem = document.body.querySelector<HTMLElement>(
+      '[data-testid="layer-menu-set-dynamic-parent"]',
+    )!;
+    expect(dynamicItem).not.toBeNull();
+    act(() => {
+      dynamicItem.click();
+    });
+    const select = container.querySelector<HTMLSelectElement>(
+      '[data-testid="layer-inline-parent-select"]',
+    )!;
+    const optionValues = Array.from(select.options).map((opt) => opt.value);
+    expect(optionValues).toContain(propB.id);
+    expect(optionValues).toContain(ctrlC.id);
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-inline-parent-cancel"]')!.click();
+    });
+
+    // 2) Open base parent picker on propB (already bound to charA with parentAttachment) and confirm unchanged -> 0 History & attachment preserved!
+    const propMore = container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${propB.id}"] [data-testid="layer-row-more-trigger"]`,
+    )!;
+    act(() => {
+      propMore.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+      propMore.click();
+    });
+    const baseItem = document.body.querySelector<HTMLElement>(
+      '[data-testid="layer-menu-set-base-parent"]',
+    )!;
+    act(() => {
+      baseItem.click();
+    });
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    const revBefore = editorProjectStore.getSnapshot()!.revision;
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-inline-parent-apply"]')!.click();
+    });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revBefore);
+    const livePropB = editorProjectStore
+      .getSnapshot()!
+      .project.shots[0]!.layers.find((l) => l.id === propB.id)!;
+    expect(livePropB.parentAttachment).toEqual(attachmentStub);
   });
 });

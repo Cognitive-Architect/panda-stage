@@ -22,7 +22,11 @@ import { DecorativeIcon } from '../../ui';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
-import { analyzeLayerDeleteImpact, type LayerDeleteImpact } from './layerDeleteSafety';
+import {
+  analyzeLayerDeleteImpact,
+  sameLayerDeleteImpact,
+  type LayerDeleteImpact,
+} from './layerDeleteSafety';
 
 export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
   return typeof Element !== 'undefined' && target instanceof Element &&
@@ -184,27 +188,74 @@ export function LayerOrderControls({
     ? orderedContent.findIndex((candidate) => candidate.id === layer.id)
     : -1;
 
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const target = shot?.layers.find((candidate) => candidate.id === pendingDelete.layerId);
+    if (
+      !shot ||
+      liveInstanceId !== pendingDelete.projectInstanceId ||
+      shot.id !== pendingDelete.shotId ||
+      selectedLayerId !== pendingDelete.layerId ||
+      !target ||
+      shot.backgroundLayerId === target.id ||
+      target.locked
+    ) {
+      setPendingDelete(null);
+    }
+  }, [pendingDelete, selectedLayerId, shot]);
+
   const activePendingDelete =
     pendingDelete &&
     shot &&
     layer &&
     pendingDelete.projectInstanceId === editorProjectStore.getProjectInstanceId() &&
     pendingDelete.shotId === shot.id &&
-    pendingDelete.layerId === layer.id
+    pendingDelete.layerId === layer.id &&
+    !isBackgroundLayer &&
+    !layer.locked
       ? pendingDelete
       : null;
 
-  const commitDeleteLayer = (): void => {
-    if (!layer || !shot) return;
-    if (isBackgroundLayer) {
+  const commitDeleteLayer = (confirmedImpact?: LayerDeleteImpact): void => {
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find((candidate) => candidate.id === shot?.id);
+    const liveLayer = liveShot?.layers.find((candidate) => candidate.id === layer?.id);
+    if (!liveShot || !liveLayer || shotStore.getCurrentShotId() !== liveShot.id) {
+      setPendingDelete(null);
+      return;
+    }
+    if (liveShot.backgroundLayerId === liveLayer.id) {
+      setPendingDelete(null);
       setStatus('正式背景不能在此进行排序或删除。');
       return;
     }
+    if (confirmedImpact) {
+      if (
+        !activePendingDelete ||
+        liveInstanceId !== activePendingDelete.projectInstanceId ||
+        liveShot.id !== activePendingDelete.shotId ||
+        liveLayer.id !== activePendingDelete.layerId
+      ) {
+        setPendingDelete(null);
+        return;
+      }
+      const liveImpact = analyzeLayerDeleteImpact(liveShot, liveLayer.id);
+      if (!liveImpact || !liveImpact.canDelete) {
+        setPendingDelete(null);
+        if (liveImpact?.blockedReason) setStatus(liveImpact.blockedReason);
+        return;
+      }
+      if (liveImpact.requiresConfirmation && !sameLayerDeleteImpact(confirmedImpact, liveImpact)) {
+        setPendingDelete({ ...activePendingDelete, impact: liveImpact });
+        return;
+      }
+    }
     try {
-      layerStore.deleteLayer(layer.id, timelineUiStore.getSnapshot().currentTimeMs);
-      selectionStore.clear();
+      layerStore.deleteLayer(liveLayer.id, timelineUiStore.getSnapshot().currentTimeMs);
       setPendingDelete(null);
-      setStatus(getLayerDeleteSuccessStatus(layer.name, presentation));
+      setStatus(getLayerDeleteSuccessStatus(liveLayer.name, presentation));
     } catch (error) {
       setStatus(
         error instanceof Error ? error.message : '图层删除失败。',
@@ -213,12 +264,16 @@ export function LayerOrderControls({
   };
 
   const deleteLayer = (): void => {
-    if (!layer || !shot) return;
-    if (isBackgroundLayer) {
+    const liveShot = editorProjectStore
+      .getSnapshot()
+      ?.project.shots.find((candidate) => candidate.id === shot?.id);
+    const liveLayer = liveShot?.layers.find((candidate) => candidate.id === layer?.id);
+    if (!liveLayer || !liveShot) return;
+    if (liveShot.backgroundLayerId === liveLayer.id) {
       setStatus('正式背景不能在此进行排序或删除。');
       return;
     }
-    const impact = analyzeLayerDeleteImpact(shot, layer.id);
+    const impact = analyzeLayerDeleteImpact(liveShot, liveLayer.id);
     if (!impact) return;
     if (!impact.canDelete) {
       setStatus(impact.blockedReason ?? '图层当前无法删除。');
@@ -227,8 +282,8 @@ export function LayerOrderControls({
     if (impact.requiresConfirmation) {
       setPendingDelete({
         projectInstanceId: editorProjectStore.getProjectInstanceId(),
-        shotId: shot.id,
-        layerId: layer.id,
+        shotId: liveShot.id,
+        layerId: liveLayer.id,
         impact,
       });
       return;
@@ -244,7 +299,7 @@ export function LayerOrderControls({
           type="button"
           data-ui-button
           data-ui-variant="danger"
-          onClick={commitDeleteLayer}
+          onClick={() => commitDeleteLayer(activePendingDelete.impact)}
         >
           确认删除
         </button>

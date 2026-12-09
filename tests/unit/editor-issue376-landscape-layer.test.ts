@@ -90,7 +90,7 @@ describe('Issue #376 Cloud Touch landscape Layer hierarchy', () => {
     expect(order).toContain('layerStore.reorder');
     expect(order).toContain('layerStore.setLocked');
     expect(order).toContain('layerStore.deleteLayer');
-    expect(order).toContain('selectionStore.clear');
+    expect(order).toContain('analyzeLayerDeleteImpact');
     expect(order).toContain('layer-order-protected-state');
     expect(order).toContain('data-testid="layer-order-status"');
     expect(order).toContain("if (presentation === 'landscape') setStatus('');");

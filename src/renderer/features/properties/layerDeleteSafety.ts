@@ -107,3 +107,130 @@ export function analyzeLayerDeleteImpact(
     summary,
   };
 }
+
+function sameLayerIds(left: readonly Layer[], right: readonly Layer[]): boolean {
+  if (left.length !== right.length) return false;
+  const leftIds = left.map((l) => l.id).sort();
+  const rightIds = right.map((l) => l.id).sort();
+  return leftIds.every((id, index) => id === rightIds[index]);
+}
+
+/**
+ * Compares two delete-impact snapshots to detect whether authored parent/mask
+ * relationships changed while a confirmation prompt was open.
+ */
+export function sameLayerDeleteImpact(
+  left: Pick<
+    LayerDeleteImpact,
+    | 'canDelete'
+    | 'requiresConfirmation'
+    | 'baseParentChildren'
+    | 'dynamicParentChildren'
+    | 'maskConsumers'
+    | 'maskedTargets'
+  >,
+  right: Pick<
+    LayerDeleteImpact,
+    | 'canDelete'
+    | 'requiresConfirmation'
+    | 'baseParentChildren'
+    | 'dynamicParentChildren'
+    | 'maskConsumers'
+    | 'maskedTargets'
+  >,
+): boolean {
+  return (
+    left.canDelete === right.canDelete &&
+    left.requiresConfirmation === right.requiresConfirmation &&
+    sameLayerIds(left.baseParentChildren, right.baseParentChildren) &&
+    sameLayerIds(left.dynamicParentChildren, right.dynamicParentChildren) &&
+    sameLayerIds(left.maskConsumers, right.maskConsumers) &&
+    sameLayerIds(left.maskedTargets, right.maskedTargets)
+  );
+}
+
+export interface BatchLayerDeleteImpact {
+  readonly editableLayers: readonly Layer[];
+  readonly canDelete: boolean;
+  readonly requiresConfirmation: boolean;
+  readonly baseParentChildren: readonly Layer[];
+  readonly dynamicParentChildren: readonly Layer[];
+  readonly maskConsumers: readonly Layer[];
+  readonly maskedTargets: readonly Layer[];
+  readonly summary: string;
+}
+
+/**
+ * Pure read-only impact analysis for retained batch delete entry points.
+ * Counts only surviving layers outside the delete set that reference any
+ * layer being deleted.
+ */
+export function analyzeBatchLayerDeleteImpact(
+  shot: Shot,
+  layerIds: readonly string[],
+): BatchLayerDeleteImpact {
+  const requestedSet = new Set(layerIds);
+  const editableLayers = shot.layers.filter(
+    (layer) =>
+      requestedSet.has(layer.id) &&
+      layer.id !== shot.backgroundLayerId &&
+      !layer.locked,
+  );
+  const deletingIds = new Set(editableLayers.map((layer) => layer.id));
+  const baseParentChildren: Layer[] = [];
+  const dynamicParentChildren: Layer[] = [];
+  const maskConsumers: Layer[] = [];
+  const maskedTargetsMap = new Map<string, Layer>();
+  const layerById = new Map(shot.layers.map((layer) => [layer.id, layer]));
+
+  for (const candidate of shot.layers) {
+    if (deletingIds.has(candidate.id)) {
+      for (const targetId of candidate.maskTargets ?? []) {
+        if (!deletingIds.has(targetId)) {
+          const target = layerById.get(targetId);
+          if (target) maskedTargetsMap.set(target.id, target);
+        }
+      }
+      continue;
+    }
+    if (candidate.parentLayerId && deletingIds.has(candidate.parentLayerId)) {
+      baseParentChildren.push(candidate);
+    }
+    if (candidate.parentKeys?.some((key) => key.parentLayerId && deletingIds.has(key.parentLayerId))) {
+      dynamicParentChildren.push(candidate);
+    }
+    if (candidate.maskTargets?.some((targetId) => deletingIds.has(targetId))) {
+      maskConsumers.push(candidate);
+    }
+  }
+
+  const maskedTargets = Array.from(maskedTargetsMap.values());
+  const reasons: string[] = [];
+  if (baseParentChildren.length > 0) {
+    reasons.push(`${baseParentChildren.length} 个子图层将解除基础父级（保留姿态，不会删除子图层）`);
+  }
+  if (dynamicParentChildren.length > 0) {
+    reasons.push(`${dynamicParentChildren.length} 个图层的动态交接段将冻结姿态`);
+  }
+  if (maskConsumers.length > 0) {
+    reasons.push(`${maskConsumers.length} 个遮罩图层将移除失效遮罩引用`);
+  }
+  if (maskedTargets.length > 0) {
+    reasons.push(`将解除对 ${maskedTargets.length} 个目标图层的遮罩效果`);
+  }
+
+  const names = editableLayers.map(({ name }) => name).join('、');
+  const impactNote =
+    reasons.length > 0 ? ` 关联影响：${reasons.join('；')}。不会删除素材文件，可撤销。` : '';
+
+  return {
+    editableLayers,
+    canDelete: editableLayers.length > 0,
+    requiresConfirmation: editableLayers.length > 0,
+    baseParentChildren,
+    dynamicParentChildren,
+    maskConsumers,
+    maskedTargets,
+    summary: `将从当前镜头移除 ${names}。${impactNote}`,
+  };
+}

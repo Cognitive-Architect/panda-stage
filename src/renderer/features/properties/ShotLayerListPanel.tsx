@@ -37,7 +37,9 @@ import {
   evaluateAnimationTrackAtTime,
   findLayerMotionGraphic,
   resolveLayerDepthSource,
-  validBatchLayerParentTargets,
+  resolveLayerParentBindingAtTime,
+  resolveTimelineFrameTime,
+  validLayerParentTargets,
   type Layer,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -54,7 +56,11 @@ import {
 } from '../../ui/keyboard';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { LayerBatchToolbar } from './LayerBatchToolbar';
-import { analyzeLayerDeleteImpact, type LayerDeleteImpact } from './layerDeleteSafety';
+import {
+  analyzeLayerDeleteImpact,
+  sameLayerDeleteImpact,
+  type LayerDeleteImpact,
+} from './layerDeleteSafety';
 import { buildLayerObjectCommands } from './layerObjectCommands';
 import { LayerObjectContextMenu, LayerObjectMenuTrigger } from './LayerObjectMenu';
 import {
@@ -240,6 +246,44 @@ export function ShotLayerListPanel({
     [currentTimeMs, selectedLayerId, selectedLayerIds, shot, visibleLayerIdSet],
   );
 
+  // Actually clear stale inline sessions whenever their target is deleted, locked,
+  // converted to background, or context changes — so Undo restoring the same ID
+  // never resurrects an old draft, confirmation, or parent picker.
+  useEffect(() => {
+    const isEditableLive = (layerId: string): boolean => {
+      if (!shot) return false;
+      const candidate = shot.layers.find((entry) => entry.id === layerId);
+      return Boolean(candidate && candidate.id !== shot.backgroundLayerId && !candidate.locked);
+    };
+    if (
+      renameDraft &&
+      (renameDraft.projectInstanceId !== projectInstanceId ||
+        !shot ||
+        renameDraft.shotId !== shot.id ||
+        !isEditableLive(renameDraft.layerId))
+    ) {
+      setRenameDraft(null);
+    }
+    if (
+      pendingDelete &&
+      (pendingDelete.projectInstanceId !== projectInstanceId ||
+        !shot ||
+        pendingDelete.shotId !== shot.id ||
+        !isEditableLive(pendingDelete.layerId))
+    ) {
+      setPendingDelete(null);
+    }
+    if (
+      parentPicker &&
+      (parentPicker.projectInstanceId !== projectInstanceId ||
+        !shot ||
+        parentPicker.shotId !== shot.id ||
+        !isEditableLive(parentPicker.layerId))
+    ) {
+      setParentPicker(null);
+    }
+  }, [parentPicker, pendingDelete, projectInstanceId, renameDraft, shot]);
+
   // Validate active inline sessions against live project/shot/layer state.
   const activeRename = useMemo(() => {
     if (!renameDraft || !shot) return null;
@@ -264,7 +308,7 @@ export function ShotLayerListPanel({
     }
     const liveImpact = analyzeLayerDeleteImpact(shot, pendingDelete.layerId);
     if (!liveImpact || !liveImpact.canDelete) return null;
-    return { ...pendingDelete, impact: liveImpact };
+    return pendingDelete;
   }, [pendingDelete, projectInstanceId, shot]);
 
   const activeParentPicker = useMemo(() => {
@@ -282,7 +326,15 @@ export function ShotLayerListPanel({
 
   const parentPickerTargets = useMemo(() => {
     if (!activeParentPicker || !shot) return [];
-    return validBatchLayerParentTargets(shot, [activeParentPicker.layerId]);
+    const target = shot.layers.find((candidate) => candidate.id === activeParentPicker.layerId);
+    if (!target) return [];
+    const parentKeys = target.parentKeys ?? [];
+    if (activeParentPicker.mode === 'base') {
+      return validLayerParentTargets(shot, target.id, 0, parentKeys[0]?.timeMs ?? Infinity);
+    }
+    const nextKeyTimeMs =
+      parentKeys.find((key) => key.timeMs > activeParentPicker.timeMs)?.timeMs ?? Infinity;
+    return validLayerParentTargets(shot, target.id, activeParentPicker.timeMs, nextKeyTimeMs);
   }, [activeParentPicker, shot]);
 
   // Measure actual rendered row positions so the parent-chain SVG stays aligned even
@@ -406,8 +458,8 @@ export function ShotLayerListPanel({
 
   const startInlineRename = (layer: Layer): boolean => {
     if (layer.id === shot.backgroundLayerId || layer.locked) return false;
-    setPendingDelete(null);
-    setParentPicker(null);
+    setPendingDelete((cur) => (cur?.layerId === layer.id ? null : cur));
+    setParentPicker((cur) => (cur?.layerId === layer.id ? null : cur));
     setRenameDraft({
       projectInstanceId,
       shotId: shot.id,
@@ -472,8 +524,9 @@ export function ShotLayerListPanel({
       return false;
     }
     if (impact.requiresConfirmation) {
-      setRenameDraft(null);
-      setParentPicker(null);
+      // Preserve an active rename draft on a different layer (R04).
+      setRenameDraft((cur) => (cur?.layerId === layerId ? null : cur));
+      setParentPicker((cur) => (cur?.layerId === layerId ? null : cur));
       setPendingDelete({
         projectInstanceId,
         shotId: shot.id,
@@ -493,9 +546,27 @@ export function ShotLayerListPanel({
 
   const confirmSafeDelete = (): void => {
     if (!activePendingDelete) return;
-    const { projectInstanceId: expectedInstance, shotId: expectedShot, layerId } = activePendingDelete;
+    const { projectInstanceId: expectedInstance, shotId: expectedShot, layerId, impact } =
+      activePendingDelete;
     if (!isContextLive(expectedInstance, expectedShot)) {
       setPendingDelete(null);
+      return;
+    }
+    const liveShot = editorProjectStore
+      .getSnapshot()
+      ?.project.shots.find((candidate) => candidate.id === expectedShot);
+    if (!liveShot) {
+      setPendingDelete(null);
+      return;
+    }
+    const liveImpact = analyzeLayerDeleteImpact(liveShot, layerId);
+    if (!liveImpact || !liveImpact.canDelete) {
+      setPendingDelete(null);
+      if (liveImpact?.blockedReason) setCommandError(liveImpact.blockedReason);
+      return;
+    }
+    if (liveImpact.requiresConfirmation && !sameLayerDeleteImpact(impact, liveImpact)) {
+      setPendingDelete({ ...activePendingDelete, impact: liveImpact });
       return;
     }
     const ok = execute(
@@ -510,16 +581,24 @@ export function ShotLayerListPanel({
 
   const openParentPicker = (layer: Layer, mode: 'base' | 'dynamic'): boolean => {
     if (layer.id === shot.backgroundLayerId || layer.locked) return false;
-    setRenameDraft(null);
-    setPendingDelete(null);
-    const timeMs = timelineUiStore.getSnapshot().currentTimeMs;
+    // Preserve an active rename draft on a different layer (R04).
+    setRenameDraft((cur) => (cur?.layerId === layer.id ? null : cur));
+    setPendingDelete((cur) => (cur?.layerId === layer.id ? null : cur));
+    const snappedTimeMs = resolveTimelineFrameTime(
+      timelineUiStore.getSnapshot().currentTimeMs,
+      shot.durationMs,
+    );
+    const initialTargetId =
+      mode === 'base'
+        ? (layer.parentLayerId ?? '')
+        : (resolveLayerParentBindingAtTime(layer, snappedTimeMs).parentLayerId ?? '');
     setParentPicker({
       projectInstanceId,
       shotId: shot.id,
       layerId: layer.id,
       mode,
-      timeMs,
-      targetId: mode === 'base' ? (layer.parentLayerId ?? '') : '',
+      timeMs: snappedTimeMs,
+      targetId: initialTargetId,
       error: '',
     });
     return true;
@@ -533,11 +612,41 @@ export function ShotLayerListPanel({
       setParentPicker(null);
       return;
     }
+    const liveShot = editorProjectStore
+      .getSnapshot()
+      ?.project.shots.find((candidate) => candidate.id === expectedShot);
+    const liveTarget = liveShot?.layers.find((candidate) => candidate.id === layerId);
+    if (!liveShot || !liveTarget || liveShot.backgroundLayerId === liveTarget.id || liveTarget.locked) {
+      setParentPicker(null);
+      return;
+    }
+    const nextParentId = targetId || null;
+    if (mode === 'base') {
+      // Unchanged base parent is a strict no-op: preserves existing parentAttachment,
+      // world pose, depth, and dynamic keys with zero History writes (R05).
+      if (nextParentId === (liveTarget.parentLayerId ?? null)) {
+        setParentPicker(null);
+        setCommandError('');
+        focusRowButton(layerId);
+        return;
+      }
+    } else {
+      // Unchanged effective parent at snapped timeMs is a strict no-op: avoids inserting
+      // redundant parentKeys or stripping an inherited parentAttachment (R05).
+      const activeParentId =
+        resolveLayerParentBindingAtTime(liveTarget, timeMs).parentLayerId ?? null;
+      if (activeParentId === nextParentId) {
+        setParentPicker(null);
+        setCommandError('');
+        focusRowButton(layerId);
+        return;
+      }
+    }
     try {
       if (mode === 'base') {
-        layerStore.setParent(layerId, targetId || null, timeMs);
+        layerStore.setParent(layerId, nextParentId, timeMs);
       } else {
-        layerStore.setParentKey(layerId, timeMs, targetId || null);
+        layerStore.setParentKey(layerId, timeMs, nextParentId);
       }
       setParentPicker(null);
       setCommandError('');
@@ -664,11 +773,6 @@ export function ShotLayerListPanel({
     if (isMenuOrModalKeyboardTarget(event.target) || hasVisibleModal()) return;
 
     if (event.key === 'Escape') {
-      if (activeRename) {
-        event.preventDefault();
-        cancelInlineRename();
-        return;
-      }
       if (activePendingDelete) {
         event.preventDefault();
         const targetId = activePendingDelete.layerId;
@@ -681,6 +785,11 @@ export function ShotLayerListPanel({
         const targetId = activeParentPicker.layerId;
         setParentPicker(null);
         focusRowButton(targetId);
+        return;
+      }
+      if (activeRename) {
+        event.preventDefault();
+        cancelInlineRename();
         return;
       }
       if (dragSessionRef.current) {

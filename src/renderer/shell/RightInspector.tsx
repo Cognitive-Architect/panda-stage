@@ -34,6 +34,11 @@ import {
 import { LayerBackgroundControl } from '../features/properties/LayerBackgroundControl';
 import { LayerOrderControls } from '../features/properties/LayerOrderControls';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
+import {
+  analyzeLayerDeleteImpact,
+  sameLayerDeleteImpact,
+  type LayerDeleteImpact,
+} from '../features/properties/layerDeleteSafety';
 import { layerStore } from '../stores/layerStore';
 import { LayerDepthControl } from '../features/properties/LayerDepthControl';
 import { LayerParentControl } from '../features/properties/LayerParentControl';
@@ -651,11 +656,51 @@ export function RightInspector({
   const [graphicPreviewOpen, setGraphicPreviewOpen] = useState(false);
   const [graphicStructureOpen, setGraphicStructureOpen] = useState(false);
   const [objectMenuError, setObjectMenuError] = useState<{ scope: string; message: string } | null>(null);
+  const [pendingObjectDelete, setPendingObjectDelete] = useState<{
+    projectInstanceId: number | null;
+    shotId: string;
+    layerId: string;
+    impact: LayerDeleteImpact;
+  } | null>(null);
   const openedObjectMenuScope = useRef<string | null>(null);
   const objectMenuScope = selection.layer && currentShot
     ? JSON.stringify([editorProjectStore.getProjectInstanceId(), snapshot?.revision, currentShot.id, selection.layer.id])
     : '';
-  const runObjectMenuAction = (action: (liveLayer: Layer) => void): void => {
+
+  useEffect(() => {
+    if (!pendingObjectDelete) return;
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const targetLayer = currentShot?.layers.find(
+      (candidate) => candidate.id === pendingObjectDelete.layerId,
+    );
+    if (
+      editingSuspended ||
+      !currentShot ||
+      liveInstanceId !== pendingObjectDelete.projectInstanceId ||
+      currentShot.id !== pendingObjectDelete.shotId ||
+      selection.layer?.id !== pendingObjectDelete.layerId ||
+      !targetLayer ||
+      currentShot.backgroundLayerId === targetLayer.id ||
+      targetLayer.locked
+    ) {
+      setPendingObjectDelete(null);
+    }
+  }, [currentShot, editingSuspended, pendingObjectDelete, selection.layer?.id, snapshot?.revision]);
+
+  const activePendingObjectDelete =
+    pendingObjectDelete &&
+    !editingSuspended &&
+    currentShot &&
+    selection.layer &&
+    pendingObjectDelete.projectInstanceId === editorProjectStore.getProjectInstanceId() &&
+    pendingObjectDelete.shotId === currentShot.id &&
+    pendingObjectDelete.layerId === selection.layer.id &&
+    currentShot.backgroundLayerId !== selection.layer.id &&
+    !selection.layer.locked
+      ? pendingObjectDelete
+      : null;
+
+  const runObjectMenuAction = (action: (liveLayer: Layer, liveShot: NonNullable<typeof currentShot>) => void): void => {
     const liveSnapshot = editorProjectStore.getSnapshot();
     const liveShot = liveSnapshot?.project.shots.find(candidate => candidate.id === currentShot?.id);
     const liveLayer = liveShot?.layers.find(candidate => candidate.id === selection.layer?.id);
@@ -670,12 +715,57 @@ export function RightInspector({
       selectionStore.getSelectedLayerId() !== liveLayer.id
     ) return;
     try {
-      action(liveLayer);
+      action(liveLayer, liveShot);
       setObjectMenuError(null);
     } catch (cause) {
       setObjectMenuError({
         scope: objectMenuScope,
         message: cause instanceof Error ? cause.message : '对象操作失败。',
+      });
+    }
+  };
+
+  const confirmPendingObjectDelete = (): void => {
+    if (!activePendingObjectDelete) return;
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find(
+      (candidate) => candidate.id === activePendingObjectDelete.shotId,
+    );
+    if (
+      editingSuspended ||
+      !liveSnapshot ||
+      !liveShot ||
+      liveInstanceId !== activePendingObjectDelete.projectInstanceId ||
+      shotStore.getCurrentShotId() !== activePendingObjectDelete.shotId
+    ) {
+      setPendingObjectDelete(null);
+      return;
+    }
+    const liveImpact = analyzeLayerDeleteImpact(liveShot, activePendingObjectDelete.layerId);
+    if (!liveImpact || !liveImpact.canDelete) {
+      setPendingObjectDelete(null);
+      if (liveImpact?.blockedReason) {
+        setObjectMenuError({ scope: objectMenuScope, message: liveImpact.blockedReason });
+      }
+      return;
+    }
+    if (liveImpact.requiresConfirmation && !sameLayerDeleteImpact(activePendingObjectDelete.impact, liveImpact)) {
+      setPendingObjectDelete({ ...activePendingObjectDelete, impact: liveImpact });
+      return;
+    }
+    try {
+      layerStore.deleteLayer(
+        activePendingObjectDelete.layerId,
+        timelineUiStore.getSnapshot().currentTimeMs,
+      );
+      setPendingObjectDelete(null);
+      setObjectMenuError(null);
+    } catch (cause) {
+      setPendingObjectDelete(null);
+      setObjectMenuError({
+        scope: objectMenuScope,
+        message: cause instanceof Error ? cause.message : '删除图层失败。',
       });
     }
   };
@@ -790,9 +880,22 @@ export function RightInspector({
                     <Menu.Item
                       data-danger="true"
                       disabled={editingSuspended || selection.layer.locked}
-                      onSelect={() => runObjectMenuAction(liveLayer => {
+                      onSelect={() => runObjectMenuAction((liveLayer, liveShot) => {
+                        const impact = analyzeLayerDeleteImpact(liveShot, liveLayer.id);
+                        if (!impact) return;
+                        if (!impact.canDelete) {
+                          throw new Error(impact.blockedReason ?? '图层当前无法删除。');
+                        }
+                        if (impact.requiresConfirmation) {
+                          setPendingObjectDelete({
+                            projectInstanceId: editorProjectStore.getProjectInstanceId(),
+                            shotId: liveShot.id,
+                            layerId: liveLayer.id,
+                            impact,
+                          });
+                          return;
+                        }
                         layerStore.deleteLayer(liveLayer.id, timelineUiStore.getSnapshot().currentTimeMs);
-                        selectionStore.clear();
                       })}
                     >
                       删除图层
@@ -821,6 +924,35 @@ export function RightInspector({
         >
           {selection.message}
         </span>
+      ) : null}
+      {activePendingObjectDelete ? (
+        <div
+          className="right-inspector-delete-confirm"
+          data-testid="right-inspector-delete-confirm"
+          role="alert"
+        >
+          <p>{activePendingObjectDelete.impact.summary}</p>
+          <div className="layer-order-actions">
+            <button
+              type="button"
+              data-testid="right-inspector-delete-confirm-apply"
+              data-ui-button
+              data-ui-variant="danger"
+              onClick={confirmPendingObjectDelete}
+            >
+              确认删除
+            </button>
+            <button
+              type="button"
+              data-testid="right-inspector-delete-confirm-cancel"
+              data-ui-button
+              data-ui-variant="secondary"
+              onClick={() => setPendingObjectDelete(null)}
+            >
+              取消
+            </button>
+          </div>
+        </div>
       ) : null}
       {objectMenuError?.scope === objectMenuScope ? (
         <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>

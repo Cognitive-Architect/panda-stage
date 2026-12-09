@@ -6,6 +6,11 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { BatchLayoutControls } from './BatchLayoutControls';
 import { BatchRenameFields } from './BatchRenameFields';
+import {
+  analyzeBatchLayerDeleteImpact,
+  sameLayerDeleteImpact,
+  type BatchLayerDeleteImpact,
+} from './layerDeleteSafety';
 
 const service = new LayerService();
 const motion = new LayerMotionService();
@@ -17,7 +22,12 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
 }): React.JSX.Element {
   const selectedIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getBatchLayerIds);
   const [error, setError] = useState('');
-  const [deleteSelection, setDeleteSelection] = useState<{ revision: number; ids: readonly string[] }>();
+  const [deleteSelection, setDeleteSelection] = useState<{
+    projectInstanceId: number | null;
+    revision: number;
+    ids: readonly string[];
+    impact: BatchLayerDeleteImpact;
+  }>();
   const selected = layers.filter((layer) => selectedIds.includes(layer.id));
   const editable = selected.filter((layer) => !layer.locked);
   const duplicable = editable.filter((layer) => layer.source.kind === 'animation' && layer.animationPlayback);
@@ -30,9 +40,21 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
     if ((basis.pivot.x === x && basis.pivot.y === y) || layerHasNonNeutralMotion(motion, basis.target)) return [];
     return [{ id: layer.id, x, y }];
   });
-  const pendingDelete = deleteSelection?.revision === snapshot.revision &&
-    editable.length > 0 && editable.length === deleteSelection.ids.length &&
-    editable.every(({ id }, index) => id === deleteSelection.ids[index]);
+  const currentShot = snapshot.project.shots.find((candidate) => candidate.id === shotId) ?? null;
+  const liveBatchDeleteImpact = currentShot
+    ? analyzeBatchLayerDeleteImpact(currentShot, editable.map(({ id }) => id))
+    : null;
+  const pendingDelete =
+    deleteSelection &&
+    liveBatchDeleteImpact &&
+    deleteSelection.projectInstanceId === editorProjectStore.getProjectInstanceId() &&
+    deleteSelection.revision === snapshot.revision &&
+    editable.length > 0 &&
+    editable.length === deleteSelection.ids.length &&
+    editable.every(({ id }, index) => id === deleteSelection.ids[index]) &&
+    sameLayerDeleteImpact(deleteSelection.impact, liveBatchDeleteImpact)
+      ? deleteSelection
+      : undefined;
 
   function apply(label: string, edit: (project: Project) => Project): void {
     if (editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shotId) {
@@ -54,7 +76,6 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
   }} onToggle={(event) => {
     if (event.currentTarget.open) return;
     layoutPreviewStore.clear();
-    selectionStore.clearBatchLayers();
     setDeleteSelection(undefined);
   }}>
     <summary>批量管理图层{selected.length ? `（${selected.length}）` : ''}</summary>
@@ -85,8 +106,14 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
           motion.recalibratePivot(next, { shotId, layerId: id }, { space: 'target-local', x, y }), project)
       )}>重置中心点（{recenterable.length}）</button>
       <button type="button" disabled={!editable.length} onClick={() => {
+        if (!liveBatchDeleteImpact) return;
         if (!pendingDelete) {
-          setDeleteSelection({ revision: snapshot.revision, ids: editable.map(({ id }) => id) });
+          setDeleteSelection({
+            projectInstanceId: editorProjectStore.getProjectInstanceId(),
+            revision: snapshot.revision,
+            ids: editable.map(({ id }) => id),
+            impact: liveBatchDeleteImpact,
+          });
           return;
         }
         apply('批量删除图层',
@@ -94,7 +121,7 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
       }}>{pendingDelete ? '确认删除图层' : '删除图层'}（{editable.length}）</button>
       {pendingDelete ? <button type="button" onClick={() => setDeleteSelection(undefined)}>取消删除</button> : null}
     </div>
-    {pendingDelete ? <p role="alert">将从当前镜头移除 {editable.map(({ name }) => name).join('、')}。</p> : null}
+    {pendingDelete ? <p role="alert">{pendingDelete.impact.summary}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
   </details>;
 }
