@@ -1,10 +1,9 @@
 import { z } from 'zod';
 import { IdSchema, NameSchema } from './common';
+import { AssetKeywordsSchema, ImageAssetUsageSchema } from './asset';
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicStructureV1Schema } from './flaGraphicStructure';
 import { ResourceImportProvenanceSchema } from './importProvenance';
-
-const ANIMATION_V22_MAX_FRAMES = 24;
 export const ANIMATION_MAX_FRAMES = 256;
 export const FLA_GRAPHIC_MAX_FRAMES = 256;
 
@@ -142,22 +141,6 @@ function validateAnimationDefinition(
       });
     }
 }
-
-export const AnimationDefinitionV22Schema = z
-  .object({
-    ...AnimationDefinitionShape,
-    frames: z.array(AnimationFrameV22Schema).min(1).max(ANIMATION_V22_MAX_FRAMES),
-  })
-  .strict()
-  .superRefine(validateAnimationDefinition);
-
-const FlaGraphicDefinitionBaseObject = z.object({
-  ...AnimationDefinitionShape,
-  kind: z.literal('fla-graphic'),
-  frames: z.array(AnimationFrameV22Schema).min(1).max(FLA_GRAPHIC_MAX_FRAMES),
-  /** Optional so older SVG-only Definitions keep loading unchanged. */
-  structure: FlaGraphicStructureV1Schema.optional(),
-});
 
 function validateFlaGraphicDefinition(
   definition: {
@@ -350,32 +333,19 @@ function validateLatestFlaGraphicDefinition(
   });
 }
 
-/** Frozen v22 FLA Graphic Definition reader before shared Shape vector edits. */
-const FlaGraphicDefinitionV22Schema = FlaGraphicDefinitionBaseObject
-  .strict()
-  .superRefine(validateFlaGraphicDefinition);
-
-export const ProjectAnimationDefinitionV22Schema = z.union([
-  AnimationDefinitionV22Schema,
-  FlaGraphicDefinitionV22Schema,
-]);
-
 export const AnimationFrameSchema = AnimationFrameV22Schema;
+/** Frame-sequence animation definition with optional persistent author usage & keywords. */
 export const AnimationDefinitionSchema = z
   .object({
     ...AnimationDefinitionShape,
     frames: z.array(AnimationFrameSchema).min(1).max(ANIMATION_MAX_FRAMES),
     importProvenance: ResourceImportProvenanceSchema.optional(),
+    usage: ImageAssetUsageSchema.optional(),
+    keywords: AssetKeywordsSchema.optional(),
   })
   .strict()
   .superRefine(validateAnimationDefinition);
-const FlaGraphicDefinitionV28Schema = FlaGraphicDefinitionBaseObject
-  .extend({
-    flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
-  })
-  .strict()
-  .superRefine(validateFlaGraphicDefinition);
-/** Latest readable FLA Graphic Definition: V28 shape plus optional native provenance. */
+/** Latest readable FLA Graphic Definition: native provenance plus optional persistent author usage & keywords. */
 export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
   .extend({
     flaGraphicSharedShapeOverrides: FlaGraphicShapeOverridesSchema.optional(),
@@ -384,6 +354,8 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
       sourceFrameIndex: z.number().int().nonnegative(),
       text: z.string().trim().min(1).max(120),
     }).strict()).max(FLA_GRAPHIC_MAX_FRAMES).optional(),
+    usage: ImageAssetUsageSchema.optional(),
+    keywords: AssetKeywordsSchema.optional(),
   })
   .strict()
   .superRefine((definition, context) => {
@@ -397,13 +369,6 @@ export const FlaGraphicDefinitionSchema = FlaGraphicDefinitionNativeBaseObject
       seen.add(label.sourceFrameIndex);
     }
   });
-export const ProjectAnimationDefinitionV28Schema = z.union([
-  AnimationDefinitionSchema, FlaGraphicDefinitionV28Schema,
-]);
-export const ProjectAnimationDefinitionLegacyCapacitySchema = z.union([
-  AnimationDefinitionV22Schema,
-  FlaGraphicDefinitionV28Schema,
-]);
 export const ProjectAnimationDefinitionSchema = z.union([
   AnimationDefinitionSchema,
   FlaGraphicDefinitionSchema,

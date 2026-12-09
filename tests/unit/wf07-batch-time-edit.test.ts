@@ -747,7 +747,7 @@ describe('WF-07 TimelineEventBatchService: action batch shift, unified duration,
 
     // Real keyframe track was proportionally remapped from [250, 500, 750] to [250, 750, 1250] preserving easing!
     const layer = shot.layers.find((l) => l.id === IDS.animationLayer)!;
-    const offsetXTrack = layer.animationClip!.tracks.find(
+    const offsetXTrack = layer.shotMotion!.tracks.find(
       (track) => track.property === 'transform.offsetX',
     )!;
     expect(offsetXTrack.keys.map((k) => k.timeMs)).toEqual([

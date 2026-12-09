@@ -1,39 +1,21 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
-  AssetMetadataCancelRequestSchema,
-  AssetMetadataCancelResponseSchema,
-  AssetMetadataRequestSchema,
   AssetMetadataResponseSchema,
   type AssetMetadataResponse,
 } from '../../shared/asset-metadata-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { assetsInvoke } from '../../shared/ipc/invoke/assets';
 import {
   AssetMetadataService,
   AssetMetadataServiceError,
 } from '../services/AssetMetadataService';
+import { assertUntrustedSenderOnly } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface AssetMetadataIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetMetadataService: AssetMetadataService;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (
-    !expectedWindow ||
-    expectedWindow.isDestroyed() ||
-    event.sender.id !== expectedWindow.webContents.id
-  ) {
-    throw new Error(
-      `IPC ${IPC_CHANNELS.ASSET_METADATA_REFRESH} rejected: untrusted sender.`,
-    );
-  }
 }
 
 function failure(
@@ -74,14 +56,20 @@ function failure(
 export function registerAssetMetadataIpcHandlers(
   dependencies: AssetMetadataIpcHandlerDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const activeRequests = new Map<string, AbortController>();
-  ipcMain.handle(
-    IPC_CHANNELS.ASSET_METADATA_REFRESH,
+  ipc.handle(
+    assetsInvoke.refreshMetadata,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
+      assertUntrustedSenderOnly(
+        event,
+        dependencies.getMainWindow(),
+        assetsInvoke.refreshMetadata.channel,
+      );
       let request;
       try {
-        request = AssetMetadataRequestSchema.parse(rawRequest);
+        request = assetsInvoke.refreshMetadata.request.parse(rawRequest);
       } catch (error) {
         return failure(
           new AssetMetadataServiceError(
@@ -103,7 +91,7 @@ export function registerAssetMetadataIpcHandlers(
             request,
             { signal: controller.signal },
           );
-        return AssetMetadataResponseSchema.parse({
+        return assetsInvoke.refreshMetadata.response.parse({
           ok: true,
           ...operation,
         });
@@ -116,14 +104,18 @@ export function registerAssetMetadataIpcHandlers(
       }
     },
   );
-  ipcMain.handle(
-    IPC_CHANNELS.ASSET_METADATA_CANCEL,
+  ipc.handle(
+    assetsInvoke.cancelMetadata,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      const request = AssetMetadataCancelRequestSchema.parse(rawRequest);
+      assertUntrustedSenderOnly(
+        event,
+        dependencies.getMainWindow(),
+        assetsInvoke.refreshMetadata.channel,
+      );
+      const request = assetsInvoke.cancelMetadata.request.parse(rawRequest);
       const controller = activeRequests.get(request.requestId);
       controller?.abort();
-      return AssetMetadataCancelResponseSchema.parse({
+      return assetsInvoke.cancelMetadata.response.parse({
         requestId: request.requestId,
         accepted: Boolean(controller),
       });
@@ -133,7 +125,6 @@ export function registerAssetMetadataIpcHandlers(
   return () => {
     for (const controller of activeRequests.values()) controller.abort();
     activeRequests.clear();
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_METADATA_REFRESH);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_METADATA_CANCEL);
+    ipc.dispose();
   };
 }

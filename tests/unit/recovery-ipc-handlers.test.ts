@@ -24,7 +24,11 @@ vi.mock('electron', () => ({
 
 import { registerRecoveryIpcHandlers } from '../../src/main/ipc/register-recovery-ipc-handlers';
 import type { AutosaveService } from '../../src/main/services/AutosaveService';
-import type { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectOperationCoordinator } from '../../src/main/services/ProjectOperationCoordinator';
+import {
+  ProjectServiceError,
+  type ProjectService,
+} from '../../src/main/services/ProjectService';
 import type { RecoveryService } from '../../src/main/services/RecoveryService';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
 
@@ -61,6 +65,7 @@ function dependencies(): {
       detectLatest: vi.fn().mockResolvedValue(null),
       restore: vi.fn(),
       ignore: vi.fn(),
+      discardCandidate: vi.fn().mockResolvedValue(undefined),
     } as unknown as RecoveryService,
     autosaveService: {
       track: vi.fn(),
@@ -89,6 +94,7 @@ describe('recovery IPC handlers', () => {
       IPC_CHANNELS.RECOVERY_DETECT,
       IPC_CHANNELS.RECOVERY_RESTORE,
       IPC_CHANNELS.RECOVERY_IGNORE,
+      IPC_CHANNELS.RECOVERY_DISCARD,
     ]);
 
     remove();
@@ -161,5 +167,190 @@ describe('recovery IPC handlers', () => {
       },
     });
     expect(services.autosaveService.track).not.toHaveBeenCalled();
+  });
+
+  it('ignores a recovery selection without calling restore or reading the recovery file (#1610)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.autosaveService.getProjectSnapshot = vi.fn().mockReturnValue({
+      projectRoot,
+      project,
+      dirty: false,
+      revision: 0,
+    });
+    services.recoveryService.ignore = vi.fn().mockResolvedValue(undefined);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_IGNORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({ ok: true, retained: true });
+    expect(services.recoveryService.restore).not.toHaveBeenCalled();
+    expect(services.recoveryService.ignore).toHaveBeenCalledWith(
+      projectRoot,
+      recoveryFilePath,
+      project.id,
+    );
+  });
+
+  it('separates formal project.json failures from recovery file errors (#1610)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.projectService.open = vi.fn().mockRejectedValue(
+      new ProjectServiceError(
+        'INVALID_JSON',
+        projectRoot,
+        `Cannot open project at ${projectRoot}: project.json contains invalid JSON.`,
+      ),
+    );
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_RESTORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toMatchObject({
+      ok: false,
+      error: {
+        code: 'RECOVERY_FORMAL_PROJECT_FAILED',
+        projectRoot,
+        details: expect.stringContaining('INVALID_JSON'),
+      },
+    });
+    expect(services.recoveryService.restore).not.toHaveBeenCalled();
+  });
+
+  it('records detected pre-existing candidates and excludes current-session autosaves inside the shared coordinator (#1610 R04)', async () => {
+    const services = dependencies();
+    const coordinator = new ProjectOperationCoordinator();
+    const candidate = {
+      projectRoot,
+      recoveryFilePath: `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`,
+      projectId: project.id,
+      savedAtMs: 4_102_444_800_000,
+      project,
+    };
+    const sessionWritten = new Set<string>();
+    const knownPending = new Set<string>();
+    services.autosaveService.getSessionWrittenRecoveryFileNames = vi
+      .fn()
+      .mockImplementation(() => new Set(sessionWritten));
+    services.autosaveService.getKnownPendingHistoricalFileNames = vi
+      .fn()
+      .mockImplementation(() => new Set(knownPending));
+    services.autosaveService.recordKnownPendingHistoricalFile = vi.fn();
+    services.recoveryService.detectLatest = vi.fn().mockResolvedValue(candidate);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      coordinator,
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DETECT)!;
+
+    // Hold the per-project coordinator with an in-flight autosave write producing C.
+    let releaseAutosave!: () => void;
+    const autosaveHold = coordinator.runExclusive(
+      projectRoot,
+      () =>
+        new Promise<void>((resolve) => {
+          releaseAutosave = () => {
+            sessionWritten.add(`${project.id}.4102444830000.recovery.json`);
+            resolve();
+          };
+        }),
+    );
+
+    const detectPromise = handler(event(), { projectRoot });
+    await Promise.resolve();
+    await Promise.resolve();
+    // Detect must not read sessionWritten before the in-flight autosave finishes.
+    expect(services.recoveryService.detectLatest).not.toHaveBeenCalled();
+
+    releaseAutosave();
+    await autosaveHold;
+
+    await expect(detectPromise).resolves.toEqual({
+      ok: true,
+      candidate,
+    });
+    expect(services.recoveryService.detectLatest).toHaveBeenCalledWith(
+      projectRoot,
+      project,
+      { excludeFileNames: new Set([`${project.id}.4102444830000.recovery.json`]) },
+    );
+    expect(
+      services.autosaveService.recordKnownPendingHistoricalFile,
+    ).toHaveBeenCalledWith(projectRoot, candidate.recoveryFilePath);
+  });
+
+  it('discards only the explicitly authorized historical recovery file and marks it settled (#1610 R03)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    services.autosaveService.getProjectSnapshot = vi.fn().mockReturnValue({
+      projectRoot,
+      project,
+      dirty: false,
+      revision: 0,
+    });
+    services.autosaveService.markRecoverySettled = vi.fn();
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_DISCARD)!;
+
+    await expect(
+      handler(event(7), { projectRoot, recoveryFilePath }),
+    ).rejects.toThrow('untrusted sender');
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({ ok: true, discarded: true });
+    expect(services.recoveryService.discardCandidate).toHaveBeenCalledWith(
+      projectRoot,
+      recoveryFilePath,
+      project.id,
+    );
+    expect(services.autosaveService.markRecoverySettled).toHaveBeenCalledWith(
+      projectRoot,
+      new Set([`${project.id}.4102444800000.recovery.json`]),
+    );
+  });
+
+  it('issues and returns a Main-side adoptionToken on successful RECOVERY_RESTORE (#1611 R10)', async () => {
+    const services = dependencies();
+    const recoveryFilePath = `${projectRoot}\\recovery\\${project.id}.4102444800000.recovery.json`;
+    const candidate = {
+      projectRoot,
+      recoveryFilePath,
+      projectId: project.id,
+      savedAtMs: 4_102_444_800_000,
+      project,
+    };
+    const token = '11111111-2222-4333-8444-555555555555';
+    services.recoveryService.restore = vi.fn().mockResolvedValue(candidate);
+    services.autosaveService.issueRestoreAdoptionToken = vi
+      .fn()
+      .mockReturnValue(token);
+    registerRecoveryIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      ...services,
+    });
+    const handler = electronMocks.handlers.get(IPC_CHANNELS.RECOVERY_RESTORE)!;
+
+    await expect(
+      handler(event(), { projectRoot, recoveryFilePath }),
+    ).resolves.toEqual({
+      ok: true,
+      candidate,
+      adoptionToken: token,
+    });
+    expect(
+      services.autosaveService.issueRestoreAdoptionToken,
+    ).toHaveBeenCalledWith(projectRoot, candidate);
   });
 });

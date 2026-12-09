@@ -1,8 +1,8 @@
 import { useEffect, type ReactNode, type Ref } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2 } from 'lucide-react';
+import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
-import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../features/properties/LayerOrderControls';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
 import { useTimelineUi } from '../features/timeline/timelineUiStore';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -22,7 +22,9 @@ interface WorkbenchCommandBarProps {
   exportBusy: boolean;
   exportOpen: boolean;
   saveState: ProjectSaveState;
+  saveFailureFeedbackDismissed?: boolean;
   status: string;
+  onDismissStatus?(): void;
   onShotChange(id: string): void;
   onNew(): void;
   onOpen(): void;
@@ -66,7 +68,7 @@ function CommandMenu({ label, children, testId, triggerRef }: {
 
 export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
-  exportBusy, exportOpen, saveState, status, onShotChange, onNew, onOpen,
+  exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
   onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
@@ -79,20 +81,26 @@ export function WorkbenchCommandBar({
   const preparing = playbackStatus === 'preparing';
   const playbackLabel = preparing ? '取消播放' : playing ? '暂停' : '播放';
   const settingsDisabled = blocked || exportBusy;
-  const { history, undo, redo, status: historyStatus } = useHistoryCommands(blocked);
+  const {
+    history, undo, redo, status: historyStatus, error: historyError, clearError: clearHistoryError,
+  } = useHistoryCommands(blocked);
   const { currentTimeMs } = useTimelineUi();
   const saveTitle = saveState === 'saving' ? '保存中' : saveState === 'failed' ? '保存失败，重试保存' : saveState === 'dirty' ? '保存项目（有未保存更改）' : '保存项目';
   const exportLabel = exportBusy || exportOpen ? '显示导出任务' : ({
     mp4: '导出视频', webm: '导出 WebM', gif: '导出 GIF',
     'png-sequence': '导出 PNG 序列', 'sprite-sheet': '导出精灵图',
   })[snapshot.project.exportPreferences?.format ?? 'mp4'];
-  const feedback = status.trim();
-  const feedbackVisible = saveState === 'failed' || (Boolean(feedback) && !QUIET_STATUS_MESSAGES.has(feedback));
+  // Let later workbench feedback replace a previous history rejection in the same slot.
+  useEffect(clearHistoryError, [clearHistoryError, status, saveState, snapshot.projectRoot]);
+  const feedback = historyError ?? status.trim();
+  const feedbackVisible =
+    (saveState === 'failed' && !saveFailureFeedbackDismissed) ||
+    (Boolean(feedback) && !QUIET_STATUS_MESSAGES.has(feedback));
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat || isEditableKeyboardTarget(event.target) ||
-        isMenuOrModalKeyboardTarget(event.target)) return;
+      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat || isImeComposingEvent(event) ||
+        isEditableKeyboardTarget(event.target) || isMenuOrModalKeyboardTarget(event.target)) return;
       if (!event.ctrlKey && !event.metaKey) {
         if (playbackDisabled || (event.target instanceof Element && event.target.closest(
           'button, summary, a[href], [role="button"], [role="tab"], [role="slider"], [role="listbox"], [role="treeitem"]',
@@ -178,8 +186,22 @@ export function WorkbenchCommandBar({
         </Button>
       </div>
     </div>
-    {feedbackVisible ? <output className="workbench-command-feedback" data-testid="editor-action-status" role="status">
-      {feedback || '保存失败，请重试。'}
-    </output> : saveState === 'saving' ? <output className="workbench-command-feedback" role="status">保存中</output> : null}
+    {feedbackVisible ? <div className="workbench-command-feedback" data-testid="editor-action-feedback">
+      <output data-testid="editor-action-status" role="status">
+        {feedback || '保存失败，请重试。'}
+      </output>
+      {onDismissStatus || historyError ? <IconButton
+        aria-label="关闭提示"
+        className="workbench-feedback-dismiss"
+        data-testid="dismiss-editor-status"
+        icon={<DecorativeIcon icon={X} size={14} />}
+        onClick={() => {
+          clearHistoryError();
+          onDismissStatus?.();
+        }}
+        title="关闭提示"
+        variant="secondary"
+      /> : null}
+    </div> : saveState === 'saving' ? <output className="workbench-command-feedback" role="status">保存中</output> : null}
   </header>;
 }

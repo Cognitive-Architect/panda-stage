@@ -1,3 +1,4 @@
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { app, ipcMain } = require('electron');
 const { execFileSync } = require('node:child_process');
 const { deflateSync } = require('node:zlib');
@@ -146,6 +147,8 @@ function imageAsset(id, name, width, height) {
     width,
     height,
     sha256: hashFor(id),
+    usage: 'uncategorized',
+    keywords: [],
   };
 }
 
@@ -163,8 +166,6 @@ function createFixture() {
     id: IDS.project,
     name: 'Issue 602 composite Canvas proof',
   });
-  const { animations: _animations, ...legacyBase } = base;
-  void _animations;
   const baseShot = base.shots[0];
   const baseSubtitle = base.subtitleStyles[0];
   const imageAssets = [
@@ -275,6 +276,7 @@ function createFixture() {
         endMs: 1_000,
         offsetMs: 0,
         volume: 1,
+        role: 'dialogue',
       },
     ],
     timelineEvents: [
@@ -290,8 +292,8 @@ function createFixture() {
   };
 
   return migrateProject({
-    ...legacyBase,
-    schemaVersion: 7,
+    ...base,
+    schemaVersion: PROJECT_SCHEMA_VERSION,
     id: IDS.project,
     name: 'Issue 602 composite Canvas proof',
     assets: [...imageAssets, audioAsset],

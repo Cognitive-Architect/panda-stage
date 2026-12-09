@@ -34,7 +34,6 @@ import {
   planPngSequenceFrames,
 } from '../../src/shared/export-types';
 import { projectProductPreviewDialogue } from '../../src/renderer/shell/productPreviewModel';
-import { animationCoreFixture } from '../helpers/animationCoreFixture';
 import { FACE_GRAPHIC_ID, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from '../unit/domain/testProject';
 
@@ -245,10 +244,10 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       await mkdir(root);
       const projects = new ProjectService();
       const layers = new LayerService();
-      const prior = { ...graphicFaceProject(), schemaVersion: 30 };
+      const prior = graphicFaceProject();
       await writeFile(path.join(root, 'project.json'), JSON.stringify(prior));
       const migrated = await projects.open(root);
-      expect(migrated.sourceVersion).toBe(30);
+      expect(migrated.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
       expect(migrated.project.animationSegments).toBeUndefined();
       const options = {
         name: '局部特效', animationId: FACE_GRAPHIC_ID, range: { firstFrame: 1, lastFrame: 2 },
@@ -304,7 +303,7 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       });
       const from = { shotId: IDS.shot, layerId: source.layer.id };
       const target = { shotId: IDS.shot, layerId: destination.layer.id };
-      const legacy = { ...destination.project, schemaVersion: 29 };
+      const legacy = destination.project;
       const migrated = migrateProject(legacy);
       expect(migrated).toEqual(destination.project);
       let project = motion.applyKeys(migrated, { ...from, timeMs: 500 }, { 'transform.offsetX': 40, 'transform.scaleX': 1.3 });
@@ -317,7 +316,6 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       expect(preset?.durationFrames).toBe(24);
       expect(JSON.stringify(preset)).not.toContain(source.layer.id);
       expect(JSON.stringify(preset)).not.toContain(destination.layer.id);
-      expect(() => migrateProject({ ...captured, schemaVersion: 29 })).toThrow();
       expect(() => motion.applyUserMotionPreset(captured, { ...target, timeMs: 500 }, preset!.id)).toThrow('水平位置');
       const before = new EditorProjectStore();
       before.open(root, captured);
@@ -449,7 +447,7 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       expect(reopened.project).toEqual(authoredProject);
 
       const authoredLayer = reopened.project.shots[0]!.layers.find((l) => l.id === layerId)!;
-      expect(authoredLayer.animationClip?.version).toBe(2);
+      expect(authoredLayer.shotMotion?.graphicBasis).toBeDefined();
       expect(layerCompositeKeyTimes(authoredLayer)).toEqual([0, 500, 1_000]);
       expect(layerCompositeKeyEasing(authoredLayer, 500)).toBe('ease-in-out');
 
@@ -496,25 +494,6 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       expect(editorLayer.visual).toEqual(exportLayer.visual);
       expect(editorLayer.render).toMatchObject({ x: 640, y: 340, scaleX: 1.5, scaleY: 2, rotationDeg: 90 });
       expect(exportLayer.render).toMatchObject({ x: 640, y: 340, scaleX: 1.5, scaleY: 2, rotationDeg: 90 });
-    } finally {
-      await rm(parent, { recursive: true, force: true });
-    }
-  });
-
-  it('upgrades a persisted v21 Character Clip v1 file on disk cleanly to the current version', async () => {
-    const parent = await mkdtemp(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), 'panda-v21-layer-'));
-    try {
-      const root = path.join(parent, 'v21.pandastage');
-      await mkdir(root);
-      const { project, clip, layerId } = animationCoreFixture();
-      const v21OnDisk = { ...project, schemaVersion: 21 };
-      await writeFile(path.join(root, 'project.json'), JSON.stringify(v21OnDisk));
-
-      const opened = await new ProjectService().open(root);
-      expect(opened.sourceVersion).toBe(21);
-      expect(opened.migrated).toBe(true);
-      expect(opened.project.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-      expect(opened.project.shots[0]!.layers.find((l) => l.id === layerId)!.animationClip).toEqual(clip);
     } finally {
       await rm(parent, { recursive: true, force: true });
     }
@@ -660,13 +639,13 @@ describe('Layer Target V0 Character=0 tracer bullet E2E & persistence (#1140)', 
       const sourceLayer = shot.layers.find((l) => l.id === placed.layer.id)!;
       const dupLayer = shot.layers.find((l) => l.id === duplicated.id)!;
       expect(dupLayer.source).toEqual(sourceLayer.source);
-      expect(dupLayer.animationClip?.version).toBe(2);
-      expect(dupLayer.animationClip?.targetBases[0]?.target.layerId).toBe(duplicated.id);
-      expect(dupLayer.animationClip?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
+      expect(dupLayer.shotMotion?.graphicBasis).toBeDefined();
+      expect(dupLayer.shotMotion?.graphicBasis?.target.layerId).toBe(duplicated.id);
+      expect(dupLayer.shotMotion?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
       expect(layerCompositeKeyTimes(dupLayer)).toEqual([0, 500, 1_000]);
       expect(layerCompositeKeyEasing(dupLayer, 500)).toBe('ease-in-out');
       expect(
-        dupLayer.animationClip?.tracks
+        dupLayer.shotMotion?.tracks
           .find((t) => t.property === 'transform.offsetX')
           ?.keys.find((k) => k.timeMs === 500)?.curveToNext,
       ).toEqual({

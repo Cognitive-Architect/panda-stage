@@ -103,8 +103,8 @@ function lockTargetsBothFeet(
 function trackedBonesWithKeyAt(project: Project, fixture: LegPairFixture, timeMs: number): Set<string> {
   const layer = project.shots.find(({ id }) => id === fixture.shotId)!
     .layers.find(({ id }) => id === fixture.layerId)!;
-  if (layer.animationClip?.version !== 1) throw new Error('Expected Clip v1');
-  return new Set(layer.animationClip.tracks.flatMap((track) =>
+  if (!layer.shotMotion?.adaptiveBasis) throw new Error('Expected Clip v1');
+  return new Set(layer.shotMotion.tracks.flatMap((track) =>
     track.target.kind === 'character-bone' &&
     track.property === 'transform.rotationDeg' &&
     track.keys.some(({ timeMs: keyTimeMs }) => keyTimeMs === timeMs)

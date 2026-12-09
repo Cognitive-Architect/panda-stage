@@ -6,9 +6,8 @@ import {
 import type { EvaluatedAnimationValue } from './evaluate-animation-core';
 import { layerPivotStageVector } from './layer-animation';
 import {
-  CharacterNodeAnimationClipSchema,
   sameAnimationTarget,
-  type CharacterNodeAnimationClip,
+  type ShotMotion,
   type CharacterNodeId,
   type CharacterNodeTargetBasis,
   type CharacterNodeTargetRef,
@@ -95,12 +94,12 @@ export function createCharacterNodeBasisForFace(
   };
 }
 
-/** Create or clone a Clip v3 on a composite Character Layer, ensuring the `face` basis exists. */
+/** Prepare Shot motion on a composite Character Layer, ensuring the `face` basis exists. */
 export function createCharacterNodeFaceAnimationClip(
   project: Project,
   shotId: string,
   layerId: string,
-): CharacterNodeAnimationClip {
+): ShotMotion {
   const layer = project.shots
     .find((shot) => shot.id === shotId)
     ?.layers.find((entry) => entry.id === layerId);
@@ -113,34 +112,20 @@ export function createCharacterNodeFaceAnimationClip(
     throw new Error('脸部节点动作仅支持组合角色。');
   }
   const target = characterNodeTargetRef(layerId, 'face');
-  if (layer.animationClip) {
-    if (layer.animationClip.version !== 3) {
-      throw new Error('角色节点动作需要 Character Node Clip v3。');
-    }
-    const cloned = structuredClone(layer.animationClip);
-    if (resolveCharacterNodeBasis(cloned, target)) {
-      return cloned;
-    }
-    return CharacterNodeAnimationClipSchema.parse({
-      ...cloned,
-      targetBases: [
-        ...cloned.targetBases,
-        createCharacterNodeBasisForFace(character, layerId),
-      ],
-    });
-  }
-  return CharacterNodeAnimationClipSchema.parse({
-    version: 3,
-    targetBases: [createCharacterNodeBasisForFace(character, layerId)],
-    tracks: [],
-  });
+  const motion = layer.shotMotion;
+  if (motion && resolveCharacterNodeBasis(motion, target)) return motion;
+  return {
+    ...motion,
+    tracks: motion?.tracks ?? [],
+    nodeBases: [...(motion?.nodeBases ?? []), createCharacterNodeBasisForFace(character, layerId)],
+  };
 }
 
 export function resolveCharacterNodeBasis(
-  clip: CharacterNodeAnimationClip,
+  clip: ShotMotion,
   target: CharacterNodeTargetRef,
 ): CharacterNodeTargetBasis | undefined {
-  return clip.targetBases.find((entry) =>
+  return clip.nodeBases?.find((entry) =>
     sameAnimationTarget(entry.target, target),
   );
 }
@@ -304,7 +289,7 @@ export function evaluateCompositeFacePoseAtTime(
   );
   if (!character || character.mode !== 'composite') return null;
 
-  const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
+  const clip = layer.shotMotion;
   const target = characterNodeTargetRef(layer.id, 'face');
   const basis = clip ? resolveCharacterNodeBasis(clip, target) : undefined;
   if (clip && basis) {

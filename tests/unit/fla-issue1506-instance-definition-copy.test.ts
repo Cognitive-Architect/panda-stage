@@ -138,6 +138,11 @@ describe('issue #1506 #1488 entry: independent Definition copy for one instance'
     const animationCountBefore = editorProjectStore.getSnapshot()!.project.animations.length;
 
     clickTestId(container, 'native-definition-copy-for-instance');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
+    clickTestId(container, 'native-definition-cancel-copy');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
+    clickTestId(container, 'native-definition-copy-for-instance');
+    clickTestId(container, 'native-definition-confirm-copy');
 
     const live = editorProjectStore.getSnapshot()!.project;
     const copiedLayer = layerOf(live, fixture.layerId);

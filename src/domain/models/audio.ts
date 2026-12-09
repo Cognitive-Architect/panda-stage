@@ -6,7 +6,9 @@ import {
   NameSchema,
 } from './common';
 
-export const AudioClipV7Schema = z
+export const AudioClipRoleSchema = z.enum(['dialogue', 'bgm', 'sfx']);
+
+export const AudioClipSchema = z
   .object({
     id: IdSchema,
     name: NameSchema,
@@ -15,6 +17,7 @@ export const AudioClipV7Schema = z
     endMs: MillisecondsSchema,
     offsetMs: MillisecondsSchema.default(0),
     volume: FiniteNumberSchema.min(0).max(2).default(1),
+    role: AudioClipRoleSchema,
   })
   .strict()
   .superRefine((clip, context) => {
@@ -26,13 +29,5 @@ export const AudioClipV7Schema = z
       });
     }
   });
-
-const AudioClipRoleV22Schema = z.enum(['dialogue', 'bgm', 'sfx']);
-export const AudioClipV22Schema = AudioClipV7Schema.safeExtend({
-  role: AudioClipRoleV22Schema,
-});
-
-export const AudioClipRoleSchema = AudioClipRoleV22Schema;
-export const AudioClipSchema = AudioClipV22Schema;
 
 export type AudioClip = z.infer<typeof AudioClipSchema>;

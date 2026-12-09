@@ -517,7 +517,7 @@ export function AutoScenePanel({
       : result.createdShotIds.length > 1
         ? `自动布景（${result.createdShotIds.length} 个镜头）`
         : `自动布景：${result.blocks.find((b) => b.scene.applicable)?.scene.shotName ?? '新镜头'}`;
-    editorProjectStore.updateProject(result.project, label);
+    editorProjectStore.editProject(() => result.project, label);
     shotStore.select(result.firstShotId);
     onBack();
   };

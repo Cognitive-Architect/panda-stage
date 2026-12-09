@@ -26,8 +26,8 @@ describe('adaptive Part display names', () => {
     const clip = createCharacterPartAnimationClip(project, shot.id, layerId);
 
     expect(characterMotionParts(project, layer).map(({ name }) => name)).toEqual(expected);
-    expect(characterMotionParts(project, { ...layer, animationClip: clip }).map(({ name }) => name)).toEqual(expected);
+    expect(characterMotionParts(project, { ...layer, shotMotion: clip }).map(({ name }) => name)).toEqual(expected);
     expect(character.parts.map(({ displayName }) => displayName)).toEqual(names);
-    expect(clip.targetBases.map(({ displayName }) => displayName)).toEqual(names);
+    expect(clip.adaptiveBasis!.parts.map(({ displayName }) => displayName)).toEqual(names);
   });
 });

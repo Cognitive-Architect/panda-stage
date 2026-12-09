@@ -3,7 +3,6 @@ import { describe, expect, it } from 'vitest';
 import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV6Schema,
   migrateProject,
   scanAssetReferences,
 } from '../../src/domain';
@@ -258,35 +257,6 @@ describe('BFM-S01 Character schema', () => {
         }).success,
       ).toBe(false);
     }
-  });
-
-  it('keeps the historical v6 Character shape independent from current validation', () => {
-    const project = buildProject();
-    const { animations: _animations, ...legacyProject } = project;
-    void _animations;
-    const { mode, ...historicalCharacter } = asExpressionCharacter(project.characters[0]!);
-    void mode;
-    const v6 = {
-      ...legacyProject,
-      schemaVersion: 6 as const,
-      assets: project.assets.map((asset) => {
-        if (asset.kind !== 'image') return asset;
-        const { usage: _usage, keywords: _keywords, ...legacyAsset } = asset;
-        void _usage;
-        void _keywords;
-        return legacyAsset;
-      }),
-      characters: [historicalCharacter],
-    };
-
-    expect(ProjectSchema.safeParse(v6).success).toBe(false);
-    expect(ProjectV6Schema.parse(v6).characters[0]).toEqual(
-      historicalCharacter,
-    );
-    expect(migrateProject(v6).characters[0]).toMatchObject({
-      mode: 'single-image',
-      baseAssetId: historicalCharacter.baseAssetId,
-    });
   });
 
   it('scans a composite Body reference for asset deletion protection', () => {

@@ -19,13 +19,14 @@ describe('v19 file lifecycle (#1111)', () => {
     const root = path.join(parent, 'project.pandastage');
     await mkdir(root);
     const file = path.join(root, 'project.json');
-    const serialized = JSON.stringify(historicalV18);
+    const currentFixture = { ...historicalV18, schemaVersion: PROJECT_SCHEMA_VERSION };
+    const serialized = JSON.stringify(currentFixture);
     await writeFile(file, serialized, 'utf8');
     const service = new ProjectService();
     const opened = await service.open(root);
-    expect(opened.sourceVersion).toBe(18);
-    expect(opened.migrated).toBe(true);
-    expect(opened.project).toEqual({ ...historicalV18, schemaVersion: PROJECT_SCHEMA_VERSION });
+    expect(opened.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
+    expect(opened.migrated).toBe(false);
+    expect(opened.project).toEqual(currentFixture);
     expect(ProjectOperationResponseSchema.safeParse({ ok: true, value: opened }).success).toBe(true);
     expect(await readFile(file, 'utf8')).toBe(serialized);
     await service.save(root, opened.project, 1);

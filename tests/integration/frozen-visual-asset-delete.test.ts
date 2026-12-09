@@ -119,7 +119,7 @@ async function buildFrozenTemplateProject(
             ...shot,
             layers: shot.layers.map((layer) =>
               layer.id === placed.layer.id
-                ? { ...layer, animationClip: clip }
+                ? { ...layer, shotMotion: clip }
                 : layer,
             ),
           },

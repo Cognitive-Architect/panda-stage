@@ -1,44 +1,27 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import path from 'node:path';
+import { type BrowserWindow } from 'electron';
 import {
-  AutosaveStopRequestSchema,
-  AutosaveTrackRequestSchema,
-  AutosaveUpdateRequestSchema,
-  RecoveryAcknowledgeResponseSchema,
-  RecoveryDetectRequestSchema,
-  RecoveryDetectResponseSchema,
-  RecoveryIgnoreResponseSchema,
-  RecoveryRestoreResponseSchema,
-  RecoverySelectionRequestSchema,
   type RecoveryError,
   type RecoveryErrorCode,
 } from '../../shared/recovery-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { recoveryInvoke } from '../../shared/ipc/invoke/recovery';
 import { AutosaveService } from '../services/AutosaveService';
+import { ProjectOperationCoordinator } from '../services/ProjectOperationCoordinator';
 import {
   RecoveryService,
   RecoveryServiceError,
 } from '../services/RecoveryService';
-import { ProjectService } from '../services/ProjectService';
+import { ProjectService, ProjectServiceError } from '../services/ProjectService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 interface RecoveryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   projectService: ProjectService;
   recoveryService: RecoveryService;
   autosaveService: AutosaveService;
+  coordinator?: ProjectOperationCoordinator;
   onProjectContextChanged?: () => void;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): void {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
 }
 
 function recoveryError(
@@ -46,6 +29,14 @@ function recoveryError(
   projectRoot: string,
   fallbackCode: RecoveryErrorCode,
 ): RecoveryError {
+  if (error instanceof ProjectServiceError) {
+    return {
+      code: 'RECOVERY_FORMAL_PROJECT_FAILED',
+      message: error.message,
+      projectRoot: error.projectRoot || projectRoot,
+      details: `${error.code}: ${error.message}`,
+    };
+  }
   const normalized =
     error instanceof RecoveryServiceError
       ? error
@@ -59,21 +50,31 @@ function recoveryError(
     code: normalized.code,
     message: normalized.message,
     projectRoot: normalized.projectRoot,
+    ...(normalized.details ? { details: normalized.details } : {}),
   };
 }
 
 export function registerRecoveryIpcHandlers(
   dependencies: RecoveryIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
-    IPC_CHANNELS.AUTOSAVE_TRACK,
+  const ipc = createIpcRegistrar();
+  const runExclusive = <T>(
+    projectRoot: string,
+    operation: () => Promise<T>,
+  ): Promise<T> =>
+    dependencies.coordinator
+      ? dependencies.coordinator.runExclusive(projectRoot, operation)
+      : operation();
+
+  ipc.handle(
+    recoveryInvoke.autosaveTrack,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_TRACK,
+        recoveryInvoke.autosaveTrack.channel,
       );
-      const request = AutosaveTrackRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveTrack.request.parse(rawRequest);
       try {
         const document = await dependencies.projectService.open(
           request.projectRoot,
@@ -87,9 +88,9 @@ export function registerRecoveryIpcHandlers(
         }
         dependencies.autosaveService.track(request);
         dependencies.onProjectContextChanged?.();
-        return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+        return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
       } catch (error) {
-        return RecoveryAcknowledgeResponseSchema.parse({
+        return recoveryInvoke.autosaveTrack.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -101,20 +102,20 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.AUTOSAVE_UPDATE,
+  ipc.handle(
+    recoveryInvoke.autosaveUpdate,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_UPDATE,
+        recoveryInvoke.autosaveUpdate.channel,
       );
-      const request = AutosaveUpdateRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveUpdate.request.parse(rawRequest);
       try {
         dependencies.autosaveService.update(request);
-        return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+        return recoveryInvoke.autosaveUpdate.response.parse({ ok: true });
       } catch (error) {
-        return RecoveryAcknowledgeResponseSchema.parse({
+        return recoveryInvoke.autosaveUpdate.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -126,41 +127,74 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.AUTOSAVE_STOP,
+  ipc.handle(
+    recoveryInvoke.autosaveStop,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_STOP,
+        recoveryInvoke.autosaveStop.channel,
       );
-      const request = AutosaveStopRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveStop.request.parse(rawRequest);
       dependencies.onProjectContextChanged?.();
       await dependencies.autosaveService.stop(request.projectRoot);
-      return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+      return recoveryInvoke.autosaveStop.response.parse({ ok: true });
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.RECOVERY_DETECT,
+  ipc.handle(
+    recoveryInvoke.detect,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_DETECT,
+        recoveryInvoke.detect.channel,
       );
-      const request = RecoveryDetectRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.detect.request.parse(rawRequest);
       try {
         const document = await dependencies.projectService.open(
           request.projectRoot,
         );
-        const candidate = await dependencies.recoveryService.detectLatest(
-          request.projectRoot,
-          document.project,
-        );
-        return RecoveryDetectResponseSchema.parse({ ok: true, candidate });
+        const candidate = await runExclusive(request.projectRoot, async () => {
+          const sessionWritten =
+            dependencies.autosaveService.getSessionWrittenRecoveryFileNames?.(
+              request.projectRoot,
+            );
+          const knownPending =
+            dependencies.autosaveService.getKnownPendingHistoricalFileNames?.(
+              request.projectRoot,
+            );
+          const hasOptions =
+            (sessionWritten && sessionWritten.size > 0) ||
+            (knownPending && knownPending.size > 0);
+          const found = hasOptions
+            ? await dependencies.recoveryService.detectLatest(
+                request.projectRoot,
+                document.project,
+                {
+                  ...(sessionWritten && sessionWritten.size > 0
+                    ? { excludeFileNames: sessionWritten }
+                    : {}),
+                  ...(knownPending && knownPending.size > 0
+                    ? { knownPendingFileNames: knownPending }
+                    : {}),
+                },
+              )
+            : await dependencies.recoveryService.detectLatest(
+                request.projectRoot,
+                document.project,
+              );
+          if (found && !found.staleAgainstFormal) {
+            dependencies.autosaveService.recordKnownPendingHistoricalFile?.(
+              request.projectRoot,
+              found.recoveryFilePath,
+            );
+          }
+          return found;
+        });
+        return recoveryInvoke.detect.response.parse({ ok: true, candidate });
       } catch (error) {
-        return RecoveryDetectResponseSchema.parse({
+        return recoveryInvoke.detect.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -172,40 +206,40 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  const loadSelectedRecovery = async (
-    rawRequest: unknown,
-  ): Promise<{
-    request: ReturnType<typeof RecoverySelectionRequestSchema.parse>;
-    candidate: Awaited<ReturnType<RecoveryService['restore']>>;
-  }> => {
-    const request = RecoverySelectionRequestSchema.parse(rawRequest);
-    const document = await dependencies.projectService.open(
-      request.projectRoot,
-    );
-    const candidate = await dependencies.recoveryService.restore(
-      request.projectRoot,
-      request.recoveryFilePath,
-      document.project.id,
-    );
-    return { request, candidate };
-  };
-
-  ipcMain.handle(
-    IPC_CHANNELS.RECOVERY_RESTORE,
+  ipc.handle(
+    recoveryInvoke.restore,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_RESTORE,
+        recoveryInvoke.restore.channel,
       );
       let projectRoot = 'unknown.pandastage';
       try {
-        const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
+        const parsed = recoveryInvoke.restore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
-        const { candidate } = await loadSelectedRecovery(parsed);
-        return RecoveryRestoreResponseSchema.parse({ ok: true, candidate });
+        const document = await dependencies.projectService.open(
+          parsed.projectRoot,
+        );
+        const candidate = await runExclusive(parsed.projectRoot, () =>
+          dependencies.recoveryService.restore(
+            parsed.projectRoot,
+            parsed.recoveryFilePath,
+            document.project.id,
+          ),
+        );
+        const adoptionToken =
+          dependencies.autosaveService.issueRestoreAdoptionToken?.(
+            parsed.projectRoot,
+            candidate,
+          ) ?? undefined;
+        return recoveryInvoke.restore.response.parse({
+          ok: true,
+          candidate,
+          ...(adoptionToken ? { adoptionToken } : {}),
+        });
       } catch (error) {
-        return RecoveryRestoreResponseSchema.parse({
+        return recoveryInvoke.restore.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -217,35 +251,86 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.RECOVERY_IGNORE,
+  ipc.handle(
+    recoveryInvoke.ignore,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_IGNORE,
+        recoveryInvoke.ignore.channel,
       );
       let projectRoot = 'unknown.pandastage';
       try {
-        const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
+        const parsed = recoveryInvoke.ignore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
-        const { request, candidate } = await loadSelectedRecovery(parsed);
+        const trackedSnapshot =
+          dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
+        const expectedProjectId = trackedSnapshot
+          ? trackedSnapshot.project.id
+          : (await dependencies.projectService.open(parsed.projectRoot))
+              .project.id;
         await dependencies.recoveryService.ignore(
-          request.projectRoot,
-          request.recoveryFilePath,
-          candidate.projectId,
+          parsed.projectRoot,
+          parsed.recoveryFilePath,
+          expectedProjectId,
         );
-        return RecoveryIgnoreResponseSchema.parse({
+        return recoveryInvoke.ignore.response.parse({
           ok: true,
           retained: true,
         });
       } catch (error) {
-        return RecoveryIgnoreResponseSchema.parse({
+        return recoveryInvoke.ignore.response.parse({
           ok: false,
           error: recoveryError(
             error,
             projectRoot,
             'RECOVERY_READ_FAILED',
+          ),
+        });
+      }
+    },
+  );
+
+  ipc.handle(
+    recoveryInvoke.discard,
+    async (event, rawRequest: unknown) => {
+      assertChannelTrustedSender(
+        event,
+        dependencies.getMainWindow(),
+        recoveryInvoke.discard.channel,
+      );
+      let projectRoot = 'unknown.pandastage';
+      try {
+        const parsed = recoveryInvoke.discard.request.parse(rawRequest);
+        projectRoot = parsed.projectRoot;
+        const trackedSnapshot =
+          dependencies.autosaveService.getProjectSnapshot?.(parsed.projectRoot);
+        const expectedProjectId = trackedSnapshot
+          ? trackedSnapshot.project.id
+          : (await dependencies.projectService.open(parsed.projectRoot))
+              .project.id;
+        await runExclusive(parsed.projectRoot, async () => {
+          await dependencies.recoveryService.discardCandidate(
+            parsed.projectRoot,
+            parsed.recoveryFilePath,
+            expectedProjectId,
+          );
+          dependencies.autosaveService.markRecoverySettled?.(
+            parsed.projectRoot,
+            new Set([path.basename(parsed.recoveryFilePath)]),
+          );
+        });
+        return recoveryInvoke.discard.response.parse({
+          ok: true,
+          discarded: true,
+        });
+      } catch (error) {
+        return recoveryInvoke.discard.response.parse({
+          ok: false,
+          error: recoveryError(
+            error,
+            projectRoot,
+            'RECOVERY_CLEANUP_FAILED',
           ),
         });
       }
@@ -253,11 +338,6 @@ export function registerRecoveryIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_TRACK);
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_UPDATE);
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_STOP);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_DETECT);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_RESTORE);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_IGNORE);
+    ipc.dispose();
   };
 }

@@ -1,5 +1,5 @@
-import { NumericField } from '../../ui/NumericField';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyScopedLayerDepthEdit,
   canEditLayerDepth,
@@ -52,6 +52,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
   shot: Shot;
   snapshot: EditorProjectSnapshot;
 }): React.JSX.Element {
+  const docked = useContext(InspectorNumericFields);
   const { currentTimeMs } = useTimelineUi();
   const depthPreview = useDepthPreview();
   const [error, setError] = useState('');
@@ -163,11 +164,12 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
   };
 
   const zeroTickPercent = `${(PARALLAX_SLIDER_ZERO_POSITION * 100).toFixed(2)}%`;
+  const depthLabel = <label htmlFor={`layer-depth-input-${layer.id}`}>图层深度</label>;
 
   return (
     <div
       data-testid="layer-depth-control"
-      style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}
+      className="layer-depth-control"
     >
       <div
         style={{
@@ -178,7 +180,7 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
           fontSize: '12px',
         }}
       >
-        <label htmlFor={`layer-depth-input-${layer.id}`}>图层深度</label>
+        {!docked && depthLabel}
         <span
           data-testid="layer-depth-source"
           style={{
@@ -260,7 +262,8 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
         </div>
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+      <div className="layer-depth-value-row">
+        {docked && depthLabel}
         <NumericField id={`layer-depth-input-${layer.id}`} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue)}
           placeholder={String(formattedEffectiveDepth)} fallbackValue={displayedDepth}
           step={0.01} min={LAYER_DEPTH_MIN} max={LAYER_DEPTH_MAX} disabled={!editable}

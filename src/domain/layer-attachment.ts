@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from './models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../shared/affine-matrix';
 import {
   captureCharacterPartAnimationBasis,
@@ -254,8 +255,7 @@ export function resolveLayerAttachmentTargets(
   if (source.kind === 'character' && !evaluated.characterAction) {
     const character = project.characters.find(({ id }) => id === source.characterId);
     if (character?.mode !== 'adaptive-parts') return [];
-    const clip = layer.animationClip?.version === 1
-      ? layer.animationClip : captureCharacterPartAnimationBasis(project, character, layer.id);
+    const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : captureCharacterPartAnimationBasis(project, character, layer.id);
     const values = evaluated.animationValues ?? [];
     const layered = evaluated.layeredCharacterAction
       ? resolveLayeredCharacterPartTransforms(clip, character, values, evaluated.layeredCharacterAction)
@@ -266,16 +266,16 @@ export function resolveLayerAttachmentTargets(
           character,
           values,
           layerId: layer.id,
-          fixedCharacterCenter: clip.fixedCharacterCenter,
+          fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter,
           protectedPartIds: characterBoneProtectedPartIds(character),
           ...(evaluated.characterBonePose
             ? { poses: characterBonePoseMap(evaluated.characterBonePose) }
             : {}),
         })
       : undefined;
-    return clip.targetBases.flatMap((basis) => {
+    return clip.adaptiveBasis.parts.flatMap((basis) => {
       const partId = basis.target.partId;
-      const posed = layered?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, values);
+      const posed = layered?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis.fixedCharacterCenter, values);
       const delta = boneDeltas?.get(partId);
       const pose = delta ? multiplyAffineMatrices(delta, posed) : posed;
       const head = character.headMotionBinding?.partIds.includes(partId) ? evaluated.headGroupTransform : undefined;

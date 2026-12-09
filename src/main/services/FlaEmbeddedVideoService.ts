@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -14,7 +14,6 @@ import {
 } from '../../domain';
 import { sanitizeAssetFileName } from '../../shared/asset-name';
 import { EXPORT_VIDEO_FRAME_CACHE_LIMIT, storeExportVideoFrame, touchExportVideoFrame } from '../../shared/export-video-frame-cache';
-import type { AssetFileExtension } from '../../shared/asset-name';
 import {
   evaluateFlaVideoClock,
   parseFlaVideoFrameAssetKey,
@@ -28,9 +27,17 @@ import {
   type FlaVideoImportErrorCode,
   type FlaVideoImportResponse,
 } from '../../shared/fla-video-api';
+import { allocateAssetTargetName } from './AssetImportService';
+import { AssetImportFileSystemService } from './AssetImportFileSystemService';
 import type { FFmpegAdapter } from './FFmpegAdapter';
 import type { FlaImportService } from './FlaImportService';
-import { ProjectServiceError, type ProjectService, type ProjectTransaction } from './ProjectService';
+import {
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  extractRequestProjectRoot,
+  isStaleProjectRevisionError,
+} from './fla-commit-primitives';
+import { type ProjectService, type ProjectTransaction } from './ProjectService';
 import { AtomicWriteCommitRejectedError } from './ProjectFileSystemService';
 import { resolveProjectAssetPath } from './project-asset-path';
 
@@ -43,6 +50,7 @@ export interface FlaEmbeddedVideoProjectSnapshot {
 export class FlaEmbeddedVideoImportError extends Error {
   readonly currentProject?: Project;
   readonly currentRevision?: number;
+  readonly residualPaths: readonly string[];
 
   constructor(
     readonly code: FlaVideoImportErrorCode,
@@ -52,12 +60,14 @@ export class FlaEmbeddedVideoImportError extends Error {
       cause?: unknown;
       currentProject?: Project;
       currentRevision?: number;
+      residualPaths?: readonly string[];
     } = {},
   ) {
     super(message, { cause: details.cause });
     this.name = 'FlaEmbeddedVideoImportError';
     this.currentProject = details.currentProject;
     this.currentRevision = details.currentRevision;
+    this.residualPaths = details.residualPaths ? [...details.residualPaths] : [];
   }
 }
 
@@ -130,49 +140,6 @@ function extensionForVideoMime(mimeType: string): '.mp4' | '.mov' | '.webm' {
   return '.mp4';
 }
 
-async function writeUniqueProjectAsset(
-  projectRoot: string,
-  baseName: string,
-  extension: '.mp4' | '.mov' | '.webm' | '.wav',
-  bytes: Uint8Array,
-): Promise<{ readonly relativePath: string; readonly fullPath: string }> {
-  const assetsDir = path.join(projectRoot, 'assets');
-  await mkdir(assetsDir, { recursive: true });
-  const sanitizedBase = sanitizeAssetFileName(baseName, '.wav' as AssetFileExtension);
-  const parsedBase = path.parse(sanitizedBase);
-  for (let suffix = 0; suffix < 1_000; suffix += 1) {
-    const candidateName = suffix === 0
-      ? `${parsedBase.name}${extension}`
-      : `${parsedBase.name}-${suffix + 1}${extension}`;
-    const candidatePath = path.join(assetsDir, candidateName);
-    const exists = await stat(candidatePath).then(() => true, () => false);
-    if (exists) continue;
-    const tempPath = path.join(assetsDir, `.tmp-${randomUUID()}${extension}`);
-    try {
-      await writeFile(tempPath, bytes, { flag: 'wx' });
-      await rename(tempPath, candidatePath);
-      return { relativePath: `assets/${candidateName}`, fullPath: candidatePath };
-    } catch (error) {
-      await rm(tempPath, { force: true }).catch(() => undefined);
-      throw error;
-    }
-  }
-  throw new Error('Unable to allocate a unique asset path in project assets directory.');
-}
-
-function requestProjectRootFromRaw(rawRequest: unknown): string {
-  if (
-    typeof rawRequest === 'object' &&
-    rawRequest !== null &&
-    'projectRoot' in rawRequest &&
-    typeof rawRequest.projectRoot === 'string' &&
-    rawRequest.projectRoot.trim()
-  ) {
-    return rawRequest.projectRoot;
-  }
-  return '(unknown project)';
-}
-
 /**
  * Formal embedded-video lifecycle owner (E-F04 / E-F06 / E-F07 / E-F10 / E-F11):
  * - Ingests native FLA embedded video into formal project assets + Video Layer
@@ -189,19 +156,23 @@ export class FlaEmbeddedVideoService {
   private readonly framePngCache = new Map<string, { readonly bytes: Uint8Array; lastUsedAt: number }>();
   private readonly latestTokenByAsset = new Map<string, number>();
   private readonly activeImportsBySession = new Map<string, Set<AbortController>>();
+  private readonly fileSystem: AssetImportFileSystemService;
 
   constructor(
     private readonly deps: {
       readonly flaImportService?: Pick<FlaImportService, 'prepareEmbeddedVideo'>;
-      readonly projectService?: Pick<ProjectService, 'open' | 'save'> & Partial<Pick<ProjectService, 'transact'>>;
+      readonly projectService?: Pick<ProjectService, 'transact'>;
       readonly getCurrentProjectSnapshot?: (projectRoot: string) => FlaEmbeddedVideoProjectSnapshot | null;
+      readonly fileSystem?: AssetImportFileSystemService;
       readonly ffmpegAdapter: Pick<
         FFmpegAdapter,
         'probeFlaNativeVideo' | 'decodeFlaVideoFramesSequential' | 'extractFlaVideoAudioTrack' | 'probeAudioFile'
       >;
       readonly audioClipService?: AudioClipService;
     },
-  ) {}
+  ) {
+    this.fileSystem = deps.fileSystem ?? new AssetImportFileSystemService();
+  }
 
   cancelImportsForSession(sessionId: string): boolean {
     const active = this.activeImportsBySession.get(sessionId);
@@ -225,7 +196,7 @@ export class FlaEmbeddedVideoService {
    * snapshot, and returns a validated discriminated union response.
    */
   async importFromFlaSessionRequest(rawRequest: unknown): Promise<FlaVideoImportResponse> {
-    const fallbackRoot = requestProjectRootFromRaw(rawRequest);
+    const fallbackRoot = extractRequestProjectRoot(rawRequest, '(unknown project)');
     const parsed = FlaVideoImportRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return FlaVideoImportResponseSchema.parse({
@@ -281,6 +252,7 @@ export class FlaEmbeddedVideoService {
             projectRoot: error.projectRoot,
             ...(error.currentProject ? { currentProject: error.currentProject } : {}),
             ...(error.currentRevision !== undefined ? { currentRevision: error.currentRevision } : {}),
+            ...(error.residualPaths.length > 0 ? { residualPaths: [...error.residualPaths] } : {}),
           },
         });
       }
@@ -377,11 +349,6 @@ export class FlaEmbeddedVideoService {
 
       // Fail fast on stale revision before running ffprobe or touching disk.
       this.assertTrackedSnapshotCurrent(input);
-      if (input.openInstanceId !== undefined && !this.deps.projectService.transact) {
-        throw new FlaEmbeddedVideoImportError(
-          'VIDEO_IMPORT_FAILED', input.projectRoot, 'Formal video import requires a Project transaction.',
-        );
-      }
 
       const prepared = await this.deps.flaImportService.prepareEmbeddedVideo(
         input.sessionId,
@@ -441,7 +408,45 @@ export class FlaEmbeddedVideoService {
           ),
         );
 
-        const writtenAssetFullPaths: string[] = [];
+        const occupiedNames = collectFlaAssetFileNameIndex(authoritativeBase);
+        const ownedCommitFiles: Array<{
+          temporaryFileName: string;
+          targetFileName: string;
+          targetCreated: boolean;
+        }> = [];
+        const stageAndFinalizeAsset = async (
+          baseName: string,
+          extension: '.mp4' | '.mov' | '.webm' | '.wav',
+          sha256: string,
+          bytes: Uint8Array,
+        ): Promise<{ readonly relativePath: string }> => {
+          const preferredName = sanitizeAssetFileName(baseName, extension);
+          const targetFileName = await allocateAssetTargetName(
+            this.fileSystem,
+            input.projectRoot,
+            preferredName,
+            sha256,
+            occupiedNames,
+          );
+          const temporaryFileName = `.fla-video-commit.${randomUUID()}.tmp`;
+          const owned: { temporaryFileName: string; targetFileName: string; targetCreated: boolean } = {
+            temporaryFileName,
+            targetFileName,
+            targetCreated: false,
+          };
+          ownedCommitFiles.push(owned);
+          await this.fileSystem.writeFlaCommitTemporary(input.projectRoot, bytes, temporaryFileName);
+          await this.fileSystem.finalizeFlaCommitTemporary(
+            input.projectRoot,
+            temporaryFileName,
+            targetFileName,
+            () => {
+              owned.targetCreated = true;
+            },
+          );
+          occupiedNames.add(targetFileName.toLowerCase());
+          return { relativePath: `assets/${targetFileName}` };
+        };
         let projectSaved = false;
         try {
           const existingVideo = authoritativeBase.assets.find(
@@ -461,13 +466,12 @@ export class FlaEmbeddedVideoService {
             }
             reusedVideoAsset = true;
           } else {
-            const written = await writeUniqueProjectAsset(
-              input.projectRoot,
+            const written = await stageAndFinalizeAsset(
               input.videoName,
               ext,
+              mediaSha256,
               prepared.bytes,
             );
-            writtenAssetFullPaths.push(written.fullPath);
             videoAsset = {
               id: randomUUID(),
               kind: 'video',
@@ -543,13 +547,12 @@ export class FlaEmbeddedVideoService {
                 const probeAudio = await this.deps.ffmpegAdapter.probeAudioFile(tempWavPath, signal);
                 throwIfCancelled();
                 const audioDurationMs = Math.max(1, Math.round(probeAudio.durationSeconds * 1_000));
-                const writtenAudio = await writeUniqueProjectAsset(
-                  input.projectRoot,
+                const writtenAudio = await stageAndFinalizeAsset(
                   `${input.videoName}-audio`,
                   '.wav',
+                  wavSha256,
                   wavBytes,
                 );
-                writtenAssetFullPaths.push(writtenAudio.fullPath);
                 audioAsset = {
                   id: randomUUID(),
                   kind: 'audio',
@@ -657,9 +660,19 @@ export class FlaEmbeddedVideoService {
             reusedVideoAsset,
           };
         } catch (error) {
-          if (!projectSaved) {
-            for (const filePath of writtenAssetFullPaths) {
-              await rm(filePath, { force: true }).catch(() => undefined);
+          if (!projectSaved && ownedCommitFiles.length > 0) {
+            const residualPaths = await cleanupFlaCommitFiles(
+              this.fileSystem,
+              input.projectRoot,
+              [...ownedCommitFiles].reverse(),
+            );
+            if (residualPaths.length > 0) {
+              throw new FlaEmbeddedVideoImportError(
+                'VIDEO_IMPORT_FAILED',
+                input.projectRoot,
+                `FLA embedded video import failed and left residual files that require cleanup: ${residualPaths.join(', ')}`,
+                { cause: error, residualPaths },
+              );
             }
           }
           throw error;
@@ -667,52 +680,44 @@ export class FlaEmbeddedVideoService {
       };
 
       const projectService = this.deps.projectService;
-      if (typeof projectService.transact === 'function') {
-        try {
-          return await projectService.transact(
+      try {
+        return await projectService.transact(
+          input.projectRoot,
+          async (transaction: ProjectTransaction) =>
+            executeMutation(transaction.existingDocument.project, async (project, savedRevision) => {
+              const saved = await transaction.save(project, savedRevision, () => {
+                throwIfCancelled();
+                this.assertTrackedSnapshotCurrent(input);
+              });
+              return saved.project;
+            }),
+        );
+      } catch (error) {
+        const cause = error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
+        if (cause instanceof FlaEmbeddedVideoImportError) throw cause;
+        if (isStaleProjectRevisionError(error)) {
+          const tracked = this.deps.getCurrentProjectSnapshot?.(input.projectRoot) ?? null;
+          throw new FlaEmbeddedVideoImportError(
+            'STALE_PROJECT_REVISION',
             input.projectRoot,
-            async (transaction: ProjectTransaction) =>
-              executeMutation(transaction.existingDocument.project, async (project, savedRevision) => {
-                const saved = await transaction.save(project, savedRevision, () => {
-                  throwIfCancelled();
-                  this.assertTrackedSnapshotCurrent(input);
-                });
-                return saved.project;
-              }),
+            'The Project changed before the FLA embedded video could be saved. Refresh and retry.',
+            {
+              cause: error,
+              currentProject: tracked?.project,
+              currentRevision: tracked?.revision,
+            },
           );
-        } catch (error) {
-          const cause = error instanceof AtomicWriteCommitRejectedError ? error.cause : error;
-          if (cause instanceof FlaEmbeddedVideoImportError) throw cause;
-          if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
-            const tracked = this.deps.getCurrentProjectSnapshot?.(input.projectRoot) ?? null;
-            throw new FlaEmbeddedVideoImportError(
-              'STALE_PROJECT_REVISION',
-              input.projectRoot,
-              'The Project changed before the FLA embedded video could be saved. Refresh and retry.',
-              {
-                cause: error,
-                currentProject: tracked?.project,
-                currentRevision: tracked?.revision,
-              },
-            );
-          }
-          if (signal.aborted) {
-            throw new FlaEmbeddedVideoImportError(
-              'VIDEO_IMPORT_CANCELLED',
-              input.projectRoot,
-              'FLA embedded video import was cancelled.',
-              { cause: error },
-            );
-          }
-          throw error;
         }
+        if (signal.aborted) {
+          throw new FlaEmbeddedVideoImportError(
+            'VIDEO_IMPORT_CANCELLED',
+            input.projectRoot,
+            'FLA embedded video import was cancelled.',
+            { cause: error },
+          );
+        }
+        throw error;
       }
-
-      const opened = await projectService.open(input.projectRoot);
-      return await executeMutation(opened.project, async (project) => {
-        const saved = await projectService.save(input.projectRoot, project);
-        return saved.project;
-      });
     } catch (error) {
       if (error instanceof FlaEmbeddedVideoImportError) throw error;
       if (signal.aborted) {

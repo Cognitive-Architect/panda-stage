@@ -1,12 +1,14 @@
+import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import {
-  applyTargetKeyMoves,
+  characterKeyRetimeInput,
   compositeKeyTimesForTarget,
   deleteTargetKeyAtTime,
   evaluateTargetMotionValues,
   NEUTRAL_ANIMATION_MOTION,
   pasteTargetKeySnapshotAtTime,
   planTargetKeysRetime,
+  retimeTargetKeys,
   setTargetKeyEasing,
   targetCompositeKeyEasing,
   hasTargetOutgoingInterval,
@@ -27,16 +29,14 @@ import {
 import { layerPivotStageVector } from '../layer-animation';
 import {
   AnimationInterpolationSchema,
-  CharacterNodeAnimationClipSchema,
   sameAnimationTarget,
   type AnimationInterpolation,
   type AnimationProperty,
-  type CharacterNodeAnimationClip,
   type CharacterNodeId,
 } from '../models/animationCore';
 import type { Character } from '../models/character';
 import type { Layer } from '../models/layer';
-import { ProjectSchema, type Project } from '../models/project';
+import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
 import { isValidFrameTime, lastValidFrameTime } from '../timeline/frame-grid';
 import {
@@ -157,34 +157,12 @@ function requireEditableNodeClipContext(
   return resolved;
 }
 
-function replaceLayerNodeAnimationClip(
-  project: Project,
-  shotId: string,
-  layerId: string,
-  clip: CharacterNodeAnimationClip,
-): Project {
-  const validatedClip = CharacterNodeAnimationClipSchema.parse(clip);
-  return ProjectSchema.parse({
-    ...project,
-    shots: project.shots.map((shot) =>
-      shot.id === shotId
-        ? {
-            ...shot,
-            layers: shot.layers.map((layer) =>
-              layer.id === layerId ? { ...layer, animationClip: validatedClip } : layer,
-            ),
-          }
-        : shot,
-    ),
-  });
-}
-
 function activeClipBasisForFace(
   layer: Layer,
   character: Extract<Character, { mode: 'composite' }>,
 ) {
   const target = characterNodeTargetRef(layer.id, 'face');
-  const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
+  const clip = layer.shotMotion;
   return (
     (clip ? resolveCharacterNodeBasis(clip, target) : undefined) ??
     createCharacterNodeBasisForFace(character, layer.id)
@@ -223,7 +201,7 @@ export function characterNodeRelativeMotionValues(
   input: Pick<CharacterNodeMotionInput, 'shotId' | 'layerId' | 'nodeId' | 'timeMs'>,
 ): CharacterMotionValues {
   const { layer } = resolveCompositeFaceContext(project, input);
-  const tracks = layer.animationClip?.version === 3 ? layer.animationClip.tracks : [];
+  const tracks = layer.shotMotion?.tracks ?? [];
   return evaluateTargetMotionValues(
     tracks,
     characterNodeTargetRef(layer.id, input.nodeId),
@@ -271,9 +249,9 @@ export function characterNodeCompositeKeyTimes(
   layer: Layer | undefined,
   nodeId: CharacterNodeId,
 ): number[] {
-  if (!layer || layer.animationClip?.version !== 3) return [];
+  if (!layer || !layer.shotMotion) return [];
   return compositeKeyTimesForTarget(
-    layer.animationClip.tracks,
+    layer.shotMotion.tracks,
     characterNodeTargetRef(layer.id, nodeId),
   );
 }
@@ -283,9 +261,9 @@ export function hasAuthoredCharacterNodeMotion(
   layer: Layer | undefined,
   nodeId: CharacterNodeId,
 ): boolean {
-  if (!layer || layer.animationClip?.version !== 3) return false;
+  if (!layer || !layer.shotMotion) return false;
   const target = characterNodeTargetRef(layer.id, nodeId);
-  return layer.animationClip.tracks.some(
+  return layer.shotMotion.tracks.some(
     (track) =>
       sameAnimationTarget(track.target, target) &&
       (track.keys.length > 1 ||
@@ -303,9 +281,9 @@ export function hasCharacterNodeCompositeKeyOutgoingInterval(
   nodeId: CharacterNodeId,
   timeMs: number,
 ): boolean {
-  if (!layer || layer.animationClip?.version !== 3) return false;
+  if (!layer || !layer.shotMotion) return false;
   return hasTargetOutgoingInterval(
-    layer.animationClip.tracks,
+    layer.shotMotion.tracks,
     characterNodeTargetRef(layer.id, nodeId),
     timeMs,
   );
@@ -317,9 +295,9 @@ export function characterNodeCompositeKeyEasing(
   nodeId: CharacterNodeId,
   timeMs: number,
 ): AnimationInterpolation | null {
-  if (!layer || layer.animationClip?.version !== 3) return null;
+  if (!layer || !layer.shotMotion) return null;
   return targetCompositeKeyEasing(
-    layer.animationClip.tracks,
+    layer.shotMotion.tracks,
     characterNodeTargetRef(layer.id, nodeId),
     timeMs,
   );
@@ -442,7 +420,7 @@ export class CharacterNodeMotionService {
       validatedRelChanges,
     );
     if (nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimation(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -456,7 +434,7 @@ export class CharacterNodeMotionService {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     if (input.timeMs === 0) throw new Error('0 秒基础姿势关键帧不可删除。');
-    const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
+    const clip = layer.shotMotion;
     if (!clip) throw new Error('找不到要删除的动作关键帧。');
     const nextTracks = deleteTargetKeyAtTime(
       clip.tracks,
@@ -467,7 +445,7 @@ export class CharacterNodeMotionService {
         missingMessage: '找不到要删除的动作关键帧。',
       },
     );
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimation(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -479,33 +457,12 @@ export class CharacterNodeMotionService {
     input: CharacterNodeMotionKeyTargetInput & { fromTimeMs: number; toTimeMs: number },
   ): Project {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
-    if (!isValidFrameTime(input.fromTimeMs)) {
-      throw new Error('源关键帧时间必须在项目帧网格上。');
-    }
-    if (!isValidFrameTime(input.toTimeMs)) {
-      throw new Error('目标时间必须在项目帧网格上。');
-    }
-    if (input.fromTimeMs === 0) {
-      throw new Error('0 秒基础姿势关键帧不可移动。');
-    }
-    if (input.toTimeMs === 0) {
-      throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
-    }
-    const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
+    const retime = characterKeyRetimeInput(input.fromTimeMs, input.toTimeMs);
+    const clip = layer.shotMotion;
     if (!clip) throw new Error('找不到要移动的动作关键帧。');
-    const target = characterNodeTargetRef(layer.id, input.nodeId);
-    const plan = planTargetKeysRetime(
-      clip.tracks,
-      target,
-      shot.durationMs,
-      { fromTimesMs: [input.fromTimeMs], deltaMs: input.toTimeMs - input.fromTimeMs },
-      CHARACTER_RETIME_POLICY,
-    );
-    if (!plan.changed) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
-      ...clip,
-      tracks: applyTargetKeyMoves(clip.tracks, target, plan.moves),
-    });
+    const tracks = retimeTargetKeys(clip.tracks, characterNodeTargetRef(layer.id, input.nodeId), shot.durationMs, retime, CHARACTER_RETIME_POLICY);
+    if (tracks === clip.tracks) return project;
+    return replaceLayerAnimation(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   /** Plan an atomic multi-key shift on this Character Node, rejecting the whole batch on invalid target. */
@@ -515,7 +472,7 @@ export class CharacterNodeMotionService {
   ): CharacterNodeMotionBatchRetimePlan {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
     const plan = planTargetKeysRetime(
-      layer.animationClip?.version === 3 ? layer.animationClip.tracks : [],
+      layer.shotMotion?.tracks ?? [],
       characterNodeTargetRef(layer.id, input.nodeId),
       shot.durationMs,
       {
@@ -534,20 +491,20 @@ export class CharacterNodeMotionService {
     project: Project,
     input: CharacterNodeMotionBatchRetimeInput,
   ): Project {
-    const plan = this.planCompositeKeysRetime(project, input);
-    if (!plan.changed) return project;
     const { shot, layer } = requireEditableNodeClipContext(project, input);
-    const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
-    if (!clip) throw new Error('找不到要移动的动作关键帧。');
-    const nextTracks = applyTargetKeyMoves(
-      clip.tracks,
+    const clip = layer.shotMotion;
+    const tracks = retimeTargetKeys(
+      clip?.tracks ?? [],
       characterNodeTargetRef(layer.id, input.nodeId),
-      plan.moves,
+      shot.durationMs,
+      {
+        fromTimesMs: input.fromTimesMs,
+        ...(input.deltaFrames !== undefined ? { deltaFrames: input.deltaFrames } : { deltaMs: input.deltaMs }),
+      },
+      CHARACTER_RETIME_POLICY,
     );
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
-      ...clip,
-      tracks: nextTracks,
-    });
+    if (!clip || tracks === clip.tracks) return project;
+    return replaceLayerAnimation(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   /** Atomically write/update all 5 transform Property Tracks at `targetTimeMs` from a copied evaluated pose. */
@@ -639,8 +596,8 @@ export class CharacterNodeMotionService {
       relPose,
       { invalidFrameMessage: '请先将播放头移到镜头内的有效帧。' },
     );
-    if (layer.animationClip && nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    if (layer.shotMotion && nextTracks === clip.tracks) return project;
+    return replaceLayerAnimation(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });
@@ -657,7 +614,7 @@ export class CharacterNodeMotionService {
     const { shot, layer } = requireEditableNodeClipContext(project, input);
     if (!isValidFrameTime(input.timeMs)) throw new Error('请选择有效帧时间。');
     const easing = AnimationInterpolationSchema.parse(input.interpolationToNext);
-    const clip = layer.animationClip?.version === 3 ? layer.animationClip : undefined;
+    const clip = layer.shotMotion;
     const compositeTimes = characterNodeCompositeKeyTimes(layer, input.nodeId);
     if (!clip || !compositeTimes.includes(input.timeMs)) {
       throw new Error('找不到要修改补间的动作关键帧。');
@@ -670,7 +627,7 @@ export class CharacterNodeMotionService {
       { missingOutgoingMessage: '当前关键帧没有可修改的补间区间。' },
     );
     if (nextTracks === clip.tracks) return project;
-    return replaceLayerNodeAnimationClip(project, shot.id, layer.id, {
+    return replaceLayerAnimation(project, shot.id, layer.id, {
       ...clip,
       tracks: nextTracks,
     });

@@ -14,6 +14,8 @@ interface CharacterBodyPoseControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
+  embedded?: boolean;
 }
 
 export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): React.JSX.Element | null {
@@ -24,7 +26,7 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
     : null;
 }
 
-function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseControlProps & {
+function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
   const { currentTimeMs } = useTimelineUi();
@@ -45,8 +47,8 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
   const protectedParts = characterFaceAndMouthPartIds(character);
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
-    (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(({ target, visible }) => visible && target.partId === partId)));
-  const currentPreview = !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
+    (!layer.shotMotion?.adaptiveBasis || layer.shotMotion.adaptiveBasis.parts.some(({ target, visible }) => visible && target.partId === partId)));
+  const currentPreview = taskActive && !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
     preview.timeMs === timeMs && preview.poseId === pose?.id ? preview : undefined;
 
   useLayoutEffect(() => {
@@ -57,7 +59,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
         onDraft?.(null);
       }
     };
-  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs]);
+  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs, taskActive]);
 
   function cancelPreview(): void {
     if (draftActive.current) onDraft?.(null);
@@ -88,7 +90,7 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
   }
 
   function previewPose(selected: CharacterBodyPose): void {
-    if (assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
+    if (!taskActive || assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
     cancelPreview();
     setActivePoseId(selected.id);
     try {
@@ -133,13 +135,8 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
     }
   }
 
-  return <details className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
-    const open = event.currentTarget.open;
-    setExpanded(open);
-    if (!open) cancelPreview();
-  }}>
-    <summary>身体姿势</summary>
-    {expanded && pose ? <>
+  const body = <>
+    {(embedded || expanded) && pose ? <>
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
         layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !onDraft || assemblingArm} onSelect={previewPose} />
       <div className="animation-curve-fields">
@@ -167,5 +164,16 @@ function BodyPoseForm({ snapshot, shot, layer, character }: CharacterBodyPoseCon
     </details> : null}
     {notice ? <p role="status">{notice}</p> : null}
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-body-pose">{body}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-body-pose" onToggle={(event) => {
+    const open = event.currentTarget.open;
+    setExpanded(open);
+    if (!open) cancelPreview();
+  }}>
+    <summary>身体姿势</summary>
+    {body}
   </details>;
 }

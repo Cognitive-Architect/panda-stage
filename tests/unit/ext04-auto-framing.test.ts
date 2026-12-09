@@ -9,12 +9,10 @@ import {
   prepareSpeakerFocusCamera,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
-  ProjectV45Schema,
   resolveShotAutoFraming,
   resolveSpeakerFocusCamera,
   setShotCameraAutoFraming,
   setShotCameraMode,
-  ShotCameraV45Schema,
   ShotService,
   solveCameraCenterForWorldPoint,
   type Project,
@@ -329,20 +327,6 @@ describe('EXT-04 Auto-framing follow zoom & normalized screen target (u, v) (#14
     });
 
     // Frozen v45 reader rejects autoFraming
-    expect(
-      ShotCameraV45Schema.safeParse({
-        mode: 'speaker-focus',
-        keys: [],
-        autoFraming: { zoom: 2.0 },
-      }).success,
-    ).toBe(false);
-    expect(
-      ProjectV45Schema.safeParse({
-        ...updated,
-        schemaVersion: 45,
-      }).success,
-    ).toBe(false);
-
     // Undo / Redo through EditorProjectStore
     const store = new EditorProjectStore();
     store.open('D:/PandaStage-Acceptance/ext04-test', base);

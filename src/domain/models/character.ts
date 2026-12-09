@@ -70,15 +70,6 @@ export const DEFAULT_BODY_PLACEMENT: Readonly<BodyPlacement> = Object.freeze({
   scale: 1,
 });
 
-/** Historical Face placement before C03 added per-part transforms. */
-export const FacePlacementV10Schema = z
-  .object({
-    offsetX: FiniteNumberSchema,
-    offsetY: FiniteNumberSchema,
-    scale: FiniteNumberSchema.positive(),
-  })
-  .strict();
-
 /** Head translation, scale, and static transform relative to its Character. */
 const HeadPlacementV22Schema = z
   .object({
@@ -87,15 +78,6 @@ const HeadPlacementV22Schema = z
     scale: FiniteNumberSchema.positive(),
     rotationDeg: FiniteNumberSchema.min(-180).max(180).default(0),
     flipX: z.boolean().default(false),
-  })
-  .strict();
-
-/** Historical Head placement before C03 added per-part transforms. */
-export const HeadPlacementV10Schema = z
-  .object({
-    offsetX: FiniteNumberSchema,
-    offsetY: FiniteNumberSchema,
-    scale: FiniteNumberSchema.positive(),
   })
   .strict();
 
@@ -111,14 +93,6 @@ const CharacterHeadV22Schema = z
   .object({
     assetId: IdSchema,
     placement: HeadPlacementV22Schema,
-    pivot: HeadPivotV22Schema,
-  })
-  .strict();
-
-const CharacterHeadV10Schema = z
-  .object({
-    assetId: IdSchema,
-    placement: HeadPlacementV10Schema,
     pivot: HeadPivotV22Schema,
   })
   .strict();
@@ -265,20 +239,6 @@ const CharacterPartImageVisualSourceV22Schema = z
   })
   .strict();
 
-const CharacterPartFlaGraphicVisualSourceV22Schema = z
-  .object({
-    kind: z.literal('fla-graphic'),
-    animationId: IdSchema,
-    instanceTransformOverrides:
-      FlaGraphicInstanceTransformOverridesV22Schema.optional(),
-  })
-  .strict();
-
-export const CharacterPartVisualSourceV22Schema = z.discriminatedUnion('kind', [
-  CharacterPartImageVisualSourceV22Schema,
-  CharacterPartFlaGraphicVisualSourceV22Schema,
-]);
-
 export const CharacterPartFlaGraphicNodePathSchema = z
   .array(z.string().trim().min(1).max(1024))
   .min(1)
@@ -316,15 +276,6 @@ const CharacterPartBaseShape = {
   visible: z.boolean(),
   displayName: NameSchema.optional(),
 };
-
-/** Historical v15-v17 image-only Part shape. */
-export const CharacterPartV17Schema = z
-  .object({
-    ...CharacterPartBaseShape,
-    assetId: IdSchema,
-    imageMapping: CharacterPartImageMappingV22Schema,
-  })
-  .strict();
 
 function validateCharacterPartVisualSource(
   part: {
@@ -389,16 +340,6 @@ function validateCharacterPartVisualSource(
     });
   }
 }
-
-const CharacterPartV22Schema = z
-  .object({
-    ...CharacterPartBaseShape,
-    assetId: IdSchema.optional(),
-    imageMapping: CharacterPartImageMappingV22Schema.optional(),
-    visualSource: CharacterPartVisualSourceV22Schema.optional(),
-  })
-  .strict()
-  .superRefine(validateCharacterPartVisualSource);
 
 const CharacterPartCurrentSchema = z
   .object({
@@ -475,23 +416,6 @@ function validateAdaptivePartsUniqueness(
     sourceIds.add(part.source.sourceId);
   });
 }
-
-const AdaptivePartsCharacterV22Schema = z
-  .object({
-    ...AdaptivePartsCharacterBaseShape,
-    parts: z.array(CharacterPartV22Schema).min(1),
-  })
-  .strict()
-  .superRefine(validateAdaptivePartsUniqueness);
-
-/** Frozen v23 Adaptive Parts character before face/expression/head bindings. */
-const AdaptivePartsCharacterV23Schema = z
-  .object({
-    ...AdaptivePartsCharacterBaseShape,
-    parts: z.array(CharacterPartCurrentSchema).min(1),
-  })
-  .strict()
-  .superRefine(validateAdaptivePartsUniqueness);
 
 /** A Graphic face is always a frozen instance, never a raster-cache identity. */
 const CharacterFaceGraphicSourceV22Schema = z.object({
@@ -641,139 +565,11 @@ const AdaptivePartsCharacterV24Schema = z
   .superRefine(validateAdaptivePartsUniqueness)
   .superRefine(validateAdaptivePartsFaceAndHeadBindings);
 
-const CompositeCharacterV11Schema = z
-  .object({
-    ...CharacterBaseShape,
-    mode: z.literal('composite'),
-    bodyAssetId: IdSchema,
-    facePlacement: FacePlacementV22Schema,
-    head: CharacterHeadV22Schema.optional(),
-    talkingHeadMotionIntensityPercent:
-      TalkingHeadMotionIntensityPercentV22Schema,
-  })
-  .strict();
-
-const CompositeCharacterV9Schema = z
-  .object({
-    ...CharacterBaseShape,
-    mode: z.literal('composite'),
-    bodyAssetId: IdSchema,
-    facePlacement: FacePlacementV10Schema,
-    head: CharacterHeadV10Schema.optional(),
-  })
-  .strict();
-
-const CompositeCharacterV8Schema = z
-  .object({
-    ...CharacterBaseShape,
-    mode: z.literal('composite'),
-    bodyAssetId: IdSchema,
-    facePlacement: FacePlacementV10Schema,
-  })
-  .strict();
-
-const CompositeCharacterV10Schema = z
-  .object({
-    ...CharacterBaseShape,
-    mode: z.literal('composite'),
-    bodyAssetId: IdSchema,
-    facePlacement: FacePlacementV10Schema,
-    head: CharacterHeadV10Schema.optional(),
-    talkingHeadMotionIntensityPercent:
-      TalkingHeadMotionIntensityPercentV22Schema,
-  })
-  .strict();
-
-/** Historical v8 Character data: composite Body + Face, with no Head field. */
-export const CharacterV8Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterV8Schema,
-]);
-
-/** Historical v9 Character data, before persisted talking-head intensity. */
-export const CharacterV9Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterV9Schema,
-]);
-
-/** Historical v10 Character data, before static Head/Face transforms. */
-export const CharacterV10Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterV10Schema,
-]);
-
-/** Historical v11 Character data, before independent Body placement. */
-export const CharacterV11Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterV11Schema,
-]);
-
-export const AdaptivePartsCharacterV17Schema = z
-  .object({
-    ...AdaptivePartsCharacterBaseShape,
-    parts: z.array(CharacterPartV17Schema).min(1),
-  })
-  .strict()
-  .superRefine(validateAdaptivePartsUniqueness);
-
-/** Strict persisted Character shape accepted by Project schema v15-v17. */
-export const CharacterV17Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterSchema,
-  AdaptivePartsCharacterV17Schema,
-]);
-
-/**
- * Current Character data is explicit about whether its face assets represent
- * a complete image or a reusable face placed over a shared body. Body/face
- * assembly is intentionally a later section; this schema only owns the
- * persisted configuration and its references.
- */
-export const CharacterV19Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterSchema,
-  AdaptivePartsCharacterV22Schema,
-]);
-
 const CharacterFaceV22Shape = {
   baseAssetId: IdSchema.optional(),
   expressions: z.array(CharacterExpressionV22Schema).min(1),
   mouthOpenVisualSource: CharacterFaceGraphicSourceV22Schema.optional(),
 };
-
-export const CharacterV22Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema.extend(CharacterFaceV22Shape),
-  CompositeCharacterSchema.extend(CharacterFaceV22Shape),
-  AdaptivePartsCharacterV22Schema,
-]).superRefine((character, context) => {
-  if (character.mode === 'adaptive-parts') return;
-  if (character.mouthOpenAssetId && character.mouthOpenVisualSource) {
-    context.addIssue({ code: 'custom', path: ['mouthOpenVisualSource'], message: 'Mouth requires a single visual source.' });
-  }
-});
-
-/** Frozen v23 Character contract before AdaptiveParts face/expression/head bindings. */
-export const CharacterV23Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema.extend(CharacterFaceV22Shape),
-  CompositeCharacterSchema.extend(CharacterFaceV22Shape),
-  AdaptivePartsCharacterV23Schema,
-]).superRefine((character, context) => {
-  if (character.mode === 'adaptive-parts') return;
-  if (character.mouthOpenAssetId && character.mouthOpenVisualSource) {
-    context.addIssue({ code: 'custom', path: ['mouthOpenVisualSource'], message: 'Mouth requires a single visual source.' });
-  }
-});
-
-export const CharacterV24Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema.extend(CharacterFaceV22Shape),
-  CompositeCharacterSchema.extend(CharacterFaceV22Shape),
-  AdaptivePartsCharacterV24Schema,
-]).superRefine((character, context) => {
-  if (character.mode === 'adaptive-parts') return;
-  if (character.mouthOpenAssetId && character.mouthOpenVisualSource) {
-    context.addIssue({ code: 'custom', path: ['mouthOpenVisualSource'], message: 'Mouth requires a single visual source.' });
-  }
-});
 
 export const TalkingAnimationPlaybackSchema = z.object({
   firstFrame: z.number().int().nonnegative(),
@@ -791,15 +587,6 @@ const TalkingAnimationShape = {
   ...TalkingAnimationV25Shape,
   talkingAnimationPlayback: TalkingAnimationPlaybackSchema.optional(),
 };
-export const CharacterV25Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema.extend({ ...CharacterFaceV22Shape, ...TalkingAnimationV25Shape }),
-  CompositeCharacterSchema.extend({ ...CharacterFaceV22Shape, ...TalkingAnimationV25Shape }),
-  AdaptivePartsCharacterV24Schema.safeExtend(TalkingAnimationV25Shape),
-]).superRefine((character, context) => {
-  if (character.mode !== 'adaptive-parts' && character.mouthOpenAssetId && character.mouthOpenVisualSource) {
-    context.addIssue({ code: 'custom', path: ['mouthOpenVisualSource'], message: 'Mouth requires a single visual source.' });
-  }
-});
 
 function validateMouthSource(character: { mode: string; mouthOpenAssetId?: string; mouthOpenVisualSource?: unknown },
   context: z.RefinementCtx) {
@@ -812,9 +599,6 @@ function validateMouthSource(character: { mode: string; mouthOpenAssetId?: strin
 const SingleImageCharacterV26Schema = SingleImageCharacterSchema.extend({ ...CharacterFaceV22Shape, ...TalkingAnimationShape });
 const CompositeCharacterV26Schema = CompositeCharacterSchema.extend({ ...CharacterFaceV22Shape, ...TalkingAnimationShape });
 const AdaptivePartsCharacterV26Schema = AdaptivePartsCharacterV24Schema.safeExtend(TalkingAnimationShape);
-export const CharacterV26Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema, CompositeCharacterV26Schema, AdaptivePartsCharacterV26Schema,
-]).superRefine(validateMouthSource);
 
 export const MouthPoseCategorySchema = z.enum(['rest', 'open', 'wide', 'round', 'closed']);
 export const MouthPoseSourceSchema = z.discriminatedUnion('kind', [
@@ -853,11 +637,6 @@ export type MouthPose = z.infer<typeof MouthPoseSchema>;
 export type MouthPoseSet = z.infer<typeof MouthPoseSetSchema>;
 
 const MouthPoseShape = { mouthPoseSet: MouthPoseSetSchema.optional() };
-export const CharacterV27Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema.safeExtend(MouthPoseShape),
-  CompositeCharacterV26Schema.safeExtend(MouthPoseShape),
-  AdaptivePartsCharacterV26Schema.safeExtend(MouthPoseShape),
-]).superRefine(validateMouthSource);
 
 export const CharacterActionPlacementSchema = z.object({
   offsetX: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
@@ -1269,15 +1048,6 @@ export const CharacterMotionMappingSchema = z.object({
   return new Set(rules.map(({ sourcePartId }) => sourcePartId)).size === rules.length && new Set(targets).size === targets.length;
 }, 'Each mapped source and selected target part must be unique.');
 
-const CharacterActionsShape = {
-  actions: z.array(BakedCharacterActionSchema).max(64).optional(),
-};
-
-const CharacterV28Fields = { ...MouthPoseShape, ...CharacterActionsShape };
-const SingleImageCharacterV28Schema = SingleImageCharacterV26Schema.safeExtend(CharacterV28Fields);
-const CompositeCharacterV28Schema = CompositeCharacterV26Schema.safeExtend(CharacterV28Fields);
-const AdaptivePartsCharacterV28Schema = AdaptivePartsCharacterV26Schema.safeExtend(CharacterV28Fields);
-
 function validateNamedActions(character: { actions?: CharacterAction[] }, context: z.RefinementCtx): void {
   const actions = character.actions ?? [];
   const actionIds = new Set<string>();
@@ -1295,10 +1065,6 @@ function validateNamedActions(character: { actions?: CharacterAction[] }, contex
   });
 }
 
-export const CharacterV28Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV28Schema, CompositeCharacterV28Schema, AdaptivePartsCharacterV28Schema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions);
-
 const ExpressionTalkingSourceSchema = z.object({
   animationId: IdSchema,
   playback: TalkingAnimationPlaybackSchema,
@@ -1308,9 +1074,6 @@ export type ExpressionTalkingSource = z.infer<typeof ExpressionTalkingSourceSche
 const ExpressionTalkingShape = {
   expressionTalkingSources: z.record(IdSchema, ExpressionTalkingSourceSchema).optional(),
 };
-const SingleImageCharacterWithTalkingSchema = SingleImageCharacterV28Schema.safeExtend(ExpressionTalkingShape);
-const CompositeCharacterWithTalkingSchema = CompositeCharacterV28Schema.safeExtend(ExpressionTalkingShape);
-const AdaptivePartsCharacterV34Schema = AdaptivePartsCharacterV28Schema.safeExtend(ExpressionTalkingShape);
 const CurrentCharacterActionsShape = {
   actions: z.array(CharacterActionV37Schema).max(64).optional(),
 };
@@ -1355,10 +1118,6 @@ function validateExpressionTalkingSources(character: {
   }
 }
 
-export const CharacterV34Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterWithTalkingSchema, CompositeCharacterWithTalkingSchema, AdaptivePartsCharacterV34Schema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
-
 const CharacterCurrentSchema = z.discriminatedUnion('mode', [
   SingleImageCharacterV26Schema.safeExtend({
     ...CurrentCharacterFields,
@@ -1369,30 +1128,6 @@ const CharacterCurrentSchema = z.discriminatedUnion('mode', [
     importProvenance: ResourceImportProvenanceSchema.optional(),
   }),
   AdaptivePartsCharacterCurrentSchema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
-
-export const CharacterV39Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  CompositeCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  AdaptivePartsCharacterV39Schema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
-
-export const CharacterV35Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  CompositeCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  AdaptivePartsCharacterV35Schema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
-
-export const CharacterV36Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  CompositeCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  AdaptivePartsCharacterV36Schema,
-]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
-
-export const CharacterV37Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  CompositeCharacterV26Schema.safeExtend(CurrentCharacterFields),
-  AdaptivePartsCharacterV37Schema,
 ]).superRefine(validateMouthSource).superRefine(validateNamedActions).superRefine(validateExpressionTalkingSources);
 
 export type CharacterFaceGraphicSource = z.infer<typeof CharacterFaceGraphicSourceSchema>;
@@ -1455,21 +1190,6 @@ export function resolveMouthVisualSource(
 ): CharacterFaceSource | null {
   return character.mouthOpenVisualSource ?? (character.mouthOpenAssetId ? { kind: 'image', assetId: character.mouthOpenAssetId } : null);
 }
-
-/** Strict persisted Character shape accepted by Project schema v14. */
-export const CharacterV14Schema = z.discriminatedUnion('mode', [
-  SingleImageCharacterSchema,
-  CompositeCharacterSchema,
-]);
-
-/**
- * Historical v2-v6 Character shape. Keep this independent from the current
- * discriminated union so opening an old project does not require fields that
- * did not exist when that project was written.
- */
-export const CharacterV6Schema = z
-  .object(CharacterBaseShape)
-  .strict();
 
 export const VoiceProfileV22Schema = z
   .object({
@@ -1677,9 +1397,4 @@ export type AdaptivePartsCharacter = Extract<
   Character,
   { mode: 'adaptive-parts' }
 >;
-export type CharacterV8 = z.infer<typeof CharacterV8Schema>;
-export type CharacterV9 = z.infer<typeof CharacterV9Schema>;
-export type CharacterV10 = z.infer<typeof CharacterV10Schema>;
-export type CharacterV11 = z.infer<typeof CharacterV11Schema>;
-export type CharacterV6 = z.infer<typeof CharacterV6Schema>;
 export type VoiceProfile = z.infer<typeof VoiceProfileSchema>;

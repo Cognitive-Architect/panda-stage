@@ -262,4 +262,122 @@ describe('EditorProjectStore', () => {
       revision: 4,
     });
   });
+
+  it('commits formal edits through editProject / editProjectWithResult and preserves redo on net-zero edits', () => {
+    const store = new EditorProjectStore();
+    const project = { ...migrateProject(exampleProject), name: 'Edit Transaction' };
+    store.open('C:/projects/edit-tx', project);
+
+    const edited = store.editProject(
+      (current) => ({ ...current, name: 'Renamed' }),
+      'Rename project',
+    );
+    expect(edited.name).toBe('Renamed');
+    expect(store.getSnapshot()?.revision).toBe(1);
+    expect(store.getSnapshot()?.dirty).toBe(true);
+
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()?.project.name).toBe('Edit Transaction');
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+
+    // Reference-equal and value-equal net-zero edits must not bump revision or wipe redo.
+    const revisionBefore = store.getSnapshot()!.revision;
+    const sameRef = store.editProjectWithResult(
+      (current) => ({ project: current, value: 'ref-noop' }),
+      'No-op ref',
+    );
+    expect(sameRef.changed).toBe(false);
+    expect(sameRef.value).toBe('ref-noop');
+    expect(store.getSnapshot()?.revision).toBe(revisionBefore);
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+
+    const sameValue = store.editProjectWithResult(
+      (current) => ({ project: { ...current }, value: 'val-noop' }),
+      'No-op val',
+    );
+    expect(sameValue.changed).toBe(false);
+    expect(store.getSnapshot()?.revision).toBe(revisionBefore);
+    expect(store.history.getSnapshot().redoCount).toBe(1);
+  });
+
+  it('enforces EditorProjectStaleGuard across revision/reopen changes without blocking valid edits', () => {
+    const store = new EditorProjectStore();
+    const project = { ...migrateProject(exampleProject), name: 'Guarded' };
+    store.open('C:/projects/guarded', project);
+    const captured = store.getSnapshot()!;
+    const instanceId = store.getProjectInstanceId();
+    const capturedJson = JSON.stringify(captured.project);
+
+    // Valid guarded edit succeeds.
+    const next = store.editProject(
+      (current) => ({ ...current, name: 'Guarded v2' }),
+      {
+        label: 'Guarded rename',
+        guard: {
+          snapshot: captured,
+          projectInstanceId: instanceId,
+          projectJson: capturedJson,
+          onStale: () => new Error('STALE_EDIT'),
+        },
+      },
+    );
+    expect(next.name).toBe('Guarded v2');
+
+    // Reusing the old captured snapshot must throw STALE_EDIT without modifying state.
+    expect(() =>
+      store.editProject((current) => ({ ...current, name: 'Late write' }), {
+        label: 'Late rename',
+        guard: {
+          snapshot: captured,
+          projectInstanceId: instanceId,
+          projectJson: capturedJson,
+          onStale: () => new Error('STALE_EDIT'),
+        },
+      }),
+    ).toThrow('STALE_EDIT');
+    expect(store.getSnapshot()?.project.name).toBe('Guarded v2');
+
+    // Closing the project must also route guarded edits through onStale rather than generic no-project error.
+    const latest = store.getSnapshot()!;
+    store.clear();
+    expect(() =>
+      store.editProject((current) => ({ ...current, name: 'After close' }), {
+        label: 'After close',
+        guard: {
+          snapshot: latest,
+          projectInstanceId: instanceId,
+          onStale: () => new Error('STALE_AFTER_CLOSE'),
+        },
+      }),
+    ).toThrow('STALE_AFTER_CLOSE');
+  });
+
+  it('preserves coalescing, saved baseline dirty tracking, and Undo/Redo without retaining transient commit JSON (B-R001)', () => {
+    const store = new EditorProjectStore();
+    const initial = { ...migrateProject(exampleProject), name: 'Initial' };
+    store.open('C:/projects/br001', initial);
+
+    // Coalesced gesture updates collapse into one History entry.
+    store.editProject((current) => ({ ...current, name: 'Drag Step 1' }), {
+      label: 'Rename gesture',
+      history: { coalescing: { key: 'rename-gesture', gestureId: 'gesture-1' } },
+    });
+    store.editProject((current) => ({ ...current, name: 'Drag Step 2' }), {
+      label: 'Rename gesture',
+      history: { coalescing: { key: 'rename-gesture', gestureId: 'gesture-1' } },
+    });
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, revision: 2, project: { name: 'Drag Step 2' } });
+
+    // Mark saved at Drag Step 2, then Undo -> dirty must become true (differs from saved baseline).
+    store.markSaved(store.getSnapshot()!.project, store.getSnapshot()!.revision);
+    expect(store.getSnapshot()?.dirty).toBe(false);
+
+    expect(store.undo()).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ dirty: true, revision: 3, project: { name: 'Initial' } });
+
+    // Redo back to Drag Step 2 -> dirty must become false again against the saved baseline.
+    expect(store.redo()).toBe(true);
+    expect(store.getSnapshot()).toMatchObject({ dirty: false, revision: 4, project: { name: 'Drag Step 2' } });
+  });
 });

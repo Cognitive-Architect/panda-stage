@@ -7,6 +7,7 @@ import {
   type DialogueGestureContext,
   type DialogueGestureIdentity,
 } from '../../src/renderer/features/timeline/dialogueGesture';
+import { takeClipPointerSession } from '../../src/renderer/features/timeline/useClipPointerSession';
 
 const identity: DialogueGestureIdentity = {
   projectRoot: 'D:\\project-a',
@@ -20,6 +21,28 @@ const current: DialogueGestureContext = {
   selectedDialogueId: identity.dialogueId,
   dialogueIds: [identity.dialogueId],
 };
+
+it('ends a clip pointer session once, ignoring an older release and capture reentry', () => {
+  const pointer = { pointerId: 1, timeStamp: 200 };
+  const listeners = new AbortController();
+  const draft = { endMs: 300 };
+  const releasePointerCapture = vi.fn(() => {
+    expect(listeners.signal.aborted).toBe(true);
+    expect(takeClipPointerSession(ref, pointer)).toBeUndefined();
+  });
+  const ref = {
+    current: {
+      pointer, listeners, draft, projectInstanceId: 1, revision: 1,
+      capture: { hasPointerCapture: () => true, releasePointerCapture } as unknown as HTMLElement,
+    },
+  };
+  expect(takeClipPointerSession(ref, { ...pointer, pointerId: 2 })).toBeUndefined();
+  expect(takeClipPointerSession(ref, { ...pointer, timeStamp: 100 })).toBeUndefined();
+  expect(releasePointerCapture).not.toHaveBeenCalled();
+  expect(takeClipPointerSession(ref, pointer)).toBe(draft);
+  expect(takeClipPointerSession(ref, pointer)).toBeUndefined();
+  expect(releasePointerCapture).toHaveBeenCalledExactlyOnceWith(pointer.pointerId);
+});
 
 describe('Dialogue gesture target identity', () => {
   it('allows one normal pointerup against the same target identity', () => {

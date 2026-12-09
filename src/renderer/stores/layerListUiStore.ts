@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { eligibleSelectionIds, sameSelectionIds, toggleSelectionId } from '../ui/selectionIds';
 import type { EditorProjectStore } from './EditorProjectStore';
 import { editorProjectStore } from './EditorProjectStore';
 import type { ShotStore } from './shotStore';
@@ -99,10 +100,7 @@ export class LayerListUiStore {
     this.reconcile();
     const eligible = this.eligibleBatchLayerIds();
     if (!eligible.has(layerId)) return;
-    const current = this.state.batchSelectedLayerIds;
-    const next = current.includes(layerId)
-      ? current.filter((id) => id !== layerId)
-      : [...current, layerId];
+    const next = toggleSelectionId(this.state.batchSelectedLayerIds, layerId);
     this.state = { ...this.state, batchSelectedLayerIds: next };
     this.emit();
   }
@@ -110,13 +108,8 @@ export class LayerListUiStore {
   setBatchSelectedLayerIds(layerIds: readonly string[]): void {
     this.reconcile();
     const eligible = this.eligibleBatchLayerIds();
-    const next = Array.from(new Set(layerIds)).filter((id) => eligible.has(id));
-    if (
-      next.length === this.state.batchSelectedLayerIds.length &&
-      next.every((id, index) => id === this.state.batchSelectedLayerIds[index])
-    ) {
-      return;
-    }
+    const next = eligibleSelectionIds(layerIds, eligible);
+    if (sameSelectionIds(next, this.state.batchSelectedLayerIds)) return;
     this.state = { ...this.state, batchSelectedLayerIds: next };
     this.emit();
   }

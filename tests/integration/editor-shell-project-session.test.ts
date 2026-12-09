@@ -1,7 +1,7 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject, type Project } from '../../src/domain';
 import {
   AutosaveService,
   type AutosaveClock,
@@ -101,7 +101,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
       projectFilePath: `${request.projectRoot}\\project.json`,
       project: request.project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     },
   }));
   const sessionApi: ProjectSessionApi = {
@@ -114,7 +114,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
           projectFilePath: `${projectRoot}\\project.json`,
           project: PROJECT,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       };
     }),
@@ -130,7 +130,7 @@ function createSession(recoveryCandidate: RecoveryCandidate | null) {
             id: expectedProjectId,
           }),
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       };
     }),
@@ -501,7 +501,7 @@ describe('EditorShell project session integration', () => {
           projectFilePath: `${projectRoot}\\project.json`,
           project: PROJECT,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       })),
       openRecent: vi.fn(async (projectRoot) => ({
@@ -511,7 +511,7 @@ describe('EditorShell project session integration', () => {
           projectFilePath: `${projectRoot}\\project.json`,
           project: projectB,
           migrated: false,
-          sourceVersion: 1 as const,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
         },
       })),
       track: vi.fn(async (request) => {
@@ -810,5 +810,356 @@ describe('EditorShell project session integration', () => {
     expect(harness.stop).toHaveBeenCalledTimes(1);
     expect(harness.stop).toHaveBeenCalledWith(PROJECT_ROOT);
     expect(harness.createController).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders dismissible recovery errors, re-detect action, and dismissible status feedback (#1610)', async () => {
+    const recoveryCandidate = candidate(PROJECT);
+    const harness = createSession(recoveryCandidate);
+    await harness.session.switchProject(PROJECT_ROOT);
+    const beforeSnapshot = harness.store.getSnapshot()!;
+
+    const bannerMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: recoveryCandidate,
+        busy: false,
+        error: {
+          code: 'RECOVERY_NOT_FOUND',
+          message: '未找到该恢复快照，可能已被清理或移动。可重新检测或关闭此提示，当前工程未受影响。',
+          details: `ENOENT: ${recoveryCandidate.recoveryFilePath}`,
+        },
+        onRestore: vi.fn(),
+        onIgnore: vi.fn(),
+        onRedetect: vi.fn(),
+        onDismiss: vi.fn(),
+      }),
+    );
+    expect(bannerMarkup).toContain('data-recovery-error="RECOVERY_NOT_FOUND"');
+    expect(bannerMarkup).toContain('data-testid="recovery-error-message"');
+    expect(bannerMarkup).toContain('未找到该恢复快照');
+    expect(bannerMarkup).toContain('data-testid="recovery-redetect"');
+    expect(bannerMarkup).toContain('重新检测');
+    expect(bannerMarkup).toContain('data-testid="recovery-banner-close"');
+    expect(bannerMarkup).toContain('aria-label="关闭恢复提示"');
+    expect(bannerMarkup).toContain('data-testid="recovery-error-details"');
+
+    const commandBarMarkup = renderWorkbenchCommands(beforeSnapshot, {
+      status: '未检测到可恢复快照，已清除失效提示。',
+      onDismissStatus: vi.fn(),
+    });
+    expect(commandBarMarkup).toContain('data-testid="editor-action-status"');
+    expect(commandBarMarkup).toContain('data-testid="dismiss-editor-status"');
+    expect(commandBarMarkup).toContain('aria-label="关闭提示"');
+
+    const launcherMarkup = renderToStaticMarkup(
+      StartScreen({
+        openCandidatePath: '',
+        status: '项目文件损坏或格式不受支持，请检查 project.json。',
+        onDismissStatus: vi.fn(),
+        busy: false,
+        recentRefreshToken: 0,
+        newProjectDialogOpen: false,
+        onOpenCandidatePathChange: vi.fn(),
+        onChooseProjectDirectory: vi.fn(),
+        onOpenProject: vi.fn(),
+        onOpenRecentProject: vi.fn(),
+        onRequestNewProject: vi.fn(),
+      }),
+    );
+    expect(launcherMarkup).toContain('data-testid="project-launcher-status"');
+    expect(launcherMarkup).toContain('data-testid="dismiss-launcher-status"');
+
+    // Dismissing the banner clears only session candidate without mutating formal project state.
+    const dismissed = harness.session.dismissRecoveryCandidate();
+    expect(dismissed.recoveryCandidate).toBeNull();
+    expect(harness.store.getSnapshot()).toBe(beforeSnapshot);
+    expect(harness.store.history.getSnapshot().undoCount).toBe(0);
+  });
+
+  it('guards dirty edits before restore, rejects stale async restore responses, and propagates adopted recovery on save (#1610 R02)', async () => {
+    const recoveredProject = migrateProject({
+      ...structuredClone(exampleProject),
+      name: 'Historical Recovery A',
+    });
+    const recoveryCandidate: RecoveryCandidate = {
+      ...candidate(recoveredProject),
+      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+    };
+    const store = new EditorProjectStore();
+    const update = vi.fn(async () => ({ ok: true as const }));
+    let resolveDelayedRestore!: (value: { ok: true; candidate: RecoveryCandidate }) => void;
+    const restore = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ ok: true; candidate: RecoveryCandidate }>((resolve) => {
+          resolveDelayedRestore = resolve;
+        }),
+    );
+    const sessionApi: ProjectSessionApi = {
+      open: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        value: {
+          projectRoot,
+          projectFilePath: `${projectRoot}\\project.json`,
+          project: PROJECT,
+          migrated: false,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
+        },
+      })),
+      openRecent: vi.fn(),
+      track: vi.fn(async () => ({ ok: true as const })),
+      stop: vi.fn(async () => ({ ok: true as const })),
+      detect: vi.fn(async () => ({
+        ok: true as const,
+        candidate: recoveryCandidate,
+      })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'saved' as const })),
+    };
+    const session = new EditorShellSession({
+      store,
+      sessionApi,
+      autosaveApi: { update, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: {
+        restore,
+        ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+        discard: vi.fn(async () => ({ ok: true as const, discarded: true as const })),
+      },
+      projectSaveApi: {
+        save: vi.fn(async (req) => ({
+          ok: true as const,
+          value: {
+            projectRoot: req.projectRoot,
+            projectFilePath: `${req.projectRoot}\\project.json`,
+            project: req.project,
+            migrated: false,
+            sourceVersion: PROJECT_SCHEMA_VERSION,
+          },
+        })),
+      },
+    });
+
+    await session.switchProject(PROJECT_ROOT);
+    store.updateProject({ ...PROJECT, name: 'Current Dirty B' }, 'Edit B');
+    const dirtyB = store.getSnapshot()!;
+    expect(dirtyB.dirty).toBe(true);
+    expect(dirtyB.revision).toBe(1);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+
+    // 1. Without explicit overwrite confirmation, restore returns dirty conflict and touches nothing.
+    const conflictResult = await session.restoreRecovery();
+    expect(conflictResult).toMatchObject({ ok: false, conflict: 'dirty' });
+    expect(restore).not.toHaveBeenCalled();
+    expect(store.getSnapshot()).toBe(dirtyB);
+    expect(store.history.getSnapshot().undoCount).toBe(1);
+    expect(session.getSnapshot().recoveryCandidate).toEqual(recoveryCandidate);
+
+    // 2. Start explicitly authorized restore, then mutate revision while restore is in flight -> late response rejected!
+    const inFlightRestore = session.restoreRecovery({ allowDirtyOverwrite: true });
+    store.updateProject({ ...PROJECT, name: 'Newer Edit B2 During Flight' }, 'Edit B2');
+    const dirtyB2 = store.getSnapshot()!;
+    expect(dirtyB2.revision).toBe(2);
+    resolveDelayedRestore({ ok: true, candidate: recoveryCandidate });
+
+    const staleOutcome = await inFlightRestore;
+    expect(staleOutcome).toMatchObject({
+      ok: false,
+      error: { code: 'RECOVERY_CONTEXT_CHANGED' },
+    });
+    expect(store.getSnapshot()).toBe(dirtyB2);
+    expect(store.history.getSnapshot().undoCount).toBe(2);
+    expect(session.getSnapshot().recoveryCandidate).toEqual(recoveryCandidate);
+
+    // 3. Retry with explicit authorization and stable revision -> restores cleanly and flushes adoptedRecoveryFilePath + adoptedRecoveryToken on save.
+    const adoptionToken = '11111111-2222-4333-8444-555555555555';
+    restore.mockResolvedValueOnce({
+      ok: true,
+      candidate: recoveryCandidate,
+      adoptionToken,
+    });
+    const restored = await session.restoreRecovery({ allowDirtyOverwrite: true });
+    expect(restored).toEqual({
+      ok: true,
+      candidate: recoveryCandidate,
+      adoptionToken,
+    });
+    expect(store.getSnapshot()).toMatchObject({
+      project: { name: 'Historical Recovery A' },
+      dirty: true,
+      revision: 3,
+    });
+    expect(session.getSnapshot().recoveryCandidate).toBeNull();
+    await session.saveCurrentProject();
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adoptedRecoveryFilePath: recoveryCandidate.recoveryFilePath,
+        adoptedRecoveryToken: adoptionToken,
+      }),
+    );
+  });
+
+  it('keeps save failure state and retry action intact when error feedback is dismissed, and renders stale/conflict recovery controls (#1610 R02/R03/R05)', async () => {
+    const recoveryCandidate = candidate(PROJECT);
+    const harness = createSession(recoveryCandidate);
+    await harness.session.switchProject(PROJECT_ROOT);
+    harness.store.updateProject({ ...PROJECT, name: 'Unsaved Work' });
+    const dirtySnapshot = harness.store.getSnapshot()!;
+
+    // Dismissing feedback hides the banner text, while Save button retains data-save-state="failed" and stays enabled for retry.
+    const dismissedFailedMarkup = renderWorkbenchCommands(dirtySnapshot, {
+      saveState: 'failed',
+      saveFailureFeedbackDismissed: true,
+      status: '',
+      onDismissStatus: vi.fn(),
+    });
+    expect(dismissedFailedMarkup).not.toContain('data-testid="editor-action-status"');
+    expect(dismissedFailedMarkup).toContain('data-save-state="failed"');
+    expect(dismissedFailedMarkup).toContain('aria-label="保存失败，重试保存"');
+    expect(dismissedFailedMarkup).not.toMatch(
+      /<button(?=[^>]*data-testid="quick-action-save")(?=[^>]*disabled="")[^>]*>/u,
+    );
+
+    // Dirty conflict banner shows explicit confirm & cancel actions.
+    const conflictMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: recoveryCandidate,
+        busy: false,
+        dirtyConflict: true,
+        onRestore: vi.fn(),
+        onConfirmDirtyRestore: vi.fn(),
+        onCancelDirtyRestore: vi.fn(),
+        onIgnore: vi.fn(),
+      }),
+    );
+    expect(conflictMarkup).toContain('data-testid="recovery-dirty-conflict"');
+    expect(conflictMarkup).toContain('data-testid="recovery-conflict-confirm"');
+    expect(conflictMarkup).toContain('data-testid="recovery-conflict-cancel"');
+
+    // Stale-against-formal banner communicates conflict clearly and offers explicit discard exit.
+    const staleMarkup = renderToStaticMarkup(
+      RecoveryCandidateBanner({
+        candidate: { ...recoveryCandidate, staleAgainstFormal: true },
+        busy: false,
+        onRestore: vi.fn(),
+        onIgnore: vi.fn(),
+        onRequestDiscard: vi.fn(),
+        onDiscard: vi.fn(),
+        onRedetect: vi.fn(),
+        onDismiss: vi.fn(),
+      }),
+    );
+    expect(staleMarkup).toContain('data-recovery-stale="true"');
+    expect(staleMarkup).toContain('data-testid="recovery-stale-badge"');
+    expect(staleMarkup).toContain('data-testid="recovery-stale-message"');
+    expect(staleMarkup).toContain('data-testid="recovery-discard-request"');
+  });
+
+  it('immediately syncs restored adoption snapshot before a rapid follow-up edit and explicit save against real AutosaveService (#1611 R10)', async () => {
+    const recoveredProject = migrateProject({
+      ...structuredClone(exampleProject),
+      name: 'Recovered Snapshot A',
+    });
+    const recoveryCandidate: RecoveryCandidate = {
+      ...candidate(recoveredProject),
+      recoveryFilePath: `${PROJECT_ROOT}\\recovery\\${PROJECT.id}.4102444800000.recovery.json`,
+    };
+    const store = new EditorProjectStore();
+    const autosave = new AutosaveService({
+      recoveryService: {
+        writeRecovery: vi.fn().mockResolvedValue(undefined),
+      } as unknown as RecoveryService,
+      clock: inertClock,
+    });
+    const update = vi.fn(async (request) => {
+      autosave.update(request);
+      return { ok: true as const };
+    });
+    const sessionApi: ProjectSessionApi = {
+      open: vi.fn(async (projectRoot) => ({
+        ok: true as const,
+        value: {
+          projectRoot,
+          projectFilePath: `${projectRoot}\\project.json`,
+          project: PROJECT,
+          migrated: false,
+          sourceVersion: PROJECT_SCHEMA_VERSION,
+        },
+      })),
+      openRecent: vi.fn(),
+      track: vi.fn(async (request) => {
+        autosave.track(request);
+        return { ok: true as const };
+      }),
+      stop: vi.fn(async (projectRoot) => {
+        await autosave.stop(projectRoot);
+        return { ok: true as const };
+      }),
+      detect: vi.fn(async () => ({
+        ok: true as const,
+        candidate: recoveryCandidate,
+      })),
+      confirmSwitch: vi.fn(async () => ({ outcome: 'saved' as const })),
+    };
+    let settledOnSave: ReadonlySet<string> | null = null;
+    const session = new EditorShellSession({
+      store,
+      sessionApi,
+      autosaveApi: { update, onError: vi.fn(() => vi.fn()) },
+      recoveryApi: {
+        restore: vi.fn(async () => {
+          const adoptionToken = autosave.issueRestoreAdoptionToken(
+            PROJECT_ROOT,
+            recoveryCandidate,
+          );
+          return {
+            ok: true as const,
+            candidate: recoveryCandidate,
+            ...(adoptionToken ? { adoptionToken } : {}),
+          };
+        }),
+        ignore: vi.fn(async () => ({ ok: true as const, retained: true as const })),
+        discard: vi.fn(async () => ({ ok: true as const, discarded: true as const })),
+      },
+      projectSaveApi: {
+        save: vi.fn(async (req) => {
+          settledOnSave = autosave.getSettledRecoveryFileNames(
+            req.projectRoot,
+            'explicit-save',
+          );
+          if (settledOnSave && settledOnSave.size > 0) {
+            autosave.markRecoverySettled(req.projectRoot, settledOnSave);
+          }
+          autosave.markFormalSaved(req.projectRoot, req.project, req.revision ?? 0);
+          return {
+            ok: true as const,
+            value: {
+              projectRoot: req.projectRoot,
+              projectFilePath: `${req.projectRoot}\\project.json`,
+              project: req.project,
+              migrated: false,
+              sourceVersion: PROJECT_SCHEMA_VERSION,
+            },
+          };
+        }),
+      },
+    });
+
+    await session.switchProject(PROJECT_ROOT);
+    const restored = await session.restoreRecovery();
+    expect(restored.ok).toBe(true);
+
+    // Immediately make a follow-up user edit BEFORE calling saveCurrentProject() (without any extra manual syncAutosave between restore and edit).
+    store.updateProject(
+      { ...recoveredProject, name: 'Recovered A + Fast User Edit' },
+      'Fast edit after restore',
+    );
+    const saveResult = await session.saveCurrentProject();
+    expect(saveResult).toMatchObject({ ok: true, acknowledgement: 'current' });
+    // Restore adoption MUST have been synced on the restored snapshot before the fast follow-up edit, so A IS settled on save!
+    expect(settledOnSave).toEqual(
+      new Set([`${PROJECT.id}.4102444800000.recovery.json`]),
+    );
+    expect(store.getSnapshot()).toMatchObject({
+      project: { name: 'Recovered A + Fast User Edit' },
+      dirty: false,
+    });
+    await autosave.stopAll();
   });
 });

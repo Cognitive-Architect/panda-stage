@@ -67,8 +67,8 @@ function layerOf(project: Project, fixture: LegPairFixture) {
 }
 
 function footRotationKeyBones(project: Project, fixture: LegPairFixture, timeMs: number): Set<string> {
-  const clip = layerOf(project, fixture).animationClip;
-  if (clip?.version !== 1) return new Set();
+  const clip = layerOf(project, fixture).shotMotion;
+  if (!clip?.adaptiveBasis) return new Set();
   return new Set(clip.tracks.flatMap((track) =>
     track.target.kind === 'character-bone' &&
     track.property === 'transform.rotationDeg' &&
@@ -190,8 +190,8 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     // One atomic Project write already contains the pelvis offset and every solved leg key.
     const committed = editor.getSnapshot()!.project;
-    const clip = layerOf(committed, fixture).animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = layerOf(committed, fixture).shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const hasKey = (boneId: string, property: string) => clip.tracks.some((track) =>
       track.target.kind === 'character-bone' &&
       track.target.boneId === boneId &&
@@ -389,7 +389,7 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     const plainEditor = new EditorProjectStore();
     plainEditor.open('D:/test-pelvis-locks-plain', withoutCamera);
     const plain = gesture(plainEditor, fixture).preview({ 'transform.offsetY': 60 })!;
-    expect(layerOf(candidate, fixture).animationClip).toEqual(layerOf(plain, fixture).animationClip);
+    expect(layerOf(candidate, fixture).shotMotion).toEqual(layerOf(plain, fixture).shotMotion);
     // The camera is display-only: the formal pose is identical either way.
     for (const timeMs of [0, 250, 500]) {
       expect(evaluateShotAtTime(candidate.shots[0]!, timeMs, candidate))
@@ -408,12 +408,12 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     );
     let next = withClip(second.project, fixture.shotId, second.layer.id);
     const secondLayer = next.shots[0]!.layers.find(({ id }) => id === second.layer.id)!;
-    if (secondLayer.animationClip?.version !== 1) throw new Error('Expected Clip v1');
+    if (!secondLayer.shotMotion?.adaptiveBasis) throw new Error('Expected Clip v1');
     const secondFixture: LegPairFixture = {
       ...fixture,
       project: next,
       layerId: second.layer.id,
-      clipCenter: secondLayer.animationClip.fixedCharacterCenter,
+      clipCenter: secondLayer.shotMotion.adaptiveBasis!.fixedCharacterCenter,
     };
     const service = lockService();
     for (const boneId of [leftFoot, rightFoot]) {
@@ -425,12 +425,12 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     }
     editor.updateProject(next, '新增实例');
     const beforeSecondClip = next.shots[0]!.layers
-      .find(({ id }) => id === second.layer.id)!.animationClip;
+      .find(({ id }) => id === second.layer.id)!.shotMotion;
     const drag = gesture(editor, fixture);
     drag.preview({ 'transform.offsetY': 50 });
     expect(drag.commit()).toBe('committed');
     const committed = editor.getSnapshot()!.project;
-    expect(committed.shots[0]!.layers.find(({ id }) => id === second.layer.id)!.animationClip)
+    expect(committed.shots[0]!.layers.find(({ id }) => id === second.layer.id)!.shotMotion)
       .toEqual(beforeSecondClip);
     for (const boneId of [leftFoot, rightFoot]) {
       const stage = footStage(committed, fixture, 0, boneId);
@@ -536,8 +536,8 @@ describe('pelvis gesture under end-effector locks (#1491)', () => {
     expect(drag.commit()).toBe('committed');
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     const committed = editor.getSnapshot()!.project;
-    const clip = layerOf(committed, fixture).animationClip!;
-    if (clip.version !== 1) throw new Error('Expected Clip v1');
+    const clip = layerOf(committed, fixture).shotMotion!;
+    if (!clip.adaptiveBasis) throw new Error('Expected Clip v1');
     const hasKey = (boneId: string, property: string) => clip.tracks.some((track) =>
       track.target.kind === 'character-bone' &&
       track.target.boneId === boneId &&

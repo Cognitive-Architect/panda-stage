@@ -561,7 +561,7 @@ div.character-compact-row-main {
 /* Segmented left nav for Parts / Expressions */
 .character-float-left-nav {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--ui-space-1);
   padding: 3px;
   border: 1px solid var(--ui-color-border);
@@ -589,6 +589,64 @@ div.character-compact-row-main {
   border-color: var(--ui-color-selected-border);
   background: var(--ui-color-selected-surface);
   color: var(--ui-color-text-primary);
+}
+
+.character-mouth-pose-list {
+  display: grid;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.character-mouth-pose-list .character-compact-row-main {
+  grid-template-columns: 32px minmax(0, 1fr);
+}
+
+.character-mouth-pose-list .character-compact-row-thumb {
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+}
+
+.character-mouth-pose-list .character-compact-row-thumb :is(img, canvas) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.character-mouth-talking-section {
+  display: grid;
+  gap: var(--ui-space-2);
+  padding-top: var(--ui-space-2);
+  border-top: 1px solid var(--ui-color-separator);
+  min-width: 0;
+}
+
+.character-talking-preview-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--ui-space-1);
+}
+
+.adaptive-mouth-head-nod-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ui-space-2);
+  padding-top: var(--ui-space-2);
+  border-top: 1px solid var(--ui-color-separator);
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+  min-width: 0;
+}
+
+.adaptive-mouth-head-nod-actions,
+.adaptive-talking-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-2);
 }
 
 /* A & B: Unified asset picker rows in left float operations */

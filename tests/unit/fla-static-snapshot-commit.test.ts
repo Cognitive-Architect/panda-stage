@@ -10,11 +10,12 @@
 
 import { createHash } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ProjectSchema } from '../../src/domain';
+import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import {
   FlaStaticSnapshotCommitService,
@@ -454,5 +455,82 @@ describe('FlaStaticSnapshotCommitService', () => {
     // Either the atomic save failed or rollback was triggered; no asset must persist.
     const files = await assetEntries(h.projectRoot);
     expect(files).toHaveLength(0);
+  });
+
+  it('surfaces ROLLBACK_FAILED with residualPaths when cleanup fails (R005)', async () => {
+    const h = await harness();
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const fs = new AssetImportFileSystemService({
+      beforeFlaCleanupRemove: () => {
+        throw new Error('simulated locked file');
+      },
+    });
+    const service = new FlaStaticSnapshotCommitService({
+      projectService: h.projectService,
+      getCurrentProjectSnapshot: () => h.current,
+      previewStore: previewStore(confirmed),
+      fileSystem: fs,
+      faults: {
+        beforeProjectSave: () => {
+          throw new Error('injected save fault');
+        },
+      },
+    });
+    const response = await service.commit(request(h, confirmed));
+    expect(response.ok).toBe(false);
+    if (response.ok) throw new Error('expected failure');
+    expect(response.error.code).toBe('ROLLBACK_FAILED');
+    expect(response.error.residualPaths?.length).toBeGreaterThan(0);
+  });
+
+  it('rolls back the linked target when afterFlaFinalize throws (R006)', async () => {
+    const h = await harness();
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const fs = new AssetImportFileSystemService({
+      afterFlaFinalize: () => {
+        throw new Error('injected post-finalize fault');
+      },
+    });
+    const service = new FlaStaticSnapshotCommitService({
+      projectService: h.projectService,
+      getCurrentProjectSnapshot: () => h.current,
+      previewStore: previewStore(confirmed),
+      fileSystem: fs,
+    });
+    const response = await service.commit(request(h, confirmed));
+    expect(response.ok).toBe(false);
+    if (response.ok) throw new Error('expected failure');
+    expect(response.error.code).toBe('ASSET_COMMIT_FAILED');
+    expect(await assetEntries(h.projectRoot)).toHaveLength(0);
+  });
+
+  it('does not delete a pre-existing colliding file when link fails (R006)', async () => {
+    const h = await harness();
+    const { png, sha256 } = makePng(8, 8);
+    const confirmed = confirmedPreview(png, sha256);
+    const sentinel = 'pre-existing-asset-must-survive';
+    let collidingPath = '';
+    const fs = new AssetImportFileSystemService({
+      beforeFlaFinalize: async (context) => {
+        collidingPath = context.targetPath;
+        await writeFile(context.targetPath, sentinel, 'utf8');
+      },
+    });
+    const service = new FlaStaticSnapshotCommitService({
+      projectService: h.projectService,
+      getCurrentProjectSnapshot: () => h.current,
+      previewStore: previewStore(confirmed),
+      fileSystem: fs,
+    });
+    const response = await service.commit(request(h, confirmed));
+    expect(response.ok).toBe(false);
+    if (response.ok) throw new Error('expected failure');
+    expect(response.error.code).toBe('ASSET_COMMIT_FAILED');
+    expect(collidingPath).not.toBe('');
+    await expect(readFile(collidingPath, 'utf8')).resolves.toBe(sentinel);
+    const files = await assetEntries(h.projectRoot);
+    expect(files).toEqual([path.basename(collidingPath)]);
   });
 });

@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
+  Children,
   createElement,
+  isValidElement,
   type ReactElement,
   type ReactNode,
 } from 'react';
@@ -206,7 +208,7 @@ describe('asset library components', () => {
       }),
     );
     expect(sourceMissingMarkup).toContain('源文件缺失');
-    expect(sourceMissingMarkup).toContain('assets/panda-happy.png');
+    expect(sourceMissingMarkup).not.toContain('assets/panda-happy.png');
     expect(sourceMissingMarkup).not.toContain('<button');
     expect(sourceMissingMarkup).toContain(
       'data-thumbnail-source-status="missing"',
@@ -310,12 +312,14 @@ describe('asset library components', () => {
       expect(markup).toContain('aria-label="搜索素材"');
       expect(markup).toContain('data-testid="asset-library-usage-filter"');
       expect(markup).toContain('aria-haspopup="menu"');
-      expect(assetLibrarySource).toContain('role="menu"');
-      expect(assetLibrarySource).toContain('role="menuitemradio"');
+      expect(markup).toContain('aria-expanded="false"');
+      expect(assetLibrarySource).toContain('<Menu.RadioGroup value={usageFilter}>');
+      expect(assetLibrarySource).toContain('<Menu.RadioItem');
       expect(assetLibrarySource).toContain(
         'data-usage-filter-value={option.value}',
       );
-      expect(assetLibrarySource).toContain('...IMAGE_ASSET_USAGE_OPTIONS');
+      expect(assetLibrarySource).toContain('IMAGE_ASSET_USAGE_OPTIONS');
+      expect(assetLibrarySource).toContain('AUDIO_ASSET_USAGE_OPTIONS');
       expect(IMAGE_ASSET_USAGE_OPTIONS.map(({ value }) => value)).toEqual([
         'uncategorized',
         'background',
@@ -356,6 +360,33 @@ describe('asset library components', () => {
     expect(markup).not.toContain('神女-cilisucai.com/神女-cilisucai.com809');
     expect(markup).not.toContain('详细信息');
     expect(markup).not.toContain('项目内路径');
+  });
+
+  it('shows a readable thumbnail error and keeps the exact diagnostics collapsed', () => {
+    const image = migrateProject(exampleProject).assets.find(asset => asset.kind === 'image')!;
+    const markup = renderToStaticMarkup(createElement(AssetDetails, {
+      asset: image,
+      references: [],
+      busy: false,
+      onDelete: noop,
+      thumbnail: {
+        status: 'missing',
+        reason: 'error',
+        failureLayer: 'renderer-decode',
+        errorCode: 'RENDERER_THUMBNAIL_DECODE_FAILED',
+        message: 'Original diagnostic message',
+        relativePath: 'assets/target.png',
+      },
+    }));
+
+    expect(markup).toContain('role="alert"');
+    expect(markup).toContain('缩略图无法显示');
+    const disclosure = markup.match(/<details class="asset-details-disclosure">.*?<\/details>/su)?.[0];
+    expect(disclosure).toContain('缩略图诊断');
+    expect(disclosure).toContain('renderer-decode');
+    expect(disclosure).toContain('RENDERER_THUMBNAIL_DECODE_FAILED');
+    expect(disclosure).toContain('Original diagnostic message');
+    expect(disclosure).toContain('assets/target.png');
   });
 
   it('opens images directly in the compact authoring form without duplicate read-only metadata', () => {
@@ -590,10 +621,11 @@ describe('asset library components', () => {
       readyCard.props as { children: ReactNode[] }
     ).children;
     const preview = articleChildren[0] as ReactElement<{
-      children: ReactElement<{ onError: () => void }>;
+      children: ReactNode;
     }>;
-
-    preview.props.children.props.onError();
+    const image = Children.toArray(preview.props.children).find(child => isValidElement(child) && child.type === 'img');
+    expect(image).toBeDefined();
+    (image as ReactElement<{ onError: () => void }>).props.onError();
 
     const markup = renderToStaticMarkup(
       createElement(AssetGrid, {

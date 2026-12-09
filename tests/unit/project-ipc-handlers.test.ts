@@ -25,8 +25,9 @@ import {
   ProjectServiceError,
   type ProjectService,
 } from '../../src/main/services/ProjectService';
-import { ProjectSchema, migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, ProjectSchema, migrateProject } from '../../src/domain';
 import { IPC_CHANNELS } from '../../src/shared/ipc/channels';
+import { projectInvoke } from '../../src/shared/ipc/invoke/project';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
 function mainWindow(senderId = 42): BrowserWindow {
@@ -78,11 +79,30 @@ describe('project IPC handlers', () => {
     expect(electronMocks.handlers.size).toBe(0);
   });
 
+  it('registers every project channel through its shared invoke contract', () => {
+    // Main no longer keeps its own channel/schema association: the module
+    // registers the descriptor's channel, so a channel added here without a
+    // contract cannot slip through.
+    const contractChannels = new Set<string>(
+      Object.values(projectInvoke).map((contract) => contract.channel),
+    );
+    const remove = registerProjectIpcHandlers({
+      getMainWindow: () => mainWindow(),
+      projectService: projectService(),
+    });
+
+    for (const channel of electronMocks.handlers.keys()) {
+      expect(contractChannels.has(channel), channel).toBe(true);
+    }
+
+    remove();
+  });
+
   it('validates template saves and leaves the active project context alone', async () => {
     const service = projectService();
     const project = migrateProject(exampleProject);
     const projectRoot = 'D:/projects/Series.pandastage-template';
-    const document = { projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: 1 as const };
+    const document = { projectRoot, projectFilePath: projectRoot + '/project.json', project, migrated: false, sourceVersion: PROJECT_SCHEMA_VERSION };
     vi.spyOn(service, 'saveAsTemplate').mockResolvedValue(document);
     const onProjectAccessed = vi.fn();
     const onProjectContextChanged = vi.fn();
@@ -136,7 +156,7 @@ describe('project IPC handlers', () => {
       projectFilePath: 'D:\\projects\\新项目.pandastage\\project.json',
       project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     };
     vi.spyOn(service, 'createAt').mockResolvedValue(document);
     const onProjectAccessed = vi.fn();
@@ -376,7 +396,7 @@ describe('project IPC handlers', () => {
       projectFilePath: 'D:\\projects\\demo.pandastage\\project.json',
       project,
       migrated: false,
-      sourceVersion: 1 as const,
+      sourceVersion: PROJECT_SCHEMA_VERSION,
     };
     vi.spyOn(service, 'open').mockResolvedValue(document);
     const onProjectAccessed = vi

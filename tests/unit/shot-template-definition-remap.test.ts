@@ -90,32 +90,33 @@ function snapshot() {
           characterId: ids.character,
           expressionId: ids.expression,
         },
-        animationClip: {
-          version: 1,
-          fixedCharacterCenter: { x: 0, y: 0 },
-          targetBases: [
-            {
-              target: {
-                kind: 'character-part',
-                layerId: ids.charLayer,
-                partId: ids.partA,
-              },
-              visualSource: {
-                kind: 'image',
-                assetId: ids.propAsset,
-                imageMapping: {
-                  sourceWidth: 10,
-                  sourceHeight: 10,
-                  crop: { x: 0, y: 0, width: 10, height: 10 },
-                  exportScale: 1,
+        shotMotion: {
+          adaptiveBasis: {
+            fixedCharacterCenter: { x: 0, y: 0 },
+            parts: [
+              {
+                target: {
+                  kind: 'character-part',
+                  layerId: ids.charLayer,
+                  partId: ids.partA,
                 },
+                visualSource: {
+                  kind: 'image',
+                  assetId: ids.propAsset,
+                  imageMapping: {
+                    sourceWidth: 10,
+                    sourceHeight: 10,
+                    crop: { x: 0, y: 0, width: 10, height: 10 },
+                    exportScale: 1,
+                  },
+                },
+                baseTransform: IDENTITY,
+                pivot: PIVOT,
+                drawOrder: 0,
+                visible: true,
               },
-              baseTransform: IDENTITY,
-              pivot: PIVOT,
-              drawOrder: 0,
-              visible: true,
-            },
-          ],
+            ],
+          },
           tracks: [
             {
               target: {
@@ -137,32 +138,28 @@ function snapshot() {
         source: { kind: 'animation', animationId: ids.animation },
         animationPlayback: { mode: 'once', endBehavior: 'hold' },
         startTimeMs: 0,
-        animationClip: {
-          version: 2,
-          targetBases: [
-            {
-              target: { kind: 'layer', layerId: ids.animLayer },
-              animationId: ids.animation,
-              baseTransform: {
-                x: 100,
-                y: 100,
-                scaleX: 1,
-                scaleY: 1,
-                rotationDeg: 0,
-              },
-              sourceCanvas: { width: 10, height: 10 },
-              pivot: PIVOT,
+        shotMotion: {
+          graphicBasis: {
+            target: { kind: 'layer', layerId: ids.animLayer },
+            animationId: ids.animation,
+            baseTransform: {
+              x: 100,
+              y: 100,
+              scaleX: 1,
+              scaleY: 1,
+              rotationDeg: 0,
             },
-          ],
+            sourceCanvas: { width: 10, height: 10 },
+            pivot: PIVOT,
+          },
           tracks: [],
         },
       },
       {
         ...baseLayer(ids.nodeLayer, '节点角色'),
         source: { kind: 'character', characterId: ids.character },
-        animationClip: {
-          version: 3,
-          targetBases: [
+        shotMotion: {
+          nodeBases: [
             {
               target: {
                 kind: 'character-node',
@@ -311,12 +308,9 @@ describe('cross-project template definition remapping (#1484 P2-01/02/03)', () =
     );
 
     const charLayer = shot.layers.find((layer) => layer.name === '角色')!;
-    const clipV1 = charLayer.animationClip as Extract<
-      NonNullable<typeof charLayer.animationClip>,
-      { version: 1 }
-    >;
-    expect(clipV1.targetBases[0]!.target.partId).toBe(NEW.partA);
-    expect(clipV1.targetBases[0]!.visualSource).toMatchObject({
+    const clipV1 = charLayer.shotMotion!;
+    expect(clipV1.adaptiveBasis!.parts[0]!.target.partId).toBe(NEW.partA);
+    expect(clipV1.adaptiveBasis!.parts[0]!.visualSource).toMatchObject({
       kind: 'image',
       assetId: NEW.propAsset,
     });
@@ -324,24 +318,18 @@ describe('cross-project template definition remapping (#1484 P2-01/02/03)', () =
     expect(clipV1.tracks[0]!.keys[1]!.value).toBe(42);
 
     const animLayer = shot.layers.find((layer) => layer.name === 'Graphic')!;
-    const clipV2 = animLayer.animationClip as Extract<
-      NonNullable<typeof animLayer.animationClip>,
-      { version: 2 }
-    >;
-    expect(clipV2.targetBases[0]!.animationId).toBe(NEW.animation);
+    const clipV2 = animLayer.shotMotion!;
+    expect(clipV2.graphicBasis!.animationId).toBe(NEW.animation);
     expect(animLayer.source).toMatchObject({
       kind: 'animation',
       animationId: NEW.animation,
     });
 
     const nodeLayer = shot.layers.find((layer) => layer.name === '节点角色')!;
-    const clipV3 = nodeLayer.animationClip as Extract<
-      NonNullable<typeof nodeLayer.animationClip>,
-      { version: 3 }
-    >;
-    const nodeIds = clipV3.targetBases.map((basis) => basis.target.nodeId);
+    const clipV3 = nodeLayer.shotMotion!;
+    const nodeIds = clipV3.nodeBases!.map((basis) => basis.target.nodeId);
     expect(nodeIds).toEqual([`part:${NEW.partB}`, 'root']);
-    expect(clipV3.tracks[0]!.target.nodeId).toBe(`part:${NEW.partB}`);
+    expect(clipV3.tracks[0]!.target).toHaveProperty('nodeId', `part:${NEW.partB}`);
     expect(clipV3.tracks[0]!.keys[1]!.value).toBe(12);
 
     const propLayer = shot.layers.find((layer) => layer.name === '手持道具')!;
@@ -386,21 +374,15 @@ describe('cross-project template definition remapping (#1484 P2-01/02/03)', () =
       }),
     );
     const charLayer = shot.layers.find((layer) => layer.name === '角色')!;
-    const clipV1 = charLayer.animationClip as Extract<
-      NonNullable<typeof charLayer.animationClip>,
-      { version: 1 }
-    >;
-    expect(clipV1.targetBases[0]!.target.partId).toBe(ids.partA);
+    const clipV1 = charLayer.shotMotion!;
+    expect(clipV1.adaptiveBasis!.parts[0]!.target.partId).toBe(ids.partA);
     expect(charLayer.source).toMatchObject({
       kind: 'character',
       characterId: ids.character,
     });
     const animLayer = shot.layers.find((layer) => layer.name === 'Graphic')!;
     expect(
-      (animLayer.animationClip as Extract<
-        NonNullable<typeof animLayer.animationClip>,
-        { version: 2 }
-      >).targetBases[0]!.animationId,
+      (animLayer.shotMotion!).graphicBasis!.animationId,
     ).toBe(ids.animation);
     expect(shot.defaultSubtitleStyleId).toBe(ids.style);
   });

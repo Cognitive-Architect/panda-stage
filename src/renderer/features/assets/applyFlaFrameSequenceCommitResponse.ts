@@ -4,6 +4,7 @@ import type {
 } from '../../../shared/fla-frame-sequence-api';
 import type { EditorProjectStore } from '../../stores/EditorProjectStore';
 import { formatFlaFrameSequenceCommitResult } from '../../fla-import/formatFlaFrameSequenceCommitResult';
+import { acknowledgeFlaCommit } from './flaCommitAcknowledgement';
 
 export interface FlaFrameSequenceCommitUiOutcome {
   status: string;
@@ -34,22 +35,24 @@ export function applyFlaFrameSequenceCommitResponse(
     .filter((item) => item.status === 'imported')
     .map((item) => item.asset);
 
-  // Main records a successful sequence commit as one revision even when all
-  // requested frames reuse existing assets. Applying an empty asset list in
-  // that case keeps the Renderer revision aligned without fabricating assets
-  // or dirtying the Project.
-  if (response.projectChanged || response.savedRevision !== response.baseRevision) {
-    store.applyAssetImport(
-      response.project,
-      importedAssets,
-      response.baseRevision,
-      response.savedRevision,
-    );
-  }
-
   const status = formatFlaFrameSequenceCommitResult(response);
+  // Main records a successful sequence commit as one revision even when all
+  // requested frames reuse existing assets. Acknowledging an empty asset list
+  // in that case keeps the Renderer revision aligned without fabricating
+  // assets or dirtying the Project. A project that did not change is not
+  // acknowledged at all.
+  const outcome =
+    response.projectChanged || response.savedRevision !== response.baseRevision
+      ? acknowledgeFlaCommit(store, {
+          status,
+          project: response.project,
+          importedAssets,
+          baseRevision: response.baseRevision,
+          savedRevision: response.savedRevision,
+        })
+      : { status, applied: false };
   return {
-    status,
+    status: outcome.status,
     results: response.result.items,
     applied: importedAssets.length > 0,
   };

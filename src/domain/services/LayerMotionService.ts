@@ -1,3 +1,4 @@
+import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { invertAffineMatrix } from '../../shared/affine-matrix';
 import { evaluatedLayerWorldMatrix } from '../layer-parent-space';
 import { projectShotDialogueVisual } from '../selectors/temporalRender';
@@ -43,11 +44,10 @@ import {
 import {
   createLayerAnimationClip,
   canAuthorLayerRootMotion,
-  centeredLayerMotionClip,
   evaluateLayerRelativeMotionValues,
   findLayerMotionGraphic,
   layerRootMotionClip,
-  layerPivotLocalOffset,
+  rootMotionLocalPivot,
   layerPivotStageVector,
   recalibrateLayerAnimationPivot,
   solveLayerRelativeOffsetForStagePoint,
@@ -59,7 +59,7 @@ import type {
   AnimationKey,
   AnimationProperty,
   AnimationTrack,
-  LayerAnimationClip,
+  ShotMotion,
   LayerTargetRef,
   TargetLocalPivot,
 } from '../models/animationCore';
@@ -129,8 +129,8 @@ export interface LayerCurveMotionInput extends LayerMotionTargetInput {
 }
 
 export function layerCurveMotionPositionTracks(layer: Layer): AnimationTrack[] {
-  return layerRootMotionClip(layer)?.tracks.filter(({ property }) =>
-    property === 'transform.offsetX' || property === 'transform.offsetY') ?? [];
+  return layerRootMotionClip(layer)?.tracks.filter(({ target, property }) =>
+    target.kind === 'layer' && (property === 'transform.offsetX' || property === 'transform.offsetY')) ?? [];
 }
 
 export function getLayerCurveMotionConflict(
@@ -197,9 +197,6 @@ function resolveLayerContext(
   if (!animation && !canAuthorLayerRootMotion(layer) &&
     !(allowCharacterRoot && layer.source.kind === 'character')) {
     throw new Error('对象动作仅支持 FLA 图形（Graphic）图层。');
-  }
-  if (animation && layer.animationClip && layer.animationClip.version !== 2) {
-    throw new Error('图层动画容器版本无效。');
   }
   return { shot, layer };
 }
@@ -361,7 +358,7 @@ export class LayerMotionService {
     if (!preset) throw new Error('找不到选择的运动预设。');
     assertValidFrame(shot, input.timeMs);
     const clip = layerRootMotionClip(layer) ?? (layer.source.kind === 'character'
-      ? centeredLayerMotionClip(layer)
+      ? { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] }
       : createLayerAnimationClip(project, shot.id, layer.id));
     const tracks = applyUserMotionPresetTracks(clip, layer.id, preset, input.timeMs, shot.durationMs);
     return this.commitLayerClip(project, shot.id, layer.id, { ...clip, tracks });
@@ -462,9 +459,7 @@ export class LayerMotionService {
     const clip = existingClip
       ? structuredClone(existingClip)
       : createLayerAnimationClip(project, shot.id, layer.id);
-    const basis = clip.targetBases[0]!;
-    const sourceCanvas = basis.sourceCanvas;
-    const localPivot = layerPivotLocalOffset(basis.pivot, sourceCanvas);
+    const localPivot = rootMotionLocalPivot(clip);
 
     const samplesNeedParentSpace = Boolean(layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset);
     const offsetXKeys: AnimationKey[] = [];
@@ -544,8 +539,8 @@ export class LayerMotionService {
         ];
       }
     }
-    const nextTracks: LayerAnimationClip['tracks'] = [
-      ...clip.tracks.filter(({ property }) => property !== 'transform.offsetX' && property !== 'transform.offsetY'),
+    const nextTracks: ShotMotion['tracks'] = [
+      ...clip.tracks.filter(({ target, property }) => target.kind !== 'layer' || (property !== 'transform.offsetX' && property !== 'transform.offsetY')),
       ...positionTracks,
     ];
     return this.commitLayerClip(project, shot.id, layer.id, {
@@ -637,8 +632,7 @@ export class LayerMotionService {
 
     const preTrack = evaluateLayerPreTrackState(shot, layer, input.timeMs, project);
     const existingClip = layerRootMotionClip(layer);
-    const { sourceCanvas, pivot } = (existingClip ?? createLayerAnimationClip(project, shot.id, layer.id)).targetBases[0]!;
-    const localPivot = layerPivotLocalOffset(pivot, sourceCanvas);
+    const localPivot = rootMotionLocalPivot(existingClip ?? createLayerAnimationClip(project, shot.id, layer.id));
     const currentRel = evaluateLayerRelativeMotionValues(
       existingClip,
       layer.id,
@@ -793,7 +787,7 @@ export class LayerMotionService {
     if (!existing) {
       throw new Error(`找不到位于 ${input.timeMs} ms 的关键帧。`);
     }
-    const nextClip: LayerAnimationClip = {
+    const nextClip: ShotMotion = {
       ...existing,
       tracks: deleteTargetKeyAtTime(
         existing.tracks,
@@ -1014,24 +1008,10 @@ export class LayerMotionService {
     project: Project,
     shotId: string,
     layerId: string,
-    clip: LayerAnimationClip,
+    clip: ShotMotion,
     extraCheckTimesMs: readonly number[] = [],
   ): Project {
-    const nextProject = ProjectSchema.parse({
-      ...project,
-      shots: project.shots.map((shot) =>
-        shot.id === shotId
-          ? {
-              ...shot,
-              layers: shot.layers.map((layer) =>
-                layer.id !== layerId ? layer : findLayerMotionGraphic(project, layer)
-                  ? { ...layer, animationClip: clip }
-                  : { ...layer, layerMotionTracks: clip.tracks },
-              ),
-            }
-          : shot,
-      ),
-    });
+    const nextProject = replaceLayerAnimation(project, shotId, layerId, clip);
     const nextShot = nextProject.shots.find((shot) => shot.id === shotId)!;
     const nextLayer = nextShot.layers.find((layer) => layer.id === layerId)!;
     assertLayerClipFinalScalesInBounds(

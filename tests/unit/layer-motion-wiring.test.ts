@@ -402,7 +402,7 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     expect(afterLayer.y).toBe(400);
     expect(afterLayer.rotationDeg).toBe(0);
     expect(afterLayer.scaleX).toBe(1);
-    expect(afterLayer.animationClip?.version).toBe(2);
+    expect(afterLayer.shotMotion?.graphicBasis).toBeDefined();
     expect(layerCompositeKeyTimes(afterLayer)).toEqual([0, 500]);
     expect(
       layerMotionValues(afterKeyedProject, {
@@ -448,9 +448,9 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     const updatedProject = editorProjectStore.getSnapshot()!.project;
     const updatedLayer = updatedProject.shots[0]!.layers.find((l) => l.id === graphicLayerId)!;
     expect(updatedLayer.x).toBe(550);
-    expect(updatedLayer.animationClip?.version).toBe(2);
-    if (updatedLayer.animationClip?.version === 2) {
-      expect(updatedLayer.animationClip.targetBases[0]?.baseTransform.x).toBe(550);
+    expect(updatedLayer.shotMotion?.graphicBasis).toBeDefined();
+    if (updatedLayer.shotMotion?.graphicBasis) {
+      expect(updatedLayer.shotMotion.graphicBasis?.baseTransform.x).toBe(550);
     }
     const eval500 = evaluateShotAtTime(updatedProject.shots[0]!, 500, updatedProject).layers.find(
       (l) => l.id === graphicLayerId,
@@ -508,7 +508,7 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     // Sibling instance using same Definition has zero tracks written.
     const current = editorProjectStore.getSnapshot()!.project;
     const secondLayer = current.shots[0]!.layers.find((l) => l.id === secondGraphicLayerId)!;
-    expect(secondLayer.animationClip).toBeUndefined();
+    expect(secondLayer.shotMotion).toBeUndefined();
     // Graphic internal frame continues advancing at 500ms (ordinal 2).
     const evalGraphic500 = evaluateShotAtTime(current.shots[0]!, 500, current).layers.find(
       (l) => l.id === graphicLayerId,
@@ -785,10 +785,10 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBeforePaste + 1);
     const pastedProject = editorProjectStore.getSnapshot()!.project;
     const pastedLayer = pastedProject.shots[0]!.layers.find((l) => l.id === graphicLayerId)!;
-    const clip = pastedLayer.animationClip;
-    expect(clip?.version).toBe(2);
+    const clip = pastedLayer.shotMotion;
+    expect(clip?.graphicBasis).toBeDefined();
     // Missing sparse properties (offsetY, scaleX, scaleY) must NOT be materialized.
-    if (clip?.version === 2) {
+    if (clip?.graphicBasis) {
       expect(clip.tracks.map((t) => t.property).sort()).toEqual([
         'transform.offsetX',
         'transform.rotationDeg',
@@ -927,7 +927,7 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     expect(afterRotateOff.scaleX).toBe(2);
     expect(afterRotateOff.scaleY).toBe(1);
     expect(afterRotateOff.rotationDeg).toBe(45);
-    expect(afterRotateOff.animationClip).toBeUndefined();
+    expect(afterRotateOff.shotMotion).toBeUndefined();
 
     // 2. Rotate-only with Auto-Key ON: creates ONLY rotation track, keeps scaleX=2/scaleY=1 with zero scale keys!
     timelineUiStore.setLayerMotionAutoKey(true);
@@ -941,8 +941,8 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
     )!;
     expect(afterRotateOn.scaleX).toBe(2);
     expect(afterRotateOn.scaleY).toBe(1);
-    if (afterRotateOn.animationClip?.version === 2) {
-      expect(afterRotateOn.animationClip.tracks.map((t) => t.property)).toEqual([
+    if (afterRotateOn.shotMotion?.graphicBasis) {
+      expect(afterRotateOn.shotMotion.tracks.map((t) => t.property)).toEqual([
         'transform.rotationDeg',
       ]);
     }
@@ -980,8 +980,8 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
       { shotId: IDS.shot, layerId: graphicLayerId, timeMs: 1_000 },
       { 'transform.offsetX': 200, 'transform.rotationDeg': 60 },
     );
-    const clip = seeded.shots[0]!.layers.find((l) => l.id === graphicLayerId)!.animationClip!;
-    if (clip.version !== 2) throw new Error('Expected Clip v2.');
+    const clip = seeded.shots[0]!.layers.find((l) => l.id === graphicLayerId)!.shotMotion!;
+    if (!clip.graphicBasis) throw new Error('Expected Clip v2.');
     const mixedProject = ProjectSchema.parse({
       ...seeded,
       shots: seeded.shots.map((s) =>
@@ -992,7 +992,7 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
                 l.id === graphicLayerId
                   ? {
                       ...l,
-                      animationClip: {
+                      shotMotion: {
                         ...clip,
                         tracks: clip.tracks.map((track) =>
                           track.property === 'transform.offsetX'

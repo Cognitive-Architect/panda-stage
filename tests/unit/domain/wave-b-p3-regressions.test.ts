@@ -298,18 +298,18 @@ describe('Wave B P3-01: legal 200-char source layer names across B02–B05 (#129
         expect(layer.name.endsWith(suffix)).toBe(true);
         expect(layer.name.length).toBe(200);
 
-        // Definition ref & animationClip ownership stay bound to each generated instance.
+        // Definition ref & shotMotion ownership stay bound to each generated instance.
         expect(layer.source).toEqual({
           kind: 'animation',
           animationId: fixture.definitionId,
         });
-        if (layer.animationClip?.version === 2) {
-          expect(layer.animationClip.targetBases).toHaveLength(1);
-          expect(layer.animationClip.targetBases[0]!.target).toEqual({
+        if (layer.shotMotion?.graphicBasis) {
+          expect(layer.shotMotion.graphicBasis).toBeDefined();
+          expect(layer.shotMotion.graphicBasis!.target).toEqual({
             kind: 'layer',
             layerId: layer.id,
           });
-          for (const track of layer.animationClip.tracks) {
+          for (const track of layer.shotMotion.tracks) {
             expect(track.target).toEqual({ kind: 'layer', layerId: layer.id });
           }
         }

@@ -12,6 +12,8 @@ import {
 import type {
   RecoveryAcknowledgeResponse,
   RecoveryCandidate,
+  RecoveryDetectResponse,
+  RecoveryDiscardResponse,
   RecoveryError,
   RecoveryIgnoreResponse,
   RecoveryRestoreResponse,
@@ -32,6 +34,10 @@ import {
   type ProjectSessionApi,
   type ProjectSessionSnapshot,
 } from '../features/recovery/ProjectSessionController';
+import {
+  formatRecoveryError,
+  type FormattedRecoveryError,
+} from '../features/recovery/recoveryErrorMessages';
 import {
   saveCurrentProject,
   type EditorProjectSaveResult,
@@ -79,7 +85,7 @@ import type {
   FlaCharacterCreateOperationState,
   QueryFlaCharacterCreateStatus,
 } from '../features/fla-import/FlaCharacterImportFlow';
-import { FlaGraphicImportError, type ImportFlaGraphicInstance } from '../features/fla-import/fla-graphic-instance-import';
+import { commitFlaGraphicInstanceWithLease, type ImportFlaGraphicInstance } from '../features/fla-import/fla-graphic-instance-import';
 import type { AdaptivePartsAssemblyActionsRef } from '../features/characters/CharacterManager';
 import { PendingDialoguePlacementProvider } from '../features/timeline/PendingDialoguePlacement';
 import { GraphicFrameTargetProvider } from '../features/properties/GraphicFrameAtTimeControl';
@@ -182,7 +188,11 @@ export function getEditorShellRecoveryCandidate(
 
 interface AutosaveShellApi {
   update(
-    request: EditorProjectSnapshot,
+    request: EditorProjectSnapshot & {
+      openInstanceId?: number;
+      adoptedRecoveryFilePath?: string;
+      adoptedRecoveryToken?: string;
+    },
   ): Promise<RecoveryAcknowledgeResponse>;
   onError(callback: (error: RecoveryError) => void): () => void;
 }
@@ -200,7 +210,76 @@ interface RecoveryShellApi {
       recoveryFilePath: string;
     },
   ): Promise<RecoveryIgnoreResponse>;
+  discard?(
+    request: {
+      projectRoot: string;
+      recoveryFilePath: string;
+    },
+  ): Promise<RecoveryDiscardResponse>;
 }
+
+export interface RecoveryConfirmationTarget {
+  projectRoot: string;
+  projectId: string;
+  openInstanceId: number | null;
+  recoveryFilePath: string;
+  savedAtMs: number;
+  revision?: number;
+}
+
+export function createRecoveryConfirmationTarget(
+  candidate: RecoveryCandidate,
+  snapshot: EditorProjectSnapshot,
+  openInstanceId: number | null,
+  includeRevision = false,
+): RecoveryConfirmationTarget {
+  return {
+    projectRoot: candidate.projectRoot,
+    projectId: candidate.projectId,
+    openInstanceId,
+    recoveryFilePath: candidate.recoveryFilePath,
+    savedAtMs: candidate.savedAtMs,
+    ...(includeRevision ? { revision: snapshot.revision } : {}),
+  };
+}
+
+export function isRecoveryConfirmationValid(
+  target: RecoveryConfirmationTarget | null,
+  current: {
+    candidate: RecoveryCandidate | null;
+    snapshot: EditorProjectSnapshot | null;
+    openInstanceId: number | null;
+  },
+): boolean {
+  if (!target || !current.candidate || !current.snapshot) return false;
+  if (
+    target.projectRoot !== current.candidate.projectRoot ||
+    target.projectRoot !== current.snapshot.projectRoot ||
+    target.projectId !== current.candidate.projectId ||
+    target.projectId !== current.snapshot.project.id ||
+    target.openInstanceId !== current.openInstanceId ||
+    target.recoveryFilePath !== current.candidate.recoveryFilePath ||
+    target.savedAtMs !== current.candidate.savedAtMs
+  ) {
+    return false;
+  }
+  if (
+    target.revision !== undefined &&
+    target.revision !== current.snapshot.revision
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type EditorShellRestoreResult =
+  | RecoveryRestoreResponse
+  | {
+      ok: false;
+      conflict: 'dirty';
+      target: RecoveryConfirmationTarget;
+      error: RecoveryError;
+    };
 
 interface SessionController {
   getSnapshot(): ProjectSessionSnapshot;
@@ -210,6 +289,7 @@ interface SessionController {
     expectedProjectId: string,
   ): Promise<ProjectSessionSnapshot>;
   closeProject(): Promise<ProjectSessionSnapshot>;
+  redetectRecovery?(): Promise<RecoveryDetectResponse>;
   clearRecoveryCandidate(ignored?: boolean): ProjectSessionSnapshot;
   dispose(): Promise<void>;
 }
@@ -234,6 +314,12 @@ export class EditorShellSession {
   private readonly projectSaveApi: ProjectSaveApi;
   private autosaveErrorUnsubscribe: (() => void) | null = null;
   private lastAutosaveSnapshot: EditorProjectSnapshot | null = null;
+  private lastQueuedAutosaveSnapshot: EditorProjectSnapshot | null = null;
+  private pendingAdoptedRecovery: {
+    snapshot: EditorProjectSnapshot;
+    filePath: string;
+    token?: string;
+  } | null = null;
   private autosaveUpdateQueue: Promise<void> = Promise.resolve();
   private autosaveUpdateFailure: Error | null = null;
   private controllerTransitionDepth = 0;
@@ -297,27 +383,59 @@ export class EditorShellSession {
     if (
       !snapshot ||
       this.controllerTransitionDepth > 0 ||
-      snapshot === this.lastAutosaveSnapshot ||
       snapshot.projectRoot !== this.getSnapshot().trackedProjectRoot
     ) {
       return null;
     }
+    const adoptedRecovery =
+      this.pendingAdoptedRecovery?.snapshot === snapshot
+        ? this.pendingAdoptedRecovery
+        : null;
+    if (
+      snapshot === this.lastQueuedAutosaveSnapshot ||
+      (snapshot === this.lastAutosaveSnapshot && adoptedRecovery === null)
+    ) {
+      return null;
+    }
+    this.lastQueuedAutosaveSnapshot = snapshot;
     const openInstanceId = this.store.getProjectInstanceId();
     const request = {
       ...snapshot,
       ...(openInstanceId === null ? {} : { openInstanceId }),
+      ...(adoptedRecovery
+        ? {
+            adoptedRecoveryFilePath: adoptedRecovery.filePath,
+            ...(adoptedRecovery.token
+              ? { adoptedRecoveryToken: adoptedRecovery.token }
+              : {}),
+          }
+        : {}),
     };
     const update = this.autosaveUpdateQueue.then(() =>
       this.autosaveApi.update(request),
     );
     this.autosaveUpdateQueue = update.then(
       (response) => {
-        if (response.ok) this.lastAutosaveSnapshot = snapshot;
+        if (this.lastQueuedAutosaveSnapshot === snapshot) {
+          this.lastQueuedAutosaveSnapshot = null;
+        }
+        if (response.ok) {
+          this.lastAutosaveSnapshot = snapshot;
+          if (
+            adoptedRecovery &&
+            this.pendingAdoptedRecovery === adoptedRecovery
+          ) {
+            this.pendingAdoptedRecovery = null;
+          }
+        }
         this.autosaveUpdateFailure = response.ok
           ? null
           : new Error(response.error.message);
       },
       (error: unknown) => {
+        if (this.lastQueuedAutosaveSnapshot === snapshot) {
+          this.lastQueuedAutosaveSnapshot = null;
+        }
         this.autosaveUpdateFailure =
           error instanceof Error ? error : new Error(String(error));
       },
@@ -362,6 +480,8 @@ export class EditorShellSession {
     const snapshot = await this.runControllerTransition(() =>
       this.controller.switchProject(projectRoot),
     );
+    this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
     return snapshot;
   }
@@ -379,6 +499,8 @@ export class EditorShellSession {
         expectedProjectId,
       ),
     );
+    this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     await this.registerCurrentOpenInstance();
     return snapshot;
   }
@@ -391,22 +513,117 @@ export class EditorShellSession {
     this.store.assertProjectOperationIdle();
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
+    this.pendingAdoptedRecovery = null;
+    this.lastQueuedAutosaveSnapshot = null;
     return this.runControllerTransition(() =>
       this.controller.closeProject(),
     );
   }
 
-  async restoreRecovery(): Promise<RecoveryRestoreResponse> {
+  async restoreRecovery(options?: {
+    allowDirtyOverwrite?: boolean;
+    expectedTarget?: RecoveryConfirmationTarget;
+  }): Promise<EditorShellRestoreResult> {
     this.store.assertProjectOperationIdle();
     const candidate = this.getSnapshot().recoveryCandidate;
+    const startSnapshot = this.store.getSnapshot();
+    const expectedInstanceId = this.store.getProjectInstanceId();
+    if (
+      options?.expectedTarget &&
+      !isRecoveryConfirmationValid(options.expectedTarget, {
+        candidate,
+        snapshot: startSnapshot,
+        openInstanceId: expectedInstanceId,
+      })
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'RECOVERY_CONTEXT_CHANGED',
+          projectRoot:
+            candidate?.projectRoot ?? options.expectedTarget.projectRoot,
+          message: `Recovery target changed before confirmation could run for ${options.expectedTarget.recoveryFilePath}.`,
+        },
+      };
+    }
     if (!candidate) throw new Error('No recovery candidate is available.');
+    if (!startSnapshot) throw new Error('No open project is available.');
+    if (candidate.staleAgainstFormal) {
+      return {
+        ok: false,
+        error: {
+          code: 'RECOVERY_STALE',
+          projectRoot: candidate.projectRoot,
+          message: `Recovery snapshot is older than the saved formal project: ${candidate.recoveryFilePath}`,
+        },
+      };
+    }
+    if (startSnapshot.dirty && !options?.allowDirtyOverwrite) {
+      return {
+        ok: false,
+        conflict: 'dirty',
+        target: createRecoveryConfirmationTarget(
+          candidate,
+          startSnapshot,
+          expectedInstanceId,
+          true,
+        ),
+        error: {
+          code: 'RECOVERY_CONTEXT_CHANGED',
+          projectRoot: candidate.projectRoot,
+          message: '当前工程有未保存的编辑，请先确认是否替换当前修改。',
+        },
+      };
+    }
+    const expectedRevision = startSnapshot.revision;
+    const expectedCandidatePath = candidate.recoveryFilePath;
+    const expectedSavedAtMs = candidate.savedAtMs;
     const response = await this.recoveryApi.restore({
       projectRoot: candidate.projectRoot,
       recoveryFilePath: candidate.recoveryFilePath,
     });
-    if (response.ok) {
-      this.store.restore(response.candidate.project);
-      this.controller.clearRecoveryCandidate();
+    if (!response.ok) return response;
+
+    const currentSnapshot = this.store.getSnapshot();
+    let operationIdle = true;
+    try {
+      this.store.assertProjectOperationIdle();
+    } catch {
+      operationIdle = false;
+    }
+    const currentCandidate = this.getSnapshot().recoveryCandidate;
+    if (
+      !operationIdle ||
+      this.store.getProjectInstanceId() !== expectedInstanceId ||
+      this.getSnapshot().trackedProjectRoot !== candidate.projectRoot ||
+      currentCandidate?.recoveryFilePath !== expectedCandidatePath ||
+      currentCandidate?.savedAtMs !== expectedSavedAtMs ||
+      !currentSnapshot ||
+      currentSnapshot.revision !== expectedRevision
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'RECOVERY_CONTEXT_CHANGED',
+          projectRoot: candidate.projectRoot,
+          message: `Recovery context changed while restoring ${expectedCandidatePath}.`,
+          details: `expectedRevision=${expectedRevision}, currentRevision=${currentSnapshot?.revision ?? 'none'}`,
+        },
+      };
+    }
+
+    this.store.restore(response.candidate.project);
+    const restoredSnapshot = this.store.getSnapshot();
+    if (restoredSnapshot) {
+      this.pendingAdoptedRecovery = {
+        snapshot: restoredSnapshot,
+        filePath: response.candidate.recoveryFilePath,
+        ...(response.adoptionToken ? { token: response.adoptionToken } : {}),
+      };
+    }
+    this.controller.clearRecoveryCandidate();
+    if (restoredSnapshot) {
+      await this.syncAutosave(restoredSnapshot).catch(() => undefined);
     }
     return response;
   }
@@ -414,16 +631,100 @@ export class EditorShellSession {
   async ignoreRecovery(): Promise<RecoveryIgnoreResponse> {
     const candidate = this.getSnapshot().recoveryCandidate;
     if (!candidate) throw new Error('No recovery candidate is available.');
+    const expectedInstanceId = this.store.getProjectInstanceId();
+    const expectedCandidatePath = candidate.recoveryFilePath;
+    const expectedSavedAtMs = candidate.savedAtMs;
     const response = await this.recoveryApi.ignore({
       projectRoot: candidate.projectRoot,
       recoveryFilePath: candidate.recoveryFilePath,
     });
-    if (response.ok) this.controller.clearRecoveryCandidate(true);
+    const currentCandidate = this.getSnapshot().recoveryCandidate;
+    if (
+      response.ok &&
+      this.store.getProjectInstanceId() === expectedInstanceId &&
+      this.getSnapshot().trackedProjectRoot === candidate.projectRoot &&
+      currentCandidate?.recoveryFilePath === expectedCandidatePath &&
+      currentCandidate?.savedAtMs === expectedSavedAtMs
+    ) {
+      this.controller.clearRecoveryCandidate(true);
+    }
     return response;
+  }
+
+  async discardRecovery(options?: {
+    expectedTarget?: RecoveryConfirmationTarget;
+  }): Promise<RecoveryDiscardResponse> {
+    const candidate = this.getSnapshot().recoveryCandidate;
+    const startSnapshot = this.store.getSnapshot();
+    const expectedInstanceId = this.store.getProjectInstanceId();
+    if (
+      options?.expectedTarget &&
+      !isRecoveryConfirmationValid(options.expectedTarget, {
+        candidate,
+        snapshot: startSnapshot,
+        openInstanceId: expectedInstanceId,
+      })
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: 'RECOVERY_CONTEXT_CHANGED',
+          projectRoot:
+            candidate?.projectRoot ?? options.expectedTarget.projectRoot,
+          message: `Recovery discard target changed before confirmation could run for ${options.expectedTarget.recoveryFilePath}.`,
+        },
+      };
+    }
+    if (!candidate) throw new Error('No recovery candidate is available.');
+    if (!this.recoveryApi.discard) {
+      return {
+        ok: false,
+        error: {
+          code: 'RECOVERY_CLEANUP_FAILED',
+          projectRoot: candidate.projectRoot,
+          message: 'Recovery discard API is unavailable.',
+        },
+      };
+    }
+    const expectedCandidatePath = candidate.recoveryFilePath;
+    const expectedSavedAtMs = candidate.savedAtMs;
+    const response = await this.recoveryApi.discard({
+      projectRoot: candidate.projectRoot,
+      recoveryFilePath: candidate.recoveryFilePath,
+    });
+    const currentCandidate = this.getSnapshot().recoveryCandidate;
+    if (
+      response.ok &&
+      this.store.getProjectInstanceId() === expectedInstanceId &&
+      this.getSnapshot().trackedProjectRoot === candidate.projectRoot &&
+      currentCandidate?.recoveryFilePath === expectedCandidatePath &&
+      currentCandidate?.savedAtMs === expectedSavedAtMs
+    ) {
+      this.controller.clearRecoveryCandidate(false);
+    }
+    return response;
+  }
+
+  async redetectRecovery(): Promise<RecoveryDetectResponse> {
+    if (!this.controller.redetectRecovery) {
+      return { ok: true, candidate: this.getSnapshot().recoveryCandidate };
+    }
+    return this.controller.redetectRecovery();
+  }
+
+  dismissRecoveryCandidate(): ProjectSessionSnapshot {
+    return this.controller.clearRecoveryCandidate(false);
+  }
+
+  clearRecoveryCandidateAfterSave(): ProjectSessionSnapshot {
+    return this.controller.clearRecoveryCandidate(false);
   }
 
   async saveCurrentProject(): Promise<EditorProjectSaveResult> {
     this.store.assertProjectOperationIdle();
+    if (this.pendingAdoptedRecovery) {
+      await this.syncAutosave(this.store.getSnapshot());
+    }
     await this.flushAutosave();
     this.store.assertProjectOperationIdle();
     return saveCurrentProject(this.projectSaveApi, this.store);
@@ -609,64 +910,26 @@ export function EditorShell({
       if (!snapshot || openInstanceId === null) {
         throw new Error('请先打开项目。');
       }
-      if (!preview.sessionId || !preview.generation || !preview.planId || !preview.poseIdentity) {
-        throw new Error('FLA 对象预览已失效，请重新准备。');
-      }
-      const lease = editorProjectStore.acquireProjectOperationLease({
-        projectRoot: snapshot.projectRoot,
-        projectId: snapshot.project.id,
-        revision: snapshot.revision,
+      const response = await commitFlaGraphicInstanceWithLease({
+        store: editorProjectStore,
+        snapshot,
         openInstanceId,
+        preview,
+        unitId,
+        ...(shot ? { shotId: shot.id } : {}),
+        startTimeMs: shot ? Math.min(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) : 0,
+        commandLabel: '导入 FLA 对象',
+        staleSnapshotMessage: '项目状态已更新，请重试导入。',
+        mismatchedSessionMessage: 'Main Process returned an FLA instance result for a different project session.',
+        beforeCommit: async (currentSnapshot) => {
+          const sync = await session.syncAutosave(currentSnapshot);
+          if (sync && !sync.ok) throw new Error(sync.error.message);
+          session.assertNoControllerTransition();
+        },
+        commitGraphicInstance: (request) => window.pandaStage.fla.commitGraphicInstance(request),
       });
-      try {
-        const sync = await session.syncAutosave(snapshot);
-        if (sync && !sync.ok) throw new Error(sync.error.message);
-        session.assertNoControllerTransition();
-        if (editorProjectStore.getSnapshot() !== snapshot) {
-          throw new Error('项目状态已更新，请重试导入。');
-        }
-        const response = await window.pandaStage.fla.commitGraphicInstance({
-          format: 'fla-graphic-instance-commit',
-          version: 1,
-          requestId: crypto.randomUUID(),
-          projectRoot: snapshot.projectRoot,
-          projectId: snapshot.project.id,
-          baseRevision: snapshot.revision,
-          openInstanceId,
-          ...(shot ? { shotId: shot.id } : {}),
-          startTimeMs: shot ? Math.min(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) : 0,
-          plan: {
-            sessionId: preview.sessionId,
-            planId: preview.planId,
-            generation: preview.generation,
-            poseIdentity: preview.poseIdentity,
-            unitId,
-          },
-        });
-        if (!response.ok) throw new FlaGraphicImportError(response.error.code, response.error.message);
-        if (
-          response.projectRoot !== lease.projectRoot ||
-          response.projectId !== lease.projectId ||
-          response.openInstanceId !== lease.openInstanceId ||
-          response.baseRevision !== lease.revision
-        ) {
-          throw new Error('Main Process returned an FLA instance result for a different project session.');
-        }
-        if (response.projectChanged) {
-          editorProjectStore.acceptSavedProjectCommand(
-            lease,
-            response.project,
-            response.savedRevision,
-            '导入 FLA 对象',
-          );
-        } else {
-          editorProjectStore.markSaved(response.project, response.savedRevision);
-        }
-        if (shot && response.layerId && shotStore.getCurrentShotId() === shot.id) {
-          selectionStore.select(response.layerId);
-        }
-      } finally {
-        editorProjectStore.releaseProjectOperationLease(lease);
+      if (shot && response.layerId && shotStore.getCurrentShotId() === shot.id) {
+        selectionStore.select(response.layerId);
       }
     },
     [session],
@@ -693,6 +956,16 @@ export function EditorShell({
   );
   const [openCandidatePath, setOpenCandidatePath] = useState('');
   const [status, setStatus] = useState('');
+  const [saveFailureFeedbackDismissed, setSaveFailureFeedbackDismissed] =
+    useState(false);
+  const [recoveryError, setRecoveryError] =
+    useState<FormattedRecoveryError | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [pendingRestoreConflict, setPendingRestoreConflict] =
+    useState<RecoveryConfirmationTarget | null>(null);
+  const [confirmingDiscardRecovery, setConfirmingDiscardRecovery] =
+    useState<RecoveryConfirmationTarget | null>(null);
+  const lastTransactionRedetectKeyRef = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [recentRefreshToken, setRecentRefreshToken] = useState(0);
   const [newProjectDialogOpen, setNewProjectDialogOpen] = useState(false);
@@ -880,6 +1153,23 @@ export function EditorShell({
     shellState,
     sessionSnapshot,
   );
+  const recoveryContext = {
+    candidate: recoveryCandidate,
+    snapshot: projectSnapshot,
+    openInstanceId,
+  };
+  const activeRestoreConflictTarget = isRecoveryConfirmationValid(
+    pendingRestoreConflict,
+    recoveryContext,
+  )
+    ? pendingRestoreConflict
+    : null;
+  const activeDiscardTarget = isRecoveryConfirmationValid(
+    confirmingDiscardRecovery,
+    recoveryContext,
+  )
+    ? confirmingDiscardRecovery
+    : null;
   const saveState: ProjectSaveState =
     saveActivity.phase === 'saving'
       ? 'saving'
@@ -1510,7 +1800,9 @@ export function EditorShell({
   }, [projectSnapshot?.project.name]);
 
   useEffect(() => {
-    session.activateAutosaveErrors((error) => setStatus(error.message));
+    session.activateAutosaveErrors((error) =>
+      setStatus(formatRecoveryError(error).message),
+    );
     return () => {
       session.deactivateAutosaveErrors();
       void session.scheduleControllerDisposal();
@@ -1518,10 +1810,64 @@ export function EditorShell({
   }, [session]);
 
   useEffect(() => {
+    if (
+      pendingRestoreConflict &&
+      !isRecoveryConfirmationValid(pendingRestoreConflict, {
+        candidate: recoveryCandidate,
+        snapshot: projectSnapshot,
+        openInstanceId,
+      })
+    ) {
+      setPendingRestoreConflict(null);
+    }
+    if (
+      confirmingDiscardRecovery &&
+      !isRecoveryConfirmationValid(confirmingDiscardRecovery, {
+        candidate: recoveryCandidate,
+        snapshot: projectSnapshot,
+        openInstanceId,
+      })
+    ) {
+      setConfirmingDiscardRecovery(null);
+    }
+  }, [
+    confirmingDiscardRecovery,
+    openInstanceId,
+    pendingRestoreConflict,
+    projectSnapshot,
+    recoveryCandidate,
+  ]);
+
+  useEffect(() => {
+    if (
+      !projectSnapshot ||
+      projectSnapshot.dirty ||
+      projectSnapshot.revision <= 0 ||
+      !recoveryCandidate ||
+      recoveryCandidate.staleAgainstFormal
+    ) {
+      return;
+    }
+    const key = `${projectSnapshot.projectRoot}\u0000${openInstanceId ?? 'none'}\u0000${projectSnapshot.revision}\u0000${recoveryCandidate.recoveryFilePath}`;
+    if (lastTransactionRedetectKeyRef.current === key) return;
+    lastTransactionRedetectKeyRef.current = key;
+    let active = true;
+    void session.redetectRecovery().then((response) => {
+      if (!active || !response.ok) return;
+      setSessionSnapshot(session.getSnapshot());
+    });
+    return () => {
+      active = false;
+    };
+  }, [openInstanceId, projectSnapshot, recoveryCandidate, session]);
+
+  useEffect(() => {
     void session
       .syncAutosave(projectSnapshot)
       .then((response) => {
-        if (response && !response.ok) setStatus(response.error.message);
+        if (response && !response.ok) {
+          setStatus(formatRecoveryError(response.error).message);
+        }
       })
       .catch((error: unknown) => {
         const current = editorProjectStore.getSnapshot();
@@ -1647,6 +1993,12 @@ export function EditorShell({
     cleanStatus: string,
   ): void => {
     setSessionSnapshot(nextSession);
+    setRecoveryError(null);
+    setRecoveryNotice(null);
+    setPendingRestoreConflict(null);
+    setConfirmingDiscardRecovery(null);
+    setSaveFailureFeedbackDismissed(false);
+    lastTransactionRedetectKeyRef.current = null;
     if (nextSession.trackedProjectRoot) {
       setOpenCandidatePath(nextSession.trackedProjectRoot);
     }
@@ -2765,6 +3117,12 @@ export function EditorShell({
     await clearExportTask();
     invalidateProductPreviewSession();
     setSessionSnapshot(nextSession);
+    setRecoveryError(null);
+    setRecoveryNotice(null);
+    setPendingRestoreConflict(null);
+    setConfirmingDiscardRecovery(null);
+    setSaveFailureFeedbackDismissed(false);
+    lastTransactionRedetectKeyRef.current = null;
     setAutoCameraEnabled(false);
     setCloseConfirmOpen(false);
     setCloseConfirmStatus('');
@@ -2819,20 +3177,120 @@ export function EditorShell({
     }
   };
 
-  const restoreRecovery = async (): Promise<void> => {
+  const dismissStatus = (): void => {
+    setStatus('');
+    if (saveActivity.phase === 'failed') {
+      setSaveFailureFeedbackDismissed(true);
+    }
+  };
+
+  const dismissRecoveryBanner = (): void => {
+    setSessionSnapshot(session.dismissRecoveryCandidate());
+    setRecoveryError(null);
+    setRecoveryNotice(null);
+    setPendingRestoreConflict(null);
+    setConfirmingDiscardRecovery(null);
+  };
+
+  const redetectRecovery = async (): Promise<void> => {
+    const previousPath = recoveryCandidate?.recoveryFilePath ?? null;
     setBusy(true);
     try {
-      const response = await session.restoreRecovery();
-      if (!response.ok) throw new Error(response.error.message);
+      const response = await session.redetectRecovery();
+      const nextSnapshot = session.getSnapshot();
+      setSessionSnapshot(nextSnapshot);
+      setPendingRestoreConflict(null);
+      setConfirmingDiscardRecovery(null);
+      if (!response.ok) {
+        const formatted = formatRecoveryError(response.error, '重新检测恢复快照失败。');
+        if (nextSnapshot.recoveryCandidate) {
+          setRecoveryError(formatted);
+        } else {
+          setRecoveryError(null);
+          setStatus(formatted.message);
+        }
+        setRecoveryNotice(null);
+      } else if (!response.candidate) {
+        setRecoveryError(null);
+        setRecoveryNotice(null);
+        setStatus('未检测到可恢复快照，已清除失效提示。');
+      } else {
+        setRecoveryError(null);
+        setRecoveryNotice(
+          previousPath && response.candidate.recoveryFilePath !== previousPath
+            ? '已检测到新的可恢复快照，未自动覆盖当前内容。'
+            : null,
+        );
+      }
+    } catch (error) {
+      const formatted = formatRecoveryError(error, '重新检测恢复快照失败。');
+      if (session.getSnapshot().recoveryCandidate) {
+        setRecoveryError(formatted);
+      } else {
+        setRecoveryError(null);
+        setStatus(formatted.message);
+      }
+      setRecoveryNotice(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restoreRecovery = async (
+    allowDirtyOverwrite = false,
+    expectedTarget?: RecoveryConfirmationTarget,
+  ): Promise<void> => {
+    setBusy(true);
+    try {
+      const response = await session.restoreRecovery({
+        allowDirtyOverwrite,
+        ...(expectedTarget ? { expectedTarget } : {}),
+      });
+      if ('conflict' in response && response.conflict === 'dirty') {
+        setPendingRestoreConflict(response.target);
+        setConfirmingDiscardRecovery(null);
+        setRecoveryError(null);
+        return;
+      }
+      if (!response.ok) {
+        setPendingRestoreConflict(null);
+        setRecoveryError(formatRecoveryError(response.error, '恢复失败。'));
+        setRecoveryNotice(null);
+        return;
+      }
+      setPendingRestoreConflict(null);
+      setConfirmingDiscardRecovery(null);
       setSessionSnapshot(session.getSnapshot());
+      setRecoveryError(null);
+      setRecoveryNotice(null);
       setStatus(
         '恢复内容已载入内存，项目有未保存的更改。请点击“保存整个项目”写入 project.json。',
       );
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '恢复失败。');
+      setPendingRestoreConflict(null);
+      const formatted = formatRecoveryError(error, '恢复失败。');
+      if (session.getSnapshot().recoveryCandidate) {
+        setRecoveryError(formatted);
+      } else {
+        setStatus(error instanceof Error ? error.message : '恢复失败。');
+      }
+      setRecoveryNotice(null);
     } finally {
       setBusy(false);
     }
+  };
+
+  const requestDiscardRecovery = (): void => {
+    if (!recoveryCandidate || !projectSnapshot) return;
+    setPendingRestoreConflict(null);
+    setConfirmingDiscardRecovery(
+      createRecoveryConfirmationTarget(
+        recoveryCandidate,
+        projectSnapshot,
+        openInstanceId,
+        false,
+      ),
+    );
   };
 
   const ignoreRecovery = async (): Promise<void> => {
@@ -2841,14 +3299,73 @@ export function EditorShell({
       const response = await session.ignoreRecovery();
       if (response.ok) {
         setSessionSnapshot(session.getSnapshot());
+        setRecoveryError(null);
+        setRecoveryNotice(null);
+        setPendingRestoreConflict(null);
+        setConfirmingDiscardRecovery(null);
         setStatus(
           '已忽略本次恢复内容，恢复文件仍保留。',
         );
       } else {
-        setStatus(response.error.message);
+        const formatted = formatRecoveryError(
+          response.error,
+          '忽略恢复内容失败。',
+        );
+        if (session.getSnapshot().recoveryCandidate) {
+          setRecoveryError(formatted);
+        } else {
+          setStatus(formatted.message);
+        }
+        setRecoveryNotice(null);
       }
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : '忽略恢复内容失败。');
+      const formatted = formatRecoveryError(error, '忽略恢复内容失败。');
+      if (session.getSnapshot().recoveryCandidate) {
+        setRecoveryError(formatted);
+      } else {
+        setStatus(error instanceof Error ? error.message : '忽略恢复内容失败。');
+      }
+      setRecoveryNotice(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const discardRecovery = async (
+    expectedTarget?: RecoveryConfirmationTarget,
+  ): Promise<void> => {
+    setBusy(true);
+    try {
+      const response = await session.discardRecovery(
+        expectedTarget ? { expectedTarget } : undefined,
+      );
+      if (response.ok) {
+        setSessionSnapshot(session.getSnapshot());
+        setRecoveryError(null);
+        setRecoveryNotice(null);
+        setPendingRestoreConflict(null);
+        setConfirmingDiscardRecovery(null);
+        setStatus('已放弃该历史恢复快照，当前正式工程未受影响。');
+      } else {
+        setConfirmingDiscardRecovery(null);
+        const formatted = formatRecoveryError(
+          response.error,
+          '清理历史恢复快照失败。',
+        );
+        if (session.getSnapshot().recoveryCandidate) {
+          setRecoveryError(formatted);
+        } else {
+          setStatus(formatted.message);
+        }
+      }
+    } catch (error) {
+      setConfirmingDiscardRecovery(null);
+      const formatted = formatRecoveryError(error, '清理历史恢复快照失败。');
+      if (session.getSnapshot().recoveryCandidate) {
+        setRecoveryError(formatted);
+      } else {
+        setStatus(formatted.message);
+      }
     } finally {
       setBusy(false);
     }
@@ -2857,28 +3374,49 @@ export function EditorShell({
   const saveProject = async (): Promise<void> => {
     if (!projectSnapshot?.dirty) return;
     const saveRevision = projectSnapshot.revision;
+    setSaveFailureFeedbackDismissed(false);
     setSaveActivity({ phase: 'saving', revision: saveRevision });
     setBusy(true);
     try {
       const result = await session.saveCurrentProject();
       if (!result.ok) {
+        setSaveFailureFeedbackDismissed(false);
         setSaveActivity({
           phase: 'failed',
           revision: result.savedRevision,
         });
         setStatus(result.error.message);
       } else if (result.acknowledgement === 'stale') {
+        setSaveFailureFeedbackDismissed(false);
         setSaveActivity({ phase: 'idle', revision: null });
+        if (session.getSnapshot().recoveryCandidate) {
+          await session.redetectRecovery();
+          setSessionSnapshot(session.getSnapshot());
+        }
+        setRecoveryError(null);
+        setRecoveryNotice(null);
+        setPendingRestoreConflict(null);
+        setConfirmingDiscardRecovery(null);
         setStatus(
           `已保存修订 ${result.savedRevision}，但编辑器中仍有更新的未保存更改。`,
         );
       } else {
+        setSaveFailureFeedbackDismissed(false);
         setSaveActivity({ phase: 'idle', revision: null });
+        if (session.getSnapshot().recoveryCandidate) {
+          await session.redetectRecovery();
+          setSessionSnapshot(session.getSnapshot());
+        }
+        setRecoveryError(null);
+        setRecoveryNotice(null);
+        setPendingRestoreConflict(null);
+        setConfirmingDiscardRecovery(null);
         setStatus(
           '项目已保存。',
         );
       }
     } catch (error) {
+      setSaveFailureFeedbackDismissed(false);
       setSaveActivity({ phase: 'failed', revision: saveRevision });
       setStatus(error instanceof Error ? error.message : '保存项目失败。');
     } finally {
@@ -2931,8 +3469,25 @@ export function EditorShell({
                 <RecoveryCandidateBanner
                   busy={busy}
                   candidate={recoveryCandidate}
+                  confirmingDiscard={activeDiscardTarget !== null}
+                  dirtyConflict={activeRestoreConflictTarget !== null}
+                  error={recoveryError}
+                  notice={recoveryNotice}
+                  onCancelDirtyRestore={() => setPendingRestoreConflict(null)}
+                  onCancelDiscard={() => setConfirmingDiscardRecovery(null)}
+                  onConfirmDirtyRestore={async () => {
+                    if (!activeRestoreConflictTarget) return;
+                    await restoreRecovery(true, activeRestoreConflictTarget);
+                  }}
+                  onDiscard={async () => {
+                    if (!activeDiscardTarget) return;
+                    await discardRecovery(activeDiscardTarget);
+                  }}
+                  onDismiss={dismissRecoveryBanner}
                   onIgnore={ignoreRecovery}
-                  onRestore={restoreRecovery}
+                  onRedetect={redetectRecovery}
+                  onRequestDiscard={requestDiscardRecovery}
+                  onRestore={() => restoreRecovery(false)}
                 />
               ) : null}
               {flaCharacterRecoveryRecord.kind === 'valid' ? (
@@ -2948,6 +3503,7 @@ export function EditorShell({
               ) : null}
             </>
           }
+          onDismissStatus={dismissStatus}
           status={status}
         />
       ) : projectSnapshot ? (
@@ -2968,8 +3524,25 @@ export function EditorShell({
               <RecoveryCandidateBanner
                 busy={busy}
                 candidate={recoveryCandidate}
+                confirmingDiscard={activeDiscardTarget !== null}
+                dirtyConflict={activeRestoreConflictTarget !== null}
+                error={recoveryError}
+                notice={recoveryNotice}
+                onCancelDirtyRestore={() => setPendingRestoreConflict(null)}
+                onCancelDiscard={() => setConfirmingDiscardRecovery(null)}
+                onConfirmDirtyRestore={async () => {
+                  if (!activeRestoreConflictTarget) return;
+                  await restoreRecovery(true, activeRestoreConflictTarget);
+                }}
+                onDiscard={async () => {
+                  if (!activeDiscardTarget) return;
+                  await discardRecovery(activeDiscardTarget);
+                }}
+                onDismiss={dismissRecoveryBanner}
                 onIgnore={ignoreRecovery}
-                onRestore={restoreRecovery}
+                onRedetect={redetectRecovery}
+                onRequestDiscard={requestDiscardRecovery}
+                onRestore={() => restoreRecovery(false)}
               />
             ) : null}
             <ExportTaskSurface
@@ -3000,7 +3573,10 @@ export function EditorShell({
                     modalOpen={closeConfirmOpen || newProjectDialogOpen || exportOptionsOpen}
                     navigationBlocked={assemblyActive || Boolean(characterFloatMode) || flaCharacterRecoveryRecord.kind !== 'none'}
                     exportBusy={exportTaskIsActive(exportTask)} exportOpen={exportSurfaceOpen}
-                    saveState={saveState} status={status}
+                    saveState={saveState}
+                    saveFailureFeedbackDismissed={saveFailureFeedbackDismissed}
+                    status={status}
+                    onDismissStatus={dismissStatus}
                     onShotChange={(id) => shotStore.select(id)}
                     fileMenuTrigger={fileMenuTrigger}
                     onNew={() => { if (!blockSessionChangeDuringExport()) requestNewProject(fileMenuTrigger.current); }}
@@ -3047,8 +3623,26 @@ export function EditorShell({
                               <RecoveryCandidateBanner
                                 busy={busy}
                                 candidate={recoveryCandidate}
+                                confirmingDiscard={activeDiscardTarget !== null}
+                                dirtyConflict={activeRestoreConflictTarget !== null}
+                                error={recoveryError}
+                                notice={recoveryNotice}
+                                onCancelDirtyRestore={() => setPendingRestoreConflict(null)}
+                                onCancelDiscard={() => setConfirmingDiscardRecovery(null)}
+                                onConfirmDirtyRestore={() =>
+                                  restoreRecovery(
+                                    true,
+                                    activeRestoreConflictTarget ?? undefined,
+                                  )
+                                }
+                                onDiscard={() =>
+                                  discardRecovery(activeDiscardTarget ?? undefined)
+                                }
+                                onDismiss={dismissRecoveryBanner}
                                 onIgnore={ignoreRecovery}
-                                onRestore={restoreRecovery}
+                                onRedetect={redetectRecovery}
+                                onRequestDiscard={requestDiscardRecovery}
+                                onRestore={() => restoreRecovery(false)}
                               />
                             ) : null
                           }
@@ -3098,7 +3692,8 @@ export function EditorShell({
                         panelVisible={panelVisibility.props !== false}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
-                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape" />
+                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
+                          editingSuspended={panelVisibility.props === false || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />
                       </RightWorkspace>
                     </div>,
                     curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>

@@ -33,7 +33,6 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   evaluateShotAtTime,
-  migrateProject,
   projectShotDialogueVisual,
   resolveLayerVisualParts,
   setManualMouthPose,
@@ -361,7 +360,8 @@ it.each(['whole image', 'cropped image'])('preserves the first independent mouth
   const before = editorProjectStore.getSnapshot();
   mountedContainer = document.createElement('div');
   mountedRoot = createRoot(mountedContainer);
-  act(() => mountedRoot!.render(createElement(MouthPoseSetEditor, { characterId: setup.characterId })));
+  const previewMouthPose = vi.fn();
+  act(() => mountedRoot!.render(createElement(MouthPoseSetEditor, { characterId: setup.characterId, onPreviewPose: previewMouthPose })));
   const details = mountedContainer.querySelector('details')!;
   const add = [...details.querySelectorAll('button')].find(button => button.textContent === '添加姿态')!;
   const target = details.querySelector('select')!;
@@ -383,6 +383,17 @@ it.each(['whole image', 'cropped image'])('preserves the first independent mouth
   expect(character.mouthPoseSet?.poses[0]).toMatchObject({
     target: { kind: 'mouth', partId: mouthId }, source: { kind: 'image', assetId: MOUTH_OPEN_ASSET },
   });
+  const afterCreate = editorProjectStore.getSnapshot();
+  window.pandaStage = { assets: { readThumbnail: vi.fn().mockResolvedValue({ ok: true, status: 'missing' }) } } as unknown as typeof window.pandaStage;
+  act(() => {
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+  });
+  const poseRow = details.querySelector<HTMLButtonElement>('[aria-label="口型姿态"] button');
+  expect(poseRow).not.toBeNull();
+  act(() => poseRow!.click());
+  expect(previewMouthPose).toHaveBeenCalledWith(character.mouthPoseSet?.poses[0]?.id);
+  expect(editorProjectStore.getSnapshot()).toBe(afterCreate);
   expect(character.parts[0]?.partId).toBe(PART_BODY_ID);
   const shot = saved.shots[0]!;
   const evaluated = projectShotDialogueVisual(saved, shot, evaluateShotAtTime(shot, 0, saved));
@@ -515,7 +526,6 @@ it('loops a shared talking animation on the clip clock and restores the current 
         text: '你好', startMs: 100, endMs: 700 }],
     })),
   });
-  expect(migrateProject({ ...project, schemaVersion: 24 })).toEqual(project);
   editorProjectStore.open('C:/temp/talking-animation.pandastage', project);
   characterStore.setTalkingAnimation(setup.characterId, animationId);
   const configured = editorProjectStore.getSnapshot()!.project;
@@ -524,7 +534,6 @@ it('loops a shared talking animation on the clip clock and restores the current 
   editorProjectStore.redo();
   project = ProjectSchema.parse(JSON.parse(JSON.stringify(editorProjectStore.getSnapshot()!.project)));
   expect(project).toEqual(configured);
-  expect(() => migrateProject({ ...project, schemaVersion: 24 })).toThrow();
   expect(() => new CharacterService().setTalkingAnimation(project, setup.characterId, 'missing')).toThrow();
   expect(ProjectSchema.safeParse({
     ...project, characters: project.characters.map(character =>
@@ -651,8 +660,6 @@ it('samples a six-frame talking source in a custom inclusive range and restores 
   expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
   editorProjectStore.redo();
   expect(editorProjectStore.getSnapshot()!.project).toEqual(configured);
-  expect(migrateProject({ ...project, schemaVersion: 25 })).toEqual(project);
-  expect(() => migrateProject({ ...configured, schemaVersion: 25 })).toThrow();
 
   const shot = configured.shots[0]!;
   const resolve = (time: number) => {
@@ -1033,11 +1040,11 @@ describe('Phase B: AdaptiveParts Timeline Expressions, MouthCue & Simple Mouth (
       mountedRoot!.render(createElement(Harness));
     });
 
-    // Switch to 表情 tab and configure 张嘴图 using ResourceSwapDialog -> PNG MouthOpenPng
-    const exprTabBtn = mountedContainer.querySelector(
-      '[data-testid="adaptive-parts-tab-expressions"]',
+    // Configure the opening pose through the mouth workspace.
+    const mouthTab = mountedContainer.querySelector(
+      '[data-testid="adaptive-parts-tab-mouth"]',
     ) as HTMLButtonElement;
-    act(() => exprTabBtn.click());
+    act(() => mouthTab.click());
     expect(mountedContainer.querySelector('[data-testid="adaptive-mouth-visual-picker"]')).not.toBeNull();
     const swapBtn = mountedContainer.querySelector('[data-testid="adaptive-mouth-swap-button"]') as HTMLButtonElement;
     act(() => swapBtn.click());

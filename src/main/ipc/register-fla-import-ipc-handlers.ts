@@ -1,36 +1,25 @@
-import { ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import {
-  FlaCancelRequestSchema,
-  FlaCancelResponseSchema,
-  FlaInspectRequestSchema,
-  FlaInspectionResponseSchema,
   FlaInspectionStartedSchema,
-  FlaRasterPreviewRequestSchema,
-  FlaRasterPreviewResponseSchema,
 } from '../../shared/fla-import-api';
 import {
   FlaAssetCommitResponseSchema,
   type FlaAssetCommitResponse,
 } from '../../shared/fla-asset-commit-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import { FlaImportService } from '../services/FlaImportService';
 import type { FlaSoundService } from '../services/FlaSoundService';
 import type { FlaEmbeddedVideoService } from '../services/FlaEmbeddedVideoService';
-import { AssetImportResponseSchema } from '../../shared/asset-import-api';
-import {
-  FlaSoundCancelRequestSchema,
-  FlaSoundImportRequestSchema,
-  FlaSoundPreviewRequestSchema,
-  FlaSoundPreviewResponseSchema,
-  FlaSoundTimelineImportRequestSchema,
-  FlaSoundTimelineImportResponseSchema,
-} from '../../shared/fla-sound-api';
-import { FlaVideoImportResponseSchema } from '../../shared/fla-video-api';
 import { assetImportFailure } from './register-asset-import-ipc-handlers';
 import {
   FlaAssetCommitService,
   FlaAssetCommitServiceError,
 } from '../services/FlaAssetCommitService';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA IPC sender');
 
 export interface FlaImportIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -40,15 +29,6 @@ export interface FlaImportIpcDependencies {
   flaEmbeddedVideoService?: Pick<FlaEmbeddedVideoService, 'importFromFlaSessionRequest'>;
   selectFlaSource: (window: BrowserWindow) => Promise<string | null>;
   onInspectionStarting?: () => void;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent | IpcMainEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (!expectedWindow || expectedWindow.isDestroyed() || event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('Untrusted FLA IPC sender');
-  }
 }
 
 function commitFailure(
@@ -99,19 +79,21 @@ function requestProjectRoot(rawRequest: unknown): string {
 export function registerFlaImportIpcHandlers(
   dependencies: FlaImportIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const inspect = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
-    const request = FlaInspectRequestSchema.parse(rawRequest);
+    requireTrustedSender(event, dependencies.getMainWindow());
+    const request = flaInvoke.inspectChoose.request.parse(rawRequest);
     const window = dependencies.getMainWindow();
     if (!window) {
-      return FlaInspectionResponseSchema.parse({
+      return flaInvoke.inspectChoose.response.parse({
         ok: false,
         error: { code: 'PARSER_CRASH', message: 'Panda Stage main window is unavailable' },
       });
     }
     const sourcePath = await dependencies.selectFlaSource(window);
     if (!sourcePath) {
-      return FlaInspectionResponseSchema.parse({
+      return flaInvoke.inspectChoose.response.parse({
         ok: false,
         error: { code: 'USER_CANCELLED', message: 'FLA inspection was cancelled' },
       });
@@ -129,14 +111,14 @@ export function registerFlaImportIpcHandlers(
       IPC_CHANNELS.FLA_INSPECTION_STARTED,
       FlaInspectionStartedSchema.parse({ requestId: request.requestId }),
     );
-    return FlaInspectionResponseSchema.parse(
+    return flaInvoke.inspectChoose.response.parse(
       await inspection,
     );
   };
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
-    const request = FlaCancelRequestSchema.parse(rawRequest);
-    return FlaCancelResponseSchema.parse(dependencies.flaImportService.cancel(request));
+    requireTrustedSender(event, dependencies.getMainWindow());
+    const request = flaInvoke.cancel.request.parse(rawRequest);
+    return flaInvoke.cancel.response.parse(dependencies.flaImportService.cancel(request));
   };
 
   const onReady = (event: IpcMainEvent) => {
@@ -168,23 +150,23 @@ export function registerFlaImportIpcHandlers(
     }
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_INSPECT_CHOOSE, inspect);
-  ipcMain.handle(IPC_CHANNELS.FLA_CANCEL, cancel);
-  ipcMain.handle(IPC_CHANNELS.FLA_PREVIEW_RASTER, async (event, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
-    const { sessionId, mediaId } = FlaRasterPreviewRequestSchema.parse(rawRequest);
-    return FlaRasterPreviewResponseSchema.parse(await dependencies.flaImportService.previewRaster(sessionId, mediaId));
+  ipc.handle(flaInvoke.inspectChoose, inspect);
+  ipc.handle(flaInvoke.cancel, cancel);
+  ipc.handle(flaInvoke.previewRaster, async (event, rawRequest: unknown) => {
+    requireTrustedSender(event, dependencies.getMainWindow());
+    const { sessionId, mediaId } = flaInvoke.previewRaster.request.parse(rawRequest);
+    return flaInvoke.previewRaster.response.parse(await dependencies.flaImportService.previewRaster(sessionId, mediaId));
   });
-  ipcMain.handle(
-    IPC_CHANNELS.FLA_COMMIT_SELECTED,
+  ipc.handle(
+    flaInvoke.commitSelected,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
+      requireTrustedSender(event, dependencies.getMainWindow());
       const projectRoot = requestProjectRoot(rawRequest);
       try {
         const operation = await dependencies.flaAssetCommitService.commit(
           rawRequest,
         );
-        return FlaAssetCommitResponseSchema.parse({
+        return flaInvoke.commitSelected.response.parse({
           ok: true,
           status: 'completed',
           ...operation,
@@ -196,66 +178,50 @@ export function registerFlaImportIpcHandlers(
   );
   const sound = dependencies.flaSoundService;
   if (sound) {
-    ipcMain.handle(IPC_CHANNELS.FLA_SOUND_PREVIEW, async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      const request = FlaSoundPreviewRequestSchema.parse(rawRequest);
-      return FlaSoundPreviewResponseSchema.parse(await sound.preview(request));
+    ipc.handle(flaInvoke.previewSound, async (event, rawRequest: unknown) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const request = flaInvoke.previewSound.request.parse(rawRequest);
+      return flaInvoke.previewSound.response.parse(await sound.preview(request));
     });
-    ipcMain.handle(IPC_CHANNELS.FLA_SOUND_CANCEL, (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      const { sessionId, requestId } = FlaSoundCancelRequestSchema.parse(rawRequest);
-      return FlaCancelResponseSchema.parse({ accepted: sound.cancelPreview(sessionId, requestId) });
+    ipc.handle(flaInvoke.cancelSoundPreview, (event, rawRequest: unknown) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const { sessionId, requestId } = flaInvoke.cancelSoundPreview.request.parse(rawRequest);
+      return flaInvoke.cancelSoundPreview.response.parse({ accepted: sound.cancelPreview(sessionId, requestId) });
     });
-    ipcMain.handle(IPC_CHANNELS.FLA_SOUND_IMPORT, async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      const request = FlaSoundImportRequestSchema.parse(rawRequest);
+    ipc.handle(flaInvoke.importSound, async (event, rawRequest: unknown) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const request = flaInvoke.importSound.request.parse(rawRequest);
       try {
-        return AssetImportResponseSchema.parse(await sound.import(request));
+        return flaInvoke.importSound.response.parse(await sound.import(request));
       } catch (error) {
         return assetImportFailure(error, request.projectRoot);
       }
     });
-    ipcMain.handle(IPC_CHANNELS.FLA_SOUND_IMPORT_TIMELINE, async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      const request = FlaSoundTimelineImportRequestSchema.parse(rawRequest);
+    ipc.handle(flaInvoke.importSceneSoundTimeline, async (event, rawRequest: unknown) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      const request = flaInvoke.importSceneSoundTimeline.request.parse(rawRequest);
       try {
-        return FlaSoundTimelineImportResponseSchema.parse(await sound.importSceneTimeline(request));
+        return flaInvoke.importSceneSoundTimeline.response.parse(await sound.importSceneTimeline(request));
       } catch (error) {
-        return FlaSoundTimelineImportResponseSchema.parse(assetImportFailure(error, request.projectRoot));
+        return flaInvoke.importSceneSoundTimeline.response.parse(assetImportFailure(error, request.projectRoot));
       }
     });
   }
   const embeddedVideo = dependencies.flaEmbeddedVideoService;
   if (embeddedVideo) {
-    ipcMain.handle(IPC_CHANNELS.FLA_VIDEO_IMPORT, async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
-      return FlaVideoImportResponseSchema.parse(
+    ipc.handle(flaInvoke.importVideo, async (event, rawRequest: unknown) => {
+      requireTrustedSender(event, dependencies.getMainWindow());
+      return flaInvoke.importVideo.response.parse(
         await embeddedVideo.importFromFlaSessionRequest(rawRequest),
       );
     });
   }
-  ipcMain.on(IPC_CHANNELS.FLA_WORKER_READY, onReady);
-  ipcMain.on(IPC_CHANNELS.FLA_WORKER_PROGRESS, onProgress);
-  ipcMain.on(IPC_CHANNELS.FLA_WORKER_RESULT, onResult);
-  ipcMain.on(IPC_CHANNELS.FLA_WORKER_ERROR, onError);
+  ipc.on(IPC_CHANNELS.FLA_WORKER_READY, onReady);
+  ipc.on(IPC_CHANNELS.FLA_WORKER_PROGRESS, onProgress);
+  ipc.on(IPC_CHANNELS.FLA_WORKER_RESULT, onResult);
+  ipc.on(IPC_CHANNELS.FLA_WORKER_ERROR, onError);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_INSPECT_CHOOSE);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_CANCEL);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_PREVIEW_RASTER);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_COMMIT_SELECTED);
-    if (sound) {
-      ipcMain.removeHandler(IPC_CHANNELS.FLA_SOUND_PREVIEW);
-      ipcMain.removeHandler(IPC_CHANNELS.FLA_SOUND_CANCEL);
-      ipcMain.removeHandler(IPC_CHANNELS.FLA_SOUND_IMPORT);
-      ipcMain.removeHandler(IPC_CHANNELS.FLA_SOUND_IMPORT_TIMELINE);
-    }
-    if (embeddedVideo) {
-      ipcMain.removeHandler(IPC_CHANNELS.FLA_VIDEO_IMPORT);
-    }
-    ipcMain.removeListener(IPC_CHANNELS.FLA_WORKER_READY, onReady);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_WORKER_PROGRESS, onProgress);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_WORKER_RESULT, onResult);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_WORKER_ERROR, onError);
+    ipc.dispose();
   };
 }

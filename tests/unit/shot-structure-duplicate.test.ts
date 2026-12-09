@@ -389,7 +389,7 @@ function buildRichProject(): Project {
       { timeMs: 0, value: 10, interpolationToNext: 'linear' as const },
       { timeMs: 1_000, value: 25, interpolationToNext: 'ease-in-out' as const },
     ],
-    layerMotionTracks: [
+    shotMotion: { tracks: [
       {
         target: { kind: 'layer' as const, layerId: charLayer.id },
         property: 'transform.offsetX' as const,
@@ -398,7 +398,7 @@ function buildRichProject(): Project {
           { timeMs: 1_000, value: 80, interpolationToNext: 'linear' as const },
         ],
       },
-    ],
+    ] },
     visualEffects: {
       blend: 'multiply' as const,
       blur: 2,
@@ -443,17 +443,14 @@ function buildRichProject(): Project {
         '["node-0"]': { a: 1, b: 0, c: 0, d: 1, tx: 12, ty: -8 },
       },
     },
-    animationClip: {
-      version: 2 as const,
-      targetBases: [
-        {
-          target: { kind: 'layer' as const, layerId: IDS.graphicLayer },
-          animationId: IDS.graphicDef,
-          baseTransform: { x: 640, y: 420, scaleX: 1, scaleY: 1, rotationDeg: 15 },
-          sourceCanvas: { width: 300, height: 300 },
-          pivot: { space: 'target-local' as const, x: 150, y: 150 },
-        },
-      ],
+    shotMotion: {
+      graphicBasis: {
+        target: { kind: 'layer' as const, layerId: IDS.graphicLayer },
+        animationId: IDS.graphicDef,
+        baseTransform: { x: 640, y: 420, scaleX: 1, scaleY: 1, rotationDeg: 15 },
+        sourceCanvas: { width: 300, height: 300 },
+        pivot: { space: 'target-local' as const, x: 150, y: 150 },
+      },
       tracks: [
         {
           target: { kind: 'layer' as const, layerId: IDS.graphicLayer },
@@ -744,7 +741,7 @@ describe('WF-06 structure-only shot duplication (Issue #1416)', () => {
     expect(copyCharLayer.depthKeys).toEqual(
       source.layers.find((l) => l.source.kind === 'character')!.depthKeys,
     );
-    expect(copyCharLayer.layerMotionTracks?.[0]?.target.layerId).toBe(copyCharLayer.id);
+    expect(copyCharLayer.shotMotion?.tracks?.[0]?.target.layerId).toBe(copyCharLayer.id);
     expect(copyCharLayer.visualEffects).toEqual({
       blend: 'multiply',
       blur: 2,
@@ -758,11 +755,11 @@ describe('WF-06 structure-only shot duplication (Issue #1416)', () => {
       { timeMs: 0, parentLayerId: copyCharLayer.id },
       { timeMs: 1_500, parentLayerId: null },
     ]);
-    expect(copyGraphicLayer.animationClip?.version).toBe(2);
-    expect(copyGraphicLayer.animationClip?.targetBases[0]?.target.layerId).toBe(
+    expect(copyGraphicLayer.shotMotion?.graphicBasis).toBeDefined();
+    expect(copyGraphicLayer.shotMotion?.graphicBasis?.target.layerId).toBe(
       copyGraphicLayer.id,
     );
-    expect(copyGraphicLayer.animationClip?.tracks[0]?.target.layerId).toBe(
+    expect(copyGraphicLayer.shotMotion?.tracks[0]?.target.layerId).toBe(
       copyGraphicLayer.id,
     );
     expect(copyGraphicLayer.flaGraphicInstanceTransformOverrides).toEqual({

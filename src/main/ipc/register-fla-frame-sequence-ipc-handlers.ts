@@ -28,14 +28,10 @@
  * returns an unregister callback so tests can tear down cleanly.
  */
 
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
-  FlaFrameSequenceCancelResponseSchema,
   FlaFrameSequenceCommitRequestSchema,
-  FlaFrameSequenceCommitResponseSchema,
   FlaFrameSequenceRequestSchema,
-  FlaFrameSequenceResponseSchema,
   type FlaFrameSequenceError,
   type FlaFrameSequenceRange,
   type FlaFrameSequenceResponse,
@@ -48,8 +44,14 @@ import {
   buildSvgForRenderTarget,
   prepareFlaStaticSnapshotDisplaySource,
 } from '../services/fla-static-snapshot-svg-builder';
+import type { FlaStaticSnapshotDisplaySourceExecution } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA frame sequence IPC sender');
 
 export interface FlaFrameSequenceIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -60,20 +62,8 @@ export interface FlaFrameSequenceIpcDependencies {
   buildFrameSource?: (
     source: FlaStaticSnapshotSource,
     range: FlaFrameSequenceRange,
+    execution?: FlaStaticSnapshotDisplaySourceExecution,
   ) => AsyncIterable<SequenceFrameInput>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (
-    !expectedWindow ||
-    expectedWindow.isDestroyed() ||
-    event.sender.id !== expectedWindow.webContents.id
-  ) {
-    throw new Error('Untrusted FLA frame sequence IPC sender');
-  }
 }
 
 function makeErrorResponse(
@@ -95,14 +85,23 @@ function makeErrorResponse(
 const defaultBuildFrameSource = async function* buildFrameSource(
   source: FlaStaticSnapshotSource,
   range: FlaFrameSequenceRange,
+  execution?: FlaStaticSnapshotDisplaySourceExecution,
 ): AsyncIterable<SequenceFrameInput> {
   // #309: this deliberately rebuilds the Main-owned catalog from the
   // session bytes. Catalog discovery and R2 rendering are separate calls;
   // the builder must therefore return the same Panda-owned target identity
   // for the selected logical target on both calls.
+  if (execution && !execution.shouldContinue()) return;
   const media = source.loadMedia ? await source.loadMedia() : source.media;
+  if (execution && !execution.shouldContinue()) return;
   const resolveBitmapMedia = createFlaStaticSnapshotBitmapMediaLookup(media ?? []);
-  const prepared = await prepareFlaStaticSnapshotDisplaySource(source.bytes, 'catalog');
+  const prepared = await prepareFlaStaticSnapshotDisplaySource(
+    source.bytes,
+    'catalog',
+    execution,
+    source.archiveEntries,
+  );
+  if (execution && !execution.shouldContinue()) return;
   if (!prepared.ok) {
     throw new Error(`R2 display source preparation failed: ${prepared.message}`);
   }
@@ -111,7 +110,9 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     resolveBitmapMedia,
     {},
     prepared.source,
+    execution,
   );
+  if (execution && !execution.shouldContinue()) return;
   if (!catalog.ok) {
     // R2-F: a catalog failure aborts the whole sequence (we cannot
     // build any per-frame SVG without a target). The R2-C service
@@ -127,6 +128,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
     );
   }
   for (let i = range.startFrameIndex; i <= range.endFrameIndex; i += 1) {
+    if (execution && !execution.shouldContinue()) return;
     const frameTarget: FlaRenderTarget = { ...baseTarget, selectedFrameIndex: i };
     const svg = await buildSvgForRenderTarget(
       source.bytes,
@@ -134,6 +136,7 @@ const defaultBuildFrameSource = async function* buildFrameSource(
       resolveBitmapMedia,
       prepared.source,
     );
+    if (execution && !execution.shouldContinue()) return;
     if (!svg.ok) {
       throw new Error(`R2 SVG build failed for frame ${i}: ${svg.message}`);
     }
@@ -153,6 +156,8 @@ const defaultBuildFrameSource = async function* buildFrameSource(
 export function registerFlaFrameSequenceIpcHandlers(
   dependencies: FlaFrameSequenceIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const {
     getMainWindow,
     sequenceService,
@@ -162,12 +167,12 @@ export function registerFlaFrameSequenceIpcHandlers(
   } = dependencies;
 
   const render = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceRequestSchema.parse>;
     try {
-      parsed = FlaFrameSequenceRequestSchema.parse(rawRequest);
+      parsed = flaInvoke.frameSequenceRender.request.parse(rawRequest);
     } catch (error) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           `Invalid R2 frame sequence request: ${String(error)}`,
@@ -178,7 +183,7 @@ export function registerFlaFrameSequenceIpcHandlers(
     }
     const source = sourceLookup.getSource(parsed.sessionId);
     if (!source) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           'FLA inspection session not found or no source bytes retained',
@@ -188,16 +193,23 @@ export function registerFlaFrameSequenceIpcHandlers(
       );
     }
     try {
-      const sourceIterable = buildFrameSource(source, parsed.range);
+      const execution: FlaStaticSnapshotDisplaySourceExecution = {
+        shouldContinue: () =>
+          typeof sequenceService.isRequestActive === 'function'
+            ? sequenceService.isRequestActive(parsed.sessionId, parsed.requestId)
+            : true,
+        yieldToEventLoop: () => new Promise((resolve) => setImmediate(resolve)),
+      };
+      const sourceIterable = buildFrameSource(source, parsed.range, execution);
       const response = await sequenceService.renderSequence(
         parsed.sessionId,
         parsed.range,
         sourceIterable,
         { sequenceRequestId: parsed.requestId },
       );
-      return FlaFrameSequenceResponseSchema.parse(response);
+      return flaInvoke.frameSequenceRender.response.parse(response);
     } catch (error) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           `R2 frame source assembly failed: ${String(error)}`,
@@ -209,7 +221,7 @@ export function registerFlaFrameSequenceIpcHandlers(
   };
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     // The R2-A cancel contract (FlaFrameSequenceCancelRequestSchema)
     // takes only { format, version, sessionId?, requestId? }. We
     // accept either the typed cancel shape or any { sessionId,
@@ -220,16 +232,16 @@ export function registerFlaFrameSequenceIpcHandlers(
     const sessionId = typeof candidate.sessionId === 'string' ? candidate.sessionId : '';
     const requestId = typeof candidate.requestId === 'string' ? candidate.requestId : undefined;
     const accepted = sequenceService.cancel(sessionId, requestId);
-    return FlaFrameSequenceCancelResponseSchema.parse({
+    return flaInvoke.frameSequenceCancel.response.parse({
       accepted,
     });
   };
 
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceCommitRequestSchema.parse>;
     try {
-      parsed = FlaFrameSequenceCommitRequestSchema.parse(rawRequest);
+      parsed = flaInvoke.frameSequenceCommit.request.parse(rawRequest);
     } catch (error) {
       // R2-G: an invalid request is the renderer's fault; return a
       // well-formed R2 commit error response rather than letting Zod
@@ -237,7 +249,7 @@ export function registerFlaFrameSequenceIpcHandlers(
       // caps message at 1000 chars, so truncate a long ZodError string.
       const raw = `Invalid R2 frame sequence commit request: ${String(error)}`;
       const message = raw.length > 1000 ? `${raw.slice(0, 997)}...` : raw;
-      return FlaFrameSequenceCommitResponseSchema.parse({
+      return flaInvoke.frameSequenceCommit.response.parse({
         ok: false,
         error: {
           code: 'INVALID_REQUEST',
@@ -247,16 +259,14 @@ export function registerFlaFrameSequenceIpcHandlers(
       });
     }
     const response = await commitService.commit(parsed);
-    return FlaFrameSequenceCommitResponseSchema.parse(response);
+    return flaInvoke.frameSequenceCommit.response.parse(response);
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER, render);
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL, cancel);
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT, commit);
+  ipc.handle(flaInvoke.frameSequenceRender, render);
+  ipc.handle(flaInvoke.frameSequenceCancel, cancel);
+  ipc.handle(flaInvoke.frameSequenceCommit, commit);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT);
+    ipc.dispose();
   };
 }

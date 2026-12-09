@@ -20,24 +20,15 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon } from '../../ui';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
-export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
-  return (
-    typeof HTMLElement !== 'undefined' &&
-    target instanceof HTMLElement &&
-    (target.isContentEditable ||
-      ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
-  );
-}
-
-export function isMenuOrModalKeyboardTarget(target: EventTarget | null): boolean {
+export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
   return typeof Element !== 'undefined' && target instanceof Element &&
-    Boolean(target.closest('[role="menu"], [aria-modal="true"], dialog[open], [inert]'));
+    Boolean(target.closest('[data-shot-list-keyboard-scope="true"]'));
 }
-
 export function shouldDeleteSelectedLayer(
-  event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'>,
+  event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'> & ImeKeyboardEvent,
   selectedLayerId: string | null,
   backgroundLayerSelected = false,
 ): boolean {
@@ -46,8 +37,10 @@ export function shouldDeleteSelectedLayer(
     !backgroundLayerSelected &&
     !event.defaultPrevented &&
     (event.key === 'Delete' || event.key === 'Backspace') &&
+    !isImeComposingEvent(event) &&
     !isEditableKeyboardTarget(event.target) &&
-    !isMenuOrModalKeyboardTarget(event.target)
+    !isMenuOrModalKeyboardTarget(event.target) &&
+    !isShotListKeyboardTarget(event.target)
   );
 }
 

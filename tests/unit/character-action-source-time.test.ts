@@ -8,6 +8,7 @@ import {
   CharacterService,
   LayerService,
   ProjectSchema,
+  STALE_CHARACTER_ACTION_EDIT_MESSAGE,
   calibrateCharacterActionInstancePivot,
   characterActionSourceExtentMs,
   characterMotionValues,
@@ -193,6 +194,31 @@ describe('character action source-time resolver (#1492)', () => {
       expect(sample.loopIndex).toBe(0);
       expect(sample.holding).toBe(false);
     }
+  });
+
+  it('evaluates Layer root motion with a layered action before and after a Part is keyed', () => {
+    const rig = sourceRig();
+    const project = placeEvents(rig.project, rig, { startMs: 0, endMs: 1000 });
+    const layer = shot(project).layers.find(({ id }) => id === rig.layerA)!;
+    const timeMs = 500;
+    const before = partVisual(project, layer.id, rig.armId, timeMs);
+    layer.shotMotion = { tracks: [{
+      target: { kind: 'layer', layerId: layer.id },
+      property: 'transform.offsetX',
+      keys: [
+        { timeMs: 0, value: 0, interpolationToNext: 'linear' },
+        { timeMs, value: 60, interpolationToNext: 'linear' },
+      ],
+    }] };
+    const evaluate = (candidate: Project) => evaluateShotAtTime(shot(candidate), timeMs, candidate).layers
+      .find(({ id }) => id === layer.id)!;
+    expect(evaluate(project).x).toBe(layer.x + 60);
+    expect(partVisual(project, layer.id, rig.armId, timeMs)).toEqual(before);
+    const changed = new CharacterMotionService().apply(project, {
+      shotId: IDS.shot, layerId: layer.id, partId: rig.armId, timeMs, autoKey: true,
+    }, { 'transform.offsetY': 30 });
+    expect(evaluate(changed).x).toBe(layer.x + 60);
+    expect(partVisual(changed, layer.id, rig.armId, timeMs)).not.toEqual(before);
   });
 
   it('maps a trimmed source window and holds the last source pose after it ends', () => {
@@ -417,7 +443,7 @@ describe('character action source-time editing (#1492)', () => {
     }
     // The formatted Layer clip is never used as the competing source for this Part.
     const editedLayerA = shot(edited).layers.find((layer) => layer.id === rig.layerA)!;
-    expect(editedLayerA.animationClip?.tracks ?? []).toEqual([]);
+    expect(editedLayerA.shotMotion?.tracks ?? []).toEqual([]);
     // Out-of-segment playback and the protected face Part stay intact.
     expect(partVisual(edited, rig.layerA, rig.facePartId, 1500)).toEqual(partVisual(project, rig.layerA, rig.facePartId, 1500));
     const resolved = resolveCharacterActionInstanceEditForInput(edited, {
@@ -428,6 +454,20 @@ describe('character action source-time editing (#1492)', () => {
     expect(characterMotionValues(edited, {
       shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2083, autoKey: true,
     })['transform.rotationDeg']).toBe(45);
+  });
+
+  it('keeps an explicit Shot edit separate from the private source and rejects a stale explicit source', () => {
+    const rig = sourceRig();
+    const project = copyForA(rig, placeEvents(rig.project, rig, { startMs: 2000, endMs: 3000 })).project;
+    const input = { shotId: IDS.shot, layerId: rig.layerA, partId: rig.armId, timeMs: 2500, autoKey: true };
+    const source = resolveCharacterActionInstanceEditForInput(project, input)!;
+    const service = new CharacterMotionService();
+    const changed = service.apply(project, { ...input, actionEdit: null }, { 'transform.rotationDeg': 45 });
+    expect(characterMotionValues(changed, { ...input, actionEdit: null })['transform.rotationDeg']).toBe(45);
+    expect(layeredAction(changed, rig.characterId, COPY_ID)).toEqual(layeredAction(project, rig.characterId, COPY_ID));
+    expect(() => service.apply(changed, {
+      ...input, actionEdit: { ...source, eventId: EVENT_B },
+    }, { 'transform.rotationDeg': 90 })).toThrow(STALE_CHARACTER_ACTION_EDIT_MESSAGE);
   });
 
   it('applies a looped edit to every cycle of the same private copy', () => {
@@ -525,7 +565,7 @@ describe('character action source-time editing (#1492)', () => {
     expect(deletedTrack.keys[0]!.timeMs).toBe(0);
     expect(deletedTrack.keys.some((key) => key.timeMs === 917)).toBe(false);
     // Legacy Layer clip and the shared source stay untouched by every operation.
-    expect(shot(deleted).layers.find((layer) => layer.id === rig.layerA)!.animationClip?.tracks ?? []).toEqual([]);
+    expect(shot(deleted).layers.find((layer) => layer.id === rig.layerA)!.shotMotion?.tracks ?? []).toEqual([]);
     expect(layeredAction(deleted, rig.characterId, ACTION_ID)).toEqual(layeredAction(project, rig.characterId, ACTION_ID));
   });
 

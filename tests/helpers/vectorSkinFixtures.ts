@@ -310,7 +310,7 @@ export function withVectorSkinClip(project: Project, fixture: VectorSkinFixture)
       ? {
           ...shot,
           layers: shot.layers.map((layer) =>
-            layer.id === fixture.layerId ? { ...layer, animationClip: clip } : layer),
+            layer.id === fixture.layerId ? { ...layer, shotMotion: clip } : layer),
         }
       : shot),
   });
@@ -339,8 +339,8 @@ export function evaluateVectorSkinVisual(
     candidate.source.kind === 'adaptive-part' &&
     candidate.source.characterPartId === fixture.imagePartId);
   if (!part || !imagePart) throw new Error('Expected both fixture Parts to resolve.');
-  const clip = shot.layers.find((candidate) => candidate.id === fixture.layerId)!.animationClip;
-  if (!clip || clip.version !== 1) throw new Error('Expected a Character Clip v1.');
+  const clip = shot.layers.find((candidate) => candidate.id === fixture.layerId)!.shotMotion;
+  if (!clip || !clip.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
   const poses = evaluateCharacterBonePose({
     character: adaptiveCharacterOfProject(project, fixture.characterId),
     values: evaluateAnimationClipAtTime(clip, timeMs),
@@ -367,8 +367,8 @@ export function boneSegments(project: Project, fixture: VectorSkinFixture) {
   const character = adaptiveCharacterOfProject(project, fixture.characterId);
   const clip = project.shots
     .find((candidate) => candidate.id === fixture.shotId)!
-    .layers.find((candidate) => candidate.id === fixture.layerId)!.animationClip;
-  if (!clip || clip.version !== 1) throw new Error('Expected a Character Clip v1.');
+    .layers.find((candidate) => candidate.id === fixture.layerId)!.shotMotion;
+  if (!clip || !clip.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
   const poses = evaluateCharacterBonePose({
     character,
     values: evaluateAnimationClipAtTime(clip, 0),
@@ -386,9 +386,9 @@ export function boneClipDeltas(
   const { poses } = evaluateVectorSkinVisual(project, fixture, timeMs);
   const clip = project.shots
     .find((candidate) => candidate.id === fixture.shotId)!
-    .layers.find((candidate) => candidate.id === fixture.layerId)!.animationClip;
-  if (!clip || clip.version !== 1) throw new Error('Expected a Character Clip v1.');
-  return vectorSkinClipDeltas(poses, clip.fixedCharacterCenter);
+    .layers.find((candidate) => candidate.id === fixture.layerId)!.shotMotion;
+  if (!clip || !clip.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
+  return vectorSkinClipDeltas(poses, clip.adaptiveBasis!.fixedCharacterCenter);
 }
 
 /**

@@ -1,9 +1,10 @@
 import {
-  ACTION_PRESETS, ACTION_PRESET_BY_ID, DialogueService, applyActionRecipe, applyPresetEvents,
-  applyScriptPerformancePlan, createPresetEvents, planScriptPerformance, validatePresetApplication,
+  ACTION_PRESETS, DialogueService, applyActionRecipe,
+  applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
 import type { DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { selectionStore } from '../stores/selectionStore';
@@ -60,11 +61,13 @@ function editProject(project: Project, operation: DesktopAutomationEdit): { proj
   const { layerId } = operation;
   if (operation.name === 'preset.apply') {
     const { presetId } = operation;
-    const events = createPresetEvents(project, shotId, layerId, presetId, operation.parameters);
-    const checked = validatePresetApplication(project, shotId, layerId, events);
-    if (!checked.ok) throw new Error(checked.errors.join('；'));
-    return { project: applyPresetEvents(project, shotId, events), label: `应用动作预设：${ACTION_PRESET_BY_ID[presetId].label}`,
-      target: { shotId, layerId, presetId, eventIds: events.map(({ id }) => id) } };
+    const applied = transformActionPresetApplication(project, shotId, layerId, presetId, operation.parameters);
+    if (!applied.ok) throw new Error(applied.errors.join('；'));
+    return {
+      project: applied.project,
+      label: applied.label,
+      target: { shotId, layerId, presetId, eventIds: [...applied.eventIds] },
+    };
   }
   const { recipeId, startMs, bindings } = operation;
   const recipe = project.actionRecipes?.find(({ id }) => id === recipeId);
@@ -86,9 +89,11 @@ function commitOne(operation: SerialOperation): DesktopAutomationResult {
       const undone = editorProjectStore.undo();
       return outcome(current.revision, { command: 'undo', undone: undone ? label : null });
     }
-    const change = editProject(current.project, operation);
-    if (change.project !== current.project) editorProjectStore.updateProject(change.project, change.label);
-    return outcome(current.revision, { command: operation.name, ...change.target });
+    const { value: target } = editorProjectStore.editProjectWithResult((project) => {
+      const change = editProject(project, operation);
+      return { project: change.project, label: change.label, value: change.target };
+    });
+    return outcome(current.revision, { command: operation.name, ...target });
   } catch (error) {
     return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
   }
@@ -211,27 +216,39 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });
     }
     if (command.name === 'script.apply') {
-      const plan = buildScriptPlanFromCommand(current.project, command);
-      const applied = applyScriptPerformancePlan(current.project, plan, {
-        allowPartialConfirm: command.allowPartialConfirm ?? false,
+      type ScriptApplyOutcome =
+        | { readonly ok: false; readonly message: string }
+        | {
+            readonly ok: true;
+            readonly plan: ScriptPerformancePlan;
+            readonly applied: Extract<ReturnType<typeof applyScriptPerformancePlan>, { ok: true }>;
+          };
+      const { value } = editorProjectStore.editProjectWithResult<ScriptApplyOutcome>((project) => {
+        const plan = buildScriptPlanFromCommand(project, command);
+        const applied = applyScriptPerformancePlan(project, plan, {
+          allowPartialConfirm: command.allowPartialConfirm ?? false,
+        });
+        if (!applied.ok) {
+          return { project, value: { ok: false, message: applied.message } };
+        }
+        const label = plan.parsed.hasDialogueOrPerformance
+          ? `剧本表演生成（${applied.createdShotIds.length} 镜头 / ${applied.scheduledDialogueCount} 对白 / ${applied.readyPerformanceCount} 动作）`
+          : `自动布景（${applied.createdShotIds.length} 个镜头）`;
+        return { project: applied.project, label, value: { ok: true, plan, applied } };
       });
-      if (!applied.ok) return fail('COMMAND_FAILED', applied.message);
+      if (!value.ok) return fail('COMMAND_FAILED', value.message);
       dialoguePerformanceLinkStore.capture(
-        applied.project.id,
-        applied.performances,
-        applied.project,
+        value.applied.project.id,
+        value.applied.performances,
+        value.applied.project,
       );
-      const label = plan.parsed.hasDialogueOrPerformance
-        ? `剧本表演生成（${applied.createdShotIds.length} 镜头 / ${applied.scheduledDialogueCount} 对白 / ${applied.readyPerformanceCount} 动作）`
-        : `自动布景（${applied.createdShotIds.length} 个镜头）`;
-      editorProjectStore.updateProject(applied.project, label);
-      shotStore.select(applied.firstShotId);
+      shotStore.select(value.applied.firstShotId);
       return outcome(current.revision, {
         command: command.name,
-        firstShotId: applied.firstShotId,
+        firstShotId: value.applied.firstShotId,
         ...summarizeScriptPlan({
-          ...plan,
-          performances: applied.performances,
+          ...value.plan,
+          performances: value.applied.performances,
         }),
       });
     }
@@ -240,17 +257,19 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       return outcome(current.revision, { command: command.name, steps, allSucceeded: steps.every(({ result }) => result.ok) });
     }
     if (command.name === 'batch') {
-      let next = current.project;
-      const steps = command.operations.map((operation, index) => {
-        try {
-          const change = editProject(next, operation);
-          next = change.project;
-          return { command: operation.name, ...change.target };
-        } catch (error) {
-          throw new Error(`Batch step ${index + 1} (${operation.name}): ${error instanceof Error ? error.message : 'failed'}`, { cause: error });
-        }
-      });
-      if (next !== current.project) editorProjectStore.updateProject(next, '桌面自动化批量编辑');
+      const { value: steps } = editorProjectStore.editProjectWithResult((project) => {
+        let next = project;
+        const stepResults = command.operations.map((operation, index) => {
+          try {
+            const change = editProject(next, operation);
+            next = change.project;
+            return { command: operation.name, ...change.target };
+          } catch (error) {
+            throw new Error(`Batch step ${index + 1} (${operation.name}): ${error instanceof Error ? error.message : 'failed'}`, { cause: error });
+          }
+        });
+        return { project: next, value: stepResults };
+      }, '桌面自动化批量编辑');
       return outcome(current.revision, { command: command.name, steps });
     }
     if (command.name === 'recipe.preview') {

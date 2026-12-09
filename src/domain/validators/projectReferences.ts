@@ -668,14 +668,14 @@ export function validateProjectReferences(
     // Frozen Clip v1 visual sources stay valid for the life of the shot/template;
     // they are real references even after the Character definition changes.
     shot.layers.forEach((layer, layerIndex) => {
-      if (layer.animationClip?.version !== 1) return;
-      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+      layer.shotMotion?.adaptiveBasis?.parts.forEach((basis, basisIndex) => {
         const path = [
           ...pathPrefix,
           'layers',
           layerIndex,
-          'animationClip',
-          'targetBases',
+          'shotMotion',
+          'adaptiveBasis',
+          'parts',
           basisIndex,
           'visualSource',
         ];

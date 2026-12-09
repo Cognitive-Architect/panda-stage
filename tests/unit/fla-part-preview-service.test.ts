@@ -484,8 +484,8 @@ describe('F1-02 Main part preview service', () => {
       'parts',
       false,
       DEFAULT_SCENE_MATRICES,
-      '修仙男-cilisucai.com1/修仙男-cilisucai.com2',
-      R05_SOURCE_SHA256,
+      'Independent Graphic',
+      '0'.repeat(64),
       true,
     );
     const { previewService } = rasterizerFor(data);
@@ -505,7 +505,7 @@ describe('F1-02 Main part preview service', () => {
       renderTargetId: data.graphicTargetId,
       kind: 'graphic-symbol',
       sceneIndex: null,
-      sourceLibraryItemName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2',
+      sourceLibraryItemName: 'Independent Graphic',
       selectedFrameIndex: 0,
       frameSelectionBasis: 'approved Graphic root frame selected through Main prepared source',
     });
@@ -515,9 +515,23 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
+  it('retains the native image for explicit whole-image creation only on a standalone Graphic preview', async () => {
+    const data = await fixture();
+    const { previewService, outputs } = rasterizerFor(data);
+    if (!data.graphicTargetId) throw new Error('Expected a Graphic fixture target');
+    const response = await previewService.preview({
+      ...request(),
+      target: { renderTargetId: data.graphicTargetId, selectedFrameIndex: 0 },
+    });
+    expect(response).toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY', canCreateWholeImageCharacter: true });
+    if (!response.ok) throw new Error(response.error.message);
+    const batch = previewService.getPreparedBatch(response.planId, SESSION_ID, 1);
+    expect(batch?.parts).toEqual([]);
+    expect(batch?.wholeImage?.bytes).toEqual(outputs[0]);
+    previewService.close();
+  });
+
   it.each([
-    { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com20', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'parts', selectedFrameIndex: 0 },
-    { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: '0'.repeat(64), sceneKind: 'parts', selectedFrameIndex: 0 },
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'visible-text', selectedFrameIndex: 0 },
     { graphicName: '修仙男-cilisucai.com1/修仙男-cilisucai.com2', originalSourceSha256: R05_SOURCE_SHA256, sceneKind: 'parts', selectedFrameIndex: 1 },
   ] as const)(
@@ -889,7 +903,7 @@ describe('F1-02 Main part preview service', () => {
       if (!('kind' in legacyDefinition) || legacyDefinition.kind !== 'fla-graphic') throw new Error('Expected Graphic definition');
       const editedNode = legacyDefinition.structure!.frames[0]!.layers[0]!.nodes[0]!;
       editedNode.localTransform = { ...editedNode.localTransform, tx: editedNode.localTransform.tx + 9 };
-      const legacyProject = migrateProject({ ...legacy, schemaVersion: 41 });
+      const legacyProject = ProjectSchema.parse(legacy);
       await projectService.save(root, legacyProject, revision + 1);
       const alphaUnit = held.units.find((unit) => unit.worldTransform.tx === 10)!;
       const alphaLayer = legacyProject.shots[0]!.layers.find((layer) =>
@@ -1467,6 +1481,30 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
+  it('offers a camera-attached Graphic independently of a projected sibling', async () => {
+    const zip = await JSZip.loadAsync(await buildTwoPartFla());
+    const document = await zip.file('DOMDocument.xml')!.async('string');
+    const attached = document.match(/<DOMLayer name="Parts">[\s\S]*?<\/DOMLayer>/u)![0]!
+      .replace('name="Parts"', 'name="Attached" attachedToCamera="true"');
+    const camera = '<DOMLayer name="Camera" layerType="camera"><frames><DOMFrame index="0" duration="1"><elements>' +
+      '<DOMSymbolInstance libraryItemName="__Camera__"><matrix><Matrix a="1" d="1" tx="20" ty="12"/></matrix></DOMSymbolInstance>' +
+      '</elements></DOMFrame></frames></DOMLayer>';
+    zip.file('DOMDocument.xml', document.replace('</layers>', `${attached}${camera}</layers>`));
+    const bytes = await zip.generateAsync({ type: 'uint8array' });
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, false, bytes);
+    const { previewService } = rasterizerFor(data);
+    const target = { renderTargetId: data.targetId, selectedFrameIndex: 0 };
+
+    const whole = await previewService.preview({ ...request(), target });
+    expect(whole).toMatchObject({ ok: true, capability: 'WHOLE_IMAGE_ONLY' });
+    const independent = await previewService.preview({ ...request(2), purpose: 'graphic-instance', target });
+    expect(independent).toMatchObject({
+      ok: true,
+      capability: 'GRAPHIC_INSTANCES_READY',
+      partPreviews: [expect.objectContaining({ layerName: 'Attached' }), expect.objectContaining({ layerName: 'Attached' })],
+    });
+  });
+
   it('uses whole-image-only for a singular occurrence transform without emitting a false Part', async () => {
     const singular: FixtureMatrix = { a: 0, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     const data = await fixture(true, 'parts', false, [singular, DEFAULT_SCENE_MATRICES[1]!]);
@@ -1618,8 +1656,10 @@ describe('F1-02 Main part preview service', () => {
     previewService.close();
   });
 
-  it('returns whole-image-only when valid part PNGs exceed the reassembly input budget', async () => {
-    const data = await fixture();
+  it.each(['scene', 'graphic'] as const)('returns the native image when %s Part PNGs exceed the reassembly budget', async (kind) => {
+    const data = await fixture(true, 'parts', false, DEFAULT_SCENE_MATRICES, 'MyGraphic', undefined, true);
+    const renderTargetId = kind === 'graphic' ? data.graphicTargetId : data.targetId;
+    if (!renderTargetId) throw new Error('Expected a fixture target');
     const calls: FlaStaticSnapshotRasterizeInput[] = [];
     const rasterizer: FlaStaticSnapshotRasterizer = {
       async rasterize(input) {
@@ -1643,7 +1683,7 @@ describe('F1-02 Main part preview service', () => {
       rasterizer,
       wallTimeMs: 10_000,
     });
-    const previewRequest = { ...request(1), target: { renderTargetId: data.targetId, selectedFrameIndex: 0 } };
+    const previewRequest = { ...request(1), target: { renderTargetId, selectedFrameIndex: 0 } };
 
     const response = await previewService.preview(previewRequest);
 
@@ -1657,7 +1697,14 @@ describe('F1-02 Main part preview service', () => {
     expect(response.metrics.unitCount).toBe(0);
     expect(response.metrics.rasterCount).toBe(2);
     expect(calls).toHaveLength(2);
-    expect(previewService.getPreparedBatch(response.planId, SESSION_ID, 1)).toBeNull();
+    const retained = previewService.getPreparedBatch(response.planId, SESSION_ID, 1);
+    if (kind === 'graphic') {
+      expect(response.canCreateWholeImageCharacter).toBe(true);
+      expect(retained?.wholeImage?.sha256).toBe(response.nativePreview.sha256);
+    } else {
+      expect(response.canCreateWholeImageCharacter).toBeUndefined();
+      expect(retained).toBeNull();
+    }
     expect(heldPartPreviewStorage(previewService)).toMatchObject({ parts: null, partPngBytes: 0 });
     previewService.close();
   }, 15_000);

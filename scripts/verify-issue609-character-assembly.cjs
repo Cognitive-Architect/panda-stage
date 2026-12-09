@@ -1328,11 +1328,11 @@ async function expandProjectActions(window) {
   await waitForDom(window, `document.querySelector('[data-testid="quick-action-drawer"]')?.dataset.expanded === 'true'`, 'Project actions drawer did not expand.');
 }
 
-async function sendPointerClick(window, x, y) {
+async function sendPointerClick(window, x, y, clickCount = 1) {
   const point = { x: Math.round(x), y: Math.round(y) };
   window.webContents.sendInputEvent({ type: 'mouseMove', ...point });
-  window.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1 });
-  window.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 });
+  window.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount });
+  window.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount });
 }
 
 async function sendPointerDrag(window, startX, startY, endX, endY) {
@@ -1402,7 +1402,7 @@ async function sendPointerDragWithProtocol(window, startX, startY, endX, endY) {
   }
 }
 
-async function clickWithNativeInput(window, selector, label = selector) {
+async function clickWithNativeInput(window, selector, label = selector, clickCount = 1) {
   await waitForDom(
     window,
     `document.querySelector(${JSON.stringify(selector)})`,
@@ -1459,9 +1459,13 @@ async function clickWithNativeInput(window, selector, label = selector) {
   );
   const displayScale = screen.getDisplayMatching(window.getBounds()).scaleFactor;
   const inputScale = await window.webContents.executeJavaScript('window.devicePixelRatio') / displayScale;
-  await sendPointerClick(window, point.x * inputScale, point.y * inputScale);
+  await sendPointerClick(window, point.x * inputScale, point.y * inputScale, clickCount);
   await wait(80);
   return point;
+}
+
+async function openCharacterRow(window, selector, label) {
+  await clickWithNativeInput(window, selector, label, 2);
 }
 
 async function pressFocusedControl(
@@ -2083,7 +2087,7 @@ async function verifyIssue797HeadFaceEditTargets(window) {
     };
   })()`);
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]`,
     'Head + Face Character card',
@@ -2312,7 +2316,7 @@ async function verifyIssue797HeadFaceEditTargets(window) {
   await waitForDom(window, `document.querySelector('[data-testid="character-assembly-workbench"][data-edit-target="head"]')`, 'A new Assembly session did not start on Head.');
   await clickWithNativeInput(window, '[data-testid="character-detail-back"]', 'Return to Character list');
   await waitForDom(window, `document.querySelector('[data-testid="character-list-view"] [data-character-id="${IDS.issue797HeadlessCharacter}"]')`, 'Headless composite Character did not appear in the list.');
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue797HeadlessCharacter}"]`,
     'Headless composite Character card',
@@ -2532,7 +2536,7 @@ async function verifyIssue798AddToShotNavigation(window) {
     };
   })()`);
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]`,
     'Issue #798 long-name composite Character card',
@@ -2790,7 +2794,7 @@ async function verifyIssue798AddToShotNavigation(window) {
 
   await clickWithNativeInput(window, '[data-testid="character-detail-back"]', 'Back to Character list');
   await waitForDom(window, `document.querySelector('[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]')`, 'The Character Detail Back control did not return to the list.');
-  await clickWithNativeInput(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]`, 'Reopen Character before Close test');
+  await openCharacterRow(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]`, 'Reopen Character before Close test');
   await waitForDom(window, `document.querySelector('[data-testid="character-detail-view"]')?.dataset.characterEditorId === ${JSON.stringify(IDS.issue792Character)}`, 'The Character Detail did not reopen before testing Close.');
   await clickWithNativeInput(window, '[data-testid="resource-activity-close"]', 'Close Character detail drawer');
   await waitForDom(window, `document.querySelector('[data-testid="resource-activity-dock"]')?.dataset.resourceDrawerOpen === 'false'`, 'The Character Detail Close control did not close the drawer.');
@@ -2958,7 +2962,7 @@ async function verifyIssue799LayoutReuse(window) {
   });
   const initialTargetIdentity = targetIdentity(targetBefore);
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue799TargetCharacter}"]`,
     'Open Issue #799 target Character B',
@@ -3337,7 +3341,7 @@ async function verifyIssue799LayoutReuse(window) {
     'Saved project did not close to Project Center for a disk reopen.',
   );
   await openProject(window);
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue799TargetCharacter}"]`,
     'Reopen target B after Project Save',
@@ -3396,7 +3400,7 @@ async function verifyIssue792MouthOverflow(window) {
       baselineRootCause.menuIsDescendantOfDetails,
     'The #683 baseline no longer contains the issue #792 overflow-clipping path at its recorded commit.',
   );
-  await click(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue792Character}"]`,
     'Open the composite Character with configured Mouth',
@@ -3759,7 +3763,7 @@ async function verifyIssue815FineTuneTimelineOverlay(window) {
   const workbenchSelector = '[data-testid="character-assembly-workbench"]';
   const workbenchQuery = 'document.querySelector(' + JSON.stringify(workbenchSelector) + ')';
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     '[data-testid="character-list-view"] [data-character-id="' + IDS.issue792Character + '"]',
     'Issue 815 Head + Face Character card',
@@ -4264,7 +4268,7 @@ async function verifyIssue813AssemblyCanvasSpace(window) {
   const workbenchSelector = '[data-testid="character-assembly-workbench"]';
   const workbenchQuery = 'document.querySelector(' + JSON.stringify(workbenchSelector) + ')';
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     '[data-testid="character-list-view"] [data-character-id="' + IDS.issue792Character + '"]',
     'Issue 813 Head + Face Character card',
@@ -4821,7 +4825,7 @@ async function verifyIssue813AssemblyCanvasSpace(window) {
     'document.querySelector(\'[data-testid="character-list-view"] [data-character-id="' + IDS.issue797HeadlessCharacter + '"]\')',
     'Headless composite Character did not appear.',
   );
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     '[data-testid="character-list-view"] [data-character-id="' + IDS.issue797HeadlessCharacter + '"]',
     'Headless composite Character card',
@@ -5023,7 +5027,7 @@ async function verifyIssue820LargeAssetFit(window) {
     await waitForPaint(window);
   };
   const openCharacter = async (characterId, label) => {
-    await clickWithNativeInput(
+    await openCharacterRow(
       window,
       '[data-testid="character-list-view"] [data-character-id="' + characterId + '"]',
       label + ' card',
@@ -5429,7 +5433,7 @@ async function verifyIssue820BodyPlacement(window) {
     };
   })()`);
   const openCharacter = async (label) => {
-    await clickWithNativeInput(
+    await openCharacterRow(
       window,
       `[data-testid="character-list-view"] [data-character-id="${IDS.issue820Character}"]`,
       `${label} Character card`,
@@ -5736,7 +5740,7 @@ async function verifyIssue820UnifiedPartEditing(window) {
     };
   })()`);
   const openCharacter = async (label) => {
-    await clickWithNativeInput(
+    await openCharacterRow(
       window,
       `[data-testid="character-list-view"] [data-character-id="${IDS.issue820Character}"]`,
       `${label} Character card`,
@@ -6415,7 +6419,7 @@ async function verifyIssue822AssemblyCards(window, baselineMode) {
     };
   })()`);
 
-  await clickWithNativeInput(
+  await openCharacterRow(
     window,
     `[data-testid="character-list-view"] [data-character-id="${IDS.issue820Character}"]`,
     'Issue 822 1086 x 1448 Body, Head, Face fixture',
@@ -6523,7 +6527,7 @@ async function verifyIssue822AssemblyCards(window, baselineMode) {
   await waitForDom(window, `document.querySelector('[data-testid="character-list-view"]')`, 'Character list did not return for Headless case.');
   const headlessExitConfirms = await window.webContents.executeJavaScript('window.__issue822ConfirmCalls ?? []');
   assert(headlessExitConfirms.length === 0, `Session-only target selection prompted before leaving Assembly: ${JSON.stringify(headlessExitConfirms)}.`);
-  await clickWithNativeInput(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue797HeadlessCharacter}"]`, 'Headless composite Character');
+  await openCharacterRow(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue797HeadlessCharacter}"]`, 'Headless composite Character');
   await waitForDom(window, `document.querySelector('[data-testid="character-detail-view"]')?.dataset.characterEditorId === ${JSON.stringify(IDS.issue797HeadlessCharacter)}`, 'Headless composite detail did not open.');
   await clickWithNativeInput(window, '[data-testid="character-workspace-assembly-tab"]', 'Headless Assembly workspace');
   await waitForDom(window, `document.querySelector('[data-testid="character-assembly-workbench"]')?.dataset.hasHead === 'false'`, 'Headless Assembly fixture was not active.');
@@ -6551,7 +6555,7 @@ async function verifyIssue822AssemblyCards(window, baselineMode) {
   await waitForDom(window, '!document.querySelector("[data-testid=character-assembly-workbench]")', 'Headless Assembly did not close.');
   await clickWithNativeInput(window, '[data-testid="character-detail-back"]', 'Return from Headless Character');
   await waitForDom(window, `document.querySelector('[data-testid="character-list-view"]')`, 'Character list did not return from Headless case.');
-  await clickWithNativeInput(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue820Character}"]`, 'Reopen composite Character after Headless case');
+  await openCharacterRow(window, `[data-testid="character-list-view"] [data-character-id="${IDS.issue820Character}"]`, 'Reopen composite Character after Headless case');
   await waitForDom(window, `document.querySelector('[data-testid="character-detail-view"]')?.dataset.characterEditorId === ${JSON.stringify(IDS.issue820Character)}`, 'Composite Character did not reopen after Headless case.');
   await clickWithNativeInput(window, '[data-testid="character-workspace-assembly-tab"]', 'Reopen Assembly after Headless case');
   await waitForDom(window, 'document.querySelector("[data-testid=character-assembly-workbench]")', 'Assembly did not reopen after the Headless case.');
@@ -6887,7 +6891,7 @@ async function run() {
       };
     })()`);
 
-    await click(
+    await openCharacterRow(
       windowRef,
       `[data-testid="character-list-view"] [data-character-id="${IDS.legacyCharacter}"]`,
       'Existing single-image Character',
@@ -7228,7 +7232,7 @@ async function run() {
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-detail-view"]')`, 'Character detail did not return after leaving the activity.');
     await click(windowRef, '[data-testid="character-detail-back"]', 'Return to Character list after remount');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-list-view"]')`, 'Character list did not return after the Character activity remounted.');
-    await click(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Select the composite Character after remount');
+    await openCharacterRow(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Select the composite Character after remount');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-detail-view"]')?.dataset.characterEditorId === ${JSON.stringify(created.characterId)}`, 'The composite Character did not reopen after the activity switch.');
     await click(windowRef, '[data-testid="character-workspace-assembly-tab"]', 'Reopen composite Assembly after discard');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-assembly-workbench"][data-session-kind="edit"]')?.dataset.bodyAssetId === ${JSON.stringify(IDS.body)}`, 'Discarded Assembly did not reopen from the persisted Character state.');
@@ -7300,12 +7304,12 @@ async function run() {
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-detail-view"]')`, 'Character detail did not return after a clean Assembly exit.');
     await click(windowRef, '[data-testid="character-detail-back"]', 'Return to Character list after the clean Assembly exit');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-list-view"] [data-character-id="${created.characterId}"]')`, 'The composite Character was not available after the clean Assembly exit.');
-    await click(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Reopen the composite Character after the clean Assembly exit');
+    await openCharacterRow(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Reopen the composite Character after the clean Assembly exit');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-detail-view"]')?.dataset.characterEditorId === ${JSON.stringify(created.characterId)}`, 'The composite Character detail did not reopen after the clean Assembly exit.');
     await click(windowRef, '[data-testid="character-workspace-expressions-tab"]', 'Expressions workspace tab');
     await click(windowRef, '[data-testid="character-detail-back"]', 'Return to Character list');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-list-view"] [data-character-id="${created.characterId}"]')`, 'Created Character did not remain in the authoritative Character list.');
-    await click(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Reopen Character detail');
+    await openCharacterRow(windowRef, `[data-testid="character-list-view"] [data-character-id="${created.characterId}"]`, 'Reopen Character detail');
     await waitForDom(windowRef, `document.querySelector('[data-testid="character-detail-view"]')`, 'Character Detail did not reopen from the resource list.');
 
     await click(windowRef, '[data-testid="resource-activity-rail-assets"]', 'Asset Library activity');

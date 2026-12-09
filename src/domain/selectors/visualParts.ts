@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
   resolveAnimationPlaybackFrameState,
@@ -43,7 +44,7 @@ import {
   captureCharacterPartAnimationBasis, composeAnimatedCharacterPartTransform, resolveLayeredCharacterPartTransforms,
 } from '../character-part-animation';
 import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
-import type { AnimationClipV0 } from '../models/animationCore';
+import type { AdaptiveShotMotion } from '../models/animationCore';
 import type { EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
   evaluateVectorSkinDeformation,
@@ -1340,7 +1341,7 @@ export function adaptiveCharacterSourceAnchor(
  */
 function applyCharacterVectorSkinVisuals(input: {
   character: AdaptivePartsCharacter;
-  clip: AnimationClipV0;
+  clip: AdaptiveShotMotion;
   values: readonly EvaluatedAnimationValue[];
   layerId: string;
   assets: readonly FlaGraphicAssetDimensionLike[];
@@ -1360,8 +1361,8 @@ function applyCharacterVectorSkinVisuals(input: {
     layerId: input.layerId,
   });
   const boneSegments = vectorSkinBoneRestSegments(input.character, poses);
-  const clipDeltas = vectorSkinClipDeltas(poses, input.clip.fixedCharacterCenter);
-  const basisByPartId = new Map(input.clip.targetBases.map((basis) => [basis.target.partId, basis]));
+  const clipDeltas = vectorSkinClipDeltas(poses, input.clip.adaptiveBasis.fixedCharacterCenter);
+  const basisByPartId = new Map(input.clip.adaptiveBasis.parts.map((basis) => [basis.target.partId, basis]));
   return input.parts.map((part): LayerVisualPart => {
     if (part.source.kind !== 'adaptive-part-fla-graphic') return part;
     const skin = skinByPartId.get(part.source.characterPartId);
@@ -1806,7 +1807,7 @@ export function resolveLayerVisualParts(
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }
   if (character.mode === 'adaptive-parts') {
-    const authoredClip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+    const authoredClip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
     const layeredAction = evaluated.layeredCharacterAction;
     const clip = authoredClip ?? (layeredAction ? captureCharacterPartAnimationBasis(project, character, layer.id) : undefined);
     let parts: LayerVisualPart[];
@@ -1818,10 +1819,11 @@ export function resolveLayerVisualParts(
       // the formal instance's evaluated Bone pose slots beyond the Clip.
       const matches = (a: EvaluatedAnimationValue, b: { target: EvaluatedAnimationValue['target']; property: EvaluatedAnimationValue['property'] }) =>
         sameAnimationTarget(a.target, b.target) && a.property === b.property;
-      if (clip.tracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
+      const authoredPoseTracks = clip.tracks.filter(({ target }) => target.kind !== 'layer');
+      if (authoredPoseTracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
         values.some(value => {
           if (values.filter(other => matches(other, value)).length !== 1) return true;
-          if (clip.tracks.some(track => matches(value, track))) return false;
+          if (authoredPoseTracks.some(track => matches(value, track))) return false;
           return !(layer.endEffectorLocks?.length &&
             value.target.kind === 'character-bone' && value.target.layerId === layer.id &&
             evaluated.characterBonePose?.some(pose => value.target.kind === 'character-bone' && pose.boneId === value.target.boneId) &&
@@ -1846,7 +1848,7 @@ export function resolveLayerVisualParts(
             character,
             values,
             layerId: layer.id,
-            fixedCharacterCenter: clip.fixedCharacterCenter,
+            fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter,
             protectedPartIds: rigidDeltaExcludedPartIds,
             // Reuse the FK pose already evaluated for this Layer instance.
             ...(poses ? { poses } : {}),
@@ -1854,9 +1856,9 @@ export function resolveLayerVisualParts(
         : undefined;
       visualDefinition = {
         sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
-        parts: clip.targetBases.map(basis => {
+        parts: clip.adaptiveBasis.parts.map(basis => {
           const partId = basis.target.partId;
-          const posed = layeredTransforms?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, values);
+          const posed = layeredTransforms?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis.fixedCharacterCenter, values);
           const delta = boneDeltas?.get(partId);
           return {
             partId, visualSource: basis.visualSource,

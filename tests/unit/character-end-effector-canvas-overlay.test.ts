@@ -399,9 +399,9 @@ describe('Canvas end-effector feedback under pelvis posing (#1491)', () => {
         expect(stage.y).toBeCloseTo(lock.target.y, 1);
       }
       const candidateClip = candidate.shots[0]!.layers
-        .find(({ id }) => id === fixture.layerId)!.animationClip!;
-      expect(candidateClip.version).toBe(1);
-      if (candidateClip.version !== 1) throw new Error('Expected Clip v1');
+        .find(({ id }) => id === fixture.layerId)!.shotMotion!;
+      expect(candidateClip.adaptiveBasis).toBeDefined();
+      if (!candidateClip.adaptiveBasis) throw new Error('Expected Clip v1');
       for (const boneId of [leftThigh, leftShin]) {
         expect(candidateClip.tracks.some((track) =>
           track.target.kind === 'character-bone' &&

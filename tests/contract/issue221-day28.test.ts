@@ -34,15 +34,20 @@ describe('Issue 221/223 Day28 architecture contracts', () => {
 
   it('binds pointer commit to project/shot/dialogue identity and isolates ruler seek', () => {
     const clip = source('renderer/features/timeline/DialogueClip.tsx');
+    const session = source('renderer/features/timeline/useClipPointerSession.ts');
     const guard = source(
       'renderer/features/timeline/dialogueGesture.ts',
     );
     expect(clip).toContain(
       'identity: { projectRoot, shotId, dialogueId: dialogue.id }',
     );
-    expect(clip).toContain('shouldCommitDialogueGesture');
+    expect(clip).toContain('commitDialogueGesture');
+    expect(guard).toContain('canCommitDialogueGesture(identity, context)');
     expect(clip).toContain('onPointerCancel={cancelDrag}');
-    expect(clip).toContain("event.key === 'Escape'");
+    expect(clip).toContain('useClipPointerSession<DialoguePointerDraft>');
+    expect(clip).toContain('gesture.finish(event)');
+    expect(session).toContain("event.key !== 'Escape'");
+    expect(session).toMatch(/event\.preventDefault\(\);\s*finish\(\);/u);
     expect(guard).toContain('context.projectRoot === identity.projectRoot');
     expect(guard).toContain('context.shotId === identity.shotId');
     expect(guard).toContain(

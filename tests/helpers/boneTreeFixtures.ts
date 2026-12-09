@@ -121,14 +121,14 @@ export function buildLegPairFixture(): LegPairFixture {
   );
   const layer = project.shots.find(({ id }) => id === base.shotId)!
     .layers.find(({ id }) => id === base.layerId)!;
-  if (layer.animationClip?.version !== 1) throw new Error('Expected Clip v1');
+  if (!layer.shotMotion?.adaptiveBasis) throw new Error('Expected Clip v1');
   return {
     project,
     shotId: base.shotId,
     layerId: base.layerId,
     characterId: base.characterId,
     partIds: base.partIds,
-    clipCenter: layer.animationClip.fixedCharacterCenter,
+    clipCenter: layer.shotMotion.adaptiveBasis!.fixedCharacterCenter,
   };
 }
 
@@ -141,7 +141,7 @@ export function withClip(project: Project, shotId: string, layerId: string): Pro
       ? {
           ...shot,
           layers: shot.layers.map((layer) =>
-            layer.id === layerId ? { ...layer, animationClip: clip } : layer),
+            layer.id === layerId ? { ...layer, shotMotion: clip } : layer),
         }
       : shot),
   });

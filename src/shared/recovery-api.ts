@@ -10,7 +10,12 @@ export const AUTOSAVE_INTERVAL_MS = 30_000 as const;
 export const RecoveryErrorCodeSchema = z.enum([
   'RECOVERY_NOT_FOUND',
   'RECOVERY_INVALID',
+  'RECOVERY_SCHEMA_INVALID',
+  'RECOVERY_UNSUPPORTED_VERSION',
+  'RECOVERY_STALE',
+  'RECOVERY_CONTEXT_CHANGED',
   'RECOVERY_PROJECT_MISMATCH',
+  'RECOVERY_FORMAL_PROJECT_FAILED',
   'RECOVERY_WRITE_FAILED',
   'RECOVERY_READ_FAILED',
   'RECOVERY_CLEANUP_FAILED',
@@ -21,6 +26,7 @@ export const RecoveryEnvelopeSchema = z
     schemaVersion: z.literal(RECOVERY_SCHEMA_VERSION),
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
+    baseFormalModifiedAtMs: z.number().int().nonnegative().optional(),
     project: ProjectSchema,
   })
   .strict()
@@ -40,6 +46,7 @@ export const RecoveryCandidateSchema = z
     recoveryFilePath: FileSystemPathSchema,
     projectId: z.uuid(),
     savedAtMs: z.number().int().nonnegative(),
+    staleAgainstFormal: z.boolean().optional(),
     project: ProjectSchema,
   })
   .strict();
@@ -51,6 +58,8 @@ export const AutosaveTrackRequestSchema = z
     dirty: z.boolean(),
     revision: RevisionSchema,
     openInstanceId: z.number().int().positive().optional(),
+    adoptedRecoveryFilePath: FileSystemPathSchema.optional(),
+    adoptedRecoveryToken: z.uuid().optional(),
   })
   .strict();
 
@@ -76,6 +85,7 @@ export const RecoveryErrorSchema = z
     code: RecoveryErrorCodeSchema,
     message: z.string().trim().min(1),
     projectRoot: FileSystemPathSchema,
+    details: z.string().trim().min(1).optional(),
   })
   .strict();
 
@@ -99,6 +109,7 @@ export const RecoveryRestoreResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       candidate: RecoveryCandidateSchema,
+      adoptionToken: z.uuid().optional(),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
@@ -109,6 +120,16 @@ export const RecoveryIgnoreResponseSchema = z.discriminatedUnion('ok', [
     .object({
       ok: z.literal(true),
       retained: z.literal(true),
+    })
+    .strict(),
+  z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
+]);
+
+export const RecoveryDiscardResponseSchema = z.discriminatedUnion('ok', [
+  z
+    .object({
+      ok: z.literal(true),
+      discarded: z.literal(true),
     })
     .strict(),
   z.object({ ok: z.literal(false), error: RecoveryErrorSchema }).strict(),
@@ -144,4 +165,7 @@ export type RecoveryRestoreResponse = z.infer<
 >;
 export type RecoveryIgnoreResponse = z.infer<
   typeof RecoveryIgnoreResponseSchema
+>;
+export type RecoveryDiscardResponse = z.infer<
+  typeof RecoveryDiscardResponseSchema
 >;

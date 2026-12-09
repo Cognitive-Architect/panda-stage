@@ -103,7 +103,7 @@ function stripLayerKeys(project: Project): Project {
         ...project.shots[0]!,
         layers: project.shots[0]!.layers.map((layer) =>
           layer.id === LAYER_ID
-            ? { ...layer, layerMotionTracks: undefined, animationClip: undefined }
+            ? { ...layer,  shotMotion: undefined }
             : layer,
         ),
       },
@@ -193,7 +193,7 @@ describe('WF-EXT D dialogue -> performance session links', () => {
           timelineEvents: [],
           layers: project.shots[0]!.layers.map((layer) =>
             layer.id === LAYER_ID
-              ? { ...layer, layerMotionTracks: undefined }
+              ? { ...layer, shotMotion: undefined }
               : layer,
           ),
         },

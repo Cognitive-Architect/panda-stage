@@ -340,9 +340,9 @@ function attachmentChainFixture() {
 
 function clipCenterOf(project: Project, shotId: string, layerId: string) {
   const clip = project.shots.find(({ id }) => id === shotId)!
-    .layers.find(({ id }) => id === layerId)!.animationClip;
-  if (clip?.version !== 1) throw new Error('Expected Clip v1.');
-  return clip.fixedCharacterCenter;
+    .layers.find(({ id }) => id === layerId)!.shotMotion;
+  if (!clip?.adaptiveBasis) throw new Error('Expected Clip v1.');
+  return clip.adaptiveBasis!.fixedCharacterCenter;
 }
 
 /** Final foot stage position measured from the formal evaluated Layer. */

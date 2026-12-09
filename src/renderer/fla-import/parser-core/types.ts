@@ -53,7 +53,7 @@ export interface VideoItem {
   videoUrl?: string;
 }
 
-// Simplified FLV data stored in VideoItem (full ParsedFLV is in flv-parser.ts)
+// Simplified FLV metadata stored in VideoItem
 export interface ParsedFLVData {
   hasVideo: boolean;
   hasAudio: boolean;

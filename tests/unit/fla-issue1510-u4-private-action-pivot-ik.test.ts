@@ -25,7 +25,7 @@ import { IDS, buildProject } from './domain/testProject';
 /**
  * #1510 U4: the formal display already applies an instance-scoped action copy's
  * `partPivotOffsets` on top of the action basis. The arm IK handle kept reading
- * the uncalibrated `clip.targetBases`, so the drag handle and the write-back
+ * the uncalibrated `clip.adaptiveBasis!.parts`, so the drag handle and the write-back
  * disagreed with the rendered Part.
  *
  * Repro: forearm basis (100, 0), action rotation 90°, local tip (100, 0),
@@ -203,7 +203,7 @@ function layerStageMatrix(layer: EvaluatedLayer): AffineMatrix2D {
 
 /** Captured Clip basis is the one the formal display + IK both use. */
 function capturedCenter(project: Project, layerId: string) {
-  return createCharacterPartAnimationClip(project, IDS.shot, layerId).fixedCharacterCenter;
+  return createCharacterPartAnimationClip(project, IDS.shot, layerId).adaptiveBasis.fixedCharacterCenter;
 }
 
 function stageToClip(layer: EvaluatedLayer) {

@@ -1,3 +1,5 @@
+import { applyTargetKeyMoves, planTargetKeySpanDuration } from '../animation-track-ops';
+import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
   ProjectSchema,
   type CharacterActionEvent,
@@ -251,7 +253,7 @@ export interface BatchLayerMotionSpanEntry {
    * Exact from->to per key. A single integer delta is not enough: on the 24fps
    * grid 42ms->83ms (+41) and 83ms->125ms (+42) differ.
    */
-  readonly keyMoves?: readonly BatchLayerMotionKeyMove[];
+  readonly keyMoves: readonly BatchLayerMotionKeyMove[];
 }
 
 export type BatchTimelineSkippedReasonCode =
@@ -972,10 +974,7 @@ export class TimelineEventBatchService {
               nextEndMs: nextTimes[nextTimes.length - 1]!,
               keyTimesMs,
               deltaFrames,
-              keyMoves: retimePlan.moves.map((move) => ({
-                fromTimeMs: move.fromTimeMs,
-                toTimeMs: move.toTimeMs,
-              })),
+              keyMoves: retimePlan.moves,
             };
           } catch (error) {
             throw new TimelineEventBatchError(
@@ -1007,6 +1006,7 @@ export class TimelineEventBatchService {
             nextStartMs: durationPlan.startMs,
             nextEndMs: durationPlan.nextEndMs,
             keyTimesMs,
+            keyMoves: durationPlan.moves,
           };
         } catch (error) {
           throw new TimelineEventBatchError(
@@ -1061,64 +1061,51 @@ export class TimelineEventBatchService {
    * Returns the same Project reference when no item changes.
    */
   apply(project: Project, input: BatchEditTimelineEventsInput): Project {
-    const plan = this.plan(project, input);
+    return this.applyActionPlan(project, this.plan(project, input));
+  }
+
+  private applyActionPlan(project: Project, plan: BatchTimelineEditPlan): Project {
     if (plan.changedCount === 0) return project;
 
-    let candidate = project;
-    if (plan.entries.length > 0) {
-      const shot = this.shot(candidate, plan.shotId);
-      const entryById = new Map(
-        plan.entries.map((entry) => [entry.eventId, entry]),
-      );
-      const nextShot: Shot = {
-        ...shot,
-        timelineEvents: shot.timelineEvents.map((event) => {
-          const entry = entryById.get(event.id);
-          return entry ? retimeEvent(event, entry) : event;
-        }),
-      };
-      candidate = ProjectSchema.parse({
-        ...candidate,
-        shots: candidate.shots.map((item) =>
-          item.id === nextShot.id ? nextShot : item,
-        ),
-        updatedAt: this.now().toISOString(),
-        createdAt: project.createdAt,
-      });
+    const shot = this.shot(project, plan.shotId);
+    const entries = new Map(plan.entries.map((entry) => [entry.eventId, entry]));
+    const layers = new Map(shot.layers.map((layer) => [layer.id, layer]));
+    const changedLayers = new Set<string>();
+    for (const span of plan.motionSpanEntries) {
+      if (span.nextStartMs === span.startMs && span.nextEndMs === span.endMs) continue;
+      const layer = layers.get(span.layerId)!;
+      const motion = layer.shotMotion!;
+      const target = { kind: 'layer' as const, layerId: layer.id };
+      // A prior duration edit on this Layer can change the keys next to this
+      // span. Re-plan only in that case, using the accumulated candidate.
+      const moves = plan.edit.action === 'unify-duration' && changedLayers.has(layer.id)
+        ? planTargetKeySpanDuration(motion.tracks, target, shot.durationMs, {
+            startMs: span.startMs, endMs: span.endMs, durationMs: plan.edit.durationMs,
+          }).moves
+        : span.keyMoves;
+      const tracks = applyTargetKeyMoves(motion.tracks, target, moves);
+      layers.set(layer.id, { ...layer, shotMotion: { ...motion, tracks } });
+      changedLayers.add(layer.id);
     }
 
-    for (const spanEntry of plan.motionSpanEntries) {
-      if (
-        spanEntry.nextStartMs === spanEntry.startMs &&
-        spanEntry.nextEndMs === spanEntry.endMs
-      ) {
-        continue;
-      }
-      if (plan.edit.action === 'shift') {
-        candidate = this.layerMotionService.retimeKeys(candidate, {
-          shotId: plan.shotId,
-          layerId: spanEntry.layerId,
-          fromTimesMs: spanEntry.keyTimesMs,
-          deltaFrames: spanEntry.deltaFrames ?? 0,
-        });
-      } else {
-        candidate = this.layerMotionService.retimeKeySpanDuration(candidate, {
-          shotId: plan.shotId,
-          layerId: spanEntry.layerId,
-          startMs: spanEntry.startMs,
-          endMs: spanEntry.endMs,
-          durationMs: plan.edit.durationMs,
-        });
-      }
+    const nextShot = {
+      ...shot,
+      layers: shot.layers.map((layer) => layers.get(layer.id)!),
+      timelineEvents: shot.timelineEvents.map((event) => {
+        const entry = entries.get(event.id);
+        return entry ? retimeEvent(event, entry) : event;
+      }),
+    };
+    const candidate = ProjectSchema.parse({
+      ...project,
+      shots: project.shots.map((entry) => entry === shot ? nextShot : entry),
+      updatedAt: this.now().toISOString(),
+    });
+    const validatedShot = this.shot(candidate, shot.id);
+    for (const layer of validatedShot.layers) {
+      if (changedLayers.has(layer.id)) assertLayerClipFinalScalesInBounds(validatedShot, layer, candidate);
     }
-
-    return candidate === project
-      ? project
-      : ProjectSchema.parse({
-          ...candidate,
-          updatedAt: this.now().toISOString(),
-          createdAt: project.createdAt,
-        });
+    return candidate;
   }
 
   /**
@@ -1296,29 +1283,28 @@ export class TimelineEventBatchService {
     project: Project,
     input: CrossTypeBatchShiftInput,
   ): Project {
-    const plan = this.planCrossTypeShift(project, input);
+    return this.applyCrossTypePlan(project, input, this.planCrossTypeShift(project, input));
+  }
+
+  private applyCrossTypePlan(
+    project: Project,
+    input: Pick<CrossTypeBatchShiftInput, 'dialogueIds' | 'sharedClipPolicy'>,
+    plan: CrossTypeBatchShiftPlan,
+  ): Project {
     if (plan.changedCount === 0) return project;
 
     let candidate = project;
     if (plan.dialoguePlan && plan.dialoguePlan.deltaMs !== 0) {
       candidate = this.dialogueService.moveMany(candidate, {
-        shotId: input.shotId,
+        shotId: plan.shotId,
         dialogueIds: input.dialogueIds ?? [],
         deltaMs: plan.deltaMs,
         sharedClipPolicy: input.sharedClipPolicy,
         boundaryMode: 'reject',
       });
     }
-    if (plan.actionPlan && plan.actionPlan.changedCount > 0) {
-      candidate = this.apply(candidate, {
-        shotId: input.shotId,
-        eventIds: input.eventIds,
-        layerMotionSpans: input.layerMotionSpans,
-        edit: { action: 'shift', deltaMs: plan.deltaMs },
-        boundaryMode: 'reject',
-      });
-    }
-    return candidate;
+    // Dialogue moves affect bound mouth poses, a channel excluded from action batches.
+    return plan.actionPlan ? this.applyActionPlan(candidate, plan.actionPlan) : candidate;
   }
 
   /**
@@ -1532,10 +1518,8 @@ export class TimelineEventBatchService {
           reason: '末端锁时间范围尚未纳入 Spacer，已保留原位。',
         });
       }
-      const clip = layer.animationClip;
-      const affectedTracks = clip && clip.version !== 2
-        ? clip.tracks.filter((track) => track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs))
-        : [];
+      const affectedTracks = layer.shotMotion?.tracks.filter((track) =>
+        track.target.kind !== 'layer' && track.keys.some(({ timeMs }) => timeMs > 0 && timeMs >= atMs)) ?? [];
       if (affectedTracks.length > 0) {
         const hasBonePose = affectedTracks.some((track) => track.target.kind === 'character-bone');
         const hasOtherKeys = affectedTracks.some((track) => track.target.kind !== 'character-bone');
@@ -1757,22 +1741,14 @@ export class TimelineEventBatchService {
    */
   applyInsertGap(project: Project, input: InsertTimeGapInput): Project {
     const plan = this.planInsertGap(project, input);
-    if (plan.changedCount === 0) return project;
+    if (plan.changedCount === 0 || !plan.crossTypePlan) return project;
     const candidate = plan.needsShotExtension && plan.extensionToMs !== null
       ? this.shotService.setDuration(project, plan.shotId, plan.extensionToMs)
       : project;
-    // Apply the delta the plan actually resolved (frame-snapped), never the raw
-    // millisecond request: the extended shot is sized for the real offset.
-    return this.applyCrossTypeShift(candidate, {
-      shotId: plan.shotId,
+    return this.applyCrossTypePlan(candidate, {
       dialogueIds: plan.dialogueIds,
-      eventIds: plan.eventIds,
-      layerMotionSpans: plan.layerMotionSpans,
-      deltaMs: plan.effectiveDeltaMs,
-      ...(input.sharedClipPolicy
-        ? { sharedClipPolicy: input.sharedClipPolicy }
-        : {}),
-    });
+      sharedClipPolicy: input.sharedClipPolicy,
+    }, plan.crossTypePlan);
   }
 
   private collectUnsupportedAsSkipped(

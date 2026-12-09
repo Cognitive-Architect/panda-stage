@@ -272,9 +272,8 @@ describe('WF-EXT B3 insert time gap', () => {
             layer.id === IDS.layerChar
               ? {
                   ...layer,
-                  animationClip: {
-                    version: 3,
-                    targetBases: [
+                  shotMotion: {
+                    nodeBases: [
                       {
                         target: {
                           kind: 'character-node',
@@ -422,10 +421,7 @@ describe('WF-EXT B3 insert time gap', () => {
     const characterLayer = appliedShot.layers.find(
       (layer) => layer.id === IDS.layerChar,
     )!;
-    const clip = characterLayer.animationClip as Extract<
-      NonNullable<typeof characterLayer.animationClip>,
-      { version: 3 }
-    >;
+    const clip = characterLayer.shotMotion!;
     expect(clip.tracks[0]!.keys[1]!.timeMs).toBe(1_500);
     expect(
       appliedShot.dialogues.find((dialogue) => dialogue.id === DIALOGUE_AFTER),

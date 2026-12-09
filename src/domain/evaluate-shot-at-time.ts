@@ -56,7 +56,6 @@ import {
   composeAnimatedLayerTransform,
   evaluateLayerRelativeMotionValues,
   layerRootMotionClip,
-  resolveLayerAnimationBasis,
   type LayerBasePose,
 } from './layer-animation';
 import { resolveCharacterActionForLayer } from './character-part-animation';
@@ -561,13 +560,7 @@ export function evaluateLayerPreTrackState(
     0,
     Math.min(Math.round(requestedTimeMs), shot.durationMs),
   );
-  const layerBasis =
-    layer.animationClip?.version === 2
-      ? resolveLayerAnimationBasis(layer.animationClip, {
-          kind: 'layer',
-          layerId: layer.id,
-        })
-      : null;
+  const layerBasis = layer.shotMotion?.graphicBasis;
   const basePose: LayerBasePose = layerBasis
     ? { ...layerBasis.baseTransform }
     : {
@@ -740,7 +733,7 @@ export function assertLayerClipFinalScalesInBounds(
   const events = shot.timelineEvents.filter((event) => event.layerId === layer.id);
   const scaleTracks = clip.tracks.filter(
     (track) =>
-      track.property === 'transform.scaleX' || track.property === 'transform.scaleY',
+      track.target.kind === 'layer' && (track.property === 'transform.scaleX' || track.property === 'transform.scaleY'),
   );
   if (scaleTracks.length === 0) return;
 
@@ -1026,22 +1019,24 @@ export function evaluateShotAtTime(
             timeMs,
           })
         : undefined;
-      const clip = layer.animationClip;
+      const clip = layer.shotMotion;
       const clipTimeMs =
-        clip?.version === 2 && options?.graphicFrameTimeMs !== undefined
+        clip?.graphicBasis && options?.graphicFrameTimeMs !== undefined
           ? options.graphicFrameTimeMs
           : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const animationValues = clip
-        ? evaluateAnimationClipAtTime(clip, clipTimeMs)
-        : undefined;
+      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs) : undefined;
+      const animationValues = clip?.graphicBasis ? shotMotionValues
+        : clip?.adaptiveBasis || clip?.nodeBases
+          ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
+          : undefined;
       const faceTransform =
-        clip?.version === 3
+        clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
       const characterBonePose =
-        clip?.version === 1 &&
+        clip?.adaptiveBasis &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(
@@ -1055,10 +1050,7 @@ export function evaluateShotAtTime(
       const finalTransform: LayerBasePose =
         rootMotionClip
           ? composeAnimatedLayerTransform(
-              resolveLayerAnimationBasis(rootMotionClip, {
-                kind: 'layer',
-                layerId: layer.id,
-              }),
+              rootMotionClip.graphicBasis ?? { kind: 'layer', layerId: layer.id },
               {
                 x: preTrack.motion.displayPosition.x,
                 y: preTrack.motion.displayPosition.y,
@@ -1067,7 +1059,7 @@ export function evaluateShotAtTime(
                 rotationDeg: preTrack.rotationDeg,
               },
               preTrack.flipX,
-              clip === rootMotionClip && animationValues ? animationValues : evaluateAnimationClipAtTime(rootMotionClip, timeMs),
+              shotMotionValues ?? [],
             )
           : {
               x: preTrack.motion.displayPosition.x,
@@ -1190,13 +1182,14 @@ function applyEndEffectorLocks(
     if (activeLocks.length === 0) continue;
     const source = layer.source;
     if (source.kind !== 'character') continue;
-    if (layer.animationClip?.version !== 1) continue;
+    const adaptiveBasis = layer.shotMotion?.adaptiveBasis;
+    if (!adaptiveBasis) continue;
     const character = project.characters.find(({ id }) => id === source.characterId);
     if (character?.mode !== 'adaptive-parts' || !character.bones?.length) continue;
     candidates.set(layer.id, {
       character,
       locks: activeLocks,
-      fixedCharacterCenter: layer.animationClip.fixedCharacterCenter,
+      fixedCharacterCenter: adaptiveBasis.fixedCharacterCenter,
     });
   }
   if (candidates.size === 0) return parentedLayers;

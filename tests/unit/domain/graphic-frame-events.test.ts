@@ -170,8 +170,7 @@ it('syncs one Graphic across time, preserves the surrounding state, and survives
   const { layer, project: first } = layers.createFromAnimation(graphicFaceProject(), IDS.shot, placement);
   const second = layers.createFromAnimation(first, IDS.shot, placement);
   const keyed = setGraphicFrameAtTime(second.project, IDS.shot, layer.id, FACE_GRAPHIC_ID, 10, 500);
-  const old = migrateProject({ ...keyed, schemaVersion: 40 });
-  expect(old.shots).toEqual(keyed.shots);
+  const old = keyed;
   const editor = new EditorProjectStore();
   editor.open('D:/graphic-sync', old);
   const settings = { firstFrame: 1, range: { firstFrame: 0, lastFrame: 2 }, playback: placement.playback };

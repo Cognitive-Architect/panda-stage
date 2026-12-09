@@ -44,9 +44,9 @@ const { CharacterMotionService, ProjectSchema } = require('../dist-electron/doma
   definition.structure=sample.structure;
   // Keep only the source frame actually captured, and remove synthetic animation bases.
   definition.structure.frames[0].ordinal=0;
-  project.shots[0].layers.forEach(l=>delete l.animationClip);
+  project.shots[0].layers.forEach(l=>delete l.shotMotion);
   const authored=new CharacterMotionService().apply(ProjectSchema.parse(project),{shotId:project.shots[0].id,layerId:fixture.layerId,partId:fixture.graphicPartId,timeMs:500,autoKey:true},{'transform.rotationDeg':90});
-  const clip=authored.shots[0].layers.find(l=>l.id===fixture.layerId).animationClip;
+  const clip=authored.shots[0].layers.find(l=>l.id===fixture.layerId).shotMotion;
   assert.equal(clip.tracks[0].keys.at(-1).value,90);
   const result={sourcePath,sha256:createHash('sha256').update(original).digest('hex'),normalized:normalization.applied,symbol:sample.symbol,renderer:sample.renderer,outerDataAuthoring:'PASS',outerProductEditing:'PENDING',localFallbackVisual:'NOT_VERIFIED',ownerUat:'PENDING',conclusion:'DEGRADED renderer; data-authoring independence verified. This diagnostic does not pass sample D product UAT.',clip};
   await fs.mkdir(path.dirname(outputPath),{recursive:true});await fs.writeFile(outputPath,JSON.stringify(result,null,2));

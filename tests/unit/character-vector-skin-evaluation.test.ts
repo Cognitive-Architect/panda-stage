@@ -239,7 +239,7 @@ describe('two-Bone vector skin deformation', () => {
         ? {
             ...shot,
             layers: shot.layers.map((layer) => layer.id === secondLayerId
-              ? { ...layer, animationClip: secondClip }
+              ? { ...layer, shotMotion: secondClip }
               : layer),
           }
         : shot),
@@ -467,9 +467,9 @@ describe('two-Bone vector skin handle attachment helpers', () => {
     // is the Character-space delta applied to the rest Character point.
     const posedClip = clipPointOfRegionPoint(part, posedAnchor);
     const restClip = clipPointOfRegionPoint(restPart, restAnchor);
-    const clip = project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.animationClip;
-    if (clip?.version !== 1) throw new Error('Expected a Character Clip v1.');
-    const center = clip.fixedCharacterCenter;
+    const clip = project.shots[0]!.layers.find(({ id }) => id === fixture.layerId)!.shotMotion;
+    if (!clip?.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
+    const center = clip.adaptiveBasis!.fixedCharacterCenter;
     const poses = new Map(
       evaluateShotAtTime(project.shots[0]!, 1_000, project)
         .layers.find(({ id }) => id === fixture.layerId)!.characterBonePose!
@@ -581,8 +581,8 @@ describe('two-Bone vector skin deformed runtime bounds (#1471 R2)', () => {
   function clipOf(project: Project, fixture: VectorSkinFixture) {
     const clip = project.shots
       .find((candidate) => candidate.id === fixture.shotId)!
-      .layers.find((candidate) => candidate.id === fixture.layerId)!.animationClip;
-    if (!clip || clip.version !== 1) throw new Error('Expected a Character Clip v1.');
+      .layers.find((candidate) => candidate.id === fixture.layerId)!.shotMotion;
+    if (!clip || !clip.adaptiveBasis) throw new Error('Expected a Character Clip v1.');
     return clip;
   }
 
@@ -632,8 +632,8 @@ describe('two-Bone vector skin deformed runtime bounds (#1471 R2)', () => {
         .toBe(JSON.stringify(baselineRest.imagePart.imageTransform));
       // Fixed Character center, Part placement, and the hit/coordinate origin
       // stay exactly the authored ones: only the runtime bounds grow.
-      expect(JSON.stringify(clipOf(project, fixture).fixedCharacterCenter))
-        .toBe(JSON.stringify(clipOf(baselineProject, fixture).fixedCharacterCenter));
+      expect(JSON.stringify(clipOf(project, fixture).adaptiveBasis!.fixedCharacterCenter))
+        .toBe(JSON.stringify(clipOf(baselineProject, fixture).adaptiveBasis!.fixedCharacterCenter));
       expect(frame.evaluated.x).toBe(baselineRest.evaluated.x);
       expect(frame.evaluated.y).toBe(baselineRest.evaluated.y);
       expect(JSON.stringify(frame.part.imageTransform))

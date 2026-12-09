@@ -1,16 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import {
-  mkdir,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  stat,
-} from 'node:fs/promises';
+import { readdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import type { Project } from '../../domain';
+import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { HashService } from './HashService';
 
 const JOURNAL_FILE_NAME = '.fla-asset-commit-journal.json';
@@ -94,50 +87,29 @@ export class FlaAssetCommitJournalService {
     rawJournal: FlaAssetCommitJournal,
   ): Promise<void> {
     const journal = JournalSchema.parse(rawJournal);
-    const serialized = `${JSON.stringify(journal)}\n`;
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_JOURNAL_BYTES) {
-      throw new Error('FLA Asset commit journal exceeds its bounded size.');
-    }
-    const recoveryDirectory = path.join(projectRoot, 'recovery');
-    await mkdir(recoveryDirectory, { recursive: true });
     const temporaryPath = path.join(
-      recoveryDirectory,
+      projectRoot,
+      'recovery',
       `${JOURNAL_TEMP_PREFIX}${randomUUID()}.tmp`,
     );
-    let handle: Awaited<ReturnType<typeof open>> | null = null;
-    let temporaryExists = false;
-    try {
-      await this.faults.beforeWrite?.(journal);
-      handle = await open(temporaryPath, 'wx', 0o600);
-      temporaryExists = true;
-      await handle.writeFile(serialized, 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = null;
-      await this.faults.afterSync?.(journal);
-      await rename(temporaryPath, this.journalPath(projectRoot));
-      temporaryExists = false;
-    } finally {
-      await handle?.close().catch(() => undefined);
-      if (temporaryExists) {
-        await rm(temporaryPath, { force: true }).catch(() => undefined);
-      }
-    }
+    await writeDurableJsonFile(journal, {
+      targetPath: this.journalPath(projectRoot),
+      temporaryPath,
+      maxBytes: MAX_JOURNAL_BYTES,
+      label: 'FLA Asset commit journal',
+      flag: 'wx',
+      beforeWrite: (entry) => this.faults.beforeWrite?.(entry),
+      afterSync: (entry) => this.faults.afterSync?.(entry),
+    });
   }
 
   async read(projectRoot: string): Promise<FlaAssetCommitJournal | null> {
-    let bytes: Buffer;
-    try {
-      const fileStats = await stat(this.journalPath(projectRoot));
-      if (!fileStats.isFile() || fileStats.size > MAX_JOURNAL_BYTES) {
-        throw new Error('FLA Asset commit journal is invalid or too large.');
-      }
-      bytes = await readFile(this.journalPath(projectRoot));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-    return JournalSchema.parse(JSON.parse(bytes.toString('utf8')));
+    return readBoundedJsonFile(
+      this.journalPath(projectRoot),
+      MAX_JOURNAL_BYTES,
+      JournalSchema,
+      'FLA Asset commit journal',
+    );
   }
 
   async clear(projectRoot: string): Promise<void> {

@@ -178,6 +178,7 @@ export function TimelineDock({
   const lastAudition = useRef<number | null>(null);
   const desktop = presentation === 'desktop';
   const playbackActive = playbackStatus !== 'idle';
+  const clipGesturesSuspended = productPreviewOpen || playbackActive || !panelVisible || !ui.expanded;
   const playbackLabel = playbackStatus === 'preparing' ? '取消播放' : playbackStatus === 'playing' ? '暂停' : '播放';
   const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
   const projectInstance = editorProjectStore.getProjectInstanceId();
@@ -830,6 +831,7 @@ export function TimelineDock({
                               selectedDialogueIds.includes(dialogue.id)
                             }
                             shotId={shot.id}
+                            suspended={clipGesturesSuspended}
                           />
                           ))}
                         {pendingDrag &&
@@ -939,6 +941,7 @@ export function TimelineDock({
                             }
                             shotId={shot!.id}
                             waveform={waveformFor(clip)}
+                            suspended={clipGesturesSuspended}
                           />
                         );
                       })}
@@ -954,7 +957,8 @@ export function TimelineDock({
                   </div>
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
-                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor} />
+                      trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
+                      suspended={clipGesturesSuspended} />
                   )) : null}
                   </div>
                 </div>

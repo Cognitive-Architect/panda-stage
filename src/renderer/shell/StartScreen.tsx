@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
-import { ArrowRight, Box, Check } from 'lucide-react';
+import { ArrowRight, Box, Check, X } from 'lucide-react';
 import { RecentProjectsPanel } from '../features/welcome/RecentProjectsPanel';
-import { Button, DecorativeIcon } from '../ui';
+import { Button, DecorativeIcon, IconButton } from '../ui';
 import { NewProjectEntry } from './NewProjectEntry';
 
 export interface ProjectCenterCurrentProject {
@@ -15,6 +15,7 @@ export interface ProjectCenterCurrentProject {
 export interface StartScreenProps {
   openCandidatePath: string;
   status: string;
+  onDismissStatus?(): void;
   busy: boolean;
   recentRefreshToken: number;
   newProjectDialogOpen: boolean;
@@ -37,6 +38,7 @@ export interface StartScreenProps {
 export function StartScreen({
   openCandidatePath,
   status,
+  onDismissStatus,
   busy,
   recentRefreshToken,
   newProjectDialogOpen,
@@ -165,13 +167,37 @@ export function StartScreen({
               onClick={onRequestSaveTemplate}>存为模板</Button> : null}
           </div>
         ) : null}
-        <output
-          aria-live="polite"
-          className="project-launcher-status"
-          data-testid="project-launcher-status"
-        >
-          {status}
-        </output>
+        {status.trim() && onDismissStatus ? (
+          <div
+            className="project-launcher-status-row"
+            data-testid="project-launcher-status-row"
+          >
+            <output
+              aria-live="polite"
+              className="project-launcher-status"
+              data-testid="project-launcher-status"
+            >
+              {status}
+            </output>
+            <IconButton
+              aria-label="关闭提示"
+              className="project-launcher-status-dismiss"
+              data-testid="dismiss-launcher-status"
+              icon={<DecorativeIcon icon={X} size={14} />}
+              onClick={onDismissStatus}
+              title="关闭提示"
+              variant="secondary"
+            />
+          </div>
+        ) : (
+          <output
+            aria-live="polite"
+            className="project-launcher-status"
+            data-testid="project-launcher-status"
+          >
+            {status}
+          </output>
+        )}
       </section>
       <div className="launcher-recent">
         <RecentProjectsPanel

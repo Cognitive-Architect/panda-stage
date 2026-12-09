@@ -45,6 +45,7 @@ import { CharacterActionLibrary } from './CharacterActionLibrary';
 import { CharacterFloatHost } from './characterFloatHost';
 import { useGraphicSvgThumbnails } from './useGraphicSvgThumbnails';
 import { CharacterList } from './CharacterList';
+import { CharacterLibraryList, type CharacterLibraryBrowseState } from './CharacterLibraryList';
 import {
   FlaCharacterImportFlow,
   type CreateFlaCharacter,
@@ -133,6 +134,7 @@ export function visibleCharacterThumbnails(
 }
 
 export interface CharacterManagerProps {
+  libraryBrowseState?: React.RefObject<CharacterLibraryBrowseState | null>;
   snapshot: EditorProjectSnapshot | null;
   view?: CharacterWorkspaceView;
   onViewChange?: (view: CharacterWorkspaceView) => void;
@@ -315,6 +317,7 @@ export function placeCharacterInCurrentShot({
 
 export function CharacterManager({
   snapshot,
+  libraryBrowseState,
   view = 'legacy',
   onViewChange = () => undefined,
   hideHeading = false,
@@ -347,6 +350,9 @@ export function CharacterManager({
 }: CharacterManagerProps): React.JSX.Element {
   const floatTarget = useContext(CharacterFloatHost)?.target;
   const service = useMemo(() => new CharacterService(), []);
+  const project = snapshot?.project ?? null;
+  const characters = project?.characters ?? [];
+  const libraryProjectKey = JSON.stringify([snapshot?.projectRoot, project?.id, editorProjectStore.getProjectInstanceId()]);
   const [selectedCharacterId, setSelectedCharacterId] = useState<
     string | null
   >(() => {
@@ -361,10 +367,22 @@ export function CharacterManager({
       )
         ? activeSession.characterId
         : null;
-    return resumableCharacterId ?? snapshot?.project.characters[0]?.id ?? null;
+    const savedBrowse =
+      libraryBrowseState?.current?.projectKey === libraryProjectKey
+        ? libraryBrowseState.current
+        : null;
+    const savedSelectedId =
+      savedBrowse?.selectedId &&
+      snapshot?.project.characters.some(
+        (character) => character.id === savedBrowse.selectedId,
+      )
+        ? savedBrowse.selectedId
+        : null;
+    return resumableCharacterId ?? savedSelectedId ?? snapshot?.project.characters[0]?.id ?? null;
   });
   const selectedCharacterIdRef = useRef(selectedCharacterId);
   selectedCharacterIdRef.current = selectedCharacterId;
+  const previousLibraryProjectKeyRef = useRef(libraryProjectKey);
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -388,8 +406,6 @@ export function CharacterManager({
   const ownedSessionIdRef = useRef<number | null>(null);
   const creationBaselineIdsRef = useRef<Set<string> | null>(null);
   const creationStartViewRef = useRef<CharacterWorkspaceView | null>(null);
-  const project = snapshot?.project ?? null;
-  const characters = project?.characters ?? [];
   const expressionCharacters = characters.filter(
     (character): character is ExpressionCharacter =>
       character.mode !== 'adaptive-parts',
@@ -455,6 +471,15 @@ export function CharacterManager({
   useEffect(() => {
     setBindingReminderCount(null);
   }, [snapshot?.projectRoot]);
+
+  useEffect(() => {
+    if (previousLibraryProjectKeyRef.current === libraryProjectKey) return;
+    previousLibraryProjectKeyRef.current = libraryProjectKey;
+    if (libraryBrowseState?.current && libraryBrowseState.current.projectKey !== libraryProjectKey) {
+      libraryBrowseState.current = null;
+    }
+    setSelectedCharacterId(characters[0]?.id ?? null);
+  }, [characters, libraryBrowseState, libraryProjectKey]);
 
   useEffect(() => {
     if (
@@ -791,9 +816,18 @@ export function CharacterManager({
     return true;
   };
 
+  const editLibraryCharacter = (characterId: string): boolean => {
+    const character = characters.find((candidate) => candidate.id === characterId);
+    if (!character || (editAssemblySnapshot && !leaveAssembly())) return false;
+    if (character.mode === 'adaptive-parts' && !openAssembly(characterId)) return false;
+    setSelectedCharacterId(characterId);
+    if (character.mode !== 'adaptive-parts') onViewChange('detail');
+    return true;
+  };
+
   const pendingImportedNoticeRef = useRef<string | undefined>(undefined);
 
-  const openCreatedAdaptiveCharacter = (
+  const openImportedCharacter = (
     characterId: string,
     notice?: string,
   ): boolean => {
@@ -801,12 +835,17 @@ export function CharacterManager({
     const character = currentProject?.characters.find(
       (candidate) => candidate.id === characterId,
     );
-    if (!character || character.mode !== 'adaptive-parts') {
+    if (!character) {
       pendingImportedNoticeRef.current = notice;
       setPendingImportedCharacterId(characterId);
       return false;
     }
     setSelectedCharacterId(characterId);
+    if (character.mode !== 'adaptive-parts') {
+      onViewChange('detail');
+      setStatus(notice ?? '');
+      return true;
+    }
     onViewChange('list');
     if (!openAssembly(characterId)) {
       setStatus('角色已保存，可从角色列表打开。');
@@ -821,12 +860,12 @@ export function CharacterManager({
     const character = characters.find(
       (candidate) => candidate.id === pendingImportedCharacterId,
     );
-    if (!character || character.mode !== 'adaptive-parts') return;
+    if (!character) return;
     const notice = pendingImportedNoticeRef.current;
     pendingImportedNoticeRef.current = undefined;
     setSelectedCharacterId(character.id);
-    onViewChange('list');
-    if (openAssembly(character.id)) {
+    onViewChange(character.mode === 'adaptive-parts' ? 'list' : 'detail');
+    if (character.mode !== 'adaptive-parts' || openAssembly(character.id)) {
       onCloseFlaCharacterImport();
       if (notice) setStatus(notice);
     } else setStatus('角色已保存，可从角色列表打开。');
@@ -844,7 +883,7 @@ export function CharacterManager({
     if (!externalCreatedCharacter) return;
     if (consumedExternalNonceRef.current === externalCreatedCharacter.nonce) return;
     consumedExternalNonceRef.current = externalCreatedCharacter.nonce;
-    openCreatedAdaptiveCharacter(
+    openImportedCharacter(
       externalCreatedCharacter.characterId,
       externalCreatedCharacter.notice,
     );
@@ -996,7 +1035,7 @@ export function CharacterManager({
           onSafeExit={onSafeFlaCharacterExit}
           recoveryAction={flaCharacterRecoveryAction}
           recoveryBusy={flaCharacterRecoveryBusy}
-          onCreatedCharacter={openCreatedAdaptiveCharacter}
+          onCreatedCharacter={openImportedCharacter}
           snapshot={snapshot}
         />
       ) : null}
@@ -1020,6 +1059,47 @@ export function CharacterManager({
         flaCharacterRecoveryRecord.kind === 'invalid' ? (
           <FlaCharacterCreateRecoveryUnavailable />
         ) : null}
+        {view !== 'legacy' && snapshot ? (
+          <CharacterLibraryList
+            key={libraryProjectKey}
+            projectKey={libraryProjectKey}
+            browseState={libraryBrowseState}
+            characters={characters}
+            hasCurrentShot={Boolean(currentShotId && project?.shots.some((shot) => shot.id === currentShotId))}
+            onDelete={(characterId) => {
+              const target = characters.find((character) => character.id === characterId);
+              if (!target || !window.confirm(`确认删除角色“${target.name}”？被镜头或对白引用时会阻止删除。`)) return;
+              if (editorProjectStore.getSnapshot() !== snapshot) {
+                setStatus('项目已变化，请重试。');
+                return;
+              }
+              mutate(() => characterStore.deleteCharacter(characterId));
+            }}
+            onEdit={editLibraryCharacter}
+            onPlace={(characterId) => {
+              placeCharacterInCurrentShot({
+                characterId,
+                getCurrentCharacterId: () => characterId,
+                defaultTransformPending: false,
+                leaveAssembly: () => true,
+                reportStatus: setStatus,
+              });
+            }}
+            onRename={(characterId, name) => {
+              try {
+                characterStore.renameCharacter(characterId, name);
+                setStatus('');
+              } catch (error) {
+                throw new Error(describeError(error), { cause: error });
+              }
+            }}
+            onSelect={setSelectedCharacterId}
+            onThumbnailError={markThumbnailError}
+            selectedId={previousLibraryProjectKeyRef.current === libraryProjectKey ? selectedCharacterId : (characters[0]?.id ?? null)}
+            thumbnails={thumbnails}
+            visible={view === 'list' && !adaptiveAssemblyActive}
+          />
+        ) : null}
         {view === 'legacy' ? (
           <CharacterList
             characters={characters}
@@ -1038,27 +1118,6 @@ export function CharacterManager({
             presentation={presentation}
             selectedCharacterId={selectedCharacterId}
             showHeading={!hideHeading}
-            thumbnails={thumbnails}
-          />
-        ) : view === 'list' ? (
-          <CharacterList
-            characters={characters}
-            disabled={!snapshot}
-            imageAssets={imageAssets}
-            mode="list"
-            onCreate={createCharacter}
-            onSelect={(characterId) => {
-              if (!selectCharacter(characterId)) return;
-              if (characters.find((candidate) => candidate.id === characterId)?.mode === 'adaptive-parts') {
-                openAssembly(characterId);
-                return;
-              }
-              onViewChange('detail');
-            }}
-            onThumbnailError={markThumbnailError}
-            presentation={presentation}
-            selectedCharacterId={selectedCharacterId}
-            showHeading={view !== 'list' || !hideHeading}
             thumbnails={thumbnails}
           />
         ) : view === 'create' ? (
@@ -1095,7 +1154,7 @@ export function CharacterManager({
           imageAssets={imageAssets}
           key={selectedDisplayCharacter?.id ?? 'empty'}
           onAddExpression={(name, assetId) => {
-            if (!selectedCharacter) return;
+            if (!selectedCharacter) return false;
             const next = mutate(
               () =>
                 characterStore.addExpression(selectedCharacter.id, {
@@ -1104,6 +1163,7 @@ export function CharacterManager({
                 }),
             );
             if (next) showBindingReminder(next, [assetId]);
+            return Boolean(next);
           }}
           onDeleteCharacter={() => {
             if (
@@ -1144,15 +1204,15 @@ export function CharacterManager({
             );
           }}
           onRenameExpression={(expressionId, name) => {
-            if (!selectedCharacter) return;
-            mutate(
+            if (!selectedCharacter) return false;
+            return Boolean(mutate(
               () =>
                 characterStore.renameExpression(
                   selectedCharacter.id,
                   expressionId,
                   name,
                 ),
-            );
+            ));
           }}
           onSetDefaultExpression={(expressionId) => {
             if (!selectedCharacter) return;
@@ -1180,7 +1240,15 @@ export function CharacterManager({
             if (selectedCharacter) mutate(() => characterStore.setExpressionVisualSource(selectedCharacter.id, expressionId, source));
           }}
           onAddGraphicExpression={(name, source) => {
-            if (selectedCharacter) mutate(() => characterStore.addExpression(selectedCharacter.id, { name, visualSource: source }));
+            if (!selectedCharacter) return false;
+            return Boolean(
+              mutate(() =>
+                characterStore.addExpression(selectedCharacter.id, {
+                  name,
+                  visualSource: source,
+                }),
+              ),
+            );
           }}
           onSetTalkingAnimation={(animationId, playback) => {
             if (selectedCharacter) mutate(() => characterStore.setTalkingAnimation(selectedCharacter.id, animationId, playback));

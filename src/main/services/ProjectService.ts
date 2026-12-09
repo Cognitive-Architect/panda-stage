@@ -7,8 +7,8 @@ import {
   PROJECT_WIDTH,
   ProjectSchema,
   UnsupportedSchemaVersionError,
-  detectSchemaVersion,
   migrateProject,
+  detectSchemaVersion,
   type DetectedSchemaVersion,
   type Project,
 } from '../../domain';
@@ -31,6 +31,8 @@ import {
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { PathService } from './PathService';
 
+export type ProjectSaveSource = 'explicit-save' | 'transaction';
+
 export interface ProjectServiceOptions {
   fileSystem?: ProjectFileSystemService;
   now?: () => Date;
@@ -39,6 +41,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
     project: Project,
     revision?: number,
+    context?: { source: ProjectSaveSource },
   ) => void | Promise<void>;
   onProjectOpened?: (
     projectRoot: string,
@@ -96,6 +99,7 @@ export class ProjectService {
         projectRoot: string,
         project: Project,
         revision?: number,
+        context?: { source: ProjectSaveSource },
       ) => void | Promise<void>)
     | null;
   private readonly onPostSaveError: (error: unknown) => void;
@@ -237,7 +241,7 @@ export class ProjectService {
         await this.fileSystem.copyProjectAssets(copyFrom, projectRoot, project.assets.map((asset) => asset.relativePath));
       }
       await this.fileSystem.writeProjectFileAtomically(projectRoot, this.serialize(project));
-      return this.document(projectRoot, project, false, PROJECT_SCHEMA_VERSION);
+      return this.document(projectRoot, project);
     } catch (error) {
       await this.fileSystem.removeNewProjectRoot(projectRoot).catch(() => undefined);
       throw error;
@@ -273,16 +277,7 @@ export class ProjectService {
 
     try {
       const sourceVersion = detectSchemaVersion(input);
-      // Single authoritative pipeline for every persisted project schema.
-      // Current input is validated unchanged; historical normalization and
-      // explicit version upgrades are owned by migrateProject.
-      const project = migrateProject(input);
-      return this.document(
-        projectRoot,
-        project,
-        sourceVersion !== PROJECT_SCHEMA_VERSION,
-        sourceVersion,
-      );
+      return this.document(projectRoot, migrateProject(input), sourceVersion);
     } catch (error) {
       throw this.mapError('open', projectRoot, error);
     }
@@ -381,16 +376,13 @@ export class ProjectService {
         combinedCommitGuard,
       );
       try {
-        await this.onProjectSaved?.(projectRoot, project, revision);
+        await this.onProjectSaved?.(projectRoot, project, revision, {
+          source: enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction',
+        });
       } catch (error) {
         this.onPostSaveError(error);
       }
-      return this.document(
-        projectRoot,
-        project,
-        false,
-        PROJECT_SCHEMA_VERSION,
-      );
+      return this.document(projectRoot, project);
     } catch (error) {
       if (error instanceof AtomicWriteCommitRejectedError) {
         if (error.cause instanceof ProjectServiceError) {
@@ -517,14 +509,13 @@ export class ProjectService {
   private document(
     projectRoot: string,
     project: Project,
-    migrated: boolean,
-    sourceVersion: DetectedSchemaVersion,
+    sourceVersion: DetectedSchemaVersion = PROJECT_SCHEMA_VERSION,
   ): ProjectDocument {
     return {
       projectRoot,
       projectFilePath: this.fileSystem.projectFilePath(projectRoot),
       project,
-      migrated,
+      migrated: sourceVersion !== PROJECT_SCHEMA_VERSION,
       sourceVersion,
     };
   }

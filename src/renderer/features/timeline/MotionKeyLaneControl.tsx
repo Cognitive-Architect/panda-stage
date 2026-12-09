@@ -12,8 +12,6 @@ import { createPortal } from 'react-dom';
 import { ChevronLeft, ChevronRight, Lock, MoreHorizontal, Trash2 } from 'lucide-react';
 import {
   frameTimeMs,
-  isValidFrameTime,
-  lastValidFrameTime,
   TIMELINE_FPS,
   type AnimationInterpolation,
   type Layer,
@@ -24,7 +22,7 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { shotStore } from '../../stores/shotStore';
+import { canPasteMotionKeyAt, isCurrentMotionLane, toggleMotionKeyTime } from './editMotionKeys';
 import { IconButton } from '../../ui';
 import { formatTimecode } from './timeGeometry';
 import { timelineUiStore } from './timelineUiStore';
@@ -1251,10 +1249,7 @@ export function MotionKeyLaneControl({
     liveAuthoringContext.current = authoringContext;
     return () => { liveAuthoringContext.current = null; };
   }, [authoringContext]);
-  const validPasteTime =
-    shot.durationMs > 0 &&
-    isValidFrameTime(currentTimeMs) &&
-    currentTimeMs <= lastValidFrameTime(shot.durationMs);
+  const validPasteTime = canPasteMotionKeyAt(currentTimeMs, shot.durationMs);
   const showOutgoingInterval =
     singleSelectedKeyTime !== null && hasOutgoingInterval(singleSelectedKeyTime);
   const selectedEasing =
@@ -1267,21 +1262,14 @@ export function MotionKeyLaneControl({
     expectedInstanceId: number | null = instanceId,
   ): boolean =>
     canEditKeys && liveAuthoringContext.current === authoringContext &&
-    shotStore.getCurrentShotId() === shot.id &&
-    selectionStore.getSelectedLayerId() === layer.id &&
-    requiredTimesMs.every((timeMs) => timesMs.includes(timeMs)) &&
-    expectedInstanceId === editorProjectStore.getProjectInstanceId() &&
-    expectedSnapshot === editorProjectStore.getSnapshot();
+    isCurrentMotionLane(expectedSnapshot, expectedInstanceId, shot.id, layer.id) &&
+    requiredTimesMs.every((timeMs) => timesMs.includes(timeMs));
 
   const activateKey = (timeMs: number, shiftKey = false): void => {
     setError(null);
     setProtectedCue(false);
     if (shiftKey) {
-      setSelectedTimes(
-        selectedTimes.includes(timeMs)
-          ? selectedTimes.filter((candidate) => candidate !== timeMs)
-          : [...selectedTimes, timeMs].sort((left, right) => left - right),
-      );
+      setSelectedTimes(toggleMotionKeyTime(selectedTimes, timeMs));
       return;
     }
     setSelectedTimes([timeMs]);

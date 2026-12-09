@@ -1,24 +1,15 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow } from 'electron';
 import {
-  ProjectChooseDirectoryRequestSchema,
-  ProjectChooseDirectoryResponseSchema,
-  ProjectCreateAtRequestSchema,
-  ProjectCreateRequestSchema,
-  ProjectOpenFolderRequestSchema,
-  ProjectOpenFolderResponseSchema,
-  ProjectOpenRequestSchema,
   ProjectOperationResponseSchema,
-  ProjectSaveRequestSchema,
-  ProjectSaveTemplateRequestSchema,
-  ProjectSwitchGuardRequestSchema,
-  ProjectSwitchGuardResponseSchema,
   type ProjectDocument,
   type ProjectOperationResponse,
   type ProjectSwitchGuardRequest,
   type ProjectSwitchGuardOutcome,
 } from '../../shared/project-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { projectInvoke } from '../../shared/ipc/invoke/project';
 import { ProjectService, ProjectServiceError } from '../services/ProjectService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 interface ProjectIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -33,20 +24,6 @@ interface ProjectIpcHandlerDependencies {
   onProjectAccessed?: (document: ProjectDocument) => void | Promise<void>;
   onProjectContextChanged?: () => void;
   onRecentProjectError?: (error: unknown) => void;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 function failure(
@@ -93,21 +70,23 @@ async function recordProjectAccess(
 export function registerProjectIpcHandlers(
   dependencies: ProjectIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
+    projectInvoke.chooseDirectory,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
+        projectInvoke.chooseDirectory.channel,
       );
-      ProjectChooseDirectoryRequestSchema.parse(rawRequest);
+      projectInvoke.chooseDirectory.request.parse(rawRequest);
       if (!dependencies.selectProjectDirectory) {
         throw new Error('Project directory selection is unavailable.');
       }
       const projectRoot =
         await dependencies.selectProjectDirectory(window);
-      return ProjectChooseDirectoryResponseSchema.parse(
+      return projectInvoke.chooseDirectory.response.parse(
         projectRoot
           ? { ok: true, status: 'selected', projectRoot }
           : { ok: true, status: 'cancelled' },
@@ -115,17 +94,17 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_OPEN_FOLDER,
+  ipc.handle(
+    projectInvoke.openFolder,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_OPEN_FOLDER,
+        projectInvoke.openFolder.channel,
       );
-      const request = ProjectOpenFolderRequestSchema.parse(rawRequest);
+      const request = projectInvoke.openFolder.request.parse(rawRequest);
       if (!dependencies.openProjectFolder) {
-        return ProjectOpenFolderResponseSchema.parse({
+        return projectInvoke.openFolder.response.parse({
           ok: false,
           error: '打开项目文件夹功能不可用。',
         });
@@ -134,11 +113,11 @@ export function registerProjectIpcHandlers(
         const error = await dependencies.openProjectFolder(
           request.projectRoot,
         );
-        return ProjectOpenFolderResponseSchema.parse(
+        return projectInvoke.openFolder.response.parse(
           error ? { ok: false, error } : { ok: true },
         );
       } catch (error) {
-        return ProjectOpenFolderResponseSchema.parse({
+        return projectInvoke.openFolder.response.parse({
           ok: false,
           error:
             error instanceof Error
@@ -149,33 +128,33 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
+  ipc.handle(
+    projectInvoke.confirmSwitch,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
+        projectInvoke.confirmSwitch.channel,
       );
-      const request = ProjectSwitchGuardRequestSchema.parse(rawRequest);
+      const request = projectInvoke.confirmSwitch.request.parse(rawRequest);
       if (!dependencies.confirmProjectSwitch) {
         throw new Error('Project switch confirmation is unavailable.');
       }
-      return ProjectSwitchGuardResponseSchema.parse({
+      return projectInvoke.confirmSwitch.response.parse({
         outcome: await dependencies.confirmProjectSwitch(request),
       });
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_CREATE,
+  ipc.handle(
+    projectInvoke.create,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_CREATE,
+        projectInvoke.create.channel,
       );
-      const request = ProjectCreateRequestSchema.parse(rawRequest);
+      const request = projectInvoke.create.request.parse(rawRequest);
       try {
         const value = await dependencies.projectService.create(
           request.projectRoot,
@@ -183,22 +162,22 @@ export function registerProjectIpcHandlers(
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
-        return ProjectOperationResponseSchema.parse({ ok: true, value });
+        return projectInvoke.create.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'CREATE_FAILED');
       }
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_CREATE_AT,
+  ipc.handle(
+    projectInvoke.createAt,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_CREATE_AT,
+        projectInvoke.createAt.channel,
       );
-      const request = ProjectCreateAtRequestSchema.parse(rawRequest);
+      const request = projectInvoke.createAt.request.parse(rawRequest);
       try {
         const value = await dependencies.projectService.createAt(
           request.parentDirectory,
@@ -208,58 +187,58 @@ export function registerProjectIpcHandlers(
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
-        return ProjectOperationResponseSchema.parse({ ok: true, value });
+        return projectInvoke.createAt.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.parentDirectory, 'CREATE_FAILED');
       }
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
+  ipc.handle(
+    projectInvoke.saveTemplate,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.PROJECT_SAVE_TEMPLATE);
-      const request = ProjectSaveTemplateRequestSchema.parse(rawRequest);
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), projectInvoke.saveTemplate.channel);
+      const request = projectInvoke.saveTemplate.request.parse(rawRequest);
       try {
         const value = await dependencies.projectService.saveAsTemplate(request);
-        return ProjectOperationResponseSchema.parse({ ok: true, value });
+        return projectInvoke.saveTemplate.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.parentDirectory, 'CREATE_FAILED');
       }
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_OPEN,
+  ipc.handle(
+    projectInvoke.open,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_OPEN,
+        projectInvoke.open.channel,
       );
-      const request = ProjectOpenRequestSchema.parse(rawRequest);
+      const request = projectInvoke.open.request.parse(rawRequest);
       try {
         const value = await dependencies.projectService.open(
           request.projectRoot,
         );
         dependencies.onProjectContextChanged?.();
         await recordProjectAccess(dependencies, value);
-        return ProjectOperationResponseSchema.parse({ ok: true, value });
+        return projectInvoke.open.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'OPEN_FAILED');
       }
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.PROJECT_SAVE,
+  ipc.handle(
+    projectInvoke.save,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_SAVE,
+        projectInvoke.save.channel,
       );
-      const request = ProjectSaveRequestSchema.parse(rawRequest);
+      const request = projectInvoke.save.request.parse(rawRequest);
       try {
         const value = await dependencies.projectService.save(
           request.projectRoot,
@@ -267,7 +246,7 @@ export function registerProjectIpcHandlers(
           request.revision,
         );
         await recordProjectAccess(dependencies, value);
-        return ProjectOperationResponseSchema.parse({ ok: true, value });
+        return projectInvoke.save.response.parse({ ok: true, value });
       } catch (error) {
         return failure(error, request.projectRoot, 'SAVE_FAILED');
       }
@@ -275,13 +254,6 @@ export function registerProjectIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_OPEN_FOLDER);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CONFIRM_SWITCH);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CREATE);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CREATE_AT);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_SAVE_TEMPLATE);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_OPEN);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_SAVE);
+    ipc.dispose();
   };
 }

@@ -1,3 +1,4 @@
+import type { CharacterNodeId } from '../models/animationCore';
 import {
   ProjectSchema,
   type Project,
@@ -103,7 +104,7 @@ function maximumContentEndMs(
     ...content.audioClips.map((clip) => clip.endMs),
     ...content.dialogues.map((dialogue) => dialogue.endMs),
     ...content.timelineEvents.map((event) => event.endMs),
-    ...content.layers.flatMap((layer) => layer.layerMotionTracks?.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
+    ...content.layers.flatMap((layer) => layer.shotMotion?.tracks.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
     ...content.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
     ...content.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
     // #1471 R4: an authored pin-warp pose is content too. Shortening past the
@@ -393,87 +394,49 @@ function remapAttachmentTargetDefinition(
   };
 }
 
-/**
- * Rewrites definition-level references inside an Animation Core clip:
- * v1 part bases/tracks and frozen visual sources, v2 layer bases' definition
- * id, and v3 `part:` node identities. Keys, interpolation, matrices, and pivots
- * are preserved.
- */
-function remapClipDefinition(
-  clip: NonNullable<ShotLayer['animationClip']>,
+/** Remap definition references while preserving the Layer-owned Shot key data. */
+function remapMotionDefinitions(
+  motion: NonNullable<ShotLayer['shotMotion']>,
   ownerCharacterSourceId: string | undefined,
   remap: Partial<ShotTemplateDefinitionRemap>,
-): NonNullable<ShotLayer['animationClip']> {
+): NonNullable<ShotLayer['shotMotion']> {
   const remapPart = (partId: string): string =>
-    ownerCharacterSourceId !== undefined && remap.partId
-      ? remap.partId(ownerCharacterSourceId, partId)
-      : partId;
-  switch (clip.version) {
-    case 1: {
-      if (ownerCharacterSourceId === undefined) return clip;
-      return {
-        ...clip,
-        targetBases: clip.targetBases.map((basis) => ({
-          ...basis,
-          target: { ...basis.target, partId: remapPart(basis.target.partId) },
-          visualSource:
-            basis.visualSource.kind === 'image'
-              ? remap.assetId
-                ? {
-                    ...basis.visualSource,
-                    assetId: remap.assetId(basis.visualSource.assetId),
-                  }
-                : basis.visualSource
-              : remap.animationId
-                ? {
-                    ...basis.visualSource,
-                    animationId: remap.animationId(
-                      basis.visualSource.animationId,
-                    ),
-                  }
-                : basis.visualSource,
-        })),
-        tracks: clip.tracks.map((track) => ({
-          ...track,
-          target: track.target.kind === 'character-part'
-            ? { ...track.target, partId: remapPart(track.target.partId) }
-            : track.target,
-        })),
-      };
-    }
-    case 2:
-      return remap.animationId
-        ? {
-            ...clip,
-            targetBases: clip.targetBases.map((basis) => ({
-              ...basis,
-              animationId: remap.animationId!(basis.animationId),
-            })),
-          }
-        : clip;
-    case 3: {
-      if (ownerCharacterSourceId === undefined || !remap.partId) return clip;
-      const remapNodeId = (nodeId: string): string =>
-        nodeId.startsWith('part:')
-          ? `part:${remapPart(nodeId.slice('part:'.length))}`
-          : nodeId;
-      const targetBases = clip.targetBases.map((basis) => ({
-        ...basis,
-        target: {
-          ...basis.target,
-          nodeId: remapNodeId(basis.target.nodeId) as typeof basis.target.nodeId,
-        },
-      })) as unknown as typeof clip.targetBases;
-      const tracks = clip.tracks.map((track) => ({
-        ...track,
-        target: {
-          ...track.target,
-          nodeId: remapNodeId(track.target.nodeId) as typeof track.target.nodeId,
-        },
-      })) as unknown as typeof clip.tracks;
-      return { ...clip, targetBases, tracks };
-    }
-  }
+    ownerCharacterSourceId !== undefined && remap.partId ? remap.partId(ownerCharacterSourceId, partId) : partId;
+  const remapNode = (nodeId: CharacterNodeId): CharacterNodeId =>
+    nodeId.startsWith('part:') ? ('part:' + remapPart(nodeId.slice(5))) as CharacterNodeId : nodeId;
+  const { graphicBasis, adaptiveBasis, nodeBases } = motion;
+  return {
+    ...motion,
+    ...(graphicBasis && remap.animationId ? {
+      graphicBasis: { ...graphicBasis, animationId: remap.animationId(graphicBasis.animationId) },
+    } : {}),
+    ...(adaptiveBasis ? {
+      adaptiveBasis: {
+        ...adaptiveBasis,
+        parts: adaptiveBasis.parts.map((basis) => {
+          const visual = basis.visualSource;
+          return {
+            ...basis,
+            target: { ...basis.target, partId: remapPart(basis.target.partId) },
+            visualSource: visual.kind === 'image'
+              ? { ...visual, assetId: remap.assetId?.(visual.assetId) ?? visual.assetId }
+              : { ...visual, animationId: remap.animationId?.(visual.animationId) ?? visual.animationId },
+          };
+        }),
+      },
+    } : {}),
+    ...(nodeBases ? {
+      nodeBases: nodeBases.map((basis) => ({
+        ...basis, target: { ...basis.target, nodeId: remapNode(basis.target.nodeId) },
+      })),
+    } : {}),
+    tracks: motion.tracks.map((track) => {
+      const { target } = track;
+      if (target.kind === 'character-part') return { ...track, target: { ...target, partId: remapPart(target.partId) } };
+      if (target.kind === 'character-node') return { ...track, target: { ...target, nodeId: remapNode(target.nodeId) } };
+      return track;
+    }),
+  };
 }
 
 function remapShotLayerSourceDefinition(
@@ -588,15 +551,15 @@ export function buildShotFromTemplateSnapshot(
             }
           : {}),
       }));
-      const animationClip = layer.animationClip
-        ? remapClipDefinition(layer.animationClip, characterSourceId, remap)
+      const shotMotion = layer.shotMotion
+        ? remapMotionDefinitions(layer.shotMotion, characterSourceId, remap)
         : undefined;
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
         ...(parentAttachment ? { parentAttachment } : {}),
         ...(parentKeys ? { parentKeys } : {}),
-        ...(animationClip ? { animationClip } : {}),
+        ...(shotMotion ? { shotMotion } : {}),
       };
     }),
     backgroundLayerId: snapshot.backgroundLayerId,

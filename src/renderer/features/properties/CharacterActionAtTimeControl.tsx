@@ -17,12 +17,14 @@ import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
-import { Button } from '../../ui/Button';
+import { ArrowLeft, Clapperboard, Pencil, Trash2 } from 'lucide-react';
+import { Button, DecorativeIcon, IconButton } from '../../ui';
 
 interface CharacterActionAtTimeControlProps {
   project: Project;
   shot: Shot;
   layer: Layer;
+  docked?: boolean;
 }
 
 function defaultActionEnd(startMs: number, shotDuration: number, animation?: ProjectAnimationDefinition, layeredDuration?: number): number {
@@ -39,6 +41,7 @@ export function CharacterActionAtTimeControl({
   project,
   shot,
   layer,
+  docked = false,
 }: CharacterActionAtTimeControlProps): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
@@ -103,6 +106,15 @@ export function CharacterActionAtTimeControl({
   const events = shot.timelineEvents
     .filter((event): event is CharacterActionEvent => event.type === 'character-action' && event.layerId === layer.id)
     .sort((left, right) => left.startMs - right.startMs || left.id.localeCompare(right.id));
+  const inspectedEvent = docked ? selectedEvent : undefined;
+  const actionDisplayName = (action: CharacterAction | undefined): string => {
+    const displayAction = action && 'kind' in action && action.instanceScope &&
+      action.instanceScope.layerId !== layer.id
+      ? allActions.find(candidate => candidate.id === action.originActionId)
+      : action;
+    return displayAction?.name ?? '未知动作';
+  };
+  const visibleEvents = inspectedEvent ? [inspectedEvent] : events;
   const selectedAction = actions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ?? actions[0]!;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
   const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
@@ -233,11 +245,28 @@ export function CharacterActionAtTimeControl({
 
   return (
     <details ref={section} className="right-inspector-section" data-testid="character-action-at-time">
-      <summary>动作</summary>
+      <summary>{inspectedEvent ? '动作片段' : '动作'}</summary>
       <div className="expression-at-time character-action-at-time">
-        <div className="expression-at-time-heading">
+        {inspectedEvent ? (
+          <div className="character-part-identity" data-testid="character-action-inspector-context">
+            <DecorativeIcon icon={Clapperboard} size={20} />
+            <div className="character-part-identity-copy">
+              <strong title={actionDisplayName(allActions.find(action => action.id === inspectedEvent.actionId))}>
+                {actionDisplayName(allActions.find(action => action.id === inspectedEvent.actionId))}
+              </strong>
+              <span>{formatTimecode(inspectedEvent.startMs)} – {formatTimecode(inspectedEvent.endMs)}</span>
+            </div>
+            <IconButton aria-label="返回角色动作列表" variant="secondary"
+              icon={<DecorativeIcon icon={ArrowLeft} size={14} />}
+              onClick={() => {
+                selectionStore.selectCharacterAction(null);
+                resetRange();
+                section.current?.querySelector('summary')?.focus();
+              }} />
+          </div>
+        ) : <div className="expression-at-time-heading">
           <time>{formatTimecode(currentTimeMs)}</time>
-        </div>
+        </div>}
         <div className="character-action-range-fields">
           <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
             onChange={(event) => {
@@ -260,17 +289,11 @@ export function CharacterActionAtTimeControl({
             ? <Button variant="secondary" onClick={resetRange}>取消</Button>
             : <Button variant="secondary" disabled={layer.locked} onClick={() => setAdjusting(true)}>调整时间</Button>}
         </div>
-      {events.length > 0 ? <div className="expression-at-time-events">
+      {visibleEvents.length > 0 ? <div className="expression-at-time-events">
         <ul aria-label="角色动作段">
-          {events.map((event) => {
+          {visibleEvents.map((event) => {
             const eventAction = allActions.find((action) => action.id === event.actionId);
-            // A reference to another layer's private copy degrades to the
-            // shared origin action for display and playback alike.
-            const displayAction = eventAction && 'kind' in eventAction && eventAction.instanceScope &&
-                eventAction.instanceScope.layerId !== layer.id
-              ? allActions.find((action) => action.id === eventAction.originActionId)
-              : eventAction;
-            const name = displayAction?.name ?? '未知动作';
+            const name = actionDisplayName(eventAction);
             const baked = eventAction !== undefined && !('kind' in eventAction);
             const instanceCopy = eventAction !== undefined && 'kind' in eventAction &&
               'instanceScope' in eventAction && Boolean(eventAction.instanceScope);
@@ -283,7 +306,7 @@ export function CharacterActionAtTimeControl({
                   <time>{formatTimecode(event.startMs)}–{formatTimecode(event.endMs)}</time><span>{name}</span>
                 </button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                  aria-label={`编辑动作段 ${name}`} onClick={() => {
+                  aria-label={`编辑动作段 ${name}`} title="编辑动作段" onClick={() => {
                     if (editing?.id === event.id) {
                       startInput.current?.focus();
                       return;
@@ -291,9 +314,11 @@ export function CharacterActionAtTimeControl({
                     focusStartInput.current = true;
                     setEditing({ id: event.id, actionId: event.actionId });
                     setManualRange({ startMs: event.startMs, endMs: event.endMs }); setError('');
-                  }}>编辑</button>
+                  }}>{docked ? <DecorativeIcon icon={Pencil} size={14} /> : '编辑'}</button>
                 <button className="expression-at-time-delete" type="button" disabled={layer.locked}
-                  aria-label={`删除动作段 ${name}`} onClick={() => remove(event.id)}>删除</button>
+                  aria-label={`删除动作段 ${name}`} title="删除动作段" onClick={() => remove(event.id)}>
+                  {docked ? <DecorativeIcon icon={Trash2} size={14} /> : '删除'}
+                </button>
               </div>
               <div className="character-action-instance-row">
                 {baked

@@ -20,7 +20,11 @@ import {
   editorProjectStore,
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
-import type { EditableFlaGraphicInstancePreview } from './fla-graphic-instance-import';
+import {
+  commitFlaGraphicInstanceWithLease,
+  FlaGraphicImportError,
+  type EditableFlaGraphicInstancePreview,
+} from './fla-graphic-instance-import';
 
 export interface CreateAdaptiveCharacterFromGraphicInput {
   readonly preview: EditableFlaGraphicInstancePreview;
@@ -254,84 +258,20 @@ export async function createAdaptiveCharacterFromFlaGraphic(
 
   if (!animationId) {
     const { preview, unitId } = options;
-    if (
-      !preview.sessionId ||
-      !preview.generation ||
-      !preview.planId ||
-      !preview.poseIdentity
-    ) {
-      return {
-        ok: false,
-        kind: 'definition-commit-failed',
-        code: 'STALE_PLAN',
-        message: 'FLA 对象预览已失效，请重新准备。',
-      };
-    }
-
-    const lease = store.acquireProjectOperationLease({
-      projectRoot: snapshot.projectRoot,
-      projectId: snapshot.project.id,
-      revision: snapshot.revision,
-      openInstanceId,
-    });
     try {
-      await options.ensureMainSnapshot?.(snapshot);
-      if (store.getSnapshot() !== snapshot) {
-        return {
-          ok: false,
-          kind: 'definition-commit-failed',
-          code: 'STALE_PROJECT_REVISION',
-          message: '项目状态已更新，请重试。',
-        };
-      }
-      const response = await options.api.commitGraphicInstance({
-        format: 'fla-graphic-instance-commit',
-        version: 1,
-        requestId: crypto.randomUUID(),
-        projectRoot: snapshot.projectRoot,
-        projectId: snapshot.project.id,
-        baseRevision: snapshot.revision,
+      const response = await commitFlaGraphicInstanceWithLease({
+        store,
+        snapshot,
         openInstanceId,
+        preview,
+        unitId,
         startTimeMs: 0,
-        plan: {
-          sessionId: preview.sessionId,
-          planId: preview.planId,
-          generation: preview.generation,
-          poseIdentity: preview.poseIdentity,
-          unitId,
-        },
+        commandLabel: '导入 FLA 元件',
+        staleSnapshotMessage: '项目状态已更新，请重试。',
+        mismatchedSessionMessage: 'Main Process 返回的元件结果与当前打开的项目不一致。',
+        beforeCommit: options.ensureMainSnapshot,
+        commitGraphicInstance: (request) => options.api.commitGraphicInstance(request),
       });
-      if (!response.ok) {
-        return {
-          ok: false,
-          kind: 'definition-commit-failed',
-          code: response.error.code,
-          message: response.error.message,
-        };
-      }
-      if (
-        response.projectRoot !== lease.projectRoot ||
-        response.projectId !== lease.projectId ||
-        response.openInstanceId !== lease.openInstanceId ||
-        response.baseRevision !== lease.revision
-      ) {
-        return {
-          ok: false,
-          kind: 'definition-commit-failed',
-          code: 'STALE_PROJECT_REVISION',
-          message: 'Main Process 返回的元件结果与当前打开的项目不一致。',
-        };
-      }
-      if (response.projectChanged) {
-        store.acceptSavedProjectCommand(
-          lease,
-          response.project,
-          response.savedRevision,
-          '导入 FLA 元件',
-        );
-      } else {
-        store.markSaved(response.project, response.savedRevision);
-      }
       animationId = response.animationId;
       authorPoseReferences = response.authorPoseReferences;
       if (authorPoseReferences?.length) {
@@ -340,9 +280,9 @@ export async function createAdaptiveCharacterFromFlaGraphic(
             candidate.id === response.animationId && isFlaGraphicDefinition(candidate),
         );
         const cacheKey = makeAuthorPoseCacheKey(
-          lease.projectRoot,
-          lease.projectId,
-          lease.openInstanceId,
+          response.projectRoot,
+          response.projectId,
+          response.openInstanceId,
           response.animationId,
         );
         if (storeAuthorPoseCache.size >= MAX_CACHED_AUTHOR_POSE_REFERENCES) {
@@ -352,7 +292,7 @@ export async function createAdaptiveCharacterFromFlaGraphic(
           }
         }
         storeAuthorPoseCache.set(cacheKey, {
-          openInstanceId: lease.openInstanceId,
+          openInstanceId: response.openInstanceId,
           sourceSha256: committedDefinition?.source.sha256 ?? options.preview.poseIdentity,
           sessionId: options.preview.sessionId,
           poseIdentity: options.preview.poseIdentity,
@@ -361,13 +301,19 @@ export async function createAdaptiveCharacterFromFlaGraphic(
         });
       }
     } catch (error) {
+      if (error instanceof FlaGraphicImportError) {
+        return {
+          ok: false,
+          kind: 'definition-commit-failed',
+          code: error.code,
+          message: error.message,
+        };
+      }
       return {
         ok: false,
         kind: 'definition-commit-failed',
         message: error instanceof Error ? error.message : '无法保存 FLA 元件，请重试。',
       };
-    } finally {
-      store.releaseProjectOperationLease(lease);
     }
   }
 

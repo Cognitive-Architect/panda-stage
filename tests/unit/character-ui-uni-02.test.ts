@@ -384,20 +384,20 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     expect(updatedChar.parts.map((p) => p.drawOrder)).toEqual([0, 1, 2, 3]);
 
     const updatedLayer = afterApply.shots[0]!.layers.find((l) => l.id === layer.id)!;
-    expect(updatedLayer.animationClip?.version).toBe(1);
-    if (updatedLayer.animationClip?.version === 1) {
+    expect(updatedLayer.shotMotion?.adaptiveBasis).toBeDefined();
+    if (updatedLayer.shotMotion?.adaptiveBasis) {
       expect(
-        updatedLayer.animationClip.targetBases.some((b) => b.target.partId === PART_IDS[1]),
+        updatedLayer.shotMotion.adaptiveBasis!.parts.some((b) => b.target.partId === PART_IDS[1]),
       ).toBe(false);
       expect(
-        updatedLayer.animationClip.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === PART_IDS[1]),
+        updatedLayer.shotMotion.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === PART_IDS[1]),
       ).toBe(false);
       // Kept part's targetBasis and keyframes remain intact!
       expect(
-        updatedLayer.animationClip.targetBases.some((b) => b.target.partId === PART_IDS[0]),
+        updatedLayer.shotMotion.adaptiveBasis!.parts.some((b) => b.target.partId === PART_IDS[0]),
       ).toBe(true);
       expect(
-        updatedLayer.animationClip.tracks.some(
+        updatedLayer.shotMotion.tracks.some(
           (t) => t.target.kind === 'character-part' && t.target.partId === PART_IDS[0] && t.keys.length > 0,
         ),
       ).toBe(true);
@@ -412,12 +412,12 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     expect(restoredChar.parts.map((p) => p.partId)).toEqual([...PART_IDS]);
     expect(restoredChar.parts.map((p) => p.drawOrder)).toEqual([0, 1, 2, 3, 4]);
     const restoredLayer = afterUndo.shots[0]!.layers.find((l) => l.id === layer.id)!;
-    if (restoredLayer.animationClip?.version === 1) {
+    if (restoredLayer.shotMotion?.adaptiveBasis) {
       expect(
-        restoredLayer.animationClip.targetBases.some((b) => b.target.partId === PART_IDS[1]),
+        restoredLayer.shotMotion.adaptiveBasis!.parts.some((b) => b.target.partId === PART_IDS[1]),
       ).toBe(true);
       expect(
-        restoredLayer.animationClip.tracks.some(
+        restoredLayer.shotMotion.tracks.some(
           (t) => t.target.kind === 'character-part' && t.target.partId === PART_IDS[1] && t.keys.length > 0,
         ),
       ).toBe(true);
@@ -531,15 +531,15 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     const beforeRemovalLayer = editorProjectStore
       .getSnapshot()!
       .project.shots[0]!.layers.find((entry) => entry.id === layer.id)!;
-    expect(beforeRemovalLayer.animationClip?.version).toBe(1);
+    expect(beforeRemovalLayer.shotMotion?.adaptiveBasis).toBeDefined();
     const beforeClip =
-      beforeRemovalLayer.animationClip?.version === 1
-        ? beforeRemovalLayer.animationClip
+      beforeRemovalLayer.shotMotion?.adaptiveBasis
+        ? beforeRemovalLayer.shotMotion
         : null;
     expect(beforeClip).not.toBeNull();
-    const beforeBasisA = beforeClip!.targetBases.find((b) => b.target.partId === partA)!;
-    const beforeBasisB = beforeClip!.targetBases.find((b) => b.target.partId === partB)!;
-    expect(beforeClip!.targetBases.map((b) => [b.target.partId, b.drawOrder])).toEqual([
+    const beforeBasisA = beforeClip!.adaptiveBasis!.parts.find((b) => b.target.partId === partA)!;
+    const beforeBasisB = beforeClip!.adaptiveBasis!.parts.find((b) => b.target.partId === partB)!;
+    expect(beforeClip!.adaptiveBasis!.parts.map((b) => [b.target.partId, b.drawOrder])).toEqual([
       [partA, 0],
       [partC, 1],
       [partB, 2],
@@ -573,34 +573,34 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     const updatedLayer = editorProjectStore
       .getSnapshot()!
       .project.shots[0]!.layers.find((entry) => entry.id === layer.id)!;
-    expect(updatedLayer.animationClip?.version).toBe(1);
-    if (updatedLayer.animationClip?.version === 1) {
+    expect(updatedLayer.shotMotion?.adaptiveBasis).toBeDefined();
+    if (updatedLayer.shotMotion?.adaptiveBasis) {
       expect(
-        updatedLayer.animationClip.targetBases.map((b) => [b.target.partId, b.drawOrder]),
+        updatedLayer.shotMotion.adaptiveBasis!.parts.map((b) => [b.target.partId, b.drawOrder]),
       ).toEqual([
         [partA, 0],
         [partB, 1],
       ]);
-      expect(updatedLayer.animationClip.fixedCharacterCenter).toEqual(
-        beforeClip!.fixedCharacterCenter,
+      expect(updatedLayer.shotMotion.adaptiveBasis!.fixedCharacterCenter).toEqual(
+        beforeClip!.adaptiveBasis!.fixedCharacterCenter,
       );
       expect(
-        updatedLayer.animationClip.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === partC),
+        updatedLayer.shotMotion.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === partC),
       ).toBe(false);
       expect(
-        updatedLayer.animationClip.tracks.some(
+        updatedLayer.shotMotion.tracks.some(
           (t) => t.target.kind === 'character-part' && t.target.partId === partA && t.keys.length > 0,
         ),
       ).toBe(true);
       expect(
-        updatedLayer.animationClip.tracks.some(
+        updatedLayer.shotMotion.tracks.some(
           (t) => t.target.kind === 'character-part' && t.target.partId === partB && t.keys.length > 0,
         ),
       ).toBe(true);
-      const afterBasisA = updatedLayer.animationClip.targetBases.find(
+      const afterBasisA = updatedLayer.shotMotion.adaptiveBasis!.parts.find(
         (b) => b.target.partId === partA,
       )!;
-      const afterBasisB = updatedLayer.animationClip.targetBases.find(
+      const afterBasisB = updatedLayer.shotMotion.adaptiveBasis!.parts.find(
         (b) => b.target.partId === partB,
       )!;
       expect(afterBasisA.visualSource).toEqual(beforeBasisA.visualSource);
@@ -616,16 +616,16 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     const afterUndoLayer = editorProjectStore
       .getSnapshot()!
       .project.shots[0]!.layers.find((entry) => entry.id === layer.id)!;
-    if (afterUndoLayer.animationClip?.version === 1) {
+    if (afterUndoLayer.shotMotion?.adaptiveBasis) {
       expect(
-        afterUndoLayer.animationClip.targetBases.map((b) => [b.target.partId, b.drawOrder]),
+        afterUndoLayer.shotMotion.adaptiveBasis!.parts.map((b) => [b.target.partId, b.drawOrder]),
       ).toEqual([
         [partA, 0],
         [partC, 1],
         [partB, 2],
       ]);
       expect(
-        afterUndoLayer.animationClip.tracks.some(
+        afterUndoLayer.shotMotion.tracks.some(
           (t) => t.target.kind === 'character-part' && t.target.partId === partC && t.keys.length > 0,
         ),
       ).toBe(true);
@@ -636,15 +636,15 @@ describe('Issue #1175 UI-02 – Adaptive Part row overflow menu and safe removal
     const afterRedoLayer = editorProjectStore
       .getSnapshot()!
       .project.shots[0]!.layers.find((entry) => entry.id === layer.id)!;
-    if (afterRedoLayer.animationClip?.version === 1) {
+    if (afterRedoLayer.shotMotion?.adaptiveBasis) {
       expect(
-        afterRedoLayer.animationClip.targetBases.map((b) => [b.target.partId, b.drawOrder]),
+        afterRedoLayer.shotMotion.adaptiveBasis!.parts.map((b) => [b.target.partId, b.drawOrder]),
       ).toEqual([
         [partA, 0],
         [partB, 1],
       ]);
       expect(
-        afterRedoLayer.animationClip.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === partC),
+        afterRedoLayer.shotMotion.tracks.some((t) => t.target.kind === 'character-part' && t.target.partId === partC),
       ).toBe(false);
     }
   });

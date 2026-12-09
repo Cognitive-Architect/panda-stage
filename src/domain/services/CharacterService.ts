@@ -1,7 +1,7 @@
 import {
   AdaptivePartsCharacterSchema,
   AdaptivePartsFaceBindingSchema,
-  CharacterPoseAnimationClipV0Schema,
+  ShotMotionSchema,
   BodyPlacementSchema,
   CharacterActionPlacementSchema,
   BakedCharacterActionSchema,
@@ -256,9 +256,9 @@ export function scanAdaptivePartReferences(
       }
       shotMatched = true;
       layerCount += 1;
-      if (layer.animationClip?.version === 1) {
+      if (layer.shotMotion?.adaptiveBasis) {
         let layerKeys = 0;
-        for (const track of layer.animationClip.tracks) {
+        for (const track of layer.shotMotion.tracks) {
           if (track.target.kind === 'character-part' && track.target.partId === partId) {
             layerKeys += track.keys.length;
           }
@@ -303,8 +303,8 @@ export function scanAdaptivePartReferences(
         layer.source.characterId === characterId
       ) {
         layerMatched = true;
-        if (layer.animationClip?.version === 1) {
-          for (const track of layer.animationClip.tracks) {
+        if (layer.shotMotion?.adaptiveBasis) {
+          for (const track of layer.shotMotion.tracks) {
             if (track.target.kind === 'character-part' && track.target.partId === partId) {
               layerKeys += track.keys.length;
             }
@@ -671,18 +671,18 @@ export class CharacterService {
         if (
           layer.source.kind !== 'character' ||
           layer.source.characterId !== character.id ||
-          layer.animationClip?.version !== 1
+          !layer.shotMotion?.adaptiveBasis
         ) {
           return layer;
         }
-        const clip = layer.animationClip;
+        const clip = layer.shotMotion;
         const hasRemovedTarget =
-          clip.targetBases.some((basis) => removedPartIds.has(basis.target.partId)) ||
+          clip.adaptiveBasis!.parts.some((basis) => removedPartIds.has(basis.target.partId)) ||
           clip.tracks.some((track) =>
             track.target.kind === 'character-part' && removedPartIds.has(track.target.partId));
         if (!hasRemovedTarget) return layer;
         layerChanged = true;
-        const remainingBases = clip.targetBases
+        const remainingBases = clip.adaptiveBasis!.parts
           .filter((basis) => !removedPartIds.has(basis.target.partId))
           .sort((left, right) => left.drawOrder - right.drawOrder)
           .map((basis, drawOrder) => ({
@@ -692,14 +692,14 @@ export class CharacterService {
         const remainingTracks = clip.tracks.filter(
           (track) => !(track.target.kind === 'character-part' && removedPartIds.has(track.target.partId)),
         );
-        const prunedClip = CharacterPoseAnimationClipV0Schema.parse({
+        const prunedClip = ShotMotionSchema.parse({
           ...clip,
-          targetBases: remainingBases,
+          adaptiveBasis: { ...clip.adaptiveBasis!, parts: remainingBases },
           tracks: remainingTracks,
         });
         return {
           ...layer,
-          animationClip: prunedClip,
+          shotMotion: prunedClip,
         };
       });
       if (!layerChanged) return shot;
@@ -796,18 +796,18 @@ export class CharacterService {
         if (
           layer.source.kind === 'character' &&
           layer.source.characterId === character.id &&
-          layer.animationClip?.version === 1
+          layer.shotMotion?.adaptiveBasis
         ) {
-          const clip = layer.animationClip;
+          const clip = layer.shotMotion;
           const hasRemovedTarget =
-            clip.targetBases.some((basis) =>
+            clip.adaptiveBasis!.parts.some((basis) =>
               removedPartIds.has(basis.target.partId),
             ) ||
             clip.tracks.some((track) =>
               track.target.kind === 'character-part' && removedPartIds.has(track.target.partId),
             );
           if (hasRemovedTarget) {
-            const remainingBases = clip.targetBases
+            const remainingBases = clip.adaptiveBasis!.parts
               .filter((basis) => !removedPartIds.has(basis.target.partId))
               .sort((left, right) => left.drawOrder - right.drawOrder)
               .map((basis, drawOrder) => ({ ...basis, drawOrder }));
@@ -816,9 +816,9 @@ export class CharacterService {
             );
             nextLayer = {
               ...nextLayer,
-              animationClip: CharacterPoseAnimationClipV0Schema.parse({
+              shotMotion: ShotMotionSchema.parse({
                 ...clip,
-                targetBases: remainingBases,
+                adaptiveBasis: { ...clip.adaptiveBasis!, parts: remainingBases },
                 tracks: remainingTracks,
               }),
             };

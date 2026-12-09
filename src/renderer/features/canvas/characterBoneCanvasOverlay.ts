@@ -2,7 +2,7 @@ import {
   cameraLayerTransform,
   characterBoneAllowsPoseTranslation,
   type AdaptivePartsCharacter,
-  type AnimationClipV0,
+  type AdaptiveShotMotion,
   type CameraView,
   type CharacterBone,
   type CharacterEndEffectorLockDiagnostic,
@@ -80,7 +80,7 @@ export type CharacterBoneCanvasLayerSpace = Pick<
 export interface CharacterBoneCanvasProjectionInput {
   readonly evaluated: CharacterBoneCanvasLayerSpace;
   /** The authored Clip v1 whose center-local space owns the Part transforms. */
-  readonly clip: Pick<AnimationClipV0, 'fixedCharacterCenter'> | undefined;
+  readonly clip: Pick<AdaptiveShotMotion['adaptiveBasis'], 'fixedCharacterCenter'> | undefined;
   readonly camera?: CameraView;
   readonly projectWidth: number;
   readonly projectHeight: number;
@@ -95,7 +95,7 @@ export interface CharacterBoneCanvasProjection {
 
 /** `T(-center)` for an authored Clip; identity keeps legacy Character space. */
 export function characterBoneCharacterToLayerLocalMatrix(
-  clip: Pick<AnimationClipV0, 'fixedCharacterCenter'> | undefined,
+  clip: Pick<AdaptiveShotMotion['adaptiveBasis'], 'fixedCharacterCenter'> | undefined,
 ): AffineMatrix2D {
   return clip
     ? translation(-clip.fixedCharacterCenter.x, -clip.fixedCharacterCenter.y)

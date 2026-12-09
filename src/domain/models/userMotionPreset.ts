@@ -38,9 +38,4 @@ export const UserMotionPresetSchema = z.object({
   });
 });
 
-export const UserMotionPresetV32Schema = UserMotionPresetSchema.safeExtend({
-  tracks: z.array(PresetTrackSchema.extend({ keys: z.array(PresetKeyV32Schema).min(2) }))
-    .min(1).max(AnimationPropertySchema.options.length),
-});
-
 export type UserMotionPreset = z.infer<typeof UserMotionPresetSchema>;

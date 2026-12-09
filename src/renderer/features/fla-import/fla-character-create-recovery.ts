@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { Project } from '../../../domain';
+import { characterUsesFlaCreatedAsset } from '../../../shared/fla-character-create-api';
 import type {
   FlaCharacterCreateErrorCode,
   FlaCharacterCreateOutcome,
@@ -402,7 +403,6 @@ export function verifyCommittedFlaCharacterArtifacts(
   if (!character && !voice && !hasAnyExpectedAsset) return 'absent';
   if (
     !character ||
-    character.mode !== 'adaptive-parts' ||
     character.defaultVoiceProfileId !== result.voiceProfileId
   ) {
     return 'partial';
@@ -418,11 +418,7 @@ export function verifyCommittedFlaCharacterArtifacts(
     ) {
       return 'partial';
     }
-    if (
-      !character.parts.some(
-        part => part.partId === entry.partId && part.assetId === entry.assetId,
-      )
-    ) {
+    if (!characterUsesFlaCreatedAsset(character, entry)) {
       return 'partial';
     }
   }

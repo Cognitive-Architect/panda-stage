@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { constants, promises as fs, type BigIntStats } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
 import JSZip from 'jszip';
-import { inflateRawSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { inflateRaw, inflateRawSync } from 'node:zlib';
+
+const inflateRawAsync = promisify(inflateRaw);
 import {
   FLA_IMPORT_LIMITS,
   type FlaImportErrorCode,
@@ -164,6 +167,68 @@ function readEntryData(bytes: Uint8Array, entry: FlaArchiveEntry, maximum: numbe
   );
 }
 
+/**
+ * Index the archive once, with every structural check the import preflight
+ * performs (path safety and collisions, compression method, encryption, local
+ * versus central agreement, per-entry and expanded budgets). XML entries are
+ * not inflated here: callers read only the entries they need through
+ * {@link readFlaArchiveEntryText}. This is the single archive reader used by
+ * both the import preflight and the Main-side source preparation.
+ */
+export function indexFlaArchive(bytes: Uint8Array): { readonly entries: readonly FlaArchiveEntry[] } {
+  return parseZip(bytes, false);
+}
+
+/** Read one archive entry as UTF-8 text through the validated entry index. */
+export function readFlaArchiveEntryText(
+  bytes: Uint8Array,
+  entry: FlaArchiveEntry,
+  maximum: number = FLA_IMPORT_LIMITS.maxXmlBytes,
+): string {
+  return new TextDecoder('utf-8', { fatal: false }).decode(readEntryData(bytes, entry, maximum));
+}
+
+/**
+ * Bounded async entry reader backed by libuv `inflateRaw` so Main-side
+ * archive extraction stays responsive and cancellable across entries (R001).
+ */
+export async function readFlaArchiveEntryTextAsync(
+  bytes: Uint8Array,
+  entry: FlaArchiveEntry,
+  maximum: number = FLA_IMPORT_LIMITS.maxXmlBytes,
+): Promise<string> {
+  if (!isWithin(bytes, entry.dataOffset, entry.compressedSize)) {
+    fail('MALFORMED_ARCHIVE', `ZIP entry data exceeds the source boundary: ${entry.name}`);
+  }
+  const compressed = bytes.slice(entry.dataOffset, entry.dataOffset + entry.compressedSize);
+  let data: Uint8Array;
+  if (entry.compressionMethod === 0) {
+    data = compressed;
+  } else if (entry.compressionMethod === 8) {
+    try {
+      const inflated = await inflateRawAsync(compressed, { maxOutputLength: maximum + 1 });
+      data = new Uint8Array(inflated.buffer, inflated.byteOffset, inflated.byteLength);
+    } catch (error) {
+      fail(
+        'MALFORMED_ARCHIVE',
+        `ZIP entry could not be safely inflated: ${entry.name} (${String(error)})`,
+      );
+    }
+  } else {
+    fail(
+      'MALFORMED_ARCHIVE',
+      `Unsupported or unsafe ZIP compression method for ${entry.name}`,
+    );
+  }
+  if (data.byteLength > maximum) {
+    fail(
+      'XML_LIMIT_EXCEEDED',
+      `ZIP entry exceeds the bounded XML size limit: ${entry.name}`,
+    );
+  }
+  return new TextDecoder('utf-8', { fatal: false }).decode(data);
+}
+
 export function readSelectedFlaArchiveEntry(bytes: Uint8Array, entry: FlaArchiveEntry, maximum: number): Uint8Array {
   if (entry.uncompressedSize > maximum || entry.compressedSize > maximum) {
     fail('MEDIA_LIMIT_EXCEEDED', 'The selected embedded media exceeds the import byte limit.');
@@ -316,7 +381,7 @@ function inspectXml(bytes: Uint8Array, entry: FlaArchiveEntry): boolean {
   return /<script(?:\s|>)/iu.test(text) || /actionscript|doabc/iu.test(text);
 }
 
-function parseZip(bytes: Uint8Array): {
+function parseZip(bytes: Uint8Array, inspectXmlEntries = true): {
   entries: FlaArchiveEntry[];
   containsActionScript: boolean;
 } {
@@ -436,7 +501,9 @@ function parseZip(bytes: Uint8Array): {
       isXml,
     };
     entries.push(entry);
-    containsActionScript = inspectXml(bytes, entry) || containsActionScript;
+    if (inspectXmlEntries) {
+      containsActionScript = inspectXml(bytes, entry) || containsActionScript;
+    }
     cursor += recordLength;
   }
 

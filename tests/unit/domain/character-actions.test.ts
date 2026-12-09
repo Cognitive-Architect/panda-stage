@@ -8,9 +8,7 @@ import {
   CharacterSchema,
   CharacterActionSchema,
   ProjectSchema,
-  ProjectV27Schema,
   migrateProject,
-  PROJECT_SCHEMA_VERSION,
   evaluateShotAtTime,
   resolveLayerVisualParts,
   upsertCharacterActionEvent,
@@ -130,14 +128,6 @@ describe('Character actions', () => {
       ...project,
       shots: [{ ...shot, timelineEvents: [event, { ...event, id: '72000000-0000-4000-8000-000000000002', startMs: 900, endMs: 1_100 }] }],
     }).success).toBe(true);
-  });
-
-  it('migrates frozen v27 projects to the current action schema', () => {
-    const legacy = { ...buildProjectWithAnimation(), schemaVersion: 27 };
-    expect(ProjectV27Schema.safeParse(legacy).success).toBe(true);
-    const migrated = migrateProject(legacy);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-    expect(migrated.characters[0]!.actions).toBeUndefined();
   });
 
   it('plays once on the existing character layer and restores at the exact end', () => {

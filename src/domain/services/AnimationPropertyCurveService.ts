@@ -111,7 +111,7 @@ export function editAnimationPropertyKey(
 ): Project {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.target.layerId);
-  const clip = layer?.animationClip;
+  const clip = layer?.shotMotion;
   if (!shot || !layer || !clip || layer.locked) throw new Error('所选对象动作已不可编辑。');
   const track = clip.tracks.find((candidate) => candidate.property === address.property &&
     sameAnimationTarget(candidate.target, address.target));
@@ -138,13 +138,13 @@ function commitTrackChanges(
   project: Project, shot: Project['shots'][number], layer: Project['shots'][number]['layers'][number],
   tracks: readonly AnimationTrack[], checkTimes: readonly number[],
 ): Project {
-  const clip = layer.animationClip;
+  const clip = layer.shotMotion;
   if (!clip) return project;
   const edited = ProjectSchema.parse({ ...project, shots: project.shots.map((entry) => entry === shot
     ? { ...shot, layers: shot.layers.map((candidate) => candidate === layer
-      ? { ...layer, animationClip: { ...clip, tracks } } : candidate) }
+      ? { ...layer, shotMotion: { ...clip, tracks } } : candidate) }
     : entry) });
-  if (clip.version === 2) {
+  if (clip.graphicBasis || tracks.some((track) => track.target.kind === 'layer' && !clip.tracks.includes(track))) {
     const nextShot = edited.shots.find(({ id }) => id === shot.id)!;
     const nextLayer = nextShot.layers.find(({ id }) => id === layer.id)!;
     assertLayerClipFinalScalesInBounds(nextShot, nextLayer, edited, checkTimes);
@@ -158,7 +158,7 @@ export function keySelectedAnimationTargets(
 ): { project: Project; inserted: number; skipped: number } {
   const shot = project.shots.find(({ id }) => id === shotId);
   const layer = shot?.layers.find(({ id }) => id === layerId);
-  const clip = layer?.animationClip;
+  const clip = layer?.shotMotion;
   if (!shot || !layer || !clip || layer.locked) throw new Error('所选对象动作已不可编辑。');
   if (!isValidFrameTime(timeMs) || timeMs > shot.durationMs) throw new Error('播放头必须停在镜头内的有效帧。');
   const skipped = targets.filter((target) => !clip.tracks.some((track) => sameAnimationTarget(target, track.target))).length;
@@ -205,7 +205,7 @@ export function editAnimationPropertyRange(
 ): Project {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.target.layerId);
-  const clip = layer?.animationClip;
+  const clip = layer?.shotMotion;
   if (!shot || !layer || !clip || layer.locked) throw new Error('所选对象动作已不可编辑。');
   const track = clip.tracks.find((candidate) => candidate.property === address.property &&
     sameAnimationTarget(candidate.target, address.target));
@@ -272,7 +272,7 @@ export function retimeAnimationPropertyRange(
 ): Project {
   const shot = project.shots.find(({ id }) => id === address.shotId);
   const layer = shot?.layers.find(({ id }) => id === address.target.layerId);
-  const clip = layer?.animationClip;
+  const clip = layer?.shotMotion;
   if (!shot || !layer || !clip || layer.locked) throw new Error('所选对象动作已不可编辑。');
   const track = clip.tracks.find((candidate) => candidate.property === address.property &&
     sameAnimationTarget(candidate.target, address.target));
@@ -333,7 +333,7 @@ export function bakeRichEasingToPropertySegments(
 
   const shot = project.shots.find(({ id }) => id === input.shotId);
   const layer = shot?.layers.find(({ id }) => id === input.target.layerId);
-  const clip = layer?.animationClip;
+  const clip = layer?.shotMotion;
   if (!shot || !layer || !clip || layer.locked) {
     throw new Error('所选对象动作已不可编辑。');
   }

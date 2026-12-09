@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterMotionService,
   CharacterService,
+  LayerMotionService,
   LayerService,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
@@ -20,6 +21,7 @@ import {
   resolveTalkingHeadMotionTransform,
   saveLayeredCharacterAction,
   saveCharacterBodyPose,
+  setLayerDepth,
   setManualMouthPose,
   suggestCharacterMotionMapping,
   upsertCharacterActionEvent,
@@ -283,11 +285,9 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       project = motion.apply(project, { shotId: IDS.shot, layerId: setup.layerId, partId: PART_BODY, timeMs, autoKey: true },
         { 'transform.offsetX': offsetX });
     }
-    expect(migrateProject({ ...project, schemaVersion: 34 })).toEqual(project);
     project = saveLayeredCharacterAction(project, IDS.shot, setup.layerId, {
       name: 'Wave', startMs: 250, endMs: 1000, partIds: [armId, PART_BODY, PART_FACE, mouthId], headAnchorPartId: PART_BODY,
     }, () => actionId);
-    expect(() => migrateProject({ ...project, schemaVersion: 34 })).toThrow();
     const second = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, setup.characterId, { x: 600, y: 540 });
     const instanceId = second.layer.id;
     project = new CharacterService().setTalkingHeadMotionIntensityPercent(second.project, setup.characterId, 0);
@@ -344,10 +344,24 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     const savedPoseId = 'd3000000-0000-4000-8000-000000000008';
     const captureAddress = { shotId: shot.id, layerId: instanceId, timeMs: 500 };
     const applyAddress = { ...captureAddress, timeMs: 1500 };
-    expect(migrateProject({ ...project, schemaVersion: 35 })).toEqual(project);
-    project = saveCharacterBodyPose(project, captureAddress, 'Wave pose',
-      [PART_BODY, armId, PART_HEAD, PART_FRONT_HAIR, PART_FACE, mouthId], () => savedPoseId);
-    expect(() => migrateProject({ ...project, schemaVersion: 35 })).toThrow();
+    const selectedParts = [PART_BODY, armId, PART_HEAD, PART_FRONT_HAIR, PART_FACE, mouthId];
+    const rootOnly = new LayerMotionService().applyTransform(
+      setLayerDepth(project, shot.id, instanceId, 25), { ...captureAddress, autoKey: true }, { x: 720 },
+    );
+    const rootMotion = rootOnly.shots[0]!.layers.find(({ id }) => id === instanceId)!.shotMotion!;
+    expect(rootMotion.adaptiveBasis).toBeUndefined();
+    expect(rootMotion.tracks.map(({ target }) => target.kind)).toEqual(['layer']);
+
+    project = saveCharacterBodyPose(project, captureAddress, 'Wave pose', selectedParts, () => savedPoseId);
+    const rootPoseProject = saveCharacterBodyPose(rootOnly, captureAddress, 'Wave pose', selectedParts, () => savedPoseId);
+    const savedCharacter = project.characters.find(({ id }) => id === setup.characterId) as AdaptivePartsCharacter;
+    const savedPose = savedCharacter.bodyPoses?.find(({ id }) => id === savedPoseId);
+    expect(savedPose?.parts.find(({ partId }) => partId === armId)).toMatchObject({
+      properties: { 'transform.rotationDeg': expect.closeTo(35, 4) },
+      referencePivot: { x: expect.any(Number), y: expect.any(Number) },
+    });
+    expect(rootPoseProject.characters).toEqual(project.characters);
+    expect(rootPoseProject.shots).toEqual(rootOnly.shots);
     project = setManualMouthPose(project, shot.id, instanceId, 'd3000000-0000-4000-8000-000000000009',
       { poseId, startMs: 1400, endMs: 1650 });
     project = migrateProject(JSON.parse(JSON.stringify(project)));
@@ -454,10 +468,7 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     });
     const planned = planMappedCharacterMotion(project, IDS.shot, oneId, 500, mapping);
     expect(planned.missingSourcePartIds).toEqual([PART_FRONT_HAIR]);
-    expect(migrateProject({ ...project, schemaVersion: 37 })).toEqual(project);
-    expect(() => migrateProject({ ...planned.project, schemaVersion: 37 })).toThrow();
     const opened = migrateProject(JSON.parse(JSON.stringify(planned.project)));
-    expect(migrateProject({ ...opened, schemaVersion: 39 })).toEqual(opened);
     const sameSource = opened.characters.find(({ id: characterId }) => characterId === source.id);
     expect(sameSource).toEqual(source);
     const mappedTarget = opened.characters.find(({ id: characterId }) => characterId === target.id)!;
@@ -488,14 +499,13 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       .toEqual(buildStageRenderModel(opened, mid.evaluated, urls).layers);
     expect(mid.evaluated.layers.find(({ id: layerId }) => layerId === two.layer.id)?.layeredCharacterAction).toBeUndefined();
     const clip = createCharacterPartAnimationClip(opened, IDS.shot, two.layer.id);
-    const basis = clip.targetBases.find(({ target: partTarget }) => partTarget.partId === bodyId)!;
+    const basis = clip.adaptiveBasis!.parts.find(({ target: partTarget }) => partTarget.partId === bodyId)!;
     const destinationClip = recalibrateCharacterPartAnimationPivot(clip, basis.target, { ...basis.pivot, x: basis.pivot.x + 6 });
     const withDestinationPivot = ProjectSchema.parse({ ...opened, shots: opened.shots.map(shot => ({ ...shot,
-      layers: shot.layers.map(layer => layer.id === two.layer.id ? { ...layer, animationClip: destinationClip } : layer),
+      layers: shot.layers.map(layer => layer.id === two.layer.id ? { ...layer, shotMotion: destinationClip } : layer),
     })) });
     const withPose = saveCharacterBodyPose(withDestinationPivot, { shotId: IDS.shot, layerId: oneId, timeMs: 750 },
       'Calibrated pose', [bodyId]);
-    expect(() => migrateProject({ ...withPose, schemaVersion: 39 })).toThrow();
     const poseCharacter = withPose.characters.find(({ id: characterId }) => characterId === target.id)!;
     if (poseCharacter.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts Character.');
     const posed = planCharacterBodyPose(migrateProject(JSON.parse(JSON.stringify(withPose))),
@@ -647,11 +657,11 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       withRest, setup.characterId, removeAdaptivePartFromDefinition(definition, PART_FACE),
     );
     const removedShot = withoutFace.shots[0]!;
-    const beforeClip = restShot.layers.find(({ id }) => id === setup.layerId)!.animationClip;
-    const afterClip = removedShot.layers.find(({ id }) => id === setup.layerId)!.animationClip;
-    expect(beforeClip?.version).toBe(1);
-    expect(afterClip?.version).toBe(1);
-    if (beforeClip?.version !== 1 || afterClip?.version !== 1) throw new Error('Expected Clip v1');
+    const beforeClip = restShot.layers.find(({ id }) => id === setup.layerId)!.shotMotion;
+    const afterClip = removedShot.layers.find(({ id }) => id === setup.layerId)!.shotMotion;
+    expect(beforeClip?.adaptiveBasis).toBeDefined();
+    expect(afterClip?.adaptiveBasis).toBeDefined();
+    if (!beforeClip?.adaptiveBasis || !afterClip?.adaptiveBasis) throw new Error('Expected Clip v1');
     expect(afterClip.tracks).toEqual(beforeClip.tracks.filter((track) =>
       !(track.target.kind === 'character-part' && track.target.partId === PART_FACE)));
     expect(removedShot.timelineEvents).toEqual(restShot.timelineEvents);

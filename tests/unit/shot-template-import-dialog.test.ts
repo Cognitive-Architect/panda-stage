@@ -38,7 +38,7 @@ function buildSnapshot(): EditorProjectSnapshot {
     dirty: false,
     project: {
       id: '14430000-0000-4000-8000-000000000003',
-      schemaVersion: 48,
+      schemaVersion: 52,
       name: '目标工程',
       assets: [],
       characters: [],

@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const { PROJECT_SCHEMA_VERSION } = require('../dist-electron/domain/constants.js');
 const { migrateProject } = require('../dist-electron/domain/migrations/index.js');
 const { AudioClipService } = require('../dist-electron/domain/services/AudioClipService.js');
 const { ProjectService } = require('../dist-electron/main/services/ProjectService.js');
@@ -24,10 +25,7 @@ async function run() {
   const root = path.join(temporaryRoot, 'audio.pandastage');
   await fs.mkdir(root);
   const current = migrateProject(example);
-  const legacy = { ...current, schemaVersion: 7, shots: current.shots.map((shot) => ({ ...shot,
-    audioClips: shot.audioClips.map(({ role, ...clip }) => { void role; return clip; }),
-  })) };
-  await fs.writeFile(path.join(root, 'project.json'), JSON.stringify(legacy));
+  await fs.writeFile(path.join(root, 'project.json'), JSON.stringify(current));
   window = new BrowserWindow({ show: false, webPreferences: {
     preload: path.resolve(__dirname, '../dist-electron/preload/index.js'),
     sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -35,15 +33,16 @@ async function run() {
   unregister = registerProjectIpcHandlers({ getMainWindow: () => window, projectService: new ProjectService() });
   await window.loadURL('data:text/html,<title>A01 IPC verifier</title>');
   const open = () => window.webContents.executeJavaScript(`window.pandaStage.project.open({projectRoot:${JSON.stringify(root)}})`);
-  const migrated = await open();
-  assert.equal(migrated.ok, true);
-  assert.equal(migrated.value.sourceVersion, 7);
-  assert.equal(migrated.value.project.schemaVersion, 8);
-  assert.deepEqual(migrated.value.project.shots[0].audioClips, legacy.shots[0].audioClips.map((clip) => ({ ...clip, role: 'dialogue' })));
+  const opened = await open();
+  assert.equal(opened.ok, true);
+  assert.equal(opened.value.sourceVersion, PROJECT_SCHEMA_VERSION);
+  assert.equal(opened.value.migrated, false);
+  assert.equal(opened.value.project.schemaVersion, PROJECT_SCHEMA_VERSION);
+  assert.deepEqual(opened.value.project.shots[0].audioClips, current.shots[0].audioClips);
   const service = new AudioClipService();
-  const shotId = migrated.value.project.shots[0].id;
-  const assetId = migrated.value.project.shots[0].audioClips[0].assetId;
-  let project = service.create(migrated.value.project, { shotId, assetId, role: 'bgm', startMs: 100 });
+  const shotId = opened.value.project.shots[0].id;
+  const assetId = opened.value.project.shots[0].audioClips[0].assetId;
+  let project = service.create(opened.value.project, { shotId, assetId, role: 'bgm', startMs: 100 });
   project = service.create(project, { shotId, assetId, role: 'sfx', startMs: 400 });
   const clipId = project.shots[0].audioClips.at(-1).id;
   project = service.trimStart(project, { shotId, clipId, startMs: 700 });
@@ -61,7 +60,7 @@ async function run() {
   const disk = JSON.parse(await fs.readFile(path.join(root, 'project.json'), 'utf8'));
   assert.deepEqual(disk, project);
   assert.ok(!JSON.stringify(disk).includes('selectedAudioClipId'));
-  console.log('PASS A01: sandboxed Preload/Main IPC, v7→v8, dialogue/bgm/sfx, gain=1.8, save/reopen, invalid-role rejection.');
+  console.log('PASS A01: sandboxed Preload/Main IPC, current schema, dialogue/bgm/sfx, gain=1.8, save/reopen, invalid-role rejection.');
 }
 
 run().then(async () => {

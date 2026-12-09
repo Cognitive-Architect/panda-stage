@@ -15,13 +15,6 @@ export const ShotCameraKeySchema = ManualCameraPoseSchema.extend({
   curveToNext: AnimationCurveSchema.optional(),
 });
 
-/** Frozen v43–v45 camera contract before hybrid mode and manual override intervals. */
-export const ShotCameraModeV45Schema = z.enum(['static', 'speaker-focus', 'manual']);
-export const ShotCameraV45Schema = z.object({
-  mode: ShotCameraModeV45Schema,
-  keys: z.array(ShotCameraKeySchema),
-}).strict();
-
 export const ShotCameraOverrideSchema = z.object({
   id: IdSchema,
   startMs: AnimationKeySchema.shape.timeMs,
@@ -57,8 +50,6 @@ export const ShotCameraSchema = z.object({
 }).strict();
 
 export type ManualCameraPose = z.infer<typeof ManualCameraPoseSchema>;
-export type ShotCameraModeV45 = z.infer<typeof ShotCameraModeV45Schema>;
-export type ShotCameraV45 = z.infer<typeof ShotCameraV45Schema>;
 export type ShotCameraMode = z.infer<typeof ShotCameraModeSchema>;
 export type ShotCameraKey = z.infer<typeof ShotCameraKeySchema>;
 export type ShotCameraOverride = z.infer<typeof ShotCameraOverrideSchema>;

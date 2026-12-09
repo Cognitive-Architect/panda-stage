@@ -633,9 +633,9 @@ describe('Day 22 layer stores', () => {
     expect(() => ProjectSchema.parse(afterDuplicate)).not.toThrow();
     const afterShot = afterDuplicate.shots[0]!;
     const dupLayer = afterShot.layers.find((l) => l.id === duplicated.id)!;
-    expect(dupLayer.animationClip?.version).toBe(2);
-    expect(dupLayer.animationClip?.targetBases[0]?.target.layerId).toBe(duplicated.id);
-    expect(dupLayer.animationClip?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
+    expect(dupLayer.shotMotion?.graphicBasis).toBeDefined();
+    expect(dupLayer.shotMotion?.graphicBasis?.target.layerId).toBe(duplicated.id);
+    expect(dupLayer.shotMotion?.tracks.every((t) => t.target.layerId === duplicated.id)).toBe(true);
     const dupEvents = afterShot.timelineEvents.filter((e) => e.layerId === duplicated.id);
     expect(dupEvents).toHaveLength(3);
     expect(new Set(dupEvents.map((e) => e.id)).size).toBe(3);

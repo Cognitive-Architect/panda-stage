@@ -42,6 +42,7 @@ export const FlaVideoImportErrorSchema = z
     projectRoot: z.string().trim().min(1).max(32_767),
     currentProject: ProjectSchema.optional(),
     currentRevision: z.number().int().nonnegative().optional(),
+    residualPaths: z.array(z.string().trim().min(1).max(32_767)).max(64).optional(),
   })
   .strict();
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   characterArmTipOnStage, characterFaceAndMouthPartIds, createCharacterPartAnimationClip, deleteCharacterArmChain,
   renameCharacterArmChain, resolveCharacterArmChains, resolveTimelineFrameTime, saveCharacterArmChain,
@@ -11,6 +11,7 @@ import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui/Button';
 import {
   characterArmChainLabels, replaceArmChainPart, updateArmAssemblyPart, useCharacterArmTool,
+  type CharacterArmAssembly,
 } from '../canvas/CharacterArmTool';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 
@@ -18,6 +19,8 @@ interface CharacterArmChainControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  taskActive?: boolean;
+  embedded?: boolean;
 }
 
 const blankSegment = (): CharacterArmChain['segments'][number] => ({ partId: '', joint: { x: 0, y: 0 }, minDeg: -180, maxDeg: 180 });
@@ -44,7 +47,7 @@ export function CharacterArmChainControl(props: CharacterArmChainControlProps): 
     : null;
 }
 
-function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainControlProps & {
+function ArmChainForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterArmChainControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
@@ -76,10 +79,29 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
   const parts = character.parts.filter(part => part.visible && !protectedIds.has(part.partId) && !otherChainPartIds.has(part.partId));
   const chainableParts = character.parts.filter(part => part.visible && !protectedIds.has(part.partId));
 
+  const ownedAssemblyRef = useRef<CharacterArmAssembly | undefined>(undefined);
+  const setAssemblyRef = useRef(tool.setAssembly);
+  setAssemblyRef.current = tool.setAssembly;
+  ownedAssemblyRef.current = taskActive ? assembly : undefined;
+
   useEffect(() => {
     if (!selected || selected.id === session.chainId) return;
     session.selectChain?.(selected.id);
   }, [selected?.id, session.chainId, session.selectChain]);
+
+  useEffect(() => {
+    if (!taskActive && assembly) {
+      tool.setAssembly?.(current => current === assembly ? undefined : current);
+    }
+  }, [taskActive, assembly, tool.setAssembly]);
+
+  useEffect(() => () => {
+    const owned = ownedAssemblyRef.current;
+    ownedAssemblyRef.current = undefined;
+    if (owned) {
+      setAssemblyRef.current?.(current => current === owned ? undefined : current);
+    }
+  }, []);
 
   if (!resolvedChains.length && !pending && chainableParts.length < 2) return null;
 
@@ -88,17 +110,24 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
   }
 
   function setDraft(chain: CharacterArmChain): void {
-    if (assembly) tool.setAssembly?.({ ...assembly, chain });
-    else setNumericDraft({ revision: snapshot.revision, chainId, chain });
+    if (assembly) {
+      const next = { ...assembly, chain };
+      ownedAssemblyRef.current = next;
+      tool.setAssembly?.(next);
+    } else setNumericDraft({ revision: snapshot.revision, chainId, chain });
   }
 
   function cancel(): void {
-    if (assembly) tool.setAssembly?.(undefined);
+    if (assembly) {
+      ownedAssemblyRef.current = undefined;
+      tool.setAssembly?.(current => current === assembly ? undefined : current);
+    }
     setNumericDraft(undefined);
     setError('');
   }
 
   function startAssembly(): void {
+    if (!taskActive) return;
     try {
       const available = tool.readAssemblyParts?.current?.(snapshot, address);
       if (!available || available.size < 2) throw new Error('当前帧可点选的部件不足。可换一帧或使用数值设置。');
@@ -109,8 +138,12 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
         ...existing,
         segments: existing.segments.map(segment => allowed.has(segment.partId) ? segment : { ...segment, partId: '' }),
       };
-      tool.setAssembly?.({ target, revision: snapshot.revision, timeMs, parts: allowed, chain, kind: selected?.kind,
-        nextPoint: chain.segments.every(({ partId }) => partId) ? chain.segments.length + 1 : 0 });
+      const created: CharacterArmAssembly = {
+        target, revision: snapshot.revision, timeMs, parts: allowed, chain, kind: selected?.kind,
+        nextPoint: chain.segments.every(({ partId }) => partId) ? chain.segments.length + 1 : 0,
+      };
+      ownedAssemblyRef.current = created;
+      tool.setAssembly?.(created);
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法在画布装配，可使用数值设置。');
@@ -120,12 +153,14 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
   function updatePart(index: number, partId: string): void {
     if (!draft) return;
     if (assembly) {
-      tool.setAssembly?.(updateArmAssemblyPart(assembly, index, partId));
+      const next = updateArmAssemblyPart(assembly, index, partId);
+      ownedAssemblyRef.current = next;
+      tool.setAssembly?.(next);
       return;
     }
     try {
       const clip = createCharacterPartAnimationClip(snapshot.project, shot.id, layer.id);
-      const pivot = clip.targetBases.find(({ target }) => target.partId === partId)?.pivot;
+      const pivot = clip.adaptiveBasis.parts.find(({ target }) => target.partId === partId)?.pivot;
       setDraft(replaceArmChainPart(draft, index, partId, pivot));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法读取部件支点。');
@@ -139,7 +174,7 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
 
   function save(): void {
     const state = editorProjectStore.getSnapshot();
-    if (state !== snapshot || !draft || !selected || editorProjectStore.getProjectInstanceId() !== instance ||
+    if (!taskActive || state !== snapshot || !draft || !selected || editorProjectStore.getProjectInstanceId() !== instance ||
         shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layer.id ||
         resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== timeMs) return;
     try {
@@ -245,8 +280,7 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
   }
 
   const options = pending && !resolvedChains.some(({ id }) => id === pending.id) ? [...resolvedChains, pending] : resolvedChains;
-  return <details className="animation-key-selection" data-testid="character-arm-chain">
-    <summary>骨链</summary>
+  const content = <>
     {options.length ? <div className="animation-curve-fields">
       <label>当前骨链<select value={selected?.id ?? ''} disabled={layer.locked} onChange={event => {
         cancel();
@@ -331,5 +365,13 @@ function ArmChainForm({ snapshot, shot, layer, character }: CharacterArmChainCon
       }}>{pending?.id === selected.id ? '数值设置' : '编辑支点与限角'}</Button>
     </> : null}
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-arm-chain">{content}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-arm-chain"
+    onToggle={event => { if (!event.currentTarget.open && assembly) tool.setAssembly?.(undefined); }}>
+    <summary>骨链</summary>
+    {content}
   </details>;
 }

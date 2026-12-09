@@ -57,10 +57,16 @@ function ActionRecipeRun({ project, shot, layer, recipe, onPreview }: {
     try {
       const bindings = Object.fromEntries(planned.filter(({ hasRole }) => hasRole)
         .map(({ step, value }) => [step.id, value === SKIP ? null : value]));
-      const draft = applyActionRecipe(snapshot.project, recipe.id,
-        { ...target, startMs: timelineUiStore.getSnapshot().currentTimeMs }, bindings);
-      if (preview) onPreview?.(draft);
-      else if (draft !== snapshot.project) editorProjectStore.updateProject(draft, '运行操作配方');
+      if (preview) {
+        const draft = applyActionRecipe(snapshot.project, recipe.id,
+          { ...target, startMs: timelineUiStore.getSnapshot().currentTimeMs }, bindings);
+        onPreview?.(draft);
+      } else {
+        editorProjectStore.editProject(
+          (project) => applyActionRecipe(project, recipe.id, { ...target, startMs: timelineUiStore.getSnapshot().currentTimeMs }, bindings),
+          '运行操作配方',
+        );
+      }
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法执行配方。');
@@ -150,8 +156,10 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot || instance !== editorProjectStore.getProjectInstanceId()) return;
     try {
-      const next = saveActionRecipe(snapshot.project, { name, steps }, recipe?.id);
-      editorProjectStore.updateProject(next, '保存操作配方');
+      const next = editorProjectStore.editProject(
+        (project) => saveActionRecipe(project, { name, steps }, recipe?.id),
+        '保存操作配方',
+      );
       setRecipeId(recipe?.id ?? next.actionRecipes?.at(-1)?.id ?? '');
       setEditing(false);
       setError('');

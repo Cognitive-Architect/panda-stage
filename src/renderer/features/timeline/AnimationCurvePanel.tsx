@@ -77,7 +77,7 @@ type RichEasingDraftBinding = {
 };
 
 export function hasAnimationCurveTracks(shot: Shot, layer: Layer): boolean {
-  return Boolean(layer.animationClip?.tracks.length || shot.timelineEvents.some(
+  return Boolean(layer.shotMotion?.tracks.length || shot.timelineEvents.some(
     (event) => event.layerId === layer.id && event.type === 'opacity' && event.endMs > event.startMs,
   ));
 }
@@ -89,7 +89,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   onDraft?: (draft: AnimationCurveDraft | null) => void;
   onClose?: () => void;
 }): React.JSX.Element {
-  const tracks: CurveTrack[] = [...(layer.animationClip?.tracks ?? [])];
+  const tracks: CurveTrack[] = [...(layer.shotMotion?.tracks ?? [])];
   for (const event of shot.timelineEvents) {
     if (event.layerId !== layer.id || event.type !== 'opacity' || event.endMs <= event.startMs) continue;
     tracks.push({
@@ -123,7 +123,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     : JSON.stringify([entry.property, animationTargetIdentity(entry.target)]);
   const track = tracks.find((entry) => trackKey(entry) === trackId) ?? tracks[0];
   const currentTrackKey = track ? trackKey(track) : '';
-  const targets = layer.animationClip?.targetBases.map(({ target }) => target) ?? [];
+  const targets = [...(layer.shotMotion?.adaptiveBasis?.parts ?? []), ...(layer.shotMotion?.nodeBases ?? []), ...(layer.shotMotion?.graphicBasis ? [layer.shotMotion.graphicBasis] : [])].map(({ target }) => target);
   const selected = targets.filter((target) => selectedTargets.includes(animationTargetIdentity(target)));
   const index = Math.max(0, track?.keys.findIndex(({ timeMs }) => timeMs === keyTime) ?? 0);
   const key = track?.keys[index];
@@ -201,7 +201,7 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
     const partId = target.kind === 'character-part' ? target.partId : node?.slice('part:'.length);
     const part = character?.mode === 'adaptive-parts' ? character.parts.find((candidate) => candidate.partId === partId) : null;
     if (part?.displayName) return part.displayName;
-    const partIndex = layer.animationClip?.targetBases.findIndex((basis) => animationTargetIdentity(basis.target) === animationTargetIdentity(target)) ?? -1;
+    const partIndex = layer.shotMotion?.adaptiveBasis?.parts.findIndex((basis) => animationTargetIdentity(basis.target) === animationTargetIdentity(target)) ?? -1;
     return `部件 ${partIndex + 1}`;
   }
   const curveSamples = Array.from({ length: 65 }, (_, i) => {

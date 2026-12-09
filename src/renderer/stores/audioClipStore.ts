@@ -13,48 +13,50 @@ export class AudioClipStore {
   ) {}
 
   create(assetId: string, role: StandaloneAudioRole, startMs: number): string {
-    const { project, shotId } = this.context();
-    const next = this.service.create(project, { shotId, assetId, role, startMs });
-    this.editor.updateProject(next, 'Add standalone audio');
-    const id = next.shots.find((shot) => shot.id === shotId)!.audioClips.at(-1)!.id;
+    this.editor.assertAssetNotDeleting(assetId);
+    const { value: id } = this.editor.editProjectWithResult(
+      (project) => {
+        const shotId = this.requireShotId();
+        const next = this.service.create(project, { shotId, assetId, role, startMs });
+        return { project: next, value: next.shots.find((shot) => shot.id === shotId)!.audioClips.at(-1)!.id };
+      },
+      { label: 'Add standalone audio', noProjectMessage: 'Open a Project and select a Shot before authoring audio.' },
+    );
     this.selection.select(id);
     return id;
   }
 
   move(clipId: string, startMs: number): void {
-    const { project, shotId } = this.context();
-    this.commit(project, this.service.move(project, { shotId, clipId, startMs }), 'Move standalone audio');
+    this.editShot((project, shotId) => this.service.move(project, { shotId, clipId, startMs }), 'Move standalone audio');
   }
 
   trimStart(clipId: string, startMs: number): void {
-    const { project, shotId } = this.context();
-    this.commit(project, this.service.trimStart(project, { shotId, clipId, startMs }), 'Trim standalone audio start');
+    this.editShot((project, shotId) => this.service.trimStart(project, { shotId, clipId, startMs }), 'Trim standalone audio start');
   }
 
   trimEnd(clipId: string, endMs: number): void {
-    const { project, shotId } = this.context();
-    this.commit(project, this.service.trimEnd(project, { shotId, clipId, endMs }), 'Trim standalone audio end');
+    this.editShot((project, shotId) => this.service.trimEnd(project, { shotId, clipId, endMs }), 'Trim standalone audio end');
   }
 
   setVolume(clipId: string, volume: number): void {
-    const { project, shotId } = this.context();
-    this.commit(project, this.service.setVolume(project, { shotId, clipId, volume }), 'Change standalone audio gain');
+    this.editShot((project, shotId) => this.service.setVolume(project, { shotId, clipId, volume }), 'Change standalone audio gain');
   }
 
   remove(clipId: string): void {
-    const { project, shotId } = this.context();
-    this.commit(project, this.service.remove(project, { shotId, clipId }), 'Delete standalone audio');
+    this.editShot((project, shotId) => this.service.remove(project, { shotId, clipId }), 'Delete standalone audio');
   }
 
-  private commit(project: Project, next: Project, label: string): void {
-    if (next !== project) this.editor.updateProject(next, label);
+  private editShot(mutation: (project: Project, shotId: string) => Project, label: string): void {
+    this.editor.editProject((project) => mutation(project, this.requireShotId()), {
+      label,
+      noProjectMessage: 'Open a Project and select a Shot before authoring audio.',
+    });
   }
 
-  private context(): { project: Project; shotId: string } {
-    const project = this.editor.getSnapshot()?.project;
+  private requireShotId(): string {
     const shotId = this.shots.getCurrentShotId();
-    if (!project || !shotId) throw new Error('Open a Project and select a Shot before authoring audio.');
-    return { project, shotId };
+    if (!shotId) throw new Error('Open a Project and select a Shot before authoring audio.');
+    return shotId;
   }
 }
 

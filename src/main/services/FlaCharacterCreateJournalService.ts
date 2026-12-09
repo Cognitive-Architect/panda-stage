@@ -1,4 +1,4 @@
-import { mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { ProjectSchema, type Project } from '../../domain';
@@ -9,6 +9,7 @@ import {
   type FlaCharacterCreateErrorCode,
   type FlaCharacterCreateResult,
 } from '../../shared/fla-character-create-api';
+import { readBoundedJsonFile, writeDurableJsonFile } from './fla-commit-primitives';
 import { HashService } from './HashService';
 
 const FILE_PREFIX = '.fla-character-create.';
@@ -96,46 +97,24 @@ export class FlaCharacterCreateJournalService {
 
   async write(projectRoot: string, rawJournal: FlaCharacterCreateJournal): Promise<void> {
     const journal = JournalSchema.parse(rawJournal);
-    const serialized = `${JSON.stringify(journal)}\n`;
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_JOURNAL_BYTES) {
-      throw new Error('FLA character creation journal exceeds its bounded size.');
-    }
-    const directory = this.directory(projectRoot);
-    await mkdir(directory, { recursive: true });
-    const temporaryPath = path.join(directory, `${TEMP_PREFIX}${journal.operationId}.tmp`);
-    let handle: Awaited<ReturnType<typeof open>> | null = null;
-    let temporaryExists = false;
-    try {
-      await this.faults.beforeWrite?.(journal);
-      handle = await open(temporaryPath, 'w', 0o600);
-      temporaryExists = true;
-      await handle.writeFile(serialized, 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = null;
-      await this.faults.afterSync?.(journal);
-      await rename(temporaryPath, this.filePath(projectRoot, journal.operationId));
-      temporaryExists = false;
-    } finally {
-      await handle?.close().catch(() => undefined);
-      if (temporaryExists) await rm(temporaryPath, { force: true }).catch(() => undefined);
-    }
+    await writeDurableJsonFile(journal, {
+      targetPath: this.filePath(projectRoot, journal.operationId),
+      temporaryPath: path.join(this.directory(projectRoot), `${TEMP_PREFIX}${journal.operationId}.tmp`),
+      maxBytes: MAX_JOURNAL_BYTES,
+      label: 'FLA character creation journal',
+      flag: 'w',
+      beforeWrite: (entry) => this.faults.beforeWrite?.(entry),
+      afterSync: (entry) => this.faults.afterSync?.(entry),
+    });
   }
 
   async read(projectRoot: string, operationId: string): Promise<FlaCharacterCreateJournal | null> {
-    const filePath = this.filePath(projectRoot, operationId);
-    let bytes: Buffer;
-    try {
-      const fileStats = await stat(filePath);
-      if (!fileStats.isFile() || fileStats.size > MAX_JOURNAL_BYTES) {
-        throw new Error('FLA character creation journal is invalid or too large.');
-      }
-      bytes = await readFile(filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-    return JournalSchema.parse(JSON.parse(bytes.toString('utf8')));
+    return readBoundedJsonFile(
+      this.filePath(projectRoot, operationId),
+      MAX_JOURNAL_BYTES,
+      JournalSchema,
+      'FLA character creation journal',
+    );
   }
 
   async writeFailure(
@@ -151,44 +130,22 @@ export class FlaCharacterCreateJournalService {
     },
   ): Promise<void> {
     const receipt = FailureReceiptSchema.parse(rawReceipt);
-    const serialized = `${JSON.stringify(receipt)}\n`;
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_JOURNAL_BYTES) {
-      throw new Error('FLA character creation failure receipt exceeds its bounded size.');
-    }
-    const directory = this.directory(projectRoot);
-    await mkdir(directory, { recursive: true });
-    const temporaryPath = path.join(directory, `.fla-character-create-failure.${receipt.operationId}.tmp`);
-    let handle: Awaited<ReturnType<typeof open>> | null = null;
-    let temporaryExists = false;
-    try {
-      handle = await open(temporaryPath, 'wx', 0o600);
-      temporaryExists = true;
-      await handle.writeFile(serialized, 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = null;
-      await rename(temporaryPath, this.failureFilePath(projectRoot, receipt.operationId));
-      temporaryExists = false;
-    } finally {
-      await handle?.close().catch(() => undefined);
-      if (temporaryExists) await rm(temporaryPath, { force: true }).catch(() => undefined);
-    }
+    await writeDurableJsonFile(receipt, {
+      targetPath: this.failureFilePath(projectRoot, receipt.operationId),
+      temporaryPath: path.join(this.directory(projectRoot), `.fla-character-create-failure.${receipt.operationId}.tmp`),
+      maxBytes: MAX_JOURNAL_BYTES,
+      label: 'FLA character creation failure receipt',
+      flag: 'wx',
+    });
   }
 
   async readFailure(projectRoot: string, operationId: string): Promise<FlaCharacterCreateFailureReceipt | null> {
-    const filePath = this.failureFilePath(projectRoot, operationId);
-    let bytes: Buffer;
-    try {
-      const fileStats = await stat(filePath);
-      if (!fileStats.isFile() || fileStats.size > MAX_JOURNAL_BYTES) {
-        throw new Error('FLA character creation failure receipt is invalid or too large.');
-      }
-      bytes = await readFile(filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-      throw error;
-    }
-    return FailureReceiptSchema.parse(JSON.parse(bytes.toString('utf8')));
+    return readBoundedJsonFile(
+      this.failureFilePath(projectRoot, operationId),
+      MAX_JOURNAL_BYTES,
+      FailureReceiptSchema,
+      'FLA character creation failure receipt',
+    );
   }
 
   async list(projectRoot: string): Promise<FlaCharacterCreateJournal[]> {

@@ -49,7 +49,7 @@ describe('Issue #359 portrait Timeline polish', () => {
     expect(clip).toContain('shouldClearDialogueSelectionOnClick');
     expect(clip).toContain('hasDialogueGestureMoved');
     expect(clip).toContain('didMove');
-    expect(clip).toContain('markPointerClickHandled');
+    expect(clip).toMatch(/onClick=\{\(event\) => \{[\s\S]*?if \(event\.detail !== 0\) return;[\s\S]*?dialogueSelectionStore\.toggle\(dialogue\.id\)/u);
     expect(gesture).toContain('DIALOGUE_DRAG_THRESHOLD_PX');
     expect(selectionStore).toContain('toggle(dialogueId: string)');
     expect(sheet).toContain('dialogueSelectionStore.toggle(dialogueId);');

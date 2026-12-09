@@ -120,26 +120,6 @@ export const MouthCueEventSchema = z
     }
   });
 
-export const TimelineEventV22Schema = z
-  .discriminatedUnion('type', [
-    MoveEventV22Schema,
-    ScaleEventV22Schema,
-    OpacityEventV22Schema,
-    ShakeEventV22Schema,
-    ExpressionEventV22Schema,
-    FlipEventV22Schema,
-    VisibilityEventV22Schema,
-  ])
-  .superRefine((event, context) => {
-    if (event.endMs < event.startMs) {
-      context.addIssue({
-        code: 'custom',
-        message: 'Timeline event endMs must be greater than or equal to startMs.',
-        path: ['endMs'],
-      });
-    }
-  });
-
 export const MoveEventSchema = MoveEventV22Schema;
 export const ScaleEventSchema = ScaleEventV22Schema;
 export const OpacityEventSchema = OpacityEventV22Schema.extend({
@@ -161,8 +141,6 @@ const timelineEventOptionsBeforeOpacity = [
     MouthCueEventSchema,
 ] as const;
 
-const TimelineEventV26Options = [...timelineEventOptionsBeforeOpacity, OpacityEventV22Schema] as const;
-
 function validateRange(event: { startMs: number; endMs: number }, context: z.RefinementCtx) {
     if (event.endMs < event.startMs) {
       context.addIssue({
@@ -172,9 +150,6 @@ function validateRange(event: { startMs: number; endMs: number }, context: z.Ref
       });
     }
 }
-
-export const TimelineEventV26Schema = z.discriminatedUnion('type', TimelineEventV26Options)
-  .superRefine(validateRange);
 
 export const MouthPoseEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -191,12 +166,6 @@ export const MouthPoseEventSchema = z.object({
     context.addIssue({ code: 'custom', path: ['origin'], message: 'Generated mouth poses require dialogue and generation ids.' });
   }
 });
-
-const TimelineEventV27Options = [...TimelineEventV26Options, MouthPoseEventSchema] as const;
-
-/** Frozen current-project timeline events before bounded Character actions. */
-export const TimelineEventV27Schema = z.discriminatedUnion('type', TimelineEventV27Options)
-  .superRefine(validateRange);
 
 export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -233,13 +202,6 @@ export const CharacterActionEventSchema = z.object({
   }
 });
 
-const TimelineEventV28Options = [
-  ...TimelineEventV27Options,
-  CharacterActionEventSchema,
-] as const;
-
-export const TimelineEventV28Schema = z.discriminatedUnion('type', TimelineEventV28Options).superRefine(validateRange);
-
 export const GraphicFrameEventSchema = z.object({
   ...TimelineEventBaseShape,
   type: z.literal('graphic-frame'),
@@ -251,11 +213,6 @@ export const GraphicFrameEventSchema = z.object({
   }
 });
 
-export const TimelineEventV33Schema = z.discriminatedUnion('type', [
-  ...TimelineEventV28Options,
-  GraphicFrameEventSchema,
-]).superRefine(validateRange);
-
 const timelineEventV40Options = [
   ...timelineEventOptionsBeforeOpacity,
   OpacityEventSchema,
@@ -263,8 +220,6 @@ const timelineEventV40Options = [
   CharacterActionEventSchema,
   GraphicFrameEventSchema,
 ] as const;
-
-export const TimelineEventV40Schema = z.discriminatedUnion('type', timelineEventV40Options).superRefine(validateRange);
 
 export const GraphicPlaybackEventSchema = z.object({
   ...TimelineEventBaseShape,
@@ -303,5 +258,4 @@ export type MouthPoseEvent = z.infer<typeof MouthPoseEventSchema>;
 export type CharacterActionEvent = z.infer<typeof CharacterActionEventSchema>;
 export type GraphicFrameEvent = z.infer<typeof GraphicFrameEventSchema>;
 export type GraphicPlaybackEvent = z.infer<typeof GraphicPlaybackEventSchema>;
-export type TimelineEventV27 = z.infer<typeof TimelineEventV27Schema>;
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>;

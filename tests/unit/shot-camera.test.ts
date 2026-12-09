@@ -28,15 +28,6 @@ describe('Shot camera', () => {
     expect(cameraLayerTransform(view, 1920, 1080, -500, 'screen')).toEqual(cameraWorldTransform(rest, 1920, 1080));
   });
 
-  it('migrates v43 camera and parenting without inventing depths or camera spaces', () => {
-    const project = migrateProject(demo);
-    const shot = project.shots[0]!;
-    const staged = setShotCameraKey(project, shot.id, 0, { zoom: 2 });
-    const migrated = migrateProject({ ...staged, schemaVersion: 43 });
-    expect(migrated.shots).toEqual(staged.shots);
-    expect(migrated.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
-  });
-
   it('authors depth on a locked background, holds the initial depth and retains the last key value', () => {
     const base = migrateProject(demo);
     const shotId = base.shots[0]!.id;
@@ -73,8 +64,7 @@ describe('Shot camera', () => {
     expect(world.directEditingEnabled).toBe(true);
   });
   it('keeps old fallback modes and round-trips a three-key move with actor data intact', () => {
-    const original = migrateProject(demo);
-    const old = migrateProject({ ...original, schemaVersion: 42 });
+    const old = migrateProject(demo);
     const shot = old.shots[0]!;
     expect(shot.camera).toBeUndefined();
     expect(prepareShotCamera(old, shot, 'static')(0)).toBeUndefined();

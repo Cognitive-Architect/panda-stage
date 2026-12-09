@@ -270,16 +270,7 @@ export class FlaSoundService {
           const baseName = audioFileName(sound, payload.mimeType);
           const filePath = path.join(folder, `${index}-${baseName}`);
           await writeFile(filePath, payload.bytes, { flag: 'wx', signal });
-          const { codecName, durationSeconds, sampleRate, channels } = await this.probe(filePath, signal);
-          if (
-            (payload.mimeType === 'audio/mpeg' ? codecName !== 'mp3' : !/^pcm_(?:s16le|u8|s24le|s32le)$/u.test(codecName)) ||
-            !Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > FLA_SOUND_MAX_SECONDS ||
-            !Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 96000 ||
-            (channels !== 1 && channels !== 2)
-          ) {
-            unsupported('The embedded audio codec, duration, or sample parameters are unsupported.');
-          }
-          if (payload.mimeType === 'audio/mpeg') await this.validateMp3?.(filePath, signal);
+          const { durationSeconds } = await this.probeAndValidateAudio(filePath, payload.mimeType, signal);
           prepared.push({
             sound,
             filePath,
@@ -453,14 +444,7 @@ export class FlaSoundService {
     const filePath = path.join(folder, audioFileName(source.sound, payload.mimeType));
     try {
       await writeFile(filePath, payload.bytes, { flag: 'wx', signal });
-      const { codecName, durationSeconds, sampleRate, channels } = await this.probe(filePath, signal);
-      if (
-        (payload.mimeType === 'audio/mpeg' ? codecName !== 'mp3' : !/^pcm_(?:s16le|u8|s24le|s32le)$/u.test(codecName)) ||
-        !Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > FLA_SOUND_MAX_SECONDS ||
-        !Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 96000 ||
-        (channels !== 1 && channels !== 2)
-      ) unsupported('The embedded audio codec, duration, or sample parameters are unsupported.');
-      if (payload.mimeType === 'audio/mpeg') await this.validateMp3?.(filePath, signal);
+      const { durationSeconds, sampleRate, channels } = await this.probeAndValidateAudio(filePath, payload.mimeType, signal);
       signal.throwIfAborted();
       if (!this.getSource(sessionId, soundId)) unsupported('The FLA sound session has ended.');
       return await consume(filePath, payload, { durationMs: durationSeconds * 1000, sampleRate, channels });
@@ -468,5 +452,23 @@ export class FlaSoundService {
       await unlink(filePath).catch(() => undefined);
       await rmdir(folder).catch(() => undefined);
     }
+  }
+
+  private async probeAndValidateAudio(
+    filePath: string,
+    mimeType: SoundPayload['mimeType'],
+    signal: AbortSignal,
+  ): Promise<{ durationSeconds: number; sampleRate: number; channels: number }> {
+    const { codecName, durationSeconds, sampleRate, channels } = await this.probe(filePath, signal);
+    if (
+      (mimeType === 'audio/mpeg' ? codecName !== 'mp3' : !/^pcm_(?:s16le|u8|s24le|s32le)$/u.test(codecName)) ||
+      !Number.isFinite(durationSeconds) || durationSeconds <= 0 || durationSeconds > FLA_SOUND_MAX_SECONDS ||
+      !Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 96000 ||
+      (channels !== 1 && channels !== 2)
+    ) {
+      unsupported('The embedded audio codec, duration, or sample parameters are unsupported.');
+    }
+    if (mimeType === 'audio/mpeg') await this.validateMp3?.(filePath, signal);
+    return { durationSeconds, sampleRate, channels };
   }
 }

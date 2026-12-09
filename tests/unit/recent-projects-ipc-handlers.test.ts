@@ -20,7 +20,7 @@ vi.mock('electron', () => ({
   },
 }));
 
-import { migrateProject } from '../../src/domain';
+import { PROJECT_SCHEMA_VERSION, migrateProject } from '../../src/domain';
 import { registerRecentProjectsIpcHandlers } from '../../src/main/ipc/register-recent-projects-ipc-handlers';
 import type { ProjectService } from '../../src/main/services/ProjectService';
 import type { RecentProjectsService } from '../../src/main/services/RecentProjectsService';
@@ -35,7 +35,7 @@ const document = {
   projectFilePath: `${movedRoot}\\project.json`,
   project,
   migrated: false,
-  sourceVersion: 1 as const,
+  sourceVersion: PROJECT_SCHEMA_VERSION,
 };
 const entries = [
   {

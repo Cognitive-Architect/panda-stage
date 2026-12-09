@@ -9,7 +9,7 @@ describe.each(['transform.scaleX', 'transform.scaleY'] as const)('%s persisted c
   describe.each([0, 1])('key index %s', keyIndex => {
     it.each([0, -1, 0.001, 0.049, 20.001, 100])('rejects value %s at Track and Project boundaries', value => {
       const { project, layerId } = animationCoreFixture();
-      const track = project.shots[0]!.layers.find(layer => layer.id === layerId)!.animationClip!.tracks[0]!;
+      const track = project.shots[0]!.layers.find(layer => layer.id === layerId)!.shotMotion!.tracks[0]!;
       track.property = property;
       track.keys.forEach(key => { key.value = 1; });
       track.keys[keyIndex]!.value = value;
@@ -22,15 +22,15 @@ describe.each(['transform.scaleX', 'transform.scaleY'] as const)('%s persisted c
 
   it.each([0.05, 1, 20])('accepts value %s through persisted parsing, evaluation and runtime composition', value => {
     const { project, layerId } = animationCoreFixture();
-    const clip = project.shots[0]!.layers.find(layer => layer.id === layerId)!.animationClip!;
+    const clip = project.shots[0]!.layers.find(layer => layer.id === layerId)!.shotMotion!;
     clip.tracks[0]!.property = property;
     clip.tracks[0]!.keys.forEach(key => { key.value = value; });
     const parsed = ProjectSchema.parse(JSON.parse(JSON.stringify(project)));
-    const persisted = parsed.shots[0]!.layers.find(layer => layer.id === layerId)!.animationClip!;
-    if (persisted.version !== 1) throw new Error('fixture');
+    const persisted = parsed.shots[0]!.layers.find(layer => layer.id === layerId)!.shotMotion!;
+    if (!persisted.adaptiveBasis) throw new Error('fixture');
     for (const timeMs of [0, 500, 1000]) {
       const values = evaluateAnimationClipAtTime(persisted, timeMs);
-      const matrix = composeAnimatedCharacterPartTransform(persisted.targetBases[0]!, persisted.fixedCharacterCenter, values);
+      const matrix = composeAnimatedCharacterPartTransform(persisted.adaptiveBasis!.parts[0]!, persisted.adaptiveBasis!.fixedCharacterCenter, values);
       expect(values[0]!.value).toBe(value);
       expect(matrix.a).toBeCloseTo(property === 'transform.scaleX' ? value : 1);
       expect(matrix.d).toBeCloseTo(property === 'transform.scaleY' ? value : 1);

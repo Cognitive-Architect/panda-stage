@@ -90,6 +90,32 @@ describe('DialogueSelectionStore', () => {
     expect(dialogueSelection.getSelectedDialogueId()).toBe(dialogueId);
   });
 
+  it('keeps ordered ranges and primary fallback across multi-selection changes', () => {
+    const { editor, svc, dialogueSelection, dialogueId } = setup();
+    const project = svc.create(svc.create(editor.getSnapshot()!.project, {
+      shotId: IDS.shot, characterId: IDS.character, text: 'third', pointTimeMs: 300,
+    }), {
+      shotId: IDS.shot, characterId: IDS.character, text: 'second', pointTimeMs: 200,
+    });
+    editor.updateProject(project, 'Add two dialogues');
+    const second = project.shots[0]!.dialogues.find((item) => item.text === 'second')!.id;
+    const third = project.shots[0]!.dialogues.find((item) => item.text === 'third')!.id;
+    const snapshot = editor.getSnapshot();
+
+    dialogueSelection.setSelection([third, 'missing', third, dialogueId]);
+    expect(dialogueSelection.getSelectedDialogueIds()).toEqual([third, dialogueId]);
+    dialogueSelection.selectRange(third);
+    expect(dialogueSelection.getSelectedDialogueIds()).toEqual([dialogueId, second, third]);
+    expect(dialogueSelection.getSelectedDialogueId()).toBe(third);
+    dialogueSelection.toggleInSelection(third);
+    expect(dialogueSelection.getSelectedDialogueId()).toBe(second);
+    expect(editor.getSnapshot()).toBe(snapshot);
+
+    editor.updateProject(svc.remove(project, IDS.shot, second), 'Remove second dialogue');
+    expect(dialogueSelection.getSelectedDialogueIds()).toEqual([dialogueId]);
+    expect(dialogueSelection.getSelectedDialogueId()).toBe(dialogueId);
+  });
+
   it('clears the selection when the dialogue is removed', () => {
     const { editor, svc, dialogueSelection, dialogueId } = setup();
     dialogueSelection.select(dialogueId);

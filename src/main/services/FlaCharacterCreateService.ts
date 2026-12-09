@@ -22,6 +22,7 @@ import {
   FlaCharacterCreateRequestSchema,
   FlaCharacterCreateResultIdentitySchema,
   FlaCharacterCreateResultSchema,
+  characterUsesFlaCreatedAsset,
   type FlaCharacterCreateErrorCode,
   type FlaCharacterCreateOutcome,
   type FlaCharacterCreateRequest,
@@ -43,11 +44,17 @@ import {
 import {
   FlaPartPreviewService,
   type FlaPreparedPartBatch,
+  type FlaPreparedPartBatchImage,
   flaPreparedPartBatchMetadata,
 } from './FlaPartPreviewService';
+import {
+  cleanupFlaCommitFiles,
+  collectFlaAssetFileNameIndex,
+  isStaleProjectRevisionError,
+} from './fla-commit-primitives';
 import { HashService } from './HashService';
 import { validatePngEncodedImage } from './PngThumbnailValidator';
-import { ProjectService, ProjectServiceError, type ProjectTransaction } from './ProjectService';
+import { ProjectService, type ProjectTransaction } from './ProjectService';
 
 export interface FlaCharacterCreateProjectSnapshot {
   projectRoot: string;
@@ -293,29 +300,38 @@ export class FlaCharacterCreateService {
         ...planned.createdAssets,
       ],
     });
-    const parts = planned.parts.map((part) => this.toCharacterPart(part, batch));
-    const nextProject = ProjectSchema.parse(characterService.createAdaptiveParts(
+    const nextProject = ProjectSchema.parse(planned.wholeImageAsset ? characterService.create(
+      withAssets,
+      { name: request.name, expressions: [{ name: 'normal', assetId: planned.wholeImageAsset.asset.id }] },
+    ) : characterService.createAdaptiveParts(
       withAssets,
       {
         name: request.name,
         sourceRootTransform: IDENTITY,
         defaultScale: 1,
         defaultFlipX: false,
-        parts,
+        parts: planned.parts.map((part) => this.toCharacterPart(part, batch)),
       },
     ));
-    const character = nextProject.characters.find((item) => item.mode === 'adaptive-parts' && item.defaultVoiceProfileId === nextProject.voiceProfiles.at(-1)?.id);
     const voiceProfile = nextProject.voiceProfiles.at(-1);
-    if (!character || character.mode !== 'adaptive-parts' || !voiceProfile || voiceProfile.characterId !== character.id) {
-      throw new Error('CharacterService did not create one adaptive-parts Character and its default VoiceProfile.');
+    const character = nextProject.characters.find((item) => item.id === voiceProfile?.characterId);
+    const expectedMode = planned.wholeImageAsset ? 'single-image' : 'adaptive-parts';
+    if (!character || character.mode !== expectedMode || !voiceProfile || character.defaultVoiceProfileId !== voiceProfile.id) {
+      throw new Error('CharacterService did not create the requested Character and its default VoiceProfile.');
     }
-    const assets = planned.parts.map((part) => ({
+    const assetResult = (asset: PlannedAsset) => ({
+      assetId: asset.asset.id,
+      sha256: asset.asset.sha256!,
+      relativePath: asset.asset.relativePath,
+      status: asset.created ? 'created' as const : 'reused' as const,
+    });
+    const assets = planned.wholeImageAsset && character.mode === 'single-image' ? [{
+      ...assetResult(planned.wholeImageAsset),
+      expressionId: character.defaultExpressionId,
+    }] : planned.parts.map((part) => ({
       occurrenceId: part.occurrenceId,
       partId: part.partId,
-      assetId: part.asset.asset.id,
-      sha256: part.asset.asset.sha256!,
-      relativePath: part.asset.asset.relativePath,
-      status: part.asset.created ? 'created' as const : 'reused' as const,
+      ...assetResult(part.asset),
     }));
     const identity = {
       planId: batch.plan.planId,
@@ -359,14 +375,13 @@ export class FlaCharacterCreateService {
       projectSha256,
       phase: 'planned',
       result: journalResultIdentity(result),
-      files: planned.createdAssets.map((asset) => {
-        const item = planned.parts.find((part) => part.asset.asset.id === asset.id);
-        if (!item?.asset.targetFileName) throw new Error(`Created Part Asset ${asset.id} has no target file.`);
+      files: planned.createdFiles.map(({ asset, targetFileName }, index) => {
+        if (!targetFileName) throw new Error(`Created Asset ${asset.id} has no target file.`);
         return {
           assetId: asset.id,
           sha256: asset.sha256!,
-          temporaryFileName: `.fla-character-create.${request.operationId}.${planned.createdAssets.indexOf(asset) + 1}.tmp`,
-          targetFileName: item.asset.targetFileName,
+          temporaryFileName: `.fla-character-create.${request.operationId}.${index + 1}.tmp`,
+          targetFileName,
         };
       }),
     };
@@ -376,9 +391,9 @@ export class FlaCharacterCreateService {
     try {
       for (const [index, file] of journalBase.files.entries()) {
         await this.faults.beforeAssetTemporaryWrite?.(index);
-        const part = planned.parts.find((candidate) => candidate.asset.asset.id === file.assetId);
-        if (!part?.asset.bytes) throw new Error(`Created Part Asset ${file.assetId} has no held PNG bytes.`);
-        await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, part.asset.bytes, file.temporaryFileName);
+        const bytes = planned.createdFiles[index]?.bytes;
+        if (!bytes) throw new Error(`Created Asset ${file.assetId} has no held PNG bytes.`);
+        await this.fileSystem.writeFlaCommitTemporary(transaction.projectRoot, bytes, file.temporaryFileName);
       }
       await this.journal.write(transaction.projectRoot, { ...journalBase, phase: 'staged' });
       for (const [index, file] of journalBase.files.entries()) {
@@ -433,14 +448,15 @@ export class FlaCharacterCreateService {
   private getConfirmedBatch(request: FlaCharacterCreateRequest): FlaPreparedPartBatch {
     const confirmation = request.confirmation;
     const plan = this.partPreviewService.getPlan(confirmation.planId, confirmation.sessionId, confirmation.generation);
-    if (plan && plan.capability !== 'EDITABLE_PARTS_READY') {
-      throw new FlaCharacterCreateServiceError('UNSUPPORTED_CAPABILITY', 'WHOLE_IMAGE_ONLY and unsupported FLA plans are not accepted by formal Character creation.');
+    if (plan && (plan.capability !== confirmation.capability ||
+        (confirmation.capability === 'WHOLE_IMAGE_ONLY' && plan.target.kind !== 'graphic-symbol'))) {
+      throw new FlaCharacterCreateServiceError('UNSUPPORTED_CAPABILITY', 'This FLA preview cannot create the requested Character type.');
     }
     const batch = this.partPreviewService.getPreparedBatch(confirmation.planId, confirmation.sessionId, confirmation.generation);
     if (!batch) throw new FlaCharacterCreateServiceError('PLAN_EXPIRED', 'The Main-held FLA Part batch expired or is no longer available. Preview the source again.');
     const { plan: heldPlan, identity } = batch;
     if (new Date(heldPlan.expiresAt).getTime() <= this.now().getTime() ||
-        heldPlan.capability !== 'EDITABLE_PARTS_READY' ||
+        heldPlan.capability !== confirmation.capability ||
         identity.planId !== confirmation.planId ||
         identity.sessionId !== confirmation.sessionId ||
         identity.requestId !== confirmation.requestId ||
@@ -466,7 +482,15 @@ export class FlaCharacterCreateService {
         heldPlan.target.selectedFrameIndex !== confirmation.target.selectedFrameIndex) {
       throw new FlaCharacterCreateServiceError('PLAN_EXPIRED', 'The confirmed FLA Part plan identity no longer matches Main’s held batch.');
     }
-    if (batch.parts.length < 2 || batch.parts.length !== heldPlan.units.length || batch.parts.length > FLA_PART_PREVIEW_LIMITS.maxParts) {
+    if (confirmation.capability === 'WHOLE_IMAGE_ONLY') {
+      const image = batch.wholeImage;
+      if (!image || batch.parts.length !== 0 || heldPlan.units.length !== 0 ||
+          image.width !== heldPlan.stage.width || image.height !== heldPlan.stage.height || !this.isValidHeldPng(image)) {
+        throw new FlaCharacterCreateServiceError('COMMIT_FAILED', 'The retained whole image does not match its verified Graphic preview.');
+      }
+      return batch;
+    }
+    if (batch.wholeImage || batch.parts.length < 2 || batch.parts.length !== heldPlan.units.length || batch.parts.length > FLA_PART_PREVIEW_LIMITS.maxParts) {
       throw new FlaCharacterCreateServiceError('COMMIT_FAILED', 'The Main-held Part batch is incomplete or outside its limit.');
     }
     let byteLength = 0;
@@ -485,15 +509,7 @@ export class FlaCharacterCreateService {
         throw new FlaCharacterCreateServiceError('COMMIT_FAILED', `Held Part ${index} does not match its plan mapping or stage dimensions.`);
       }
       byteLength += part.image.byteLength;
-      const bytes = Buffer.from(part.image.bytes);
-      const png = validatePngEncodedImage(bytes, {
-        maxWidth: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth,
-        maxHeight: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight,
-        maxPixels: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels,
-        maxEncodedBytes: FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes,
-      });
-      if (!png || png.width !== part.image.width || png.height !== part.image.height ||
-          this.hashService.hashBytes(bytes).hex !== part.image.sha256) {
+      if (!this.isValidHeldPng(part.image)) {
         throw new FlaCharacterCreateServiceError('COMMIT_FAILED', `Held Part ${index} failed PNG or content-hash verification.`);
       }
     }
@@ -503,26 +519,42 @@ export class FlaCharacterCreateService {
     return batch;
   }
 
+  private isValidHeldPng(image: FlaPreparedPartBatchImage): boolean {
+    const bytes = Buffer.from(image.bytes);
+    const png = validatePngEncodedImage(bytes, {
+      maxWidth: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputWidth,
+      maxHeight: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputHeight,
+      maxPixels: FLA_STATIC_SNAPSHOT_LIMITS.maxOutputPixels,
+      maxEncodedBytes: FLA_STATIC_SNAPSHOT_LIMITS.maxSnapshotBytes,
+    });
+    return png !== null && png.width === image.width && png.height === image.height &&
+      image.byteLength === bytes.byteLength && image.pixelCount === png.width * png.height &&
+      this.hashService.hashBytes(bytes).hex === image.sha256;
+  }
+
   private async prepareAssets(
     projectRoot: string,
     project: Project,
     batch: FlaPreparedPartBatch,
-  ): Promise<{ parts: PlannedPart[]; createdAssets: ImageAsset[] }> {
+  ): Promise<{
+    parts: PlannedPart[];
+    wholeImageAsset?: PlannedAsset;
+    createdAssets: ImageAsset[];
+    createdFiles: PlannedAsset[];
+  }> {
     const hashToAsset = await this.hashExistingImageAssets(projectRoot, project.assets);
-    const occupiedNames = new Set(project.assets.map((asset) => path.basename(asset.relativePath).toLowerCase()));
-    const createdAssets: ImageAsset[] = [];
+    const occupiedNames = collectFlaAssetFileNameIndex(project);
+    const createdFiles: PlannedAsset[] = [];
     const plans: PlannedPart[] = [];
-    for (const part of batch.parts) {
-      const unit = batch.plan.units[part.drawOrder];
-      if (!unit) throw new Error(`Part plan unit ${part.drawOrder} is missing.`);
-      const bytes = Buffer.from(part.image.bytes);
+    const planImage = async (image: FlaPreparedPartBatchImage, filePrefix: string, name: string): Promise<PlannedAsset> => {
+      const bytes = Buffer.from(image.bytes);
       const sha256 = this.hashService.hashBytes(bytes).hex;
       let asset = hashToAsset.get(sha256);
       let created = false;
       let targetFileName: string | null = null;
       let ownedBytes: Buffer | null = null;
       if (!asset) {
-        const preferredFileName = `fla-part-${sha256.slice(0, 20)}.png`;
+        const preferredFileName = `${filePrefix}-${sha256.slice(0, 20)}.png`;
         targetFileName = await allocateAssetTargetName(
           this.fileSystem,
           projectRoot,
@@ -532,34 +564,44 @@ export class FlaCharacterCreateService {
         );
         asset = ImageAssetSchema.parse({
           id: this.createId(),
-          name: assetDisplayName(`Part ${part.drawOrder + 1}`),
+          name: assetDisplayName(name),
           relativePath: `assets/${targetFileName}`,
           mimeType: 'image/png',
           sha256,
           kind: 'image',
-          width: part.image.width,
-          height: part.image.height,
+          width: image.width,
+          height: image.height,
           usage: 'character',
           keywords: [],
           metadata: { status: 'ready', warnings: [] },
         });
         hashToAsset.set(sha256, asset);
-        createdAssets.push(asset);
         created = true;
         ownedBytes = bytes;
         occupiedNames.add(targetFileName.toLowerCase());
       }
+      const planned = { asset, created, bytes: ownedBytes, targetFileName };
+      if (created) createdFiles.push(planned);
+      return planned;
+    };
+    const wholeImageAsset = batch.wholeImage
+      ? await planImage(batch.wholeImage, 'fla-character', batch.plan.target.userLabel)
+      : undefined;
+    for (const part of batch.parts) {
+      const unit = batch.plan.units[part.drawOrder];
+      if (!unit) throw new Error(`Part plan unit ${part.drawOrder} is missing.`);
+      const asset = await planImage(part.image, 'fla-part', `Part ${part.drawOrder + 1}`);
       plans.push({
         occurrenceId: part.occurrenceId,
         unitId: part.unitId,
         drawOrder: part.drawOrder,
         partId: this.createId(),
-        asset: { asset, created, bytes: ownedBytes, targetFileName },
+        asset,
         sourcePoseFrame: batch.plan.target.selectedFrameIndex,
         effectiveFrame: unit.sourceFrame.effectiveChildFrameIndex ?? batch.plan.target.selectedFrameIndex,
       });
     }
-    return { parts: plans, createdAssets };
+    return { parts: plans, wholeImageAsset, createdAssets: createdFiles.map(({ asset }) => asset), createdFiles };
   }
 
   private toCharacterPart(part: PlannedPart, batch: FlaPreparedPartBatch): CharacterPart {
@@ -622,30 +664,18 @@ export class FlaCharacterCreateService {
     const createdAssetIds = new Set(journal.files.map((file) => file.assetId));
     const hasCreatedAssets = project.assets.some((asset) => createdAssetIds.has(asset.id));
     if (!character && !voice && !hasCreatedAssets) return 'none';
-    if (!character || character.mode !== 'adaptive-parts' || character.defaultVoiceProfileId !== result.voiceProfileId ||
+    if (!character || character.defaultVoiceProfileId !== result.voiceProfileId ||
         !voice || voice.characterId !== result.characterId ||
         result.assets.some((entry) => {
           const asset = project.assets.find((candidate) => candidate.id === entry.assetId);
           return !asset || asset.kind !== 'image' || asset.relativePath !== entry.relativePath || asset.sha256 !== entry.sha256 ||
-            !character.parts.some((part) => part.partId === entry.partId && part.assetId === entry.assetId);
+            !characterUsesFlaCreatedAsset(character, entry);
         })) return 'partial';
     return 'complete';
   }
 
   private async removeOwnedFiles(projectRoot: string, journal: FlaCharacterCreateJournal): Promise<void> {
-    const failures: string[] = [];
-    for (const entry of journal.files) {
-      for (const [fileName, kind] of [
-        [entry.targetFileName, 'target'],
-        [entry.temporaryFileName, 'temporary'],
-      ] as const) {
-        try {
-          await this.fileSystem.removeFlaCommitFile(projectRoot, fileName, kind);
-        } catch {
-          failures.push(`assets/${fileName}`);
-        }
-      }
-    }
+    const failures = await cleanupFlaCommitFiles(this.fileSystem, projectRoot, journal.files);
     if (failures.length) throw new AssetImportFileSystemCleanupError(failures);
   }
 
@@ -669,7 +699,7 @@ export class FlaCharacterCreateService {
   private normalizeFailure(error: unknown): FlaCharacterCreateServiceError {
     if (error instanceof FlaCharacterCreateServiceError) return error;
     if (error instanceof Error && error.cause instanceof FlaCharacterCreateServiceError) return error.cause;
-    if (error instanceof ProjectServiceError && error.code === 'PROJECT_SAVE_STALE_REVISION') {
+    if (isStaleProjectRevisionError(error)) {
       return new FlaCharacterCreateServiceError('STALE_PROJECT', 'The open Project changed before the character could be saved. Refresh and retry.', { cause: error });
     }
     if (error instanceof AssetImportFileSystemCleanupError) {

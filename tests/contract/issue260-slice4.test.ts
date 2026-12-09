@@ -29,15 +29,7 @@ describe('Issue #260 Slice 4 adoption boundary', () => {
     const files = readdirSync(parserCore).sort();
     expect(files).toEqual([
       'adpcm-decoder.ts',
-      'binary-fla-parser.ts',
-      'binary-fla-structure.ts',
-      'binary-instance-decoder.ts',
-      'binary-shape-decoder.ts',
-      'binary-timeline-decoder.ts',
-      'edge-decoder.ts',
       'fla-parser.ts',
-      'flv-parser.ts',
-      'ole2-reader.ts',
       'path-utils.ts',
       'types.ts',
     ]);

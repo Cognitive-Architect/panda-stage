@@ -18,7 +18,7 @@ import {
   type LayerTransformInput,
   type Point,
 } from '../../../domain';
-import { Check, FlipHorizontal2, Plus, RotateCcw } from 'lucide-react';
+import { Check, Diamond, FlipHorizontal2, Pencil, Plus, RotateCcw } from 'lucide-react';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import {
@@ -33,6 +33,8 @@ import {
 } from '../../stores/positionAuthoringSessionStore';
 import { SetCanvasPropertyPreviewContext } from './CanvasPropertyPreview';
 import { NumericField } from '../../ui/NumericField';
+import { InspectorPropertyMenu } from './InspectorPropertyMenu';
+import { imagePropertyAnimationStates, type ImagePropertyAnimationState, type ImageTransformProperty } from './imagePropertyAnimationStates';
 import { Button, DecorativeIcon } from '../../ui';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { FlaGraphicChildTransform } from './FlaGraphicChildTransform';
@@ -81,6 +83,7 @@ export interface LayerTransformPanelProps {
   compact?: boolean;
   /** Reuse one transform draft when Appearance renders opacity beside this panel. */
   controller?: LayerTransformController;
+  directNumericEditing?: boolean;
   /** Optional boundary that includes the portrait Appearance controls. */
   commitBoundaryRef?: RefObject<HTMLElement | null>;
   /** Landscape contextual inspector exposes the real neutral-transform action. */
@@ -90,7 +93,11 @@ export interface LayerTransformPanelProps {
 }
 
 export interface LayerTransformController {
+  editingSuspended?: boolean;
   numericScope?: string;
+  propertyAnimationStates?: Record<ImageTransformProperty, ImagePropertyAnimationState>;
+  isCurrentNumericTarget?: () => boolean;
+  numericScrubStartValue?: (key: keyof LayerTransformDraft) => number | undefined;
   numericCommittedValue?: (key: keyof LayerTransformDraft) => string;
   previewNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
   commitNumeric?: (key: keyof LayerTransformDraft, value: number) => void;
@@ -133,6 +140,7 @@ export interface LayerTransformController {
 }
 
 export interface LayerTransformControllerOptions {
+  editingSuspended?: boolean;
   backgroundLayerSelected?: boolean;
   compact?: boolean;
   commitBoundaryRef?: RefObject<HTMLElement | null>;
@@ -227,6 +235,7 @@ export function useLayerTransformController({
   backgroundLayerSelected,
   compact = false,
   commitBoundaryRef,
+  editingSuspended = false,
 }: LayerTransformControllerOptions = {}): LayerTransformController {
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const positionPreviewStart = useRef<{ previous: Point; session: NonNullable<ReturnType<typeof positionAuthoringSessionStore.getActiveSessionHandle>> } | null>(null);
@@ -372,6 +381,16 @@ export function useLayerTransformController({
   const formalPosition = positionAuthoringSnapshot?.mainPosition ?? (temporalInspection && !motionEditableLayer
     ? positionMain
     : displayLayerX !== undefined && displayLayerY !== undefined ? { x: displayLayerX, y: displayLayerY } : null);
+  const numericScrubStartValue = (key: keyof LayerTransformDraft): number | undefined => {
+    if (!layer) return undefined;
+    switch (key) {
+      case 'x':
+      case 'y': return formalPosition?.[key];
+      case 'scale': return (displayLayerScale ?? layer.scaleX) * 100;
+      case 'rotationDeg': return displayLayerRotation ?? layer.rotationDeg;
+      case 'opacity': return layer.opacity * 100;
+    }
+  };
   const numericCommittedValue = (key: keyof LayerTransformDraft): string => {
     if (!layer) return '';
     switch (key) {
@@ -463,6 +482,7 @@ export function useLayerTransformController({
     }
   }, [
     compact,
+    editingSuspended,
     isBackgroundLayer,
     animationBaseTransformEditable,
     motionEditableLayer,
@@ -521,7 +541,11 @@ export function useLayerTransformController({
     setDraft(nextDraft);
   };
 
+  const isEditingSurfaceAvailable = (): boolean => !editingSuspended &&
+    !commitBoundaryRef?.current?.closest('[inert], [hidden]');
+
   const isOpacityContextCurrent = (): boolean => {
+    if (!isEditingSurfaceAvailable()) return false;
     const current = editorProjectStore.getSnapshot();
     return Boolean(
       layer &&
@@ -681,7 +705,7 @@ export function useLayerTransformController({
   };
 
   const commitPositionDraft = (
-    reason: 'blur' | 'submit',
+    _reason: 'blur' | 'submit',
     draftOverride = draft,
   ): CommitPositionDraftResult => {
     if (!positionAuthoringActive) return 'stale';
@@ -703,11 +727,11 @@ export function useLayerTransformController({
     const result = session.commit(point);
     if (result.status === 'committed') {
       positionSessionRef.current = result.session;
-      setStatus(reason === 'blur' ? '位置已更新。' : '位置已更新。');
+      setStatus(compact ? '' : '位置已更新。');
       return 'committed';
     }
     if (result.status === 'no-op') {
-      setStatus('位置未变化。');
+      setStatus(compact ? '' : '位置未变化。');
       return 'no-op';
     }
     setStatus(result.error.message);
@@ -760,9 +784,9 @@ export function useLayerTransformController({
     }
   };
 
-  const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id,
+  const numericScope = JSON.stringify([projectInstanceId, snapshot?.revision, shotId, layer?.id, editingSuspended,
     timelineUi.currentTimeMs, timelineUi.layerMotionAutoKey, positionAuthoringSnapshot?.sessionId]);
-  const currentNumericTarget = () => Boolean(layer && !layer.locked && snapshot &&
+  const currentNumericTarget = () => Boolean(isEditingSurfaceAvailable() && layer && !layer.locked && snapshot &&
     editorProjectStore.getProjectInstanceId() === projectInstanceId &&
     editorProjectStore.getSnapshot()?.revision === snapshot.revision &&
     shotStore.getCurrentShotId() === shotId && selectionStore.getSelectedLayerId() === layer.id &&
@@ -910,7 +934,7 @@ export function useLayerTransformController({
       const result =
         revisionAfter === revisionBefore ? 'noop' : 'committed';
       setStatus(
-        isBackgroundLayer || reason === 'opacity'
+        isBackgroundLayer || reason === 'opacity' || compact
           ? ''
           : result === 'noop'
           ? '属性值未变化，未新增历史。'
@@ -1081,6 +1105,14 @@ export function useLayerTransformController({
     positionMain,
     setStatus,
     numericScope,
+    propertyAnimationStates: shot && layer && !isBackgroundLayer &&
+      (layer.source.kind === 'asset' || layer.source.kind === 'animation' || layer.source.kind === 'character')
+      ? imagePropertyAnimationStates(shot, layer, timelineUi.currentTimeMs, supportedLayerMotion,
+          positionAuthoringActive ? positionAuthoringSnapshot ?? undefined : undefined)
+      : undefined,
+    isCurrentNumericTarget: currentNumericTarget,
+    editingSuspended,
+    numericScrubStartValue,
     numericCommittedValue,
     commitNumeric,
     previewNumeric,
@@ -1101,6 +1133,7 @@ export function useLayerTransformController({
 }
 
 interface LayerTransformPanelViewProps {
+  directNumericEditing?: boolean;
   compact?: boolean;
   showResetTransform?: boolean;
   showLockControl?: boolean;
@@ -1111,6 +1144,7 @@ function LayerTransformPanelView({
   compact = false,
   showResetTransform = compact,
   showLockControl = !compact,
+  directNumericEditing = false,
   controller,
 }: LayerTransformPanelViewProps): React.JSX.Element {
   const {
@@ -1158,15 +1192,61 @@ function LayerTransformPanelView({
         : temporalInspection && !positionAuthoringActive),
   );
 
+  const propertyStatus = (label: string, property: ImageTransformProperty, disabled: boolean) => {
+    const state = directNumericEditing ? controller.propertyAnimationStates?.[property] : undefined;
+    if (!state || (state === 'static' && !supportedLayerMotion && property !== 'position')) return null;
+    const target = disabled || controller.editingSuspended ? '只读'
+      : property === 'position' && positionAuthoringActive ? '编辑位置关键帧'
+      : supportedLayerMotion && layerMotionAutoKey ? '自动记录关键帧' : '修改基础值';
+    const descriptions = {
+      static: '静态值',
+      evaluated: '动画求值',
+      key: '当前有键',
+      draft: '位置草稿',
+    };
+    const description = label + ' · ' + descriptions[state] + ' · ' + target;
+    const Icon = state === 'draft' ? Pencil : Diamond;
+    return (
+      <span className="image-property-animation-status" data-animation-state={state} role="img" aria-label={description} title={description}>
+        <DecorativeIcon icon={Icon} size={12} fill={state === 'key' ? 'currentColor' : 'none'} />
+      </span>
+    );
+  };
+  const propertyReset = {
+    x: PROJECT_WIDTH / 2,
+    y: PROJECT_HEIGHT / 2,
+    scale: 100,
+    rotationDeg: 0,
+    opacity: 100,
+  };
   const numericField = (key: keyof LayerTransformDraft, label: string, scrubLabel: string, value: string,
-    step: number, disabled: boolean, testId?: string, min?: number, max?: number) => (
-    <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
-      min={min} max={max} disabled={disabled || isBackgroundLayer} scope={controller.numericScope ?? ''} testId={testId}
+    step: number, disabled: boolean, testId?: string, min?: number, max?: number) => {
+    const editable = !disabled && !isBackgroundLayer && !controller.editingSuspended;
+    const position = key === 'x' || key === 'y';
+    const hasLocalSpace = Boolean(layer?.parentLayerId || layer?.parentSpaceOffset || layer?.parentKeys?.length);
+    const positionSpace = position
+      ? [editorProjectStore.getProjectInstanceId(), shotStore.getCurrentShotId(),
+        layer?.cameraSpace ?? 'world', hasLocalSpace ? layer?.id : null,
+        layer?.parentLayerId, layer?.parentAttachment, layer?.parentSpaceOffset, layer?.parentKeys]
+      : null;
+    const showPropertyMenu = directNumericEditing && editable;
+    return <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
+      min={min} max={max} disabled={disabled || isBackgroundLayer || controller.editingSuspended} scope={controller.numericScope ?? ''} testId={testId}
+      wrapScrubControl={showPropertyMenu ? control => (
+        <InspectorPropertyMenu scope={controller.numericScope ?? ''} clipboardKey={JSON.stringify([key, positionSpace])}
+          resetValue={position && hasLocalSpace ? undefined : propertyReset[key]} min={min} max={max}
+          isCurrent={() => controller.isCurrentNumericTarget?.() === true}
+          read={() => controller.numericScrubStartValue?.(key)}
+          commit={next => controller.commitNumeric?.(key, next)}>
+          {control}
+        </InspectorPropertyMenu>
+      ) : undefined}
       committedValue={controller.numericCommittedValue?.(key)}
-      onTextChange={text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
+      scrubStartValue={controller.numericScrubStartValue?.(key)}
+      onTextChange={directNumericEditing ? undefined : text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
-      onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />
-  );
+      onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />;
+  };
 
   const resetButton = layer && showResetTransform ? (
     <button
@@ -1326,6 +1406,7 @@ function LayerTransformPanelView({
                 <span className="layer-transform-control-label">位置</span>
                 {numericField('x', 'X（中心）', 'X', draft.x, 1, positionControlsDisabled, 'layer-transform-x')}
                 {numericField('y', 'Y（中心）', 'Y', draft.y, 1, positionControlsDisabled, 'layer-transform-y')}
+                {propertyStatus('位置', 'position', positionControlsDisabled)}
               </div>
               <div
                 className="position-authoring-entry"
@@ -1367,15 +1448,17 @@ function LayerTransformPanelView({
                 <span className="layer-transform-control-label">缩放</span>
                 {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
                   undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
+                {propertyStatus('缩放', 'scale', baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
                 <span className="layer-transform-control-label">旋转</span>
                 {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
+                {propertyStatus('旋转', 'rotation', baseTransformControlsDisabled)}
               </div>
               <div className="layer-transform-action-row">
                 {flipButton}
                 {resetButton}
-                {applyButton}
+                {(!directNumericEditing || positionAuthoringActive) && applyButton}
               </div>
             </>
           ) : (
@@ -1500,6 +1583,7 @@ function LayerTransformPanelWithController(
     <LayerTransformPanelView
       compact={props.compact}
       controller={controller}
+      directNumericEditing={props.directNumericEditing}
       showLockControl={props.showLockControl}
       showResetTransform={props.showResetTransform}
     />
@@ -1517,6 +1601,7 @@ function LayerTransformPanelSelection(
       <LayerTransformPanelView
         compact={props.compact}
         controller={props.controller}
+        directNumericEditing={props.directNumericEditing}
         showLockControl={props.showLockControl}
         showResetTransform={props.showResetTransform}
       />

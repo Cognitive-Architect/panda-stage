@@ -139,9 +139,7 @@ export class ProjectSessionController {
           { cause: opened.error },
         );
       }
-      // Persisted document ingestion routes through the single migration
-      // pipeline; the real document is already v6 (migrated by ProjectService
-      // on open), but a legacy envelope is migrated here too.
+      // Validate the opened project document against the current formal schema.
       const preparedProject = migrateProject(opened.document.project);
       if (
         currentEditor &&
@@ -342,6 +340,33 @@ export class ProjectSessionController {
       recoveryCandidate: null,
     };
     return this.snapshot;
+  }
+
+  async redetectRecovery(): Promise<RecoveryDetectResponse> {
+    const currentRoot =
+      this.snapshot.trackedProjectRoot ??
+      this.store.getSnapshot()?.projectRoot ??
+      null;
+    if (!currentRoot) {
+      return { ok: true, candidate: null };
+    }
+    const expectedInstanceId = this.store.getProjectInstanceId();
+    const detected = await this.api.detect(currentRoot);
+    if (
+      this.snapshot.trackedProjectRoot !== currentRoot ||
+      this.store.getProjectInstanceId() !== expectedInstanceId
+    ) {
+      return detected;
+    }
+    if (!detected.ok) return detected;
+    if (detected.candidate) {
+      this.ignoredRecoveryFiles.delete(this.recoveryKey(detected.candidate));
+    }
+    this.snapshot = {
+      ...this.snapshot,
+      recoveryCandidate: detected.candidate,
+    };
+    return detected;
   }
 
   async dispose(): Promise<void> {

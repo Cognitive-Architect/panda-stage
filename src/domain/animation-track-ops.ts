@@ -420,6 +420,15 @@ export function applyTargetKeyMoves<TTrack extends AnimationTrack>(
   return changed ? nextTracks : (tracks as TTrack[]);
 }
 
+/** Validate explicit Shot endpoints before looking up the authored character keys. */
+export function characterKeyRetimeInput(fromTimeMs: number, toTimeMs: number): TargetKeysRetimeInput {
+  if (!isValidFrameTime(fromTimeMs)) throw new Error('源关键帧时间必须在项目帧网格上。');
+  if (!isValidFrameTime(toTimeMs)) throw new Error('目标时间必须在项目帧网格上。');
+  if (fromTimeMs === 0) throw new Error('0 秒基础姿势关键帧不可移动。');
+  if (toTimeMs === 0) throw new Error('关键帧不能移动到 0 秒基础姿势位置。');
+  return { fromTimesMs: [fromTimeMs], deltaMs: toTimeMs - fromTimeMs };
+}
+
 /** Atomically retime a batch of composite keys for `target`. */
 export function retimeTargetKeys<TTrack extends AnimationTrack>(
   tracks: readonly TTrack[],
@@ -655,22 +664,5 @@ export function retimeTargetKeySpanDuration<TTrack extends AnimationTrack>(
 ): TTrack[] {
   const plan = planTargetKeySpanDuration(tracks, target, shotDurationMs, input);
   if (!plan.changed) return tracks as TTrack[];
-  const moveMap = new Map(
-    plan.moves.map((move) => [move.fromTimeMs, move.toTimeMs]),
-  );
-  return tracks.map((track) => {
-    if (!sameAnimationTarget(track.target, target)) return track;
-    if (!track.keys.some((key) => moveMap.has(key.timeMs))) return track;
-    return AnimationTrackSchema.parse({
-      ...track,
-      keys: track.keys
-        .map((key) => {
-          const nextTimeMs = moveMap.get(key.timeMs);
-          return nextTimeMs !== undefined
-            ? { ...key, timeMs: nextTimeMs }
-            : key;
-        })
-        .sort((left, right) => left.timeMs - right.timeMs),
-    }) as TTrack;
-  });
+  return applyTargetKeyMoves(tracks, target, plan.moves);
 }

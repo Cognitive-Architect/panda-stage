@@ -1,23 +1,13 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
-  ExportPreparationCancelRequestSchema,
-  ExportPreparationCancelResponseSchema,
-  ExportPreparationDiscardRequestSchema,
-  ExportPreparationDiscardResponseSchema,
-  ExportPreparationRequestSchema,
-  ExportPreparationResponseSchema,
-  ExportPreparationSelectOutputRequestSchema,
-  ExportPreparationSelectOutputResponseSchema,
-  ExportPreparationSnapshotStatusRequestSchema,
-  ExportPreparationSnapshotStatusResponseSchema,
   type ExportPreparationSelectOutputRequest,
 } from '../../shared/export-preparation-types';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { exportPreparationInvoke } from '../../shared/ipc/invoke/export';
 import { ExportPreparationService } from '../services/ExportPreparationService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 interface ExportPreparationIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -28,80 +18,68 @@ interface ExportPreparationIpcDependencies {
   ) => Promise<string | null>;
 }
 
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error('IPC ' + channel + ' rejected: target window is unavailable.');
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('IPC ' + channel + ' rejected: untrusted sender.');
-  }
-  return expectedWindow;
-}
-
 export function registerExportPreparationIpcHandlers(
   dependencies: ExportPreparationIpcDependencies,
 ): () => void {
-  ipcMain.handle(
-    IPC_CHANNELS.EXPORT_PREPARATION_SELECT_OUTPUT,
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
+    exportPreparationInvoke.selectOutput,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.EXPORT_PREPARATION_SELECT_OUTPUT,
+        exportPreparationInvoke.selectOutput.channel,
       );
       const request =
-        ExportPreparationSelectOutputRequestSchema.parse(rawRequest);
+        exportPreparationInvoke.selectOutput.request.parse(rawRequest);
       const selectedPath = await dependencies.selectOutputPath(window, request);
-      return ExportPreparationSelectOutputResponseSchema.parse(
+      return exportPreparationInvoke.selectOutput.response.parse(
         await dependencies.service.selectOutput(request, selectedPath),
       );
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.EXPORT_PREPARATION_START,
+  ipc.handle(
+    exportPreparationInvoke.prepare,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.EXPORT_PREPARATION_START,
+        exportPreparationInvoke.prepare.channel,
       );
-      const request = ExportPreparationRequestSchema.parse(rawRequest);
-      return ExportPreparationResponseSchema.parse(
+      const request = exportPreparationInvoke.prepare.request.parse(rawRequest);
+      return exportPreparationInvoke.prepare.response.parse(
         await dependencies.service.prepare(request),
       );
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.EXPORT_PREPARATION_CANCEL,
+  ipc.handle(
+    exportPreparationInvoke.cancel,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.EXPORT_PREPARATION_CANCEL,
+        exportPreparationInvoke.cancel.channel,
       );
-      const request = ExportPreparationCancelRequestSchema.parse(rawRequest);
-      return ExportPreparationCancelResponseSchema.parse({
+      const request = exportPreparationInvoke.cancel.request.parse(rawRequest);
+      return exportPreparationInvoke.cancel.response.parse({
         accepted: dependencies.service.cancel(request.attemptId),
       });
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.EXPORT_PREPARATION_DISCARD,
+  ipc.handle(
+    exportPreparationInvoke.discard,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.EXPORT_PREPARATION_DISCARD,
+        exportPreparationInvoke.discard.channel,
       );
-      const request = ExportPreparationDiscardRequestSchema.parse(rawRequest);
-      return ExportPreparationDiscardResponseSchema.parse({
+      const request = exportPreparationInvoke.discard.request.parse(rawRequest);
+      return exportPreparationInvoke.discard.response.parse({
         discarded: await dependencies.service.discard(
           request.selectionId,
           request.snapshotId,
@@ -110,27 +88,23 @@ export function registerExportPreparationIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.EXPORT_PREPARATION_SNAPSHOT_STATUS,
+  ipc.handle(
+    exportPreparationInvoke.getSnapshotRetryStatus,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.EXPORT_PREPARATION_SNAPSHOT_STATUS,
+        exportPreparationInvoke.getSnapshotRetryStatus.channel,
       );
       const request =
-        ExportPreparationSnapshotStatusRequestSchema.parse(rawRequest);
-      return ExportPreparationSnapshotStatusResponseSchema.parse(
+        exportPreparationInvoke.getSnapshotRetryStatus.request.parse(rawRequest);
+      return exportPreparationInvoke.getSnapshotRetryStatus.response.parse(
         await dependencies.service.getSnapshotRetryStatus(request.snapshotId),
       );
     },
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_PREPARATION_SELECT_OUTPUT);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_PREPARATION_START);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_PREPARATION_CANCEL);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_PREPARATION_DISCARD);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_PREPARATION_SNAPSHOT_STATUS);
+    ipc.dispose();
   };
 }

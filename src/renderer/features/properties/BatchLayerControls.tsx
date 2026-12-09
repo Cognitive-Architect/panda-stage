@@ -22,11 +22,12 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
   const editable = selected.filter((layer) => !layer.locked);
   const duplicable = editable.filter((layer) => layer.source.kind === 'animation' && layer.animationPlayback);
   const recenterable = editable.flatMap((layer) => {
-    if (layer.animationClip?.version !== 2) return [];
-    const basis = layer.animationClip.targetBases[0]!;
+    const motion = layer.shotMotion;
+    const basis = motion?.graphicBasis;
+    if (!motion || !basis) return [];
     const x = basis.sourceCanvas.width / 2;
     const y = basis.sourceCanvas.height / 2;
-    if ((basis.pivot.x === x && basis.pivot.y === y) || layerHasNonNeutralMotion(layer.animationClip, basis.target)) return [];
+    if ((basis.pivot.x === x && basis.pivot.y === y) || layerHasNonNeutralMotion(motion, basis.target)) return [];
     return [{ id: layer.id, x, y }];
   });
   const pendingDelete = deleteSelection?.revision === snapshot.revision &&

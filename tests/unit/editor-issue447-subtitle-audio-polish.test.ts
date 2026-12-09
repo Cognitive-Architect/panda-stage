@@ -94,7 +94,9 @@ describe('Issue #447 subtitle authoring and AudioClip UX correction', () => {
     expect(clip).toContain('className="timeline-audio-trim-grip"');
     expect(clip).toContain('title="拖动右端调整配音时长"');
     expect(clip).toContain('aria-label="调整配音结束时间"');
-    expect(clip).toContain("data-trimming={String(Boolean(dragRef.current))}");
+    expect(clip).toContain('data-trimming={String(previewEndMs !== null)}');
+    expect(clip).toContain('useClipPointerSession<DragState>');
+    expect(clip).toContain('gesture.finish(event)');
     expect(clip).toContain('dialogueStore.resizeBoundAudioEnd');
     expect(gesture).toContain("completion !== 'pointerup'");
     expect(clip).not.toContain('resizeBoundAudioStart');

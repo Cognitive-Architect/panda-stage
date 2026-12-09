@@ -322,7 +322,7 @@ it('keeps a copy A selection out of copy B and only edits B after an explicit re
     expect(rotationKeys(edited, COPY_A)).toEqual(copyABefore);
     expect(rotationKeys(edited, ACTION_ID)).toEqual([0, 42, 250, 1000]);
     expect(edited.shots[0]!.layers.find((layer) => layer.id === rig.layerId)!
-      .animationClip?.tracks ?? []).toEqual([]);
+      .shotMotion?.tracks ?? []).toEqual([]);
   } finally {
     await lane.cleanup();
   }

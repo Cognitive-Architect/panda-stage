@@ -1,8 +1,8 @@
 import { invertAffineMatrix, multiplyAffineMatrices } from '../shared/affine-matrix';
 import { characterPartSourceBounds } from './geometry/characterPartLayout';
 import {
-  AnimationClipV0Schema, TargetLocalPivotSchema, sameAnimationTarget,
-  type AnimationClipV0, type CharacterPartTargetBasis, type CharacterPartTargetRef,
+  hasAdaptiveBasis, TargetLocalPivotSchema, sameAnimationTarget,
+  type AdaptiveShotMotion, type CharacterPartTargetBasis, type CharacterPartTargetRef,
   type TargetLocalPivot,
 } from './models/animationCore';
 import {
@@ -18,7 +18,7 @@ function point(matrix: CharacterPartTransform, x: number, y: number) {
   return { x: matrix.a * x + matrix.c * y + matrix.tx, y: matrix.b * x + matrix.d * y + matrix.ty };
 }
 
-export function characterPartPivotInClip(basis: CharacterPartTargetBasis, fixedCenter: AnimationClipV0['fixedCharacterCenter']) {
+export function characterPartPivotInClip(basis: CharacterPartTargetBasis, fixedCenter: AdaptiveShotMotion['adaptiveBasis']['fixedCharacterCenter']) {
   const pivot = point(basis.baseTransform, basis.pivot.x, basis.pivot.y);
   return { x: pivot.x - fixedCenter.x, y: pivot.y - fixedCenter.y };
 }
@@ -28,21 +28,18 @@ function sameTarget(left: CharacterPartTargetRef, right: { kind: string; layerId
 }
 
 /** Capture source geometry once, never a rendered frame's bounds or bitmap. */
-export function createCharacterPartAnimationClip(project: Project, shotId: string, layerId: string): AnimationClipV0 {
+export function createCharacterPartAnimationClip(project: Project, shotId: string, layerId: string): AdaptiveShotMotion {
   const layer = project.shots.find(shot => shot.id === shotId)?.layers.find(entry => entry.id === layerId);
   if (!layer || layer.source.kind !== 'character') throw new Error('Animation requires a Character Layer.');
   const characterId = layer.source.characterId;
   const character = project.characters.find(entry => entry.id === characterId);
   if (!character || character.mode !== 'adaptive-parts') throw new Error('Animation requires an Adaptive Parts Character.');
   // Re-entering animation must not silently recapture Library changes.
-  if (layer.animationClip) {
-    if (layer.animationClip.version !== 1) throw new Error('Character Layer requires a Character Animation Clip v1.');
-    return structuredClone(layer.animationClip);
-  }
-  return captureCharacterPartAnimationBasis(project, character, layerId);
+  if (hasAdaptiveBasis(layer.shotMotion)) return structuredClone(layer.shotMotion);
+  return { ...captureCharacterPartAnimationBasis(project, character, layerId), tracks: layer.shotMotion?.tracks ?? [] };
 }
 
-export function captureCharacterPartAnimationBasis(project: Project, character: AdaptivePartsCharacter, layerId: string): AnimationClipV0 {
+export function captureCharacterPartAnimationBasis(project: Project, character: AdaptivePartsCharacter, layerId: string): AdaptiveShotMotion {
   const sourcePosePoints: { x: number; y: number }[] = [];
   const targetBases = character.parts.map((part): CharacterPartTargetBasis => {
     const bounds = characterPartSourceBounds(part, project.animations, project.assets);
@@ -61,11 +58,7 @@ export function captureCharacterPartAnimationBasis(project: Project, character: 
     };
   });
   const xs = sourcePosePoints.map(p => p.x), ys = sourcePosePoints.map(p => p.y);
-  return AnimationClipV0Schema.parse({
-    version: 1,
-    fixedCharacterCenter: { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 },
-    targetBases, tracks: [],
-  });
+  return { adaptiveBasis: { fixedCharacterCenter: { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: (Math.min(...ys) + Math.max(...ys)) / 2 }, parts: targetBases }, tracks: [] };
 }
 
 export function characterFaceAndMouthPartIds(character: AdaptivePartsCharacter): Set<string> {
@@ -126,12 +119,12 @@ export function resolveCharacterActionPartBasis(
 
 /** Overlay owned properties on the instance pose, then carry the head with the authored anchor. */
 export function resolveLayeredCharacterPartTransforms(
-  clip: AnimationClipV0,
+  clip: AdaptiveShotMotion,
   character: AdaptivePartsCharacter,
   baseValues: readonly EvaluatedAnimationValue[],
   layered: { action: LayeredCharacterAction; localTimeMs: number },
 ): ReadonlyMap<string, CharacterPartTransform> {
-  const layerId = clip.targetBases[0]?.target.layerId;
+  const layerId = clip.adaptiveBasis.parts[0]?.target.layerId;
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
   const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
@@ -142,36 +135,36 @@ export function resolveLayeredCharacterPartTransforms(
   function calibratedBasis(basis: CharacterPartTargetBasis): CharacterPartTargetBasis {
     return resolveCharacterActionPartBasis(basis, layered.action, protectedParts);
   }
-  const anchor = clip.targetBases.find(({ target }) => target.partId === layered.action.headAnchorPartId);
+  const anchor = clip.adaptiveBasis.parts.find(({ target }) => target.partId === layered.action.headAnchorPartId);
   let headDelta: CharacterPartTransform | undefined;
   if (anchor && !protectedParts.has(anchor.target.partId)) {
-    const before = composeAnimatedCharacterPartTransform(anchor, clip.fixedCharacterCenter, baseValues);
+    const before = composeAnimatedCharacterPartTransform(anchor, clip.adaptiveBasis.fixedCharacterCenter, baseValues);
     const inverse = invertAffineMatrix(before);
     if (inverse) {
-      const after = composeAnimatedCharacterPartTransform(calibratedBasis(anchor), clip.fixedCharacterCenter, values);
+      const after = composeAnimatedCharacterPartTransform(calibratedBasis(anchor), clip.adaptiveBasis.fixedCharacterCenter, values);
       headDelta = multiplyAffineMatrices(after, inverse);
     }
   }
   const followers = new Set([...protectedParts, ...(character.headMotionBinding?.partIds ?? [])]);
-  return new Map(clip.targetBases.map((basis) => {
+  return new Map(clip.adaptiveBasis.parts.map((basis) => {
     const id = basis.target.partId;
-    const transform = composeAnimatedCharacterPartTransform(calibratedBasis(basis), clip.fixedCharacterCenter, values);
+    const transform = composeAnimatedCharacterPartTransform(calibratedBasis(basis), clip.adaptiveBasis.fixedCharacterCenter, values);
     return [id, headDelta && id !== anchor?.target.partId && followers.has(id)
       ? multiplyAffineMatrices(headDelta, transform) : transform];
   }));
 }
 
 /** Resolve only the frozen instance identity, never current Library Part membership. */
-export function resolveCharacterPartAnimationBasis(clip: AnimationClipV0, target: CharacterPartTargetRef): CharacterPartTargetBasis {
-  const basis = clip.targetBases.find(entry => sameTarget(entry.target, target));
+export function resolveCharacterPartAnimationBasis(clip: AdaptiveShotMotion, target: CharacterPartTargetRef): CharacterPartTargetBasis {
+  const basis = clip.adaptiveBasis.parts.find(entry => sameTarget(entry.target, target));
   if (!basis) throw new Error(`Unknown animation target ${target.layerId}/${target.partId}.`);
   return basis;
 }
 
 /** Explicit calibration is permitted only while this target has no non-neutral keys. */
 export function recalibrateCharacterPartAnimationPivot(
-  clip: AnimationClipV0, target: CharacterPartTargetRef, pivot: TargetLocalPivot,
-): AnimationClipV0 {
+  clip: AdaptiveShotMotion, target: CharacterPartTargetRef, pivot: TargetLocalPivot,
+): AdaptiveShotMotion {
   resolveCharacterPartAnimationBasis(clip, target);
   const authored = clip.tracks.some(track =>
     track.target.kind === 'character-part' && sameTarget(track.target, target) && track.keys.some(key =>
@@ -179,7 +172,7 @@ export function recalibrateCharacterPartAnimationPivot(
   ));
   if (authored) throw new Error('Animation pivot is fixed after non-neutral animation is authored; clear the target animation before recalibrating.');
   const safePivot = TargetLocalPivotSchema.parse(pivot);
-  return { ...clip, targetBases: clip.targetBases.map(basis => sameTarget(basis.target, target) ? { ...basis, pivot: safePivot } : basis) };
+  return { ...clip, adaptiveBasis: { ...clip.adaptiveBasis, parts: clip.adaptiveBasis.parts.map(basis => sameTarget(basis.target, target) ? { ...basis, pivot: safePivot } : basis) } };
 }
 
 /**
@@ -189,7 +182,7 @@ export function recalibrateCharacterPartAnimationPivot(
  */
 export function composeAnimatedCharacterPartTransform(
   basis: CharacterPartTargetBasis,
-  fixedCenter: AnimationClipV0['fixedCharacterCenter'],
+  fixedCenter: AdaptiveShotMotion['adaptiveBasis']['fixedCharacterCenter'],
   values: readonly EvaluatedAnimationValue[],
 ): CharacterPartTransform {
   let offsetX = 0, offsetY = 0, rotationDeg = 0, scaleX = 1, scaleY = 1;

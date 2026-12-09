@@ -1,4 +1,4 @@
-import {
+import { hasAdaptiveBasis,
   captureCharacterPartAnimationBasis, characterFaceAndMouthPartIds, evaluateShotAtTime,
   resolveBodyPosePartProperties, resolveLayerVisualParts,
   type AdaptivePartsCharacter, type AnimationProperty, type CharacterBodyPose, type CharacterPartAnimationTrack,
@@ -11,7 +11,7 @@ export function createBodyPoseThumbnailScene(project: Project, shot: Shot, layer
       id: layerId, name: character.name, source: { kind: 'character', characterId: character.id },
       anchor: 'center', x: 0, y: 0, scaleX: 1, scaleY: 1, flipX: false,
       rotationDeg: 0, opacity: 1, locked: false, visible: true, zIndex: 0,
-      animationClip: captureCharacterPartAnimationBasis(project, character, layerId),
+      shotMotion: captureCharacterPartAnimationBasis(project, character, layerId),
     };
     const isolated: Shot = { ...shot, layers: [layer], timelineEvents: [], dialogues: [], audioClips: [], backgroundLayerId: null };
     const evaluated = evaluateShotAtTime(isolated, 0, project);
@@ -25,7 +25,7 @@ export function createBodyPoseThumbnailScene(project: Project, shot: Shot, layer
 
     const expression = character.expressions?.find(({ id }) => id === character.defaultExpressionId);
     const appearanceKey = JSON.stringify([
-      shot.id, layerId, character.id, layer.animationClip, character.faceBinding, expression, visual.parts,
+      shot.id, layerId, character.id, layer.shotMotion, character.faceBinding, expression, visual.parts,
       assets.map(({ id, sha256, width, height }) => [id, sha256, width, height]),
       [...characterFaceAndMouthPartIds(character)].sort(),
     ]);
@@ -39,18 +39,18 @@ export type BodyPoseThumbnailScene = NonNullable<ReturnType<typeof createBodyPos
 
 export function evaluateBodyPoseThumbnail(scene: BodyPoseThumbnailScene, pose: CharacterBodyPose) {
   const layer = scene.shot.layers[0]!;
-  const clip = layer.animationClip;
-  if (clip?.version !== 1) return null;
+  const clip = layer.shotMotion;
+  if (!hasAdaptiveBasis(clip)) return null;
   const protectedParts = characterFaceAndMouthPartIds(scene.character);
   const tracks: CharacterPartAnimationTrack[] = [];
   for (const part of pose.parts) {
-    const basis = clip.targetBases.find(({ target, visible }) => visible && target.partId === part.partId);
+    const basis = clip.adaptiveBasis.parts.find(({ target, visible }) => visible && target.partId === part.partId);
     if (!basis || protectedParts.has(part.partId)) return null;
     const properties = resolveBodyPosePartProperties(part, clip);
     for (const [property, value] of Object.entries(properties)) {
       tracks.push({ target: basis.target, property: property as AnimationProperty, keys: [{ timeMs: 0, value, interpolationToNext: 'step' }] });
     }
   }
-  const shot: Shot = { ...scene.shot, layers: [{ ...layer, animationClip: { ...clip, tracks } }] };
+  const shot: Shot = { ...scene.shot, layers: [{ ...layer, shotMotion: { ...clip, tracks } }] };
   return { project: { ...scene.project, shots: [shot] }, evaluated: evaluateShotAtTime(shot, 0, scene.project) };
 }

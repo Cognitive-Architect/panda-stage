@@ -26,6 +26,10 @@ import {
   NativeCloseSyncRequestSchema,
   NativeCloseSyncResponseSchema,
 } from '../../src/shared/native-close-sync';
+import {
+  RecoveryDiscardResponseSchema,
+  RecoverySelectionRequestSchema,
+} from '../../src/shared/recovery-api';
 
 describe('IPC channel registry', () => {
   it('keeps every channel unique and namespaced', () => {
@@ -89,6 +93,7 @@ describe('IPC channel registry', () => {
       'recovery:detect',
       'recovery:restore',
       'recovery:ignore',
+      'recovery:discard',
       'fla:inspect-choose',
       'fla:inspection-started',
       'fla:cancel',
@@ -326,6 +331,30 @@ describe('IPC contracts', () => {
     expect(
       ExportCancelRequestSchema.safeParse({ jobId, command: 'taskkill /f' })
         .success,
+    ).toBe(false);
+  });
+
+  it('validates strict recovery:discard selection and response payloads (#1611 R06)', () => {
+    const request = {
+      projectRoot: 'C:\\demo.pandastage',
+      recoveryFilePath:
+        'C:\\demo.pandastage\\recovery\\10000000-0000-4000-8000-000000000001.1796551539397.recovery.json',
+    };
+    expect(RecoverySelectionRequestSchema.parse(request)).toEqual(request);
+    expect(
+      RecoverySelectionRequestSchema.safeParse({
+        ...request,
+        force: true,
+      }).success,
+    ).toBe(false);
+    expect(
+      RecoveryDiscardResponseSchema.parse({ ok: true, discarded: true }),
+    ).toEqual({ ok: true, discarded: true });
+    expect(
+      RecoveryDiscardResponseSchema.safeParse({
+        ok: true,
+        discarded: false,
+      }).success,
     ).toBe(false);
   });
 });

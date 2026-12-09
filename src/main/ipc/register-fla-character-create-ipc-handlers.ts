@@ -1,17 +1,17 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
-  FlaCharacterCreateRequestSchema,
-  FlaCharacterCreateResponseSchema,
-  FlaCharacterCreateStatusRequestSchema,
-  FlaCharacterCreateStatusResponseSchema,
   type FlaCharacterCreateRequest,
   type FlaCharacterCreateOutcome,
 } from '../../shared/fla-character-create-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import {
   FlaCharacterCreateService,
   FlaCharacterCreateServiceError,
 } from '../services/FlaCharacterCreateService';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA character creation IPC sender');
 
 export interface FlaCharacterCreateIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -22,12 +22,6 @@ export interface FlaCharacterCreateIpcDependencies {
   ) => void | Promise<void>;
 }
 
-function assertTrustedSender(event: IpcMainInvokeEvent, expectedWindow: BrowserWindow | null): void {
-  if (!expectedWindow || expectedWindow.isDestroyed() || event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('Untrusted FLA character creation IPC sender');
-  }
-}
-
 function failure(error: unknown, operationId?: string) {
   const code = error instanceof FlaCharacterCreateServiceError
     ? error.code
@@ -35,7 +29,7 @@ function failure(error: unknown, operationId?: string) {
   const message = error instanceof Error
     ? error.message.slice(0, 1_000)
     : 'FLA character creation failed.';
-  return FlaCharacterCreateResponseSchema.parse({
+  return flaInvoke.createCharacterFromParts.response.parse({
     ok: false,
     status: 'ERROR',
     ...(operationId ? { operationId } : {}),
@@ -46,9 +40,11 @@ function failure(error: unknown, operationId?: string) {
 export function registerFlaCharacterCreateIpcHandlers(
   dependencies: FlaCharacterCreateIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
-    const parsed = FlaCharacterCreateRequestSchema.safeParse(rawRequest);
+    requireTrustedSender(event, dependencies.getMainWindow());
+    const parsed = flaInvoke.createCharacterFromParts.request.safeParse(rawRequest);
     if (!parsed.success) {
       return failure(new FlaCharacterCreateServiceError('INVALID_REQUEST', 'Invalid F1-03 Character creation request.'));
     }
@@ -59,28 +55,27 @@ export function registerFlaCharacterCreateIpcHandlers(
       return failure(error, parsed.data.operationId);
     }
     await dependencies.afterCommitBeforeResponse?.(parsed.data, result);
-    return FlaCharacterCreateResponseSchema.parse({ ok: true, status: 'COMMITTED', result });
+    return flaInvoke.createCharacterFromParts.response.parse({ ok: true, status: 'COMMITTED', result });
   };
 
   const status = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
-    const parsed = FlaCharacterCreateStatusRequestSchema.safeParse(rawRequest);
+    requireTrustedSender(event, dependencies.getMainWindow());
+    const parsed = flaInvoke.getCharacterCreateStatus.request.safeParse(rawRequest);
     if (!parsed.success) {
-      return FlaCharacterCreateStatusResponseSchema.parse({
+      return flaInvoke.getCharacterCreateStatus.response.parse({
         ok: false,
         status: 'ERROR',
         error: { code: 'INVALID_REQUEST', message: 'Invalid F1-03 operation status request.' },
       });
     }
-    return FlaCharacterCreateStatusResponseSchema.parse(
+    return flaInvoke.getCharacterCreateStatus.response.parse(
       await dependencies.service.getStatus(parsed.data),
     );
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE, commit);
-  ipcMain.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS, status);
+  ipc.handle(flaInvoke.createCharacterFromParts, commit);
+  ipc.handle(flaInvoke.getCharacterCreateStatus, status);
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_CHARACTER_CREATE);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS);
+    ipc.dispose();
   };
 }

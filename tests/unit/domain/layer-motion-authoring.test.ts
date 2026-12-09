@@ -1,19 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  AnimationClipSchema,
+  ShotMotionSchema,
   AnimationTargetRefSchema,
   AnimationTrackSchema,
-  LayerAnimationClipSchema,
-  LayerAnimationTrackSchema,
   LayerMotionService,
   LayerSchema,
   LayerService,
-  PROJECT_SCHEMA_VERSION,
   PositionProjectService,
   ProjectSchema,
-  ProjectV20Schema,
-  ProjectV21Schema,
   ShotService,
   editAnimationPropertyKey,
   evaluateAnimationEase,
@@ -28,7 +23,6 @@ import {
   layerCompositeKeyEasing,
   layerCompositeKeyTimes,
   hasLayerCompositeKeyOutgoingInterval,
-  migrateProject,
   normalizeAngleDeg360,
   recognizePositionChain,
   resolveLayerVisualParts,
@@ -125,7 +119,7 @@ describe('native background tiles (#1286)', () => {
     source.scaleX = 3.2;
     source.scaleY = 2;
     const staticResult = layerService.generateBackgroundTiles(project, shotId, layerId, { mode: 'static' });
-    expect(staticResult.layers.map(({ x, y, animationClip }) => [x, y, animationClip])).toEqual(
+    expect(staticResult.layers.map(({ x, y, shotMotion }) => [x, y, shotMotion])).toEqual(
       [180, 540, 900].flatMap((y) => [320, 960, 1600].map((x) => [x, y, undefined])),
     );
     expect(staticResult.project.shots[0]!.layers.find((layer) => layer.id === layerId)).toEqual(source);
@@ -216,7 +210,7 @@ describe('native converging flight (#1288)', () => {
     const run = (seed: number) => layerService.generateConvergingFlight(project, shotId, layerId, { ...input, seed });
     const result = run(42);
     const tracks = (bake: typeof result) => bake.layers.map((layer) =>
-      layer.animationClip?.version === 2 && layer.animationClip.tracks.map(({ property, keys }) => ({ property, keys })));
+      layer.shotMotion?.graphicBasis && layer.shotMotion.tracks.map(({ property, keys }) => ({ property, keys })));
     expect(tracks(result)).toEqual(tracks(run(42)));
     expect(tracks(result)).not.toEqual(tracks(run(0)));
     const shot = result.project.shots[0]!;
@@ -304,16 +298,16 @@ describe('AnimationTargetRef and v21 migration contract (#1140)', () => {
       { 'transform.offsetX': 60, 'transform.rotationDeg': 45 },
     );
     const layer = authored.shots[0]!.layers.find((l) => l.id === layerId)!;
-    const clip = layer.animationClip!;
-    expect(clip.version).toBe(2);
+    const clip = layer.shotMotion!;
+    expect(clip.graphicBasis).toBeDefined();
     expect(clip).not.toHaveProperty('fixedCharacterCenter');
     expect(clip).not.toHaveProperty('characterContext');
-    expect(AnimationClipSchema.parse(clip)).toEqual(clip);
-    expect(LayerAnimationClipSchema.parse(clip)).toEqual(clip);
+    expect(ShotMotionSchema.parse(clip)).toEqual(clip);
+    expect(ShotMotionSchema.parse(clip)).toEqual(clip);
 
     // Mixing character-part track into v2 fails.
     expect(
-      LayerAnimationClipSchema.safeParse({
+      ShotMotionSchema.safeParse({
         ...clip,
         tracks: [
           {
@@ -334,17 +328,14 @@ describe('AnimationTargetRef and v21 migration contract (#1140)', () => {
     });
     const fakeSeqProject = structuredClone(seqPlaced.project);
     const seqLayer = fakeSeqProject.shots[0]!.layers.find((l) => l.id === seqPlaced.layer.id)!;
-    seqLayer.animationClip = {
-      version: 2,
-      targetBases: [
-        {
-          target: { kind: 'layer', layerId: seqLayer.id },
-          animationId: IDS.animation,
-          baseTransform: { x: 500, y: 400, scaleX: 1, scaleY: 1, rotationDeg: 0 },
-          sourceCanvas: { width: 1000, height: 1000 },
-          pivot: { space: 'target-local', x: 500, y: 500 },
-        },
-      ],
+    seqLayer.shotMotion = {
+      graphicBasis: {
+        target: { kind: 'layer', layerId: seqLayer.id },
+        animationId: IDS.animation,
+        baseTransform: { x: 500, y: 400, scaleX: 1, scaleY: 1, rotationDeg: 0 },
+        sourceCanvas: { width: 1000, height: 1000 },
+        pivot: { space: 'target-local', x: 500, y: 500 },
+      },
       tracks: [],
     };
     expect(ProjectSchema.safeParse(fakeSeqProject).success).toBe(false);
@@ -354,42 +345,15 @@ describe('AnimationTargetRef and v21 migration contract (#1140)', () => {
     expect(
       LayerSchema.safeParse({
         ...assetLayer,
-        animationClip: {
+        shotMotion: {
           ...clip,
-          targetBases: [{ ...clip.targetBases[0], target: { kind: 'layer', layerId: assetLayer.id } }],
+          graphicBasis: { ...clip.graphicBasis, target: { kind: 'layer', layerId: assetLayer.id } },
           tracks: clip.tracks.map((t) => ({ ...t, target: { kind: 'layer', layerId: assetLayer.id } })),
         },
       }).success,
     ).toBe(false);
   });
 
-  it('upgrades v21 Character Clip v1 losslessly to the current Project version and keeps v21 closed to Layer Clip v2', () => {
-    const currentCharacter = animationCoreFixture().project;
-    const v21Character = { ...structuredClone(currentCharacter), schemaVersion: 21 };
-    expect(ProjectV21Schema.parse(v21Character)).toEqual(v21Character);
-    expect(ProjectV20Schema.safeParse({ ...currentCharacter, schemaVersion: 20 }).success).toBe(false);
-
-    const migrated = migrateProject(v21Character);
-    expect(migrated).toEqual({ ...v21Character, schemaVersion: PROJECT_SCHEMA_VERSION });
-    expect(migrateProject(migrated)).toEqual(migrated);
-
-    // Existing Character v1 path continues evaluating properly post-migration.
-    const charLayer = migrated.shots[0]!.layers.find((l) => l.animationClip?.version === 1)!;
-    const evaluated = evaluateShotAtTime(migrated.shots[0]!, 500, migrated).layers.find(
-      (l) => l.id === charLayer.id,
-    )!;
-    expect(evaluated.animationValues?.[0]?.value).toBe(135);
-
-    // Frozen v21 reader rejects Layer Clip v2.
-    const { project, shotId, layerId } = zeroCharacterGraphicProject();
-    const withV2Clip = service.applyKeys(
-      project,
-      { shotId, layerId, timeMs: 500 },
-      { 'transform.offsetX': 25 },
-    );
-    expect(ProjectV21Schema.safeParse({ ...withV2Clip, schemaVersion: 21 }).success).toBe(false);
-    expect(() => migrateProject({ ...withV2Clip, schemaVersion: 21 })).toThrow();
-  });
 });
 
 describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', () => {
@@ -476,8 +440,8 @@ describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', 
     const duped = new ShotService().duplicate(authored, base.shotId);
     const dupLayerA = duped.shots[1]!.layers.find((l) => l.name === authored.shots[0]!.layers.find((x) => x.id === layerA)!.name)!;
     expect(dupLayerA.id).not.toBe(layerA);
-    expect(dupLayerA.animationClip?.targetBases[0]?.target.layerId).toBe(dupLayerA.id);
-    expect(dupLayerA.animationClip?.tracks.every((t) => t.target.layerId === dupLayerA.id)).toBe(true);
+    expect(dupLayerA.shotMotion?.graphicBasis?.target.layerId).toBe(dupLayerA.id);
+    expect(dupLayerA.shotMotion?.tracks.every((t) => t.target.layerId === dupLayerA.id)).toBe(true);
   });
 
   it('composes rotation & scale cleanly around a non-zero pivot even with base rotation & scale', () => {
@@ -546,8 +510,8 @@ describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', 
     );
     const rotLayer = onlyRot.shots[0]!.layers.find((l) => l.id === layerId)!;
     expect(rotLayer.rotationDeg).toBe(0);
-    expect(rotLayer.animationClip?.version).toBe(2);
-    expect(rotLayer.animationClip?.tracks.map((t) => t.property)).toEqual(['transform.rotationDeg']);
+    expect(rotLayer.shotMotion?.graphicBasis).toBeDefined();
+    expect(rotLayer.shotMotion?.tracks.map((t) => t.property)).toEqual(['transform.rotationDeg']);
 
     // Auto-Key OFF without Clip updates static Layer without creating Clip.
     const noClipStatic = service.applyTransform(
@@ -558,7 +522,7 @@ describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', 
     const noClipLayer = noClipStatic.shots[0]!.layers.find((l) => l.id === layerId)!;
     expect(noClipLayer.x).toBe(650);
     expect(noClipLayer.y).toBe(420);
-    expect(noClipLayer.animationClip).toBeUndefined();
+    expect(noClipLayer.shotMotion).toBeUndefined();
 
     // Auto-Key OFF WITH Clip at non-0ms back-solves existing key and updates BOTH static Layer & Basis together.
     const shifted = service.applyTransform(
@@ -570,9 +534,9 @@ describe('LayerMotionService Character=0 authoring, pivot & ownership (#1140)', 
     expect(shiftedLayer.x).toBe(550);
     expect(shiftedLayer.y).toBe(380);
     expect(shiftedLayer.rotationDeg).toBe(15); // 60 displayed - 45 relative track
-    expect(shiftedLayer.animationClip?.version).toBe(2);
-    if (shiftedLayer.animationClip?.version !== 2) throw new Error('v2');
-    expect(shiftedLayer.animationClip.targetBases[0]!.baseTransform).toMatchObject({
+    expect(shiftedLayer.shotMotion?.graphicBasis).toBeDefined();
+    if (!shiftedLayer.shotMotion?.graphicBasis) throw new Error('v2');
+    expect(shiftedLayer.shotMotion.graphicBasis!.baseTransform).toMatchObject({
       x: 550,
       y: 380,
       rotationDeg: 15,
@@ -797,12 +761,11 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
           { timeMs: 500, value: multiplier, interpolationToNext: 'linear' as const },
         ],
       };
-      expect(LayerAnimationTrackSchema.parse(candidate)).toEqual(candidate);
       expect(AnimationTrackSchema.parse(candidate)).toEqual(candidate);
     }
     for (const invalid of [0, -1, NaN, Infinity, -Infinity]) {
       expect(
-        LayerAnimationTrackSchema.safeParse({
+        AnimationTrackSchema.safeParse({
           target: layerTarget,
           property: 'transform.scaleX',
           keys: [{ timeMs: 0, value: invalid, interpolationToNext: 'linear' }],
@@ -812,7 +775,7 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
 
     // Character v1 Track schema keeps the historical 0.05..20 contract unchanged.
     const charClip = animationCoreFixture().clip;
-    const partTarget = charClip.targetBases[0]!.target;
+    const partTarget = charClip.adaptiveBasis.parts[0]!.target;
     for (const illegalCharScale of [0.0025, 0.049, 20.001, 400]) {
       expect(
         AnimationTrackSchema.safeParse({
@@ -840,8 +803,8 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       { shotId, layerId, timeMs: 500, autoKey: true },
       { scaleX: 0.05 },
     );
-    const clip = shrunk.shots[0]!.layers.find((l) => l.id === layerId)!.animationClip!;
-    expect(clip.version).toBe(2);
+    const clip = shrunk.shots[0]!.layers.find((l) => l.id === layerId)!.shotMotion!;
+    expect(clip.graphicBasis).toBeDefined();
     const key500 = clip.tracks[0]!.keys.find((k) => k.timeMs === 500)!;
     expect(key500.value).toBeCloseTo(0.0025, 10);
     const evShrunk = evaluateShotAtTime(shrunk.shots[0]!, 500, shrunk).layers.find(
@@ -880,7 +843,7 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       { shotId, layerId, timeMs: 500, autoKey: true },
       { scaleX: 20 },
     );
-    const grownKey = grown.shots[0]!.layers.find((l) => l.id === layerId)!.animationClip!.tracks[0]!.keys.find(
+    const grownKey = grown.shots[0]!.layers.find((l) => l.id === layerId)!.shotMotion!.tracks[0]!.keys.find(
       (k) => k.timeMs === 500,
     )!;
     expect(grownKey.value).toBeCloseTo(400, 10);
@@ -1077,8 +1040,8 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     });
 
     const layerBefore = authored.shots[0]!.layers.find((l) => l.id === layerId)!;
-    const clipBefore = layerBefore.animationClip!;
-    if (clipBefore.version !== 2) throw new Error('Expected Clip v2.');
+    const clipBefore = layerBefore.shotMotion!;
+    if (!clipBefore.graphicBasis) throw new Error('Expected Clip v2.');
     // Author ease-in-out only on offsetX@500 while rotationDeg@500 stays linear.
     const mixedProject = ProjectSchema.parse({
       ...authored,
@@ -1090,7 +1053,7 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
                 l.id === layerId
                   ? {
                       ...l,
-                      animationClip: {
+                      shotMotion: {
                         ...clipBefore,
                         tracks: clipBefore.tracks.map((track) =>
                           track.property === 'transform.offsetX'
@@ -1129,9 +1092,9 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     );
     const unifiedLayer = unified.shots[0]!.layers.find((l) => l.id === layerId)!;
     expect(layerCompositeKeyEasing(unifiedLayer, 500)).toBe('ease-out');
-    if (unifiedLayer.animationClip?.version === 2) {
+    if (unifiedLayer.shotMotion?.graphicBasis) {
       const byProp = new Map(
-        unifiedLayer.animationClip.tracks.map((t) => [t.property, t.keys]),
+        unifiedLayer.shotMotion.tracks.map((t) => [t.property, t.keys]),
       );
       expect(byProp.get('transform.offsetX')?.find((k) => k.timeMs === 500)?.interpolationToNext).toBe('ease-out');
       expect(byProp.get('transform.rotationDeg')?.find((k) => k.timeMs === 500)?.interpolationToNext).toBe('ease-out');
@@ -1256,32 +1219,32 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     expect(dupAfter.y).toBe(beforeSource.y + 24);
     expect(dupAfter.zIndex).toBe(beforeSource.zIndex + 1);
 
-    expect(dupAfter.animationClip?.version).toBe(2);
-    if (dupAfter.animationClip?.version !== 2 || beforeSource.animationClip?.version !== 2) {
+    expect(dupAfter.shotMotion?.graphicBasis).toBeDefined();
+    if (!dupAfter.shotMotion?.graphicBasis || !beforeSource.shotMotion?.graphicBasis) {
       throw new Error('Expected Layer Clip v2');
     }
-    expect(dupAfter.animationClip.targetBases).toHaveLength(1);
-    expect(dupAfter.animationClip.targetBases[0]!.target).toEqual({
+    expect(dupAfter.shotMotion.graphicBasis).toBeDefined();
+    expect(dupAfter.shotMotion.graphicBasis!.target).toEqual({
       kind: 'layer',
       layerId: dupAfter.id,
     });
-    expect(dupAfter.animationClip.targetBases[0]!.animationId).toBe(base.definitionId);
-    expect(dupAfter.animationClip.targetBases[0]!.baseTransform).toEqual({
+    expect(dupAfter.shotMotion.graphicBasis!.animationId).toBe(base.definitionId);
+    expect(dupAfter.shotMotion.graphicBasis!.baseTransform).toEqual({
       x: beforeSource.x + 24,
       y: beforeSource.y + 24,
       scaleX: beforeSource.scaleX,
       scaleY: beforeSource.scaleY,
       rotationDeg: beforeSource.rotationDeg,
     });
-    expect(dupAfter.animationClip.targetBases[0]!.pivot).toEqual(
-      beforeSource.animationClip.targetBases[0]!.pivot,
+    expect(dupAfter.shotMotion.graphicBasis!.pivot).toEqual(
+      beforeSource.shotMotion.graphicBasis!.pivot,
     );
-    expect(dupAfter.animationClip.tracks.length).toBe(beforeSource.animationClip.tracks.length);
-    expect(dupAfter.animationClip.tracks.every((t) => t.target.layerId === dupAfter.id)).toBe(true);
+    expect(dupAfter.shotMotion.tracks.length).toBe(beforeSource.shotMotion.tracks.length);
+    expect(dupAfter.shotMotion.tracks.every((t) => t.target.layerId === dupAfter.id)).toBe(true);
     expect(
-      dupAfter.animationClip.tracks.find((t) => t.property === 'transform.offsetX')?.keys[0],
+      dupAfter.shotMotion.tracks.find((t) => t.property === 'transform.offsetX')?.keys[0],
     ).toEqual(
-      beforeSource.animationClip.tracks.find((t) => t.property === 'transform.offsetX')?.keys[0],
+      beforeSource.shotMotion.tracks.find((t) => t.property === 'transform.offsetX')?.keys[0],
     );
 
     const dupEvents = shot.timelineEvents.filter((e) => e.layerId === dupAfter.id);
@@ -1365,8 +1328,8 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     );
     expect(cornerDup.layer).toMatchObject({ x: 1896, y: 1056 });
     expect(
-      cornerDup.layer.animationClip?.version === 2
-        ? cornerDup.layer.animationClip.targetBases[0]?.baseTransform
+      cornerDup.layer.shotMotion?.graphicBasis
+        ? cornerDup.layer.shotMotion.graphicBasis?.baseTransform
         : null,
     ).toMatchObject({ x: 1896, y: 1056 });
     expect(
@@ -1853,20 +1816,20 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       expect(replica.flaGraphicInstanceTransformOverrides).toEqual(
         beforeSource.flaGraphicInstanceTransformOverrides,
       );
-      expect(replica.animationClip?.version).toBe(2);
-      if (replica.animationClip?.version !== 2 || beforeSource.animationClip?.version !== 2) {
+      expect(replica.shotMotion?.graphicBasis).toBeDefined();
+      if (!replica.shotMotion?.graphicBasis || !beforeSource.shotMotion?.graphicBasis) {
         throw new Error('Expected v2 Clip');
       }
-      expect(replica.animationClip.targetBases[0]!.target.layerId).toBe(replica.id);
-      expect(replica.animationClip.targetBases[0]!.baseTransform).toMatchObject({
+      expect(replica.shotMotion.graphicBasis!.target.layerId).toBe(replica.id);
+      expect(replica.shotMotion.graphicBasis!.baseTransform).toMatchObject({
         x: replica.x,
         y: replica.y,
       });
-      expect(replica.animationClip.targetBases[0]!.pivot).toEqual(
-        beforeSource.animationClip.targetBases[0]!.pivot,
+      expect(replica.shotMotion.graphicBasis!.pivot).toEqual(
+        beforeSource.shotMotion.graphicBasis!.pivot,
       );
-      expect(replica.animationClip.tracks.every((t) => t.target.layerId === replica.id)).toBe(true);
-      expect(replica.animationClip.tracks.length).toBe(beforeSource.animationClip.tracks.length);
+      expect(replica.shotMotion.tracks.every((t) => t.target.layerId === replica.id)).toBe(true);
+      expect(replica.shotMotion.tracks.length).toBe(beforeSource.shotMotion.tracks.length);
       expect(recognizePositionChain({ shot, layer: replica }).status).toBe('editable');
     }
 
@@ -2263,9 +2226,9 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       flipX: bakedLayer.flipX,
     }).toEqual({ x: 500, y: 400, scaleX: 1.5, scaleY: 1.2, rotationDeg: 20, flipX: true });
 
-    if (bakedLayer.animationClip?.version !== 2) throw new Error('Expected v2 Clip');
-    const offsetXTrack = bakedLayer.animationClip.tracks.find((t) => t.property === 'transform.offsetX')!;
-    const offsetYTrack = bakedLayer.animationClip.tracks.find((t) => t.property === 'transform.offsetY')!;
+    if (!bakedLayer.shotMotion?.graphicBasis) throw new Error('Expected v2 Clip');
+    const offsetXTrack = bakedLayer.shotMotion.tracks.find((t) => t.property === 'transform.offsetX')!;
+    const offsetYTrack = bakedLayer.shotMotion.tracks.find((t) => t.property === 'transform.offsetY')!;
     expect(offsetXTrack.target).toEqual({ kind: 'layer', layerId: base.layerId });
     expect(offsetYTrack.target).toEqual({ kind: 'layer', layerId: base.layerId });
     expect(offsetXTrack.keys).toHaveLength(25);
@@ -2273,8 +2236,8 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     expect(offsetXTrack.keys.every((k) => isValidFrameTime(k.timeMs) && k.interpolationToNext === 'linear')).toBe(true);
     expect(offsetYTrack.keys.every((k) => isValidFrameTime(k.timeMs) && k.interpolationToNext === 'linear')).toBe(true);
     // Preserved existing rotation & scale tracks.
-    expect(bakedLayer.animationClip.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(true);
-    expect(bakedLayer.animationClip.tracks.some((t) => t.property === 'transform.scaleX')).toBe(true);
+    expect(bakedLayer.shotMotion.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(true);
+    expect(bakedLayer.shotMotion.tracks.some((t) => t.property === 'transform.scaleX')).toBe(true);
 
     const expectedSamples = sampleCubicBezierBySteps(
       { p0: { x: p0AtStart.x, y: p0AtStart.y }, p1, p2, p3 },
@@ -2294,11 +2257,11 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       ...baked,
       shots: baked.shots.map((shot) => ({
         ...shot,
-        layers: shot.layers.map((layer) => layer.id === base.layerId && layer.animationClip ? {
+        layers: shot.layers.map((layer) => layer.id === base.layerId && layer.shotMotion ? {
           ...layer,
-          animationClip: {
-            ...layer.animationClip,
-            tracks: layer.animationClip.tracks.map((track) =>
+          shotMotion: {
+            ...layer.shotMotion,
+            tracks: layer.shotMotion.tracks.map((track) =>
               track.property === 'transform.offsetX' || track.property === 'transform.offsetY'
                 ? { ...track, keys: [
                     { ...track.keys[0]!, interpolationToNext: 'ease-in-out' },
@@ -2322,7 +2285,7 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     expect(poseAt(replacement, 12).y).toBeGreaterThan(poseAt(sparse, 12).y + 100);
     expect(poseAt(replacement, 12).rotationDeg).toBe(poseAt(sparse, 12).rotationDeg);
     expect(replacement.shots[0]!.timelineEvents).toEqual(sparse.shots[0]!.timelineEvents);
-    expect(replacement.shots[0]!.layers.find(({ id }) => id === base.layerId)!.animationClip!.tracks
+    expect(replacement.shots[0]!.layers.find(({ id }) => id === base.layerId)!.shotMotion!.tracks
       .filter(({ property }) => property === 'transform.offsetX' || property === 'transform.offsetY')
       .every(({ keys }) => keys[0]!.timeMs === 0 && keys.every(({ timeMs }) => isValidFrameTime(timeMs)))).toBe(true);
 
@@ -2381,9 +2344,9 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
       speedMode: 'constant',
     });
     const oneFrameLayer = oneFrame.shots[0]!.layers.find((l) => l.id === base.layerId)!;
-    if (oneFrameLayer.animationClip?.version !== 2) throw new Error('Expected v2 Clip');
+    if (!oneFrameLayer.shotMotion?.graphicBasis) throw new Error('Expected v2 Clip');
     expect(
-      oneFrameLayer.animationClip.tracks.find((t) => t.property === 'transform.offsetY')!.keys,
+      oneFrameLayer.shotMotion.tracks.find((t) => t.property === 'transform.offsetY')!.keys,
     ).toHaveLength(2);
 
     // Rejections: degenerate zero-length path, off-grid shot tail, existing X/Y track, Move/Shake events, locked source.
@@ -2969,8 +2932,8 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     });
     expect(maxBurst.layers).toHaveLength(32);
     const firstMax = maxBurst.layers[0]!;
-    if (firstMax.animationClip?.version !== 2) throw new Error('Expected v2 Clip');
-    expect(firstMax.animationClip.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(false);
+    if (!firstMax.shotMotion?.graphicBasis) throw new Error('Expected v2 Clip');
+    expect(firstMax.shotMotion.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(false);
     // Holds endpoint & opacity after T_i when fadeOut=false.
     const heldAfter = evaluateShotAtTime(
       maxBurst.project.shots[0]!,
@@ -3373,12 +3336,12 @@ describe('Layer Clip v2 scale multiplier contract (#1142)', () => {
     const rep0 = aligned.layers[0]!;
     expect(rep0.flipX).toBe(true);
     expect(rep0.flaGraphicInstanceTransformOverrides).toBeDefined();
-    expect(rep0.animationClip?.version).toBe(2);
-    if (rep0.animationClip?.version !== 2) throw new Error('Expected v2 Clip');
-    expect(rep0.animationClip.targetBases[0]!.target).toEqual({ kind: 'layer', layerId: rep0.id });
-    expect(rep0.animationClip.targetBases[0]!.baseTransform.rotationDeg).toBe(30);
+    expect(rep0.shotMotion?.graphicBasis).toBeDefined();
+    if (!rep0.shotMotion?.graphicBasis) throw new Error('Expected v2 Clip');
+    expect(rep0.shotMotion.graphicBasis!.target).toEqual({ kind: 'layer', layerId: rep0.id });
+    expect(rep0.shotMotion.graphicBasis!.baseTransform.rotationDeg).toBe(30);
     // No extra layout rotationDeg track added.
-    expect(rep0.animationClip.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(false);
+    expect(rep0.shotMotion.tracks.some((t) => t.property === 'transform.rotationDeg')).toBe(false);
     // MoveEvent translated by actual delta (1160 - 400, 540 - 300).
     const rep0Move = alignedShot.timelineEvents.find((e) => e.layerId === rep0.id && e.type === 'move');
     expect(rep0Move?.type === 'move' && rep0Move.from).toEqual({ x: 1_160, y: 540 });

@@ -121,9 +121,7 @@ describe('rigid arm IK', () => {
     const address = { shotId: IDS.shot, layerId: one.layer.id, timeMs: 500 };
     const draft = { segments: parts.map(({ partId }, index) => ({ partId, joint: { x: 0, y: 0 }, ...limits[index]! })),
       tip: { x: 55, y: 0 } };
-    expect(migrateProject({ ...project, schemaVersion: 36 })).toEqual(project);
     project = saveCharacterArmChain(project, address, draft);
-    expect(() => migrateProject({ ...project, schemaVersion: 36 })).toThrow();
     const neutral = characterArmTipOnStage(project, address);
     const delta = layerPivotStageVector({ x: -36, y: 28 }, mirror.rotationDeg, mirror.scaleX, mirror.scaleY, mirror.flipX);
     const goal = { x: neutral.x + delta.x, y: neutral.y + delta.y };
@@ -135,7 +133,7 @@ describe('rigid arm IK', () => {
     expect(actual.y).toBeCloseTo(plan.tip.y, 6);
     expect(opened.shots[0]!.layers.find(({ id }) => id === two.layer.id)).toEqual(two.layer);
     expect(opened.shots[0]!.layers.find(({ id }) => id === one.layer.id)).toMatchObject(mirror);
-    expect(project.shots[0]!.layers.find(({ id }) => id === one.layer.id)?.animationClip).toBeUndefined();
+    expect(project.shots[0]!.layers.find(({ id }) => id === one.layer.id)?.shotMotion).toBeUndefined();
 
     const shot = opened.shots[0]!;
     const renderedParts = (frame: ReturnType<typeof evaluateShotAtTime>) =>

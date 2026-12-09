@@ -1,5 +1,4 @@
 import type { FlaRenderableTargetCatalogEntry } from '../../../shared/fla-static-snapshot-api';
-import { isR05SafeGraphicCandidateId } from '../../../shared/fla-character-import-safe-graphic-targets';
 
 export function getCharacterImportEntries(
   entries: readonly FlaRenderableTargetCatalogEntry[],
@@ -7,7 +6,8 @@ export function getCharacterImportEntries(
   return entries.filter((entry) => entry.target.kind === 'scene' || (
     entry.target.kind === 'graphic-symbol' &&
     entry.catalogRole === 'scene-referenced-graphic' &&
-    isR05SafeGraphicCandidateId(entry.target.renderTargetId)
+    (entry.target.selectedFrameIndex ?? 0) === 0 &&
+    entry.previewSupported && !entry.isBlank
   ));
 }
 

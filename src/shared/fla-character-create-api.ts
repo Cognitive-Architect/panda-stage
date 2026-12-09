@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ProjectSchema } from '../domain';
+import { ProjectSchema, type Character } from '../domain';
 import { FlaRenderTargetIdSchema } from './fla-static-snapshot-api';
 import { FLA_PART_PREVIEW_LIMITS } from './fla-part-preview-api';
 
@@ -10,7 +10,7 @@ const RevisionSchema = z.number().int().nonnegative();
 
 export const FlaCharacterCreateConfirmationSchema = z.object({
   confirmed: z.literal(true),
-  capability: z.literal('EDITABLE_PARTS_READY'),
+  capability: z.enum(['EDITABLE_PARTS_READY', 'WHOLE_IMAGE_ONLY']),
   planId: UuidSchema,
   sessionId: UuidSchema,
   requestId: UuidSchema,
@@ -71,13 +71,22 @@ export const FlaCharacterCreateErrorCodeSchema = z.enum([
 ]);
 export type FlaCharacterCreateErrorCode = z.infer<typeof FlaCharacterCreateErrorCodeSchema>;
 
-const FlaCharacterCreateAssetResultSchema = z.object({
-  occurrenceId: z.string().regex(/^occ-[a-f0-9]{24,64}$/u),
-  partId: IdSchema,
+const FlaCharacterCreateAssetFields = {
   assetId: IdSchema,
   sha256: z.string().regex(/^[a-f0-9]{64}$/u),
   relativePath: z.string().trim().min(1).max(32_767),
   status: z.enum(['created', 'reused']),
+};
+
+const FlaCharacterCreateAssetResultSchema = z.object({
+  ...FlaCharacterCreateAssetFields,
+  occurrenceId: z.string().regex(/^occ-[a-f0-9]{24,64}$/u),
+  partId: IdSchema,
+}).strict();
+
+const FlaCharacterCreateWholeImageResultSchema = z.object({
+  ...FlaCharacterCreateAssetFields,
+  expressionId: IdSchema,
 }).strict();
 
 export const FlaCharacterCreateResultIdentitySchema = z.object({
@@ -90,9 +99,10 @@ export const FlaCharacterCreateResultIdentitySchema = z.object({
   characterId: IdSchema,
   voiceProfileId: IdSchema,
   identity: FlaCharacterCreateBatchIdentitySchema,
-  assets: z.array(FlaCharacterCreateAssetResultSchema)
-    .min(2)
-    .max(FLA_PART_PREVIEW_LIMITS.maxParts),
+  assets: z.union([
+    z.array(FlaCharacterCreateAssetResultSchema).min(2).max(FLA_PART_PREVIEW_LIMITS.maxParts),
+    z.tuple([FlaCharacterCreateWholeImageResultSchema]),
+  ]),
   createdAssetCount: z.number().int().nonnegative(),
   reusedAssetCount: z.number().int().nonnegative(),
 }).strict();
@@ -180,3 +190,15 @@ export type FlaCharacterCreateOutcome = FlaCharacterCreateResult | FlaCharacterC
 export type FlaCharacterCreateResponse = z.infer<typeof FlaCharacterCreateResponseSchema>;
 export type FlaCharacterCreateStatusRequest = z.infer<typeof FlaCharacterCreateStatusRequestSchema>;
 export type FlaCharacterCreateStatusResponse = z.infer<typeof FlaCharacterCreateStatusResponseSchema>;
+
+export function characterUsesFlaCreatedAsset(
+  character: Character,
+  entry: FlaCharacterCreateResultIdentity['assets'][number],
+): boolean {
+  if ('expressionId' in entry) {
+    return character.mode === 'single-image' &&
+      character.expressions.some((expression) => expression.id === entry.expressionId && expression.assetId === entry.assetId);
+  }
+  return character.mode === 'adaptive-parts' &&
+    character.parts.some((part) => part.partId === entry.partId && part.assetId === entry.assetId);
+}

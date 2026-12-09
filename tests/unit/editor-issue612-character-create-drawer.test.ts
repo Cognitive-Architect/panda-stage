@@ -213,7 +213,7 @@ describe('Issue #613 compact landscape Create Character polish', () => {
     );
     expect(canCreate).toContain("creationMode === 'composite'");
     expect(canCreate).toContain('normalAssetId !== angryAssetId');
-    expect(canCreate).not.toContain('mouthAssetId');
+    expect(canCreate).toContain('(!mouthAssetId || isUsableImageAsset(imageAssets, mouthAssetId))');
     expect(characterList).toContain(
       '...(mouthAssetId ? { mouthOpenAssetId: mouthAssetId } : {})',
     );

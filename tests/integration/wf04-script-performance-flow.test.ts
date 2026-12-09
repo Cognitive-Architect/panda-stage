@@ -223,8 +223,8 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     const committed = editorProjectStore.getSnapshot()!.project;
     const shot = committed.shots.at(-1)!;
     const layer = shot.layers[0]!;
-    const keys = layer.layerMotionTracks?.[0]?.keys;
-    expect(keys).toEqual(preview.candidateProject!.shots.at(-1)!.layers[0]!.layerMotionTracks?.[0]?.keys);
+    const keys = layer.shotMotion?.tracks?.[0]?.keys;
+    expect(keys).toEqual(preview.candidateProject!.shots.at(-1)!.layers[0]!.shotMotion?.tracks?.[0]?.keys);
     expect(keys?.map((key) => key.timeMs)).toEqual([0, 2000, 2042]);
     expect(evaluateShotAtTime(shot, 2000, committed).layers[0]!.x).toBe(layer.x + 100);
     expect(evaluateShotAtTime(shot, 2042, committed).layers[0]!.x).toBe(layer.x);

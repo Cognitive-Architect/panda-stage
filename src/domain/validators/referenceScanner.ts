@@ -270,8 +270,7 @@ export function scanAssetReferences(
       });
     });
     shot.layers.forEach((layer, layerIndex) => {
-      if (layer.animationClip?.version !== 1) return;
-      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+      layer.shotMotion?.adaptiveBasis?.parts.forEach((basis, basisIndex) => {
         if (
           basis.visualSource.kind === 'image' &&
           basis.visualSource.assetId === assetId
@@ -279,8 +278,8 @@ export function scanAssetReferences(
           references.push({
             kind: 'shot-clip-visual',
             path:
-              `shots[${shotIndex}].layers[${layerIndex}].animationClip` +
-              `.targetBases[${basisIndex}].visualSource.assetId`,
+              `shots[${shotIndex}].layers[${layerIndex}].shotMotion` +
+              `.adaptiveBasis.parts[${basisIndex}].visualSource.assetId`,
             label: `镜头“${shot.name}”的冻结动画视觉“${layer.name}”`,
           });
         }
@@ -325,8 +324,7 @@ export function scanAssetReferences(
       });
     });
     snapshot.layers.forEach((layer, layerIndex) => {
-      if (layer.animationClip?.version !== 1) return;
-      layer.animationClip.targetBases.forEach((basis, basisIndex) => {
+      layer.shotMotion?.adaptiveBasis?.parts.forEach((basis, basisIndex) => {
         if (
           basis.visualSource.kind === 'image' &&
           basis.visualSource.assetId === assetId
@@ -335,7 +333,7 @@ export function scanAssetReferences(
             kind: 'shot-template-clip-visual',
             path:
               `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]` +
-              `.animationClip.targetBases[${basisIndex}].visualSource.assetId`,
+              `.shotMotion.adaptiveBasis.parts[${basisIndex}].visualSource.assetId`,
             label: `镜头模板“${template.name}”的冻结动画视觉“${layer.name}”`,
           });
         }
@@ -390,26 +388,23 @@ export function scanAnimationDefinitionReferences(
           label: `${label}的${isBackground ? '背景' : '动画'}图层“${layer.name}”`,
         });
       }
-      const clip = layer.animationClip;
-      if (clip?.version === 1) {
-        clip.targetBases.forEach(({ visualSource }, basisIndex) => {
+      const clip = layer.shotMotion;
+      if (clip?.adaptiveBasis) {
+        clip.adaptiveBasis.parts.forEach(({ visualSource }, basisIndex) => {
           if (visualSource.kind === 'fla-graphic' && visualSource.animationId === animationId) {
             references.push({
               kind: 'shot-clip-visual',
-              path: `${path}.layers[${layerIndex}].animationClip.targetBases[${basisIndex}].visualSource.animationId`,
+              path: `${path}.layers[${layerIndex}].shotMotion.adaptiveBasis.parts[${basisIndex}].visualSource.animationId`,
               label: `${label}的冻结动画视觉“${layer.name}”`,
             });
           }
         });
-      } else if (clip?.version === 2) {
-        clip.targetBases.forEach((basis, basisIndex) => {
-          if (basis.animationId === animationId) {
-            references.push({
-              kind: 'shot-clip-visual',
-              path: `${path}.layers[${layerIndex}].animationClip.targetBases[${basisIndex}].animationId`,
-              label: `${label}的元件动画“${layer.name}”`,
-            });
-          }
+      }
+      if (clip?.graphicBasis?.animationId === animationId) {
+        references.push({
+          kind: 'shot-clip-visual',
+          path: `${path}.layers[${layerIndex}].shotMotion.graphicBasis.animationId`,
+          label: `${label}的元件动画“${layer.name}”`,
         });
       }
     });

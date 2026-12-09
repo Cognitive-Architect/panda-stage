@@ -27,17 +27,17 @@ describe('Character Motion Property Track facade', () => {
     const { project, input } = fixture();
     const before = structuredClone(project);
     const next = service.apply(project, input, changes);
-    const clip = next.shots[0]!.layers.find(l => l.id === input.layerId)!.animationClip!;
+    const clip = next.shots[0]!.layers.find(l => l.id === input.layerId)!.shotMotion!;
     expect(clip.tracks.map(t => t.property)).toEqual(properties);
     for (const track of clip.tracks) {
       expect(track.keys.map(k => k.timeMs)).toEqual([0, 500]);
       expect(track.keys[0]!.value).toBe(track.property.startsWith('transform.scale') ? 1 : 0);
     }
     const again = service.apply(next, input, Object.fromEntries(properties.map(p => [p, 3])));
-    const updated = again.shots[0]!.layers.find(l => l.id === input.layerId)!.animationClip!;
-    if (clip.version !== 1 || updated.version !== 1) throw new Error('fixture');
-    expect(updated.targetBases).toEqual(clip.targetBases);
-    expect(updated.fixedCharacterCenter).toEqual(clip.fixedCharacterCenter);
+    const updated = again.shots[0]!.layers.find(l => l.id === input.layerId)!.shotMotion!;
+    if (!clip.adaptiveBasis || !updated.adaptiveBasis) throw new Error('fixture');
+    expect(updated.adaptiveBasis!.parts).toEqual(clip.adaptiveBasis!.parts);
+    expect(updated.adaptiveBasis!.fixedCharacterCenter).toEqual(clip.adaptiveBasis!.fixedCharacterCenter);
     expect(updated.tracks.every(t => t.keys.length === 2 && t.keys[1]!.value === 3)).toBe(true);
     expect(project).toEqual(before);
     expect(next.animations).toEqual(before.animations);
@@ -47,8 +47,8 @@ describe('Character Motion Property Track facade', () => {
     const { project, input } = fixture();
     const next = service.apply(project, { ...input, timeMs: 0 }, { 'transform.rotationDeg': 40, 'transform.offsetX': 0 });
     const layer = next.shots[0]!.layers.find(l => l.id === input.layerId)!;
-    expect(layer.animationClip!.tracks).toHaveLength(1);
-    expect(layer.animationClip!.tracks[0]!.keys).toEqual([{ timeMs: 0, value: 40, interpolationToNext: 'linear' }]);
+    expect(layer.shotMotion!.tracks).toHaveLength(1);
+    expect(layer.shotMotion!.tracks[0]!.keys).toEqual([{ timeMs: 0, value: 40, interpolationToNext: 'linear' }]);
     expect(characterCompositeKeyTimes(layer, input.partId)).toEqual([0]);
     expect(JSON.stringify(next)).not.toMatch(/compositeKeys|poseKeys|poseAnimation/);
   });
@@ -62,7 +62,7 @@ describe('Character Motion Property Track facade', () => {
   it.each(['imagePartId', 'graphicPartId'] as const)('Auto-Key OFF follows static editing on %s without keys, including an existing Clip', field => {
     const data = fixture(), input = { ...data.input, partId: data[field] };
     const staticEdit = service.apply(data.project, { ...input, autoKey: false }, { 'transform.offsetX': 20 });
-    expect(staticEdit.shots[0]!.layers.find(l => l.id === input.layerId)!.animationClip).toBeUndefined();
+    expect(staticEdit.shots[0]!.layers.find(l => l.id === input.layerId)!.shotMotion).toBeUndefined();
     expect(staticEdit.characters).not.toEqual(data.project.characters);
     const animated = service.apply(data.project, input, { 'transform.rotationDeg': 90 });
     const staticAfter = service.apply(animated, { ...input, autoKey: false }, { 'transform.offsetY': 12 });
@@ -122,7 +122,7 @@ describe('Character Motion Property Track facade', () => {
 
       const retimed = service.retimeCompositeKey(project, { ...baseTarget, fromTimeMs: 500, toTimeMs: 750 });
       expect(characterCompositeKeyTimes(layerOf(retimed), partId)).toEqual([0, 750, 1000, 1500]);
-      const retimedRotTrack = layerOf(retimed).animationClip!.tracks.find(
+      const retimedRotTrack = layerOf(retimed).shotMotion!.tracks.find(
         (t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === 'transform.rotationDeg',
       )!;
       expect(retimedRotTrack.keys.map((k) => k.timeMs)).toEqual([0, 750]);
@@ -142,12 +142,12 @@ describe('Character Motion Property Track facade', () => {
         interpolationToNext: 'step',
       });
       const stepLayer = layerOf(stepEased);
-      const stepRotTrack = stepLayer.animationClip!.tracks.find(
+      const stepRotTrack = stepLayer.shotMotion!.tracks.find(
         (t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === 'transform.rotationDeg',
       )!;
       expect(stepRotTrack.keys.find((k) => k.timeMs === 750)?.interpolationToNext).toBe('linear');
       for (const prop of ['transform.scaleX', 'transform.scaleY'] as const) {
-        const scaleTrack = stepLayer.animationClip!.tracks.find(
+        const scaleTrack = stepLayer.shotMotion!.tracks.find(
           (t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === prop,
         )!;
         expect(scaleTrack.keys.some((k) => k.timeMs === 750)).toBe(false);
@@ -174,7 +174,7 @@ describe('Character Motion Property Track facade', () => {
         targetTimeMs: 2000,
         pose: copiedPose,
       });
-      const pastedTracks = layerOf(pasted).animationClip!.tracks.filter((t) => t.target.kind === 'character-part' && t.target.partId === partId);
+      const pastedTracks = layerOf(pasted).shotMotion!.tracks.filter((t) => t.target.kind === 'character-part' && t.target.partId === partId);
       expect(pastedTracks).toHaveLength(5);
       expect(characterMotionValues(pasted, { ...baseTarget, timeMs: 2000, autoKey: true })).toEqual(copiedPose);
       expect(JSON.stringify(pasted)).not.toMatch(/compositeKeys|poseKeys|poseAnimation/);
@@ -192,7 +192,7 @@ describe('Character Motion Property Track facade', () => {
       const deleted = service.deleteCompositeKey(pasted, { ...baseTarget, timeMs: 750 });
       expect(characterCompositeKeyTimes(layerOf(deleted), partId)).toEqual([0, 1000, 1500, 2000]);
       expect(
-        layerOf(deleted).animationClip!.tracks
+        layerOf(deleted).shotMotion!.tracks
           .filter((t) => t.target.kind === 'character-part' && t.target.partId === partId)
           .every((t) => !t.keys.some((k) => k.timeMs === 750)),
       ).toBe(true);
@@ -207,7 +207,7 @@ describe('Character Motion Property Track facade', () => {
       const baseTarget = { shotId: IDS.shot, layerId: data.layerId, partId };
       const layerOf = (p: typeof data.project) => p.shots[0]!.layers.find((l) => l.id === data.layerId)!;
       const trackOf = (p: typeof data.project, property: AnimationProperty) =>
-        layerOf(p).animationClip!.tracks.find((t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === property);
+        layerOf(p).shotMotion!.tracks.find((t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === property);
 
       // Case A + Case B:
       // - rotationDeg: 0 -> 500 (terminal key at 500ms with pre-existing 'step')
@@ -294,7 +294,7 @@ describe('Character Motion Property Track facade', () => {
       const layerOf = (project: typeof data.project, layerId = data.layerId) =>
         project.shots[0]!.layers.find((l) => l.id === layerId)!;
       const trackOf = (project: typeof data.project, property: AnimationProperty) =>
-        layerOf(project).animationClip!.tracks.find((t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === property);
+        layerOf(project).shotMotion!.tracks.find((t) => t.target.kind === 'character-part' && t.target.partId === partId && t.property === property);
 
       // Author sparse keys at [0, 500, 1000, 1500, 2500] within a 3000ms Shot.
       let project = service.apply(placed.project, { ...baseTarget, timeMs: 500, autoKey: true }, {

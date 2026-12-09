@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
   characterFaceAndMouthPartIds, characterPartPivotInClip, composeAnimatedCharacterPartTransform,
@@ -6,7 +7,7 @@ import {
 import { CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE } from '../constants';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { CharacterBodyPoseSchema, type CharacterBodyPose } from '../models/character';
-import type { AnimationClipV0 } from '../models/animationCore';
+import type { AdaptiveShotMotion } from '../models/animationCore';
 import { composeAffineMatrix, decomposeAffineMatrix, isAffineMatrixTrsSafe } from '../models/flaGraphicTimeline';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
@@ -28,7 +29,7 @@ function resolveBodyPoseTarget(project: Project, address: BodyPoseAddress) {
   const overlays = evaluateShotAtTime(shot, address.timeMs, project).layers.find(({ id }) => id === layer.id);
   const protectedIds = characterFaceAndMouthPartIds(character);
   const availableParts = new Set(character.parts.filter(({ partId, visible }) => visible && !protectedIds.has(partId) &&
-    (layer.animationClip?.version !== 1 || layer.animationClip.targetBases.some(basis => basis.visible && basis.target.partId === partId)))
+    (!hasAdaptiveBasis(layer.shotMotion) || layer.shotMotion.adaptiveBasis.parts.some(basis => basis.visible && basis.target.partId === partId)))
     .map(({ partId }) => partId));
   return { character, layer, overlays, availableParts };
 }
@@ -44,19 +45,21 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
     throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
   }
   const layered = overlays?.layeredCharacterAction;
-  const clip = layered ? layer.animationClip ?? createCharacterPartAnimationClip(project, address.shotId, layer.id) : undefined;
-  const transforms = layered && clip?.version === 1
+  const clip = layered && (hasAdaptiveBasis(layer.shotMotion)
+    ? layer.shotMotion
+    : createCharacterPartAnimationClip(project, address.shotId, layer.id));
+  const transforms = layered && clip
     ? resolveLayeredCharacterPartTransforms(clip, character, overlays.animationValues ?? [], layered) : undefined;
   const selected = [...new Set(partIds)].filter(id => availableParts.has(id));
   if (!selected.length) throw new Error('请至少选择一个可用身体部件。');
   const parts = selected.flatMap(partId => {
     const partName = character.parts.find(part => part.partId === partId)?.displayName;
-    if (!transforms || clip?.version !== 1) {
+    if (!transforms || !clip) {
       return [{ partId, partName, properties: characterMotionValues(project, { ...address, partId, autoKey: true }) }];
     }
-    const basis = clip.targetBases.find(entry => entry.target.partId === partId)!;
-    const referencePivot = characterPartPivotInClip(basis, clip.fixedCharacterCenter);
-    const rest = composeAnimatedCharacterPartTransform(basis, clip.fixedCharacterCenter, []);
+    const basis = clip.adaptiveBasis.parts.find(entry => entry.target.partId === partId)!;
+    const referencePivot = characterPartPivotInClip(basis, clip.adaptiveBasis.fixedCharacterCenter);
+    const rest = composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis.fixedCharacterCenter, []);
     const inverse = invertAffineMatrix(rest)!;
     // Remove source geometry so the pose can be written as motion on another instance.
     const delta = multiplyAffineMatrices(transforms.get(partId)!, inverse);
@@ -113,12 +116,12 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
 
 /** Express stored pose values around a destination part's pivot. */
 export function resolveBodyPosePartProperties({ partId, properties, referencePivot }: CharacterBodyPose['parts'][number],
-  clip: AnimationClipV0 | undefined,
+  clip: AdaptiveShotMotion | undefined,
 ): CharacterBodyPose['parts'][number]['properties'] {
   const writable = { ...properties };
-  const basis = clip?.targetBases.find((entry) => entry.target.partId === partId);
+  const basis = clip?.adaptiveBasis.parts.find((entry) => entry.target.partId === partId);
   if (!referencePivot || !clip || !basis) return writable;
-  const pivot = characterPartPivotInClip(basis, clip.fixedCharacterCenter);
+  const pivot = characterPartPivotInClip(basis, clip.adaptiveBasis.fixedCharacterCenter);
   const dx = pivot.x - referencePivot.x;
   const dy = pivot.y - referencePivot.y;
   const { a, b, c, d } = composeAffineMatrix({ tx: 0, ty: 0, rotationDeg: properties['transform.rotationDeg'] ?? 0,

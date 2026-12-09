@@ -138,4 +138,60 @@ describe('ShotStore', () => {
     expect(store.getCurrentShotId()).toBe(secondProject.shots[0]!.id);
     store.dispose();
   });
+
+  it('notifies subscribers once with the planned neighbor when removing current middle or last shot, and keeps selection on non-current or failed removal (B-R002)', () => {
+    const { editor, store } = setup();
+    const a = store.getCurrentShotId()!;
+    store.create({ name: 'B', durationMs: 1000 });
+    const b = store.getCurrentShotId()!;
+    store.create({ name: 'C', durationMs: 1000 });
+    const c = store.getCurrentShotId()!;
+    store.create({ name: 'D', durationMs: 1000 });
+    const d = store.getCurrentShotId()!;
+
+    // Select C in [A, B, C, D]; removing C must jump directly C -> D in a single notification (never C -> A -> D).
+    store.select(c);
+    const seen: Array<string | null> = [];
+    const unsubscribe = store.subscribe(() => {
+      seen.push(store.getCurrentShotId());
+    });
+
+    store.remove(c);
+    expect(seen).toEqual([d]);
+    expect(store.getCurrentShotId()).toBe(d);
+
+    // Removing current last shot D in [A, B, D] must jump directly D -> B (not shots[0] = A) in a single notification.
+    seen.length = 0;
+    store.remove(d);
+    expect(seen).toEqual([b]);
+    expect(store.getCurrentShotId()).toBe(b);
+
+    // Removing non-current A must not change current shot B or emit a shot change.
+    seen.length = 0;
+    store.remove(a);
+    expect(seen).toEqual([]);
+    expect(store.getCurrentShotId()).toBe(b);
+
+    // Failed removal (unknown shot ID) must not alter current shot or emit notifications.
+    seen.length = 0;
+    expect(() => store.remove('00000000-0000-4000-8000-000000000000')).toThrow();
+    expect(seen).toEqual([]);
+    expect(store.getCurrentShotId()).toBe(b);
+
+    // Subsequent Undo/Redo must remain unaffected by any prior removal plan.
+    seen.length = 0;
+    expect(editor.undo()).toBe(true);
+    expect(store.getCurrentShotId()).toBe(b);
+    expect(editor.redo()).toBe(true);
+    expect(store.getCurrentShotId()).toBe(b);
+
+    // Removing the final remaining shot B transitions once to null.
+    seen.length = 0;
+    store.remove(b);
+    expect(seen).toEqual([null]);
+    expect(store.getCurrentShotId()).toBeNull();
+
+    unsubscribe();
+    store.dispose();
+  });
 });

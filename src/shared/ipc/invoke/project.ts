@@ -1,0 +1,65 @@
+import { IPC_CHANNELS } from '../channels';
+import {
+  ProjectChooseDirectoryRequestSchema,
+  ProjectChooseDirectoryResponseSchema,
+  ProjectCreateAtRequestSchema,
+  ProjectCreateRequestSchema,
+  ProjectOpenFolderRequestSchema,
+  ProjectOpenFolderResponseSchema,
+  ProjectOpenRequestSchema,
+  ProjectOperationResponseSchema,
+  ProjectSaveRequestSchema,
+  ProjectSaveTemplateRequestSchema,
+  ProjectSwitchGuardRequestSchema,
+  ProjectSwitchGuardResponseSchema,
+} from '../../project-api';
+import type { InvokeContract } from '../invoke-contract';
+
+/**
+ * Project lifecycle contracts. Every one of these is a plain
+ * `request -> response` invoke on the trusted main window; the structured
+ * `ok:false` results stay inside the response schemas and are never converted
+ * to transport errors here.
+ */
+export const projectInvoke = {
+  chooseDirectory: {
+    channel: IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
+    request: ProjectChooseDirectoryRequestSchema,
+    response: ProjectChooseDirectoryResponseSchema,
+  },
+  openFolder: {
+    channel: IPC_CHANNELS.PROJECT_OPEN_FOLDER,
+    request: ProjectOpenFolderRequestSchema,
+    response: ProjectOpenFolderResponseSchema,
+  },
+  confirmSwitch: {
+    channel: IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
+    request: ProjectSwitchGuardRequestSchema,
+    response: ProjectSwitchGuardResponseSchema,
+  },
+  create: {
+    channel: IPC_CHANNELS.PROJECT_CREATE,
+    request: ProjectCreateRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+  createAt: {
+    channel: IPC_CHANNELS.PROJECT_CREATE_AT,
+    request: ProjectCreateAtRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+  open: {
+    channel: IPC_CHANNELS.PROJECT_OPEN,
+    request: ProjectOpenRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+  save: {
+    channel: IPC_CHANNELS.PROJECT_SAVE,
+    request: ProjectSaveRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+  saveTemplate: {
+    channel: IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
+    request: ProjectSaveTemplateRequestSchema,
+    response: ProjectOperationResponseSchema,
+  },
+} as const satisfies Record<string, InvokeContract>;

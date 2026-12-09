@@ -205,7 +205,7 @@ it('shows a 2x source key at the non-Shot-grid projected time and deletes that e
       .toEqual([0, 250, 1000]);
     expect(sharedAction(project, rig.characterId)).toEqual(sharedBefore);
     const layer = project.shots[0]!.layers.find((entry) => entry.id === rig.layerId)!;
-    expect(layer.animationClip?.tracks ?? []).toEqual([]);
+    expect(layer.shotMotion?.tracks ?? []).toEqual([]);
     await act(async () => lane.draw());
     expect(lane.markers().map((entry) => Number(entry.dataset.timeMs))).toEqual([2000, 2125, 2500]);
     // The formal evaluator no longer shows the deleted source pose at its projection.
@@ -281,7 +281,7 @@ it('copies the pose of the projected source key and pastes it onto the source fr
     expect(track.keys.find((key) => key.timeMs === 667)?.value).toBe(10);
     expect(sharedAction(project, rig.characterId)).toEqual(sharedBefore);
     expect(project.shots[0]!.layers.find((layer) => layer.id === rig.layerId)!
-      .animationClip?.tracks ?? []).toEqual([]);
+      .shotMotion?.tracks ?? []).toEqual([]);
   } finally {
     await lane.cleanup();
   }

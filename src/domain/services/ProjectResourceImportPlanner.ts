@@ -541,19 +541,16 @@ export function collectProjectResourceClosure(
       // Frozen Clip v1 visual sources may reference assets/animations that the
       // current Character definition no longer uses; they are still real
       // template dependencies and must be imported.
-      if (layer.animationClip?.version === 1) {
-        for (const basis of layer.animationClip.targetBases) {
+      if (layer.shotMotion?.adaptiveBasis) {
+        for (const basis of layer.shotMotion.adaptiveBasis.parts) {
           if (basis.visualSource.kind === 'image') {
             collectAsset(basis.visualSource.assetId, 'image', templateLabel);
           } else {
             collectAnimation(basis.visualSource.animationId, templateLabel);
           }
         }
-      } else if (layer.animationClip?.version === 2) {
-        for (const basis of layer.animationClip.targetBases) {
-          collectAnimation(basis.animationId, templateLabel);
-        }
       }
+      if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
     }
     for (const event of snapshot.timelineEvents) {
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
@@ -828,8 +825,8 @@ function collectTemplateDirectDependencyIds(
       } else if (source.kind === 'animation') {
         animationIds.add(source.animationId);
       }
-      if (layer.animationClip?.version === 1) {
-        for (const basis of layer.animationClip.targetBases) {
+      if (layer.shotMotion?.adaptiveBasis) {
+        for (const basis of layer.shotMotion.adaptiveBasis.parts) {
           if (basis.visualSource.kind === 'image') {
             assetIds.add(basis.visualSource.assetId);
           } else {

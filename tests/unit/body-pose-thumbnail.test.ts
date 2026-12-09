@@ -6,7 +6,7 @@ import { IDS } from './domain/testProject';
 
 it('projects stored poses through the shared renderer in a clean character scene', () => {
   const fixture = animationCoreFixture();
-  const partId = fixture.clip.targetBases[0]!.target.partId;
+  const partId = fixture.clip.adaptiveBasis!.parts[0]!.target.partId;
   const project = ['Stand', 'Point', 'Hands on hips'].reduce((current, name, index) => saveCharacterBodyPose(
     current, { shotId: IDS.shot, layerId: fixture.layerId, timeMs: index * 500 }, name, [partId],
   ), fixture.project);

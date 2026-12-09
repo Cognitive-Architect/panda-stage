@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { resolveHistoryShortcut } from '../../src/renderer/features/editor/useHistoryShortcuts';
+import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
 
 function event(
   overrides: Partial<Parameters<typeof resolveHistoryShortcut>[0]>,
@@ -17,6 +18,14 @@ function event(
 }
 
 describe('history shortcuts', () => {
+  it.each([{ isComposing: true }, { keyCode: 229 }, { nativeEvent: { isComposing: true } }])(
+    'leaves keyboard events during IME composition to the editor (%j)',
+    (composition) => {
+      expect(resolveHistoryShortcut(event(composition))).toBeNull();
+      expect(shouldDeleteSelectedLayer(event({ key: 'Backspace', ...composition }), 'selected-layer')).toBe(false);
+    },
+  );
+
   it('maps standard undo and redo combinations', () => {
     expect(resolveHistoryShortcut(event({}))).toBe('undo');
     expect(

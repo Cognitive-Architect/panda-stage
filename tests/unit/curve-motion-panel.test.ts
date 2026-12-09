@@ -127,10 +127,10 @@ describe('ProjectToolsDrawer -> CurveMotionPanel (#1269 A02)', () => {
     expect(() => ProjectSchema.parse(after.project)).not.toThrow();
 
     const layer = after.project.shots[0]!.layers.find((l) => l.id === sourceLayerId)!;
-    expect(layer.animationClip?.version).toBe(2);
-    if (layer.animationClip?.version !== 2) throw new Error('Expected v2 Clip');
-    expect(layer.animationClip.tracks.find((t) => t.property === 'transform.offsetX')?.keys).toHaveLength(25);
-    expect(layer.animationClip.tracks.find((t) => t.property === 'transform.offsetY')?.keys).toHaveLength(25);
+    expect(layer.shotMotion?.graphicBasis).toBeDefined();
+    if (!layer.shotMotion?.graphicBasis) throw new Error('Expected v2 Clip');
+    expect(layer.shotMotion.tracks.find((t) => t.property === 'transform.offsetX')?.keys).toHaveLength(25);
+    expect(layer.shotMotion.tracks.find((t) => t.property === 'transform.offsetY')?.keys).toHaveLength(25);
 
     expect(buttonByTestId('curve-motion-submit').disabled).toBe(true);
     expect(overlays.at(-1)).toBeNull();
@@ -268,8 +268,8 @@ describe('ProjectToolsDrawer -> CurveMotionPanel (#1269 A02)', () => {
     const prop = (project: Project) => project.shots[0]!.layers.find(({ id }) => id === propId)!;
     expect(prop(replaced).parentKeys).toEqual(prop(original).parentKeys);
     expect(prop(replaced).parentAttachment).toEqual(prop(original).parentAttachment);
-    expect(prop(replaced).animationClip?.tracks.filter(({ property }) => property === 'transform.rotationDeg'))
-      .toEqual(prop(original).animationClip?.tracks.filter(({ property }) => property === 'transform.rotationDeg'));
+    expect(prop(replaced).shotMotion?.tracks.filter(({ property }) => property === 'transform.rotationDeg'))
+      .toEqual(prop(original).shotMotion?.tracks.filter(({ property }) => property === 'transform.rotationDeg'));
     expect(replaced.shots[0]!.camera).toEqual(original.shots[0]!.camera);
     expect(replaced.shots[0]!.dialogues).toEqual(original.shots[0]!.dialogues);
   });
@@ -316,6 +316,6 @@ describe('ProjectToolsDrawer -> CurveMotionPanel (#1269 A02)', () => {
       shotStore.select(secondShotId);
     });
     expect(buttonByTestId('curve-motion-submit').disabled).toBe(true);
-    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === sourceLayerId)?.animationClip).toBeUndefined();
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === sourceLayerId)?.shotMotion).toBeUndefined();
   });
 });

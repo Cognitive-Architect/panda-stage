@@ -1,3 +1,4 @@
+import { hasAdaptiveBasis } from '../../../domain/models/animationCore';
 import {
   Fragment,
   useEffect,
@@ -133,7 +134,7 @@ export function CharacterBonePoseOverlay({
   const [activeDrag, setActiveDrag] = useState<
     { readonly boneId: string; readonly mode: 'rotate' | 'translate' } | null
   >(null);
-  const clip = layer.animationClip?.version === 1 ? layer.animationClip : undefined;
+  const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
   const poses = useMemo(() => {
     if (evaluated.characterBonePose?.length) return evaluated.characterBonePose;
     // A Character Clip v1 is created by the first committed Pose key. Before
@@ -155,7 +156,7 @@ export function CharacterBonePoseOverlay({
   const projection = useMemo<CharacterBoneCanvasProjection | null>(
     () => resolveCharacterBoneCanvasProjection({
       evaluated,
-      clip,
+      clip: clip?.adaptiveBasis,
       ...(camera ? { camera } : {}),
       projectWidth: PROJECT_WIDTH,
       projectHeight: PROJECT_HEIGHT,
@@ -188,7 +189,7 @@ export function CharacterBonePoseOverlay({
     const diagnostics = resolveCharacterEndEffectorLockDiagnostics({
       locks: endEffectorLocks,
       poses: poseMap,
-      localToStage: characterEndEffectorLayerStageMatrix(evaluated, clip.fixedCharacterCenter),
+      localToStage: characterEndEffectorLayerStageMatrix(evaluated, clip.adaptiveBasis.fixedCharacterCenter),
       ...(evaluated.endEffectorResiduals ? { residuals: evaluated.endEffectorResiduals } : {}),
       timeMs,
     });

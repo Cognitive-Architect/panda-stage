@@ -1,20 +1,19 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
-  AssetImportProjectRequestSchema,
   AssetImportResponseSchema,
   type AssetImportCandidate,
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { assetsInvoke } from '../../shared/ipc/invoke/assets';
 import {
   AssetImportService,
   AssetImportServiceError,
 } from '../services/AssetImportService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -22,20 +21,6 @@ export interface AssetImportIpcHandlerDependencies {
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 export function assetImportFailure(
@@ -77,7 +62,9 @@ async function executeImport(
   try {
     const operation =
       await dependencies.assetImportService.importCandidates(request);
-    return AssetImportResponseSchema.parse({
+    // `choose` and `dropped` answer with the same response schema; this helper
+    // is shared by both handlers, so it names no single channel contract.
+    return assetsInvoke.importDropped.response.parse({
       ok: true,
       status: 'completed',
       ...operation,
@@ -90,19 +77,21 @@ async function executeImport(
 export function registerAssetImportIpcHandlers(
   dependencies: AssetImportIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
-    IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
+    assetsInvoke.choose,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
+        assetsInvoke.choose.channel,
       );
       const projectRequest =
-        AssetImportProjectRequestSchema.parse(rawRequest);
+        assetsInvoke.choose.request.parse(rawRequest);
       const candidates = await dependencies.selectAssetCandidates(window);
       if (!candidates || candidates.length === 0) {
-        return AssetImportResponseSchema.parse({
+        return assetsInvoke.choose.response.parse({
           ok: true,
           status: 'cancelled',
         } satisfies AssetImportResponse);
@@ -117,23 +106,22 @@ export function registerAssetImportIpcHandlers(
     },
   );
 
-  ipcMain.handle(
-    IPC_CHANNELS.ASSET_IMPORT_DROPPED,
+  ipc.handle(
+    assetsInvoke.importDropped,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.ASSET_IMPORT_DROPPED,
+        assetsInvoke.importDropped.channel,
       );
       return executeImport(
         dependencies,
-        AssetImportDroppedRequestSchema.parse(rawRequest),
+        assetsInvoke.importDropped.request.parse(rawRequest),
       );
     },
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_IMPORT_CHOOSE);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_IMPORT_DROPPED);
+    ipc.dispose();
   };
 }

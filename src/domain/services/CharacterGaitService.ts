@@ -5,7 +5,7 @@ import { evaluateShotAtTime } from '../evaluate-shot-at-time';
 import { evaluateLayerMotionAtTime } from '../evaluate-layer-motion';
 import { characterPartSourceBounds } from '../geometry/characterPartLayout';
 import { solveRigidArm, type ArmPoint } from '../geometry/rigidArmIk';
-import type { AnimationClipV0, CharacterPartTargetBasis } from '../models/animationCore';
+import type { AdaptiveShotMotion, CharacterPartTargetBasis } from '../models/animationCore';
 import {
   LayeredCharacterActionSchema, type AdaptivePartsCharacter, type LayeredCharacterAction,
 } from '../models/character';
@@ -35,10 +35,10 @@ type Leg = {
   length: number;
 };
 
-export function gaitPartOptions(character: AdaptivePartsCharacter, clip?: AnimationClipV0) {
+export function gaitPartOptions(character: AdaptivePartsCharacter, clip?: AdaptiveShotMotion) {
   const protectedParts = characterFaceAndMouthPartIds(character);
   return character.parts.flatMap((part, index) => part.visible && !protectedParts.has(part.partId) &&
-    (!clip || clip.targetBases.some((basis) => basis.visible && basis.target.partId === part.partId))
+    (!clip || clip.adaptiveBasis.parts.some((basis) => basis.visible && basis.target.partId === part.partId))
     ? [{ id: part.partId, name: part.displayName ?? `部件 ${index + 1}` }]
     : []);
 }
@@ -46,14 +46,14 @@ export function gaitPartOptions(character: AdaptivePartsCharacter, clip?: Animat
 const angle = (a: ArmPoint, b: ArmPoint) => Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
 const wrappedAngle = (degrees: number) => ((degrees + 180) % 360 + 360) % 360 - 180;
 
-function calibrateLeg(project: Project, character: AdaptivePartsCharacter, clip: AnimationClipV0, ids: GaitLegParts): Leg {
+function calibrateLeg(project: Project, character: AdaptivePartsCharacter, clip: AdaptiveShotMotion, ids: GaitLegParts): Leg {
   const readPart = (partId: string) => {
     const part = character.parts.find((entry) => entry.partId === partId);
-    const basis = clip.targetBases.find((entry) => entry.target.partId === partId);
+    const basis = clip.adaptiveBasis.parts.find((entry) => entry.target.partId === partId);
     const bounds = part && characterPartSourceBounds(part, project.animations, project.assets);
     if (!basis || !bounds || bounds.height <= 0 || bounds.width <= 0) throw new Error('无法读取腿部尺寸。');
     const m = basis.baseTransform;
-    const center = clip.fixedCharacterCenter;
+    const center = clip.adaptiveBasis.fixedCharacterCenter;
     return {
       basis,
       point: (heightFraction: number): ArmPoint => {
@@ -73,12 +73,12 @@ function calibrateLeg(project: Project, character: AdaptivePartsCharacter, clip:
     Math.max(thighLength, shinLength) > 3 * Math.min(thighLength, shinLength)) {
     throw new Error('腿部需要按站立姿势选择大腿、小腿和脚。');
   }
-  const follower = ids.footFollower && clip.targetBases.find((entry) => entry.target.partId === ids.footFollower);
+  const follower = ids.footFollower && clip.adaptiveBasis.parts.find((entry) => entry.target.partId === ids.footFollower);
   return { rest, bases: [thigh.basis, shin.basis, foot.basis, ...(follower ? [follower] : [])],
     length: thighLength + shinLength };
 }
 
-function cycleTracks(legs: readonly Leg[], clip: AnimationClipV0, input: GaitInput, frames: number, distance: number):
+function cycleTracks(legs: readonly Leg[], clip: AdaptiveShotMotion, input: GaitInput, frames: number, distance: number):
   LayeredCharacterAction['tracks'] {
   const running = input.gait === 'run';
   const duty = running ? 0.38 : 0.58;
@@ -122,7 +122,7 @@ function cycleTracks(legs: readonly Leg[], clip: AnimationClipV0, input: GaitInp
         });
       }
       return leg.bases.map((basis, index) => {
-        const pivot = characterPartPivotInClip(basis, clip.fixedCharacterCenter);
+        const pivot = characterPartPivotInClip(basis, clip.adaptiveBasis.fixedCharacterCenter);
         const rotation = rotations[index] ?? 0;
         const radians = rotation * Math.PI / 180;
         const attachment = Math.min(index, 2);

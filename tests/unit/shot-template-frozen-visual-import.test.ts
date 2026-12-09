@@ -144,7 +144,7 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
               ...shot,
               layers: shot.layers.map((layer) =>
                 layer.id === placed.layer.id
-                  ? { ...layer, animationClip: clip }
+                  ? { ...layer, shotMotion: clip }
                   : layer,
               ),
             },
@@ -161,7 +161,7 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     const layer = changed.shots[0]!.layers.find(
       (candidate) => candidate.id === placed.layer.id,
     )!;
-    expect(layer.animationClip?.version).toBe(1);
+    expect(layer.shotMotion?.adaptiveBasis).toBeDefined();
 
     const withTemplate = new ShotService({
       createId: sequentialIds('f1444300'),
@@ -169,16 +169,13 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     }).saveShotTemplate(changed, IDS.shot, { name: '冻结视觉模板' });
     const template = withTemplate.shotTemplates![0]!;
     const templateLayer = template.snapshot.layers.find(
-      (candidate) => candidate.animationClip?.version === 1,
+      (candidate) => candidate.shotMotion?.adaptiveBasis,
     )!;
-    const bases = templateLayer.animationClip as Extract<
-      NonNullable<typeof templateLayer.animationClip>,
-      { version: 1 }
-    >;
-    const frozenImageAssetId = bases.targetBases.flatMap((basis) =>
+    const bases = templateLayer.shotMotion!;
+    const frozenImageAssetId = bases.adaptiveBasis!.parts.flatMap((basis) =>
       basis.visualSource.kind === 'image' ? [basis.visualSource.assetId] : [],
     )[0];
-    const frozenGraphicId = bases.targetBases.flatMap((basis) =>
+    const frozenGraphicId = bases.adaptiveBasis!.parts.flatMap((basis) =>
       basis.visualSource.kind === 'fla-graphic'
         ? [basis.visualSource.animationId]
         : [],
@@ -187,9 +184,12 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     expect(frozenGraphicId).toBe(FACE_GRAPHIC_ID);
 
     const shotReferences = scanAssetReferences(changed, FROZEN_ASSET_ID);
-    expect(
-      shotReferences.some((reference) => reference.kind === 'shot-clip-visual'),
-    ).toBe(true);
+    const layerIndex = changed.shots[0]!.layers.indexOf(layer);
+    expect(shotReferences.filter(({ kind }) => kind === 'shot-clip-visual')).toEqual([
+      expect.objectContaining({
+        path: `shots[0].layers[${layerIndex}].shotMotion.adaptiveBasis.parts[0].visualSource.assetId`,
+      }),
+    ]);
     const templateReferences = scanAssetReferences(withTemplate, FROZEN_ASSET_ID);
     expect(
       templateReferences.some(
@@ -230,17 +230,14 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     const shot = validated.shots[0]!;
     const characterLayer = shot.layers.find(
       (candidateLayer) =>
-        candidateLayer.animationClip?.version === 1 &&
+        candidateLayer.shotMotion?.adaptiveBasis &&
         candidateLayer.source.kind === 'character',
     )!;
-    const candidateClip = characterLayer.animationClip as Extract<
-      NonNullable<typeof characterLayer.animationClip>,
-      { version: 1 }
-    >;
-    const imageBasis = candidateClip.targetBases.find(
+    const candidateClip = characterLayer.shotMotion!;
+    const imageBasis = candidateClip.adaptiveBasis!.parts.find(
       (basis) => basis.visualSource.kind === 'image',
     )!;
-    const graphicBasis = candidateClip.targetBases.find(
+    const graphicBasis = candidateClip.adaptiveBasis!.parts.find(
       (basis) => basis.visualSource.kind === 'fla-graphic',
     )!;
     expect(imageBasis.visualSource).toMatchObject({

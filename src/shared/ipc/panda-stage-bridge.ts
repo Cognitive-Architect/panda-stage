@@ -1,0 +1,158 @@
+import type { ContractInvoke, ContractResponse } from './invoke-contract';
+import type { appInvoke } from './invoke/app';
+import type { projectInvoke } from './invoke/project';
+import type { assetsInvoke } from './invoke/assets';
+import type { exportInvoke, exportPreparationInvoke } from './invoke/export';
+import type { flaInvoke } from './invoke/fla';
+import type { recoveryInvoke } from './invoke/recovery';
+import type { recentProjectsInvoke } from './invoke/recent-projects';
+import type { projectResourceImportInvoke } from './invoke/project-resource-import';
+import type { AssetImportProjectRequest, AssetImportResponse } from '../asset-import-api';
+import type { AutosaveTrackRequest, AutosaveUpdateRequest, RecoveryError } from '../recovery-api';
+import type { ExportJobUpdate } from '../export-types';
+import type {
+  ExportPreparationDiscardRequest,
+  ExportPreparationRequest,
+  ExportPreparationResponse,
+} from '../export-preparation-types';
+import type { FlaInspectionStarted } from '../fla-import-api';
+import type { FlaFrameSequenceProgress } from '../fla-frame-sequence-api';
+import type { NativeCloseSyncRequest, NativeCloseSyncResponse } from '../native-close-sync';
+import type {
+  DesktopAutomationRendererRequest,
+  DesktopAutomationRendererResponse,
+  DesktopAutomationStatus,
+} from '../desktop-automation-api';
+
+export type Unsubscribe = () => void;
+
+/**
+ * The main-window bridge surface (`window.pandaStage`).
+ *
+ * Every plain method is derived from its invoke contract, so the channel, the
+ * argument type and the result type come from the same declaration the Main
+ * handler uses. The methods that wrap a scalar into a request object, default
+ * an argument, translate `File` objects, or answer with `void` declare their
+ * public shape here — that shape is the API, not a duplicated schema.
+ *
+ * This is a type-only module: importing it never pulls Electron or preload
+ * code into the renderer bundle.
+ */
+export interface PandaStageBridge {
+  readonly desktopAutomation: {
+    status(): Promise<DesktopAutomationStatus>;
+    onRequest(callback: (request: DesktopAutomationRendererRequest) => void): Unsubscribe;
+    respond(response: DesktopAutomationRendererResponse): void;
+  };
+  readonly app: {
+    ping(): Promise<ContractResponse<typeof appInvoke.ping>>;
+  };
+  readonly project: {
+    chooseDirectory(): Promise<ContractResponse<typeof projectInvoke.chooseDirectory>>;
+    openFolder(projectRoot: string): Promise<ContractResponse<typeof projectInvoke.openFolder>>;
+    confirmSwitch: ContractInvoke<typeof projectInvoke.confirmSwitch>;
+    create: ContractInvoke<typeof projectInvoke.create>;
+    createAt: ContractInvoke<typeof projectInvoke.createAt>;
+    open: ContractInvoke<typeof projectInvoke.open>;
+    save: ContractInvoke<typeof projectInvoke.save>;
+    saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
+  };
+  readonly assets: {
+    choose: ContractInvoke<typeof assetsInvoke.choose>;
+    /**
+     * The only method that accepts `File` objects: the trusted preload turns
+     * them into paths through `webUtils.getPathForFile`, so a renderer can
+     * never submit an arbitrary local path in their place.
+     */
+    importDropped(
+      request: AssetImportProjectRequest,
+      files: readonly File[],
+    ): Promise<AssetImportResponse>;
+    refreshMetadata: ContractInvoke<typeof assetsInvoke.refreshMetadata>;
+    cancelMetadata(requestId: string): Promise<ContractResponse<typeof assetsInvoke.cancelMetadata>>;
+    delete: ContractInvoke<typeof assetsInvoke.remove>;
+    readThumbnail: ContractInvoke<typeof assetsInvoke.readThumbnail>;
+    readCanvasImage: ContractInvoke<typeof assetsInvoke.readCanvasImage>;
+    readAudio: ContractInvoke<typeof assetsInvoke.readAudio>;
+    analyzeMouthPoses: ContractInvoke<typeof assetsInvoke.analyzeMouthPoses>;
+    /** Fire-and-forget: the channel answers with nothing. */
+    cancelMouthPoseAnalysis(requestId: string): Promise<void>;
+    analyzeDialogueSilence: ContractInvoke<typeof assetsInvoke.analyzeDialogueSilence>;
+    getAudioInfo: ContractInvoke<typeof assetsInvoke.getAudioInfo>;
+  };
+  readonly projectResourceImport: {
+    chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
+    preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
+    apply: ContractInvoke<typeof projectResourceImportInvoke.apply>;
+  };
+  readonly recentProjects: {
+    list(): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;
+    open: ContractInvoke<typeof recentProjectsInvoke.open>;
+    remove: ContractInvoke<typeof recentProjectsInvoke.remove>;
+    relocate: ContractInvoke<typeof recentProjectsInvoke.relocate>;
+  };
+  readonly autosave: {
+    track(request: AutosaveTrackRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveTrack>>;
+    update(request: AutosaveUpdateRequest): Promise<ContractResponse<typeof recoveryInvoke.autosaveUpdate>>;
+    stop(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.autosaveStop>>;
+    onError(callback: (error: RecoveryError) => void): Unsubscribe;
+  };
+  readonly nativeClose: {
+    onSyncRequest(callback: (request: NativeCloseSyncRequest) => void): Unsubscribe;
+    respondSync(response: NativeCloseSyncResponse): void;
+  };
+  readonly recovery: {
+    detect(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.detect>>;
+    restore: ContractInvoke<typeof recoveryInvoke.restore>;
+    ignore: ContractInvoke<typeof recoveryInvoke.ignore>;
+    discard: ContractInvoke<typeof recoveryInvoke.discard>;
+  };
+  readonly export: {
+    startProbe: ContractInvoke<typeof exportInvoke.startProbe>;
+    startFormal(snapshotId: string, reuseSnapshot?: boolean): Promise<ContractResponse<typeof exportInvoke.startFormal>>;
+    cancel(jobId: string): Promise<ContractResponse<typeof exportInvoke.cancelJob>>;
+    revealOutput(jobId: string): Promise<ContractResponse<typeof exportInvoke.revealOutput>>;
+    onUpdate(callback: (update: ExportJobUpdate) => void): Unsubscribe;
+  };
+  readonly exportPreparation: {
+    selectOutput: ContractInvoke<typeof exportPreparationInvoke.selectOutput>;
+    /**
+     * The response schema keeps `candidate.project` opaque; the adapter below
+     * re-validates it with `ProjectSchema`, which is what makes this narrowed
+     * result type true rather than asserted.
+     */
+    prepare(request: ExportPreparationRequest): Promise<ExportPreparationResponse>;
+    cancel(attemptId: string): Promise<ContractResponse<typeof exportPreparationInvoke.cancel>>;
+    getSnapshotRetryStatus(
+      snapshotId: string,
+    ): Promise<ContractResponse<typeof exportPreparationInvoke.getSnapshotRetryStatus>>;
+    discard(request: ExportPreparationDiscardRequest): Promise<
+      ContractResponse<typeof exportPreparationInvoke.discard>
+    >;
+  };
+  readonly fla: {
+    chooseAndInspect(requestId?: string): Promise<ContractResponse<typeof flaInvoke.inspectChoose>>;
+    onInspectionStarted(callback: (event: FlaInspectionStarted) => void): Unsubscribe;
+    cancel(sessionId: string): Promise<ContractResponse<typeof flaInvoke.cancel>>;
+    previewSound: ContractInvoke<typeof flaInvoke.previewSound>;
+    cancelSoundPreview: ContractInvoke<typeof flaInvoke.cancelSoundPreview>;
+    importSound: ContractInvoke<typeof flaInvoke.importSound>;
+    importSceneSoundTimeline: ContractInvoke<typeof flaInvoke.importSceneSoundTimeline>;
+    importVideo: ContractInvoke<typeof flaInvoke.importVideo>;
+    previewRaster(sessionId: string, mediaId: string): Promise<ContractResponse<typeof flaInvoke.previewRaster>>;
+    commitSelected: ContractInvoke<typeof flaInvoke.commitSelected>;
+    staticSnapshotCatalog: ContractInvoke<typeof flaInvoke.staticSnapshotCatalog>;
+    staticSnapshotPreview: ContractInvoke<typeof flaInvoke.staticSnapshotPreview>;
+    staticSnapshotCommit: ContractInvoke<typeof flaInvoke.staticSnapshotCommit>;
+    staticSnapshotCancel: ContractInvoke<typeof flaInvoke.staticSnapshotCancel>;
+    partPreview: ContractInvoke<typeof flaInvoke.partPreview>;
+    partPreviewCancel: ContractInvoke<typeof flaInvoke.partPreviewCancel>;
+    createCharacterFromParts: ContractInvoke<typeof flaInvoke.createCharacterFromParts>;
+    getCharacterCreateStatus: ContractInvoke<typeof flaInvoke.getCharacterCreateStatus>;
+    frameSequenceRender: ContractInvoke<typeof flaInvoke.frameSequenceRender>;
+    frameSequenceCancel: ContractInvoke<typeof flaInvoke.frameSequenceCancel>;
+    frameSequenceCommit: ContractInvoke<typeof flaInvoke.frameSequenceCommit>;
+    commitGraphicInstance: ContractInvoke<typeof flaInvoke.commitGraphicInstance>;
+    frameSequenceProgressSubscribe(callback: (progress: FlaFrameSequenceProgress) => void): Unsubscribe;
+  };
+}

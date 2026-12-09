@@ -107,7 +107,7 @@ describe('Character Motion pointer gestures (#979 adaptation)', () => {
       await act(async () => call(name, 'onDragEnd'));
       expect(editor.history.getSnapshot().undoCount).toBe(1);
       const after = editor.getSnapshot()!.project;
-      const tracks = after.shots[0]!.layers.find(l => l.id === fixture.layerId)!.animationClip!.tracks;
+      const tracks = after.shots[0]!.layers.find(l => l.id === fixture.layerId)!.shotMotion!.tracks;
       expect(tracks.map(t => t.property)).toEqual(kind === 'move' ? ['transform.offsetX', 'transform.offsetY'] : kind === 'rotate' ? ['transform.rotationDeg'] : ['transform.scaleX', 'transform.scaleY']);
       const expectedValue = kind === 'rotate' ? 90 : kind === 'scale' ? 2 : 60;
       expect(tracks[0]!.keys[1]!.value).toBeCloseTo(expectedValue);
@@ -139,7 +139,7 @@ describe('Character Motion pointer gestures (#979 adaptation)', () => {
       await act(async () => call('onMouseDown'));
       pointer = { x: 70, y: 0 };
       await act(async () => { call('onDragStart'); call('onDragMove'); call('onDragEnd'); });
-      const clip = editor.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === fixture.layerId)!.animationClip!;
+      const clip = editor.getSnapshot()!.project.shots[0]!.layers.find(l => l.id === fixture.layerId)!.shotMotion!;
       expect(clip.tracks[0]!.keys[1]!.value).toBeCloseTo(90);
       expect(editor.history.getSnapshot().undoCount).toBe(1);
     } finally { await act(async () => root.unmount()); }

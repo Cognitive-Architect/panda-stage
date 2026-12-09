@@ -18,6 +18,7 @@ export * from './evaluate-layer-motion';
 export * from './character-action-source-time';
 export * from './evaluate-fla-graphic';
 export * from './fla-graphic-subtree';
+export * from './reconcile-fla-graphic-overrides';
 export * from './fla-shape-vector';
 export * from './resolve-speaker-focus-camera';
 export * from './shot-camera';

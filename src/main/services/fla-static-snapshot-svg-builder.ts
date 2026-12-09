@@ -17,12 +17,12 @@
  *   - nodeIntegration = false
  *   - no arbitrary renderer FS / network / ActionScript
  *
- * The edge decoder below follows the accepted command grammar from
- * src/renderer/fla-import/parser-core/edge-decoder.ts at commit
- * 3c47a4ee8af07e834338b223fcb3260a4c6dddbc. Per Issue #691, S1..S7 are
- * validated and ignored as non-rendering selection hints; authored style
- * ownership comes only from Edge attributes. S0 is rejected as unsupported.
- * Main does not read the parser's mutable debug or experimental globals.
+ * The edge grammar is decoded by `src/shared/fla-edge-decoder.ts`, the single
+ * implementation shared with the sandbox parser (C01-C, #1622). Per Issue
+ * #691, S1..S7 are validated and ignored as non-rendering selection hints;
+ * authored style ownership comes only from Edge attributes. S0 is rejected as
+ * unsupported. Main does not read the parser's mutable debug or experimental
+ * globals.
  *
  * This module is a pure function on FLA bytes + a target identity.
  * It performs NO filesystem access, NO network access, NO
@@ -31,8 +31,18 @@
 
 import crypto from 'node:crypto';
 import { FLA_GRAPHIC_MAX_FRAMES } from '../../domain/models/animation';
-import JSZip from 'jszip';
 import { FLA_IMPORT_LIMITS } from '../../shared/fla-import-api';
+import {
+  FlaPreflightError,
+  indexFlaArchive,
+  readFlaArchiveEntryTextAsync,
+  type FlaArchiveEntry,
+} from './fla-import-preflight-service';
+import {
+  decodeFlaEdgeData,
+  FLA_EDGE_COORDINATE_SCALE,
+  type FlaPathCommand,
+} from '../../shared/fla-edge-decoder';
 import { applyFlaRgbaTransform, isFlaRgbaTransform, type FlaRgbaTransform } from '../../shared/fla-instance-color';
 import { planFlaScale9Slices } from '../../shared/fla-scale9';
 import type {
@@ -237,55 +247,85 @@ async function parseArchive(
   bytes: Uint8Array,
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  prevalidatedEntries?: readonly FlaArchiveEntry[],
 ): Promise<{ ok: true; archive: ParsedArchive } | { ok: false; code: FlaStaticSnapshotPreviewErrorCode; message: string }> {
   if (bytes.byteLength > MAX_SOURCE_BYTES) {
     return { ok: false, code: 'BUDGET_EXCEEDED', message: 'FLA source exceeds the byte limit' };
   }
-  const eocd = detectEocdDiscrepancy(bytes);
-  if (!eocd.eocdFound) {
-    return { ok: false, code: 'RENDER_FAILED', message: 'EOCD signature not found' };
-  }
-  if (eocd.centralDirectoryDeclaredBytes !== null && eocd.centralDirectoryActualBytes !== null &&
-      eocd.centralDirectoryDeclaredBytes > eocd.centralDirectoryActualBytes) {
-    return { ok: false, code: 'RENDER_FAILED', message: 'EOCD over-declares central directory size' };
-  }
-  let zip: JSZip;
+  // Reuse the live FlaImportService session's preflight-validated entry index
+  // when available (R003), avoiding a second ZIP central-directory walk.
+  // Standalone bytes callers fall back to `indexFlaArchive(bytes)` so they
+  // still run the exact same structural and budget checks.
+  let entries: readonly FlaArchiveEntry[];
   const zipStartedAt = startIssue762Profile();
-  try {
-    zip = await JSZip.loadAsync(bytes);
-  } catch (error) {
-    return { ok: false, code: 'RENDER_FAILED', message: `Failed to open FLA archive: ${String(error)}` };
+  if (prevalidatedEntries) {
+    entries = prevalidatedEntries;
+  } else {
+    const eocd = detectEocdDiscrepancy(bytes);
+    if (!eocd.eocdFound) {
+      return { ok: false, code: 'RENDER_FAILED', message: 'EOCD signature not found' };
+    }
+    if (eocd.centralDirectoryDeclaredBytes !== null && eocd.centralDirectoryActualBytes !== null &&
+        eocd.centralDirectoryDeclaredBytes > eocd.centralDirectoryActualBytes) {
+      return { ok: false, code: 'RENDER_FAILED', message: 'EOCD over-declares central directory size' };
+    }
+    try {
+      entries = indexFlaArchive(bytes).entries;
+    } catch (error) {
+      return {
+        ok: false,
+        code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+        message: `Failed to open FLA archive: ${String(error)}`,
+      };
+    }
   }
   finishIssue762Profile(`fla.${operation}.zip-open`, zipStartedAt, {
     sourceByteLength: bytes.byteLength,
+    sourceEntryCount: entries.length,
+    reusedSessionIndex: Boolean(prevalidatedEntries),
   });
-  const names = Object.keys(zip.files);
-  const docDocEntry = zip.file('DOMDocument.xml');
+  const docDocEntry = entries.find((entry) => entry.name === 'DOMDocument.xml');
   if (!docDocEntry) {
     return { ok: false, code: 'RENDER_FAILED', message: 'FLA has no DOMDocument.xml' };
   }
   const xmlExtractionStartedAt = startIssue762Profile();
-  const docXml = await docDocEntry.async('string');
+  if (docDocEntry.uncompressedSize > MAX_XML_BYTES) {
+    return { ok: false, code: 'BUDGET_EXCEEDED', message: 'DOMDocument.xml too large' };
+  }
+  let docXml: string;
+  try {
+    docXml = await readFlaArchiveEntryTextAsync(bytes, docDocEntry, MAX_XML_BYTES);
+  } catch (error) {
+    return {
+      ok: false,
+      code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+      message: `Failed to read DOMDocument.xml: ${String(error)}`,
+    };
+  }
   if (execution && !execution.shouldContinue()) {
     return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
   }
-  if (docXml.length > MAX_XML_BYTES) {
-    return { ok: false, code: 'BUDGET_EXCEEDED', message: 'DOMDocument.xml too large' };
-  }
   const libraryXmlEntries: Array<{ name: string; xml: string }> = [];
   let hasActionScript = false;
-  for (const name of names) {
-    if (!/^LIBRARY\//i.test(name) || !/\.xml$/i.test(name)) continue;
-    const entry = zip.files[name];
-    if (!entry) continue;
-    const xml = await entry.async('string');
+  for (const entry of entries) {
+    if (!/^LIBRARY\//i.test(entry.name) || !/\.xml$/i.test(entry.name)) continue;
+    if (entry.uncompressedSize > MAX_XML_BYTES) {
+      return { ok: false, code: 'BUDGET_EXCEEDED', message: `LIBRARY entry too large: ${entry.name}` };
+    }
+    let xml: string;
+    try {
+      xml = await readFlaArchiveEntryTextAsync(bytes, entry, MAX_XML_BYTES);
+    } catch (error) {
+      return {
+        ok: false,
+        code: isArchiveBudgetError(error) ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED',
+        message: `Failed to read LIBRARY entry ${entry.name}: ${String(error)}`,
+      };
+    }
     if (execution && !execution.shouldContinue()) {
       return { ok: false, code: 'RENDER_FAILED', message: 'Catalog operation was cancelled' };
     }
-    if (xml.length > MAX_XML_BYTES) {
-      return { ok: false, code: 'BUDGET_EXCEEDED', message: `LIBRARY entry too large: ${name}` };
-    }
-    libraryXmlEntries.push({ name, xml });
+    libraryXmlEntries.push({ name: entry.name, xml });
     if (/<Script\b/.test(xml) || /<DOMScript\b/.test(xml) || /actionscript|doabc/iu.test(xml)) {
       hasActionScript = true;
     }
@@ -305,10 +345,16 @@ async function parseArchive(
   );
   finishIssue762Profile(`fla.${operation}.xml-extract`, xmlExtractionStartedAt, {
     libraryXmlEntryCount: libraryXmlEntries.length,
-    sourceEntryCount: names.length,
+    sourceEntryCount: entries.length,
     xmlByteLength,
   });
   return { ok: true, archive: { docXml, libraryXmlEntries, hasActionScript, xmlByteLength } };
+}
+
+function isArchiveBudgetError(error: unknown): boolean {
+  return error instanceof FlaPreflightError &&
+    (error.code === 'ARCHIVE_LIMIT_EXCEEDED' || error.code === 'XML_LIMIT_EXCEEDED' ||
+      error.code === 'MEDIA_LIMIT_EXCEEDED');
 }
 
 // ---- Balanced-block extractor (mirrors tests/helpers/fla-structural-probe.ts) ----
@@ -351,336 +397,29 @@ function extractSelfClosingTags(xml: string, tag: string): string[] {
   return xml.match(re) ?? [];
 }
 
-// ---- Main-local bounded edge decoder based on the pinned parser grammar ----
-const COORD_SCALE = 20;
-function decodeCoord(value: string): number {
-  if (value.startsWith('#')) {
-    const hex = value.substring(1);
-    const dotIndex = hex.indexOf('.');
-    let intHex: string;
-    let fracHex: string | null = null;
-    if (dotIndex !== -1) {
-      intHex = hex.substring(0, dotIndex);
-      fracHex = hex.substring(dotIndex + 1);
-    } else {
-      intHex = hex;
-    }
-    if (intHex.length === 0) intHex = '0';
-    const intPart = parseInt(intHex, 16);
-    if (Number.isNaN(intPart)) return NaN;
-    const numChars = intHex.length;
-    let signed = intPart;
-    if (numChars >= 6) {
-      const bitWidth = numChars * 4;
-      const signBit = 1 << (bitWidth - 1);
-      if (signed >= signBit) signed = signed - (1 << bitWidth);
-    }
-    let fracPart = 0;
-    if (fracHex && fracHex.length > 0) {
-      const fracValue = parseInt(fracHex, 16);
-      if (!Number.isNaN(fracValue)) {
-        const fracBits = fracHex.length * 4;
-        fracPart = fracValue / (1 << fracBits);
-      }
-    }
-    // The integer part carries the sign; the fractional magnitude is unsigned.
-    return (signed + fracPart) / COORD_SCALE;
-  }
-  const parsed = parseFloat(value);
-  if (Number.isNaN(parsed)) return NaN;
-  return parsed / COORD_SCALE;
-}
-
-const EDGE_COMMAND_TOKENS = new Set(['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';']);
-
-function isCoordinateToken(value: string): boolean {
-  if (value.startsWith('#')) {
-    return /^#(?:[0-9a-f]+(?:\.[0-9a-f]*)?|\.[0-9a-f]+)$/iu.test(value);
-  }
-  return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu.test(value);
-}
-
-function tokenize(edgeStr: string): string[] {
-  const tokens: string[] = [];
-  let current = '';
-  let i = 0;
-  const isCommandChar = (c: string): boolean =>
-    c === '!' || c === '|' || c === '[' || c === '/' || c === 'S' || c === 'q' || c === 'Q';
-  while (i < edgeStr.length) {
-    const char = edgeStr[i] as string;
-    if (char === '(' && i + 1 < edgeStr.length && edgeStr[i + 1] === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push('(;');
-      current = '';
-      i += 2;
-      continue;
-    }
-    if (char === ')' && i + 1 < edgeStr.length && edgeStr[i + 1] === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(');');
-      current = '';
-      i += 2;
-      continue;
-    }
-    if (char === '(') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push('(');
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ')') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(')');
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ';') {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(';');
-      current = '';
-      i++;
-      continue;
-    }
-    if (isCommandChar(char)) {
-      if (current.trim()) tokens.push(current.trim());
-      tokens.push(char);
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ' ' || char === '\n' || char === '\r' || char === '\t') {
-      if (current.trim()) tokens.push(current.trim());
-      current = '';
-      i++;
-      continue;
-    }
-    if (char === ',') {
-      if (current.trim()) tokens.push(current.trim());
-      current = '';
-      i++;
-      continue;
-    }
-    current += char;
-    i++;
-  }
-  if (current.trim()) tokens.push(current.trim());
-  return tokens;
-}
-
+// ---- Edge grammar: one shared decoder, Main-side policy only ----
 interface DecodedStyleChange {
   readonly commandIndex: number;
   readonly fillStyle1: number;
 }
 
 interface DecodedEdges {
-  commands: Array<
-    | { type: 'M'; x: number; y: number }
-    | { type: 'L'; x: number; y: number }
-    | { type: 'Q'; cx: number; cy: number; x: number; y: number }
-    | { type: 'C'; c1x: number; c1y: number; c2x: number; c2y: number; x: number; y: number }
-    | { type: 'Z' }
-  >;
+  commands: FlaPathCommand[];
   styleChanges: DecodedStyleChange[];
   error: string | null;
 }
 
+/**
+ * Main-side projection of the shared XFL edge decoder (`src/shared/fla-edge-decoder.ts`).
+ *
+ * Per Issue #691, `S1`..`S7` are non-rendering selection hints and authored
+ * style ownership comes only from Edge attributes, so Main drops the
+ * `styleChanges` the shared decoder reports for the parser-side adapter. The
+ * decode itself, and its error strings, are the single shared implementation.
+ */
 function decodeEdgesWithStyleChanges(edgeStr: string): DecodedEdges {
-  const commands: DecodedEdges['commands'] = [];
-  const styleChanges: DecodedStyleChange[] = [];
-  let error: string | null = null;
-  const pushCommand = (command: DecodedEdges['commands'][number]): void => {
-    if (commands.length >= MAX_PATH_COMMANDS_PER_SHAPE) {
-      error ??= 'Shape path-command budget exceeded';
-      return;
-    }
-    commands.push(command);
-  };
-  const tokens = tokenize(edgeStr);
-  let i = 0;
-  let currentX = NaN;
-  let currentY = NaN;
-  let startX = NaN;
-  let startY = NaN;
-  const MAX_COORD = 200_000;
-  while (i < tokens.length && !error) {
-    const token = tokens[i] as string;
-    switch (token) {
-      case '!': {
-        if (i + 2 < tokens.length) {
-          const x = decodeCoord(tokens[i + 1] as string);
-          const y = decodeCoord(tokens[i + 2] as string);
-          if (!Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 3; break; }
-          // Preserve authored subpath boundaries; a visual epsilon changes topology.
-          if (Number.isNaN(currentX) || Number.isNaN(startX) || x !== currentX || y !== currentY) {
-            pushCommand({ type: 'M', x, y });
-            startX = x; startY = y;
-          }
-          currentX = x; currentY = y;
-          i += 3;
-        } else { i++; }
-        break;
-      }
-      case '|': {
-        if (i + 2 < tokens.length) {
-          const x = decodeCoord(tokens[i + 1] as string);
-          const y = decodeCoord(tokens[i + 2] as string);
-          if (!Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 3; break; }
-          // Keep every non-zero authored line even when its rendered length is tiny.
-          if (!Number.isNaN(currentX) && (x !== currentX || y !== currentY)) {
-            pushCommand({ type: 'L', x, y });
-            currentX = x; currentY = y;
-          }
-          i += 3;
-        } else { i++; }
-        break;
-      }
-      case '[': {
-        if (i + 4 < tokens.length) {
-          const cx = decodeCoord(tokens[i + 1] as string);
-          const cy = decodeCoord(tokens[i + 2] as string);
-          const x = decodeCoord(tokens[i + 3] as string);
-          const y = decodeCoord(tokens[i + 4] as string);
-          if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(x) || !Number.isFinite(y) ||
-              Math.abs(cx) > MAX_COORD || Math.abs(cy) > MAX_COORD ||
-              Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD) { i += 5; break; }
-          pushCommand({ type: 'Q', cx, cy, x, y });
-          currentX = x; currentY = y;
-          i += 5;
-        } else { i++; }
-        break;
-      }
-      case '(;': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== 'q' && tokens[i] !== 'Q' &&
-               tokens[i] !== ');' && tokens[i] !== ')') {
-          if (i + 5 < tokens.length) {
-            const next = [tokens[i], tokens[i+1], tokens[i+2], tokens[i+3], tokens[i+4], tokens[i+5]];
-            const allCoords = next.every(t => !['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';'].includes(t as string));
-            if (allCoords) {
-              const c1x = decodeCoord(tokens[i] as string);
-              const c1y = decodeCoord(tokens[i+1] as string);
-              const c2x = decodeCoord(tokens[i+2] as string);
-              const c2y = decodeCoord(tokens[i+3] as string);
-              const x = decodeCoord(tokens[i+4] as string);
-              const y = decodeCoord(tokens[i+5] as string);
-              if ([c1x,c1y,c2x,c2y,x,y].some(c => !Number.isFinite(c) || Math.abs(c) > MAX_COORD)) { i += 6; continue; }
-              pushCommand({ type: 'C', c1x, c1y, c2x, c2y, x, y });
-              currentX = x; currentY = y;
-              i += 6;
-            } else break;
-          } else break;
-        }
-        break;
-      }
-      case '(': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== ';') i++;
-        if (i < tokens.length && tokens[i] === ';') i++;
-        while (i < tokens.length && !error && tokens[i] !== 'q' && tokens[i] !== 'Q' &&
-               tokens[i] !== ');' && tokens[i] !== ')') {
-          if (i + 5 < tokens.length) {
-            const next = [tokens[i], tokens[i+1], tokens[i+2], tokens[i+3], tokens[i+4], tokens[i+5]];
-            const allCoords = next.every(t => !['!', '|', '[', '/', 'S', 'q', 'Q', '(;', ');', '(', ')', ';'].includes(t as string));
-            if (allCoords) {
-              const c1x = decodeCoord(tokens[i] as string);
-              const c1y = decodeCoord(tokens[i+1] as string);
-              const c2x = decodeCoord(tokens[i+2] as string);
-              const c2y = decodeCoord(tokens[i+3] as string);
-              const x = decodeCoord(tokens[i+4] as string);
-              const y = decodeCoord(tokens[i+5] as string);
-              if ([c1x,c1y,c2x,c2y,x,y].some(c => !Number.isFinite(c) || Math.abs(c) > MAX_COORD)) { i += 6; continue; }
-              pushCommand({ type: 'C', c1x, c1y, c2x, c2y, x, y });
-              currentX = x; currentY = y;
-              i += 6;
-            } else break;
-          } else break;
-        }
-        break;
-      }
-      case ';': i++; break;
-      case 'q':
-      case 'Q': {
-        i++;
-        while (i < tokens.length && !error && tokens[i] !== ');' && tokens[i] !== ')' &&
-               tokens[i] !== '!' && tokens[i] !== '|' && tokens[i] !== '[') i++;
-        break;
-      }
-      case ');':
-      case ')': i++; break;
-      case 'S': {
-        if (i + 1 < tokens.length) {
-          const selectionToken = tokens[i + 1] as string;
-          if (!/^\d+$/u.test(selectionToken)) {
-            error ??= 'Malformed mid-edge selection marker';
-            i += 2;
-            break;
-          }
-          const selectionMask = Number(selectionToken);
-          if (!Number.isSafeInteger(selectionMask) || selectionMask < 1 || selectionMask > 7) {
-            error ??= selectionMask === 0
-              ? 'Unsupported S0 edge marker'
-              : 'Unsupported mid-edge selection marker';
-            i += 2;
-            break;
-          }
-          // Selection hints do not change authored Edge style ownership or rendering.
-          i += 2;
-        } else {
-          error ??= 'Malformed mid-edge selection marker';
-          i++;
-        }
-        break;
-      }
-      case '/': {
-        const xToken = tokens[i + 1];
-        const yToken = tokens[i + 2];
-        const nextToken = tokens[i + 3];
-        if (!xToken || EDGE_COMMAND_TOKENS.has(xToken)) {
-          error ??= 'Unsupported bare slash command';
-          i++;
-          break;
-        }
-        if (!yToken || EDGE_COMMAND_TOKENS.has(yToken) ||
-            !isCoordinateToken(xToken) || !isCoordinateToken(yToken) ||
-            (nextToken !== undefined && !EDGE_COMMAND_TOKENS.has(nextToken))) {
-          error ??= 'Malformed coordinate-bearing slash command';
-          i++;
-          break;
-        }
-        const x = decodeCoord(xToken);
-        const y = decodeCoord(yToken);
-        if (!Number.isFinite(x) || !Number.isFinite(y) ||
-            Math.abs(x) > MAX_COORD || Math.abs(y) > MAX_COORD ||
-            Number.isNaN(currentX) || Number.isNaN(currentY) ||
-            Number.isNaN(startX) || Number.isNaN(startY)) {
-          error ??= 'Malformed coordinate-bearing slash command';
-          i++;
-          break;
-        }
-        // Coordinate-bearing slash records are authored straight Lines. Keep
-        // the active subpath and pass non-zero geometry through the same path
-        // command budget as the ordinary line operator.
-        if (x !== currentX || y !== currentY) {
-          pushCommand({ type: 'L', x, y });
-          currentX = x;
-          currentY = y;
-        }
-        i += 3;
-        break;
-      }
-      default: i++;
-    }
-  }
-  // Exact endpoint equality adds no geometry; near-equality must stay open.
-  if (!error && currentX === startX && currentY === startY) {
-    const last = commands[commands.length - 1];
-    if (last && last.type !== 'Z') pushCommand({ type: 'Z' });
-  }
-  return { commands, styleChanges, error };
+  const decoded = decodeFlaEdgeData(edgeStr, { maxCommands: MAX_PATH_COMMANDS_PER_SHAPE });
+  return { commands: decoded.commands, styleChanges: [], error: decoded.error };
 }
 
 function commandsToSvgPath(commands: DecodedEdges['commands']): string {
@@ -940,35 +679,21 @@ function buildStyleAwareShapeRepresentation(
       const code = decoded.error.includes('budget') ? 'BUDGET_EXCEEDED' : 'RENDER_FAILED';
       return { ok: false, code, message: `Shape ${shapeId}: ${decoded.error}` };
     }
-    for (const change of decoded.styleChanges) {
-      if (change.fillStyle1 !== 0 && !fillStyles.has(change.fillStyle1)) {
-        return {
-          ok: false,
-          code: 'RENDER_FAILED',
-          message: `Shape ${shapeId} Edge ${edgeIndex} mid-edge change references missing fillStyle1 ${change.fillStyle1}`,
-        };
-      }
-      if (styleChanges.length >= MAX_STYLE_RUNS_PER_SHAPE) {
-        return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
-      }
-      styleChanges.push({
-        edgeIndex,
-        commandIndex: change.commandIndex,
-        fillStyle1: change.fillStyle1 === 0 ? null : change.fillStyle1,
-      });
-    }
+    // Issue #691: `S1`..`S7` are non-rendering selection hints. Authored style
+    // ownership comes only from Edge attributes, so an edge never carries a
+    // mid-edge fillStyle1 change and there is nothing to validate or retain.
 
     const commandOffset = commands.length;
     if (commandOffset + decoded.commands.length > MAX_PATH_COMMANDS_PER_SHAPE) {
       return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape path-command budget exceeded' };
     }
     commands.push(...decoded.commands);
-    let currentRefs: EdgeStyleReferences = {
+    const currentRefs: EdgeStyleReferences = {
       fillStyle0: edge.fillStyle0,
       fillStyle1: edge.fillStyle1,
       strokeStyle: edge.strokeStyle,
     };
-    let runStart = 0;
+    const runStart = 0;
     let runBudgetExceeded = false;
     const appendRun = (start: number, end: number): void => {
       if (end <= start || runBudgetExceeded) return;
@@ -985,17 +710,6 @@ function buildStyleAwareShapeRepresentation(
         ...currentRefs,
       });
     };
-    for (const change of decoded.styleChanges) {
-      appendRun(runStart, change.commandIndex);
-      if (runBudgetExceeded) {
-        return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
-      }
-      currentRefs = {
-        ...currentRefs,
-        fillStyle1: change.fillStyle1 === 0 ? null : change.fillStyle1,
-      };
-      runStart = change.commandIndex;
-    }
     appendRun(runStart, decoded.commands.length);
     if (runBudgetExceeded) {
       return { ok: false, code: 'BUDGET_EXCEEDED', message: 'Shape style-run budget exceeded' };
@@ -1073,10 +787,10 @@ function parseBitmapFillPaint(
     // Translation is already in shape-local pixels (verified on C-real).
     const attrs = value.attributes;
     matrix = {
-      a: Number(attrs.a ?? 1) / COORD_SCALE,
-      b: Number(attrs.b ?? 0) / COORD_SCALE,
-      c: Number(attrs.c ?? 0) / COORD_SCALE,
-      d: Number(attrs.d ?? 1) / COORD_SCALE,
+      a: Number(attrs.a ?? 1)  / FLA_EDGE_COORDINATE_SCALE,
+      b: Number(attrs.b ?? 0)  / FLA_EDGE_COORDINATE_SCALE,
+      c: Number(attrs.c ?? 0)  / FLA_EDGE_COORDINATE_SCALE,
+      d: Number(attrs.d ?? 1)  / FLA_EDGE_COORDINATE_SCALE,
       tx: Number(attrs.tx ?? 0),
       ty: Number(attrs.ty ?? 0),
     };
@@ -2937,8 +2651,9 @@ export async function prepareFlaStaticSnapshotDisplaySource(
   bytes: Uint8Array,
   operation: 'catalog' | 'preview',
   execution?: FlaStaticSnapshotDisplaySourceExecution,
+  prevalidatedEntries?: readonly FlaArchiveEntry[],
 ): Promise<FlaStaticSnapshotPreparedDisplaySourceResult> {
-  const archive = await parseArchive(bytes, operation, execution);
+  const archive = await parseArchive(bytes, operation, execution, prevalidatedEntries);
   if (!archive.ok) return archive;
   const adaptStartedAt = startIssue762Profile();
   const adapted = await displaySourceFromArchive(archive.archive, execution);

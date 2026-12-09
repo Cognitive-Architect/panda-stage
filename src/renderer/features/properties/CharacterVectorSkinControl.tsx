@@ -20,6 +20,7 @@ interface CharacterVectorSkinControlProps {
   snapshot: EditorProjectSnapshot;
   shot: Shot;
   layer: Layer;
+  embedded?: boolean;
 }
 
 const vectorSkinService = new CharacterVectorSkinService();
@@ -50,6 +51,7 @@ function CharacterVectorSkinForm({
   shot,
   layer,
   character,
+  embedded = false,
 }: CharacterVectorSkinControlProps & { character: AdaptivePartsCharacter }): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
@@ -129,8 +131,7 @@ function CharacterVectorSkinForm({
 
   if (bones.length < 2 && skins.length === 0) return null;
 
-  return <details className="animation-key-selection" data-testid="character-vector-skin">
-    <summary>矢量蒙皮</summary>
+  const content = <>
     {bones.length >= 2 && eligibleParts.length > 0 ? <>
       <div className="animation-curve-fields">
         <label>矢量部件<select value={activePartId} disabled={!editable}
@@ -170,6 +171,13 @@ function CharacterVectorSkinForm({
       </ul>
       : <p>选择矢量部件与两根骨骼后创建。</p>}
     {error ? <p role="alert">{error}</p> : null}
+  </>;
+  if (embedded) {
+    return <div className="animation-key-selection" data-testid="character-vector-skin">{content}</div>;
+  }
+  return <details className="animation-key-selection" data-testid="character-vector-skin">
+    <summary>矢量蒙皮</summary>
+    {content}
   </details>;
 }
 

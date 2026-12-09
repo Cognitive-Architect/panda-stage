@@ -26,7 +26,7 @@ type ClaimDraft = {
 };
 
 export function CharacterAssetClaimPanel({
-  character, snapshot, imageAssets, thumbnails, onThumbnailError, disabled,
+  character, snapshot, imageAssets, thumbnails, onThumbnailError, disabled, active = true,
 }: {
   character: Character;
   snapshot: EditorProjectSnapshot;
@@ -34,6 +34,7 @@ export function CharacterAssetClaimPanel({
   thumbnails: Readonly<Record<string, ThumbnailState>>;
   onThumbnailError: (assetId: string) => void;
   disabled?: boolean;
+  active?: boolean;
 }): React.JSX.Element {
   const [draft, setDraft] = useState<ClaimDraft | null>(null);
   const [picker, setPicker] = useState<{ index: number; trigger: HTMLElement } | null>(null);
@@ -61,7 +62,7 @@ export function CharacterAssetClaimPanel({
     if (expressions.length !== 3) return;
     try {
       if (draft.instance !== editorProjectStore.getProjectInstanceId()) {
-        throw new Error('项目已切换，请取消后重新认领。');
+        throw new Error('项目已切换，请取消后重新选择素材。');
       }
       const graphicProblem = draft.expressions.find(({ source, preview }) =>
         source?.kind === 'fla-graphic' && (preview?.snapshot !== snapshot || preview.result !== 'ready'));
@@ -80,22 +81,22 @@ export function CharacterAssetClaimPanel({
       }, snapshot);
       close();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '认领失败，请重试。');
+      setError(cause instanceof Error ? cause.message : '素材绑定失败，请重试。');
     }
   };
 
   if (!draft) return <Button variant="secondary" disabled={disabled} onClick={() => setDraft({
     instance: editorProjectStore.getProjectInstanceId(),
     expressions: ['普通', '生气', '哭泣'].map(name => ({ name })),
-  })}>认领到角色</Button>;
+  })}>批量绑定素材</Button>;
 
   const chosen = picker ? draft.expressions[picker.index]?.source : undefined;
   const currentValue: ResourceSwapValue = chosen ?? { kind: 'image', assetId: null };
   const talking = snapshot.project.animations.find(animation => animation.id === draft.talking?.id);
 
   return (
-    <section className="graphic-face-options" aria-label="认领到角色">
-      <strong>认领到「{character.name}」</strong>
+    <section className="graphic-face-options" aria-label="批量绑定素材">
+      <p className="character-claim-scope">一次追加 3 个表情，并更新角色通用说话动画。</p>
       {imageAssets.length === 0 && graphics.length === 0 ? <p>请先在素材库导入表情图片或 FLA 元件。</p> : null}
       {draft.expressions.map(({ name, source, preview, attempt }, index) => {
         const image = source?.kind === 'image' ? imageAssets.find(asset => asset.id === source.assetId) : undefined;
@@ -143,7 +144,7 @@ export function CharacterAssetClaimPanel({
         );
       })}
       {draft.talking ? <span>{talking?.name ?? '说话素材不可用'} · 第 {draft.talking.playback.firstFrame + 1}–{draft.talking.playback.lastFrame + 1} 帧</span> : null}
-      <TalkingAnimationPicker forClaim animationId={draft.talking?.id} playback={draft.talking?.playback} disabled={disabled}
+      <TalkingAnimationPicker active={active} forClaim animationId={draft.talking?.id} playback={draft.talking?.playback} disabled={disabled}
         onApply={(id, playback) => {
           setDraft(current => current && { ...current, talking: id && playback ? { id, playback } : undefined });
           setError('');
@@ -152,7 +153,7 @@ export function CharacterAssetClaimPanel({
       <div className="graphic-face-pagination">
         <Button variant="secondary" onClick={close}>取消</Button>
         <Button disabled={disabled || !draft.talking || draft.expressions.some(expression => !expression.source || !expression.name.trim())}
-          onClick={confirm}>确认认领</Button>
+          onClick={confirm}>应用</Button>
       </div>
       {picker ? (
         <CharacterResourceSwapDialog open confirmLabel="选用素材" title={`选择「${draft.expressions[picker.index]?.name || '表情'}」素材`}

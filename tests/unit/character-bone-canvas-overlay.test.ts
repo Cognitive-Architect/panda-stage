@@ -402,7 +402,7 @@ describe('character bone Canvas overlay', () => {
         .layers.find(({ id }) => id === fixture.layerId)!;
       const canvasProjection = resolveCharacterBoneCanvasProjection({
         evaluated: evaluatedLayer,
-        clip: layer.animationClip?.version === 1 ? layer.animationClip : undefined,
+        clip: layer.shotMotion?.adaptiveBasis,
         projectWidth: PROJECT_WIDTH,
         projectHeight: PROJECT_HEIGHT,
       })!;
@@ -510,7 +510,7 @@ describe('character bone Canvas overlay', () => {
       const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
       const canvasProjection = resolveCharacterBoneCanvasProjection({
         evaluated: fixture.evaluated,
-        clip: layer.animationClip?.version === 1 ? layer.animationClip : undefined,
+        clip: layer.shotMotion?.adaptiveBasis,
         projectWidth: PROJECT_WIDTH,
         projectHeight: PROJECT_HEIGHT,
       })!;
@@ -639,7 +639,7 @@ describe('character bone Canvas overlay', () => {
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
       const committed = editorProjectStore.getSnapshot()!.project.shots[0]!.layers
         .find(({ id }) => id === fixture.layerId)!;
-      expect(committed.animationClip?.version).toBe(1);
+      expect(committed.shotMotion?.adaptiveBasis).toBeDefined();
       const pose = evaluateShotAtTime(
         editorProjectStore.getSnapshot()!.project.shots[0]!,
         0,
@@ -738,7 +738,7 @@ describe('character bone Canvas overlay', () => {
     const layer = shot.layers.find(({ id }) => id === fixture.layerId)!;
     const projection = resolveCharacterBoneCanvasProjection({
       evaluated: fixture.evaluated,
-      clip: layer.animationClip?.version === 1 ? layer.animationClip : undefined,
+      clip: layer.shotMotion?.adaptiveBasis,
       projectWidth: PROJECT_WIDTH,
       projectHeight: PROJECT_HEIGHT,
     })!;

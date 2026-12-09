@@ -242,6 +242,7 @@ export class AssetImportFileSystemService {
     projectRoot: string,
     temporaryFileName: string,
     targetFileName: string,
+    onTargetLinked?: () => void,
   ): Promise<{ temporaryPath: string; targetPath: string }> {
     const temporaryPath = this.assetPath(projectRoot, temporaryFileName);
     const targetPath = this.assetPath(projectRoot, targetFileName);
@@ -253,6 +254,7 @@ export class AssetImportFileSystemService {
     };
     await this.faults.beforeFlaFinalize?.(context);
     await link(temporaryPath, targetPath);
+    onTargetLinked?.();
     try {
       await rm(temporaryPath, { force: true });
     } catch (error) {

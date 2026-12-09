@@ -1,5 +1,8 @@
 import './numericField.css';
-import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type PointerEvent, type ReactElement, type ReactNode } from 'react';
+import { isImeComposingEvent } from './keyboard';
+
+export const InspectorNumericFields = createContext(false);
 
 interface NumericFieldProps {
   label: string;
@@ -13,6 +16,8 @@ interface NumericFieldProps {
   testId?: string;
   id?: string;
   fallbackValue?: number;
+  scrubStartValue?: number;
+  wrapScrubControl?: (control: ReactElement) => ReactNode;
   placeholder?: string;
   onEmptyCommit?: () => void;
   onInvalid?: () => void;
@@ -28,6 +33,7 @@ interface Scrub {
   element: HTMLButtonElement;
   x: number;
   initial: number;
+  offset: number;
   value: number;
 }
 
@@ -35,8 +41,13 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
   return event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
 }
 
-export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, placeholder, onEmptyCommit,
+export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, wrapScrubControl = control => control, placeholder, onEmptyCommit,
   onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  const inInspector = useContext(InspectorNumericFields);
+  const errorId = useId();
+  const [error, setError] = useState('');
+  const composing = useRef(false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [text, setText] = useState<string | null>(null);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
@@ -57,15 +68,28 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   };
   useLayoutEffect(() => {
     lastTextCommit.current = null;
+    composing.current = false;
+    setError('');
     setText(null);
-    const blur = () => finishScrub(false);
+    const discardText = () => {
+      lastTextCommit.current = null;
+      composing.current = false;
+      setText(null);
+      setError('');
+    };
+    const blur = () => {
+      finishScrub(false);
+      discardText();
+    };
     const close = (event: Event) => {
       const parent = event.target;
       const active = scrub.current;
-      if (active && parent instanceof HTMLDetailsElement && !parent.open && parent.contains(active.element)) finishScrub(false);
+      if (!(parent instanceof HTMLDetailsElement) || parent.open) return;
+      if (active && parent.contains(active.element)) finishScrub(false);
+      if (inputRef.current && parent.contains(inputRef.current)) discardText();
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !scrub.current) return;
+      if (event.key !== 'Escape' || !scrub.current || event.defaultPrevented || isImeComposingEvent(event)) return;
       event.preventDefault();
       event.stopPropagation();
       finishScrub(false);
@@ -83,13 +107,13 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
 
   const begin = (event: PointerEvent<HTMLButtonElement>) => {
     if (disabled || !event.isPrimary || event.button !== 0 || scrub.current) return;
-    const initial = value.trim() ? Number(value) : fallbackValue;
+    const initial = scrubStartValue ?? (value.trim() ? Number(value) : fallbackValue);
     if (initial === undefined) return;
     if (!Number.isFinite(initial)) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     scrub.current = { pointer: event.pointerId, element: event.currentTarget,
-      x: event.clientX, initial, value: initial };
+      x: event.clientX, initial, offset: 0, value: initial };
   };
   const move = (event: PointerEvent<HTMLButtonElement>) => {
     const active = scrub.current;
@@ -97,31 +121,48 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     const dx = event.clientX - active.x;
     if (dx === 0) return;
     active.x = event.clientX;
-    const next = normalize(active.value + dx * step * multiplier(event) / 2);
+    const offset = Number((active.offset + dx * step * multiplier(event) / 2).toFixed(8));
+    const unclamped = active.initial + offset;
+    const next = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, unclamped));
+    active.offset = next === unclamped ? offset : next - active.initial;
     if (next === active.value) return;
     active.value = next;
     setScrubValue(next);
     onPreview?.(next);
   };
 
+  const isAvailable = (input: HTMLElement) =>
+    !disabled && !input.closest('[inert], [hidden], details:not([open])');
+
   const commitText = (input: HTMLInputElement) => {
+    if (composing.current || !isAvailable(input)) return;
     const raw = input.value;
     const baseline = committedValue;
     if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
     if (!onTextChange) lastTextCommit.current = raw;
-    setText(null);
-    if (!onTextChange) input.value = value;
-    if (!raw.trim()) { (onEmptyCommit ?? onInvalid)?.(); return; }
+    const resetText = () => {
+      setText(null);
+      if (!onTextChange) input.value = value;
+    };
+    if (!inInspector) resetText();
+    if (!raw.trim()) {
+      if (inInspector && onEmptyCommit) resetText();
+      if (!onEmptyCommit && baseline.trim()) setError('请输入数值。');
+      (onEmptyCommit ?? onInvalid)?.();
+      return;
+    }
     const next = Number(raw);
     if (!Number.isFinite(next) || next < (min ?? -Infinity) || next > (max ?? Infinity)) {
+      setError(Number.isFinite(next) ? '数值超出允许范围。' : '请输入有效数值。');
       onInvalid?.();
       return;
     }
+    if (inInspector) resetText();
+    setError('');
     if (!baseline.trim() || next !== Number(baseline)) onCommit(next);
   };
 
-  return <div className="ui-numeric-field">
-    <button type="button" aria-label={label + '拖动调值'} disabled={disabled}
+  const scrubControl = wrapScrubControl(<button type="button" aria-label={label + '拖动调值'} disabled={disabled}
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
         if (event.pointerId !== scrub.current?.pointer) return;
@@ -129,21 +170,39 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
-    </button>
-    <input id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+    </button>);
+
+  return <div className="ui-numeric-field" data-inspector-field={inInspector || undefined} data-invalid={Boolean(error) || undefined}>
+    {!inInspector && scrubControl}
+    <input ref={inputRef} id={id} placeholder={placeholder} aria-label={label} data-testid={testId} disabled={disabled} inputMode="decimal"
+      aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
+      onCompositionStart={() => { composing.current = true; }}
+      onCompositionEnd={() => { composing.current = false; }}
       value={scrubValue !== null ? String(scrubValue) : text ?? value}
       onFocus={event => { lastTextCommit.current = null; event.currentTarget.select(); }}
       onChange={event => {
         lastTextCommit.current = null;
+        setError('');
         if (onTextChange) onTextChange(event.target.value);
         else setText(event.target.value);
       }}
-      onBlur={event => { if (!onTextChange) commitText(event.currentTarget); }}
+      onBlur={event => {
+        const section = event.currentTarget.closest('details');
+        if (section && event.relatedTarget instanceof Element &&
+          event.relatedTarget.closest('summary')?.parentElement === section) {
+          setText(null);
+          setError('');
+          return;
+        }
+        if (!onTextChange) commitText(event.currentTarget);
+      }}
       onKeyDown={event => {
+        if (composing.current || event.defaultPrevented || isImeComposingEvent(event)) return;
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
           lastTextCommit.current = null;
+          setError('');
           setText(null);
           event.currentTarget.value = committedValue;
           onTextChange?.(committedValue);
@@ -152,15 +211,24 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           event.preventDefault();
           commitText(event.currentTarget);
         } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
-          const current = Number(event.currentTarget.value);
-          if (!event.currentTarget.value.trim() || !Number.isFinite(current)) return;
+          if (!isAvailable(event.currentTarget)) return;
+          const raw = event.currentTarget.value;
+          const typed = Number(raw);
+          if (!raw.trim() || !Number.isFinite(typed)) return;
+          const activelyEdited = onTextChange ? raw !== committedValue : text !== null || raw !== value;
+          const current = !activelyEdited && scrubValue === null && scrubStartValue !== undefined && Number.isFinite(scrubStartValue)
+            ? scrubStartValue
+            : typed;
           event.preventDefault();
           event.stopPropagation();
           lastTextCommit.current = null;
+          setError('');
           setText(null);
           const next = normalize(current + step * multiplier(event) * (event.key === 'ArrowUp' ? 1 : -1));
           if (next !== current) onCommit(next);
         }
       }} />
+    {inInspector && scrubControl}
+    {error && <span id={errorId} className="ui-numeric-field-error" role="status">{error}</span>}
   </div>;
 }
