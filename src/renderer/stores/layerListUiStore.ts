@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { eligibleSelectionIds, sameSelectionIds, toggleSelectionId } from '../ui/selectionIds';
 import type { EditorProjectStore } from './EditorProjectStore';
 import { editorProjectStore } from './EditorProjectStore';
+import { selectionStore, type LayerSelectionStore } from './selectionStore';
 import type { ShotStore } from './shotStore';
 import { shotStore } from './shotStore';
 
@@ -22,6 +23,10 @@ export interface LayerListUiDependencies {
     'getSnapshot' | 'getProjectInstanceId' | 'subscribe'
   >;
   shotSelection: Pick<ShotStore, 'getCurrentShotId' | 'subscribe'>;
+  selection?: Pick<
+    LayerSelectionStore,
+    'getBatchLayerIds' | 'toggleLayerSelection' | 'setSelectedLayerIds' | 'clear' | 'subscribe'
+  >;
   storage?: Pick<Storage, 'getItem' | 'setItem'> | null;
 }
 
@@ -64,12 +69,17 @@ export class LayerListUiStore {
           : null;
     this.state = {
       parentChainVisible: readStoredParentChainVisible(this.storage),
-      batchSelectedLayerIds: [],
+      batchSelectedLayerIds: dependencies.selection
+        ? dependencies.selection.getBatchLayerIds()
+        : [],
     };
     this.contextKey = this.currentContextKey();
     this.unsubscribers = [
       dependencies.editorStore.subscribe(() => this.reconcile()),
       dependencies.shotSelection.subscribe(() => this.reconcile()),
+      ...(dependencies.selection
+        ? [dependencies.selection.subscribe(() => this.syncFromFormalSelection())]
+        : []),
     ];
   }
 
@@ -97,6 +107,10 @@ export class LayerListUiStore {
   }
 
   toggleBatchLayer(layerId: string): void {
+    if (this.dependencies.selection) {
+      this.dependencies.selection.toggleLayerSelection(layerId);
+      return;
+    }
     this.reconcile();
     const eligible = this.eligibleBatchLayerIds();
     if (!eligible.has(layerId)) return;
@@ -106,6 +120,10 @@ export class LayerListUiStore {
   }
 
   setBatchSelectedLayerIds(layerIds: readonly string[]): void {
+    if (this.dependencies.selection) {
+      this.dependencies.selection.setSelectedLayerIds(layerIds);
+      return;
+    }
     this.reconcile();
     const eligible = this.eligibleBatchLayerIds();
     const next = eligibleSelectionIds(layerIds, eligible);
@@ -115,8 +133,20 @@ export class LayerListUiStore {
   }
 
   clearBatchSelection(): void {
+    if (this.dependencies.selection) {
+      this.dependencies.selection.clear();
+      return;
+    }
     if (this.state.batchSelectedLayerIds.length === 0) return;
     this.state = { ...this.state, batchSelectedLayerIds: [] };
+    this.emit();
+  }
+
+  private syncFromFormalSelection(): void {
+    if (!this.dependencies.selection) return;
+    const next = this.dependencies.selection.getBatchLayerIds();
+    if (sameSelectionIds(next, this.state.batchSelectedLayerIds)) return;
+    this.state = { ...this.state, batchSelectedLayerIds: next };
     this.emit();
   }
 
@@ -141,6 +171,10 @@ export class LayerListUiStore {
   }
 
   private reconcile(): void {
+    if (this.dependencies.selection) {
+      this.syncFromFormalSelection();
+      return;
+    }
     const nextKey = this.currentContextKey();
     if (nextKey !== this.contextKey) {
       this.contextKey = nextKey;
@@ -167,6 +201,7 @@ export class LayerListUiStore {
 export const layerListUiStore = new LayerListUiStore({
   editorStore: editorProjectStore,
   shotSelection: shotStore,
+  selection: selectionStore,
 });
 
 export function useLayerListUi(): LayerListUiState {

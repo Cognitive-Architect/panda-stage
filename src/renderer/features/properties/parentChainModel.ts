@@ -17,12 +17,15 @@ export interface ParentChainRow {
   readonly isHidden: boolean;
   readonly isLocked: boolean;
   readonly isSelected: boolean;
+  readonly isMultiSelected: boolean;
   readonly inSelectedChain: boolean;
   readonly activeParentId: string | undefined;
   readonly activeParentName: string | undefined;
   readonly isDynamicBinding: boolean;
   readonly hasDynamicKeys: boolean;
   readonly parentMissing: boolean;
+  /** True when active parent exists in the shot, but is currently excluded by search filter. */
+  readonly parentHiddenByFilter: boolean;
   readonly hasAttachment: boolean;
   readonly ancestorDepth: number;
   readonly columnIndex: number;
@@ -69,25 +72,33 @@ export function buildParentChainViewModel(
   options?: {
     readonly maxColumns?: number;
     readonly rowHeight?: number;
+    readonly selectedLayerIds?: readonly string[];
+    readonly visibleLayerIds?: ReadonlySet<string> | null;
   },
 ): ParentChainViewModel {
   const maxColumns = Math.max(2, options?.maxColumns ?? DEFAULT_PARENT_CHAIN_MAX_COLUMNS);
   const rowHeight = Math.max(20, options?.rowHeight ?? DEFAULT_PARENT_CHAIN_ROW_HEIGHT);
+  const selectedIdSet = new Set(options?.selectedLayerIds ?? (selectedLayerId ? [selectedLayerId] : []));
+  const visibleFilter = options?.visibleLayerIds ?? null;
 
   // Display top-to-bottom by zIndex descending (matching visual stacking); never modifies zIndex.
-  const orderedLayers = [...shot.layers].sort((left, right) => right.zIndex - left.zIndex);
-  const layerById = new Map(orderedLayers.map((layer) => [layer.id, layer]));
+  const fullOrderedLayers = [...shot.layers].sort((left, right) => right.zIndex - left.zIndex);
+  const fullLayerById = new Map(fullOrderedLayers.map((layer) => [layer.id, layer]));
+  const orderedLayers = visibleFilter
+    ? fullOrderedLayers.filter((layer) => visibleFilter.has(layer.id))
+    : fullOrderedLayers;
+  const visibleLayerById = new Map(orderedLayers.map((layer) => [layer.id, layer]));
   const rowIndexById = new Map(orderedLayers.map((layer, index) => [layer.id, index]));
 
   const bindings = new Map(
-    orderedLayers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]),
+    fullOrderedLayers.map((layer) => [layer.id, resolveLayerParentBindingAtTime(layer, timeMs)]),
   );
 
-  // Build active children adjacency for selected-chain highlighting (ancestors + descendants).
+  // Build active children adjacency on the FULL shot for accurate selected-chain highlighting.
   const activeChildrenByParent = new Map<string, string[]>();
-  for (const layer of orderedLayers) {
+  for (const layer of fullOrderedLayers) {
     const parentId = bindings.get(layer.id)?.parentLayerId;
-    if (parentId && layerById.has(parentId)) {
+    if (parentId && fullLayerById.has(parentId)) {
       const list = activeChildrenByParent.get(parentId) ?? [];
       list.push(layer.id);
       activeChildrenByParent.set(parentId, list);
@@ -95,11 +106,11 @@ export function buildParentChainViewModel(
   }
 
   const selectedChainIds = new Set<string>();
-  if (selectedLayerId && layerById.has(selectedLayerId)) {
+  if (selectedLayerId && fullLayerById.has(selectedLayerId)) {
     selectedChainIds.add(selectedLayerId);
     // Walk ancestors with cycle guard
     let ancestor = bindings.get(selectedLayerId)?.parentLayerId;
-    while (ancestor && layerById.has(ancestor) && !selectedChainIds.has(ancestor)) {
+    while (ancestor && fullLayerById.has(ancestor) && !selectedChainIds.has(ancestor)) {
       selectedChainIds.add(ancestor);
       ancestor = bindings.get(ancestor)?.parentLayerId;
     }
@@ -116,13 +127,13 @@ export function buildParentChainViewModel(
     }
   }
 
-  // Compute ancestor depth per layer with cycle guard.
+  // Compute ancestor depth per layer on the FULL shot with cycle guard.
   const ancestorDepthById = new Map<string, number>();
-  for (const layer of orderedLayers) {
+  for (const layer of fullOrderedLayers) {
     let depth = 0;
     const seen = new Set<string>([layer.id]);
     let current = bindings.get(layer.id)?.parentLayerId;
-    while (current && layerById.has(current) && !seen.has(current)) {
+    while (current && fullLayerById.has(current) && !seen.has(current)) {
       seen.add(current);
       depth += 1;
       current = bindings.get(current)?.parentLayerId;
@@ -134,8 +145,11 @@ export function buildParentChainViewModel(
   const rows: ParentChainRow[] = orderedLayers.map((layer, rowIndex) => {
     const binding = bindings.get(layer.id)!;
     const activeParentId = binding.parentLayerId;
-    const parentLayer = activeParentId ? layerById.get(activeParentId) : undefined;
+    const parentLayer = activeParentId ? fullLayerById.get(activeParentId) : undefined;
     const parentMissing = Boolean(activeParentId && !parentLayer);
+    const parentHiddenByFilter = Boolean(
+      activeParentId && parentLayer && visibleFilter && !visibleLayerById.has(activeParentId),
+    );
     const isDynamicBinding = binding.source === 'key';
     const hasDynamicKeys = Boolean(layer.parentKeys?.length);
     const hasAttachment = Boolean(binding.parentAttachment);
@@ -161,6 +175,9 @@ export function buildParentChainViewModel(
       } else {
         parts.push(`跟随 ${parentLayer.name}${attachmentText}`);
       }
+      if (parentHiddenByFilter) {
+        parts.push('父级已筛选隐藏');
+      }
     } else if (isDynamicBinding && binding.keyTimeMs !== undefined) {
       parts.push(`动态解绑（${formatTooltipTime(binding.keyTimeMs)}）`);
     } else {
@@ -179,12 +196,14 @@ export function buildParentChainViewModel(
       isHidden,
       isLocked,
       isSelected: layer.id === selectedLayerId,
+      isMultiSelected: selectedIdSet.has(layer.id),
       inSelectedChain: selectedChainIds.has(layer.id),
       activeParentId,
       activeParentName: parentLayer?.name,
       isDynamicBinding,
       hasDynamicKeys,
       parentMissing,
+      parentHiddenByFilter,
       hasAttachment,
       ancestorDepth,
       columnIndex,
@@ -196,7 +215,7 @@ export function buildParentChainViewModel(
   const rowById = new Map(rows.map((row) => [row.layer.id, row]));
   const edges: ParentChainEdge[] = [];
   for (const row of rows) {
-    if (!row.activeParentId || row.parentMissing) continue;
+    if (!row.activeParentId || row.parentMissing || row.parentHiddenByFilter) continue;
     const parentRow = rowById.get(row.activeParentId);
     if (!parentRow) continue;
     const parentRowIndex = rowIndexById.get(row.activeParentId)!;

@@ -1,0 +1,497 @@
+// @vitest-environment happy-dom
+import { randomUUID } from 'node:crypto';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import demo from '../../demo-project/project-v1.example.json';
+import {
+  LayerService,
+  migrateProject,
+  ProjectSchema,
+  type Layer,
+  type Project,
+} from '../../src/domain';
+import { analyzeLayerDeleteImpact } from '../../src/renderer/features/properties/layerDeleteSafety';
+import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
+import {
+  encodeLayerDragPayload,
+  getContentLayersDescending,
+  isLayerDragDisallowedTarget,
+  resolveLayerListDropTarget,
+  resolveLayerReorderPlan,
+  validateLayerReorderCommit,
+} from '../../src/renderer/features/properties/layerReorder';
+import { buildParentChainViewModel } from '../../src/renderer/features/properties/parentChainModel';
+import { ShotLayerListPanel } from '../../src/renderer/features/properties/ShotLayerListPanel';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { layerListUiStore } from '../../src/renderer/stores/layerListUiStore';
+import { layerStore } from '../../src/renderer/stores/layerStore';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
+import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function makeLayer(
+  assetId: string,
+  name: string,
+  zIndex: number,
+  overrides: Partial<Layer> = {},
+): Layer {
+  return {
+    id: randomUUID(),
+    source: { kind: 'asset', assetId },
+    anchor: 'center',
+    x: 500,
+    y: 400,
+    zIndex,
+    name,
+    scaleX: 1,
+    scaleY: 1,
+    rotationDeg: 0,
+    opacity: 1,
+    locked: false,
+    visible: true,
+    flipX: false,
+    ...overrides,
+  };
+}
+
+function createLayerFixture() {
+  const base = migrateProject(demo);
+  const asset = base.assets.find(({ kind }) => kind === 'image')!;
+  const bg = makeLayer(asset.id, '正式背景', 0, { locked: true });
+  const charA = makeLayer(asset.id, '角色甲', 1);
+  const propB = makeLayer(asset.id, '道具乙', 2);
+  const ctrlC = makeLayer(asset.id, '控制层丙', 3, { source: { kind: 'control' } });
+  const lockedD = makeLayer(asset.id, '锁定丁', 4, { locked: true });
+
+  const shot0 = {
+    ...base.shots[0]!,
+    layers: [bg, charA, propB, ctrlC, lockedD],
+    backgroundLayerId: bg.id,
+    dialogues: [],
+    audioClips: [],
+    timelineEvents: [],
+  };
+  const emptyShot = {
+    ...base.shots[0]!,
+    id: randomUUID(),
+    name: '空镜头',
+    layers: [],
+    backgroundLayerId: null,
+    dialogues: [],
+    audioClips: [],
+    timelineEvents: [],
+  };
+  const project: Project = ProjectSchema.parse({
+    ...base,
+    shots: [shot0, emptyShot],
+  });
+  return { project, shotId: shot0.id, emptyShotId: emptyShot.id, bg, charA, propB, ctrlC, lockedD };
+}
+
+describe('RF-P3 Layer Management (#1580–#1584)', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    layerListUiStore.setParentChainVisible(false);
+    timelineUiStore.seek(0, 3000);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    selectionStore.clear();
+  });
+
+  it('#1580 S01: renders empty legal shot with toolbar and standalone createControl (1 History + undoable)', () => {
+    const { project, emptyShotId } = createLayerFixture();
+    editorProjectStore.open('D:/p3-s01-empty.pandastage', project);
+    shotStore.select(emptyShotId);
+
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+
+    expect(container.querySelector('[data-testid="shot-layer-list-panel"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="layer-list-empty-state"]')).not.toBeNull();
+
+    const createBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="layer-create-control-button"]',
+    );
+    expect(createBtn).not.toBeNull();
+
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    act(() => {
+      createBtn!.click();
+    });
+
+    const liveShot = editorProjectStore
+      .getSnapshot()!
+      .project.shots.find((s) => s.id === emptyShotId)!;
+    expect(liveShot.layers).toHaveLength(1);
+    expect(liveShot.layers[0]!.source.kind).toBe('control');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+    expect(selectionStore.getSelectedLayerId()).toBe(liveShot.layers[0]!.id);
+
+    // Undo removes the created control layer cleanly
+    act(() => {
+      editorProjectStore.undo();
+    });
+    const undoneShot = editorProjectStore
+      .getSnapshot()!
+      .project.shots.find((s) => s.id === emptyShotId)!;
+    expect(undoneShot.layers).toHaveLength(0);
+  });
+
+  it('#1580/#1581 S01+S02: renders compact rows in zIndex desc order without permanent checkboxes and supports Ctrl/Shift/Ctrl+A selection', () => {
+    const { project, shotId, bg, charA, propB, ctrlC, lockedD } = createLayerFixture();
+    editorProjectStore.open('D:/p3-s02-gestures.pandastage', project);
+    shotStore.select(shotId);
+
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+
+    // No permanent row checkboxes
+    expect(container.querySelectorAll('.workbench-layer-row input[type="checkbox"]')).toHaveLength(0);
+
+    // Rows ordered by zIndex descending
+    const rowIds = Array.from(
+      container.querySelectorAll<HTMLElement>('.workbench-layer-row'),
+    ).map((el) => el.dataset.layerId);
+    expect(rowIds).toEqual([lockedD.id, ctrlC.id, propB.id, charA.id, bg.id]);
+
+    const nameBtn = (id: string) =>
+      container.querySelector<HTMLButtonElement>(
+        `[data-testid="layer-list-row-${id}"] .workbench-layer-name`,
+      )!;
+
+    // Single click selects charA
+    act(() => {
+      nameBtn(charA.id).click();
+    });
+    expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id]);
+
+    // Ctrl+Click adds lockedD (locked layer is selectable)
+    act(() => {
+      nameBtn(lockedD.id).dispatchEvent(
+        new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+      );
+    });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id, lockedD.id]);
+    expect(selectionStore.getSelectedLayerId()).toBe(lockedD.id);
+    expect(layerListUiStore.getSnapshot().batchSelectedLayerIds).toEqual([charA.id, lockedD.id]);
+
+    // Shift+Click from anchor selects range [ctrlC, propB, charA]
+    act(() => {
+      nameBtn(charA.id).click();
+    });
+    act(() => {
+      nameBtn(ctrlC.id).dispatchEvent(
+        new MouseEvent('click', { bubbles: true, shiftKey: true }),
+      );
+    });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([ctrlC.id, propB.id, charA.id]);
+    expect(selectionStore.getSelectedLayerId()).toBe(ctrlC.id);
+
+    // Ctrl+A selects all visible content layers (excludes formal background)
+    const panel = container.querySelector<HTMLElement>('[data-testid="shot-layer-list-panel"]')!;
+    act(() => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true }));
+    });
+    expect(selectionStore.getSelectedLayerIds()).toEqual([lockedD.id, ctrlC.id, propB.id, charA.id]);
+    expect(selectionStore.getSelectedLayerIds()).not.toContain(bg.id);
+  });
+
+  it('#1582 S03: supports target isolation, inline rename with IME/Esc/error retention, search with hidden-selection count, and dependency-safe delete', () => {
+    const { project, shotId, charA, propB, ctrlC } = createLayerFixture();
+    const service = new LayerService();
+    // Bind propB -> ctrlC so deleting ctrlC has a real base-parent dependency
+    const withParent = service.setParent(project, shotId, propB.id, ctrlC.id, 0);
+    editorProjectStore.open('D:/p3-s03-ops.pandastage', withParent);
+    shotStore.select(shotId);
+    selectionStore.select(charA.id);
+
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+
+    // Target isolation: toggling visibility on non-primary propB does NOT change primary charA
+    const propVisBtn = container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${propB.id}"] button[aria-label="隐藏图层"]`,
+    )!;
+    act(() => {
+      propVisBtn.click();
+    });
+    expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+    const updatedPropB = editorProjectStore
+      .getSnapshot()!
+      .project.shots[0]!.layers.find((l) => l.id === propB.id)!;
+    expect(updatedPropB.visible).toBe(false);
+
+    // Double-click non-primary propB name opens inline rename without losing charA as primary
+    const propNameBtn = container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${propB.id}"] .workbench-layer-name`,
+    )!;
+    act(() => {
+      propNameBtn.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    });
+    const renameInput = container.querySelector<HTMLInputElement>(
+      '[data-testid="layer-inline-rename-input"]',
+    )!;
+    expect(renameInput).not.toBeNull();
+    expect(renameInput.value).toBe('道具乙');
+
+    // Empty name submission retains draft and displays error without writing Project
+    const revBeforeRename = editorProjectStore.getSnapshot()!.revision;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(renameInput, '   ');
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="layer-inline-rename-apply"]')!
+        .click();
+    });
+    expect(container.querySelector('[data-testid="layer-inline-rename-error"]')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeRename);
+
+    // IME composing Enter does NOT commit
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(renameInput, '新道具名');
+      renameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    act(() => {
+      const imeEvent = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true });
+      Object.defineProperty(imeEvent, 'isComposing', { value: true });
+      renameInput.dispatchEvent(imeEvent);
+    });
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(revBeforeRename);
+
+    // Confirm button commits once (1 History)
+    act(() => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="layer-inline-rename-apply"]')!
+        .click();
+    });
+    expect(
+      editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find((l) => l.id === propB.id)!
+        .name,
+    ).toBe('新道具名');
+
+    // Search filters by name/type and preserves hidden selection
+    act(() => {
+      selectionStore.select(charA.id);
+    });
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-search-toggle"]')!.click();
+    });
+    const searchInput = container.querySelector<HTMLInputElement>(
+      '[data-testid="layer-search-input"]',
+    )!;
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(searchInput, '控制层');
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(container.querySelectorAll('.workbench-layer-row')).toHaveLength(1);
+    expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+    expect(container.querySelector('[data-testid="layer-hidden-selection-notice"]')).not.toBeNull();
+
+    // Clear search
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-search-clear"]')!.click();
+    });
+    expect(container.querySelectorAll('.workbench-layer-row')).toHaveLength(5);
+
+    // Dependency-safe delete: ctrlC has child propB -> requires confirmation
+    const impact = analyzeLayerDeleteImpact(editorProjectStore.getSnapshot()!.project.shots[0]!, ctrlC.id)!;
+    expect(impact.requiresConfirmation).toBe(true);
+    expect(impact.baseParentChildren.map((l) => l.id)).toEqual([propB.id]);
+
+    // Press Delete inside layer list while ctrlC is selected -> opens confirm bar, does NOT trigger LayerOrderControls
+    act(() => {
+      selectionStore.select(ctrlC.id);
+    });
+    const panel = container.querySelector<HTMLElement>('[data-testid="shot-layer-list-panel"]')!;
+    const deleteEvent = new KeyboardEvent('keydown', { key: 'Delete', bubbles: true });
+    Object.defineProperty(deleteEvent, 'target', { value: panel });
+    expect(shouldDeleteSelectedLayer(deleteEvent, ctrlC.id, false)).toBe(false);
+
+    act(() => {
+      panel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+    });
+    expect(container.querySelector(`[data-testid="layer-delete-confirm-${ctrlC.id}"]`)).not.toBeNull();
+
+    // Confirm deletes ctrlC ONLY (propB survives with parentLayerId cleared)
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-delete-confirm-apply"]')!.click();
+    });
+    const afterDeleteLayers = editorProjectStore.getSnapshot()!.project.shots[0]!.layers;
+    expect(afterDeleteLayers.some((l) => l.id === ctrlC.id)).toBe(false);
+    const survivingPropB = afterDeleteLayers.find((l) => l.id === propB.id)!;
+    expect(survivingPropB).toBeDefined();
+    expect(survivingPropB.parentLayerId).toBeUndefined();
+  });
+
+  it('#1583 S04: resolves descending insertion plans accurately across edges, net-zero, filtered lists, and 1-step History undo', () => {
+    const { project, shotId, bg, charA, propB, ctrlC, lockedD } = createLayerFixture();
+    const service = new LayerService();
+    const withParent = service.setParent(project, shotId, propB.id, ctrlC.id, 0);
+    editorProjectStore.open('D:/p3-s04-reorder.pandastage', withParent);
+    shotStore.select(shotId);
+
+    const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    // Descending order: [lockedD, ctrlC, propB, charA]
+    expect(getContentLayersDescending(shot).map((l) => l.id)).toEqual([
+      lockedD.id,
+      ctrlC.id,
+      propB.id,
+      charA.id,
+    ]);
+
+    // Move charA (bottom) BEFORE lockedD (top) -> new desc: [charA, lockedD, ctrlC, propB]
+    const moveTopPlan = resolveLayerReorderPlan(shot, charA.id, lockedD.id, 'before')!;
+    expect(moveTopPlan.isNoOp).toBe(false);
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    layerStore.reorder(moveTopPlan.sourceId, { toLayerId: moveTopPlan.toLayerId });
+    expect(
+      getContentLayersDescending(editorProjectStore.getSnapshot()!.project.shots[0]!).map(
+        (l) => l.id,
+      ),
+    ).toEqual([charA.id, lockedD.id, ctrlC.id, propB.id]);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+
+    // Parent binding is untouched by reorder
+    const reorderedPropB = editorProjectStore
+      .getSnapshot()!
+      .project.shots[0]!.layers.find((l) => l.id === propB.id)!;
+    expect(reorderedPropB.parentLayerId).toBe(ctrlC.id);
+
+    // Undo restores exact order
+    editorProjectStore.undo();
+    expect(
+      getContentLayersDescending(editorProjectStore.getSnapshot()!.project.shots[0]!).map(
+        (l) => l.id,
+      ),
+    ).toEqual([lockedD.id, ctrlC.id, propB.id, charA.id]);
+
+    // Adjacent net-zero: propB AFTER ctrlC is already there
+    const noopPlan = resolveLayerReorderPlan(shot, propB.id, ctrlC.id, 'after')!;
+    expect(noopPlan.isNoOp).toBe(true);
+
+    // Locked source or background target rejected
+    expect(resolveLayerReorderPlan(shot, lockedD.id, charA.id, 'after')).toBeNull();
+    expect(resolveLayerReorderPlan(shot, charA.id, bg.id, 'before')).toBeNull();
+
+    // Hit testing covers upper/lower halves, inter-row gap, and out-of-bounds null
+    const bounds = [
+      { id: 'a', top: 0, bottom: 28 },
+      { id: 'b', top: 30, bottom: 58 },
+    ];
+    expect(resolveLayerListDropTarget(5, bounds)).toEqual({ targetId: 'a', edge: 'before' });
+    expect(resolveLayerListDropTarget(22, bounds)).toEqual({ targetId: 'a', edge: 'after' });
+    expect(resolveLayerListDropTarget(29.5, bounds)).toEqual({ targetId: 'b', edge: 'before' });
+    expect(resolveLayerListDropTarget(100, bounds)).toBeNull();
+
+    // Commit validation rejects stale projectInstanceId or altered order
+    const liveInstanceId = editorProjectStore.getProjectInstanceId()!;
+    const validSession = {
+      sourceId: charA.id,
+      projectInstanceId: liveInstanceId,
+      shotId,
+      initialContentOrder: [lockedD.id, ctrlC.id, propB.id, charA.id],
+    };
+    const payload = encodeLayerDragPayload(liveInstanceId, shotId, charA.id);
+    expect(
+      validateLayerReorderCommit(
+        {
+          getSnapshot: editorProjectStore.getSnapshot,
+          getProjectInstanceId: editorProjectStore.getProjectInstanceId,
+          getCurrentShotId: shotStore.getCurrentShotId,
+        },
+        { ...validSession, projectInstanceId: liveInstanceId + 99 },
+        lockedD.id,
+        'before',
+        payload,
+      ),
+    ).toBeNull();
+
+    // Disallowed drag targets
+    const inputEl = document.createElement('input');
+    expect(isLayerDragDisallowedTarget(inputEl)).toBe(true);
+  });
+
+  it('#1584 S05: distinguishes filter-hidden parent from real missing parent and exposes contextual batch toolbar on multi-select', () => {
+    const { project, shotId, charA, propB, ctrlC, lockedD } = createLayerFixture();
+    const service = new LayerService();
+    const withParent = service.setParent(project, shotId, propB.id, ctrlC.id, 0);
+    editorProjectStore.open('D:/p3-s05-parent-batch.pandastage', withParent);
+    shotStore.select(shotId);
+
+    // Filter out ctrlC so propB's parent is hidden by search (NOT missing!)
+    const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    const filteredVm = buildParentChainViewModel(shot, 0, propB.id, {
+      visibleLayerIds: new Set([propB.id, charA.id]),
+    });
+    const propRow = filteredVm.rows.find((r) => r.layer.id === propB.id)!;
+    expect(propRow.parentHiddenByFilter).toBe(true);
+    expect(propRow.parentMissing).toBe(false);
+    expect(propRow.tooltip).toContain('父级已筛选隐藏');
+    expect(filteredVm.edges).toHaveLength(0);
+
+    // Render panel: batch toolbar hidden when only 1 layer selected
+    selectionStore.select(charA.id);
+    act(() => {
+      root.render(createElement(ShotLayerListPanel));
+    });
+    expect(container.querySelector('[data-testid="batch-parent-toolbar"]')).toBeNull();
+
+    // Multi-select charA + propB + lockedD -> contextual batch toolbar appears with real counts
+    act(() => {
+      selectionStore.setSelectedLayerIds([charA.id, propB.id, lockedD.id], charA.id);
+    });
+    const batchBar = container.querySelector('[data-testid="batch-parent-toolbar"]');
+    expect(batchBar).not.toBeNull();
+    expect(container.querySelector('[data-testid="layer-batch-count"]')?.textContent).toContain('已选 3 项');
+    expect(container.querySelector('[data-testid="layer-batch-count"]')?.textContent).toContain('1 项锁定');
+
+    // Switch to Align and Rename tabs inside compact contextual batch toolbar
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-batch-tab-layout"]')!.click();
+    });
+    expect(container.querySelector('[data-testid="layer-batch-layout-section"]')).not.toBeNull();
+
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-batch-tab-rename"]')!.click();
+    });
+    expect(container.querySelector('[data-testid="layer-batch-rename-section"]')).not.toBeNull();
+
+    // Back to Parent tab: createControllerAndBindLayers binds editable layers in 1 History
+    act(() => {
+      container.querySelector<HTMLButtonElement>('[data-testid="layer-batch-tab-parent"]')!.click();
+    });
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    act(() => {
+      container
+        .querySelector<HTMLButtonElement>('[data-testid="batch-parent-create-control"]')!
+        .click();
+    });
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+    const updatedLayers = editorProjectStore.getSnapshot()!.project.shots[0]!.layers;
+    const newControllerId = selectionStore.getSelectedLayerId()!;
+    expect(updatedLayers.find((l) => l.id === charA.id)!.parentLayerId).toBe(newControllerId);
+    expect(updatedLayers.find((l) => l.id === propB.id)!.parentLayerId).toBe(newControllerId);
+    // Locked layer was NOT modified
+    expect(updatedLayers.find((l) => l.id === lockedD.id)!.parentLayerId).toBeUndefined();
+  });
+});

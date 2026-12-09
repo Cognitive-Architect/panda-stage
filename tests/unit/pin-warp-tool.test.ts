@@ -66,7 +66,9 @@ describe('Pin Warp selection tool (#1540)', () => {
     selectionStore.setPinWarpEditActive(true);
     const saved = editorProjectStore.getSnapshot()!.project;
     editorProjectStore.open('D:/pin-tool-context.pandastage', saved);
+    expect(selectionStore.getSelectedLayerId()).toBeNull();
     expect(selectionStore.isPinWarpEditActive()).toBe(false);
+    selectionStore.select(IDS.layerAsset);
     selectionStore.setPinWarpEditActive(true);
     expect(selectionStore.isPinWarpEditActive()).toBe(true);
     layerStore.setLocked(IDS.layerAsset, true);

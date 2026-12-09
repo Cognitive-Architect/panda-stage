@@ -348,11 +348,17 @@ describe('AnimationPlaybackControls start-time editing', () => {
     const input = await enterDraft('5');
     await act(async () => editorProjectStore.open(PROJECT_ROOT, projectWithAnimationLayer(2_000)));
 
-    expect(input.value).toBe('2');
+    expect(selectionStore.getSelectedLayerId()).toBeNull();
+    expect(container.querySelector('[data-testid="animation-start-seconds"]')).toBeNull();
     await blur(input);
     expect(currentAnimationLayer()?.startTimeMs).toBe(2_000);
     expect(editorProjectStore.getSnapshot()).toMatchObject({ revision: 0, dirty: false });
     expect(editorProjectStore.history.getSnapshot()).toMatchObject({ undoCount: 0 });
+
+    await act(async () => selectionStore.select(IDS.animationLayer));
+    expect(
+      container.querySelector<HTMLInputElement>('[data-testid="animation-start-seconds"]')?.value,
+    ).toBe('2');
   });
 
   it('drops a draft when the same Project ID is opened under another root', async () => {
