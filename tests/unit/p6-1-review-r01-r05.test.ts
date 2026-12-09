@@ -637,6 +637,11 @@ describe('#1609 R01–R05 regression coverage', () => {
     expect(activeRafs.size).toBe(0);
 
     if (docked) {
+      // The character workbench closes, but the docked Resources panel must
+      // stay open and offer the character list again.
+      const row = container.querySelector<HTMLButtonElement>(`[data-testid="character-list-view"] [data-character-id="${characterId}"]`);
+      expect(row).not.toBeNull();
+      expect(row?.closest('[hidden], [inert]')).toBeNull();
       await openCharacter();
       act(() => portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')[2]!.click());
     } else {

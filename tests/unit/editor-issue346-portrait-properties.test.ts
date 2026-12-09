@@ -11,7 +11,7 @@ function source(path: string): string {
 }
 
 describe('Issue #346 portrait Properties empty state', () => {
-  it('renders a focused, accessible guide with truthful capability previews', () => {
+  it('renders one visible instruction and keeps an accessible empty-state label', () => {
     const markup = renderToStaticMarkup(
       createElement(RightInspectorEmptyState),
     );
@@ -19,20 +19,12 @@ describe('Issue #346 portrait Properties empty state', () => {
 
     expect(markup).toContain('data-testid="right-inspector-empty-state"');
     expect(markup).toContain('data-selection-state="empty"');
-    expect(markup).toContain('选择一个对象开始编辑');
+    expect(markup).toContain('aria-labelledby="right-inspector-empty-state-title"');
+    expect(markup).toContain('<h3 class="sr-only" id="right-inspector-empty-state-title">未选择对象</h3>');
     expect(markup).toContain(
-      '点击上方画布中的角色、图片或背景，即可调整位置、缩放、外观与图层顺序。',
+      '<p id="right-inspector-empty-state-description">在画布或图层列表中选择对象。</p>',
     );
-    for (const label of [
-      '变换',
-      '位置 / 缩放 / 旋转',
-      '外观',
-      '透明度 / 背景填充',
-      '图层',
-      '顺序 / 锁定 / 删除',
-    ]) {
-      expect(markup).toContain(label);
-    }
+    expect(markup).not.toContain('right-inspector-empty-state-capabilities');
     expect(inspector).toContain('SquareDashedMousePointer');
     expect(markup).not.toContain('滤镜');
     expect(markup).not.toContain('可见性');
@@ -74,6 +66,6 @@ describe('Issue #346 portrait Properties empty state', () => {
     expect(styles).toContain('right-inspector-selection-empty');
     expect(styles).toContain('var(--ui-color-surface-panel)');
     expect(styles).toContain('var(--ui-color-separator)');
-    expect(styles).toContain('right-inspector-empty-state-capabilities');
+    expect(styles).toContain('right-inspector-empty-state-copy');
   });
 });

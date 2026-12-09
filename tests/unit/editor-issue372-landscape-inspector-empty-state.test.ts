@@ -31,7 +31,7 @@ describe('Issue #372 Cloud Touch landscape Properties Stage B', () => {
     expect(markup).toContain('aria-hidden="true"');
     expect(markup).toContain('未选择对象');
     expect(markup).toContain(
-      '点击画布中的角色、图片或其他可编辑对象，这里会显示位置、大小和图层设置。',
+      '<p id="right-inspector-empty-state-description">在画布或图层列表中选择对象。</p>',
     );
     expect(markup).not.toContain('right-inspector-empty-state-capabilities');
     for (const section of [
@@ -45,14 +45,14 @@ describe('Issue #372 Cloud Touch landscape Properties Stage B', () => {
     expect(markup).not.toContain('<button');
   });
 
-  it('keeps portrait copy/capability previews on the existing presentation path', () => {
+  it('uses the same concise selection instruction in portrait without duplicating tools', () => {
     const markup = renderToStaticMarkup(
       createElement(RightInspectorEmptyState),
     );
 
-    expect(markup).toContain('选择一个对象开始编辑');
-    expect(markup).toContain('right-inspector-empty-state-capabilities');
-    expect(markup).toContain('位置 / 缩放 / 旋转');
+    expect(markup).toContain('data-empty-state-presentation="portrait"');
+    expect(markup).toContain('在画布或图层列表中选择对象。');
+    expect(markup).not.toContain('right-inspector-empty-state-capabilities');
   });
 
   it('projects the authoritative empty selection into Stage B and leaves drawer state independent', () => {

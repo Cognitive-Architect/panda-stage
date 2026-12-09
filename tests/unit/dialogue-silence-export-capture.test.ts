@@ -673,6 +673,54 @@ async function flushMicrotasks(rounds = 6): Promise<void> {
   }
 }
 
+async function beginPendingExport(
+  analyzeDialogueSilence: (request: AssetDialogueSilenceRequest) => Promise<DialogueSilenceIntervals | null>,
+) {
+  const { project, shotId } = buildTalkingProject({ audioHash1: HASH_B });
+  const projectRoot = 'C:/temp/issue1220-pending-export.pandastage';
+  const selectionId = crypto.randomUUID();
+  const selectOutput = vi.fn(async () => ({
+    status: 'selected' as const,
+    selectionId,
+    fileName: 'out.mp4',
+    overwriteApproved: false as const,
+  }));
+  const discard = vi.fn(async () => ({ discarded: true }));
+  const analyze = vi.fn(analyzeDialogueSilence);
+  const pandaMock = buildWindowPandaStageMock({ analyzeDialogueSilence: analyze, selectOutput, discard });
+  const prepare = vi.spyOn(pandaMock.exportPreparation, 'prepare');
+  (window as { pandaStage?: unknown }).pandaStage = pandaMock;
+
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(shotId);
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  mountedContainer = container;
+  const root = createRoot(container);
+  mountedRoot = root;
+
+  const click = async (button: HTMLButtonElement | null | undefined) => {
+    expect(button).toBeTruthy();
+    await act(async () => { button!.click(); });
+  };
+  const taskSurface = () => container.querySelector('[data-testid="export-task-surface"]');
+  const taskStatus = () => taskSurface()?.getAttribute('data-task-status');
+  await act(async () => { root.render(createElement(EditorShell)); });
+  await click(container.querySelector<HTMLButtonElement>('[data-testid="return-to-editor"]'));
+  await click(container.querySelector<HTMLButtonElement>('[data-testid="quick-action-export"]'));
+  expect(selectOutput).toHaveBeenCalledTimes(1);
+  expect(analyze).toHaveBeenCalledTimes(1);
+  expect(analyze).toHaveBeenCalledWith({ projectRoot, assetId: AUDIO_ASSET_1, sha256: HASH_B });
+  expect(taskStatus()).toBe('preparing');
+  expect(prepare).not.toHaveBeenCalled();
+
+  return {
+    analyze, container, discard, prepare, project, projectRoot, selectionId, selectOutput, taskStatus,
+    clickAction: (name: string) => click(Array.from(taskSurface()?.querySelectorAll('button') ?? [])
+      .find((button) => button.textContent?.trim() === name)),
+  };
+}
+
 beforeEach(() => {
   installEnvironmentShims();
 });
@@ -1023,157 +1071,103 @@ describe('Issue #1220: pending dialogue silence capture for export', () => {
     });
   });
 
-  it('prevents cross-project, stale-hash, and stale-revision injection during wait and supports cancel during wait', async () => {
-    const setupA = buildTalkingProject({ audioHash1: HASH_B });
-    const projectRootA = 'C:/temp/issue1220-project-a.pandastage';
-    const deferredA = createDeferred<DialogueSilenceIntervals | null>();
-    const deferredD = createDeferred<DialogueSilenceIntervals | null>();
-    const analyzeDialogueSilence = vi.fn(({ sha256 }: { sha256: string }) =>
-      sha256 === HASH_B ? deferredA.promise : deferredD.promise,
+  it('discards a pending export when the project changes and ignores the old analysis', async () => {
+    const oldAnalysis = createDeferred<DialogueSilenceIntervals | null>();
+    const nextAnalysis = createDeferred<DialogueSilenceIntervals | null>();
+    const capture = await beginPendingExport(({ sha256 }) =>
+      sha256 === HASH_B ? oldAnalysis.promise : nextAnalysis.promise,
     );
-    const prepare = vi.fn();
-    const discard = vi.fn(async () => ({ discarded: true }));
-    const selectionId = crypto.randomUUID();
-    const selectOutput = vi.fn(async () => ({
-      status: 'selected' as const,
-      selectionId,
-      fileName: 'out.mp4',
-      overwriteApproved: false as const,
-    }));
-
-    const pandaMock = buildWindowPandaStageMock({
-      analyzeDialogueSilence,
-      selectOutput,
-      prepare,
-      discard,
-    });
-    (window as { pandaStage?: unknown }).pandaStage = pandaMock;
-
-    // Scenario A: Switch to another project while waiting -> discards selection, never calls prepare with old silence.
-    editorProjectStore.open(projectRootA, setupA.project);
-    shotStore.select(setupA.shotId);
-    mountedContainer = document.createElement('div');
-    document.body.appendChild(mountedContainer);
-    mountedRoot = createRoot(mountedContainer);
-
-    await act(async () => {
-      mountedRoot!.render(createElement(EditorShell));
-    });
-    await act(async () => {
-      (mountedContainer!.querySelector('[data-testid="return-to-editor"]') as HTMLButtonElement).click();
-    });
-    await act(async () => {
-      (mountedContainer!.querySelector('[data-testid="quick-action-export"]') as HTMLButtonElement).click();
-      await flushMicrotasks();
-    });
-    expect(prepare).not.toHaveBeenCalled();
-
-    const setupB = buildTalkingProject({
+    const next = buildTalkingProject({
       projectId: 'd9000000-0000-4000-8000-000000000099',
       audioHash1: HASH_D,
     });
-    await act(async () => {
-      editorProjectStore.open('C:/temp/issue1220-project-b.pandastage', setupB.project);
-      deferredA.resolve([[450, 900]]);
-      await flushMicrotasks(12);
-    });
-    expect(prepare).not.toHaveBeenCalled();
-    expect(discard).toHaveBeenCalledWith({ selectionId });
 
-    // Scenario B: Audio hash / revision changes while waiting -> aborts wait, discards selection, blocks stale snapshot.
-    prepare.mockClear();
-    discard.mockClear();
-    const deferredB1 = createDeferred<DialogueSilenceIntervals | null>();
-    const deferredB2 = createDeferred<DialogueSilenceIntervals | null>();
-    analyzeDialogueSilence.mockImplementation(({ sha256 }: { sha256: string }) =>
-      sha256 === HASH_B ? deferredB1.promise : deferredB2.promise,
+    await act(async () => {
+      editorProjectStore.open('C:/temp/issue1220-project-b.pandastage', next.project);
+    });
+    // Changing the project releases the selection even if old analysis has not settled.
+    expect(capture.taskStatus()).toBe('failed');
+    expect(capture.discard).toHaveBeenCalledWith({ selectionId: capture.selectionId });
+    expect(capture.prepare).not.toHaveBeenCalled();
+
+    await act(async () => { oldAnalysis.resolve([[450, 900]]); });
+    expect(capture.analyze).toHaveBeenCalledWith({
+      projectRoot: 'C:/temp/issue1220-project-b.pandastage',
+      assetId: AUDIO_ASSET_1,
+      sha256: HASH_D,
+    });
+    await act(async () => { nextAnalysis.resolve(null); });
+    expect(capture.prepare).not.toHaveBeenCalled();
+    expect(capture.discard).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a stale hash and revision, then waits for the new hash when retrying export', async () => {
+    const oldAnalysis = createDeferred<DialogueSilenceIntervals | null>();
+    const newAnalysis = createDeferred<DialogueSilenceIntervals | null>();
+    const capture = await beginPendingExport(({ sha256 }) =>
+      sha256 === HASH_B ? oldAnalysis.promise : newAnalysis.promise,
     );
-    await act(async () => {
-      editorProjectStore.open(projectRootA, setupA.project);
-      await flushMicrotasks();
-    });
-    await act(async () => {
-      const retryFromA = [...mountedContainer!.querySelectorAll('button')].find((btn) =>
-        btn.textContent?.includes('按当前内容重新导出'),
-      ) as HTMLButtonElement;
-      retryFromA.click();
-      await flushMicrotasks();
-    });
-    expect(prepare).not.toHaveBeenCalled();
-
+    const revisionBeforeReplacement = editorProjectStore.getSnapshot()!.revision;
     const updatedHashProject = ProjectSchema.parse({
-      ...setupA.project,
-      assets: setupA.project.assets.map((asset) =>
+      ...capture.project,
+      assets: capture.project.assets.map((asset) =>
         asset.id === AUDIO_ASSET_1 ? { ...asset, sha256: HASH_D } : asset,
       ),
     });
+
     await act(async () => {
       editorProjectStore.updateProject(updatedHashProject, 'Replace audio hash');
-      deferredB1.resolve([[450, 900]]);
-      await flushMicrotasks(12);
     });
-    expect(prepare).not.toHaveBeenCalled();
-    expect(discard).toHaveBeenCalledWith({ selectionId });
-    expect(mountedContainer.textContent).toContain('工程内容或保存版本已变化');
+    expect(capture.taskStatus()).toBe('failed');
+    expect(capture.discard).toHaveBeenCalledWith({ selectionId: capture.selectionId });
+    expect(capture.prepare).not.toHaveBeenCalled();
+    expect(capture.container.textContent).toContain('工程内容或保存版本已变化');
+    const newRevision = editorProjectStore.getSnapshot()!.revision;
+    expect(newRevision).not.toBe(revisionBeforeReplacement);
 
-    // Scenario C: Retrying export after hash change waits ONLY for HASH_D, never reuses HASH_B's intervals!
-    const prepare2 = vi.fn(async (req: ExportPreparationRequest) =>
-      buildWindowPandaStageMock({ analyzeDialogueSilence }).exportPreparation.prepare(req),
-    );
-    pandaMock.exportPreparation.prepare = prepare2;
-    const retryCurrentBtn = [...mountedContainer.querySelectorAll('button')].find((btn) =>
-      btn.textContent?.includes('按当前内容重新导出'),
-    ) as HTMLButtonElement;
-    expect(retryCurrentBtn).toBeDefined();
-    await act(async () => {
-      retryCurrentBtn.click();
-      await flushMicrotasks();
+    // Retry before the old request resolves: export must independently request HASH_D.
+    const retrySelectionId = crypto.randomUUID();
+    capture.selectOutput.mockResolvedValueOnce({
+      status: 'selected',
+      selectionId: retrySelectionId,
+      fileName: 'out.mp4',
+      overwriteApproved: false,
     });
-    expect(prepare2).not.toHaveBeenCalled();
-    await act(async () => {
-      deferredB2.resolve([[300, 650]]);
-      await flushMicrotasks(12);
+    await capture.clickAction('按当前内容重新导出');
+    expect(capture.taskStatus()).toBe('preparing');
+    expect(capture.analyze).toHaveBeenCalledWith({
+      projectRoot: capture.projectRoot,
+      assetId: AUDIO_ASSET_1,
+      sha256: HASH_D,
     });
-    expect(prepare2).toHaveBeenCalledTimes(1);
-    expect(prepare2.mock.calls[0]![0].dialogueSilence).toEqual({
+    expect(capture.prepare).not.toHaveBeenCalled();
+
+    await act(async () => { oldAnalysis.resolve([[450, 900]]); });
+    expect(capture.prepare).not.toHaveBeenCalled();
+    expect(capture.taskStatus()).toBe('preparing');
+
+    await act(async () => { newAnalysis.resolve([[300, 650]]); });
+    expect(capture.prepare).toHaveBeenCalledTimes(1);
+    const request = capture.prepare.mock.calls[0]![0];
+    expect(request).toMatchObject({ selectionId: retrySelectionId, revision: newRevision });
+    expect(request.dialogueSilence).toEqual({
       [AUDIO_ASSET_1]: { sha256: HASH_D, intervals: [[300, 650]] },
     });
+  });
 
-    // Scenario D: Cancel during pending silence wait cancels cleanly without calling prepare.
-    const deferredCancel = createDeferred<DialogueSilenceIntervals | null>();
-    analyzeDialogueSilence.mockImplementation(() => deferredCancel.promise);
-    const prepare3 = vi.fn(async (req: ExportPreparationRequest) =>
-      buildWindowPandaStageMock({ analyzeDialogueSilence }).exportPreparation.prepare(req),
-    );
-    discard.mockClear();
-    pandaMock.exportPreparation.prepare = prepare3;
-    const freshProject = buildTalkingProject({ audioHash1: HASH_C });
-    await act(async () => {
-      mountedRoot!.unmount();
-    });
-    editorProjectStore.open('C:/temp/issue1220-cancel.pandastage', freshProject.project);
-    mountedRoot = createRoot(mountedContainer);
-    await act(async () => {
-      mountedRoot!.render(createElement(EditorShell));
-    });
-    await act(async () => {
-      (mountedContainer!.querySelector('[data-testid="return-to-editor"]') as HTMLButtonElement).click();
-    });
-    await act(async () => {
-      (mountedContainer!.querySelector('[data-testid="quick-action-export"]') as HTMLButtonElement).click();
-      await flushMicrotasks();
-    });
-    const cancelBtn = [...mountedContainer.querySelectorAll('button')].find((btn) =>
-      btn.textContent?.includes('取消导出'),
-    ) as HTMLButtonElement;
-    expect(cancelBtn).toBeDefined();
-    await act(async () => {
-      cancelBtn.click();
-      await flushMicrotasks(12);
-    });
-    expect(prepare3).not.toHaveBeenCalled();
-    expect(discard).toHaveBeenCalledWith({ selectionId });
-    expect(mountedContainer.querySelector('[data-testid="export-task-surface"]')?.getAttribute('data-task-status')).toBe('cancelled');
+  it('cancels a pending export promptly and cannot prepare even if analysis returns afterward', async () => {
+    const pending = createDeferred<DialogueSilenceIntervals | null>();
+    const capture = await beginPendingExport(() => pending.promise);
+
+    await capture.clickAction('取消导出');
+    expect(capture.prepare).not.toHaveBeenCalled();
+    expect(capture.discard).toHaveBeenCalledWith({ selectionId: capture.selectionId });
+    expect(capture.taskStatus()).toBe('cancelled');
+
+    await act(async () => { pending.resolve([[450, 900]]); });
+    expect(capture.prepare).not.toHaveBeenCalled();
+    expect(capture.discard).toHaveBeenCalledTimes(1);
+    expect(capture.taskStatus()).toBe('cancelled');
   });
 
   it('preserves ExportPreparationService consistency and V1 reverse playback, restFrame, manual cues, offset and multi-instance isolation', async () => {

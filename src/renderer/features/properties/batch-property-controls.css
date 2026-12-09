@@ -1,0 +1,44 @@
+.batch-property-controls {
+  display: grid;
+  min-width: 0;
+  gap: var(--ui-space-1, 4px);
+  padding: var(--ui-space-2, 8px) 0;
+  border-block-start: 1px solid var(--ui-color-separator);
+}
+
+.batch-property-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--ui-space-1, 4px);
+  align-items: baseline;
+  padding-block-end: var(--ui-space-1, 4px);
+  font-size: 12px;
+}
+
+.batch-property-heading > span, .batch-property-note {
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+}
+
+p.batch-property-note { margin: 0; }
+
+.batch-property-row {
+  display: grid;
+  grid-template-columns: var(--inspector-label-width, 56px) minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--ui-space-1, 4px);
+  min-width: 0;
+  font-size: 12px;
+}
+
+.batch-property-row > .batch-property-note {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+  padding-block: 1px 2px;
+}
+
+.batch-property-error {
+  color: var(--ui-color-error-text);
+  margin: 0;
+}

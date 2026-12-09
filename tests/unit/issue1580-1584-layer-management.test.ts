@@ -547,7 +547,7 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id, propB.id]);
     expect(selectionStore.getSelectedLayerId()).toBe(propB.id);
 
-    // 2) RightInspector embedded object menu uses the exact same dependency confirmation and does not clear multi-selection
+    // 2) Multi-object Properties no longer exposes the primary single-object menu. The singleton menu still confirms real dependencies.
     act(() => {
       layerStore.setParent(charA.id, propB.id, 0);
     });
@@ -560,6 +560,10 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     act(() => {
       root.render(createElement(() => RightInspector({ embedded: true, layerListDocked: true })));
     });
+    expect(container.querySelector('[data-testid="batch-property-controls"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="right-inspector-object-menu-trigger"]')).toBeNull();
+    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id, propB.id]);
+    act(() => selectionStore.select(propB.id));
     const trigger = container.querySelector<HTMLButtonElement>(
       '[data-testid="right-inspector-object-menu-trigger"]',
     );
@@ -588,9 +592,9 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     expect(
       editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some((l) => l.id === propB.id),
     ).toBe(false);
-    // Remaining multi-selected layer charA stays selected!
-    expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id]);
-    expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.some((l) => l.id === charA.id)).toBe(true);
+    expect(selectionStore.getSelectedLayerIds()).toEqual([]);
+    expect(selectionStore.getSelectedLayerId()).toBeNull();
   });
 
   it('#1635: batch deletion confirms relationship changes, preserves the current pose, and undoes once', () => {

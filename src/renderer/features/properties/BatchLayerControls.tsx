@@ -16,12 +16,14 @@ import {
 const service = new LayerService();
 const motion = new LayerMotionService();
 
-export function BatchLayerControls({ snapshot, shotId, layers }: {
+export function BatchLayerControls({ snapshot, shotId, layers, organizationAvailable = false }: {
   snapshot: EditorProjectSnapshot;
   shotId: string;
   layers: readonly Layer[];
+  organizationAvailable?: boolean;
 }): React.JSX.Element {
   const selectedIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getBatchLayerIds);
+  const instance = editorProjectStore.getProjectInstanceId();
   const [error, setError] = useState('');
   const [deleteSelection, setDeleteSelection] = useState<{
     projectInstanceId: number | null;
@@ -58,7 +60,8 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
       : undefined;
 
   function apply(label: string, edit: (project: Project) => Project): void {
-    if (editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== shotId) {
+    if (editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance ||
+        shotStore.getCurrentShotId() !== shotId || selectionStore.getBatchLayerIds() !== selectedIds) {
       setError('镜头已变更，请重新选择图层。');
       return;
     }
@@ -80,28 +83,23 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
     setDeleteSelection(undefined);
   }}>
     <summary>批量管理图层{selected.length ? `（${selected.length}）` : ''}</summary>
-    <ul>{layers.map((layer) => <li key={layer.id}>
-      <label><input type="checkbox" checked={selectedIds.includes(layer.id)}
-        onChange={() => selectionStore.toggleBatchLayer(layer.id)} />{layer.name}{layer.locked ? '（已锁定）' : ''}</label>
-    </li>)}</ul>
-    <BatchLayoutControls
-      snapshot={snapshot}
-      shotId={shotId}
-      selectedLayers={selected}
-      onApply={apply}
-    />
-    <BatchRenameFields entries={editable} onApply={(names) => apply('批量改名图层',
-      (project) => service.renameContentLayers(project, shotId, names))} />
+    {!organizationAvailable && <>
+      <BatchLayoutControls snapshot={snapshot} shotId={shotId} selectedLayers={selected} onApply={apply} />
+      <BatchRenameFields entries={editable} onApply={(names) => apply('批量改名图层',
+        (project) => service.renameContentLayers(project, shotId, names))} />
+    </>}
     <div className="layer-order-actions">
       <button type="button" disabled={!duplicable.length} onClick={() => apply('批量复制动画实例',
         (project) => duplicable.reduce((next, layer) => service.duplicateAnimationLayer(next, shotId, layer.id).project, project)
       )}>复制动画实例（{duplicable.length}）</button>
+      {!organizationAvailable && <>
       <button type="button" disabled={!editable.length} onClick={() => apply('批量锁定图层',
         (project) => editable.reduce((next, layer) => service.setLocked(next, shotId, layer.id, true), project)
       )}>锁定（{editable.length}）</button>
       <button type="button" disabled={editable.length === selected.length} onClick={() => apply('批量解锁图层',
         (project) => selected.reduce((next, layer) => service.setLocked(next, shotId, layer.id, false), project)
       )}>解锁（{selected.length - editable.length}）</button>
+      </>}
       <button type="button" disabled={!recenterable.length} onClick={() => apply('批量重置中心点',
         (project) => recenterable.reduce((next, { id, x, y }) =>
           motion.recalibratePivot(next, { shotId, layerId: id }, { space: 'target-local', x, y }), project)

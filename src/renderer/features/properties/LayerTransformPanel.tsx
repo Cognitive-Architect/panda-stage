@@ -345,9 +345,7 @@ export function useLayerTransformController({
   const opacityGestureKindRef = useRef<'pointer' | 'keyboard' | null>(null);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const [scalePercentDraft, setScalePercentDraft] = useState('');
-  const [status, setStatus] = useState(
-    compact ? '' : '选择普通图层后可编辑中心位置与静态变换。',
-  );
+  const [status, setStatus] = useState('');
   const statusRef = useRef(status);
   statusRef.current = status;
   const formRef = useRef<HTMLFormElement | null>(null);
@@ -479,7 +477,7 @@ export function useLayerTransformController({
         );
       }
     } else if (!preserveCommitErrorRef.current) {
-      setStatus(compact ? '' : '选择普通图层后可编辑中心位置与静态变换。');
+      setStatus('');
     }
   }, [
     compact,
@@ -1407,7 +1405,6 @@ function LayerTransformPanelView({
       data-testid="layer-transform-panel"
     >
       <div className="layer-transform-panel-heading">
-        <p className="eyebrow">图层变换</p>
         <h3>图层变换</h3>
       </div>
       {layer ? (
@@ -1566,21 +1563,17 @@ function LayerTransformPanelView({
           )}
         </form>
       ) : (
-        <p>
-          {compact ? '请在画布中选择一个对象。' : '未选择普通图层。'}
-        </p>
+        <p>在画布或图层列表中选择图层。</p>
       )}
-      {(layer || !compact) && !(compact && layer && !isBackgroundLayer && !layer.locked) &&
-      !(layer?.source.kind === 'animation' && !layer.locked) && !(isBackgroundLayer && !layer?.locked) ? (
+      {layer && !(compact && !isBackgroundLayer && !layer.locked) &&
+      !(layer.source.kind === 'animation' && !layer.locked) && !(isBackgroundLayer && !layer.locked) ? (
         temporalInspection ? null : (
           <p data-testid="layer-transform-guidance">
             {isBackgroundLayer
               ? '背景已锁定。'
-              : layer?.locked
+              : layer.locked
                 ? '请先解锁图层，再修改变换。'
-                : layer
-                  ? 'X/Y 表示视觉中心，缩放保持等比。'
-                  : '请在画布中选择图层以编辑变换。'}
+                : 'X/Y 表示视觉中心，缩放保持等比。'}
           </p>
         )
       ) : null}

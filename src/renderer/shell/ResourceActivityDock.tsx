@@ -728,10 +728,7 @@ export function ResourceActivityDock({
                 {hideSectionLabels || landscapePresentation ? (
                   <h2 id="resource-activity-heading">{activeLabel}</h2>
                 ) : (
-                  <>
-                    <p className="eyebrow">编辑资源</p>
-                    <h2 id="resource-activity-heading">{activeLabel}工作区</h2>
-                  </>
+                  <h2 id="resource-activity-heading">{activeLabel}工作区</h2>
                 )}
               </div>
             )}

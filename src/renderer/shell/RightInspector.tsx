@@ -64,6 +64,7 @@ import { AnimationPlaybackControls } from '../features/properties/AnimationPlayb
 import { ExpressionAtTimeControl } from '../features/properties/ExpressionAtTimeControl';
 import { CharacterActionAtTimeControl } from '../features/properties/CharacterActionAtTimeControl';
 import { BatchLayerControls } from '../features/properties/BatchLayerControls';
+import { BatchPropertyControls } from '../features/properties/BatchPropertyControls';
 import { LayerEffectsPreviewControl } from '../features/properties/LayerEffectsPreviewControl';
 import { LayerCoverageMaskControl } from '../features/properties/LayerCoverageMaskControl';
 import { PinWarpControl } from '../features/properties/PinWarpControl';
@@ -83,8 +84,6 @@ import {
   ImageIcon,
   Layers3,
   MoreHorizontal,
-  Move,
-  Palette,
   PinOff,
   SlidersHorizontal,
   SquareDashedMousePointer,
@@ -309,43 +308,9 @@ export function RightInspectorEmptyState({
           />
         </div>
         <div className="right-inspector-empty-state-copy">
-          <h3 id="right-inspector-empty-state-title">
-            {landscape ? '未选择对象' : '选择一个对象开始编辑'}
-          </h3>
-          <p id="right-inspector-empty-state-description">
-            {landscape
-              ? '点击画布中的角色、图片或其他可编辑对象，这里会显示位置、大小和图层设置。'
-              : '点击上方画布中的角色、图片或背景，即可调整位置、缩放、外观与图层顺序。'}
-          </p>
+          <h3 className="sr-only" id="right-inspector-empty-state-title">未选择对象</h3>
+          <p id="right-inspector-empty-state-description">在画布或图层列表中选择对象。</p>
         </div>
-        {landscape ? null : (
-          <ul
-            aria-label="可编辑属性预览"
-            className="right-inspector-empty-state-capabilities"
-          >
-            <li>
-              <DecorativeIcon icon={Move} size={18} />
-              <div>
-                <strong>变换</strong>
-                <span>位置 / 缩放 / 旋转</span>
-              </div>
-            </li>
-            <li>
-              <DecorativeIcon icon={Palette} size={18} />
-              <div>
-                <strong>外观</strong>
-                <span>透明度 / 背景填充</span>
-              </div>
-            </li>
-            <li>
-              <DecorativeIcon icon={Layers3} size={18} />
-              <div>
-                <strong>图层</strong>
-                <span>顺序 / 锁定 / 删除</span>
-              </div>
-            </li>
-          </ul>
-        )}
       </div>
     </section>
   );
@@ -452,6 +417,7 @@ export function RightInspector({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
+  const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
   const selectedDialogueId = useSyncExternalStore(
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueId,
@@ -774,9 +740,12 @@ export function RightInspector({
       });
     }
   };
+  // The workbench Properties tab already names this panel. Leave the heading
+  // available to the inspector landmark and its focus routing.
+  const dockTitleVisible = embedded && layerListDocked && !dialogueMode;
   const inspectorHeading = (
-    <div className="right-inspector-heading">
-      <h2 id="right-inspector-heading" tabIndex={-1}>
+    <div className={`right-inspector-heading${dockTitleVisible ? ' right-inspector-heading-has-dock-title' : ''}`}>
+      <h2 className={dockTitleVisible ? 'sr-only' : undefined} id="right-inspector-heading" tabIndex={-1}>
         {dialogueMode && landscapePresentation
           ? '编辑字幕'
           : dialogueMode
@@ -912,15 +881,12 @@ export function RightInspector({
           ) : null}
         </div>
       ) : (
-        <>
-          <strong>未选择图层</strong>
-          <span
-            className="right-inspector-selection-message"
-            data-testid="right-inspector-selection-message"
-          >
-            {selection.message}
-          </span>
-        </>
+        <span
+          className="right-inspector-selection-message"
+          data-testid="right-inspector-selection-message"
+        >
+          {selection.message}
+        </span>
       )}
       {selection.layer && !structuredSelection.target && selection.message && (!embedded || selection.state !== 'selected') ? (
         <span
@@ -1054,9 +1020,10 @@ export function RightInspector({
     : selection.layer?.name;
   const partIdentity = dockedPart ?? (showMotionInspector ? motionNode : undefined);
   const projectInstance = editorProjectStore.getProjectInstanceId();
-  const batchLayerControls = snapshot && currentShot && currentShot.layers.some(({ id }) => id !== currentShot.backgroundLayerId) ? (
+  const batchLayerControls = snapshot && currentShot && selectedLayerIds.some(id => id !== currentShot.backgroundLayerId) ? (
     <BatchLayerControls key={String(projectInstance) + currentShot.id}
-      snapshot={snapshot} shotId={currentShot.id} layers={currentShot.layers
+      snapshot={snapshot} shotId={currentShot.id} organizationAvailable={selectedLayerIds.length > 1}
+      layers={currentShot.layers
         .filter(({ id }) => id !== currentShot.backgroundLayerId).sort((left, right) => left.zIndex - right.zIndex)} />
   ) : null;
 
@@ -1079,7 +1046,9 @@ export function RightInspector({
     </>
   ) : null;
 
-  const layerInspectorActive = !dialogueMode && !(audioClip && snapshot && currentShot) && !(cameraMode && currentShot);
+  const layerContextActive = !dialogueMode && !(audioClip && snapshot && currentShot) && !(cameraMode && currentShot);
+  const batchMode = Boolean(layerContextActive && snapshot && currentShot && selectedLayerIds.length > 1);
+  const layerInspectorActive = layerContextActive && !batchMode;
   const { fixed, setFixed } = useGraphicFrameTarget();
   const fixedLayer = fixed ? currentShot?.layers.find((layer) => layer.id === fixed.layerId) : undefined;
   const playbackAvailable = layerInspectorActive && source?.kind === 'animation' && !!selection.layer?.animationPlayback;
@@ -1110,7 +1079,7 @@ export function RightInspector({
         {currentShot && snapshot ? (
           <GraphicFrameAtTimeControl key={JSON.stringify([projectInstance, currentShot.id])}
             project={snapshot.project} shot={currentShot} selection={graphicPickerAvailable ? selection.layer : null}
-            suspended={editingSuspended} onUnpin={() => { returnPinFocus.current = true; }} />
+            suspended={editingSuspended || batchMode} onUnpin={() => { returnPinFocus.current = true; }} />
         ) : null}
       </details>
       {fixedLayer && !animationOpen ? (
@@ -1288,7 +1257,7 @@ export function RightInspector({
                 )
               )}
             </div>}
-            {animationGroup && <div className="right-inspector-graphic-animation">{animationGroup}</div>}
+            {animationGroup && <div className="right-inspector-graphic-animation" hidden={batchMode} inert={batchMode || undefined}>{animationGroup}</div>}
             {layerInspectorActive && <div className="right-inspector-graphic-structure">
               {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
                 <FlaGraphicStructureTree
@@ -1376,6 +1345,15 @@ export function RightInspector({
       {inspectorHeading}
       <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
     </>
+  ) : batchMode && snapshot && currentShot ? (
+    <>
+      {inspectorHeading}
+      <BatchPropertyControls snapshot={snapshot} shotId={currentShot.id}
+        ids={selectedLayerIds} primaryId={selectedLayerId} timeMs={motionUi.currentTimeMs}
+        autoKey={motionUi.layerMotionAutoKey} suspended={editingSuspended || (!embedded && !drawerOpen)} />
+      {!layerListDocked && <ShotLayerListPanel onFocusParentBinding={focusLayerParentBinding} />}
+      {batchLayerControls}
+    </>
   ) : (
     <>
       {snapshot && currentShot ? (
@@ -1398,7 +1376,7 @@ export function RightInspector({
         data-inspector-mode={dialogueMode ? 'subtitle' : 'properties'}
         data-presentation="embedded"
         data-selected-layer-id={selectedLayerId ?? ''}
-        data-selection-state={selection.state}
+        data-selection-state={batchMode ? 'multiple' : selection.state}
         data-testid="right-inspector"
       >
         <span
@@ -1440,7 +1418,7 @@ export function RightInspector({
             : 'default'
       }
       data-selected-layer-id={selectedLayerId ?? ''}
-      data-selection-state={selection.state}
+      data-selection-state={batchMode ? 'multiple' : selection.state}
       data-testid="right-inspector"
     >
       <span
