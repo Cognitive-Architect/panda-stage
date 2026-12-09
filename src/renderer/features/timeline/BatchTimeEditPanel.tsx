@@ -261,11 +261,21 @@ export function BatchTimeEditPanel({
   const [selectedActionIds, setSelectedActionIds] = useState<readonly string[]>(() => {
     const layerId = selectionStore.getSelectedLayerId();
     const eventId = selectionStore.getSelectedCharacterActionId();
-    return [
-      ...selectionStore.getSelectedRootKeyTimes().filter(time => time > 0)
-        .map(time => `layer-motion:${layerId}:${time}`),
-      ...(eventId ? [eventId] : []),
-    ];
+    const fromTimeSelection = selectionStore
+      .getSelectedTimeItems()
+      .filter(
+        (item): item is Extract<typeof item, { kind: 'clip' }> =>
+          item.kind === 'clip' && item.clipKind === 'character-action',
+      )
+      .map((item) => item.clipId);
+    return Array.from(
+      new Set([
+        ...selectionStore.getSelectedRootKeyTimes().filter(time => time > 0)
+          .map(time => `layer-motion:${layerId}:${time}`),
+        ...(eventId ? [eventId] : []),
+        ...fromTimeSelection,
+      ]),
+    );
   });
   // A queued/detached callback must not reclaim a newer draft or project instance.
   const renderContext = { snapshot: editorProjectStore.getSnapshot(),

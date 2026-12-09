@@ -33,6 +33,7 @@ import {
   Search,
   SkipBack,
   SlidersHorizontal,
+  Space,
   Spline,
   StepBack,
   StepForward,
@@ -104,6 +105,7 @@ import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 import { BatchTimeEditPanel } from './BatchTimeEditPanel';
+import { TimelineSpacerBar } from './TimelineSpacerBar';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
@@ -290,6 +292,7 @@ export function TimelineDock({
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
+  const [spacerOpen, setSpacerOpen] = useState(false);
   const findButton = useRef<HTMLButtonElement>(null);
   const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
@@ -1128,6 +1131,22 @@ export function TimelineDock({
             </span>
           ) : null}
         </button>
+        {desktop && (
+          <button
+            type="button"
+            className={`timeline-batch-time-toggle ${spacerOpen ? 'is-active' : ''}`}
+            data-testid="timeline-spacer-toggle"
+            aria-label="插入留白"
+            title="插入留白工具"
+            aria-pressed={spacerOpen && !productPreviewOpen}
+            disabled={!hasShot || productPreviewOpen || playbackActive}
+            onClick={() => {
+              if (!playbackActive) setSpacerOpen((open) => !open);
+            }}
+          >
+            <Space aria-hidden="true" focusable="false" size={16} />
+          </button>
+        )}
         {hasCurveTracks && !productPreviewOpen && onOpenCurve ? (
           <button type="button" className="animation-curve-toggle" aria-label="属性曲线" title="属性曲线"
             onClick={onOpenCurve}>
@@ -1220,6 +1239,17 @@ export function TimelineDock({
             setFindOpen(false);
             findButton.current?.focus();
           }} />
+      ) : null}
+      {spacerOpen && desktop && !productPreviewOpen && snapshot && shot ? (
+        <TimelineSpacerBar
+          key={`spacer:${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
+          currentTimeMs={ui.currentTimeMs}
+          shotDurationMs={shot.durationMs}
+          selectedLayerId={selectedLayerId}
+          batchLayerIds={batchLayerIds}
+          disabled={playbackActive || !panelVisible || !ui.expanded}
+          onClose={() => setSpacerOpen(false)}
+        />
       ) : null}
       {batchTimeOpen && !productPreviewOpen && snapshot && shot ? (
         <BatchTimeEditPanel

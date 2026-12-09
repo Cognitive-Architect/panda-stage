@@ -71,6 +71,7 @@ import { CharacterProfessionalTools } from '../features/properties/CharacterProf
 import { CharacterBoneControl } from '../features/properties/CharacterBoneControl';
 import { GraphicFacePreview } from '../features/characters/GraphicFacePicker';
 import { DialogueInspector } from '../features/dialogue/DialogueInspector';
+import { TimelineKeyframeInspector } from '../features/properties/TimelineKeyframeInspector';
 import { DecorativeIcon, IconButton } from '../ui';
 import { isNarrowViewport, useNarrowViewport } from './ResourceActivityDock';
 import { PortraitPropertiesSections, type InspectorPropertyGroups } from './PortraitPropertiesSections';
@@ -1328,7 +1329,18 @@ export function RightInspector({
       {inspectorHeading}
       <ShotCameraControls embedded readOnly={editingSuspended} key={currentShot.id} shot={currentShot} timeMs={selectedCameraKeyTime ?? motionUi.currentTimeMs} onCurveDraft={previewCamera} />
     </>
-  ) : inspectorBody;
+  ) : (
+    <>
+      {snapshot && currentShot ? (
+        <TimelineKeyframeInspector
+          project={snapshot.project}
+          shotId={currentShot.id}
+          disabled={editingSuspended}
+        />
+      ) : null}
+      {inspectorBody}
+    </>
+  );
 
   if (embedded) {
     return (
