@@ -7,6 +7,7 @@ import {
 } from '../../../domain';
 import { layerStore } from '../../stores/layerStore';
 import { Button } from '../../ui';
+import './inspector-layer-details.css';
 
 /**
  * Inspector control for author-level coverage masks (#1454, #1447 F07).
@@ -67,10 +68,10 @@ export function LayerCoverageMaskControl({
   };
 
   return (
-    <details className="animation-key-selection" data-testid="layer-coverage-mask">
+    <details className="animation-key-selection inspector-layer-tool" data-testid="layer-coverage-mask">
       <summary>遮罩</summary>
       {isMaskLayer ? (
-        <fieldset className="animation-curve-fields" disabled={layer.locked}>
+        <fieldset className="inspector-layer-tool-fields layer-coverage-fields" disabled={layer.locked}>
           <legend>被遮罩图层</legend>
           <p data-testid="layer-coverage-mask-role">
             此图层作为遮罩：不显示在正式画面中，只裁剪所选图层。

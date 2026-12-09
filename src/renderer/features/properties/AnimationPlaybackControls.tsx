@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type FocusEvent } from 'react';
 import { Copy, Unlink } from 'lucide-react';
 import {
   animationTimeLinkKey,
@@ -117,7 +117,10 @@ function currentAnimationStartEditContext(): AnimationStartEditContext | null {
   };
 }
 
-export function AnimationPlaybackControls(): React.JSX.Element | null {
+export function AnimationPlaybackControls({ suspended = false }: { suspended?: boolean } = {}): React.JSX.Element | null {
+  const controlsRef = useRef<HTMLElement>(null);
+  const copyRef = useRef<HTMLButtonElement>(null);
+  const startInputRef = useRef<HTMLInputElement>(null);
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -199,6 +202,8 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
   const assertCurrentSelection = (): void => {
     const currentSnapshot = editorProjectStore.getSnapshot();
     if (
+      suspended || !controlsRef.current?.isConnected ||
+      controlsRef.current.closest('[inert], [hidden], details:not([open])') ||
       currentSnapshot?.project.id !== snapshot.project.id ||
       currentSnapshot.projectRoot !== snapshot.projectRoot ||
       editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
@@ -225,7 +230,14 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
     }
   };
 
+  const discardStartDraft = (): void => {
+    activeStartEditRef.current = null;
+    cancelOnBlurIdRef.current = null;
+    setStartDraft(formatStartSeconds(startTimeMs));
+  };
+
   const duplicateAnimation = (): void => {
+    discardStartDraft();
     try {
       assertCurrentSelection();
       layerStore.duplicateAnimationLayer(layer.id);
@@ -302,8 +314,23 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
     }
   };
 
+  const finishStartRowFocus = (event: FocusEvent<HTMLInputElement | HTMLButtonElement>): void => {
+    if (!activeStartEditRef.current) return;
+    const destination = event.relatedTarget;
+    // Tabbing across the row is not a Copy activation or an independent time commit.
+    if (destination && (destination === startInputRef.current || destination === copyRef.current)) return;
+    const section = event.currentTarget.closest('details');
+    if (suspended || event.currentTarget.closest('[inert], [hidden], details:not([open])') ||
+        (section && destination instanceof Element && destination.closest('summary')?.parentElement === section)) {
+      discardStartDraft();
+    } else {
+      commitStartTime();
+    }
+  };
+
   const beginStartEdit = (): void => {
     const context = currentAnimationStartEditContext();
+    if (sameAnimationStartEditContext(activeStartEditRef.current?.context ?? null, context)) return;
     activeStartEditRef.current = context
       ? { id: ++nextStartEditIdRef.current, context }
       : null;
@@ -342,7 +369,7 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
     input.blur();
   };
 
-  const locked = layer.locked;
+  const locked = layer.locked || suspended;
   const resolvedTimeLink = resolveLayerAnimationTimeLink(shot, layer);
   const availableTimeLinks = listAvailableCharacterActionLinks(snapshot.project, shot);
   const currentTimeLinkKey = layer.animationTimeLink
@@ -354,35 +381,20 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
   const frameCount = definition ? resolveFlaGraphicPreviewTimeline(definition, true).totalFrames : 0;
   return (
     <section
+      ref={controlsRef}
       aria-label="动画播放设置"
       className="animation-playback-controls"
       data-testid="animation-playback-controls"
     >
-      <div className="animation-playback-heading">
-        <h3>动画播放</h3>
-        <Button
-          aria-label="复制动画图层"
-          className="animation-playback-duplicate"
-          data-testid="duplicate-animation-layer"
-          disabled={locked}
-          onClick={duplicateAnimation}
-          variant="secondary"
-        >
-          <span className="ui-icon-label">
-            <DecorativeIcon icon={Copy} size={16} />
-            <span>复制动画</span>
-          </span>
-        </Button>
-      </div>
       <div className="animation-playback-fields">
-        <div
+        {availableTimeLinks.length > 0 || layer.animationTimeLink ? <div
           className="animation-playback-field"
           data-testid="animation-time-link-field"
         >
-          <span>跟随动作</span>
+          <span>播放时机</span>
           <div className="animation-playback-link-control">
             <select
-              aria-label="跟随角色动作"
+              aria-label="播放时机"
               className="animation-playback-link-select"
               data-testid="animation-time-link-select"
               disabled={locked}
@@ -417,11 +429,6 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
                   {`${option.sourceLayerName} · ${option.actionName}（${formatAnimationTimeLinkWindow(option.startMs, option.endMs)}）`}
                 </option>
               ))}
-              {availableTimeLinks.length === 0 && !layer.animationTimeLink ? (
-                <option disabled value="__empty__">
-                  当前镜头暂无角色动作
-                </option>
-              ) : null}
             </select>
             {layer.animationTimeLink ? (
               <Button
@@ -439,7 +446,7 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
               </Button>
             ) : null}
           </div>
-        </div>
+        </div> : null}
         {resolvedTimeLink.status === 'active' ? (
           <>
             <div
@@ -554,38 +561,56 @@ export function AnimationPlaybackControls(): React.JSX.Element | null {
             关联动作已失效，已回退独立播放；请重选动作或解除。
           </output>
         ) : null}
-        <label className="animation-playback-time-field">
-          <span>开始时间</span>
-          <span className="animation-playback-time-control">
-            <input
-              aria-label="动画开始时间（秒）"
-              data-testid="animation-start-seconds"
-              disabled={locked || timeLinkActive}
-              max={shot.durationMs / 1_000}
-              min={0}
-              onBlur={commitStartTime}
-              onChange={(event) => changeStartDraft(event.target.value)}
-              onFocus={beginStartEdit}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  event.currentTarget.blur();
-                }
-                if (event.key === 'Escape') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  cancelStartEdit(event.currentTarget);
-                }
-              }}
-              step="0.001"
-              type="number"
-              value={startDraft}
-            />
-            <span aria-hidden="true" className="animation-playback-time-unit">
-              秒
+        <div className="animation-playback-start-row">
+          <label className="animation-playback-time-field">
+            <span>开始时间</span>
+            <span className="animation-playback-time-control">
+              <input
+                aria-label="动画开始时间（秒）"
+                data-testid="animation-start-seconds"
+                disabled={locked || timeLinkActive}
+                max={shot.durationMs / 1_000}
+                min={0}
+                ref={startInputRef}
+                onBlur={finishStartRowFocus}
+                onChange={(event) => changeStartDraft(event.target.value)}
+                onFocus={beginStartEdit}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    event.currentTarget.blur();
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    cancelStartEdit(event.currentTarget);
+                  }
+                }}
+                step="0.001"
+                type="number"
+                value={startDraft}
+              />
+              <span aria-hidden="true" className="animation-playback-time-unit">
+                秒
+              </span>
             </span>
-          </span>
-        </label>
+          </label>
+          <Button
+            ref={copyRef}
+            aria-label="复制动画图层"
+            className="animation-playback-duplicate"
+            data-testid="duplicate-animation-layer"
+            disabled={locked}
+            onBlur={finishStartRowFocus}
+            onClick={duplicateAnimation}
+            variant="secondary"
+          >
+            <span className="ui-icon-label">
+              <DecorativeIcon icon={Copy} size={16} />
+              <span>复制动画</span>
+            </span>
+          </Button>
+        </div>
         <div
           className="animation-playback-field"
           data-testid="animation-playback-mode"

@@ -130,10 +130,10 @@ describe('AnimationPlaybackControls start-time editing', () => {
   });
 
   it('uses segmented playback settings and retains the end choice through looping', async () => {
-    const fields = container.querySelector('.animation-playback-fields');
-    expect(
-      Array.from(fields?.children ?? []).map((field) => field.tagName),
-    ).toEqual(['DIV', 'LABEL', 'DIV', 'DIV']);
+    expect(container.querySelector('[data-testid="animation-time-link-field"]')).toBeNull();
+    expect(container.querySelector('.animation-playback-start-row > label + button')?.getAttribute('data-testid'))
+      .toBe('duplicate-animation-layer');
+    expect(container.querySelector('.animation-playback-heading')).toBeNull();
     expect(
       container.querySelector('.animation-playback-time-field > span:first-child')
         ?.textContent,
@@ -205,6 +205,10 @@ describe('AnimationPlaybackControls start-time editing', () => {
       container.querySelector('[data-testid="layer-order-controls"]'),
     ).toBeNull();
 
+    const input = await enterDraft('2.251');
+    await act(async () => button!.focus());
+    expect(input.value).toBe('2.251');
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     await act(async () => button!.click());
 
     const animationLayers = editorProjectStore
@@ -212,6 +216,7 @@ describe('AnimationPlaybackControls start-time editing', () => {
       .project.shots.find((candidate) => candidate.id === IDS.shot)!
       .layers.filter((candidate) => candidate.source.kind === 'animation');
     expect(animationLayers).toHaveLength(2);
+    expect(animationLayers.map((candidate) => candidate.startTimeMs)).toEqual([1_000, 1_000]);
     expect(new Set(animationLayers.map((candidate) => candidate.id)).size).toBe(2);
     expect(animationLayers.map((candidate) => candidate.source)).toEqual([
       { kind: 'animation', animationId: IDS.animation },
@@ -238,6 +243,71 @@ describe('AnimationPlaybackControls start-time editing', () => {
         (candidate) => candidate.source.kind === 'animation',
       ),
     ).toHaveLength(2);
+  });
+
+  it('preserves the time draft while tabbing inside the row and commits once when focus leaves it', async () => {
+    const input = await enterDraft('2.251');
+    const copy = container.querySelector<HTMLButtonElement>('[data-testid="duplicate-animation-layer"]')!;
+    const next = container.querySelector<HTMLButtonElement>('[data-testid="animation-playback-mode"] button[aria-selected="true"]')!;
+
+    await act(async () => copy.focus());
+    expect(input.value).toBe('2.251');
+    expect(currentAnimationLayer()?.startTimeMs).toBe(1_000);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+    await act(async () => input.focus());
+    expect(input.value).toBe('2.251');
+    await act(async () => copy.focus());
+    await act(async () => next.focus());
+    expect(currentAnimationLayer()?.startTimeMs).toBe(2_251);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.layers.filter(layer => layer.source.kind === 'animation')).toHaveLength(1);
+  });
+
+  it('keeps linked and broken playback timing visible without making Copy dependent on Start Time', async () => {
+    const actionId = '80000000-0000-4000-8000-000000000001';
+    const eventId = '80000000-0000-4000-8000-000000000011';
+    const base = projectWithAnimationLayer();
+    const shot = base.shots[0]!;
+    const updated = ProjectSchema.parse({
+      ...base,
+      characters: base.characters.map(character => character.id === IDS.character ? {
+        ...character,
+        actions: [{ id: actionId, name: '挥手', animationId: IDS.animation, placement: { offsetX: 0, offsetY: 0, scale: 1 } }],
+      } : character),
+      shots: [{ ...shot, timelineEvents: [{
+        id: eventId, layerId: IDS.layerChar, type: 'character-action', actionId, startMs: 500, endMs: 1_500,
+      }] }],
+    });
+    const timingSelect = () => container.querySelector<HTMLSelectElement>('[data-testid="animation-time-link-select"]')!;
+    const copy = () => container.querySelector<HTMLButtonElement>('[data-testid="duplicate-animation-layer"]')!;
+    await act(async () => editorProjectStore.updateProject(updated, '添加可关联动作'));
+    expect(timingSelect().getAttribute('aria-label')).toBe('播放时机');
+    expect(timingSelect().selectedOptions.item(0)?.textContent).toBe('独立播放');
+    const option = [...timingSelect().options].find(entry => entry.textContent?.includes('挥手'))!;
+    await act(async () => {
+      timingSelect().value = option.value;
+      timingSelect().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(currentAnimationLayer()?.animationTimeLink?.eventId).toBe(eventId);
+    expect(startInput().disabled).toBe(true);
+    expect(copy().disabled).toBe(false);
+    expect(container.querySelector('[data-testid="animation-time-link-window"]')).not.toBeNull();
+    const historyBeforeCopy = editorProjectStore.history.getSnapshot().undoCount;
+    await act(async () => copy().click());
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBeforeCopy + 1);
+    await act(async () => editorProjectStore.undo());
+    await act(async () => selectionStore.select(IDS.animationLayer));
+
+    const live = editorProjectStore.getSnapshot()!.project;
+    const broken = ProjectSchema.parse({ ...live, shots: [{ ...live.shots[0]!, timelineEvents: [] }] });
+    await act(async () => editorProjectStore.updateProject(broken, '移除关联动作'));
+    expect(timingSelect().selectedOptions.item(0)?.textContent).toBe('关联动作已失效');
+    expect(startInput().disabled).toBe(false);
+    expect(container.querySelector('[data-testid="animation-time-link-broken"]')?.textContent).toContain('回退独立播放');
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="animation-time-link-clear"]')!.click());
+    expect(timingSelect()).toBeNull();
+    expect(currentAnimationLayer()?.startTimeMs).toBe(1_000);
   });
 
   it('cancels Escape before its synchronous blur without touching project or History', async () => {

@@ -57,7 +57,7 @@ import {
 import { VisibleBoundsThumbnail } from '../features/characters/VisibleBoundsThumbnail';
 import { timelineUiStore, useTimelineUi } from '../features/timeline/timelineUiStore';
 import { FlaGraphicInspectorPreview } from '../features/properties/FlaGraphicInspectorPreview';
-import { GraphicFrameAtTimeControl } from '../features/properties/GraphicFrameAtTimeControl';
+import { GraphicFrameAtTimeControl, useGraphicFrameTarget } from '../features/properties/GraphicFrameAtTimeControl';
 import { FlaGraphicStructureTree } from '../features/properties/FlaGraphicStructureTree';
 import { useStructuredGraphicSelection } from '../features/properties/useStructuredGraphicSelection';
 import { AnimationPlaybackControls } from '../features/properties/AnimationPlaybackControls';
@@ -85,6 +85,7 @@ import {
   MoreHorizontal,
   Move,
   Palette,
+  PinOff,
   SlidersHorizontal,
   SquareDashedMousePointer,
   UserRound,
@@ -524,31 +525,34 @@ export function RightInspector({
   const graphicDefinition = source?.kind === 'animation'
     ? snapshot?.project.animations.find(animation => animation.id === source.animationId)
     : undefined;
-  const graphicInstance = Boolean(embedded && compactPresentation && !structuredSelection.scope
-    && graphicDefinition && isFlaGraphicDefinition(graphicDefinition));
+  const graphicSelected = Boolean(graphicDefinition && isFlaGraphicDefinition(graphicDefinition));
+  const graphicInstance = Boolean(embedded && compactPresentation && !structuredSelection.scope && graphicSelected);
   const characterSelected = selection.layer?.source.kind === 'character';
   const dockedCharacter = embedded && characterSelected;
   const dockedPart = dockedCharacter && selectedNode?.role !== 'root' ? selectedNode : undefined;
-  const dockedGroupTarget: 'image' | 'graphic' | 'character' | 'background' | null =
+  type DockedGroupTarget = 'image' | 'graphic' | 'animation' | 'character' | 'background';
+  const dockedGroupTarget: DockedGroupTarget | null =
     ordinaryImage ? 'image'
-    : graphicInstance ? 'graphic'
+    : embedded && compactPresentation && graphicSelected ? 'graphic'
+    : embedded && compactPresentation && source?.kind === 'animation' ? 'animation'
     : embedded && compactPresentation && selection.state === 'background' ? 'background'
     : dockedCharacter && compactPresentation && !selectedBoneId && !dockedPart ? 'character'
     : null;
   const compactTarget = ordinaryImage ? 'image' : graphicInstance ? 'graphic' : null;
   const [groupsByTarget, setGroupsByTarget] = useState<
-    Record<'image' | 'graphic' | 'character' | 'background', InspectorPropertyGroups>
+    Record<DockedGroupTarget, InspectorPropertyGroups>
   >({
-    image: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: false },
-    graphic: { transform: true, appearance: true, parent: false, effects: false, layers: false, playback: true },
+    image: { transform: true, appearance: false, parent: false, effects: false, layers: false, playback: false },
+    graphic: { transform: true, appearance: false, parent: false, effects: false, layers: false, playback: true },
+    animation: { transform: true, appearance: false, parent: false, effects: false, layers: false, playback: true },
     character: { transform: true, appearance: false, parent: false, effects: false, layers: false, playback: false },
-    background: { transform: false, appearance: true, parent: false, effects: false, layers: false, playback: false },
+    background: { transform: false, appearance: false, parent: false, effects: false, layers: false, playback: false },
   });
-  const rememberGroup = (group: keyof InspectorPropertyGroups, open: boolean) => {
-    if (!dockedGroupTarget) return;
+  const rememberGroup = (group: keyof InspectorPropertyGroups, open: boolean, target = dockedGroupTarget) => {
+    if (!target) return;
     setGroupsByTarget(previous => {
-      const groups = previous[dockedGroupTarget];
-      return groups[group] === open ? previous : { ...previous, [dockedGroupTarget]: { ...groups, [group]: open } };
+      const groups = previous[target];
+      return groups[group] === open ? previous : { ...previous, [target]: { ...groups, [group]: open } };
     });
   };
   const selectionTypeLabel = compact
@@ -590,7 +594,7 @@ export function RightInspector({
 
   const audioClip = currentShot?.audioClips.find(clip => clip.id === selectedAudioClipId && (clip.role === 'bgm' || clip.role === 'sfx'));
   const cameraMode = Boolean(currentShot && !selectedLayerId && (selectedCameraKeyTime !== null || selectedCameraOverrideId));
-  type DockedScrollContext = 'image' | 'graphic' | 'character' | 'background' | 'part' | 'bone' | 'dialogue' | 'audio' | 'camera';
+  type DockedScrollContext = 'image' | 'graphic' | 'animation' | 'character' | 'background' | 'part' | 'bone' | 'dialogue' | 'audio' | 'camera';
   const scrollContext: DockedScrollContext | null = !embedded ? null
     : dialogueMode ? 'dialogue'
     : audioClip ? 'audio'
@@ -601,7 +605,7 @@ export function RightInspector({
   const railRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
   const propertiesScrollTop = useRef<Record<DockedScrollContext, number>>({
-    image: 0, graphic: 0, character: 0, background: 0, part: 0, bone: 0, dialogue: 0, audio: 0, camera: 0,
+    image: 0, graphic: 0, animation: 0, character: 0, background: 0, part: 0, bone: 0, dialogue: 0, audio: 0, camera: 0,
   });
   useLayoutEffect(() => {
     if (scrollContext && drawerRef.current) drawerRef.current.scrollTop = propertiesScrollTop.current[scrollContext];
@@ -772,7 +776,7 @@ export function RightInspector({
   };
   const inspectorHeading = (
     <div className="right-inspector-heading">
-      <h2 id="right-inspector-heading">
+      <h2 id="right-inspector-heading" tabIndex={-1}>
         {dialogueMode && landscapePresentation
           ? '编辑字幕'
           : dialogueMode
@@ -998,7 +1002,6 @@ export function RightInspector({
         <LayerDepthControl key={currentShot.id + ":" + selection.layer.id}
           layer={selection.layer} shot={currentShot} snapshot={snapshot} />
       ) : null}
-      <AnimationPlaybackControls />
     </>
   );
   const backgroundPanel = <LayerBackgroundControl />;
@@ -1076,10 +1079,57 @@ export function RightInspector({
     </>
   ) : null;
 
+  const layerInspectorActive = !dialogueMode && !(audioClip && snapshot && currentShot) && !(cameraMode && currentShot);
+  const { fixed, setFixed } = useGraphicFrameTarget();
+  const fixedLayer = fixed ? currentShot?.layers.find((layer) => layer.id === fixed.layerId) : undefined;
+  const playbackAvailable = layerInspectorActive && source?.kind === 'animation' && !!selection.layer?.animationPlayback;
+  const graphicPickerAvailable = layerInspectorActive && graphicSelected;
+  const animationGroupTarget = fixedLayer || graphicSelected ? 'graphic' : 'animation';
+  const animationOpen = groupsByTarget[animationGroupTarget].playback;
+  const animationSectionRef = useRef<HTMLDetailsElement>(null);
+  const returnPinFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (fixed || !returnPinFocus.current) return;
+    returnPinFocus.current = false;
+    const section = animationSectionRef.current;
+    const picker = section?.open ? section.querySelector<HTMLButtonElement>('[data-testid="graphic-frame-picker-toggle"]:not(:disabled)') : null;
+    const fallback = drawerRef.current ?? document.getElementById('right-inspector-drawer');
+    const target = picker ?? section?.querySelector('summary') ??
+      fallback?.querySelector<HTMLElement>('[data-testid="right-inspector-transform-section"] > summary') ??
+      document.getElementById('right-inspector-heading');
+    target?.focus();
+  }, [fixed]);
+
+  const animationGroup = playbackAvailable || graphicPickerAvailable || fixedLayer ? (
+    <>
+      <details className="right-inspector-section right-inspector-animation-group" data-testid="right-inspector-playback-section"
+        ref={animationSectionRef} open={animationOpen}
+        onToggle={event => rememberGroup('playback', event.currentTarget.open, animationGroupTarget)}>
+        <summary>动画</summary>
+        {playbackAvailable && <AnimationPlaybackControls suspended={editingSuspended} />}
+        {currentShot && snapshot ? (
+          <GraphicFrameAtTimeControl key={JSON.stringify([projectInstance, currentShot.id])}
+            project={snapshot.project} shot={currentShot} selection={graphicPickerAvailable ? selection.layer : null}
+            suspended={editingSuspended} onUnpin={() => { returnPinFocus.current = true; }} />
+        ) : null}
+      </details>
+      {fixedLayer && !animationOpen ? (
+        <div className="inspector-graphic-pin-rail">
+          <span className="inspector-graphic-fixed-name" title={fixedLayer.name}>{fixedLayer.name}</span>
+          <IconButton variant="secondary" aria-label={`取消固定 · ${fixedLayer.name}`} title="取消固定" disabled={editingSuspended}
+            icon={<DecorativeIcon icon={PinOff} size={15} />} onClick={() => {
+              returnPinFocus.current = true;
+              setFixed();
+            }} />
+        </div>
+      ) : null}
+    </>
+  ) : null;
+
   const inspectorBody = (
     <>
-      {inspectorHeading}
-      {selectedBone ? (
+      {layerInspectorActive && inspectorHeading}
+      {layerInspectorActive && (selectedBone ? (
         <section className="character-part-identity" data-testid="right-inspector-bone-context">
           <div className="character-part-identity-thumbnail" aria-hidden="true">
             <DecorativeIcon icon={Bone} size={20} />
@@ -1135,10 +1185,10 @@ export function RightInspector({
             </>
           )}
         </>
-      )}
+      ))}
       {(() => {
         const dockedGraphicLayout = Boolean(
-          embedded &&
+          layerInspectorActive && embedded &&
             graphicDefinition &&
             isFlaGraphicDefinition(graphicDefinition) &&
             !landscapeEmptyState &&
@@ -1153,7 +1203,7 @@ export function RightInspector({
             backgroundLayerSelected={selection.state === 'background'}
             effectsControl={compactTarget ? <>{effectsControl}{layerToolControls}</> : effectsControl}
             groups={dockedGroupTarget ? groupsByTarget[dockedGroupTarget] : undefined}
-            separatePlayback={graphicInstance}
+            preciseTransformDraft={dockedGroupTarget === 'animation'}
             imagePropertyMenu={ordinaryImage || graphicInstance || dockedGroupTarget === 'character'}
             imageKeyControl={(ordinaryImage || graphicInstance || dockedGroupTarget === 'character') && snapshot && currentShot && selection.layer ? (
               <ImageTransformKeyControl snapshot={snapshot} shot={currentShot} layer={selection.layer}
@@ -1177,13 +1227,7 @@ export function RightInspector({
             data-graphic-editing-scope={dockedGraphicLayout ? (structuredSelection.scope ? 'internal' : 'instance') : undefined}
             data-testid={dockedGraphicLayout ? 'right-inspector-graphic-body' : undefined}
           >
-            <div className="right-inspector-graphic-frame">
-              {currentShot && snapshot ? (
-                <GraphicFrameAtTimeControl key={JSON.stringify([editorProjectStore.getProjectInstanceId(), currentShot.id])}
-                  project={snapshot.project} shot={currentShot} selection={selection.layer} suspended={editingSuspended} />
-              ) : null}
-            </div>
-            <div className="right-inspector-graphic-properties">
+            {layerInspectorActive && <div className="right-inspector-graphic-properties">
               {!compactPresentation ? effectsControl : null}
               {landscapeEmptyState ? null : (
                 selectedBone ? null : (
@@ -1243,8 +1287,9 @@ export function RightInspector({
                 )
                 )
               )}
-            </div>
-            <div className="right-inspector-graphic-structure">
+            </div>}
+            {animationGroup && <div className="right-inspector-graphic-animation">{animationGroup}</div>}
+            {layerInspectorActive && <div className="right-inspector-graphic-structure">
               {showMotionInspector && motionNode?.motion === 'character-clip-v1' ? null : (
                 <FlaGraphicStructureTree
                   defaultOpen={dockedGraphicLayout ? graphicStructureOpen : true}
@@ -1252,14 +1297,15 @@ export function RightInspector({
                   onOpenChange={dockedGraphicLayout ? setGraphicStructureOpen : undefined}
                 />
               )}
-            </div>
-            <div className="right-inspector-graphic-extra">
+            </div>}
+            {layerInspectorActive && <div className="right-inspector-graphic-extra">
               {!characterSelected && motionSection}
               {!characterSelected && batchLayerControls}
-            </div>
+            </div>}
           </div>
         );
       })()}
+      {layerInspectorActive && <>
       {dockedCharacter && boneControl ? (
         <div hidden={Boolean(dockedPart && !selectedBone)}>{boneControl}</div>
       ) : null}
@@ -1295,12 +1341,13 @@ export function RightInspector({
         </>
       ) : null}
       {characterSelected && !selectedBone && !dockedPart && batchLayerControls}
+      </>}
     </>
   );
 
   // A selected dialogue takes over the single inspector surface; the
-  // layer/background body is shown otherwise. The two selections are mutually
-  // exclusive (selecting one clears the other), so at most one is active.
+  // layer/background body is shown otherwise. The Animation group remains a
+  // stable mount below this switch while a Graphic target is pinned.
   const inspectorContent = dialogueMode ? (
     <>
       {landscapePresentation ? inspectorHeading : null}
@@ -1338,7 +1385,6 @@ export function RightInspector({
           disabled={editingSuspended}
         />
       ) : null}
-      {inspectorBody}
     </>
   );
 
@@ -1370,7 +1416,7 @@ export function RightInspector({
           data-testid="right-inspector-drawer"
           id="right-inspector-drawer"
         >
-          <InspectorNumericFields.Provider value={true}>{inspectorContent}</InspectorNumericFields.Provider>
+          <InspectorNumericFields.Provider value={true}>{inspectorContent}{inspectorBody}</InspectorNumericFields.Provider>
         </div>
       </aside>
     );
@@ -1442,10 +1488,11 @@ export function RightInspector({
             id="right-inspector-drawer"
           >
             {inspectorContent}
+            {inspectorBody}
           </div>
         </>
       ) : (
-        inspectorContent
+        <>{inspectorContent}{inspectorBody}</>
       )}
     </aside>
   );

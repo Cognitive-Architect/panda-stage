@@ -1,5 +1,5 @@
 import { InspectorNumericFields, NumericField } from '../../ui/NumericField';
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   applyScopedLayerDepthEdit,
   canEditLayerDepth,
@@ -22,6 +22,7 @@ import {
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import './inspector-layer-details.css';
 
 const SLIDER_RESOLUTION = 1_000;
 
@@ -85,7 +86,8 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
 
   const displayedDepth = activePreview ? activePreview.depth : evaluatedDepth;
   const formattedEffectiveDepth = formatDepthNumber(displayedDepth);
-  const sliderValue = Math.round(depthToParallaxSlider(displayedDepth) * SLIDER_RESOLUTION);
+  const sliderPosition = depthToParallaxSlider(displayedDepth);
+  const sliderValue = Math.round(sliderPosition * SLIDER_RESOLUTION);
 
   const isInheriting =
     depthSource.kind === 'inherited-static' || depthSource.kind === 'dynamic-inherit';
@@ -163,127 +165,86 @@ export function LayerDepthControl({ layer, shot, snapshot }: {
     }
   };
 
-  const zeroTickPercent = `${(PARALLAX_SLIDER_ZERO_POSITION * 100).toFixed(2)}%`;
-  const depthLabel = <label htmlFor={`layer-depth-input-${layer.id}`}>图层深度</label>;
+  const sliderStyle = {
+    '--depth-zero': `${PARALLAX_SLIDER_ZERO_POSITION * 100}%`,
+    '--depth-span-start': `${Math.min(PARALLAX_SLIDER_ZERO_POSITION, sliderPosition) * 100}%`,
+    '--depth-span-end': `${Math.max(PARALLAX_SLIDER_ZERO_POSITION, sliderPosition) * 100}%`,
+  } as CSSProperties;
+  const depthInputId = `layer-depth-input-${layer.id}`;
+  const depthLabel = <label htmlFor={depthInputId}>图层深度</label>;
 
   return (
-    <div
-      data-testid="layer-depth-control"
-      className="layer-depth-control"
-    >
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '6px',
-          fontSize: '12px',
-        }}
-      >
+    <div data-testid="layer-depth-control" className="layer-depth-control">
+      <div className="layer-depth-heading">
         {!docked && depthLabel}
-        <span
-          data-testid="layer-depth-source"
-          style={{
-            color: 'var(--ui-color-text-secondary, #aebfb4)',
-            fontSize: '11px',
-          }}
-        >
+        <span data-testid="layer-depth-source" className="layer-depth-source">
           {describeDepthSource(depthSource)}
           {effectiveCameraSpace === 'screen' ? ' · 屏幕空间' : ''}
         </span>
       </div>
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-          <input
-            aria-label="视差深度滑条"
-            data-testid="layer-depth-slider"
-            disabled={!editable}
-            max={SLIDER_RESOLUTION}
-            min={0}
-            onBlur={finishSliderPreview}
-            onChange={(event) => handleSliderChange(event.currentTarget.valueAsNumber)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                cancelSliderPreview();
-                event.currentTarget.blur();
-              } else if (event.key === 'Enter') {
-                finishSliderPreview();
-              }
-            }}
-            onPointerCancel={cancelSliderPreview}
-            onPointerDown={() => {
-              beginSliderPreview();
-            }}
-            onPointerUp={finishSliderPreview}
-            step={1}
-            style={{ width: '100%', margin: 0 }}
-            type="range"
-            value={sliderValue}
-          />
-          <span
-            aria-hidden="true"
-            data-testid="layer-depth-zero-tick"
-            title="零深度基准 (0)"
-            style={{
-              position: 'absolute',
-              left: zeroTickPercent,
-              top: '50%',
-              width: '2px',
-              height: '12px',
-              transform: 'translate(-50%, -50%)',
-              background: 'var(--ui-color-selected-border)',
-              pointerEvents: 'none',
-              opacity: 0.85,
-            }}
-          />
-        </div>
-        <div
-          style={{
-            position: 'relative',
-            display: 'flex',
-            justifyContent: 'space-between',
-            fontSize: '10px',
-            color: 'var(--ui-color-text-muted, #84958b)',
-          }}
-        >
-          <span>近 ({LAYER_DEPTH_MIN})</span>
-          <span
-            style={{
-              position: 'absolute',
-              left: zeroTickPercent,
-              transform: 'translateX(-50%)',
-            }}
-          >
-            0
-          </span>
-          <span>远 ({LAYER_DEPTH_MAX})</span>
-        </div>
-      </div>
-
       <div className="layer-depth-value-row">
         {docked && depthLabel}
-        <NumericField id={`layer-depth-input-${layer.id}`} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue)}
-          placeholder={String(formattedEffectiveDepth)} fallbackValue={displayedDepth}
-          step={0.01} min={LAYER_DEPTH_MIN} max={LAYER_DEPTH_MAX} disabled={!editable}
-          scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id, snapshot.revision, currentTimeMs])}
-          onPreview={value => beginSliderPreview()?.setDepth(value)} onCancel={cancelSliderPreview}
-          onEmptyCommit={() => {
-            try {
-              if (hasKeys || (depthSource.kind === 'dynamic-preserve' && !depthSource.parentLayerId)) {
-                throw new Error('请输入范围内的深度数值。');
+        <div className="layer-depth-fields">
+          <NumericField id={depthInputId} label="图层深度" scrubLabel="深度" value={String(inputDefaultValue)}
+            placeholder={String(formattedEffectiveDepth)} fallbackValue={displayedDepth}
+            step={0.01} min={LAYER_DEPTH_MIN} max={LAYER_DEPTH_MAX} disabled={!editable}
+            scope={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id, snapshot.revision, currentTimeMs])}
+            onPreview={value => beginSliderPreview()?.setDepth(value)} onCancel={cancelSliderPreview}
+            onEmptyCommit={() => {
+              try {
+                if (hasKeys || (depthSource.kind === 'dynamic-preserve' && !depthSource.parentLayerId)) {
+                  throw new Error('请输入范围内的深度数值。');
+                }
+                commitDepth(undefined);
               }
-              commitDepth(undefined);
-            }
-            catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
-          }}
-          onCommit={value => {
-            try {
-              cancelSliderPreview();
-              commitDepth(value);
-            } catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
-          }} />
+              catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
+            }}
+            onCommit={value => {
+              try {
+                cancelSliderPreview();
+                commitDepth(value);
+              } catch (cause) { setError(cause instanceof Error ? cause.message : '无法设置图层深度。'); }
+            }} />
+          <div className="layer-depth-slider-control" data-testid="layer-depth-slider-control" style={sliderStyle}>
+            <div className="layer-depth-slider-field">
+              <div className="layer-depth-slider-overlay" aria-hidden="true">
+                {displayedDepth !== 0 && <span className="layer-depth-slider-fill" data-testid="layer-depth-slider-fill" />}
+                <span className="layer-depth-zero-tick" data-testid="layer-depth-zero-tick" />
+              </div>
+              <input
+                aria-label="视差深度滑条"
+                aria-valuetext={String(formattedEffectiveDepth)}
+                data-testid="layer-depth-slider"
+                disabled={!editable}
+                max={SLIDER_RESOLUTION}
+                min={0}
+                onBlur={finishSliderPreview}
+                onChange={(event) => handleSliderChange(event.currentTarget.valueAsNumber)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    cancelSliderPreview();
+                    event.currentTarget.blur();
+                  } else if (event.key === 'Enter') {
+                    finishSliderPreview();
+                  }
+                }}
+                onPointerCancel={cancelSliderPreview}
+                onPointerDown={() => { beginSliderPreview(); }}
+                onPointerUp={finishSliderPreview}
+                step={1}
+                type="range"
+                value={sliderValue}
+              />
+            </div>
+            <div className="layer-depth-scale" aria-hidden="true">
+              <span>近 ({LAYER_DEPTH_MIN})</span>
+              <span className="layer-depth-scale-zero">0</span>
+              <span>远 ({LAYER_DEPTH_MAX})</span>
+            </div>
+          </div>
+        </div>
         {isInheriting && editable ? (
           <button
             type="button"

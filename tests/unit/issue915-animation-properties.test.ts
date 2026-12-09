@@ -17,10 +17,12 @@ import {
   useLayerTransformController,
   type LayerTransformPanelProps,
 } from '../../src/renderer/features/properties/LayerTransformPanel';
+import { RightInspector, type RightInspectorProps } from '../../src/renderer/shell/RightInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { layerStore } from '../../src/renderer/stores/layerStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
+import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { buildProjectWithAnimation, IDS } from './domain/testProject';
 
 const PROJECT_ROOT = 'D:/issue915-properties.pandastage';
@@ -45,6 +47,8 @@ function projectWithAnimationLayer() {
     name: 'Animation',
     source: { kind: 'animation' as const, animationId: IDS.animation },
     startTimeMs: 0,
+    x: 500.123456789,
+    rotationDeg: -36.223992639604376,
     animationPlayback: { mode: 'once' as const, endBehavior: 'hold' as const },
   };
   return ProjectSchema.parse({
@@ -197,6 +201,37 @@ describe('Issue #915 animation Properties', () => {
       revision: 1,
       dirty: true,
     });
+  });
+
+  it('#1614 keeps imported animation on the existing draft-and-Apply path in the docked inspector', async () => {
+    await act(async () => {
+      timelineUiStore.seek(0, 3000);
+      selectionStore.select(IDS.animationLayer);
+      root.render(createElement<RightInspectorProps>(RightInspector, {
+        embedded: true, shellMode: 'landscape', layerListDocked: true,
+      }));
+    });
+    const before = editorProjectStore.getSnapshot()!;
+    const readAnimation = () => editorProjectStore.getSnapshot()!.project.shots[0]!.layers.find(layer => layer.id === IDS.animationLayer)!;
+    const transform = container.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-transform-section"]')!;
+    const apply = transform.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    const rotation = transform.querySelector<HTMLInputElement>('[data-testid="layer-transform-rotation"] input')!;
+    expect(transform.open).toBe(true);
+    expect(container.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-playback-section"]')!.open).toBe(true);
+    expect(transform.querySelector('[data-testid="inspector-image-keyframes"]')).toBeNull();
+    expect(apply.textContent).toContain('应用变换');
+
+    expect(rotation.value).toBe('-36.22');
+    await act(async () => rotation.focus());
+    expect(rotation.value).toBe('-36.223992639604376');
+    await changeInputValue(rotation, '15.1234567891');
+    await act(async () => apply.focus());
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+    await act(async () => apply.click());
+    expect(readAnimation().rotationDeg).toBeCloseTo(15.1234567891, 12);
+    expect(readAnimation().x).toBe(500.123456789);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
   });
 
   it('hides compact routine transform guidance and keeps lock feedback', async () => {

@@ -279,7 +279,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       if (chain1.status !== 'playback-only') {
         expect(chain1.chain.points.filter((p) => p.kind === 'key').map((p) => p.timeMs)).toEqual([500]);
       }
-      expect(keySection().textContent).toContain('当前有键');
+      expect(keySection().dataset.keyState).toBe('key');
+      expect(trigger().title).toBe('当前有键');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
 
       // Seek to 1000ms -> add second key via UI menu
@@ -289,7 +290,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
 
       // Seek to 750ms -> evaluated state (distinct from static and key!)
       await act(async () => timelineUiStore.seek(750, 3000));
-      expect(keySection().textContent).toContain('当前无键');
+      expect(keySection().textContent).not.toContain('当前无键');
+      expect(trigger().title).toBe('当前无键');
       expect(keySection().dataset.keyState).toBe('evaluated');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
 
@@ -297,7 +299,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       await openDropdown(trigger());
       await clickMenuItem('上一个关键帧');
       expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(500);
-      expect(keySection().textContent).toContain('当前有键');
+      expect(keySection().dataset.keyState).toBe('key');
+      expect(trigger().title).toBe('当前有键');
 
       await openDropdown(trigger());
       await clickMenuItem('删除当前关键帧');
@@ -338,7 +341,7 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
               ...shot,
               layers: shot.layers.map((layer) =>
                 layer.id === IDS.layerAsset
-                  ? { ...layer, x: 420, y: 300, scaleX: 1.00034, scaleY: 1.00034, rotationDeg: 10, depth: 0 }
+                  ? { ...layer, x: 420, y: 300.123456789, scaleX: 1.00034, scaleY: 1.00034, rotationDeg: -36.223992639604376, depth: 0 }
                   : layer,
               ),
             },
@@ -376,9 +379,35 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
         ),
       );
 
-      // 1) R04 on real ordinary image scale: displayed as "100", true scaleX = 1.00034 -> ArrowUp gives 1.01034 with 1 History
+      // F028: idle text is compact, but focus uses the real number. Blur, Enter and Escape do not write it back.
+      const rotationInput = host.querySelector<HTMLInputElement>('[data-testid="layer-transform-rotation"] input')!;
+      const rotationBaseline = editorProjectStore.getSnapshot();
+      const exactRotation = '-36.223992639604376';
+      expect(rotationInput.value).toBe('-36.22');
+      await act(async () => rotationInput.focus());
+      expect(rotationInput.value).toBe(exactRotation);
+      await act(async () => rotationInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await act(async () => rotationInput.blur());
+      expect(rotationInput.value).toBe('-36.22');
+      await act(async () => rotationInput.focus());
+      await act(async () => setNativeInput(rotationInput, '10.34567890123'));
+      await act(async () => rotationInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+      await act(async () => rotationInput.blur());
+      expect(rotationInput.value).toBe('-36.22');
+      expect(editorProjectStore.getSnapshot()).toBe(rotationBaseline);
+
+      await act(async () => rotationInput.focus());
+      await act(async () => setNativeInput(rotationInput, '10.34567890123'));
+      await act(async () => rotationInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await act(async () => rotationInput.blur());
+      expect(getLayer(IDS.layerAsset).rotationDeg).toBeCloseTo(10.34567890123, 12);
+      expect(getLayer(IDS.layerAsset).scaleX).toBe(1.00034);
+      expect(getLayer(IDS.layerAsset).y).toBe(300.123456789);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      await act(async () => editorProjectStore.undo());
+      // 1) Real scale: idle "100.03", true scaleX = 1.00034 -> ArrowUp gives 1.01034 with 1 History
       const scaleInput = () => host.querySelector<HTMLInputElement>('[data-testid="layer-transform-scale"] input')!;
-      expect(scaleInput().value).toBe('100');
+      expect(scaleInput().value).toBe('100.03');
       await act(async () => {
         scaleInput().focus();
         scaleInput().dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
@@ -393,13 +422,15 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       // 2) Static state (quiet labels, no grey Circle clutter) -> add real composite root motion keys via UI keyframe menu!
       const keySection = () => host.querySelector<HTMLElement>('[data-testid="inspector-image-keyframes"]')!;
       const trigger = () => host.querySelector<HTMLButtonElement>('[data-testid="inspector-image-keyframe-menu-trigger"]')!;
-      expect(keySection().textContent).toContain('未设关键帧');
+      expect(keySection().textContent).not.toContain('未设关键帧');
+      expect(trigger().title).toBe('未设关键帧');
       expect(host.querySelector('[data-testid="layer-transform-position"] .image-property-animation-status')?.getAttribute('data-animation-state')).toBe('static');
 
       // Add key at t=0 via real UI menu
       await openDropdown(trigger());
       await clickMenuItem('添加变换关键帧');
-      expect(keySection().textContent).toContain('当前有键');
+      expect(keySection().dataset.keyState).toBe('key');
+      expect(trigger().title).toBe('当前有键');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
 
       // Seek to t=1000ms -> add key via real UI menu -> toggle real UI Auto-Key button -> edit X to 620 via NumericField
@@ -420,7 +451,8 @@ describe('issue #1587 R04 & #1588 property precision, menus, and animation state
       await act(async () => {
         timelineUiStore.seek(500, 3000);
       });
-      expect(keySection().textContent).toContain('当前无键');
+      expect(keySection().textContent).not.toContain('当前无键');
+      expect(trigger().title).toBe('当前无键');
       expect(keySection().dataset.keyState).toBe('evaluated');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('evaluated');
       expect(Number(xInput().value)).toBeCloseTo(520, 1);

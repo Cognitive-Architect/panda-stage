@@ -7,18 +7,21 @@
   gap: 9px;
 }
 
-.animation-playback-heading {
+.animation-playback-start-row {
   display: flex;
   min-width: 0;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
-.animation-playback-controls h3 {
-  margin: 0;
-  color: var(--ui-color-text-primary);
-  font-size: 12px;
+.animation-playback-start-row > .animation-playback-time-field {
+  flex: 0 1 148px;
+  grid-template-columns: var(--inspector-label-width, 52px) minmax(0, 1fr);
+}
+
+.animation-playback-start-row > .animation-playback-duplicate {
+  flex: 0 0 auto;
 }
 
 .animation-playback-duplicate {
@@ -251,4 +254,12 @@
   .animation-playback-link-select {
   min-height: var(--inspector-field-height, 44px);
   font-size: 13px;
+}
+
+.right-inspector-drawer-embedded .animation-playback-start-row .animation-playback-time-control {
+  min-width: 0;
+}
+
+.workbench-properties .right-inspector-drawer-embedded .animation-playback-start-row .animation-playback-time-control input {
+  padding-inline-end: 22px;
 }

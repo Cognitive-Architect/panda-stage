@@ -1,0 +1,348 @@
+/* Compact layer controls in the Properties inspector. */
+.inspector-layer-actions {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.inspector-layer-actions > button {
+  display: inline-flex;
+  max-width: 100%;
+  min-height: var(--inspector-field-height, 29px);
+  align-items: center;
+  justify-content: center;
+  gap: var(--ui-space-1);
+}
+
+.workbench-properties .layer-background-control-compact .layer-background-actions,
+.workbench-properties .layer-clipboard-actions.inspector-layer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+}
+
+.workbench-properties .layer-background-control-compact .layer-background-actions > button,
+.workbench-properties .layer-clipboard-actions.inspector-layer-actions > button {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--inspector-field-height, 29px);
+  max-width: 100%;
+  flex: 0 1 auto;
+  width: auto;
+}
+
+.layer-background-control [data-testid='current-background-name'] {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workbench-properties .right-inspector-drawer-embedded .layer-opacity-label-row.layer-opacity-compact-row {
+  grid-template-columns: var(--inspector-label-width) minmax(64px, 70px) minmax(0, 1fr);
+}
+
+.layer-parent-handoff-target {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.layer-parent-handoff-target > .layer-parent-field {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+
+.layer-parent-handoff-target select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.layer-parent-handoff-action {
+  justify-self: end;
+  min-height: var(--inspector-field-height, 29px);
+}
+
+.layer-depth-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--ui-space-1);
+  font-size: 12px;
+}
+
+.layer-depth-source {
+  color: var(--ui-color-text-secondary);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.layer-depth-fields {
+  display: flex;
+  flex: 1 1 184px;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--ui-space-1);
+  min-width: 0;
+}
+
+.layer-depth-fields > .ui-numeric-field {
+  flex: 0 1 76px;
+}
+
+.layer-depth-value-row > label {
+  align-self: start;
+  min-height: var(--inspector-field-height, 29px);
+  align-content: center;
+}
+
+.layer-depth-slider-control {
+  container: inspector-depth-slider / inline-size;
+  flex: 1 1 103px;
+  min-width: 0;
+  display: grid;
+  gap: 2px;
+}
+
+.layer-depth-slider-field {
+  --depth-thumb-width: 6px;
+  --depth-fill: color-mix(in srgb, var(--ui-color-action-primary) 46%, var(--ui-color-surface-work));
+  position: relative;
+  min-width: 0;
+  height: var(--inspector-field-height, 29px);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  box-sizing: border-box;
+  background: var(--ui-color-surface-work);
+}
+
+.layer-depth-slider-field:hover:has(input:enabled) {
+  --depth-fill: color-mix(in srgb, var(--ui-color-action-primary) 60%, var(--ui-color-surface-work));
+}
+
+.layer-depth-slider-field:has(input:disabled) {
+  --depth-fill: var(--ui-color-disabled-text);
+  opacity: 0.55;
+}
+
+/* The native range travels half a thumb in from each edge. Anchor the fill and tick
+   on the same geometry, but use the unrounded depth for the visible interval. */
+.layer-depth-slider-overlay {
+  position: absolute;
+  inset: 0 calc(var(--depth-thumb-width) / 2);
+  pointer-events: none;
+}
+
+.layer-depth-slider-fill {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: var(--depth-span-start);
+  inset-inline-end: calc(100% - var(--depth-span-end));
+  background: var(--depth-fill);
+}
+
+.layer-depth-zero-tick {
+  position: absolute;
+  inset-block: 4px;
+  inset-inline-start: var(--depth-zero);
+  width: 1px;
+  background: var(--ui-color-selected-border);
+}
+
+.layer-depth-slider-field input[type='range'] {
+  appearance: none;
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: ew-resize;
+}
+
+.layer-depth-slider-field input[type='range']:disabled {
+  cursor: default;
+}
+
+.layer-depth-slider-field input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--depth-thumb-width);
+  height: calc(var(--inspector-field-height, 29px) - 8px);
+  border-radius: 3px;
+  background: var(--ui-color-text-primary);
+}
+
+.layer-depth-scale {
+  position: relative;
+  display: flex;
+  justify-content: space-between;
+  gap: var(--ui-space-1);
+  margin-inline: 4px;
+  color: var(--ui-color-text-muted);
+  font-size: 10px;
+}
+
+.layer-depth-scale-zero {
+  position: absolute;
+  inset-inline-start: var(--depth-zero);
+  transform: translateX(-50%);
+}
+
+/* Keep zero at its real asymmetric position without colliding with the end
+   labels when the numeric field and slider share a narrow row. */
+@container inspector-depth-slider (max-width: 132px) {
+  .layer-depth-scale { padding-block-end: 1.6em; }
+  .layer-depth-scale-zero { inset-block-end: 0; }
+}
+
+.layer-effect-fields,
+.inspector-layer-tool-fields {
+  display: grid;
+  min-inline-size: 0;
+  gap: var(--ui-space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.inspector-layer-tool {
+  margin-block-start: 0;
+  padding-inline: var(--ui-space-1);
+  border-block-start: 1px solid var(--ui-color-separator);
+}
+
+.inspector-layer-tool > summary {
+  display: list-item;
+  min-height: var(--ui-touch-regular);
+  align-content: center;
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+}
+
+.inspector-layer-tool[open] {
+  padding-block-end: var(--ui-space-2);
+}
+
+.inspector-layer-tool-fields p {
+  margin-block: var(--ui-space-1);
+}
+
+.inspector-layer-tool > button,
+.inspector-layer-tool-fields > button {
+  justify-self: start;
+  min-height: var(--inspector-field-height, 29px);
+}
+
+.layer-coverage-fields > label {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--ui-space-1);
+  overflow-wrap: anywhere;
+}
+
+.layer-effect-property {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: var(--inspector-label-width, 58px) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ui-space-1);
+  color: var(--ui-color-text-secondary);
+  font-size: 12px;
+}
+
+.layer-effect-property :is(select, input) {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: var(--inspector-field-height, 29px);
+}
+
+.layer-effect-radius-pair,
+.layer-effect-color-row {
+  display: flex;
+  min-width: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.layer-effect-radius-pair > .layer-effect-property {
+  flex: 1 1 96px;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.layer-effect-color-row > .layer-effect-property {
+  flex: 1 1 112px;
+}
+
+.layer-effect-color-row > input[type='color'] {
+  box-sizing: border-box;
+  width: var(--inspector-field-height, 29px);
+  height: var(--inspector-field-height, 29px);
+  padding: 2px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-work);
+}
+
+.layer-effect-check {
+  display: inline-flex;
+  min-height: var(--inspector-field-height, 29px);
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.workbench-properties .right-inspector-drawer-embedded .right-inspector-graphic-body
+  .right-inspector-graphic-structure .fla-structure-section.right-inspector-section {
+  border-block-start: 1px solid var(--ui-color-separator);
+  border-radius: 0;
+}
+
+.workbench-properties .fla-structure-section > summary {
+  min-height: var(--ui-touch-regular);
+  padding: var(--ui-space-1);
+  font-size: 12px;
+}
+
+.workbench-properties .fla-structure-section :is(.fla-subtree-action-row, .fla-subtree-create-row, .native-content-authoring-actions) {
+  gap: var(--ui-space-1);
+}
+
+.workbench-properties .fla-structure-section :is(.fla-subtree-stage-button, .fla-subtree-create-button) {
+  min-height: var(--inspector-field-height, 29px);
+  padding-inline: 8px;
+  white-space: normal;
+}
+
+@container inspector (max-width: 210px) {
+  .workbench-properties .right-inspector-drawer-embedded .layer-opacity-label-row.layer-opacity-compact-row {
+    grid-template-columns: var(--inspector-label-width) minmax(64px, 74px) minmax(0, 1fr);
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .layer-opacity-compact-row > input[type='range'] {
+    grid-column: 1 / -1;
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .layer-depth-value-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .workbench-properties .right-inspector-drawer-embedded .layer-depth-value-row > button {
+    grid-column: 1;
+    justify-self: end;
+  }
+
+  .layer-depth-value-row > label {
+    min-height: 0;
+  }
+}

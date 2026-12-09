@@ -90,8 +90,10 @@ function resolvePositionCoordinate(
 export function resolvePositionDraftForCommit(
   draft: PositionDraftText,
   formalPosition?: Point | null,
+  /** An explicit numeric edit is not a round-trip of the legacy display text. */
+  exactAxis?: keyof Point,
 ): Point | null {
-  const x = resolvePositionCoordinate(draft.x, formalPosition?.x);
-  const y = resolvePositionCoordinate(draft.y, formalPosition?.y);
+  const x = resolvePositionCoordinate(draft.x, exactAxis === 'x' ? undefined : formalPosition?.x);
+  const y = resolvePositionCoordinate(draft.y, exactAxis === 'y' ? undefined : formalPosition?.y);
   return x === null || y === null ? null : { x, y };
 }

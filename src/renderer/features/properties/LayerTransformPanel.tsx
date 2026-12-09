@@ -1,3 +1,4 @@
+import './inspector-transform-animation.css';
 import {
   useEffect,
   useLayoutEffect,
@@ -7,6 +8,7 @@ import {
   useSyncExternalStore,
   type FormEvent,
   type RefObject,
+  type ReactNode,
 } from 'react';
 import {
   evaluateShotAtTime,
@@ -84,6 +86,7 @@ export interface LayerTransformPanelProps {
   /** Reuse one transform draft when Appearance renders opacity beside this panel. */
   controller?: LayerTransformController;
   directNumericEditing?: boolean;
+  keyControls?: ReactNode;
   /** Optional boundary that includes the portrait Appearance controls. */
   commitBoundaryRef?: RefObject<HTMLElement | null>;
   /** Landscape contextual inspector exposes the real neutral-transform action. */
@@ -93,6 +96,7 @@ export interface LayerTransformPanelProps {
 }
 
 export interface LayerTransformController {
+  preciseTransformDraft?: boolean;
   editingSuspended?: boolean;
   numericScope?: string;
   propertyAnimationStates?: Record<ImageTransformProperty, ImagePropertyAnimationState>;
@@ -140,6 +144,7 @@ export interface LayerTransformController {
 }
 
 export interface LayerTransformControllerOptions {
+  preciseTransformDraft?: boolean;
   editingSuspended?: boolean;
   backgroundLayerSelected?: boolean;
   compact?: boolean;
@@ -236,6 +241,7 @@ export function useLayerTransformController({
   compact = false,
   commitBoundaryRef,
   editingSuspended = false,
+  preciseTransformDraft = false,
 }: LayerTransformControllerOptions = {}): LayerTransformController {
   const setCanvasPreview = useContext(SetCanvasPropertyPreviewContext);
   const positionPreviewStart = useRef<{ previous: Point; session: NonNullable<ReturnType<typeof positionAuthoringSessionStore.getActiveSessionHandle>> } | null>(null);
@@ -359,6 +365,7 @@ export function useLayerTransformController({
     positionAuthoringSessionStore.getActiveSessionHandle();
   const positionX = positionMain?.x;
   const positionY = positionMain?.y;
+  const formatPositionDraft = (value: number): string => preciseTransformDraft ? String(value) : formatPositionDisplay(value);
   const staticBasePositionDraft = layer
     ? {
         x: compact ? formatPositionDisplay(layer.x) : String(layer.x),
@@ -376,8 +383,8 @@ export function useLayerTransformController({
             : String(evaluatedMotionLayer.y),
         }
       : staticBasePositionDraft;
-  const basePositionX = basePositionDraft?.x;
-  const basePositionY = basePositionDraft?.y;
+  const basePositionX = preciseTransformDraft && displayLayerX !== undefined ? String(displayLayerX) : basePositionDraft?.x;
+  const basePositionY = preciseTransformDraft && displayLayerY !== undefined ? String(displayLayerY) : basePositionDraft?.y;
   const formalPosition = positionAuthoringSnapshot?.mainPosition ?? (temporalInspection && !motionEditableLayer
     ? positionMain
     : displayLayerX !== undefined && displayLayerY !== undefined ? { x: displayLayerX, y: displayLayerY } : null);
@@ -394,8 +401,10 @@ export function useLayerTransformController({
   const numericCommittedValue = (key: keyof LayerTransformDraft): string => {
     if (!layer) return '';
     switch (key) {
-      case 'x': case 'y': return formalPosition ? formatPositionDisplay(formalPosition[key]) : '';
-      case 'scale': return formatScalePercent(displayLayerScale ?? layer.scaleX);
+      case 'x': case 'y': return formalPosition ? formatPositionDraft(formalPosition[key]) : '';
+      case 'scale': return preciseTransformDraft
+        ? String((displayLayerScale ?? layer.scaleX) * 100)
+        : formatScalePercent(displayLayerScale ?? layer.scaleX);
       case 'rotationDeg': return String(displayLayerRotation ?? layer.rotationDeg);
       case 'opacity': return String(layer.opacity);
     }
@@ -410,18 +419,10 @@ export function useLayerTransformController({
     setDraft(
       layer
         ? {
-            x:
-              positionAuthoringActive && positionX !== undefined
-                ? formatPositionDisplay(positionX)
-                : temporalInspection && positionX !== undefined
-                  ? formatPositionDisplay(positionX)
-                  : basePositionX ?? '',
-            y:
-              positionAuthoringActive && positionY !== undefined
-                ? formatPositionDisplay(positionY)
-                : temporalInspection && positionY !== undefined
-                  ? formatPositionDisplay(positionY)
-                  : basePositionY ?? '',
+            x: (positionAuthoringActive || temporalInspection) && positionX !== undefined
+              ? formatPositionDraft(positionX) : basePositionX ?? '',
+            y: (positionAuthoringActive || temporalInspection) && positionY !== undefined
+              ? formatPositionDraft(positionY) : basePositionY ?? '',
             scale: String(displayLayerScale ?? layer.scaleX),
             rotationDeg: String(displayLayerRotation ?? layer.rotationDeg),
             opacity: String(layer.opacity),
@@ -429,7 +430,7 @@ export function useLayerTransformController({
         : EMPTY_DRAFT,
     );
     setScalePercentDraft(
-      layer ? formatScalePercent(displayLayerScale ?? layer.scaleX) : '',
+      numericCommittedValue('scale'),
     );
     scalePercentEditedRef.current = false;
     if (temporalInspection || (motionEditableLayer && !animationBaseTransformEditable)) {
@@ -482,6 +483,7 @@ export function useLayerTransformController({
     }
   }, [
     compact,
+    preciseTransformDraft,
     editingSuspended,
     isBackgroundLayer,
     animationBaseTransformEditable,
@@ -648,9 +650,10 @@ export function useLayerTransformController({
   const draftForCommit = (
     draftValue: LayerTransformDraft,
     scaleValue = scalePercentDraft,
+    exactAxis?: keyof Point,
   ): LayerTransformDraft => {
     if (!compact) return draftValue;
-    const position = resolvePositionDraftForCommit(draftValue, formalPosition);
+    const position = preciseTransformDraft ? null : resolvePositionDraftForCommit(draftValue, formalPosition, exactAxis);
     return {
       ...draftValue,
       ...(position ? { x: String(position.x), y: String(position.y) } : {}),
@@ -658,10 +661,11 @@ export function useLayerTransformController({
     };
   };
 
-  const positionDraftPoint = (draftValue: LayerTransformDraft): Point | null => {
+  const positionDraftPoint = (draftValue: LayerTransformDraft, exactAxis?: keyof Point): Point | null => {
     return resolvePositionDraftForCommit(
       draftValue,
       positionAuthoringActive ? positionMain : null,
+      exactAxis,
     );
   };
 
@@ -707,9 +711,10 @@ export function useLayerTransformController({
   const commitPositionDraft = (
     _reason: 'blur' | 'submit',
     draftOverride = draft,
+    exactAxis?: keyof Point,
   ): CommitPositionDraftResult => {
     if (!positionAuthoringActive) return 'stale';
-    const point = positionDraftPoint(draftOverride);
+    const point = positionDraftPoint(draftOverride, exactAxis);
     if (!point) {
       setStatus('X 和 Y 坐标必须是有限数字。');
       return 'invalid';
@@ -806,7 +811,7 @@ export function useLayerTransformController({
     const next = numericDraft(key, value);
     if (positionAuthoringActive && (key === 'x' || key === 'y')) {
       const session = positionSessionRef.current;
-      const point = positionDraftPoint(next);
+      const point = positionDraftPoint(next, key);
       if (session && point && positionMain) {
         positionPreviewStart.current ??= { previous: positionMain, session };
         session.setDraft(point);
@@ -815,7 +820,9 @@ export function useLayerTransformController({
     }
     if (!(motionEditableLayer ? canCommitAnimationBaseTransformAtTime(timelineUi.currentTimeMs) : !temporalInspection)) return;
     try {
-      const project = applyTransform(parseLayerTransformDraft(next, layer.flipX), 'action', true);
+      const transactionDraft = draftForCommit(next, key === 'scale' ? String(value) : scalePercentDraft,
+        key === 'x' || key === 'y' ? key : undefined);
+      const project = applyTransform(parseLayerTransformDraft(transactionDraft, layer.flipX), 'action', true);
       if (project) setCanvasPreview?.({ project, instance: projectInstanceId, revision: snapshot.revision,
         shotId, layerId: layer.id, timeMs: timelineUi.currentTimeMs });
     } catch {
@@ -845,7 +852,7 @@ export function useLayerTransformController({
     const percent = key === 'scale' ? String(value) : scalePercentDraft;
     if (key === 'scale') scalePercentEditedRef.current = true;
     draftVersionRef.current += 1;
-    const result = commitPendingDraft('action', draft, percent);
+    const result = commitPendingDraft('action', draft, percent, key === 'x' || key === 'y' ? key : undefined);
     if (canRunTransformAction(result)) {
       draftRef.current = draft;
       setDraft(draft);
@@ -857,6 +864,7 @@ export function useLayerTransformController({
     reason: 'action' | 'blur' | 'submit' | 'opacity',
     draftOverride = draft,
     scaleValue = scalePercentDraft,
+    exactAxis?: keyof Point,
   ): CommitTransformDraftResult => {
     if (!layer) return 'invalid';
     if (compact && !layer.locked && !currentNumericTarget()) return 'temporal-preview';
@@ -870,6 +878,7 @@ export function useLayerTransformController({
         const result = commitPositionDraft(
           reason === 'blur' ? 'blur' : 'submit',
           draftOverride,
+          exactAxis,
         );
         return result === 'committed'
           ? 'committed'
@@ -898,7 +907,7 @@ export function useLayerTransformController({
       setStatus('图层已锁定；属性草稿未提交。');
       return 'locked';
     }
-    const nextDraft = draftForCommit(draftOverride, scaleValue);
+    const nextDraft = draftForCommit(draftOverride, scaleValue, exactAxis);
     const commitIdentity = {
       layerId: layer.id,
       draftVersion: draftVersionRef.current,
@@ -1089,6 +1098,7 @@ export function useLayerTransformController({
 
   return {
     layer,
+    preciseTransformDraft,
     isBackgroundLayer,
     selectedLayerId,
     draft,
@@ -1134,6 +1144,7 @@ export function useLayerTransformController({
 
 interface LayerTransformPanelViewProps {
   directNumericEditing?: boolean;
+  keyControls?: ReactNode;
   compact?: boolean;
   showResetTransform?: boolean;
   showLockControl?: boolean;
@@ -1145,6 +1156,7 @@ function LayerTransformPanelView({
   showResetTransform = compact,
   showLockControl = !compact,
   directNumericEditing = false,
+  keyControls,
   controller,
 }: LayerTransformPanelViewProps): React.JSX.Element {
   const {
@@ -1230,7 +1242,13 @@ function LayerTransformPanelView({
         layer?.parentLayerId, layer?.parentAttachment, layer?.parentSpaceOffset, layer?.parentKeys]
       : null;
     const showPropertyMenu = directNumericEditing && editable;
-    return <NumericField label={label} scrubLabel={scrubLabel} value={value} step={step}
+    const preciseValue = controller.numericScrubStartValue?.(key);
+    const directPreciseValue = directNumericEditing && key !== 'opacity' ? preciseValue : undefined;
+    const editValue = directPreciseValue === undefined ? value : String(directPreciseValue);
+    const idleValue = key !== 'opacity' && (directPreciseValue !== undefined || controller.preciseTransformDraft)
+      && editValue.trim() && Number.isFinite(Number(editValue)) ? String(Number(Number(editValue).toFixed(2))) : undefined;
+    return <NumericField label={label} scrubLabel={scrubLabel} value={editValue} step={step}
+      idleDisplayValue={idleValue}
       min={min} max={max} disabled={disabled || isBackgroundLayer || controller.editingSuspended} scope={controller.numericScope ?? ''} testId={testId}
       wrapScrubControl={showPropertyMenu ? control => (
         <InspectorPropertyMenu scope={controller.numericScope ?? ''} clipboardKey={JSON.stringify([key, positionSpace])}
@@ -1241,8 +1259,8 @@ function LayerTransformPanelView({
           {control}
         </InspectorPropertyMenu>
       ) : undefined}
-      committedValue={controller.numericCommittedValue?.(key)}
-      scrubStartValue={controller.numericScrubStartValue?.(key)}
+      committedValue={directPreciseValue !== undefined ? editValue : controller.numericCommittedValue?.(key)}
+      scrubStartValue={preciseValue}
       onTextChange={directNumericEditing ? undefined : text => key === 'scale' ? updateScalePercentDraft(text) : updateDraft(key, text)}
       onPreview={value => controller.previewNumeric?.(key, value)}
       onCommit={value => controller.commitNumeric?.(key, value)} onCancel={controller.cancelNumeric} />;
@@ -1357,14 +1375,13 @@ function LayerTransformPanelView({
   const autoKeyControl =
     layer && supportedLayerMotion ? (
       <div
-        className="layer-transform-control-row layer-motion-autokey-row"
+        className="layer-motion-autokey-row"
         data-testid="layer-motion-controls"
       >
-        <span className="layer-transform-control-label">关键帧</span>
         <Button
           aria-pressed={layerMotionAutoKey}
           data-testid="layer-motion-auto-key"
-          disabled={layer.locked}
+          disabled={layer.locked || controller.editingSuspended}
           onClick={() => timelineUiStore.setLayerMotionAutoKey(!layerMotionAutoKey)}
           title={
             layerMotionAutoKey
@@ -1398,7 +1415,6 @@ function LayerTransformPanelView({
           {!compact ? <strong>{layer.name}</strong> : null}
           {compact ? (
             <>
-              {autoKeyControl}
               <div
                 className="layer-transform-control-row layer-transform-position-row"
                 data-testid="layer-transform-position"
@@ -1441,23 +1457,27 @@ function LayerTransformPanelView({
                   </Button>
                 ) : null}
               </div>
-              <div
-                className="layer-transform-control-row layer-transform-stepper-row"
-                data-testid="layer-transform-scale"
-              >
-                <span className="layer-transform-control-label">缩放</span>
-                {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
-                  undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
-                {propertyStatus('缩放', 'scale', baseTransformControlsDisabled)}
+              <div className="inspector-transform-scale-rotation">
+                <div
+                  className="layer-transform-control-row layer-transform-stepper-row"
+                  data-testid="layer-transform-scale"
+                >
+                  <span className="layer-transform-control-label">缩放</span>
+                  {numericField('scale', '缩放百分比', '%', scalePercentDraft, 1, baseTransformControlsDisabled,
+                    undefined, LAYER_MIN_SCALE * 100, LAYER_MAX_SCALE * 100)}
+                  {propertyStatus('缩放', 'scale', baseTransformControlsDisabled)}
+                </div>
+                <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
+                  <span className="layer-transform-control-label">旋转</span>
+                  {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
+                  {propertyStatus('旋转', 'rotation', baseTransformControlsDisabled)}
+                </div>
               </div>
-              <div className="layer-transform-control-row layer-transform-stepper-row" data-testid="layer-transform-rotation">
-                <span className="layer-transform-control-label">旋转</span>
-                {numericField('rotationDeg', '旋转角度', '°', draft.rotationDeg, 1, baseTransformControlsDisabled)}
-                {propertyStatus('旋转', 'rotation', baseTransformControlsDisabled)}
-              </div>
-              <div className="layer-transform-action-row">
+              <div className="layer-transform-action-row inspector-transform-tools">
                 {flipButton}
                 {resetButton}
+                {autoKeyControl}
+                {keyControls}
                 {(!directNumericEditing || positionAuthoringActive) && applyButton}
               </div>
             </>
@@ -1584,6 +1604,7 @@ function LayerTransformPanelWithController(
       compact={props.compact}
       controller={controller}
       directNumericEditing={props.directNumericEditing}
+      keyControls={props.keyControls}
       showLockControl={props.showLockControl}
       showResetTransform={props.showResetTransform}
     />
@@ -1602,6 +1623,7 @@ function LayerTransformPanelSelection(
         compact={props.compact}
         controller={props.controller}
         directNumericEditing={props.directNumericEditing}
+        keyControls={props.keyControls}
         showLockControl={props.showLockControl}
         showResetTransform={props.showResetTransform}
       />

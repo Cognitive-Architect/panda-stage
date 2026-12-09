@@ -11,6 +11,7 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { Button, Stepper } from '../../ui';
 import { useTimelineUi } from '../timeline/timelineUiStore';
+import './inspector-layer-details.css';
 
 function poseStatusLabel(
   pinWarp: NonNullable<Layer['pinWarp']>,
@@ -74,7 +75,7 @@ export function PinWarpControl({
   if (!pinWarp) {
     return (
       <details
-        className="animation-key-selection"
+        className="animation-key-selection inspector-layer-tool"
         data-testid="layer-pin-warp"
       >
         <summary>控制点变形</summary>
@@ -116,7 +117,7 @@ export function PinWarpControl({
   };
 
   return (
-    <details className="animation-key-selection" data-testid="layer-pin-warp">
+    <details className="animation-key-selection inspector-layer-tool" data-testid="layer-pin-warp">
       <summary>控制点变形</summary>
       <Button
         aria-pressed={editing}
@@ -127,11 +128,11 @@ export function PinWarpControl({
       >
         {editing ? '退出控制点编辑' : '编辑控制点'}
       </Button>
-      <fieldset className="animation-curve-fields" disabled={layer.locked}>
+      <fieldset className="inspector-layer-tool-fields" disabled={layer.locked}>
         <legend>变形网格</legend>
         <div
           data-testid="layer-pin-warp-mesh"
-          style={{ display: 'flex', alignItems: 'center', gap: '6px' }}
+          className="inspector-layer-actions"
         >
           <span>列</span>
           <Stepper
@@ -156,7 +157,7 @@ export function PinWarpControl({
           第 {authoringTimeMs} ms · {poseStatusLabel(pinWarp, authoringTimeMs)} ·{' '}
           {pinWarp.poses.length} 个姿态
         </p>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+        <div className="inspector-layer-actions">
           <Button
             onClick={() =>
               run(() => layerStore.addPinWarpPose(layer.id, authoringTimeMs))
@@ -187,7 +188,7 @@ export function PinWarpControl({
             重置当前姿态
           </Button>
         </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+        <div className="inspector-layer-actions">
           <Button
             onClick={() => run(() => layerStore.reseedPinWarp(layer.id))}
             type="button"

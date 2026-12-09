@@ -109,11 +109,11 @@ describe('issue #1590 docked character, part, bone, and background context isola
         ),
       );
       const drawer = () => host.querySelector<HTMLDivElement>('[data-testid="right-inspector-drawer"]')!;
-      // Background defaults: appearance open, transform closed
+      // A protected background starts with both low-frequency choices folded.
       expect(drawer().getAttribute('data-compact-inspector')).toBe('background');
       const bgTransform = host.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-transform-section"]')!;
       const bgAppearance = host.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-appearance-section"]')!;
-      expect(bgAppearance.open).toBe(true);
+      expect(bgAppearance.open).toBe(false);
       expect(bgTransform.open).toBe(false);
 
       // Expand background transform and scroll to 42
@@ -124,9 +124,11 @@ describe('issue #1590 docked character, part, bone, and background context isola
         drawer().dispatchEvent(new Event('scroll'));
       });
 
-      // Switch to ordinary image: image has its own independent defaults (transform open, scroll 0)
+      // Switch to ordinary image: transform open, no animation group, scroll 0.
       await act(async () => selectionStore.select(IDS.layerAsset));
       expect(drawer().getAttribute('data-compact-inspector')).toBe('image');
+      expect(host.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-transform-section"]')!.open).toBe(true);
+      expect(host.querySelector('[data-testid="right-inspector-playback-section"]')).toBeNull();
       expect(drawer().scrollTop).toBe(0);
       await act(async () => {
         drawer().scrollTop = 18;

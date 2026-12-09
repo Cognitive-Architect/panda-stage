@@ -23,6 +23,8 @@ interface NumericFieldProps {
   onInvalid?: () => void;
   onTextChange?: (text: string) => void;
   committedValue?: string;
+  /** Presentation only: keep the precise value for focus, scrub and commit. */
+  idleDisplayValue?: string;
   onPreview?: (value: number) => void;
   onCommit: (value: number) => void;
   onCancel?: () => void;
@@ -42,13 +44,14 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
 }
 
 export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, wrapScrubControl = control => control, placeholder, onEmptyCommit,
-  onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  onInvalid, onTextChange, committedValue = value, idleDisplayValue, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const inInspector = useContext(InspectorNumericFields);
   const errorId = useId();
   const [error, setError] = useState('');
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const [text, setText] = useState<string | null>(null);
+  const [focused, setFocused] = useState(false);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
   const lastTextCommit = useRef<string | null>(null);
@@ -56,7 +59,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   callbacks.current = { onCancel, onCommit };
 
   const normalize = (next: number): number => Math.min(max ?? Infinity,
-    Math.max(min ?? -Infinity, Number(next.toFixed(8))));
+    Math.max(min ?? -Infinity, idleDisplayValue === undefined ? Number(next.toFixed(8)) : next));
   const finishScrub = (commit: boolean) => {
     const active = scrub.current;
     if (!active) return;
@@ -138,7 +141,8 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     if (composing.current || !isAvailable(input)) return;
     const raw = input.value;
     const baseline = committedValue;
-    if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
+    if (raw === baseline || (!focused && text === null && raw === idleDisplayValue) ||
+        (!onTextChange && raw === lastTextCommit.current)) return;
     if (!onTextChange) lastTextCommit.current = raw;
     const resetText = () => {
       setText(null);
@@ -166,7 +170,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
         if (event.pointerId !== scrub.current?.pointer) return;
-        finishScrub(event.currentTarget.getClientRects().length > 0 && !event.currentTarget.closest('[inert], [hidden]'));
+        finishScrub(event.currentTarget.getClientRects().length > 0 && isAvailable(event.currentTarget));
       }}
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
@@ -178,8 +182,13 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={() => { composing.current = false; }}
-      value={scrubValue !== null ? String(scrubValue) : text ?? value}
-      onFocus={event => { lastTextCommit.current = null; event.currentTarget.select(); }}
+      value={scrubValue !== null ? String(scrubValue) : text ?? (focused ? value : idleDisplayValue ?? value)}
+      onFocus={event => {
+        lastTextCommit.current = null;
+        if (idleDisplayValue !== undefined && text === null && scrubValue === null) event.currentTarget.value = value;
+        setFocused(true);
+        event.currentTarget.select();
+      }}
       onChange={event => {
         lastTextCommit.current = null;
         setError('');
@@ -187,6 +196,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
         else setText(event.target.value);
       }}
       onBlur={event => {
+        setFocused(false);
         const section = event.currentTarget.closest('details');
         if (section && event.relatedTarget instanceof Element &&
           event.relatedTarget.closest('summary')?.parentElement === section) {

@@ -206,7 +206,9 @@ describe('Issue #1144 Layer Motion Product Wiring', () => {
       target.value = parentId;
       target.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    await act(async () => Array.from(container.querySelectorAll('button')).find((button) => button.textContent === '在此帧绑定')!.click());
+    const bind = container.querySelector<HTMLButtonElement>('[data-testid="layer-parent-handoff-apply"]')!;
+    expect(bind.textContent).toBe('绑定');
+    await act(async () => bind.click());
     const original = graphic().parentKeys![0]!;
     expect(original.timeMs).toBe(250);
     const locate = Array.from(container.querySelectorAll('button')).find((button) => button.textContent?.startsWith('0.25s ·'))!;

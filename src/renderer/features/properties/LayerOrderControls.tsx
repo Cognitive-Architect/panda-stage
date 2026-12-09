@@ -7,6 +7,8 @@ import {
   ArrowDown,
   ArrowUp,
   BringToFront,
+  ClipboardPaste,
+  Copy,
   Lock,
   SendToBack,
   ShieldCheck,
@@ -18,7 +20,7 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { DecorativeIcon } from '../../ui';
+import { Button, DecorativeIcon } from '../../ui';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
@@ -27,6 +29,7 @@ import {
   sameLayerDeleteImpact,
   type LayerDeleteImpact,
 } from './layerDeleteSafety';
+import './inspector-layer-details.css';
 
 export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
   return typeof Element !== 'undefined' && target instanceof Element &&
@@ -162,14 +165,14 @@ export function LayerOrderControls({
   } | null>(null);
   const [, refreshClipboard] = useState(0);
   const clipboardActions = shot && (layer || layerStore.hasLayerClipboard()) ? (
-    <div className="layer-order-actions">
-      <button type="button" data-ui-button data-ui-variant="secondary" disabled={!layer || isBackgroundLayer || layer.locked}
+    <div className="layer-order-actions layer-clipboard-actions inspector-layer-actions">
+      <Button type="button" variant="secondary" disabled={!layer || isBackgroundLayer || layer.locked}
         onClick={() => {
           if (!layer) return;
           layerStore.copyLayer(layer.id, timelineUiStore.getSnapshot().currentTimeMs);
           refreshClipboard((value) => value + 1);
-        }}>复制图层</button>
-      <button type="button" data-ui-button data-ui-variant="secondary" disabled={!layerStore.hasLayerClipboard()}
+        }}><DecorativeIcon icon={Copy} size={14} />复制图层</Button>
+      <Button type="button" variant="secondary" disabled={!layerStore.hasLayerClipboard()}
         onClick={() => {
           try {
             layerStore.pasteLayer();
@@ -177,7 +180,7 @@ export function LayerOrderControls({
           } catch (error) {
             setStatus(error instanceof Error ? error.message : '无法粘贴图层。');
           }
-        }}>粘贴图层</button>
+        }}><DecorativeIcon icon={ClipboardPaste} size={14} />粘贴图层</Button>
     </div>
   ) : null;
   const orderedContent =

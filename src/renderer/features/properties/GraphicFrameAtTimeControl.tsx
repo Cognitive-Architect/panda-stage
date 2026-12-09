@@ -6,7 +6,8 @@ import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/anim
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { Button } from '../../ui/Button';
+import { Pin, PinOff } from 'lucide-react';
+import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { GraphicFrameChoices } from '../characters/GraphicFacePicker';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { formatTimecode } from '../timeline/timeGeometry';
@@ -44,13 +45,18 @@ export function GraphicFrameTargetProvider({ children }: { children: ReactNode }
   </GraphicTargetContext.Provider>;
 }
 
-export function GraphicFrameAtTimeControl({ project, shot, selection, suspended = false }: {
+export function useGraphicFrameTarget() {
+  return useContext(GraphicTargetContext);
+}
+
+export function GraphicFrameAtTimeControl({ project, shot, selection, suspended = false, onUnpin }: {
   project: Project;
   shot: Shot;
   selection: Layer | null;
   suspended?: boolean;
+  onUnpin?: () => void;
 }): React.JSX.Element | null {
-  const { fixed, setFixed, getFixedVersion } = useContext(GraphicTargetContext);
+  const { fixed, setFixed, getFixedVersion } = useGraphicFrameTarget();
   const layer = fixed ? shot.layers.find((entry) => entry.id === fixed.layerId) : selection;
   const source = layer?.source;
   const definition = source?.kind === 'animation'
@@ -61,7 +67,14 @@ export function GraphicFrameAtTimeControl({ project, shot, selection, suspended 
   return <GraphicFrameEditor key={JSON.stringify([layer.id, definition.id])}
     project={project} definition={definition} shot={shot} layer={layer} fixed={Boolean(fixed)} suspended={suspended}
     getFixedVersion={getFixedVersion}
-    onToggleFixed={() => setFixed(fixed ? undefined : { layerId: layer.id, animationId: definition.id })} />;
+    onToggleFixed={() => {
+      if (fixed) {
+        onUnpin?.();
+        setFixed();
+      } else {
+        setFixed({ layerId: layer.id, animationId: definition.id });
+      }
+    }} />;
 }
 
 function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended, getFixedVersion, onToggleFixed }: {
@@ -93,7 +106,7 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
     const snapshot = editorProjectStore.getSnapshot();
     const liveTimeMs = timelineUiStore.getSnapshot().currentTimeMs;
     if (disabled || !snapshot || !frameEditorRef.current?.isConnected ||
-        frameEditorRef.current.closest('[inert], [hidden]') || fixedVersion !== getFixedVersion() ||
+        frameEditorRef.current.closest('[inert], [hidden], details:not([open])') || fixedVersion !== getFixedVersion() ||
         instance !== editorProjectStore.getProjectInstanceId() ||
         shotStore.getCurrentShotId() !== shot.id || (!fixed && selectionStore.getSelectedLayerId() !== layerId) ||
         (expectedTimeMs !== undefined && liveTimeMs !== expectedTimeMs)) return false;
@@ -114,10 +127,13 @@ function GraphicFrameEditor({ project, definition, shot, layer, fixed, suspended
   return <section ref={frameEditorRef} className="graphic-face-picker" data-testid="graphic-frame-at-time"
     inert={suspended || undefined} data-graphic-target={fixed ? 'fixed' : 'selection'} aria-label="元件实例显示帧">
     <div className="graphic-face-pagination">
-      <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>选择显示帧</Button>
-      {open || fixed ? <Button variant="secondary" aria-pressed={fixed} disabled={disabled} onClick={onToggleFixed}>
-        {fixed ? `取消固定 · ${layer.name}` : '固定目标'}
-      </Button> : null}
+      <Button variant="secondary" data-testid="graphic-frame-picker-toggle" aria-expanded={open}
+        disabled={disabled} onClick={() => setOpen(!open)}>帧选择器</Button>
+      {fixed ? <span className="inspector-graphic-fixed-name" title={layer.name}>{layer.name}</span> : null}
+      {open || fixed ? <IconButton variant="secondary" data-testid="graphic-frame-target-pin"
+        aria-label={fixed ? `取消固定 · ${layer.name}` : '固定目标'}
+        title={fixed ? '取消固定' : '固定目标'} aria-pressed={fixed} disabled={disabled} onClick={onToggleFixed}
+        icon={<DecorativeIcon icon={fixed ? PinOff : Pin} size={15} />} /> : null}
     </div>
     {open ? <>
       <GraphicFrameChoices definition={definition} selectedIndex={key ? key.sourceFrameIndex - definition.source.startFrameIndex : -1}

@@ -48,7 +48,7 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
   document.body.append(element);
   const root = createRoot(element);
   const control = () => element.querySelector('[data-testid="graphic-frame-at-time"]')!;
-  const findButton = (label: string) => [...control().querySelectorAll('button')].find((entry) => entry.textContent === label);
+  const findButton = (label: string) => [...control().querySelectorAll('button')].find((entry) => (entry.getAttribute('aria-label') ?? entry.textContent) === label);
   const button = (label: string) => findButton(label)!;
   const frame = (index: number) => control().querySelector<HTMLButtonElement>(`[data-testid="graphic-instance-frame-${index}"]`)!;
   const events = () => editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents;
@@ -66,9 +66,13 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     const instanceInspector = element.querySelector('[data-graphic-instance]')!;
     const playback = instanceInspector.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-playback-section"]')!;
     expect(playback.open).toBe(true);
+    expect(playback.querySelector('summary')?.textContent).toBe('动画');
+    expect(playback.contains(control())).toBe(true);
+    expect(element.querySelectorAll('[data-testid="graphic-frame-at-time"]')).toHaveLength(1);
+    expect(findButton('固定目标')).toBeUndefined();
     expect(playback.querySelector('[data-testid="animation-playback-controls"]')).not.toBeNull();
     expect(instanceInspector.querySelector('[data-testid="right-inspector-transform-section"] [data-testid="animation-playback-controls"]')).toBeNull();
-    await act(async () => button('选择显示帧').click());
+    await act(async () => button('帧选择器').click());
     expect(frame(0).dataset.thumbnailStatus).toBe('failed');
     expect(frame(2).disabled).toBe(true);
     await act(async () => frame(2).click());
@@ -80,7 +84,25 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     expect(editorProjectStore.getSnapshot()).toBe(before);
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     await act(async () => button('固定目标').click());
-    expect(control().querySelector('button[aria-pressed="true"]')?.textContent).toContain(first.layer.name);
+    expect(control().querySelector('button[aria-pressed="true"]')?.getAttribute('aria-label')).toContain(first.layer.name);
+    expect(control().querySelector('.inspector-graphic-fixed-name')?.textContent).toBe(first.layer.name);
+    const pinnedPicker = control();
+    await act(async () => {
+      playback.open = false;
+      playback.dispatchEvent(new Event('toggle'));
+    });
+    await act(async () => selectionStore.select(IDS.layerAsset));
+    expect(playback.open).toBe(false);
+    expect(playback.querySelector('[data-testid="animation-playback-controls"]')).toBeNull();
+    expect(control()).toBe(pinnedPicker);
+    expect(element.querySelector('.inspector-graphic-pin-rail')?.textContent).toBe(first.layer.name);
+    await act(async () => frame(2).click());
+    expect(events()).toHaveLength(0);
+    await act(async () => {
+      playback.open = true;
+      playback.dispatchEvent(new Event('toggle'));
+    });
+    expect(control()).toBe(pinnedPicker);
     await act(async () => render(false));
     await act(async () => selectionStore.select(second.layer.id));
     await act(async () => render(true));
@@ -113,7 +135,8 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
       formerTargetChoice.click();
     });
     expect(editorProjectStore.getSnapshot()).toBe(beforeUnpin);
-    await act(async () => button('选择显示帧').click());
+    expect(document.activeElement).toBe(button('帧选择器'));
+    await act(async () => button('帧选择器').click());
     expect(findButton('清除这次切换')).toBeUndefined();
     await decode();
     await act(async () => frame(1).click());
@@ -128,7 +151,7 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     expect(events()).toHaveLength(4);
     expect(findButton(`取消固定 · ${second.layer.name}`)).toBeUndefined();
 
-    await act(async () => button('选择显示帧').click());
+    await act(async () => button('帧选择器').click());
     await act(async () => button('固定目标').click());
     await act(async () => render(false));
     await act(async () => { shotStore.select(secondShotId); });
@@ -136,7 +159,7 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
     await act(async () => render(true));
     expect(findButton(`取消固定 · ${first.layer.name}`)).toBeUndefined();
 
-    await act(async () => button('选择显示帧').click());
+    await act(async () => button('帧选择器').click());
     await act(async () => button('固定目标').click());
     await act(async () => { editorProjectStore.open('D:/graphic-frame-ui', project); });
     await act(async () => selectionStore.select(first.layer.id));
@@ -145,7 +168,7 @@ it('commits ready thumbnails at the live playhead and keeps a fixed target acros
 
     const pinFirst = async () => {
       await act(async () => selectionStore.select(first.layer.id));
-      await act(async () => button('选择显示帧').click());
+      await act(async () => button('帧选择器').click());
       await act(async () => button('固定目标').click());
       await decode();
       await act(async () => selectionStore.select(second.layer.id));
