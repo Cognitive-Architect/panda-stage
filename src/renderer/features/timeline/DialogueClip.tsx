@@ -272,6 +272,9 @@ export function DialogueClip({
       onPointerCancel={cancelDrag}
       onLostPointerCapture={gesture.lostCapture}
       onPointerDown={(event) => beginDrag(event, 'move')}
+      onPointerLeave={(event) => {
+        if (gesture.draftFor(event)?.kind === 'untimed') gesture.finish(event);
+      }}
       onPointerMove={updatePreview}
       onPointerUp={finishDrag}
       role="button"
