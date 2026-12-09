@@ -1,0 +1,133 @@
+import { describe, expect, it, vi } from 'vitest';
+
+const preloadMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  send: vi.fn(),
+  on: vi.fn(),
+  removeListener: vi.fn(),
+  exposed: {} as Record<string, unknown>,
+  pathForFile: vi.fn((file: { name: string }) => `C:\\drop\\${file.name}`),
+}));
+
+vi.mock('electron', () => ({
+  contextBridge: {
+    exposeInMainWorld: (key: string, api: unknown) => {
+      preloadMocks.exposed[key] = api;
+    },
+  },
+  ipcRenderer: {
+    invoke: preloadMocks.invoke,
+    send: preloadMocks.send,
+    on: preloadMocks.on,
+    removeListener: preloadMocks.removeListener,
+  },
+  webUtils: {
+    getPathForFile: preloadMocks.pathForFile,
+  },
+}));
+
+import { AssetImportDroppedRequestSchema } from '../../src/shared/asset-import-api';
+import { ExportPreparationRequestSchema } from '../../src/shared/export-preparation-types';
+import { ProjectSchema, migrateProject, type Project } from '../../src/domain';
+import exampleProject from '../../demo-project/project-v1.example.json';
+
+const project = migrateProject(exampleProject as never) as Project;
+const validProject = ProjectSchema.parse(project);
+
+await import('../../src/preload/index');
+
+const pandaStage = preloadMocks.exposed.pandaStage as {
+  assets: {
+    importDropped: (
+      request: unknown,
+      files: readonly { name: string; type: string }[],
+    ) => Promise<unknown>;
+  };
+  exportPreparation: {
+    prepare: (request: unknown) => Promise<unknown>;
+  };
+};
+
+const projectRequest = {
+  projectRoot: 'C:\\demo.pandastage',
+  project: validProject,
+  baseRevision: 3,
+};
+
+const preparationRequest = {
+  selectionId: '00000000-0000-4000-8000-000000000001',
+  attemptId: '00000000-0000-4000-8000-000000000002',
+  projectRoot: 'C:\\demo.pandastage',
+  projectId: validProject.id,
+  openInstanceId: 7,
+  revision: 3,
+  dirty: false,
+  cameraMode: 'static',
+  project: validProject,
+};
+
+describe('preload adapters validate a request once per trust boundary', () => {
+  it('validates the dropped-asset request exactly once and still builds paths in the preload', async () => {
+    const droppedParse = vi.spyOn(AssetImportDroppedRequestSchema, 'parse');
+    preloadMocks.invoke.mockResolvedValueOnce({ ok: true, status: 'cancelled' });
+
+    await pandaStage.assets.importDropped(projectRequest, [
+      { name: 'pose.png', type: 'image/png' },
+    ]);
+
+    // The contract binding is the only place the dropped request (which embeds
+    // the whole Project) is validated on this side of the boundary.
+    expect(droppedParse).toHaveBeenCalledTimes(1);
+    expect(preloadMocks.pathForFile).toHaveBeenCalledWith({ name: 'pose.png', type: 'image/png' });
+    expect(preloadMocks.invoke).toHaveBeenCalledWith(
+      'asset-import:dropped',
+      expect.objectContaining({
+        candidates: [{ sourcePath: 'C:\\drop\\pose.png', declaredMimeType: 'image/png' }],
+      }),
+    );
+    droppedParse.mockRestore();
+  });
+
+  it('rejects an off-schema dropped candidate without invoking', async () => {
+    preloadMocks.invoke.mockClear();
+    preloadMocks.pathForFile.mockReturnValueOnce('');
+
+    await expect(
+      pandaStage.assets.importDropped(projectRequest, [{ name: 'pose.png', type: 'image/png' }]),
+    ).rejects.toThrow();
+    expect(preloadMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it('validates the preparation envelope once and sends the re-validated Project', async () => {
+    const envelopeParse = vi.spyOn(ExportPreparationRequestSchema, 'parse');
+    const projectParse = vi.spyOn(ProjectSchema, 'parse');
+    preloadMocks.invoke.mockResolvedValueOnce({
+      status: 'CANCELLED',
+      attemptId: preparationRequest.attemptId,
+    });
+
+    await pandaStage.exportPreparation.prepare(preparationRequest);
+
+    expect(envelopeParse).toHaveBeenCalledTimes(1);
+    // The envelope keeps `project` opaque, so the nested Project check still
+    // happens - once - and its parsed value is what reaches Main.
+    expect(projectParse).toHaveBeenCalledTimes(1);
+    const [, wireRequest] = preloadMocks.invoke.mock.calls.at(-1) as [string, { project: unknown }];
+    expect(ProjectSchema.safeParse(wireRequest.project).success).toBe(true);
+    envelopeParse.mockRestore();
+    projectParse.mockRestore();
+  });
+
+  it('still validates the envelope before the nested Project', async () => {
+    preloadMocks.invoke.mockClear();
+    const projectParse = vi.spyOn(ProjectSchema, 'parse');
+
+    await expect(
+      pandaStage.exportPreparation.prepare({ ...preparationRequest, selectionId: 'not-a-uuid' }),
+    ).rejects.toThrow();
+
+    expect(projectParse).not.toHaveBeenCalled();
+    expect(preloadMocks.invoke).not.toHaveBeenCalled();
+    projectParse.mockRestore();
+  });
+});

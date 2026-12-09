@@ -20,10 +20,19 @@ export type Unsubscribe = () => void;
  */
 export function invokeContract<Request extends z.ZodType, Response extends z.ZodType>(
   contract: { readonly channel: IpcChannel; readonly request: Request; readonly response: Response },
+  /**
+   * Finishes a request that has already been validated, for the adapters that
+   * must add a nested check whose result has to travel on the wire (the export
+   * preparation Project is opaque in its envelope schema). It runs after
+   * validation and never replaces it, so a contract binding stays the only
+   * place a request is parsed.
+   */
+  finalize?: (request: z.infer<Request>) => z.infer<Request>,
 ): (request: z.infer<Request>) => Promise<z.output<Response>> {
   return async (request: z.infer<Request>): Promise<z.output<Response>> => {
     const parsedRequest = contract.request.parse(request);
-    const response: unknown = await ipcRenderer.invoke(contract.channel, parsedRequest);
+    const payload = finalize ? finalize(parsedRequest) : parsedRequest;
+    const response: unknown = await ipcRenderer.invoke(contract.channel, payload);
     return contract.response.parse(response);
   };
 }

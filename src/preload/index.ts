@@ -17,7 +17,6 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { ProjectSchema } from '../domain';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
 import {
-  AssetImportDroppedRequestSchema,
   AssetImportProjectRequestSchema,
   declaredMimeTypeForAssetPath,
   type AssetImportProjectRequest,
@@ -30,7 +29,6 @@ import {
   type DesktopAutomationRendererResponse,
 } from '../shared/desktop-automation-api';
 import { ExportJobUpdateSchema, type ExportJobUpdate } from '../shared/export-types';
-import { ExportPreparationRequestSchema } from '../shared/export-preparation-types';
 import { FlaInspectionStartedSchema, type FlaInspectionStarted } from '../shared/fla-import-api';
 import {
   FlaFrameSequenceProgressSchema,
@@ -55,7 +53,15 @@ import type { PandaStageBridge, Unsubscribe } from '../shared/ipc/panda-stage-br
 import { invokeContract, sendValidated, subscribeStrict, subscribeValidated } from './invoke';
 
 const importDropped = invokeContract(assetsInvoke.importDropped);
-const prepareExport = invokeContract(exportPreparationInvoke.prepare);
+/**
+ * The preparation envelope keeps `project` opaque, so the nested `ProjectSchema`
+ * check runs once, right after the envelope has been validated, and its parsed
+ * value is what travels on the wire.
+ */
+const prepareExport = invokeContract(exportPreparationInvoke.prepare, (request) => ({
+  ...request,
+  project: ProjectSchema.parse(request.project),
+}));
 const cancelMouthPoseAnalysis = invokeContract(assetsInvoke.cancelMouthPoseAnalysis);
 
 const pandaStageApi = {
@@ -106,18 +112,19 @@ const pandaStageApi = {
       >,
     ) => {
       const projectRequest = AssetImportProjectRequestSchema.parse(rawRequest);
-      return importDropped(
-        AssetImportDroppedRequestSchema.parse({
-          ...projectRequest,
-          candidates: files.map((file) => ({
-            sourcePath: webUtils.getPathForFile(file),
-            declaredMimeType:
-              file.type.trim() ||
-              declaredMimeTypeForAssetPath(file.name) ||
-              'application/octet-stream',
-          })),
-        }),
-      );
+      // The binding validates the constructed dropped request once; parsing it
+      // here as well would validate the same payload, including its Project,
+      // twice on one side of the same trust boundary.
+      return importDropped({
+        ...projectRequest,
+        candidates: files.map((file) => ({
+          sourcePath: webUtils.getPathForFile(file),
+          declaredMimeType:
+            file.type.trim() ||
+            declaredMimeTypeForAssetPath(file.name) ||
+            'application/octet-stream',
+        })),
+      });
     },
     refreshMetadata: invokeContract(assetsInvoke.refreshMetadata),
     cancelMetadata: (requestId: string) => invokeContract(assetsInvoke.cancelMetadata)({ requestId }),
@@ -179,11 +186,7 @@ const pandaStageApi = {
   exportPreparation: {
     selectOutput: invokeContract(exportPreparationInvoke.selectOutput),
     prepare: async (rawRequest: Parameters<typeof prepareExport>[0]) => {
-      const parsed = ExportPreparationRequestSchema.parse(rawRequest);
-      const result = await prepareExport({
-        ...parsed,
-        project: ProjectSchema.parse(parsed.project),
-      });
+      const result = await prepareExport(rawRequest);
       if (result.status === 'PREPARATION_READY') {
         return {
           ...result,
