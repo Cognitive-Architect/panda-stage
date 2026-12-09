@@ -1,5 +1,6 @@
 import './numericField.css';
 import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { isImeComposingEvent } from './keyboard';
 
 interface NumericFieldProps {
   label: string;
@@ -65,7 +66,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       if (active && parent instanceof HTMLDetailsElement && !parent.open && parent.contains(active.element)) finishScrub(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || !scrub.current) return;
+      if (event.key !== 'Escape' || !scrub.current || event.defaultPrevented || isImeComposingEvent(event)) return;
       event.preventDefault();
       event.stopPropagation();
       finishScrub(false);
@@ -140,6 +141,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onBlur={event => { if (!onTextChange) commitText(event.currentTarget); }}
       onKeyDown={event => {
+        if (event.defaultPrevented || isImeComposingEvent(event)) return;
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();

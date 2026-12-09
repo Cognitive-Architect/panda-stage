@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { DecorativeIcon, IconButton } from '../../ui';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import {
   AlertTriangle,
   ArrowDown,
@@ -411,6 +412,7 @@ export function ShotLayerListPanel({
               {rename?.id === layer.id ? <input className="workbench-layer-name" aria-label="图层名称" ref={renameInput}
                 value={rename.name} onChange={event => setRename({ id: layer.id, name: event.target.value })}
                 onBlur={() => setRename(null)} onKeyDown={event => {
+                  if (event.defaultPrevented || isImeComposingEvent(event)) return;
                   if (event.key === 'Escape') { event.preventDefault(); setRename(null); }
                   if (event.key === 'Enter') {
                     event.preventDefault();

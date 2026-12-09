@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../properties/LayerOrderControls';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 
 export type HistoryShortcut = 'undo' | 'redo' | null;
 
@@ -13,12 +13,13 @@ export function resolveHistoryShortcut(
     | 'altKey'
     | 'defaultPrevented'
     | 'target'
-  >,
+  > & ImeKeyboardEvent,
 ): HistoryShortcut {
   if (
     event.defaultPrevented ||
     event.altKey ||
     (!event.ctrlKey && !event.metaKey) ||
+    isImeComposingEvent(event) ||
     isEditableKeyboardTarget(event.target) ||
     isMenuOrModalKeyboardTarget(event.target)
   ) {

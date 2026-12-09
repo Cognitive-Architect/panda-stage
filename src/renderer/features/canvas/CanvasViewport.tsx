@@ -27,7 +27,7 @@ import {
   type CanvasDropPreview,
 } from './useCanvasDrop';
 import { canvasViewportStore } from '../../stores/canvasViewportStore';
-import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../properties/LayerOrderControls';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../../ui/keyboard';
 
 export interface CanvasViewportProps {
   mode: CanvasViewportMode;
@@ -126,6 +126,7 @@ export function CanvasViewport({
 
   useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || isImeComposingEvent(event) || isMenuOrModalKeyboardTarget(event.target)) return;
       if (event.key === 'Escape' && panRef.current) {
         endPan();
         return;
@@ -133,8 +134,7 @@ export function CanvasViewport({
       if (
         mode !== 'actual' ||
         (event.code !== 'Space' && event.key !== ' ') ||
-        event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey ||
-        isEditableKeyboardTarget(event.target) || isMenuOrModalKeyboardTarget(event.target) ||
+        event.ctrlKey || event.metaKey || event.altKey || isEditableKeyboardTarget(event.target) ||
         isViewportInteractiveChromePointerTarget(event.target) ||
         (event.target instanceof Element && Boolean(event.target.closest('button, [role="button"]'))) ||
         document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])') !== null ||

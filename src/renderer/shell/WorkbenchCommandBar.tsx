@@ -2,7 +2,7 @@ import { useEffect, type ReactNode, type Ref } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2 } from 'lucide-react';
 import { useHistoryCommands } from '../features/editor/HistoryControls';
-import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../features/properties/LayerOrderControls';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../ui/keyboard';
 import { formatTimecode } from '../features/timeline/timeGeometry';
 import { useTimelineUi } from '../features/timeline/timelineUiStore';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -91,8 +91,8 @@ export function WorkbenchCommandBar({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat || isEditableKeyboardTarget(event.target) ||
-        isMenuOrModalKeyboardTarget(event.target)) return;
+      if (event.defaultPrevented || event.altKey || event.shiftKey || event.repeat || isImeComposingEvent(event) ||
+        isEditableKeyboardTarget(event.target) || isMenuOrModalKeyboardTarget(event.target)) return;
       if (!event.ctrlKey && !event.metaKey) {
         if (playbackDisabled || (event.target instanceof Element && event.target.closest(
           'button, summary, a[href], [role="button"], [role="tab"], [role="slider"], [role="listbox"], [role="treeitem"]',
