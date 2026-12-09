@@ -1,3 +1,4 @@
+import { toggleSelectionId } from '../ui/selectionIds';
 import {
   EditorProjectStore,
   editorProjectStore,
@@ -135,9 +136,7 @@ export class LayerSelectionStore {
     if (!context || context.shot.backgroundLayerId === layerId ||
       !context.shot.layers.some(({ id }) => id === layerId)) return;
     this.batchContext = context;
-    this.batchLayerIds = this.batchLayerIds.includes(layerId)
-      ? this.batchLayerIds.filter((id) => id !== layerId)
-      : [...this.batchLayerIds, layerId];
+    this.batchLayerIds = toggleSelectionId(this.batchLayerIds, layerId);
     for (const listener of this.listeners) listener();
   };
 

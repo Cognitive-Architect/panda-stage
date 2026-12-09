@@ -3,6 +3,7 @@ import {
   type EditorProjectStore,
 } from './EditorProjectStore';
 import type { Shot } from '../../domain';
+import { eligibleSelectionIds, sameSelectionIds, toggleSelectionId } from '../ui/selectionIds';
 import { shotStore, type ShotStore } from './shotStore';
 import { selectionStore, type LayerSelectionStore } from './selectionStore';
 
@@ -99,9 +100,7 @@ export class DialogueSelectionStore {
       throw new Error(`找不到当前镜头中的对白：${dialogueId}`);
     }
     const existing = this.isSameContext(context) ? this.selectedDialogueIds : [];
-    const nextIds = existing.includes(dialogue.id)
-      ? existing.filter((id) => id !== dialogue.id)
-      : [...existing, dialogue.id];
+    const nextIds = toggleSelectionId(existing, dialogue.id);
     if (nextIds.length === 0) {
       this.clear();
       return;
@@ -122,11 +121,7 @@ export class DialogueSelectionStore {
     if (!context || !target) {
       throw new Error(`找不到当前镜头中的对白：${dialogueId}`);
     }
-    if (
-      !this.selectedDialogueId ||
-      !this.isSameContext(context) ||
-      !context.shot.dialogues.some((d) => d.id === this.selectedDialogueId)
-    ) {
+    if (!this.selectedDialogueId || !this.isSameContext(context)) {
       this.select(dialogueId);
       return;
     }
@@ -139,24 +134,21 @@ export class DialogueSelectionStore {
     const anchorIndex = ordered.findIndex(
       (candidate) => candidate.id === this.selectedDialogueId,
     );
-    const targetIndex = ordered.findIndex(
-      (candidate) => candidate.id === target.id,
-    );
-    if (anchorIndex < 0 || targetIndex < 0) {
+    if (anchorIndex < 0) {
       this.select(dialogueId);
       return;
     }
-    const start = Math.min(anchorIndex, targetIndex);
-    const end = Math.max(anchorIndex, targetIndex);
-    const rangeIds = ordered.slice(start, end + 1).map((item) => item.id);
+    const targetIndex = ordered.indexOf(target);
+    const rangeIds = ordered
+      .slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1)
+      .map((item) => item.id);
     this.setSelectionState(target.id, rangeIds, context);
     this.layerSelection.clear();
   }
 
   /** Replace temporary multi-selection with a validated list of dialogue IDs. */
   setSelection(dialogueIds: readonly string[]): void {
-    const unique = [...new Set(dialogueIds)];
-    if (unique.length === 0) {
+    if (dialogueIds.length === 0) {
       this.clear();
       return;
     }
@@ -166,7 +158,7 @@ export class DialogueSelectionStore {
       return;
     }
     const validSet = new Set(context.shot.dialogues.map((d) => d.id));
-    const validIds = unique.filter((id) => validSet.has(id));
+    const validIds = eligibleSelectionIds(dialogueIds, validSet);
     if (validIds.length === 0) {
       this.clear();
       return;
@@ -233,12 +225,7 @@ export class DialogueSelectionStore {
       this.selectedDialogueId && existingIds.has(this.selectedDialogueId)
         ? this.selectedDialogueId
         : remaining[remaining.length - 1]!;
-    if (
-      primary !== this.selectedDialogueId ||
-      remaining.length !== this.selectedDialogueIds.length
-    ) {
-      this.setSelectionState(primary, remaining, context);
-    }
+    this.setSelectionState(primary, remaining, context);
   }
 
   private setSelectionState(
@@ -246,10 +233,7 @@ export class DialogueSelectionStore {
     dialogueIds: readonly string[],
     context: SelectionContext | null,
   ): void {
-    const sameList =
-      dialogueIds.length === this.selectedDialogueIds.length &&
-      dialogueIds.every((id, index) => id === this.selectedDialogueIds[index]);
-    if (dialogueId === this.selectedDialogueId && sameList) return;
+    if (dialogueId === this.selectedDialogueId && sameSelectionIds(dialogueIds, this.selectedDialogueIds)) return;
     this.selectedDialogueId = dialogueId;
     this.selectedDialogueIds =
       dialogueIds.length === 0 ? EMPTY_DIALOGUE_SELECTION : dialogueIds;
