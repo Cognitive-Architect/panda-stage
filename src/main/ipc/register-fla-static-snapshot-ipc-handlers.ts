@@ -8,7 +8,7 @@
  * rasterizer (FlaStaticSnapshotWindowManager) which owns the window.
  */
 
-import { ipcMain, type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
   FlaRenderableTargetCatalogRequestSchema,
@@ -19,7 +19,11 @@ import {
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaStaticSnapshotCommitService } from '../services/FlaStaticSnapshotCommitService';
 import type { FlaStaticSnapshotWindowManager } from '../services/fla-static-snapshot-window-manager';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA snapshot IPC sender');
 export interface FlaStaticSnapshotIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   renderSession: FlaStaticSnapshotRenderSession;
@@ -27,22 +31,15 @@ export interface FlaStaticSnapshotIpcDependencies {
   windowManager: FlaStaticSnapshotWindowManager;
 }
 
-function assertTrustedSender(
-  event: IpcMainInvokeEvent | IpcMainEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (!expectedWindow || expectedWindow.isDestroyed() || event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('Untrusted FLA snapshot IPC sender');
-  }
-}
-
 export function registerFlaStaticSnapshotIpcHandlers(
   dependencies: FlaStaticSnapshotIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const { getMainWindow, renderSession, commitService, windowManager } = dependencies;
 
   const catalog = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     let parsed;
     try {
       parsed = FlaRenderableTargetCatalogRequestSchema.parse(rawRequest);
@@ -73,19 +70,19 @@ export function registerFlaStaticSnapshotIpcHandlers(
   };
 
   const preview = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     const response = await renderSession.preview(rawRequest);
     return FlaStaticSnapshotPreviewResponseSchema.parse(response);
   };
 
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     const response = await commitService.commit(rawRequest);
     return FlaStaticSnapshotCommitResponseSchema.parse(response);
   };
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     return renderSession.cancel(rawRequest);
   };
 
@@ -112,21 +109,15 @@ export function registerFlaStaticSnapshotIpcHandlers(
     }
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_SNAPSHOT_CATALOG, catalog);
-  ipcMain.handle(IPC_CHANNELS.FLA_SNAPSHOT_PREVIEW, preview);
-  ipcMain.handle(IPC_CHANNELS.FLA_SNAPSHOT_COMMIT, commit);
-  ipcMain.handle(IPC_CHANNELS.FLA_SNAPSHOT_CANCEL, cancel);
-  ipcMain.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY, onRendererReady);
-  ipcMain.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, onRendererResult);
-  ipcMain.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, onRendererError);
+  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_CATALOG, catalog);
+  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_PREVIEW, preview);
+  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_COMMIT, commit);
+  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_CANCEL, cancel);
+  ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY, onRendererReady);
+  ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, onRendererResult);
+  ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, onRendererError);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_SNAPSHOT_CATALOG);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_SNAPSHOT_PREVIEW);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_SNAPSHOT_COMMIT);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_SNAPSHOT_CANCEL);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY, onRendererReady);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, onRendererResult);
-    ipcMain.removeListener(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, onRendererError);
+    ipc.dispose();
   };
 }

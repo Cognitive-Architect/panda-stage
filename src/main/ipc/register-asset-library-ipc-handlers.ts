@@ -1,8 +1,6 @@
 import { MouthPoseAnalysisCancelSchema, MouthPoseAnalysisRequestSchema, MouthPoseAnalysisResponseSchema } from '../../shared/mouth-pose-analysis-api';
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
   AssetDeleteRequestSchema,
@@ -35,6 +33,8 @@ import {
 import { AssetThumbnailService } from '../services/AssetThumbnailService';
 import { AssetCanvasImageService } from '../services/AssetCanvasImageService';
 import { AssetPreviewAudioService } from '../services/AssetPreviewAudioService';
+import { assertUntrustedSenderOnly } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface AssetLibraryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -42,20 +42,6 @@ export interface AssetLibraryIpcHandlerDependencies {
   assetThumbnailService: AssetThumbnailService;
   assetCanvasImageService: AssetCanvasImageService;
   assetPreviewAudioService: AssetPreviewAudioService;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): void {
-  if (
-    !expectedWindow ||
-    expectedWindow.isDestroyed() ||
-    event.sender.id !== expectedWindow.webContents.id
-  ) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
 }
 
 function deleteFailure(
@@ -148,10 +134,12 @@ function previewAudioInfoFailure(assetId: string): AssetPreviewAudioInfoResponse
 export function registerAssetLibraryIpcHandlers(
   dependencies: AssetLibraryIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.ASSET_DELETE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertUntrustedSenderOnly(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_DELETE,
@@ -189,10 +177,10 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_THUMBNAIL_READ,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertUntrustedSenderOnly(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_THUMBNAIL_READ,
@@ -216,10 +204,10 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertUntrustedSenderOnly(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ,
@@ -248,10 +236,10 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertUntrustedSenderOnly(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
@@ -280,10 +268,10 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertUntrustedSenderOnly(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO,
@@ -310,8 +298,8 @@ export function registerAssetLibraryIpcHandlers(
     },
   );
 
-  ipcMain.handle(IPC_CHANNELS.ASSET_DIALOGUE_SILENCE, async (event, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_DIALOGUE_SILENCE);
+  ipc.handle(IPC_CHANNELS.ASSET_DIALOGUE_SILENCE, async (event, rawRequest: unknown) => {
+    assertUntrustedSenderOnly(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_DIALOGUE_SILENCE);
     try {
       const request = AssetDialogueSilenceRequestSchema.parse(rawRequest);
       const result = await dependencies.assetPreviewAudioService.analyzeDialogueSilence(request);
@@ -321,24 +309,17 @@ export function registerAssetLibraryIpcHandlers(
     }
   });
 
-  ipcMain.handle(IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS, async (event, payload: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS);
+  ipc.handle(IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS, async (event, payload: unknown) => {
+    assertUntrustedSenderOnly(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS);
     const request = MouthPoseAnalysisRequestSchema.parse(payload);
     return MouthPoseAnalysisResponseSchema.parse(await dependencies.assetPreviewAudioService.analyzeMouthPoses(request));
   });
-  ipcMain.handle(IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL, (event, payload: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL);
+  ipc.handle(IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL, (event, payload: unknown) => {
+    assertUntrustedSenderOnly(event, dependencies.getMainWindow(), IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL);
     dependencies.assetPreviewAudioService.cancelMouthPoseAnalysis(MouthPoseAnalysisCancelSchema.parse(payload).requestId);
   });
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_DIALOGUE_SILENCE);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_DELETE);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_THUMBNAIL_READ);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO);
+    ipc.dispose();
   };
 }

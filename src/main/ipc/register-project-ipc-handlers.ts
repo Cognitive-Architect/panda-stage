@@ -1,4 +1,4 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow } from 'electron';
 import {
   ProjectChooseDirectoryRequestSchema,
   ProjectChooseDirectoryResponseSchema,
@@ -19,6 +19,8 @@ import {
 } from '../../shared/project-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import { ProjectService, ProjectServiceError } from '../services/ProjectService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 interface ProjectIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -33,20 +35,6 @@ interface ProjectIpcHandlerDependencies {
   onProjectAccessed?: (document: ProjectDocument) => void | Promise<void>;
   onProjectContextChanged?: () => void;
   onRecentProjectError?: (error: unknown) => void;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 function failure(
@@ -93,10 +81,12 @@ async function recordProjectAccess(
 export function registerProjectIpcHandlers(
   dependencies: ProjectIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY,
@@ -115,10 +105,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_OPEN_FOLDER,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_OPEN_FOLDER,
@@ -149,10 +139,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_CONFIRM_SWITCH,
@@ -167,10 +157,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_CREATE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_CREATE,
@@ -190,10 +180,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_CREATE_AT,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_CREATE_AT,
@@ -215,10 +205,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_SAVE_TEMPLATE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.PROJECT_SAVE_TEMPLATE);
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), IPC_CHANNELS.PROJECT_SAVE_TEMPLATE);
       const request = ProjectSaveTemplateRequestSchema.parse(rawRequest);
       try {
         const value = await dependencies.projectService.saveAsTemplate(request);
@@ -229,10 +219,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_OPEN,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_OPEN,
@@ -251,10 +241,10 @@ export function registerProjectIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_SAVE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_SAVE,
@@ -275,13 +265,6 @@ export function registerProjectIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CHOOSE_DIRECTORY);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_OPEN_FOLDER);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CONFIRM_SWITCH);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CREATE);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_CREATE_AT);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_SAVE_TEMPLATE);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_OPEN);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_SAVE);
+    ipc.dispose();
   };
 }

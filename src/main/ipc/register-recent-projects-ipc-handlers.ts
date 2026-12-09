@@ -1,7 +1,5 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
@@ -25,6 +23,8 @@ import {
   RecentProjectsService,
   RecentProjectsServiceError,
 } from '../services/RecentProjectsService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface RecentProjectsIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -33,20 +33,6 @@ export interface RecentProjectsIpcHandlerDependencies {
   selectProjectDirectory: (
     window: BrowserWindow,
   ) => Promise<string | null>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 function errorResponse(
@@ -77,10 +63,12 @@ function errorResponse(
 export function registerRecentProjectsIpcHandlers(
   dependencies: RecentProjectsIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.RECENT_PROJECTS_LIST,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECENT_PROJECTS_LIST,
@@ -100,10 +88,10 @@ export function registerRecentProjectsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECENT_PROJECTS_OPEN,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECENT_PROJECTS_OPEN,
@@ -134,10 +122,10 @@ export function registerRecentProjectsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECENT_PROJECTS_REMOVE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECENT_PROJECTS_REMOVE,
@@ -159,10 +147,10 @@ export function registerRecentProjectsIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
@@ -199,9 +187,6 @@ export function registerRecentProjectsIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.RECENT_PROJECTS_LIST);
-    ipcMain.removeHandler(IPC_CHANNELS.RECENT_PROJECTS_OPEN);
-    ipcMain.removeHandler(IPC_CHANNELS.RECENT_PROJECTS_REMOVE);
-    ipcMain.removeHandler(IPC_CHANNELS.RECENT_PROJECTS_RELOCATE);
+    ipc.dispose();
   };
 }

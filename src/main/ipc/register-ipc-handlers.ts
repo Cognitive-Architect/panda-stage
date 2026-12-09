@@ -1,5 +1,4 @@
 import {
-  ipcMain,
   type BrowserWindow,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
@@ -30,6 +29,7 @@ import {
   HiddenReadyResponseSchema,
 } from '../../shared/ipc/contracts';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { createIpcRegistrar } from './registration';
 
 interface IpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -64,6 +64,8 @@ function assertTrustedSender(
 export function registerIpcHandlers(
   dependencies: IpcHandlerDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const onProbeLoaded = (event: IpcMainEvent, payload: ExportProbeLoaded) => {
     assertTrustedSender(
       event,
@@ -100,7 +102,7 @@ export function registerIpcHandlers(
     dependencies.markFrameFailed(event.sender.id, payload);
   };
 
-  ipcMain.handle(IPC_CHANNELS.APP_PING, (event, rawRequest: unknown) => {
+  ipc.handle(IPC_CHANNELS.APP_PING, (event, rawRequest: unknown) => {
     assertTrustedSender(
       event,
       dependencies.getMainWindow(),
@@ -114,7 +116,7 @@ export function registerIpcHandlers(
     });
   });
 
-  ipcMain.handle(IPC_CHANNELS.HIDDEN_READY, (event, rawRequest: unknown) => {
+  ipc.handle(IPC_CHANNELS.HIDDEN_READY, (event, rawRequest: unknown) => {
     assertTrustedSender(
       event,
       dependencies.getHiddenWindow(),
@@ -129,7 +131,7 @@ export function registerIpcHandlers(
     });
   });
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.EXPORT_START_PROBE,
     (event, rawRequest: unknown) => {
       assertTrustedSender(
@@ -144,7 +146,7 @@ export function registerIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.EXPORT_CANCEL_JOB,
     (event, rawRequest: unknown) => {
       assertTrustedSender(
@@ -159,7 +161,7 @@ export function registerIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.EXPORT_START_FORMAL,
     async (event, rawRequest: unknown) => {
       assertTrustedSender(
@@ -175,7 +177,7 @@ export function registerIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.EXPORT_REVEAL_OUTPUT,
     async (event, rawRequest: unknown) => {
       assertTrustedSender(
@@ -192,21 +194,12 @@ export function registerIpcHandlers(
     },
   );
 
-  ipcMain.on(IPC_CHANNELS.EXPORT_PROBE_LOADED, onProbeLoaded);
-  ipcMain.on(IPC_CHANNELS.EXPORT_FORMAL_LOADED, onFormalLoaded);
-  ipcMain.on(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
-  ipcMain.on(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
+  ipc.on(IPC_CHANNELS.EXPORT_PROBE_LOADED, onProbeLoaded);
+  ipc.on(IPC_CHANNELS.EXPORT_FORMAL_LOADED, onFormalLoaded);
+  ipc.on(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
+  ipc.on(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.APP_PING);
-    ipcMain.removeHandler(IPC_CHANNELS.HIDDEN_READY);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_START_PROBE);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_CANCEL_JOB);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_START_FORMAL);
-    ipcMain.removeHandler(IPC_CHANNELS.EXPORT_REVEAL_OUTPUT);
-    ipcMain.removeListener(IPC_CHANNELS.EXPORT_PROBE_LOADED, onProbeLoaded);
-    ipcMain.removeListener(IPC_CHANNELS.EXPORT_FORMAL_LOADED, onFormalLoaded);
-    ipcMain.removeListener(IPC_CHANNELS.EXPORT_FRAME_READY, onFrameReady);
-    ipcMain.removeListener(IPC_CHANNELS.EXPORT_FRAME_FAILED, onFrameFailed);
+    ipc.dispose();
   };
 }

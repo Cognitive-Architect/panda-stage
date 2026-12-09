@@ -1,4 +1,4 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
   FlaPartPreviewCancelRequestSchema,
   FlaPartPreviewCancelResponseSchema,
@@ -7,26 +7,23 @@ import {
 } from '../../shared/fla-part-preview-api';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import type { FlaPartPreviewService } from '../services/FlaPartPreviewService';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA part preview IPC sender');
 export interface FlaPartPreviewIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   service: FlaPartPreviewService;
 }
 
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (!expectedWindow || expectedWindow.isDestroyed() || event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('Untrusted FLA part preview IPC sender');
-  }
-}
-
 export function registerFlaPartPreviewIpcHandlers(
   dependencies: FlaPartPreviewIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const preview = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
+    requireTrustedSender(event, dependencies.getMainWindow());
     let request;
     try {
       request = FlaPartPreviewRequestSchema.parse(rawRequest);
@@ -41,7 +38,7 @@ export function registerFlaPartPreviewIpcHandlers(
   };
 
   const cancel = (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
+    requireTrustedSender(event, dependencies.getMainWindow());
     let request;
     try {
       request = FlaPartPreviewCancelRequestSchema.parse(rawRequest);
@@ -51,11 +48,10 @@ export function registerFlaPartPreviewIpcHandlers(
     return FlaPartPreviewCancelResponseSchema.parse(dependencies.service.cancel(request));
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_PART_PREVIEW, preview);
-  ipcMain.handle(IPC_CHANNELS.FLA_PART_PREVIEW_CANCEL, cancel);
+  ipc.handle(IPC_CHANNELS.FLA_PART_PREVIEW, preview);
+  ipc.handle(IPC_CHANNELS.FLA_PART_PREVIEW_CANCEL, cancel);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_PART_PREVIEW);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_PART_PREVIEW_CANCEL);
+    ipc.dispose();
   };
 }

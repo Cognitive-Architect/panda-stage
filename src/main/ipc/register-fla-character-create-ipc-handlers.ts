@@ -1,4 +1,4 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import {
   FlaCharacterCreateRequestSchema,
   FlaCharacterCreateResponseSchema,
@@ -12,6 +12,10 @@ import {
   FlaCharacterCreateService,
   FlaCharacterCreateServiceError,
 } from '../services/FlaCharacterCreateService';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA character creation IPC sender');
 
 export interface FlaCharacterCreateIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -20,12 +24,6 @@ export interface FlaCharacterCreateIpcDependencies {
     request: FlaCharacterCreateRequest,
     result: FlaCharacterCreateOutcome,
   ) => void | Promise<void>;
-}
-
-function assertTrustedSender(event: IpcMainInvokeEvent, expectedWindow: BrowserWindow | null): void {
-  if (!expectedWindow || expectedWindow.isDestroyed() || event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error('Untrusted FLA character creation IPC sender');
-  }
 }
 
 function failure(error: unknown, operationId?: string) {
@@ -46,8 +44,10 @@ function failure(error: unknown, operationId?: string) {
 export function registerFlaCharacterCreateIpcHandlers(
   dependencies: FlaCharacterCreateIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
+    requireTrustedSender(event, dependencies.getMainWindow());
     const parsed = FlaCharacterCreateRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return failure(new FlaCharacterCreateServiceError('INVALID_REQUEST', 'Invalid F1-03 Character creation request.'));
@@ -63,7 +63,7 @@ export function registerFlaCharacterCreateIpcHandlers(
   };
 
   const status = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, dependencies.getMainWindow());
+    requireTrustedSender(event, dependencies.getMainWindow());
     const parsed = FlaCharacterCreateStatusRequestSchema.safeParse(rawRequest);
     if (!parsed.success) {
       return FlaCharacterCreateStatusResponseSchema.parse({
@@ -77,10 +77,9 @@ export function registerFlaCharacterCreateIpcHandlers(
     );
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE, commit);
-  ipcMain.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS, status);
+  ipc.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE, commit);
+  ipc.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS, status);
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_CHARACTER_CREATE);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS);
+    ipc.dispose();
   };
 }

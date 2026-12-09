@@ -1,7 +1,5 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
   AssetMetadataCancelRequestSchema,
@@ -15,25 +13,12 @@ import {
   AssetMetadataService,
   AssetMetadataServiceError,
 } from '../services/AssetMetadataService';
+import { assertUntrustedSenderOnly } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface AssetMetadataIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetMetadataService: AssetMetadataService;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (
-    !expectedWindow ||
-    expectedWindow.isDestroyed() ||
-    event.sender.id !== expectedWindow.webContents.id
-  ) {
-    throw new Error(
-      `IPC ${IPC_CHANNELS.ASSET_METADATA_REFRESH} rejected: untrusted sender.`,
-    );
-  }
 }
 
 function failure(
@@ -74,11 +59,17 @@ function failure(
 export function registerAssetMetadataIpcHandlers(
   dependencies: AssetMetadataIpcHandlerDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const activeRequests = new Map<string, AbortController>();
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_METADATA_REFRESH,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
+      assertUntrustedSenderOnly(
+      event,
+      dependencies.getMainWindow(),
+      IPC_CHANNELS.ASSET_METADATA_REFRESH,
+    );
       let request;
       try {
         request = AssetMetadataRequestSchema.parse(rawRequest);
@@ -116,10 +107,14 @@ export function registerAssetMetadataIpcHandlers(
       }
     },
   );
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_METADATA_CANCEL,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(event, dependencies.getMainWindow());
+      assertUntrustedSenderOnly(
+      event,
+      dependencies.getMainWindow(),
+      IPC_CHANNELS.ASSET_METADATA_REFRESH,
+    );
       const request = AssetMetadataCancelRequestSchema.parse(rawRequest);
       const controller = activeRequests.get(request.requestId);
       controller?.abort();
@@ -133,7 +128,6 @@ export function registerAssetMetadataIpcHandlers(
   return () => {
     for (const controller of activeRequests.values()) controller.abort();
     activeRequests.clear();
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_METADATA_REFRESH);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_METADATA_CANCEL);
+    ipc.dispose();
   };
 }

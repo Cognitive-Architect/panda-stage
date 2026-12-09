@@ -28,7 +28,7 @@
  * returns an unregister callback so tests can tear down cleanly.
  */
 
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
   FlaFrameSequenceCancelResponseSchema,
@@ -51,7 +51,11 @@ import {
 import type { FlaStaticSnapshotDisplaySourceExecution } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
+import { fixedSenderGuard } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
+
+const requireTrustedSender = fixedSenderGuard('Untrusted FLA frame sequence IPC sender');
 export interface FlaFrameSequenceIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   sequenceService: FlaFrameSequenceService;
@@ -63,19 +67,6 @@ export interface FlaFrameSequenceIpcDependencies {
     range: FlaFrameSequenceRange,
     execution?: FlaStaticSnapshotDisplaySourceExecution,
   ) => AsyncIterable<SequenceFrameInput>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-): void {
-  if (
-    !expectedWindow ||
-    expectedWindow.isDestroyed() ||
-    event.sender.id !== expectedWindow.webContents.id
-  ) {
-    throw new Error('Untrusted FLA frame sequence IPC sender');
-  }
 }
 
 function makeErrorResponse(
@@ -168,6 +159,8 @@ const defaultBuildFrameSource = async function* buildFrameSource(
 export function registerFlaFrameSequenceIpcHandlers(
   dependencies: FlaFrameSequenceIpcDependencies,
 ): () => void {
+  const ipc = createIpcRegistrar();
+
   const {
     getMainWindow,
     sequenceService,
@@ -177,7 +170,7 @@ export function registerFlaFrameSequenceIpcHandlers(
   } = dependencies;
 
   const render = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceRequestSchema.parse>;
     try {
       parsed = FlaFrameSequenceRequestSchema.parse(rawRequest);
@@ -231,7 +224,7 @@ export function registerFlaFrameSequenceIpcHandlers(
   };
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     // The R2-A cancel contract (FlaFrameSequenceCancelRequestSchema)
     // takes only { format, version, sessionId?, requestId? }. We
     // accept either the typed cancel shape or any { sessionId,
@@ -248,7 +241,7 @@ export function registerFlaFrameSequenceIpcHandlers(
   };
 
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
-    assertTrustedSender(event, getMainWindow());
+    requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceCommitRequestSchema.parse>;
     try {
       parsed = FlaFrameSequenceCommitRequestSchema.parse(rawRequest);
@@ -272,13 +265,11 @@ export function registerFlaFrameSequenceIpcHandlers(
     return FlaFrameSequenceCommitResponseSchema.parse(response);
   };
 
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER, render);
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL, cancel);
-  ipcMain.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT, commit);
+  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER, render);
+  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL, cancel);
+  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT, commit);
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL);
-    ipcMain.removeHandler(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT);
+    ipc.dispose();
   };
 }

@@ -1,4 +1,4 @@
-import { ipcMain, type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow } from 'electron';
 import {
   AutosaveStopRequestSchema,
   AutosaveTrackRequestSchema,
@@ -19,6 +19,8 @@ import {
   RecoveryServiceError,
 } from '../services/RecoveryService';
 import { ProjectService } from '../services/ProjectService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 interface RecoveryIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -26,19 +28,6 @@ interface RecoveryIpcHandlerDependencies {
   recoveryService: RecoveryService;
   autosaveService: AutosaveService;
   onProjectContextChanged?: () => void;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): void {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
 }
 
 function recoveryError(
@@ -65,10 +54,12 @@ function recoveryError(
 export function registerRecoveryIpcHandlers(
   dependencies: RecoveryIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.AUTOSAVE_TRACK,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.AUTOSAVE_TRACK,
@@ -101,10 +92,10 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.AUTOSAVE_UPDATE,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.AUTOSAVE_UPDATE,
@@ -126,10 +117,10 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.AUTOSAVE_STOP,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.AUTOSAVE_STOP,
@@ -141,10 +132,10 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECOVERY_DETECT,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECOVERY_DETECT,
@@ -190,10 +181,10 @@ export function registerRecoveryIpcHandlers(
     return { request, candidate };
   };
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECOVERY_RESTORE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECOVERY_RESTORE,
@@ -217,10 +208,10 @@ export function registerRecoveryIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.RECOVERY_IGNORE,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.RECOVERY_IGNORE,
@@ -253,11 +244,6 @@ export function registerRecoveryIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_TRACK);
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_UPDATE);
-    ipcMain.removeHandler(IPC_CHANNELS.AUTOSAVE_STOP);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_DETECT);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_RESTORE);
-    ipcMain.removeHandler(IPC_CHANNELS.RECOVERY_IGNORE);
+    ipc.dispose();
   };
 }

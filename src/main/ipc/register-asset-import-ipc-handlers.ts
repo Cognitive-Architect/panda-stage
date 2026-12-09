@@ -1,7 +1,5 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
@@ -15,6 +13,8 @@ import {
   AssetImportService,
   AssetImportServiceError,
 } from '../services/AssetImportService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -22,20 +22,6 @@ export interface AssetImportIpcHandlerDependencies {
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 export function assetImportFailure(
@@ -90,10 +76,12 @@ async function executeImport(
 export function registerAssetImportIpcHandlers(
   dependencies: AssetImportIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
@@ -117,10 +105,10 @@ export function registerAssetImportIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.ASSET_IMPORT_DROPPED,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.ASSET_IMPORT_DROPPED,
@@ -133,7 +121,6 @@ export function registerAssetImportIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_IMPORT_CHOOSE);
-    ipcMain.removeHandler(IPC_CHANNELS.ASSET_IMPORT_DROPPED);
+    ipc.dispose();
   };
 }

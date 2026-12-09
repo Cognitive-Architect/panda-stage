@@ -1,7 +1,5 @@
 import {
-  ipcMain,
   type BrowserWindow,
-  type IpcMainInvokeEvent,
 } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
@@ -17,6 +15,8 @@ import {
   ProjectResourceImportService,
   ProjectResourceImportServiceError,
 } from '../services/ProjectResourceImportService';
+import { assertChannelTrustedSender } from './trusted-sender';
+import { createIpcRegistrar } from './registration';
 
 export interface ProjectResourceImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
@@ -24,20 +24,6 @@ export interface ProjectResourceImportIpcHandlerDependencies {
   selectSourceProjectDirectory: (
     window: BrowserWindow,
   ) => Promise<string | null>;
-}
-
-function assertTrustedSender(
-  event: IpcMainInvokeEvent,
-  expectedWindow: BrowserWindow | null,
-  channel: string,
-): BrowserWindow {
-  if (!expectedWindow || expectedWindow.isDestroyed()) {
-    throw new Error(`IPC ${channel} rejected: target window is unavailable.`);
-  }
-  if (event.sender.id !== expectedWindow.webContents.id) {
-    throw new Error(`IPC ${channel} rejected: untrusted sender.`);
-  }
-  return expectedWindow;
 }
 
 function toImportError(
@@ -72,10 +58,12 @@ function toImportError(
 export function registerProjectResourceImportIpcHandlers(
   dependencies: ProjectResourceImportIpcHandlerDependencies,
 ): () => void {
-  ipcMain.handle(
+  const ipc = createIpcRegistrar();
+
+  ipc.handle(
     IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
     async (event, rawRequest: unknown) => {
-      const window = assertTrustedSender(
+      const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
@@ -102,10 +90,10 @@ export function registerProjectResourceImportIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW,
     (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW,
@@ -123,10 +111,10 @@ export function registerProjectResourceImportIpcHandlers(
     },
   );
 
-  ipcMain.handle(
+  ipc.handle(
     IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY,
     async (event, rawRequest: unknown) => {
-      assertTrustedSender(
+      assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
         IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY,
@@ -152,8 +140,6 @@ export function registerProjectResourceImportIpcHandlers(
   );
 
   return () => {
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW);
-    ipcMain.removeHandler(IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY);
+    ipc.dispose();
   };
 }
