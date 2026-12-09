@@ -181,7 +181,7 @@ export function AssetLibrary({
   const flaInspectionLifecycle = useRef<FlaInspectionLifecycle | null>(null);
   const flaInspectionOperation = useRef<FlaInspectionOperation | null>(null);
   const detailsDialogRef = useRef<HTMLDivElement | null>(null);
-  const usageFilterMenuRef = useRef<HTMLDivElement | null>(null);
+  const usageFilterInitialFocus = useRef(false);
   const lastOpenedAssetId = useRef<string | null>(null);
   const pendingFocusReturnAssetId = useRef<string | null>(null);
   const flaReviewFocusReturnTarget = useRef<HTMLElement | null>(null);
@@ -1162,7 +1162,10 @@ export function AssetLibrary({
               </div>
             </div>
             <div className="asset-library-usage-filter">
-              <Menu.Root open={usageFilterMenuOpen} onOpenChange={setUsageFilterMenuOpen} modal={false}>
+              <Menu.Root open={usageFilterMenuOpen} modal={false} onOpenChange={(open) => {
+                usageFilterInitialFocus.current = open;
+                setUsageFilterMenuOpen(open);
+              }}>
                 <Menu.Trigger
                   aria-label={
                     category === 'audio' || category === 'animation'
@@ -1193,12 +1196,12 @@ export function AssetLibrary({
                     sideOffset={6}
                     collisionPadding={12}
                     loop
-                    ref={usageFilterMenuRef}
-                    onOpenAutoFocus={(event) => {
-                      const selected = usageFilterMenuRef.current?.querySelector<HTMLElement>('[data-state="checked"]');
-                      if (!selected) return;
-                      event.preventDefault();
-                      selected.focus({ preventScroll: true });
+                    onFocus={(event) => {
+                      if (!usageFilterInitialFocus.current || event.target !== event.currentTarget) return;
+                      usageFilterInitialFocus.current = false;
+                      const selected = event.currentTarget.querySelector<HTMLElement>('[data-state="checked"]');
+                      // Let Radix finish its entry focus before choosing the checked item.
+                      queueMicrotask(() => { if (selected?.isConnected) selected.focus(); });
                     }}
                   >
                     <Menu.RadioGroup value={usageFilter}>
