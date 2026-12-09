@@ -3,12 +3,11 @@ import {
 } from 'electron';
 import {
   AssetImportDroppedRequestSchema,
-  AssetImportProjectRequestSchema,
   AssetImportResponseSchema,
   type AssetImportCandidate,
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { assetsInvoke } from '../../shared/ipc/invoke/assets';
 import {
   AssetImportService,
   AssetImportServiceError,
@@ -63,7 +62,9 @@ async function executeImport(
   try {
     const operation =
       await dependencies.assetImportService.importCandidates(request);
-    return AssetImportResponseSchema.parse({
+    // `choose` and `dropped` answer with the same response schema; this helper
+    // is shared by both handlers, so it names no single channel contract.
+    return assetsInvoke.importDropped.response.parse({
       ok: true,
       status: 'completed',
       ...operation,
@@ -79,18 +80,18 @@ export function registerAssetImportIpcHandlers(
   const ipc = createIpcRegistrar();
 
   ipc.handle(
-    IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
+    assetsInvoke.choose,
     async (event, rawRequest: unknown) => {
       const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
+        assetsInvoke.choose.channel,
       );
       const projectRequest =
-        AssetImportProjectRequestSchema.parse(rawRequest);
+        assetsInvoke.choose.request.parse(rawRequest);
       const candidates = await dependencies.selectAssetCandidates(window);
       if (!candidates || candidates.length === 0) {
-        return AssetImportResponseSchema.parse({
+        return assetsInvoke.choose.response.parse({
           ok: true,
           status: 'cancelled',
         } satisfies AssetImportResponse);
@@ -106,16 +107,16 @@ export function registerAssetImportIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.ASSET_IMPORT_DROPPED,
+    assetsInvoke.importDropped,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.ASSET_IMPORT_DROPPED,
+        assetsInvoke.importDropped.channel,
       );
       return executeImport(
         dependencies,
-        AssetImportDroppedRequestSchema.parse(rawRequest),
+        assetsInvoke.importDropped.request.parse(rawRequest),
       );
     },
   );

@@ -48,15 +48,17 @@ export const projectInvoke = {
 - 契约只把已存在的 schema 与已存在的 channel 关联起来，不复制、不包装、不放宽任何 schema。
 - Preload 只用 `invokeContract(contract)` 绑定：请求校验一次 → 调用固定 channel → 响应校验一次。renderer 拿不到 channel 参数，也拿不到 `ipcRenderer`。
 - `window.pandaStage` 的类型由 `src/shared/ipc/panda-stage-bridge.ts` 从这些契约推导；该文件是纯类型模块，renderer 只做 `import type`，不会把 Electron 或 preload 打进 bundle。
-- Main 仍在自己 handler 内、自己的 try/catch 里校验 sender 与 payload。契约不改变“业务校验留在原位”的规则，也不提供统一错误 envelope。
+- Main 与 Preload 消费同一份契约。`createIpcRegistrar().handle(contract, handler)` 用契约的 channel 注册，handler 内用 `contract.request.parse` / `contract.response.parse`，sender 检查用 `contract.channel`。**解析位置不变**：请求解析仍在 handler 自己的 try/catch 里，业务校验仍在 service 里，契约不提供统一错误 envelope，也不改变原有结构化失败。
 
 ### 新增一个普通 API 的最小步骤
 
 1. 在 `src/shared/ipc/channels.ts` 增加 channel，并在对应 `invoke/<领域>.ts` 增加契约条目。
 2. 在 `panda-stage-bridge.ts` 对应分组加一行方法；若方法要包装标量参数、默认值或 `void` 响应，则显式写公开签名。
-3. 在 `src/preload/index.ts` 用 `invokeContract(...)` 绑定并在分组里暴露；Main 用 `assertChannelTrustedSender` + `createIpcRegistrar()` 注册。
+3. 在 `src/preload/index.ts` 用 `invokeContract(...)` 绑定并在分组里暴露；Main 用 `ipc.handle(<contract>, handler)` 注册，handler 内以 `contract.request/response` 校验、以 `contract.channel` 做 sender 诊断。
 
-无参方法、标量参数、默认值、`void`/`null` 响应继续用局部适配，不强制所有调用传对象；`File` 拖入、`exportPreparation.prepare` 的嵌套 Project 校验、`nativeClose`、desktop automation、FLA snapshot 结构守卫都保留各自实现。
+没有契约的通道只有 `desktop-automation:status`：它不收 payload（Main 要求 `value === undefined`）、返回值可空、且额外校验 main frame 与 pending 关联，因此保留局部实现，不做成契约。
+
+无参方法、标量参数、默认值、`void`/`null` 响应继续用局部适配，不强制所有调用传对象。请求需要在校验后再加工的场景用 `invokeContract(contract, finalize)`：`finalize` 在校验之后运行、不会替代校验，`exportPreparation.prepare` 用它做嵌套 `ProjectSchema` 校验并把结果送上线路，因此外层请求只解析一次。`File` 拖入、`nativeClose`、desktop automation、FLA snapshot 结构守卫都保留各自实现。
 
 ### 窗口隔离
 

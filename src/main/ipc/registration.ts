@@ -1,6 +1,10 @@
 import { ipcMain } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 import type { IpcChannel } from '../../shared/ipc/channels';
+import type { InvokeContract } from '../../shared/ipc/invoke-contract';
+
+/** Anything that names the channel an invoke is bound to. */
+type ChannelBinding = Pick<InvokeContract, 'channel'>;
 
 /** A Main invoke handler: it validates the sender, then the payload, itself. */
 export type IpcInvokeHandler = (
@@ -9,7 +13,12 @@ export type IpcInvokeHandler = (
 ) => unknown;
 
 export interface IpcRegistrar {
-  handle(channel: IpcChannel, handler: IpcInvokeHandler): void;
+  /**
+   * Registers the channel named by a shared invoke contract. The handler keeps
+   * its own sender check and its own request/response parse, because both must
+   * stay inside the handler's error handling (C01-E-FINAL, #1630).
+   */
+  handle(binding: ChannelBinding, handler: IpcInvokeHandler): void;
   on<P>(channel: IpcChannel, listener: (event: IpcMainEvent, payload: P) => void): void;
   /** Removes exactly the handlers and listeners this registrar added. */
   dispose(): void;
@@ -35,9 +44,9 @@ export function createIpcRegistrar(): IpcRegistrar {
   const listeners: Array<{ channel: IpcChannel; listener: unknown }> = [];
 
   return {
-    handle(channel, handler) {
-      ipcMain.handle(channel, handler);
-      handlers.push(channel);
+    handle(binding, handler) {
+      ipcMain.handle(binding.channel, handler);
+      handlers.push(binding.channel);
     },
     on<P>(channel: IpcChannel, listener: (event: IpcMainEvent, payload: P) => void) {
       ipcMain.on(channel, listener);

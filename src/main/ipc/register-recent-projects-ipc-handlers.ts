@@ -1,20 +1,13 @@
 import {
   type BrowserWindow,
 } from 'electron';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
-  RecentProjectsListRequestSchema,
-  RecentProjectsListResponseSchema,
-  RecentProjectsOpenRequestSchema,
-  RecentProjectsOpenResponseSchema,
-  RecentProjectsRelocateRequestSchema,
-  RecentProjectsRelocateResponseSchema,
-  RecentProjectsRemoveRequestSchema,
   type RecentProjectsError,
   type RecentProjectsListResponse,
   type RecentProjectsOpenResponse,
   type RecentProjectsRelocateResponse,
 } from '../../shared/recent-projects-api';
+import { recentProjectsInvoke } from '../../shared/ipc/invoke/recent-projects';
 import {
   ProjectService,
   ProjectServiceError,
@@ -66,21 +59,21 @@ export function registerRecentProjectsIpcHandlers(
   const ipc = createIpcRegistrar();
 
   ipc.handle(
-    IPC_CHANNELS.RECENT_PROJECTS_LIST,
+    recentProjectsInvoke.list,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECENT_PROJECTS_LIST,
+        recentProjectsInvoke.list.channel,
       );
-      RecentProjectsListRequestSchema.parse(rawRequest);
+      recentProjectsInvoke.list.request.parse(rawRequest);
       try {
-        return RecentProjectsListResponseSchema.parse({
+        return recentProjectsInvoke.list.response.parse({
           ok: true,
           entries: await dependencies.recentProjectsService.list(),
         } satisfies RecentProjectsListResponse);
       } catch (error) {
-        return RecentProjectsListResponseSchema.parse({
+        return recentProjectsInvoke.list.response.parse({
           ok: false,
           error: errorResponse(error, null),
         } satisfies RecentProjectsListResponse);
@@ -89,14 +82,14 @@ export function registerRecentProjectsIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.RECENT_PROJECTS_OPEN,
+    recentProjectsInvoke.open,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECENT_PROJECTS_OPEN,
+        recentProjectsInvoke.open.channel,
       );
-      const request = RecentProjectsOpenRequestSchema.parse(rawRequest);
+      const request = recentProjectsInvoke.open.request.parse(rawRequest);
       try {
         const document = await dependencies.projectService.open(
           request.projectRoot,
@@ -109,12 +102,12 @@ export function registerRecentProjectsIpcHandlers(
           );
         }
         await dependencies.recentProjectsService.record(document);
-        return RecentProjectsOpenResponseSchema.parse({
+        return recentProjectsInvoke.open.response.parse({
           ok: true,
           document,
         } satisfies RecentProjectsOpenResponse);
       } catch (error) {
-        return RecentProjectsOpenResponseSchema.parse({
+        return recentProjectsInvoke.open.response.parse({
           ok: false,
           error: errorResponse(error, request.projectRoot),
         } satisfies RecentProjectsOpenResponse);
@@ -123,23 +116,23 @@ export function registerRecentProjectsIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.RECENT_PROJECTS_REMOVE,
+    recentProjectsInvoke.remove,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECENT_PROJECTS_REMOVE,
+        recentProjectsInvoke.remove.channel,
       );
-      const request = RecentProjectsRemoveRequestSchema.parse(rawRequest);
+      const request = recentProjectsInvoke.remove.request.parse(rawRequest);
       try {
-        return RecentProjectsListResponseSchema.parse({
+        return recentProjectsInvoke.remove.response.parse({
           ok: true,
           entries: await dependencies.recentProjectsService.remove(
             request.projectRoot,
           ),
         } satisfies RecentProjectsListResponse);
       } catch (error) {
-        return RecentProjectsListResponseSchema.parse({
+        return recentProjectsInvoke.remove.response.parse({
           ok: false,
           error: errorResponse(error, request.projectRoot),
         } satisfies RecentProjectsListResponse);
@@ -148,19 +141,19 @@ export function registerRecentProjectsIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
+    recentProjectsInvoke.relocate,
     async (event, rawRequest: unknown) => {
       const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECENT_PROJECTS_RELOCATE,
+        recentProjectsInvoke.relocate.channel,
       );
-      const request = RecentProjectsRelocateRequestSchema.parse(rawRequest);
+      const request = recentProjectsInvoke.relocate.request.parse(rawRequest);
       try {
         const selectedRoot =
           await dependencies.selectProjectDirectory(window);
         if (!selectedRoot) {
-          return RecentProjectsRelocateResponseSchema.parse({
+          return recentProjectsInvoke.relocate.response.parse({
             ok: true,
             status: 'cancelled',
           } satisfies RecentProjectsRelocateResponse);
@@ -171,14 +164,14 @@ export function registerRecentProjectsIpcHandlers(
           request.projectRoot,
           document,
         );
-        return RecentProjectsRelocateResponseSchema.parse({
+        return recentProjectsInvoke.relocate.response.parse({
           ok: true,
           status: 'relocated',
           document,
           entries,
         } satisfies RecentProjectsRelocateResponse);
       } catch (error) {
-        return RecentProjectsRelocateResponseSchema.parse({
+        return recentProjectsInvoke.relocate.response.parse({
           ok: false,
           error: errorResponse(error, request.projectRoot),
         } satisfies RecentProjectsRelocateResponse);

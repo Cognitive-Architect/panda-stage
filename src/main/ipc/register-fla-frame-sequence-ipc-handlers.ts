@@ -29,13 +29,9 @@
  */
 
 import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
-  FlaFrameSequenceCancelResponseSchema,
   FlaFrameSequenceCommitRequestSchema,
-  FlaFrameSequenceCommitResponseSchema,
   FlaFrameSequenceRequestSchema,
-  FlaFrameSequenceResponseSchema,
   type FlaFrameSequenceError,
   type FlaFrameSequenceRange,
   type FlaFrameSequenceResponse,
@@ -51,11 +47,12 @@ import {
 import type { FlaStaticSnapshotDisplaySourceExecution } from '../services/fla-static-snapshot-display-list-adapter';
 import { createFlaStaticSnapshotBitmapMediaLookup } from '../services/fla-static-snapshot-media-resolver';
 import type { FlaRenderTarget } from '../../shared/fla-static-snapshot-api';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import { fixedSenderGuard } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
-
 const requireTrustedSender = fixedSenderGuard('Untrusted FLA frame sequence IPC sender');
+
 export interface FlaFrameSequenceIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   sequenceService: FlaFrameSequenceService;
@@ -173,9 +170,9 @@ export function registerFlaFrameSequenceIpcHandlers(
     requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceRequestSchema.parse>;
     try {
-      parsed = FlaFrameSequenceRequestSchema.parse(rawRequest);
+      parsed = flaInvoke.frameSequenceRender.request.parse(rawRequest);
     } catch (error) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           `Invalid R2 frame sequence request: ${String(error)}`,
@@ -186,7 +183,7 @@ export function registerFlaFrameSequenceIpcHandlers(
     }
     const source = sourceLookup.getSource(parsed.sessionId);
     if (!source) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           'FLA inspection session not found or no source bytes retained',
@@ -210,9 +207,9 @@ export function registerFlaFrameSequenceIpcHandlers(
         sourceIterable,
         { sequenceRequestId: parsed.requestId },
       );
-      return FlaFrameSequenceResponseSchema.parse(response);
+      return flaInvoke.frameSequenceRender.response.parse(response);
     } catch (error) {
-      return FlaFrameSequenceResponseSchema.parse(
+      return flaInvoke.frameSequenceRender.response.parse(
         makeErrorResponse(
           'RENDER_FAILED',
           `R2 frame source assembly failed: ${String(error)}`,
@@ -235,7 +232,7 @@ export function registerFlaFrameSequenceIpcHandlers(
     const sessionId = typeof candidate.sessionId === 'string' ? candidate.sessionId : '';
     const requestId = typeof candidate.requestId === 'string' ? candidate.requestId : undefined;
     const accepted = sequenceService.cancel(sessionId, requestId);
-    return FlaFrameSequenceCancelResponseSchema.parse({
+    return flaInvoke.frameSequenceCancel.response.parse({
       accepted,
     });
   };
@@ -244,7 +241,7 @@ export function registerFlaFrameSequenceIpcHandlers(
     requireTrustedSender(event, getMainWindow());
     let parsed: ReturnType<typeof FlaFrameSequenceCommitRequestSchema.parse>;
     try {
-      parsed = FlaFrameSequenceCommitRequestSchema.parse(rawRequest);
+      parsed = flaInvoke.frameSequenceCommit.request.parse(rawRequest);
     } catch (error) {
       // R2-G: an invalid request is the renderer's fault; return a
       // well-formed R2 commit error response rather than letting Zod
@@ -252,7 +249,7 @@ export function registerFlaFrameSequenceIpcHandlers(
       // caps message at 1000 chars, so truncate a long ZodError string.
       const raw = `Invalid R2 frame sequence commit request: ${String(error)}`;
       const message = raw.length > 1000 ? `${raw.slice(0, 997)}...` : raw;
-      return FlaFrameSequenceCommitResponseSchema.parse({
+      return flaInvoke.frameSequenceCommit.response.parse({
         ok: false,
         error: {
           code: 'INVALID_REQUEST',
@@ -262,12 +259,12 @@ export function registerFlaFrameSequenceIpcHandlers(
       });
     }
     const response = await commitService.commit(parsed);
-    return FlaFrameSequenceCommitResponseSchema.parse(response);
+    return flaInvoke.frameSequenceCommit.response.parse(response);
   };
 
-  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_RENDER, render);
-  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_CANCEL, cancel);
-  ipc.handle(IPC_CHANNELS.FLA_FRAME_SEQUENCE_COMMIT, commit);
+  ipc.handle(flaInvoke.frameSequenceRender, render);
+  ipc.handle(flaInvoke.frameSequenceCancel, cancel);
+  ipc.handle(flaInvoke.frameSequenceCommit, commit);
 
   return () => {
     ipc.dispose();

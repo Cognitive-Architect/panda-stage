@@ -2,13 +2,10 @@ import {
   type BrowserWindow,
 } from 'electron';
 import {
-  AssetMetadataCancelRequestSchema,
-  AssetMetadataCancelResponseSchema,
-  AssetMetadataRequestSchema,
   AssetMetadataResponseSchema,
   type AssetMetadataResponse,
 } from '../../shared/asset-metadata-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { assetsInvoke } from '../../shared/ipc/invoke/assets';
 import {
   AssetMetadataService,
   AssetMetadataServiceError,
@@ -63,16 +60,16 @@ export function registerAssetMetadataIpcHandlers(
 
   const activeRequests = new Map<string, AbortController>();
   ipc.handle(
-    IPC_CHANNELS.ASSET_METADATA_REFRESH,
+    assetsInvoke.refreshMetadata,
     async (event, rawRequest: unknown) => {
       assertUntrustedSenderOnly(
-      event,
-      dependencies.getMainWindow(),
-      IPC_CHANNELS.ASSET_METADATA_REFRESH,
-    );
+        event,
+        dependencies.getMainWindow(),
+        assetsInvoke.refreshMetadata.channel,
+      );
       let request;
       try {
-        request = AssetMetadataRequestSchema.parse(rawRequest);
+        request = assetsInvoke.refreshMetadata.request.parse(rawRequest);
       } catch (error) {
         return failure(
           new AssetMetadataServiceError(
@@ -94,7 +91,7 @@ export function registerAssetMetadataIpcHandlers(
             request,
             { signal: controller.signal },
           );
-        return AssetMetadataResponseSchema.parse({
+        return assetsInvoke.refreshMetadata.response.parse({
           ok: true,
           ...operation,
         });
@@ -108,17 +105,17 @@ export function registerAssetMetadataIpcHandlers(
     },
   );
   ipc.handle(
-    IPC_CHANNELS.ASSET_METADATA_CANCEL,
+    assetsInvoke.cancelMetadata,
     (event, rawRequest: unknown) => {
       assertUntrustedSenderOnly(
-      event,
-      dependencies.getMainWindow(),
-      IPC_CHANNELS.ASSET_METADATA_REFRESH,
-    );
-      const request = AssetMetadataCancelRequestSchema.parse(rawRequest);
+        event,
+        dependencies.getMainWindow(),
+        assetsInvoke.refreshMetadata.channel,
+      );
+      const request = assetsInvoke.cancelMetadata.request.parse(rawRequest);
       const controller = activeRequests.get(request.requestId);
       controller?.abort();
-      return AssetMetadataCancelResponseSchema.parse({
+      return assetsInvoke.cancelMetadata.response.parse({
         requestId: request.requestId,
         accepted: Boolean(controller),
       });

@@ -7,7 +7,7 @@ import {
   type FlaCharacterCreateRequest,
   type FlaCharacterCreateOutcome,
 } from '../../shared/fla-character-create-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import {
   FlaCharacterCreateService,
   FlaCharacterCreateServiceError,
@@ -77,8 +77,8 @@ export function registerFlaCharacterCreateIpcHandlers(
     );
   };
 
-  ipc.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE, commit);
-  ipc.handle(IPC_CHANNELS.FLA_CHARACTER_CREATE_STATUS, status);
+  ipc.handle(flaInvoke.createCharacterFromParts, commit);
+  ipc.handle(flaInvoke.getCharacterCreateStatus, status);
   return () => {
     ipc.dispose();
   };

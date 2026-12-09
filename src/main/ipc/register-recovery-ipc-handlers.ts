@@ -1,18 +1,10 @@
 import { type BrowserWindow } from 'electron';
 import {
-  AutosaveStopRequestSchema,
-  AutosaveTrackRequestSchema,
-  AutosaveUpdateRequestSchema,
-  RecoveryAcknowledgeResponseSchema,
-  RecoveryDetectRequestSchema,
-  RecoveryDetectResponseSchema,
-  RecoveryIgnoreResponseSchema,
-  RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
   type RecoveryError,
   type RecoveryErrorCode,
 } from '../../shared/recovery-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { recoveryInvoke } from '../../shared/ipc/invoke/recovery';
 import { AutosaveService } from '../services/AutosaveService';
 import {
   RecoveryService,
@@ -57,14 +49,14 @@ export function registerRecoveryIpcHandlers(
   const ipc = createIpcRegistrar();
 
   ipc.handle(
-    IPC_CHANNELS.AUTOSAVE_TRACK,
+    recoveryInvoke.autosaveTrack,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_TRACK,
+        recoveryInvoke.autosaveTrack.channel,
       );
-      const request = AutosaveTrackRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveTrack.request.parse(rawRequest);
       try {
         const document = await dependencies.projectService.open(
           request.projectRoot,
@@ -78,9 +70,9 @@ export function registerRecoveryIpcHandlers(
         }
         dependencies.autosaveService.track(request);
         dependencies.onProjectContextChanged?.();
-        return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+        return recoveryInvoke.autosaveTrack.response.parse({ ok: true });
       } catch (error) {
-        return RecoveryAcknowledgeResponseSchema.parse({
+        return recoveryInvoke.autosaveTrack.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -93,19 +85,19 @@ export function registerRecoveryIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.AUTOSAVE_UPDATE,
+    recoveryInvoke.autosaveUpdate,
     (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_UPDATE,
+        recoveryInvoke.autosaveUpdate.channel,
       );
-      const request = AutosaveUpdateRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveUpdate.request.parse(rawRequest);
       try {
         dependencies.autosaveService.update(request);
-        return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+        return recoveryInvoke.autosaveUpdate.response.parse({ ok: true });
       } catch (error) {
-        return RecoveryAcknowledgeResponseSchema.parse({
+        return recoveryInvoke.autosaveUpdate.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -118,29 +110,29 @@ export function registerRecoveryIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.AUTOSAVE_STOP,
+    recoveryInvoke.autosaveStop,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.AUTOSAVE_STOP,
+        recoveryInvoke.autosaveStop.channel,
       );
-      const request = AutosaveStopRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.autosaveStop.request.parse(rawRequest);
       dependencies.onProjectContextChanged?.();
       await dependencies.autosaveService.stop(request.projectRoot);
-      return RecoveryAcknowledgeResponseSchema.parse({ ok: true });
+      return recoveryInvoke.autosaveStop.response.parse({ ok: true });
     },
   );
 
   ipc.handle(
-    IPC_CHANNELS.RECOVERY_DETECT,
+    recoveryInvoke.detect,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_DETECT,
+        recoveryInvoke.detect.channel,
       );
-      const request = RecoveryDetectRequestSchema.parse(rawRequest);
+      const request = recoveryInvoke.detect.request.parse(rawRequest);
       try {
         const document = await dependencies.projectService.open(
           request.projectRoot,
@@ -149,9 +141,9 @@ export function registerRecoveryIpcHandlers(
           request.projectRoot,
           document.project,
         );
-        return RecoveryDetectResponseSchema.parse({ ok: true, candidate });
+        return recoveryInvoke.detect.response.parse({ ok: true, candidate });
       } catch (error) {
-        return RecoveryDetectResponseSchema.parse({
+        return recoveryInvoke.detect.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -169,6 +161,8 @@ export function registerRecoveryIpcHandlers(
     request: ReturnType<typeof RecoverySelectionRequestSchema.parse>;
     candidate: Awaited<ReturnType<RecoveryService['restore']>>;
   }> => {
+    // `restore` and `ignore` share this selection payload and its schema; the
+    // helper names no single channel, so it keeps the schema both contracts use.
     const request = RecoverySelectionRequestSchema.parse(rawRequest);
     const document = await dependencies.projectService.open(
       request.projectRoot,
@@ -182,21 +176,21 @@ export function registerRecoveryIpcHandlers(
   };
 
   ipc.handle(
-    IPC_CHANNELS.RECOVERY_RESTORE,
+    recoveryInvoke.restore,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_RESTORE,
+        recoveryInvoke.restore.channel,
       );
       let projectRoot = 'unknown.pandastage';
       try {
-        const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
+        const parsed = recoveryInvoke.restore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
         const { candidate } = await loadSelectedRecovery(parsed);
-        return RecoveryRestoreResponseSchema.parse({ ok: true, candidate });
+        return recoveryInvoke.restore.response.parse({ ok: true, candidate });
       } catch (error) {
-        return RecoveryRestoreResponseSchema.parse({
+        return recoveryInvoke.restore.response.parse({
           ok: false,
           error: recoveryError(
             error,
@@ -209,16 +203,16 @@ export function registerRecoveryIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.RECOVERY_IGNORE,
+    recoveryInvoke.ignore,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.RECOVERY_IGNORE,
+        recoveryInvoke.ignore.channel,
       );
       let projectRoot = 'unknown.pandastage';
       try {
-        const parsed = RecoverySelectionRequestSchema.parse(rawRequest);
+        const parsed = recoveryInvoke.ignore.request.parse(rawRequest);
         projectRoot = parsed.projectRoot;
         const { request, candidate } = await loadSelectedRecovery(parsed);
         await dependencies.recoveryService.ignore(
@@ -226,12 +220,12 @@ export function registerRecoveryIpcHandlers(
           request.recoveryFilePath,
           candidate.projectId,
         );
-        return RecoveryIgnoreResponseSchema.parse({
+        return recoveryInvoke.ignore.response.parse({
           ok: true,
           retained: true,
         });
       } catch (error) {
-        return RecoveryIgnoreResponseSchema.parse({
+        return recoveryInvoke.ignore.response.parse({
           ok: false,
           error: recoveryError(
             error,

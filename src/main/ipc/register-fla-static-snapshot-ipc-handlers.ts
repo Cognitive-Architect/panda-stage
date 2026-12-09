@@ -10,20 +10,15 @@
 
 import { type BrowserWindow, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '../../shared/ipc/channels';
-import {
-  FlaRenderableTargetCatalogRequestSchema,
-  FlaRenderableTargetCatalogResponseSchema,
-  FlaStaticSnapshotCommitResponseSchema,
-  FlaStaticSnapshotPreviewResponseSchema,
-} from '../../shared/fla-static-snapshot-api';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import type { FlaStaticSnapshotRenderSession } from '../services/fla-static-snapshot-render-session';
 import type { FlaStaticSnapshotCommitService } from '../services/FlaStaticSnapshotCommitService';
 import type { FlaStaticSnapshotWindowManager } from '../services/fla-static-snapshot-window-manager';
 import { fixedSenderGuard } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
-
 const requireTrustedSender = fixedSenderGuard('Untrusted FLA snapshot IPC sender');
+
 export interface FlaStaticSnapshotIpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   renderSession: FlaStaticSnapshotRenderSession;
@@ -42,9 +37,9 @@ export function registerFlaStaticSnapshotIpcHandlers(
     requireTrustedSender(event, getMainWindow());
     let parsed;
     try {
-      parsed = FlaRenderableTargetCatalogRequestSchema.parse(rawRequest);
+      parsed = flaInvoke.staticSnapshotCatalog.request.parse(rawRequest);
     } catch {
-      return FlaRenderableTargetCatalogResponseSchema.parse({
+      return flaInvoke.staticSnapshotCatalog.response.parse({
         ok: false,
         error: { code: 'INVALID_REQUEST', message: 'Invalid snapshot catalog request' },
       });
@@ -54,12 +49,12 @@ export function registerFlaStaticSnapshotIpcHandlers(
       ...(parsed.frameSuggestionsFor ? { frameSuggestionsFor: parsed.frameSuggestionsFor } : {}),
     });
     if (!result.ok) {
-      return FlaRenderableTargetCatalogResponseSchema.parse({
+      return flaInvoke.staticSnapshotCatalog.response.parse({
         ok: false,
         error: { code: result.code === 'SESSION_NOT_FOUND' ? 'SESSION_NOT_FOUND' : 'UNKNOWN_ERROR', message: result.message },
       });
     }
-    return FlaRenderableTargetCatalogResponseSchema.parse({
+    return flaInvoke.staticSnapshotCatalog.response.parse({
       ok: true,
       sessionId: parsed.sessionId,
       entries: result.entries,
@@ -72,13 +67,13 @@ export function registerFlaStaticSnapshotIpcHandlers(
   const preview = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
     requireTrustedSender(event, getMainWindow());
     const response = await renderSession.preview(rawRequest);
-    return FlaStaticSnapshotPreviewResponseSchema.parse(response);
+    return flaInvoke.staticSnapshotPreview.response.parse(response);
   };
 
   const commit = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
     requireTrustedSender(event, getMainWindow());
     const response = await commitService.commit(rawRequest);
-    return FlaStaticSnapshotCommitResponseSchema.parse(response);
+    return flaInvoke.staticSnapshotCommit.response.parse(response);
   };
 
   const cancel = async (event: IpcMainInvokeEvent, rawRequest: unknown) => {
@@ -109,10 +104,10 @@ export function registerFlaStaticSnapshotIpcHandlers(
     }
   };
 
-  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_CATALOG, catalog);
-  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_PREVIEW, preview);
-  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_COMMIT, commit);
-  ipc.handle(IPC_CHANNELS.FLA_SNAPSHOT_CANCEL, cancel);
+  ipc.handle(flaInvoke.staticSnapshotCatalog, catalog);
+  ipc.handle(flaInvoke.staticSnapshotPreview, preview);
+  ipc.handle(flaInvoke.staticSnapshotCommit, commit);
+  ipc.handle(flaInvoke.staticSnapshotCancel, cancel);
   ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY, onRendererReady);
   ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_RESULT, onRendererResult);
   ipc.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER_ERROR, onRendererError);

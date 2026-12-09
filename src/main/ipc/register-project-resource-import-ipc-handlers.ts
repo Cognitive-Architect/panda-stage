@@ -1,16 +1,10 @@
 import {
   type BrowserWindow,
 } from 'electron';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
 import {
-  ProjectResourceImportApplyRequestSchema,
-  ProjectResourceImportApplyResponseSchema,
-  ProjectResourceImportChooseRequestSchema,
-  ProjectResourceImportChooseResponseSchema,
-  ProjectResourceImportPreviewRequestSchema,
-  ProjectResourceImportPreviewResponseSchema,
   type ProjectResourceImportError,
 } from '../../shared/project-resource-import-api';
+import { projectResourceImportInvoke } from '../../shared/ipc/invoke/project-resource-import';
 import {
   ProjectResourceImportService,
   ProjectResourceImportServiceError,
@@ -61,18 +55,18 @@ export function registerProjectResourceImportIpcHandlers(
   const ipc = createIpcRegistrar();
 
   ipc.handle(
-    IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
+    projectResourceImportInvoke.chooseSource,
     async (event, rawRequest: unknown) => {
       const window = assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_CHOOSE,
+        projectResourceImportInvoke.chooseSource.channel,
       );
-      const request = ProjectResourceImportChooseRequestSchema.parse(rawRequest);
+      const request = projectResourceImportInvoke.chooseSource.request.parse(rawRequest);
       try {
         const sourceRoot = await dependencies.selectSourceProjectDirectory(window);
         if (!sourceRoot) {
-          return ProjectResourceImportChooseResponseSchema.parse({
+          return projectResourceImportInvoke.chooseSource.response.parse({
             ok: true,
             status: 'cancelled',
           });
@@ -82,7 +76,7 @@ export function registerProjectResourceImportIpcHandlers(
           sourceRoot,
         );
       } catch (error) {
-        return ProjectResourceImportChooseResponseSchema.parse({
+        return projectResourceImportInvoke.chooseSource.response.parse({
           ok: false,
           error: toImportError(error, request.projectRoot),
         });
@@ -91,19 +85,19 @@ export function registerProjectResourceImportIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW,
+    projectResourceImportInvoke.preview,
     (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_PREVIEW,
+        projectResourceImportInvoke.preview.channel,
       );
       const request =
-        ProjectResourceImportPreviewRequestSchema.parse(rawRequest);
+        projectResourceImportInvoke.preview.request.parse(rawRequest);
       try {
         return dependencies.projectResourceImportService.previewImport(request);
       } catch (error) {
-        return ProjectResourceImportPreviewResponseSchema.parse({
+        return projectResourceImportInvoke.preview.response.parse({
           ok: false,
           error: toImportError(error, request.projectRoot),
         });
@@ -112,26 +106,26 @@ export function registerProjectResourceImportIpcHandlers(
   );
 
   ipc.handle(
-    IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY,
+    projectResourceImportInvoke.apply,
     async (event, rawRequest: unknown) => {
       assertChannelTrustedSender(
         event,
         dependencies.getMainWindow(),
-        IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY,
+        projectResourceImportInvoke.apply.channel,
       );
-      const request = ProjectResourceImportApplyRequestSchema.parse(rawRequest);
+      const request = projectResourceImportInvoke.apply.request.parse(rawRequest);
       try {
         const operation =
           await dependencies.projectResourceImportService.importResources(
             request,
           );
-        return ProjectResourceImportApplyResponseSchema.parse({
+        return projectResourceImportInvoke.apply.response.parse({
           ok: true,
           status: 'completed',
           ...operation,
         });
       } catch (error) {
-        return ProjectResourceImportApplyResponseSchema.parse({
+        return projectResourceImportInvoke.apply.response.parse({
           ok: false,
           error: toImportError(error, request.projectRoot),
         });

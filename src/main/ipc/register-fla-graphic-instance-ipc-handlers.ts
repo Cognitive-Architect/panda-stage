@@ -1,15 +1,11 @@
 import { type BrowserWindow, type IpcMainInvokeEvent } from 'electron';
-import {
-  FlaGraphicInstanceCommitRequestSchema,
-  FlaGraphicInstanceCommitResponseSchema,
-} from '../../shared/fla-graphic-instance-api';
-import { IPC_CHANNELS } from '../../shared/ipc/channels';
+import { flaInvoke } from '../../shared/ipc/invoke/fla';
 import type { FlaGraphicInstanceCommitService } from '../services/FlaGraphicInstanceCommitService';
 import { fixedSenderGuard } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
-
 const requireTrustedSender = fixedSenderGuard('Untrusted FLA Graphic instance IPC sender');
+
 export interface FlaGraphicInstanceIpcDependencies {
   readonly getMainWindow: () => BrowserWindow | null;
   readonly service: FlaGraphicInstanceCommitService;
@@ -24,9 +20,9 @@ export function registerFlaGraphicInstanceIpcHandlers(
     requireTrustedSender(event, dependencies.getMainWindow());
     let request;
     try {
-      request = FlaGraphicInstanceCommitRequestSchema.parse(rawRequest);
+      request = flaInvoke.commitGraphicInstance.request.parse(rawRequest);
     } catch {
-      return FlaGraphicInstanceCommitResponseSchema.parse({
+      return flaInvoke.commitGraphicInstance.response.parse({
         ok: false,
         error: {
           code: 'INVALID_REQUEST',
@@ -35,9 +31,9 @@ export function registerFlaGraphicInstanceIpcHandlers(
         },
       });
     }
-    return FlaGraphicInstanceCommitResponseSchema.parse(await dependencies.service.commit(request));
+    return flaInvoke.commitGraphicInstance.response.parse(await dependencies.service.commit(request));
   };
 
-  ipc.handle(IPC_CHANNELS.FLA_GRAPHIC_INSTANCE_COMMIT, commit);
+  ipc.handle(flaInvoke.commitGraphicInstance, commit);
   return ipc.dispose;
 }
