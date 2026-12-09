@@ -1,6 +1,6 @@
 import {
   ProjectSchema,
-  pruneFlaGraphicInstanceTransformOverrides,
+  reconcileFlaGraphicLayerOverrides,
   scanAssetReferences,
   type Asset,
   type Project,
@@ -70,77 +70,6 @@ interface ActiveEditorProjectOperation {
 
 type Listener = () => void;
 
-function reconcileFlaGraphicLayerOverrides(
-  previous: Project,
-  next: Project,
-): Project {
-  const previousLayers = new Map(
-    previous.shots.flatMap((shot) => shot.layers.map((layer) => [layer.id, layer] as const)),
-  );
-  const nextAnimations = new Map(next.animations.map((animation) => [animation.id, animation]));
-  const previousAnimations = new Map(previous.animations.map((animation) => [animation.id, animation]));
-  let projectChanged = false;
-  const shots = next.shots.map((shot) => {
-    let shotChanged = false;
-    const layers = shot.layers.map((layer) => {
-      const overrides = layer.flaGraphicInstanceTransformOverrides;
-      const shapeOverrides = layer.flaGraphicInstanceShapeOverrides;
-      if (!overrides && !shapeOverrides) return layer;
-      const prior = previousLayers.get(layer.id);
-      if (prior && JSON.stringify(prior.source) !== JSON.stringify(layer.source)) {
-        projectChanged = true;
-        shotChanged = true;
-        const withoutOverrides = { ...layer };
-        delete withoutOverrides.flaGraphicInstanceTransformOverrides;
-        delete withoutOverrides.flaGraphicInstanceShapeOverrides;
-        return withoutOverrides;
-      }
-      if (layer.source.kind !== 'animation') return layer;
-      const definition = nextAnimations.get(layer.source.animationId);
-      if (!definition || !('kind' in definition) || definition.kind !== 'fla-graphic' || !definition.structure) {
-        projectChanged = true;
-        shotChanged = true;
-        const withoutOverrides = { ...layer };
-        delete withoutOverrides.flaGraphicInstanceTransformOverrides;
-        delete withoutOverrides.flaGraphicInstanceShapeOverrides;
-        return withoutOverrides;
-      }
-      if (!overrides) return layer;
-      const previousDefinition = previousAnimations.get(layer.source.animationId);
-      if (
-        JSON.stringify(previousDefinition && 'kind' in previousDefinition
-          ? previousDefinition.structure
-          : undefined) === JSON.stringify(definition.structure) &&
-        JSON.stringify(previousDefinition && 'kind' in previousDefinition
-          ? previousDefinition.flaGraphicSharedShapeOverrides
-          : undefined) === JSON.stringify(definition.flaGraphicSharedShapeOverrides) &&
-        JSON.stringify(prior?.flaGraphicInstanceShapeOverrides) ===
-          JSON.stringify(shapeOverrides)
-      ) {
-        return layer;
-      }
-      const pruned = pruneFlaGraphicInstanceTransformOverrides(
-        overrides,
-        definition.structure,
-        {
-          instanceShapeOverrides: shapeOverrides,
-          sharedShapeOverrides: definition.flaGraphicSharedShapeOverrides,
-        },
-      );
-      if (pruned === overrides) return layer;
-      projectChanged = true;
-      shotChanged = true;
-      const withoutOverrides = { ...layer };
-      delete withoutOverrides.flaGraphicInstanceTransformOverrides;
-      return pruned
-        ? { ...withoutOverrides, flaGraphicInstanceTransformOverrides: pruned }
-        : withoutOverrides;
-    });
-    return shotChanged ? { ...shot, layers } : shot;
-  });
-  return projectChanged ? { ...next, shots } : next;
-}
-
 export class EditorProjectStore {
   private snapshot: EditorProjectSnapshot | null = null;
   private savedProjectJson: string | null = null;
@@ -151,6 +80,7 @@ export class EditorProjectStore {
   private activeProjectInstanceId: number | null = null;
   private activeProjectOperation: ActiveEditorProjectOperation | null = null;
   private pendingCommitJson: { readonly project: Project; readonly json: string } | null = null;
+  private assetDeletion: { assetId: string } | null = null;
   private readonly listeners = new Set<Listener>();
 
   constructor(readonly history = new HistoryStore()) {}
@@ -191,6 +121,7 @@ export class EditorProjectStore {
     this.assertNoProjectOperation();
     this.history.clear();
     const project = ProjectSchema.parse(rawProject);
+    this.assetDeletion = null;
     this.activeProjectInstanceId = ++this.nextProjectInstanceId;
     this.savedProjectJson = JSON.stringify(project);
     this.snapshot = {
@@ -329,6 +260,7 @@ export class EditorProjectStore {
     const parsedProject = ProjectSchema.parse(rawProject);
     this.assertSameProject(current.project, parsedProject);
     const project = reconcileFlaGraphicLayerOverrides(current.project, parsedProject);
+    this.assertAssetDeleteCompatible(current.project, project);
     this.history.clear();
     this.snapshot = {
       ...current,
@@ -347,6 +279,33 @@ export class EditorProjectStore {
   redo(): boolean {
     this.assertNoProjectOperation();
     return this.history.redo();
+  }
+
+  beginAssetDelete(assetId: string): () => void {
+    this.assertNoProjectOperation();
+    if (!this.requireSnapshot().project.assets.some(asset => asset.id === assetId)) {
+      throw new Error('找不到要删除的素材。');
+    }
+    if (this.getPendingAssetDeleteId() !== null) {
+      throw new Error('正在删除素材，请等待当前删除完成。');
+    }
+    const operation = { assetId };
+    this.assetDeletion = operation;
+    return () => {
+      if (this.assetDeletion === operation) this.assetDeletion = null;
+    };
+  }
+
+  getPendingAssetDeleteId(): string | null {
+    return this.assetDeletion?.assetId ?? null;
+  }
+
+  isAssetDeletePending(assetId: string): boolean {
+    return this.getPendingAssetDeleteId() === assetId;
+  }
+
+  assertAssetNotDeleting(assetId: string): void {
+    if (this.isAssetDeletePending(assetId)) throw new Error('正在删除此素材，请等待删除完成。');
   }
 
   acquireProjectOperationLease(input: {
@@ -563,8 +522,8 @@ export class EditorProjectStore {
         `Asset delete base revision ${baseRevision} is ahead of current editor revision ${current.revision}.`,
       );
     }
-    this.history.clear();
     if (current.revision === baseRevision) {
+      this.history.clear();
       this.savedProjectJson = JSON.stringify(savedProject);
       this.snapshot = {
         ...current,
@@ -589,6 +548,7 @@ export class EditorProjectStore {
         (asset) => asset.id !== deletedAssetId,
       ),
     });
+    this.history.clear();
     this.snapshot = {
       ...current,
       project,
@@ -643,6 +603,7 @@ export class EditorProjectStore {
     this.cachedSavedProjectJson = null;
     this.cachedSavedProject = null;
     this.snapshot = null;
+    this.assetDeletion = null;
     this.activeProjectInstanceId = null;
     this.emit();
   }
@@ -666,9 +627,22 @@ export class EditorProjectStore {
     }
   }
 
+  private assertAssetDeleteCompatible(current: Project, next: Project): void {
+    const assetId = this.getPendingAssetDeleteId();
+    if (assetId === null) return;
+    const before = current.assets.find((asset) => asset.id === assetId);
+    const after = next.assets.find((asset) => asset.id === assetId);
+    // Rollback or undo may restore a reference while a delete receipt is in flight.
+    if (JSON.stringify(before) !== JSON.stringify(after) ||
+      scanAssetReferences(next, assetId).length > scanAssetReferences(current, assetId).length) {
+      this.assertAssetNotDeleting(assetId);
+    }
+  }
+
   private applyHistoryProject(project: Project): void {
     const current = this.requireSnapshot();
     this.assertSameProject(current.project, project);
+    this.assertAssetDeleteCompatible(current.project, project);
     const pending = this.pendingCommitJson;
     this.pendingCommitJson = null;
     const projectJson = pending && pending.project === project ? pending.json : JSON.stringify(project);

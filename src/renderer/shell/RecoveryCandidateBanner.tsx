@@ -1,12 +1,24 @@
-import { Ellipsis, TriangleAlert } from 'lucide-react';
+import { Ellipsis, TriangleAlert, X } from 'lucide-react';
 import type { RecoveryCandidate } from '../../shared/recovery-api';
-import { Button, DecorativeIcon } from '../ui';
+import type { FormattedRecoveryError } from '../features/recovery/recoveryErrorMessages';
+import { Button, DecorativeIcon, IconButton } from '../ui';
 
 export interface RecoveryCandidateBannerProps {
   candidate: RecoveryCandidate;
   busy: boolean;
+  error?: FormattedRecoveryError | null;
+  notice?: string | null;
+  dirtyConflict?: boolean;
+  confirmingDiscard?: boolean;
   onRestore(): Promise<void>;
+  onConfirmDirtyRestore?(): Promise<void>;
+  onCancelDirtyRestore?(): void;
   onIgnore(): Promise<void>;
+  onRequestDiscard?(): void;
+  onCancelDiscard?(): void;
+  onDiscard?(): Promise<void>;
+  onRedetect?(): Promise<void>;
+  onDismiss?(): void;
 }
 
 function formatClock(date: Date): string {
@@ -37,12 +49,28 @@ export function formatRecoveryTime(
 export function RecoveryCandidateBanner({
   candidate,
   busy,
+  error = null,
+  notice = null,
+  dirtyConflict = false,
+  confirmingDiscard = false,
   onRestore,
+  onConfirmDirtyRestore,
+  onCancelDirtyRestore,
   onIgnore,
+  onRequestDiscard,
+  onCancelDiscard,
+  onDiscard,
+  onRedetect,
+  onDismiss,
 }: RecoveryCandidateBannerProps): React.JSX.Element {
+  const secondaryDisabled = busy;
+  const stale = Boolean(candidate.staleAgainstFormal);
+
   return (
     <div
       className="recovery-prompt"
+      data-recovery-error={error?.code ?? (error ? 'UNKNOWN' : undefined)}
+      data-recovery-stale={stale ? 'true' : undefined}
       data-testid="recovery-candidate-banner"
       role="alert"
     >
@@ -53,10 +81,27 @@ export function RecoveryCandidateBanner({
         <div className="recovery-prompt-summary">
           <strong>发现可恢复内容</strong>
           <span>{formatRecoveryTime(candidate.savedAtMs)}</span>
+          {stale ? (
+            <span
+              className="recovery-prompt-stale-badge"
+              data-testid="recovery-stale-badge"
+            >
+              正式工程已更新
+            </span>
+          ) : null}
+          {!error && !stale && notice ? (
+            <span
+              className="recovery-prompt-notice"
+              data-testid="recovery-banner-notice"
+            >
+              {notice}
+            </span>
+          ) : null}
         </div>
       </div>
       <div className="recovery-prompt-actions">
         <Button
+          aria-disabled={stale || undefined}
           data-task4-core="recovery-restore"
           disabled={busy}
           onClick={() => void onRestore()}
@@ -64,6 +109,17 @@ export function RecoveryCandidateBanner({
         >
           恢复
         </Button>
+        {(error || stale) && onRedetect ? (
+          <Button
+            data-testid="recovery-redetect"
+            disabled={secondaryDisabled}
+            onClick={() => void onRedetect()}
+            type="button"
+            variant="secondary"
+          >
+            重新检测
+          </Button>
+        ) : null}
         <Button
           data-task4-core="recovery-ignore"
           disabled={busy}
@@ -73,6 +129,17 @@ export function RecoveryCandidateBanner({
         >
           忽略
         </Button>
+        {(stale || error) && onRequestDiscard && !confirmingDiscard ? (
+          <Button
+            data-testid="recovery-discard-request"
+            disabled={secondaryDisabled}
+            onClick={onRequestDiscard}
+            type="button"
+            variant="secondary"
+          >
+            放弃此历史快照
+          </Button>
+        ) : null}
         <details className="recovery-details">
           <summary
             aria-label="查看恢复详情"
@@ -85,9 +152,109 @@ export function RecoveryCandidateBanner({
             <code className="recovery-path">
               {candidate.recoveryFilePath}
             </code>
+            {error?.details ? (
+              <code
+                className="recovery-error-details"
+                data-testid="recovery-error-details"
+              >
+                {error.details}
+              </code>
+            ) : null}
           </div>
         </details>
+        {onDismiss ? (
+          <IconButton
+            aria-label="关闭恢复提示"
+            className="recovery-prompt-dismiss"
+            data-testid="recovery-banner-close"
+            disabled={secondaryDisabled}
+            icon={<DecorativeIcon icon={X} size={14} />}
+            onClick={onDismiss}
+            title="关闭提示（不删除恢复文件）"
+            variant="secondary"
+          />
+        ) : null}
       </div>
+      {stale && !error ? (
+        <p
+          className="recovery-prompt-stale-message"
+          data-testid="recovery-stale-message"
+        >
+          该历史恢复快照早于当前已保存的正式工程，直接恢复会覆盖较新更改，已阻止自动覆盖。你可忽略、关闭提示保留原件，或确认放弃此历史快照。
+        </p>
+      ) : null}
+      {dirtyConflict ? (
+        <div
+          className="recovery-prompt-confirm"
+          data-testid="recovery-dirty-conflict"
+        >
+          <span>
+            当前工程有未保存的编辑，恢复此历史快照将替换当前修改并清空撤销历史。
+          </span>
+          <div className="recovery-prompt-confirm-actions">
+            {onConfirmDirtyRestore ? (
+              <Button
+                data-testid="recovery-conflict-confirm"
+                disabled={secondaryDisabled}
+                onClick={() => void onConfirmDirtyRestore()}
+                type="button"
+                variant="danger"
+              >
+                确认替换并恢复
+              </Button>
+            ) : null}
+            {onCancelDirtyRestore ? (
+              <Button
+                data-testid="recovery-conflict-cancel"
+                disabled={secondaryDisabled}
+                onClick={onCancelDirtyRestore}
+                type="button"
+                variant="secondary"
+              >
+                取消
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      {confirmingDiscard && onDiscard ? (
+        <div
+          className="recovery-prompt-confirm"
+          data-testid="recovery-discard-confirm-row"
+        >
+          <span>确认删除此历史快照文件？仅清理当前选中快照，不影响正式工程。</span>
+          <div className="recovery-prompt-confirm-actions">
+            <Button
+              data-testid="recovery-discard-confirm"
+              disabled={secondaryDisabled}
+              onClick={() => void onDiscard()}
+              type="button"
+              variant="danger"
+            >
+              确认放弃
+            </Button>
+            {onCancelDiscard ? (
+              <Button
+                data-testid="recovery-discard-cancel"
+                disabled={secondaryDisabled}
+                onClick={onCancelDiscard}
+                type="button"
+                variant="secondary"
+              >
+                取消
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+      {error ? (
+        <p
+          className="recovery-prompt-error"
+          data-testid="recovery-error-message"
+        >
+          {error.message}
+        </p>
+      ) : null}
     </div>
   );
 }

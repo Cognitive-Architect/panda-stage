@@ -1,0 +1,111 @@
+.character-library-list:not([hidden]) {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px;
+}
+
+.character-library-search {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  margin-block-end: 4px;
+}
+
+.character-library-empty {
+  margin: 8px 4px;
+  color: var(--ui-color-text-secondary);
+  font-size: var(--ui-font-size-caption, 12px);
+  text-align: center;
+}
+
+.character-library-entry .asset-browser-item {
+  position: relative;
+  min-width: 0;
+}
+
+.character-library-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 34px;
+  padding: 2px 29px 2px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--ui-radius-small);
+  background: transparent;
+  color: var(--ui-color-text-primary);
+  text-align: start;
+}
+
+.character-library-row:hover,
+.character-library-entry:focus-within .character-library-row {
+  background: var(--ui-color-surface-work);
+}
+
+.character-library-row[aria-pressed='true'] {
+  border-color: var(--ui-color-selected-border);
+  background: var(--ui-color-selected-surface);
+}
+
+.character-library-row strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.character-library-row small {
+  color: var(--ui-color-text-secondary);
+  white-space: nowrap;
+}
+
+.character-library-row .character-library-avatar {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+}
+
+.character-library-avatar .character-thumbnail-fallback small {
+  display: none;
+}
+
+.character-library-entry .asset-browser-more {
+  position: absolute;
+  inset-block-start: 5px;
+  inset-inline-end: 3px;
+  width: 24px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  opacity: 0;
+}
+
+.character-library-entry:is(:hover, :focus-within) .asset-browser-more,
+.character-library-entry :is([aria-pressed='true'] + .asset-browser-more, .asset-browser-more[data-state='open']) {
+  opacity: 1;
+}
+
+.character-library-entry .asset-inline-rename {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px 28px;
+  gap: 4px;
+  padding: 2px 4px;
+}
+
+.character-library-entry .asset-inline-rename input {
+  min-width: 0;
+}
+
+.character-library-entry .asset-inline-rename button {
+  min-width: 0;
+  padding: 0;
+}
+
+.character-library-entry .asset-inline-rename small {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+  color: var(--ui-color-error-text);
+}

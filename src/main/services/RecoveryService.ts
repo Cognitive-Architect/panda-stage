@@ -1,5 +1,12 @@
 import path from 'node:path';
-import { ProjectSchema, type Project } from '../../domain';
+import { ZodError } from 'zod';
+import {
+  PROJECT_SCHEMA_VERSION,
+  ProjectSchema,
+  UnsupportedSchemaVersionError,
+  detectSchemaVersion,
+  type Project,
+} from '../../domain';
 import { upgradeV48ShotMotion } from '../../domain/migrations/shot-motion-v48';
 import {
   RECOVERY_SCHEMA_VERSION,
@@ -18,15 +25,50 @@ export interface RecoveryServiceOptions {
   nowMs?: () => number;
 }
 
+export interface RecoveryRetentionOptions {
+  /** When provided, only remove recovery files whose basenames are in this set. */
+  onlyFileNames?: ReadonlySet<string>;
+  preserveFileNames?: ReadonlySet<string>;
+}
+
+export interface RecoveryDetectOptions {
+  excludeFileNames?: ReadonlySet<string>;
+  knownPendingFileNames?: ReadonlySet<string>;
+}
+
+export interface RecoveryAssertDiscardedOptions {
+  onlyFileNames?: ReadonlySet<string>;
+}
+
+export interface SessionRecoveryCleanupFailure {
+  fileName: string;
+  message: string;
+  cause?: unknown;
+}
+
+export interface SessionRecoveryWriteResult {
+  candidate: RecoveryCandidate;
+  removedFileNames: string[];
+  cleanupFailures: SessionRecoveryCleanupFailure[];
+}
+
+interface ParsedRecoveryCandidate {
+  candidate: RecoveryCandidate;
+  baseFormalModifiedAtMs: number | undefined;
+}
+
 export class RecoveryServiceError extends Error {
+  readonly details: string | undefined;
+
   constructor(
     readonly code: RecoveryErrorCode,
     readonly projectRoot: string,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { details?: string },
   ) {
     super(message, options);
     this.name = 'RecoveryServiceError';
+    this.details = options?.details;
   }
 }
 
@@ -42,26 +84,35 @@ export class RecoveryService {
   async writeRecovery(
     rawProjectRoot: string,
     rawProject: Project,
+    options?: RecoveryRetentionOptions,
   ): Promise<RecoveryCandidate> {
     const projectRoot = path.resolve(rawProjectRoot);
     const project = ProjectSchema.parse(rawProject);
     const savedAtMs = Math.trunc(this.nowMs());
-    const envelope = RecoveryEnvelopeSchema.parse({
-      schemaVersion: RECOVERY_SCHEMA_VERSION,
-      projectId: project.id,
-      savedAtMs,
-      project,
-    });
     const fileName = this.fileName(project.id, savedAtMs);
 
     try {
+      const baseFormalModifiedAtMs =
+        await this.fileSystem.projectModifiedAtMs(projectRoot);
+      const envelope = RecoveryEnvelopeSchema.parse({
+        schemaVersion: RECOVERY_SCHEMA_VERSION,
+        projectId: project.id,
+        savedAtMs,
+        baseFormalModifiedAtMs,
+        project,
+      });
       const recoveryFilePath =
         await this.fileSystem.writeRecoveryAtomically(
           projectRoot,
           fileName,
           `${JSON.stringify(envelope, null, 2)}\n`,
         );
-      await this.removeOlderRecoveries(projectRoot, project.id, fileName);
+      await this.removeOlderRecoveries(
+        projectRoot,
+        project.id,
+        fileName,
+        options,
+      );
       return RecoveryCandidateSchema.parse({
         projectRoot,
         recoveryFilePath,
@@ -79,39 +130,144 @@ export class RecoveryService {
     }
   }
 
+  async writeSessionRecovery(
+    rawProjectRoot: string,
+    rawProject: Project,
+    ownedFileNames: ReadonlySet<string>,
+  ): Promise<SessionRecoveryWriteResult> {
+    const projectRoot = path.resolve(rawProjectRoot);
+    const project = ProjectSchema.parse(rawProject);
+    const savedAtMs = Math.trunc(this.nowMs());
+    const fileName = this.fileName(project.id, savedAtMs);
+
+    let candidate: RecoveryCandidate;
+    try {
+      const baseFormalModifiedAtMs =
+        await this.fileSystem.projectModifiedAtMs(projectRoot);
+      const envelope = RecoveryEnvelopeSchema.parse({
+        schemaVersion: RECOVERY_SCHEMA_VERSION,
+        projectId: project.id,
+        savedAtMs,
+        baseFormalModifiedAtMs,
+        project,
+      });
+      const recoveryFilePath =
+        await this.fileSystem.writeRecoveryAtomically(
+          projectRoot,
+          fileName,
+          `${JSON.stringify(envelope, null, 2)}\n`,
+        );
+      candidate = RecoveryCandidateSchema.parse({
+        projectRoot,
+        recoveryFilePath,
+        projectId: project.id,
+        savedAtMs,
+        project,
+      });
+    } catch (error) {
+      throw this.mapError(
+        'RECOVERY_WRITE_FAILED',
+        projectRoot,
+        'write recovery snapshot',
+        error,
+      );
+    }
+
+    const targets = [...ownedFileNames].filter(
+      (name) =>
+        name !== fileName &&
+        RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === project.id,
+    );
+    const removedFileNames: string[] = [];
+    const cleanupFailures: SessionRecoveryCleanupFailure[] = [];
+    const recoveryDir = this.fileSystem.recoveryDirectory(projectRoot);
+    for (const targetName of targets) {
+      try {
+        await this.fileSystem.removeFile(path.join(recoveryDir, targetName));
+        removedFileNames.push(targetName);
+      } catch (error) {
+        cleanupFailures.push({
+          fileName: targetName,
+          message: error instanceof Error ? error.message : String(error),
+          cause: error,
+        });
+      }
+    }
+
+    return {
+      candidate,
+      removedFileNames,
+      cleanupFailures,
+    };
+  }
+
   async detectLatest(
     rawProjectRoot: string,
     rawFormalProject: Project,
+    options?: RecoveryDetectOptions,
   ): Promise<RecoveryCandidate | null> {
     const projectRoot = path.resolve(rawProjectRoot);
     const formalProject = ProjectSchema.parse(rawFormalProject);
+    const excludeFileNames = options?.excludeFileNames;
+    const knownPendingFileNames = options?.knownPendingFileNames;
+    const parsedCreatedAt = Date.parse(formalProject.createdAt);
+    const formalCreatedAtMs = Number.isFinite(parsedCreatedAt)
+      ? Math.trunc(parsedCreatedAt)
+      : null;
     try {
       const formalModifiedAtMs =
         await this.fileSystem.projectModifiedAtMs(projectRoot);
       const names = await this.fileSystem.listRecoveryFiles(projectRoot);
-      let latest: RecoveryCandidate | null = null;
+      let latestFresh: RecoveryCandidate | null = null;
+      let latestStale: RecoveryCandidate | null = null;
 
       for (const name of names) {
+        if (excludeFileNames?.has(name)) continue;
         const match = RECOVERY_FILE_PATTERN.exec(name);
         if (match?.groups?.projectId !== formalProject.id) continue;
         const filePath = path.join(
           this.fileSystem.recoveryDirectory(projectRoot),
           name,
         );
-        const candidate = await this.tryReadCandidate(
+        const parsed = await this.tryReadCandidate(
           projectRoot,
           filePath,
           formalProject.id,
         );
-        if (
-          candidate &&
-          candidate.savedAtMs > formalModifiedAtMs &&
-          (!latest || candidate.savedAtMs > latest.savedAtMs)
-        ) {
-          latest = candidate;
+        if (!parsed) continue;
+        const { candidate, baseFormalModifiedAtMs } = parsed;
+        if (candidate.savedAtMs > formalModifiedAtMs) {
+          if (!latestFresh || candidate.savedAtMs > latestFresh.savedAtMs) {
+            latestFresh = candidate;
+          }
+        } else {
+          const isUnsettledNewEnvelope =
+            baseFormalModifiedAtMs !== undefined &&
+            candidate.savedAtMs > baseFormalModifiedAtMs;
+          const isUnsettledLegacyEnvelope =
+            baseFormalModifiedAtMs === undefined &&
+            candidate.savedAtMs > 0 &&
+            (formalCreatedAtMs === null ||
+              candidate.savedAtMs >= formalCreatedAtMs - 1_000);
+          if (
+            isUnsettledNewEnvelope ||
+            isUnsettledLegacyEnvelope ||
+            knownPendingFileNames?.has(name)
+          ) {
+            const staleCandidate = RecoveryCandidateSchema.parse({
+              ...candidate,
+              staleAgainstFormal: true,
+            });
+            if (
+              !latestStale ||
+              staleCandidate.savedAtMs > latestStale.savedAtMs
+            ) {
+              latestStale = staleCandidate;
+            }
+          }
         }
       }
-      return latest;
+      return latestFresh ?? latestStale;
     } catch (error) {
       throw this.mapError(
         'RECOVERY_READ_FAILED',
@@ -133,15 +289,31 @@ export class RecoveryService {
       rawRecoveryFilePath,
     );
     try {
-      const candidate = await this.readCandidate(
+      const { candidate } = await this.readCandidate(
         projectRoot,
         recoveryFilePath,
+        expectedProjectId,
       );
       if (candidate.projectId !== expectedProjectId) {
         throw new RecoveryServiceError(
           'RECOVERY_PROJECT_MISMATCH',
           projectRoot,
           `Cannot restore recovery at ${recoveryFilePath}: recovery project ID ${candidate.projectId} does not match current project ID ${expectedProjectId}.`,
+          {
+            details: `projectId=${candidate.projectId}, expected=${expectedProjectId} (${recoveryFilePath})`,
+          },
+        );
+      }
+      const formalModifiedAtMs =
+        await this.fileSystem.projectModifiedAtMs(projectRoot);
+      if (candidate.savedAtMs <= formalModifiedAtMs) {
+        throw new RecoveryServiceError(
+          'RECOVERY_STALE',
+          projectRoot,
+          `Recovery snapshot is older than the saved formal project: ${recoveryFilePath}`,
+          {
+            details: `savedAtMs=${candidate.savedAtMs}, formalModifiedAtMs=${formalModifiedAtMs} (${recoveryFilePath})`,
+          },
         );
       }
       return candidate;
@@ -161,23 +333,92 @@ export class RecoveryService {
     rawRecoveryFilePath: string,
     expectedProjectId: string,
   ): Promise<void> {
-    await this.restore(
-      rawProjectRoot,
+    const projectRoot = path.resolve(rawProjectRoot);
+    const recoveryFilePath = this.assertRecoveryPath(
+      projectRoot,
       rawRecoveryFilePath,
-      expectedProjectId,
     );
+    const match = RECOVERY_FILE_PATTERN.exec(path.basename(recoveryFilePath));
+    const fileProjectId = match?.groups?.projectId;
+    if (fileProjectId !== expectedProjectId) {
+      throw new RecoveryServiceError(
+        'RECOVERY_PROJECT_MISMATCH',
+        projectRoot,
+        `Cannot ignore recovery at ${recoveryFilePath}: recovery project ID ${fileProjectId ?? 'unknown'} does not match current project ID ${expectedProjectId}.`,
+        {
+          details: `fileProjectId=${fileProjectId ?? 'unknown'}, expected=${expectedProjectId} (${recoveryFilePath})`,
+        },
+      );
+    }
+  }
+
+  async discardCandidate(
+    rawProjectRoot: string,
+    rawRecoveryFilePath: string,
+    expectedProjectId: string,
+  ): Promise<void> {
+    const projectRoot = path.resolve(rawProjectRoot);
+    const recoveryFilePath = this.assertRecoveryPath(
+      projectRoot,
+      rawRecoveryFilePath,
+    );
+    const fileName = path.basename(recoveryFilePath);
+    const match = RECOVERY_FILE_PATTERN.exec(fileName);
+    const fileProjectId = match?.groups?.projectId;
+    if (fileProjectId !== expectedProjectId) {
+      throw new RecoveryServiceError(
+        'RECOVERY_PROJECT_MISMATCH',
+        projectRoot,
+        `Cannot discard recovery at ${recoveryFilePath}: recovery project ID ${fileProjectId ?? 'unknown'} does not match current project ID ${expectedProjectId}.`,
+        {
+          details: `fileProjectId=${fileProjectId ?? 'unknown'}, expected=${expectedProjectId} (${recoveryFilePath})`,
+        },
+      );
+    }
+    try {
+      await this.fileSystem.removeFile(recoveryFilePath);
+      const remaining = await this.fileSystem.listRecoveryFiles(projectRoot);
+      if (remaining.includes(fileName)) {
+        throw new Error(`Recovery artifact remains: ${fileName}`);
+      }
+    } catch (error) {
+      throw this.mapError(
+        'RECOVERY_CLEANUP_FAILED',
+        projectRoot,
+        'discard recovery snapshot',
+        error,
+      );
+    }
   }
 
   async cleanupAfterFormalSave(
     rawProjectRoot: string,
     projectId: string,
+    options?: RecoveryRetentionOptions,
   ): Promise<void> {
     const projectRoot = path.resolve(rawProjectRoot);
+    const preserveFileNames = options?.preserveFileNames;
+    if (options?.onlyFileNames) {
+      const targets = [...options.onlyFileNames].filter(
+        (name) =>
+          !preserveFileNames?.has(name) &&
+          RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
+      );
+      await Promise.all(
+        targets.map((name) =>
+          this.fileSystem.removeFile(
+            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
+          ),
+        ),
+      );
+      return;
+    }
     const names = await this.fileSystem.listRecoveryFiles(projectRoot);
     await Promise.all(
       names
         .filter(
           (name) =>
+            !preserveFileNames?.has(name) &&
             RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
         )
         .map((name) =>
@@ -191,11 +432,27 @@ export class RecoveryService {
   async assertDiscarded(
     rawProjectRoot: string,
     rawProject: Project,
+    options?: RecoveryAssertDiscardedOptions,
   ): Promise<void> {
     const projectRoot = path.resolve(rawProjectRoot);
     const project = ProjectSchema.parse(rawProject);
     try {
       const names = await this.fileSystem.listRecoveryFiles(projectRoot);
+      if (options?.onlyFileNames) {
+        const remaining = names.filter(
+          (name) =>
+            options.onlyFileNames!.has(name) ||
+            [...options.onlyFileNames!].some((owned) =>
+              name.startsWith(`.${owned}.`),
+            ),
+        );
+        if (remaining.length > 0) {
+          throw new Error(
+            `Scoped session recovery artifacts remain: ${remaining.join(', ')}`,
+          );
+        }
+        return;
+      }
       const artifacts = names.filter((name) => name.includes(project.id));
       const latest = await this.detectLatest(projectRoot, project);
       if (artifacts.length > 0 || latest !== null) {
@@ -221,13 +478,32 @@ export class RecoveryService {
     projectRoot: string,
     projectId: string,
     currentFileName: string,
+    options?: RecoveryRetentionOptions,
   ): Promise<void> {
+    const preserveFileNames = options?.preserveFileNames;
+    if (options?.onlyFileNames) {
+      const targets = [...options.onlyFileNames].filter(
+        (name) =>
+          name !== currentFileName &&
+          !preserveFileNames?.has(name) &&
+          RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
+      );
+      await Promise.all(
+        targets.map((name) =>
+          this.fileSystem.removeFile(
+            path.join(this.fileSystem.recoveryDirectory(projectRoot), name),
+          ),
+        ),
+      );
+      return;
+    }
     const names = await this.fileSystem.listRecoveryFiles(projectRoot);
     await Promise.all(
       names
         .filter(
           (name) =>
             name !== currentFileName &&
+            !preserveFileNames?.has(name) &&
             RECOVERY_FILE_PATTERN.exec(name)?.groups?.projectId === projectId,
         )
         .map((name) =>
@@ -263,13 +539,14 @@ export class RecoveryService {
     projectRoot: string,
     recoveryFilePath: string,
     expectedProjectId: string,
-  ): Promise<RecoveryCandidate | null> {
+  ): Promise<ParsedRecoveryCandidate | null> {
     try {
-      const candidate = await this.readCandidate(
+      const parsed = await this.readCandidate(
         projectRoot,
         recoveryFilePath,
+        expectedProjectId,
       );
-      return candidate.projectId === expectedProjectId ? candidate : null;
+      return parsed.candidate.projectId === expectedProjectId ? parsed : null;
     } catch {
       return null;
     }
@@ -278,32 +555,190 @@ export class RecoveryService {
   private async readCandidate(
     projectRoot: string,
     recoveryFilePath: string,
-  ): Promise<RecoveryCandidate> {
+    expectedProjectId?: string,
+  ): Promise<ParsedRecoveryCandidate> {
+    let serialized: string;
+    try {
+      serialized = await this.fileSystem.readText(recoveryFilePath);
+    } catch (error) {
+      const nodeCode = (error as NodeJS.ErrnoException | null)?.code;
+      if (nodeCode === 'ENOENT' || nodeCode === 'ENOTDIR') {
+        throw new RecoveryServiceError(
+          'RECOVERY_NOT_FOUND',
+          projectRoot,
+          `Recovery file no longer exists: ${recoveryFilePath}`,
+          {
+            cause: error,
+            details: `${nodeCode}: ${recoveryFilePath}`,
+          },
+        );
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      throw new RecoveryServiceError(
+        'RECOVERY_READ_FAILED',
+        projectRoot,
+        `Cannot read recovery file ${recoveryFilePath}: ${message}`,
+        {
+          cause: error,
+          details: `${nodeCode ?? 'IO'}: ${message} (${recoveryFilePath})`,
+        },
+      );
+    }
+
     let raw: unknown;
     try {
-      raw = JSON.parse(await this.fileSystem.readText(recoveryFilePath));
+      raw = JSON.parse(serialized);
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       throw new RecoveryServiceError(
         'RECOVERY_INVALID',
         projectRoot,
         `Recovery file is not valid JSON: ${recoveryFilePath}`,
-        { cause: error },
+        {
+          cause: error,
+          details: `JSON syntax error: ${message} (${recoveryFilePath})`,
+        },
       );
     }
-    if (raw && typeof raw === 'object' && 'project' in raw) {
-      const legacy = raw.project;
-      if (legacy && typeof legacy === 'object' && 'schemaVersion' in legacy && legacy.schemaVersion === 48) {
-        raw = { ...raw, project: upgradeV48ShotMotion(legacy) };
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new RecoveryServiceError(
+        'RECOVERY_SCHEMA_INVALID',
+        projectRoot,
+        `Recovery file has invalid structure: ${recoveryFilePath}`,
+        {
+          details: `Expected JSON object (${recoveryFilePath})`,
+        },
+      );
+    }
+
+    const record = raw as Record<string, unknown>;
+    if (
+      'schemaVersion' in record &&
+      record.schemaVersion !== RECOVERY_SCHEMA_VERSION
+    ) {
+      throw new RecoveryServiceError(
+        'RECOVERY_UNSUPPORTED_VERSION',
+        projectRoot,
+        `Recovery file schema version ${String(record.schemaVersion)} is not supported.`,
+        {
+          details: `envelope.schemaVersion=${String(record.schemaVersion)}, expected=${RECOVERY_SCHEMA_VERSION} (${recoveryFilePath})`,
+        },
+      );
+    }
+
+    if (expectedProjectId) {
+      const rawProjectId =
+        typeof record.projectId === 'string' ? record.projectId : null;
+      const nestedProject =
+        record.project !== null &&
+        typeof record.project === 'object' &&
+        !Array.isArray(record.project)
+          ? (record.project as Record<string, unknown>)
+          : null;
+      const nestedProjectId =
+        nestedProject && typeof nestedProject.id === 'string'
+          ? nestedProject.id
+          : null;
+      if (
+        (rawProjectId !== null && rawProjectId !== expectedProjectId) ||
+        (nestedProjectId !== null && nestedProjectId !== expectedProjectId)
+      ) {
+        const actualId = rawProjectId ?? nestedProjectId ?? 'unknown';
+        throw new RecoveryServiceError(
+          'RECOVERY_PROJECT_MISMATCH',
+          projectRoot,
+          `Cannot restore recovery at ${recoveryFilePath}: recovery project ID ${actualId} does not match current project ID ${expectedProjectId}.`,
+          {
+            details: `projectId=${actualId}, expected=${expectedProjectId} (${recoveryFilePath})`,
+          },
+        );
       }
     }
-    const envelope = RecoveryEnvelopeSchema.parse(raw);
-    return RecoveryCandidateSchema.parse({
-      projectRoot,
-      recoveryFilePath,
-      projectId: envelope.projectId,
-      savedAtMs: envelope.savedAtMs,
-      project: envelope.project,
-    });
+
+    let parsedRaw: unknown = raw;
+    if (
+      record.project !== null &&
+      typeof record.project === 'object' &&
+      !Array.isArray(record.project) &&
+      'schemaVersion' in record.project &&
+      (record.project as Record<string, unknown>).schemaVersion !== undefined
+    ) {
+      let detectedProjectVersion: number;
+      try {
+        detectedProjectVersion = detectSchemaVersion(record.project);
+      } catch (error) {
+        if (error instanceof UnsupportedSchemaVersionError) {
+          throw new RecoveryServiceError(
+            'RECOVERY_UNSUPPORTED_VERSION',
+            projectRoot,
+            `Recovery snapshot project version is not supported: ${error.message}`,
+            {
+              cause: error,
+              details: `${error.message} (${recoveryFilePath})`,
+            },
+          );
+        }
+        throw error;
+      }
+      if (detectedProjectVersion === 48 || detectedProjectVersion === 49) {
+        try {
+          parsedRaw = { ...record, project: upgradeV48ShotMotion(record.project) };
+        } catch (error) {
+          if (error instanceof ZodError) {
+            const issuePath = error.issues[0]?.path.join('.') || 'project';
+            const issueMessage = error.issues[0]?.message ?? error.message;
+            throw new RecoveryServiceError(
+              'RECOVERY_SCHEMA_INVALID',
+              projectRoot,
+              `Recovery file failed schema validation (${issuePath}): ${issueMessage}`,
+              {
+                cause: error,
+                details: `ZodError at ${issuePath}: ${issueMessage} (${recoveryFilePath})`,
+              },
+            );
+          }
+          throw error;
+        }
+      } else if (detectedProjectVersion !== PROJECT_SCHEMA_VERSION) {
+        throw new RecoveryServiceError(
+          'RECOVERY_UNSUPPORTED_VERSION',
+          projectRoot,
+          `Recovery snapshot project version ${detectedProjectVersion} does not match supported version ${PROJECT_SCHEMA_VERSION}.`,
+          {
+            details: `project.schemaVersion=${detectedProjectVersion}, expected=${PROJECT_SCHEMA_VERSION} (${recoveryFilePath})`,
+          },
+        );
+      }
+    }
+
+    try {
+      const envelope = RecoveryEnvelopeSchema.parse(parsedRaw);
+      return {
+        candidate: RecoveryCandidateSchema.parse({
+          projectRoot,
+          recoveryFilePath,
+          projectId: envelope.projectId,
+          savedAtMs: envelope.savedAtMs,
+          project: envelope.project,
+        }),
+        baseFormalModifiedAtMs: envelope.baseFormalModifiedAtMs,
+      };
+    } catch (error) {
+      if (error instanceof ZodError) {
+        const issuePath = error.issues[0]?.path.join('.') || 'root';
+        const issueMessage = error.issues[0]?.message ?? error.message;
+        throw new RecoveryServiceError(
+          'RECOVERY_SCHEMA_INVALID',
+          projectRoot,
+          `Recovery file failed schema validation (${issuePath}): ${issueMessage}`,
+          {
+            cause: error,
+            details: `ZodError at ${issuePath}: ${issueMessage} (${recoveryFilePath})`,
+          },
+        );
+      }
+      throw error;
+    }
   }
 
   private mapError(

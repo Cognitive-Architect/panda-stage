@@ -224,7 +224,8 @@ describe('Issue #441 day29 subtitle Properties UI polish', () => {
     expect(importPanel).not.toContain('音频分析完成');
 
     expect(library).toContain('正在准备配音…');
-    expect(library).toContain('配音已准备好。');
+    expect(library).not.toContain('配音已准备好。');
+    expect(library).toContain("setStatus(ready ? '' : outcome.status);");
     expect(library).toContain('无法读取配音。');
   });
 

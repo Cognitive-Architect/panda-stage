@@ -6,6 +6,7 @@ import {
   RecoveryAcknowledgeResponseSchema,
   RecoveryDetectRequestSchema,
   RecoveryDetectResponseSchema,
+  RecoveryDiscardResponseSchema,
   RecoveryIgnoreResponseSchema,
   RecoveryRestoreResponseSchema,
   RecoverySelectionRequestSchema,
@@ -49,5 +50,10 @@ export const recoveryInvoke = {
     channel: IPC_CHANNELS.RECOVERY_IGNORE,
     request: RecoverySelectionRequestSchema,
     response: RecoveryIgnoreResponseSchema,
+  },
+  discard: {
+    channel: IPC_CHANNELS.RECOVERY_DISCARD,
+    request: RecoverySelectionRequestSchema,
+    response: RecoveryDiscardResponseSchema,
   },
 } as const satisfies Record<string, InvokeContract>;

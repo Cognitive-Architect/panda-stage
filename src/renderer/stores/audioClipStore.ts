@@ -13,6 +13,7 @@ export class AudioClipStore {
   ) {}
 
   create(assetId: string, role: StandaloneAudioRole, startMs: number): string {
+    this.editor.assertAssetNotDeleting(assetId);
     const { value: id } = this.editor.editProjectWithResult(
       (project) => {
         const shotId = this.requireShotId();

@@ -63,7 +63,7 @@ function projectWithVectorSkins(
 }
 
 describe('vector skin schema', () => {
-  it('keeps the combined schema at v48 and round-trips through JSON with no rest geometry', () => {
+  it('keeps the combined schema at current version and round-trips through JSON with no rest geometry', () => {
     expect(PROJECT_SCHEMA_VERSION).toBe(52);
     const fixture = buildVectorSkinFixture();
     const withSkin = withVectorSkin(fixture);

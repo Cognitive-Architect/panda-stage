@@ -39,14 +39,17 @@ describe('Issue #346 portrait Properties empty state', () => {
     expect(markup).not.toContain('<button');
   });
 
-  it('uses the authoritative empty selection only for the portrait branch and omits panels', () => {
+  it('preserves the portrait empty selection alongside the docked empty state', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
 
     expect(inspector).toContain(
       "compact === true && !dialogueMode && selection.state === 'empty'",
     );
     expect(inspector).toContain(
-      'const inspectorSelection = portraitEmptyState ? (',
+      "const inspectorSelection = embedded && selection.state === 'empty' ? (",
+    );
+    expect(inspector).toContain(
+      ') : portraitEmptyState ? (\n    <RightInspectorEmptyState />',
     );
     expect(inspector).toContain(
       '{!portraitEmptyState && compactSections ? (',

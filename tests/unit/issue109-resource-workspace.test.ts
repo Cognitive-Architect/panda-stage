@@ -66,7 +66,7 @@ describe('Issue 109 adaptive resource workspace contract', () => {
     expect(characters).toContain("| 'create'");
     expect(characters).toContain("| 'detail'");
     expect(characters).toContain("| 'expression'");
-    expect(characters).toContain('mode="list"');
+    expect(characters).toContain('<CharacterLibraryList');
     expect(characters).toContain('mode="create"');
     expect(characterList).toContain("export type CharacterListMode = 'legacy' | 'list' | 'create'");
     expect(characterEditor).toContain("export type CharacterEditorView = 'full' | 'detail' | 'expression'");

@@ -173,6 +173,7 @@ const pandaStageApi = {
     detect: (projectRoot: string) => invokeContract(recoveryInvoke.detect)({ projectRoot }),
     restore: invokeContract(recoveryInvoke.restore),
     ignore: invokeContract(recoveryInvoke.ignore),
+    discard: invokeContract(recoveryInvoke.discard),
   },
   export: {
     startProbe: invokeContract(exportInvoke.startProbe),

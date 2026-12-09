@@ -86,6 +86,9 @@ export class LayerStore {
   }
 
   createFromAsset(input: CreateLayerInput): Layer {
+    if ('assetId' in input && input.assetId) {
+      this.editorStore.assertAssetNotDeleting(input.assetId);
+    }
     return this.commitCreatedLayer((project, shotId) => this.service.createFromAsset(project, shotId, input), 'Create layer', false);
   }
 

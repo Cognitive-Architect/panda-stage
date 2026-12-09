@@ -14,6 +14,13 @@ const ImageAssetUsageV22Schema = z.enum([
   'effect',
 ]);
 
+export const AudioAssetUsageSchema = z.enum([
+  'uncategorized',
+  'dialogue',
+  'bgm',
+  'sfx',
+]);
+
 const AssetKeywordsV22Schema = z
   .array(z.string().trim().min(1).max(32))
   .max(8)
@@ -123,11 +130,14 @@ const ImageAssetV22Schema = z
     }
   });
 
-const AudioAssetV22Schema = z
+/** Audio asset with optional persistent author usage & keywords. */
+const AudioAssetCurrentSchema = z
   .object({
     ...AssetBaseShape,
     kind: z.literal('audio'),
     durationMs: PositiveMillisecondsSchema.optional(),
+    usage: AudioAssetUsageSchema.optional(),
+    keywords: AssetKeywordsV22Schema.optional(),
   })
   .strict();
 
@@ -170,20 +180,19 @@ export const VideoAssetSchema = z
   })
   .strict();
 
-export const AssetV22Schema = z.discriminatedUnion('kind', [
-  ImageAssetV22Schema,
-  AudioAssetV22Schema,
-  VideoAssetSchema,
-]);
-
 export const ImageAssetUsageSchema = ImageAssetUsageV22Schema;
 export const AssetKeywordsSchema = AssetKeywordsV22Schema;
 export const ImageAssetSchema = ImageAssetV22Schema;
-export const AudioAssetSchema = AudioAssetV22Schema;
-export const AssetSchema = AssetV22Schema;
+export const AudioAssetSchema = AudioAssetCurrentSchema;
+export const AssetSchema = z.discriminatedUnion('kind', [
+  ImageAssetSchema,
+  AudioAssetSchema,
+  VideoAssetSchema,
+]);
 
 export type ImageAsset = z.infer<typeof ImageAssetSchema>;
 export type AudioAsset = z.infer<typeof AudioAssetSchema>;
 export type VideoAsset = z.infer<typeof VideoAssetSchema>;
 export type Asset = z.infer<typeof AssetSchema>;
 export type ImageAssetUsage = z.infer<typeof ImageAssetUsageSchema>;
+export type AudioAssetUsage = z.infer<typeof AudioAssetUsageSchema>;

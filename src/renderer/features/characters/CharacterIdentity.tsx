@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { GraphicFacePreview } from './GraphicFacePicker';
-import type {
-  Character,
-  CharacterExpression,
-  ExpressionCharacter,
-  ImageAsset,
-  Project,
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { GraphicFacePreview, type GraphicFacePreviewResult } from './GraphicFacePicker';
+import {
+  resolveCharacterPartVisualSource,
+  type Character,
+  type CharacterExpression,
+  type ExpressionCharacter,
+  type ImageAsset,
+  type Project,
 } from '../../../domain';
-import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { resolveCharacterFaceSourceOrNull } from '../../../domain/selectors/characterFaceSource';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { useGraphicSvgThumbnails } from './useGraphicSvgThumbnails';
 import {
   thumbnailStateFromResponse,
@@ -25,13 +27,45 @@ export function getCharacterDefaultExpression(
     | Pick<ExpressionCharacter, 'expressions' | 'defaultExpressionId'>,
 ): CharacterExpression | undefined {
   if ('mode' in character && character.mode === 'adaptive-parts') {
-    return undefined;
+    return character.defaultExpressionId
+      ? character.expressions?.find(
+          (expression) => expression.id === character.defaultExpressionId,
+        )
+      : undefined;
   }
   return (
     character.expressions.find(
       (expression) => expression.id === character.defaultExpressionId,
     ) ?? character.expressions[0]
   );
+}
+
+export function getAdaptiveCharacterFallbackAvatarSource(
+  character: Character,
+):
+  | { kind: 'image'; assetId: string }
+  | { kind: 'fla-graphic'; animationId: string; firstFrame: number }
+  | undefined {
+  if (character.mode !== 'adaptive-parts') return undefined;
+  const orderedParts = [
+    ...character.parts.filter((part) => part.visible !== false),
+    ...character.parts.filter((part) => part.visible === false),
+  ];
+  for (const part of orderedParts) {
+    const source = resolveCharacterPartVisualSource(part);
+    if (source.kind === 'image') return { kind: 'image', assetId: source.assetId };
+  }
+  for (const part of orderedParts) {
+    const source = resolveCharacterPartVisualSource(part);
+    if (source.kind === 'fla-graphic') {
+      return {
+        kind: 'fla-graphic',
+        animationId: source.animationId,
+        firstFrame: source.poseFrameOrdinal ?? 0,
+      };
+    }
+  }
+  return undefined;
 }
 
 function thumbnailLabel(
@@ -128,6 +162,13 @@ export function useProjectImageThumbnails(
   return { onThumbnailError, thumbnails: { ...thumbnails, ...svgThumbnails.thumbnails } };
 }
 
+export function getCharacterAvatarAssetId(character: Character): string | undefined {
+  const expression = getCharacterDefaultExpression(character);
+  if (expression) return expression.assetId;
+  const fallback = getAdaptiveCharacterFallbackAvatarSource(character);
+  return fallback?.kind === 'image' ? fallback.assetId : undefined;
+}
+
 /** Load only the image assets that can act as a Character avatar. */
 export function useCharacterAvatarThumbnails(
   snapshot: EditorProjectSnapshot | null,
@@ -139,8 +180,8 @@ export function useCharacterAvatarThumbnails(
   const avatarAssetIds = useMemo(() => {
     const ids = new Set<string>();
     for (const character of characters) {
-      const expression = getCharacterDefaultExpression(character);
-      if (expression?.assetId) ids.add(expression.assetId);
+      const assetId = getCharacterAvatarAssetId(character);
+      if (assetId) ids.add(assetId);
     }
     return ids;
   }, [characters]);
@@ -163,6 +204,7 @@ export function useCharacterAvatarThumbnails(
 export interface CharacterAvatarProps {
   character: Character;
   thumbnail?: ThumbnailState;
+  fallbackAssetId?: string;
   className?: string;
   onThumbnailError?: (assetId: string) => void;
 }
@@ -170,16 +212,58 @@ export interface CharacterAvatarProps {
 export function CharacterAvatar({
   character,
   thumbnail,
+  fallbackAssetId,
   className,
   onThumbnailError = () => undefined,
 }: CharacterAvatarProps): React.JSX.Element {
+  const snapshot = useSyncExternalStore(
+    editorProjectStore.subscribe,
+    editorProjectStore.getSnapshot,
+    editorProjectStore.getSnapshot,
+  );
+  const [graphicPreviewState, setGraphicPreviewState] = useState<{
+    key: string;
+    result: GraphicFacePreviewResult;
+  } | null>(null);
   const defaultExpression = getCharacterDefaultExpression(character);
-  const status = thumbnail?.status ?? (defaultExpression ? 'loading' : 'missing');
-  const label = character.mode === 'adaptive-parts'
+  const adaptiveFallback =
+    !defaultExpression && !fallbackAssetId
+      ? getAdaptiveCharacterFallbackAvatarSource(character)
+      : undefined;
+  const graphicSource =
+    defaultExpression?.visualSource ??
+    (adaptiveFallback?.kind === 'fla-graphic' ? adaptiveFallback : undefined);
+  const assetId = graphicSource
+    ? undefined
+    : (defaultExpression?.assetId ??
+        fallbackAssetId ??
+        (adaptiveFallback?.kind === 'image' ? adaptiveFallback.assetId : undefined));
+  const graphicKey = graphicSource
+    ? `${snapshot?.projectRoot ?? ''}\u0000${graphicSource.animationId}\u0000${graphicSource.firstFrame}`
+    : '';
+  const graphicResolved =
+    graphicSource && snapshot
+      ? resolveCharacterFaceSourceOrNull(snapshot.project, graphicSource)
+      : null;
+  const graphicMissingInProject = Boolean(graphicSource && snapshot && !graphicResolved);
+  const activeGraphicResult =
+    graphicPreviewState?.key === graphicKey ? graphicPreviewState.result : undefined;
+  const graphicFailed = graphicMissingInProject || activeGraphicResult === 'failed';
+  const effectiveThumbnail: ThumbnailState | undefined = graphicSource
+    ? graphicFailed
+      ? { status: 'missing', reason: graphicMissingInProject ? 'source' : 'error' }
+      : activeGraphicResult === 'ready'
+        ? { status: 'ready', dataUrl: '' }
+        : { status: 'loading' }
+    : thumbnail;
+  const hasAvatar = Boolean(defaultExpression || assetId || graphicSource);
+  const status = effectiveThumbnail?.status ?? (hasAvatar ? 'loading' : 'missing');
+  const label = character.mode === 'adaptive-parts' && !hasAvatar
     ? '静态零件'
-    : thumbnailLabel(thumbnail, Boolean(defaultExpression));
-  const iconKind = getThumbnailFallbackIconKind(thumbnail, {
-    assetConfigured: Boolean(defaultExpression),
+    : thumbnailLabel(effectiveThumbnail, hasAvatar);
+  const iconKind = getThumbnailFallbackIconKind(effectiveThumbnail, {
+    assetConfigured: hasAvatar,
+    assetResolved: graphicSource ? !graphicMissingInProject : undefined,
   });
   const classes = [
     'character-identity-avatar',
@@ -195,12 +279,19 @@ export function CharacterAvatar({
       data-character-avatar="true"
       data-thumbnail-status={status}
     >
-      {defaultExpression?.visualSource ? <GraphicFacePreview source={defaultExpression.visualSource} label={character.name} /> : thumbnail?.status === 'ready' && defaultExpression ? (
+      {graphicSource && !graphicFailed ? (
+        <GraphicFacePreview
+          key={graphicKey}
+          label={character.name}
+          onThumbnailResult={(result) => setGraphicPreviewState({ key: graphicKey, result })}
+          source={graphicSource}
+        />
+      ) : thumbnail?.status === 'ready' && assetId ? (
         <img
-          alt={`${character.name} 默认表情`}
+          alt={defaultExpression ? `${character.name} 默认表情` : `${character.name} 部件`}
           decoding="async"
           loading="lazy"
-          onError={() => onThumbnailError(defaultExpression.assetId ?? '')}
+          onError={() => onThumbnailError(assetId)}
           src={thumbnail.dataUrl}
         />
       ) : (
@@ -339,7 +430,7 @@ export function CharacterIdentityOptionList({
                 selected={selected}
                 selectedLabel={selectedLabel}
                 showDefaultExpression={showDefaultExpression}
-                thumbnail={thumbnails[getCharacterDefaultExpression(character)?.assetId ?? '']}
+                thumbnail={thumbnails[getCharacterAvatarAssetId(character) ?? '']}
               />
             </button>
           );
@@ -415,7 +506,7 @@ export function CharacterIdentityPicker({
             showDefaultExpression={showDefaultExpression}
             thumbnail={
               thumbnails[
-                getCharacterDefaultExpression(selectedCharacter)?.assetId ?? ''
+                getCharacterAvatarAssetId(selectedCharacter) ?? ''
               ]
             }
           />

@@ -105,6 +105,7 @@ export interface PandaStageBridge {
     detect(projectRoot: string): Promise<ContractResponse<typeof recoveryInvoke.detect>>;
     restore: ContractInvoke<typeof recoveryInvoke.restore>;
     ignore: ContractInvoke<typeof recoveryInvoke.ignore>;
+    discard: ContractInvoke<typeof recoveryInvoke.discard>;
   };
   readonly export: {
     startProbe: ContractInvoke<typeof exportInvoke.startProbe>;

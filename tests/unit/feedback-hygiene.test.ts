@@ -157,10 +157,15 @@ describe('Issue #641 feedback hierarchy', () => {
 
   it('leaves long-running progress and save/recovery failures explicit', () => {
     const assets = readFileSync('src/renderer/features/assets/AssetLibrary.tsx', 'utf8');
+    const card = readFileSync('src/renderer/features/assets/AssetCard.tsx', 'utf8');
+    const details = readFileSync('src/renderer/features/assets/AssetDetails.tsx', 'utf8');
     const preview = readFileSync('src/renderer/shell/ProductPreviewOverlay.tsx', 'utf8');
     const shell = readFileSync('src/renderer/shell/EditorShell.tsx', 'utf8');
     const closeFlow = readFileSync('src/renderer/shell/closeProjectFlow.ts', 'utf8');
-    expect(assets).toContain('正在重新读取素材并生成缩略图…');
+    expect(assets).toContain('rebuildingThumbnails={rebuildingThumbnails}');
+    expect(card).toContain("role={rebuilding ? 'status' : undefined}");
+    expect(card).toContain('正在重建缩略图…');
+    expect(details).toContain('<span role="status">正在重建缩略图…</span>');
     expect(preview).toContain('正在准备预览…');
     expect(preview).toContain('预览素材加载中');
     expect(shell).toContain('恢复失败。');

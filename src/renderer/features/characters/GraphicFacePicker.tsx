@@ -1,5 +1,5 @@
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { isFlaGraphicDefinition, TalkingAnimationPlaybackSchema, type Character, type FlaGraphicDefinition, type TalkingAnimationPlayback, type CharacterFaceGraphicSource, type MouthPoseSource } from '../../../domain';
+import { isFlaGraphicDefinition, TalkingAnimationPlaybackSchema, type Character, type EvaluatedFlaGraphicVisual, type FlaGraphicDefinition, type TalkingAnimationPlayback, type CharacterFaceGraphicSource, type MouthPoseSource } from '../../../domain';
 import { isCharacterTalkingSourceAvailable, resolveCharacterFaceSourceOrNull } from '../../../domain/selectors/characterFaceSource';
 import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/animationSourceTimeline';
 import { hasFlaGraphicTemporalPlayback } from '../../../domain/evaluate-shot-at-time';
@@ -13,8 +13,9 @@ import './graphic-face-picker.css';
 export type GraphicFacePreviewResult = 'pending' | 'ready' | 'failed';
 
 /** Uses the same structured renderer and decoded-image cache contract as Stage. */
-export function GraphicFacePreview({ source, label = '表情预览', onResult, onThumbnailResult }: {
+export function GraphicFacePreview({ source, evaluatedGraphic, label = '表情预览', onResult, onThumbnailResult }: {
   source: Extract<MouthPoseSource, { kind: 'fla-graphic' }>;
+  evaluatedGraphic?: EvaluatedFlaGraphicVisual;
   label?: string;
   onResult?: (snapshot: EditorProjectSnapshot, result: GraphicFacePreviewResult) => void;
   onThumbnailResult?: (result: GraphicFacePreviewResult) => void;
@@ -40,7 +41,7 @@ export function GraphicFacePreview({ source, label = '表情预览', onResult, o
     return () => observer.disconnect();
   }, [checkPreview]);
   const active = visible || checkPreview;
-  const graphic = resolved?.flaGraphic;
+  const graphic = evaluatedGraphic ?? resolved?.flaGraphic;
   const requiredIds = useMemo(() => new Set([
     ...(graphic?.resourceAssetIds ?? []),
     ...(resolved?.assetId ? [resolved.assetId] : []),
@@ -117,9 +118,10 @@ export function GraphicFacePreview({ source, label = '表情预览', onResult, o
   return <canvas ref={canvas} width={width} height={height} role="img" aria-label={failed || !resolved ? `${label}：素材不可用` : label} data-first-frame={source.firstFrame} />;
 }
 
-export function TalkingAnimationPicker({ animationId, playback, onApply, disabled, forClaim = false, forExpression = false }: {
+export function TalkingAnimationPicker({ animationId, playback, onApply, disabled, active = true, forClaim = false, forExpression = false }: {
   animationId?: string;
   playback?: TalkingAnimationPlayback;
+  active?: boolean;
   forClaim?: boolean;
   forExpression?: boolean;
   onApply: (animationId: string | null, playback?: TalkingAnimationPlayback) => void;
@@ -131,9 +133,17 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
   const [previewRest, setPreviewRest] = useState(false);
   const [open, setOpen] = useState(forExpression);
   const titleId = useId();
+  const playbackKey = JSON.stringify(playback ?? null);
+  useEffect(() => {
+    setDraft(null);
+    setDraftPlayback(undefined);
+    setPreviewRest(false);
+  }, [animationId, playbackKey]);
   const animations = snapshot?.project.animations.filter(animation =>
     isFlaGraphicDefinition(animation) ? hasFlaGraphicTemporalPlayback(animation) : animation.frames.length > 1,
   ) ?? [];
+  const boundAnimation = animationId ? snapshot?.project.animations.find(animation => animation.id === animationId) : undefined;
+  const boundAvailable = Boolean(animationId && snapshot && isCharacterTalkingSourceAvailable(snapshot.project, animationId, playback));
   const selected = animations.find(animation => animation.id === (draft ?? animationId));
   const selectedPlayback = draftPlayback ?? (selected?.id === animationId ? playback : undefined);
   const total = selected ? resolveFlaGraphicPreviewTimeline(selected, true).totalFrames : 1;
@@ -143,14 +153,37 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
     setDraftPlayback({ ...settings, ...value });
     setPreviewRest(false);
   };
+  const closePicker = (): void => {
+    setDraft(null);
+    setDraftPlayback(undefined);
+    setPreviewRest(false);
+    setOpen(false);
+  };
   return (
     <div className="graphic-face-picker">
-      {!forExpression ? <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => {
-        setDraft(null);
-        setDraftPlayback(undefined);
-        setPreviewRest(false);
-        setOpen(!open);
-      }}>{forClaim ? '选择说话片段' : '说话动画'}</Button> : null}
+      {!forExpression ? (
+        <div className="graphic-face-picker-header">
+          <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => {
+            setDraft(null);
+            setDraftPlayback(undefined);
+            setPreviewRest(false);
+            setOpen(!open);
+          }}>{forClaim ? '选择说话片段' : '绑定说话动画'}</Button>
+          {!forClaim && animationId ? (
+            <Button variant="secondary" disabled={disabled} onClick={() => {
+              onApply(null, undefined);
+              closePicker();
+            }}>解除绑定</Button>
+          ) : null}
+        </div>
+      ) : null}
+      {!forClaim && !forExpression && animationId ? (
+        <span className="graphic-face-picker-summary" role={!boundAvailable ? 'status' : undefined}>
+          {boundAnimation && boundAvailable
+            ? `${boundAnimation.name}${playback ? ` · 第 ${playback.firstFrame + 1}–${playback.lastFrame + 1} 帧` : ''}`
+            : '通用说话动画不可用，当前回退至原表情与口型。'}
+        </span>
+      ) : null}
       {open && snapshot ? (
         <div className="graphic-face-options">
           <label>
@@ -199,24 +232,32 @@ export function TalkingAnimationPicker({ animationId, playback, onApply, disable
               {settings.restFrame !== undefined ? <Button variant="secondary" aria-pressed={previewRest}
                 onClick={() => setPreviewRest(!previewRest)}>查看静止帧</Button> : null}
             </div>
-            <AnimationPreview key={selected.id} animation={selected} project={snapshot.project} projectRoot={snapshot.projectRoot}
+            <AnimationPreview key={selected.id} active={active} animation={selected} project={snapshot.project} projectRoot={snapshot.projectRoot}
               titleId={titleId} playback={appliedPlayback} stillFrame={previewRest ? settings.restFrame : undefined} />
           </> : null}
-          <Button disabled={disabled || ((selected?.id ?? undefined) === animationId &&
-            JSON.stringify(selected ? appliedPlayback : undefined) === JSON.stringify(playback))} onClick={() => {
-            onApply(selected?.id ?? null, selected ? appliedPlayback : undefined);
-            if (!forExpression) setOpen(false);
-          }}>{forClaim ? '选用这段' : '应用说话动画'}</Button>
+          <div className="graphic-face-pagination">
+            {!forExpression ? <Button variant="secondary" onClick={closePicker}>取消</Button> : null}
+            <Button disabled={disabled || ((selected?.id ?? undefined) === animationId &&
+              JSON.stringify(selected ? appliedPlayback : undefined) === JSON.stringify(playback))} onClick={() => {
+              onApply(selected?.id ?? null, selected ? appliedPlayback : undefined);
+              setDraft(null);
+              setDraftPlayback(undefined);
+              setPreviewRest(false);
+              if (!forExpression) closePicker();
+            }}>{forClaim ? '选用这段' : '应用'}</Button>
+          </div>
         </div>
       ) : null}
     </div>
   );
 }
 
-export function ExpressionTalkingAnimationPicker({ character, disabled, onApply }: {
+export function ExpressionTalkingAnimationPicker({ character, disabled, active = true, onApply, onSelectExpression }: {
   character: Character;
   disabled?: boolean;
+  active?: boolean;
   onApply: (expressionId: string, animationId: string | null, playback?: TalkingAnimationPlayback) => void;
+  onSelectExpression?: (expressionId: string) => void;
 }): React.JSX.Element | null {
   const [open, setOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string>();
@@ -225,15 +266,36 @@ export function ExpressionTalkingAnimationPicker({ character, disabled, onApply 
   const expression = expressions.find((entry) => entry.id === selectedId) ?? expressions[0];
   if (!expression) return null;
   const source = character.expressionTalkingSources?.[expression.id];
+  const sourceAnim = source ? snapshot?.project.animations.find((animation) => animation.id === source.animationId) : undefined;
+  const sourceAvailable = Boolean(source && snapshot && isCharacterTalkingSourceAvailable(snapshot.project, source.animationId, source.playback));
   return <div className="graphic-face-picker">
-    <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => setOpen(!open)}>表情专属说话</Button>
+    <Button variant="secondary" aria-expanded={open} disabled={disabled} onClick={() => {
+      const nextOpen = !open;
+      setOpen(nextOpen);
+      if (nextOpen) onSelectExpression?.(expression.id);
+    }}>表情专属说话动画</Button>
     {open ? <>
-      <label>表情 <select value={expression.id} onChange={(event) => setSelectedId(event.target.value)}>
+      <label>表情 <select value={expression.id} onChange={(event) => {
+        setSelectedId(event.target.value);
+        onSelectExpression?.(event.target.value);
+      }}>
         {expressions.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
       </select></label>
-      {source && snapshot && !isCharacterTalkingSourceAvailable(snapshot.project, source.animationId, source.playback)
-        ? <p role="status">专属说话动画不可用。{character.talkingAnimationId ? '当前沿用角色通用来源。' : '当前沿用原表情与口型。'}</p> : null}
-      <TalkingAnimationPicker key={expression.id} forExpression animationId={source?.animationId} playback={source?.playback}
+      {source ? (
+        <div className="graphic-face-picker-header">
+          {sourceAvailable && sourceAnim ? (
+            <span className="graphic-face-picker-summary">
+              {sourceAnim.name}{source.playback ? ` · 第 ${source.playback.firstFrame + 1}–${source.playback.lastFrame + 1} 帧` : ''}
+            </span>
+          ) : (
+            <p role="status">专属说话动画不可用。{character.talkingAnimationId ? '当前沿用角色通用来源。' : '当前沿用原表情与口型。'}</p>
+          )}
+          <Button variant="secondary" disabled={disabled} onClick={() => onApply(expression.id, null, undefined)}>
+            {character.talkingAnimationId ? '恢复通用' : '解除绑定'}
+          </Button>
+        </div>
+      ) : null}
+      <TalkingAnimationPicker key={expression.id} active={active} forExpression animationId={source?.animationId} playback={source?.playback}
         disabled={disabled} onApply={(id, playback) => onApply(expression.id, id, playback)} />
     </> : null}
   </div>;

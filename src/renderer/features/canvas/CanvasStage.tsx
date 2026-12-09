@@ -1,4 +1,5 @@
 import { CanvasPropertyPreviewContext } from '../properties/CanvasPropertyPreview';
+import { isEditableKeyboardTarget, isMenuOrModalKeyboardTarget } from '../../ui/keyboard';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
@@ -460,6 +461,9 @@ export function CanvasStage({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
+  const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
+  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
+  const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const armDraft = useCharacterArmAssembly();
   const { setAssembly, readAssemblyParts, chainId: armChainId } = useCharacterArmTool({
     projectInstanceId, shotId: currentShotId ?? '', layerId: selectedLayerId ?? '',
@@ -470,6 +474,7 @@ export function CanvasStage({
     armDraft.target.chainId === armChainId &&
     armDraft.revision === snapshot?.revision && armShot &&
     armDraft.timeMs === resolveTimelineFrameTime(timelineUi.currentTimeMs, armShot.durationMs) &&
+    !selectedBoneId && !characterNodeSelected &&
     !positionAuthoringSession && !storedFlaGraphicEditScope ? armDraft : undefined;
   useLayoutEffect(() => {
     if (armDraft && !armAssembly) setAssembly?.(current => current === armDraft ? undefined : current);
@@ -478,7 +483,15 @@ export function CanvasStage({
   useEffect(() => {
     if (!assemblingArm) return;
     function onKey(event: KeyboardEvent): void {
-      if (event.key !== 'Escape' || event.defaultPrevented || hasVisibleModal()) return;
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        hasVisibleModal() ||
+        isEditableKeyboardTarget(event.target) ||
+        isMenuOrModalKeyboardTarget(event.target)
+      ) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setAssembly?.(undefined);
@@ -494,11 +507,8 @@ export function CanvasStage({
   const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
     curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
-  const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
-  const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
-  const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
   const [motionError, setMotionError] = useState('');
   const opacityPreview = useOpacityPreview();
   const depthPreview = useDepthPreview();

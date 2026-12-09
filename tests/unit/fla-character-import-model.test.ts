@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { FlaRenderableTargetCatalogEntry } from '../../src/shared/fla-static-snapshot-api';
-import { isR05SafeGraphicCandidateId } from '../../src/shared/fla-character-import-safe-graphic-targets';
 import {
   getCharacterImportEntries,
   getSelectableCharacterImportCandidateCount,
@@ -31,7 +30,7 @@ function entry(
 }
 
 describe('F1-04 character target selection', () => {
-  it('keeps Scene targets and only the two source-bound R05 Graphic roots', () => {
+  it('keeps Scene targets and supported initial-frame Graphic roots referenced by the Scene', () => {
     const scene = entry('scene0001', 'scene');
     const graphic = entry('graphic01', 'graphic-symbol');
     const com2 = entry(
@@ -49,7 +48,7 @@ describe('F1-04 character target selection', () => {
       'fla-render-target-c9dd05a67121cb1500b7ff28946b1aaefe374a04e242655ad818103dacaaabea',
       'scene-referenced-graphic',
     );
-    const unrelatedRoot = entry(
+    const referencedRoot = entry(
       'other-root', 'graphic-symbol', true, false,
       'fla-render-target-other-root0000',
       'scene-referenced-graphic',
@@ -57,8 +56,10 @@ describe('F1-04 character target selection', () => {
     const timeline = entry('timeline1', 'timeline');
 
     expect(getCharacterImportEntries([
-      scene, graphic, com2, com12, unsupportedCom20, unrelatedRoot, timeline,
-    ])).toEqual([scene, com2, com12]);
+      scene, graphic, com2, com12, unsupportedCom20, referencedRoot,
+      { ...referencedRoot, target: { ...referencedRoot.target, frameCount: 2, selectedFrameIndex: 1 } },
+      timeline,
+    ])).toEqual([scene, com2, com12, referencedRoot]);
   });
 
   it('auto-prepares the only supported, nonblank Scene candidate', () => {
@@ -80,12 +81,11 @@ describe('F1-04 character target selection', () => {
     expect(getSelectableCharacterImportCandidateCount([first, second])).toBe(2);
   });
 
-  it('does not treat an allowed source ID as safe when it is not a scene-referenced Graphic', () => {
+  it('does not accept a Graphic without a Scene reference', () => {
     const graphic = entry(
       'com2', 'graphic-symbol', true, false,
       'fla-render-target-e5db7116dc714b4d5dd6d71a8a711899bfd1d9d28efb9a3974978657b2d885fe',
     );
-    expect(isR05SafeGraphicCandidateId(graphic.target.renderTargetId)).toBe(true);
     expect(getCharacterImportEntries([graphic])).toEqual([]);
   });
 });

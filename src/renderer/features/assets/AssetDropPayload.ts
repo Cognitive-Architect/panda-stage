@@ -8,6 +8,7 @@ export const ASSET_DRAG_MIME =
   'application/x-panda-stage-asset' as const;
 export const ANIMATION_DRAG_CONTEXT_MIME =
   'application/x-panda-stage-animation-context' as const;
+const ASSET_BROWSER_DRAG_CONTEXT_MIME = 'application/x-panda-stage-asset-browser-context';
 
 const AnimationDropTargetSchema = z
   .object({
@@ -25,6 +26,22 @@ const AnimationDropContextSchema = AnimationDropTargetSchema.extend({
 
 export type AnimationDropTarget = z.infer<typeof AnimationDropTargetSchema>;
 export type AnimationDropContext = z.infer<typeof AnimationDropContextSchema>;
+
+export function writeAssetBrowserDropTarget(dataTransfer: Pick<DataTransfer, 'setData'>, target: AnimationDropTarget): void {
+  dataTransfer.setData(ASSET_BROWSER_DRAG_CONTEXT_MIME, JSON.stringify(AnimationDropTargetSchema.parse(target)));
+}
+
+export function isCurrentAssetBrowserDrop(dataTransfer: Pick<DataTransfer, 'types' | 'getData'>, target: AnimationDropTarget | null): boolean {
+  if (!dataTransfer.types.includes(ASSET_BROWSER_DRAG_CONTEXT_MIME)) return true;
+  if (!target) return false;
+  try {
+    const origin = AnimationDropTargetSchema.parse(JSON.parse(dataTransfer.getData(ASSET_BROWSER_DRAG_CONTEXT_MIME)));
+    return origin.projectId === target.projectId && origin.projectInstanceId === target.projectInstanceId &&
+      origin.projectRevision === target.projectRevision && origin.shotId === target.shotId;
+  } catch {
+    return false;
+  }
+}
 
 export { AssetDropPayloadSchema };
 export type { AssetDropPayload };

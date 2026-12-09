@@ -129,7 +129,9 @@ describe('Issue #1407 Wave A/B Final Polish Review Fixes', () => {
         });
 
       const container = mountElement(renderControls());
+      openDetails(container.querySelector<HTMLDetailsElement>('.shot-camera-control')!);
       const x1Input = container.querySelector<HTMLInputElement>('[aria-label="X1"]')!;
+      openDetails(x1Input.closest('details')!);
       expect(x1Input.value).toBe('0.3333');
 
       // 1) Focus + blur without edit => no revision/History, exact 1/3 preserved
@@ -170,6 +172,7 @@ describe('Issue #1407 Wave A/B Final Polish Review Fixes', () => {
       rerenderElement(renderControls());
 
       const winX1Input = container.querySelector<HTMLInputElement>('[aria-label="X1"]')!;
+      openDetails(winX1Input.closest('details')!);
       const initialFormatted = winX1Input.value;
 
       act(() => {

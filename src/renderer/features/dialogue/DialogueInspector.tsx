@@ -11,13 +11,14 @@ import {
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
+import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { shotStore } from '../../stores/shotStore';
 const subtitleStyleService = new SubtitleStyleService();
 import { DecorativeIcon } from '../../ui';
 import { SubtitleStyleControls } from '../subtitles/SubtitleStyleControls';
 import {
   CharacterAvatar,
-  getCharacterDefaultExpression,
+  getCharacterAvatarAssetId,
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
 import {
@@ -160,12 +161,18 @@ interface DialogueInspectorError {
 export function DialogueInspector({
   dialogueId,
   presentation = 'inspector',
+  docked = false,
+  readOnly = false,
 }: {
   dialogueId: string;
+  docked?: boolean;
+  readOnly?: boolean;
   presentation?:
     | DialogueInspectorPresentation
     | DialogueInspectorLandscapePresentation;
 }): React.JSX.Element {
+  const panelRef = useRef<HTMLDivElement>(null);
+  const instance = editorProjectStore.getProjectInstanceId();
   const timelinePresentation = presentation === 'timeline';
   const propertiesPresentation = presentation === 'properties';
   const landscapePresentation = presentation === 'landscape';
@@ -327,11 +334,18 @@ export function DialogueInspector({
     subtitleStyle ?? { fontSize: 44, maxWidth: 1_420 },
   ).warning;
 
+  const isCurrentDockedTarget = (): boolean => !docked || (!readOnly && panelRef.current?.isConnected === true &&
+    !panelRef.current.closest('[inert], [hidden]') &&
+    editorProjectStore.getProjectInstanceId() === instance &&
+    shotStore.getCurrentShotId() === shot.id &&
+    dialogueSelectionStore.getSelectedDialogueId() === dialogue.id);
+
   const report = (
     scope: DialogueInspectorErrorScope,
     action: () => void,
     fallback: string,
   ): boolean => {
+    if (!isCurrentDockedTarget()) return false;
     try {
       action();
       setError(null);
@@ -630,6 +644,12 @@ export function DialogueInspector({
 
   const commitText = (): void => {
     focusedRef.current = false;
+    if (!isCurrentDockedTarget()) return;
+    if (docked) {
+      const live = editorProjectStore.getSnapshot()?.project.shots.find(candidate => candidate.id === shot.id)
+        ?.dialogues.find(candidate => candidate.id === dialogue.id);
+      if (live?.text !== dialogue.text) return;
+    }
     const trimmed = text.trim();
     if (!trimmed) {
       setText(dialogue.text);
@@ -769,7 +789,7 @@ export function DialogueInspector({
                 onThumbnailError={onCharacterThumbnailError}
                 thumbnail={
                   characterThumbnails[
-                    getCharacterDefaultExpression(character)?.assetId ?? ''
+                    getCharacterAvatarAssetId(character) ?? ''
                   ]
                 }
               />
@@ -1331,8 +1351,13 @@ export function DialogueInspector({
   }
 
   if (landscapePresentation) {
+    const SecondarySection = docked ? 'details' : 'section';
+    const SecondaryHeading = docked ? 'summary' : 'div';
     return (
       <div
+        ref={panelRef}
+        data-docked={docked || undefined}
+        inert={readOnly || undefined}
         className="dialogue-inspector dialogue-inspector-landscape dialogue-inspector-landscape-properties"
         data-dialogue-id={dialogue.id}
         data-testid="dialogue-inspector"
@@ -1545,14 +1570,14 @@ export function DialogueInspector({
           )}
         </section>
 
-        <section
+        <SecondarySection
           className="dialogue-properties-section dialogue-landscape-properties-section dialogue-landscape-properties-speaker-section"
           data-testid="dialogue-inspector-speaker-section"
         >
-          <div className="dialogue-properties-section-heading">
+          <SecondaryHeading className="dialogue-properties-section-heading">
             <DecorativeIcon icon={UserRound} size={18} />
-            <h3>角色</h3>
-          </div>
+            {docked ? <><strong>角色</strong><span className="dialogue-docked-speaker">{speakerName}</span></> : <h3>角色</h3>}
+          </SecondaryHeading>
           <label className="dialogue-field">
             <DialogueSpeakerControl
               ariaLabel="字幕角色"
@@ -1598,26 +1623,26 @@ export function DialogueInspector({
               {error.message}
             </p>
           ) : null}
-        </section>
+        </SecondarySection>
 
-        <section
+        <SecondarySection
           className="dialogue-properties-section dialogue-properties-audio-section dialogue-landscape-properties-section dialogue-landscape-properties-audio-section"
           data-testid="dialogue-inspector-audio-section"
         >
-          <div className="dialogue-properties-section-heading">
+          <SecondaryHeading className="dialogue-properties-section-heading">
             <DecorativeIcon icon={Volume2} size={18} />
-            <h3>配音</h3>
-          </div>
+            {docked ? <strong>配音</strong> : <h3>配音</h3>}
+          </SecondaryHeading>
           {audioBindingControl}
           {mouthPoseDraftControl}
-        </section>
+        </SecondarySection>
 
         <div className="dialogue-properties-actions dialogue-landscape-properties-actions">
           <button
             aria-label={`删除字幕：${speakerName}：${dialogue.text}`}
             className="dialogue-delete"
             data-testid="dialogue-inspector-delete"
-            onClick={() => dialogueStore.remove(dialogue.id)}
+            onClick={() => { if (isCurrentDockedTarget()) dialogueStore.remove(dialogue.id); }}
             type="button"
           >
             <span className="ui-icon-label">
@@ -1653,7 +1678,7 @@ export function DialogueInspector({
             onThumbnailError={onCharacterThumbnailError}
             thumbnail={
               characterThumbnails[
-                getCharacterDefaultExpression(character)?.assetId ?? ''
+                getCharacterAvatarAssetId(character) ?? ''
               ]
             }
           />

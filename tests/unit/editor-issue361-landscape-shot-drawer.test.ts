@@ -51,7 +51,8 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
       }),
     );
 
-    expect(item).toContain('className="shot-list-item-actions"');
+    expect(item).toContain('className="shot-list-item-actions-slot"');
+    expect(item).toContain('className="shot-list-item-main"');
     expect(item).not.toContain('shot-list-item-context');
     expect(quickActions).not.toContain('已选镜头');
     expect(quickActions).toContain('className="shot-quick-edit-field"');
@@ -63,7 +64,9 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
     expect(markup).toContain('data-testid="shot-selected-actions"');
     expect(markup).not.toContain('已选镜头');
     expect(markup).not.toContain('局部修改会先应用到当前项目');
-    expect(styles).toContain('shot-list-item-actions');
+    expect(styles).toContain(
+      "@import './styles/features/shots/s18-01--compact-shot-list.css';",
+    );
     expect(styles).not.toContain('border-left: 2px solid rgb(131 211 154 / 62%)');
   });
 
@@ -85,7 +88,8 @@ describe('Issue #361 landscape Shot drawer corrective polish', () => {
     ]) {
       expect(manager).toContain(mutation);
     }
-    expect(manager).toContain("presentation === 'landscape' ? null");
+    expect(manager).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
+    expect(manager).toContain('{compactList ? null');
     expect(manager).toContain('<ShotEditor');
     expect(quickActions).toContain('onRename(nameInput)');
     expect(quickActions).toContain('onSetDuration(durationMs)');

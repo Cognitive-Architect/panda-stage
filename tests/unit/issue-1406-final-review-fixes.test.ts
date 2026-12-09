@@ -908,7 +908,12 @@ describe('Issue #1406 Wave A/B Final Review Fixes', () => {
       expect(select.value).toBe(OVR_B);
       expect(deleteBtn.disabled).toBe(false);
 
-      // Viewing / selecting never writes Project or History
+      container = mountElement(createElement(ShotCameraControls, { shot, timeMs: 1_200, embedded: true }));
+      const identity = container.querySelector('[data-testid="camera-inspector-context"]')!;
+      expect(identity.closest('details')?.dataset.cameraContext).toBe('override');
+      expect(identity.textContent).toContain('相机接管段');
+      expect(identity.textContent).toContain('00:01.500 – 00:02.000');
+      expect(container.querySelector<HTMLSelectElement>('select[aria-label="接管段"]')!.value).toBe(OVR_B);
       expect(editorProjectStore.getSnapshot()).toBe(snap);
       expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
     });

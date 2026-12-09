@@ -90,10 +90,19 @@ function createTestContext() {
 }
 
 describe('createCharacterFromPreparedParts recovery', () => {
-  it('returns a committed identity-only receipt without replacing the renderer Project', async () => {
+  it.each(['EDITABLE_PARTS_READY', 'WHOLE_IMAGE_ONLY'] as const)('returns the %s receipt without replacing the renderer Project', async (capability) => {
     const context = createTestContext();
+    const preview = capability === 'EDITABLE_PARTS_READY' ? context.preview : {
+      ...context.preview,
+      capability,
+      canCreateWholeImageCharacter: true as const,
+      partPreviews: [] as [],
+      reassembledPreview: null,
+      reason: 'Only a whole Graphic image is available.',
+    };
     const createCharacterFromParts = vi.fn(async (request: FlaCharacterCreateRequest): Promise<FlaCharacterCreateResponse> => {
       expect(request.operationId).toBe(context.operationId);
+      expect(request.confirmation.capability).toBe(capability);
       return {
         ok: true,
         status: 'COMMITTED',
@@ -108,7 +117,7 @@ describe('createCharacterFromPreparedParts recovery', () => {
     const ensureMainSnapshot = vi.fn(async () => undefined);
 
     const result = await createCharacterFromPreparedParts({
-      preview: context.preview,
+      preview,
       name: 'Sample A',
       operationId: context.operationId,
       api: { createCharacterFromParts, getCharacterCreateStatus },

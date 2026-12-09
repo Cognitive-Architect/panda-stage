@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Copy, Diamond, Folder, Image, Layers, Link2, LockKeyhole, Plus, X } from 'lucide-react';
 import {
   assessFlaGraphicSubtreeCandidate,
   buildAdaptivePartsFromFlaGraphicSubtrees,
@@ -21,7 +21,8 @@ import { characterStore } from '../../stores/characterStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
-import { DecorativeIcon } from '../../ui';
+import { shotStore } from '../../stores/shotStore';
+import { Button, DecorativeIcon, IconButton } from '../../ui';
 import { getCachedFlaSvgAssetText } from '../canvas/canvasImageResources';
 import {
   getFlaGraphicNodeAtPath,
@@ -137,7 +138,16 @@ function layerIndexOfNodePath(
   return null;
 }
 
-export function FlaGraphicStructureTree(): React.JSX.Element | null {
+export function FlaGraphicStructureTree({
+  defaultOpen = true,
+  forceOpen = false,
+  onOpenChange,
+}: {
+  defaultOpen?: boolean;
+  forceOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+} = {}): React.JSX.Element | null {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
   const { snapshot, target, scope, path, regionRef } = useStructuredGraphicSelection();
   const frameShapeOverrides = useMemo(
     () =>
@@ -169,6 +179,8 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
   // The independent-copy confirmation describes a Definition switch that the
   // target/session reset below would otherwise clear immediately.
   const [instanceCopyNotice, setInstanceCopyNotice] = useState<string | null>(null);
+  const [copyRequest, setCopyRequest] = useState<{ targetKey: string; revision: number; instance: number | null } | null>(null);
+  const copyTrigger = useRef<HTMLButtonElement>(null);
   const [nativePicker, setNativePicker] = useState<NativePickerState | null>(null);
   const [nativePickerError, setNativePickerError] = useState<string | null>(null);
   const [targetLayerIndex, setTargetLayerIndex] = useState<number | null>(null);
@@ -186,6 +198,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     setNativePicker(null);
     setNativePickerError(null);
     setTargetLayerIndex(null);
+    setCopyRequest(null);
   }, [target?.sessionKey, target?.frameOrdinal]);
   useEffect(() => {
     // A different instance/layer no longer owns the last copy notice.
@@ -330,6 +343,16 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
       editMode: scope?.editMode ?? 'instance', frameOrdinal: target.frameOrdinal, path: scopePath });
     selectionStore.setSelectedStructuredNodeSelection(selectedPath, selectedRegion);
   };
+  const returnToParentScope = (): void => {
+    if (!scope || selectionStore.getStructuredEditScope() !== scope) return;
+    const next = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
+    if (next.nextScopePath) setScope(next.nextScopePath, next.nextSelectedNodePath);
+    else {
+      selectionStore.setStructuredEditScope(null);
+      selectionStore.setSelectedStructuredNodeSelection(null, null);
+      setNativeNotice(null);
+    }
+  };
   const renderRow = (row: StructureTreeRow, depth: number): React.JSX.Element => {
     const open = expanded.has(row.key);
     const selected = selectedKey === row.key;
@@ -365,9 +388,7 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
           if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.currentTarget.click(); }
           if (event.key === 'Escape' && scope) {
             event.stopPropagation();
-            const next = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
-            if (next.nextScopePath) setScope(next.nextScopePath, next.nextSelectedNodePath);
-            else { selectionStore.setStructuredEditScope(null); selectionStore.setSelectedStructuredNodeSelection(null, null); }
+            returnToParentScope();
           }
         }}>
         {row.children.length ? <button type="button" tabIndex={-1} aria-label={`${open ? '收起' : '展开'}${row.label}`}
@@ -501,19 +522,36 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
    * scope/selection is re-resolved onto the private copy and shared editing is
    * then safe because the copy is no longer shared with other instances.
    */
+  const confirmingCopy = copyRequest?.targetKey === target.key &&
+    copyRequest.revision === snapshot?.revision && copyRequest.instance === editorProjectStore.getProjectInstanceId() &&
+    scope?.editMode !== 'definition' && !target.layer.locked;
   const handleMakeInstanceDefinitionIndependent = (): void => {
+    const currentScope = selectionStore.getStructuredEditScope();
+    const currentSnapshot = editorProjectStore.getSnapshot();
+    const currentLayer = currentSnapshot?.project.shots
+      .find((candidate) => candidate.id === target.shotId)
+      ?.layers.find((candidate) => candidate.id === target.layerId);
+    if (currentScope?.editMode === 'definition') {
+      setCopyRequest(null);
+      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
+      return;
+    }
+    if (currentLayer?.locked) {
+      setCopyRequest(null);
+      setExtractError('当前实例图层已锁定，无法建立独立副本。');
+      return;
+    }
+    if (!confirmingCopy || !copyTrigger.current?.isConnected || copyTrigger.current.closest('[inert], [hidden]') ||
+      currentSnapshot !== snapshot ||
+      shotStore.getCurrentShotId() !== target.shotId ||
+      selectionStore.getSelectedLayerId() !== target.layerId ||
+      currentScope !== scope ||
+      !currentLayer) return;
+    setCopyRequest(null);
     setExtractError(null);
     setNativeNotice(null);
     setNativePickerError(null);
     if (!isNativeDefinition) return;
-    if (scope?.editMode === 'definition') {
-      setExtractError('当前处于共享编辑，请先退出共享编辑，再为实例建立独立副本。');
-      return;
-    }
-    if (target.layer.locked) {
-      setExtractError('当前实例图层已锁定，无法建立独立副本。');
-      return;
-    }
     let copied: { animationId: string; name: string };
     try {
       copied = layerStore.duplicateNativeGraphicDefinitionForInstance({
@@ -949,8 +987,27 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
     }
   };
 
-  return <details className="right-inspector-section fla-structure-section" open data-testid="fla-structure-inspector">
+  const sectionOpen = forceOpen || (onOpenChange ? defaultOpen : uncontrolledOpen);
+  return <details
+    className="right-inspector-section fla-structure-section"
+    open={sectionOpen}
+    onToggle={(event) => {
+      const next = event.currentTarget.open;
+      if (forceOpen) return;
+      if (onOpenChange) onOpenChange(next);
+      else setUncontrolledOpen(next);
+    }}
+    data-testid="fla-structure-inspector"
+  >
     <summary>结构</summary>
+    {scope && <div className="fla-subtree-action-row" data-testid="graphic-structure-context">
+      <IconButton aria-label={scope.path.length ? '返回上一级元件结构' : '返回元件实例属性'}
+        icon={<DecorativeIcon icon={ArrowLeft} size={14} />} variant="secondary" onClick={returnToParentScope} />
+      <span>{isDefinitionEditing ? '共享定义' : '实例内部'}</span>
+      <span>{target.heldExposure
+        ? `显示第 ${target.exposureFrameOrdinal + 1} 帧 · 编辑第 ${target.frameOrdinal + 1} 帧`
+        : `第 ${target.frameOrdinal + 1} 帧`}</span>
+    </div>}
     {scope && scope.path.length > 0 ? <nav aria-label="元件层级" className="fla-structure-breadcrumb">
       <button type="button" onClick={() => setScope([], null)}>{target.animation.name}</button>
       {scope.path.map((_, index) => { const ancestor = scope.path.slice(0, index + 1); return <span key={JSON.stringify(ancestor)}> › <button type="button"
@@ -1034,14 +1091,30 @@ export function FlaGraphicStructureTree(): React.JSX.Element | null {
             <button
               className="fla-subtree-stage-button"
               data-testid="native-definition-copy-for-instance"
-              onClick={handleMakeInstanceDefinitionIndependent}
+              ref={copyTrigger}
+              aria-expanded={confirmingCopy}
+              disabled={target.layer.locked}
+              onClick={() => {
+                if (!snapshot) return;
+                setCopyRequest({ targetKey: target.key, revision: snapshot.revision, instance: editorProjectStore.getProjectInstanceId() });
+              }}
               title="复制当前共享元件为一个只属于此实例的独立副本，之后可安全添加或替换内容"
               type="button"
             >
               <Copy aria-hidden="true" size={14} />
-              独立此实例的 Definition 副本
+              为此实例建立独立副本
             </button>
           </div>
+          {confirmingCopy && <div className="fla-subtree-note" role="group" aria-label="确认建立独立副本">
+            <p>仅将「{target.layer.name}」改为引用新副本。其他实例继续使用原定义。</p>
+            <div className="fla-subtree-action-row">
+              <Button type="button" data-testid="native-definition-confirm-copy" onClick={handleMakeInstanceDefinitionIndependent}>建立副本</Button>
+              <Button type="button" variant="secondary" data-testid="native-definition-cancel-copy" onClick={() => {
+                setCopyRequest(null);
+                copyTrigger.current?.focus();
+              }}>取消</Button>
+            </div>
+          </div>}
         </div>
       )
     ) : null}

@@ -46,7 +46,8 @@ describe('Issue #360 landscape Shot drawer', () => {
     expect(manager).toContain('<ShotQuickActions');
     expect(list).toContain('selectedActions?: ReactNode');
     expect(list).toContain('compactDuration?: boolean');
-    expect(item).toContain('className="shot-list-item-actions"');
+    expect(item).toContain('className="shot-list-item-actions-slot"');
+    expect(item).toContain('className="shot-list-item-main"');
     expect(item).toContain('formatCompactShotDuration');
     expect(quickActions).toContain('data-testid="shot-quick-rename"');
     expect(quickActions).toContain('data-testid="shot-quick-duration"');
@@ -69,7 +70,9 @@ describe('Issue #360 landscape Shot drawer', () => {
     expect(styles).toContain('.right-activity-rail');
     expect(styles).toContain('shot-list-item-selected');
     expect(styles).toContain('shot-quick-actions');
-    expect(styles).toContain('shot-list-item-actions');
+    expect(styles).toContain(
+      "@import './styles/features/shots/s18-01--compact-shot-list.css';",
+    );
     expect(styles).not.toContain('border-left: 2px solid rgb(131 211 154 / 62%)');
     expect(styles).toContain('min-height: 44px;');
     expect(styles).toContain('writing-mode: vertical-rl;');

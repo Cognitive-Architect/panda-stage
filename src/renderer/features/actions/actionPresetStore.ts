@@ -102,6 +102,36 @@ export class ActionPresetStore {
     });
     return value;
   }
+
+  preview(
+    presetId: ActionPresetId,
+    params: CreatePresetEventsParams = {},
+  ): { ok: true; project: Project } | { ok: false; errors?: string[] } {
+    const snapshot = editorProjectStore.getSnapshot();
+    if (!snapshot) {
+      return { ok: false, errors: ['尚未打开项目。'] };
+    }
+    const shotId = shotStore.getCurrentShotId();
+    if (!shotId) {
+      return { ok: false, errors: ['请先选择一个镜头。'] };
+    }
+    const layerId = selectionStore.getSelectedLayerId();
+    if (!layerId) {
+      return { ok: false, errors: ['请先选择一个非背景图层。'] };
+    }
+
+    const transformed = transformActionPresetApplication(
+      snapshot.project,
+      shotId,
+      layerId,
+      presetId,
+      params,
+    );
+    if (!transformed.ok) {
+      return { ok: false, errors: transformed.errors };
+    }
+    return { ok: true, project: transformed.project };
+  }
 }
 
 export const actionPresetStore = new ActionPresetStore();

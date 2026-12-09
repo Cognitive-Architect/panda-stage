@@ -218,7 +218,7 @@ it('registers the first action from the character list and protects a pending as
     .find((button) => button.textContent?.trim() === text)!;
   await act(async () => root.render(createElement(Workspace)));
   const character = [...container.querySelectorAll('button')].find((button) => button.textContent?.includes('小师妹试装'))!;
-  await act(async () => character.click());
+  await act(async () => character.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
   await act(async () => btn('动作').click());
   const library = container.querySelector('[data-testid="character-action-library"]')!;
   await act(async () => btn('新增', library).click());

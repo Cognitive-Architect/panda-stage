@@ -31,6 +31,8 @@ import {
 import { ProjectOperationCoordinator } from './ProjectOperationCoordinator';
 import { PathService } from './PathService';
 
+export type ProjectSaveSource = 'explicit-save' | 'transaction';
+
 export interface ProjectServiceOptions {
   fileSystem?: ProjectFileSystemService;
   now?: () => Date;
@@ -39,6 +41,7 @@ export interface ProjectServiceOptions {
     projectRoot: string,
     project: Project,
     revision?: number,
+    context?: { source: ProjectSaveSource },
   ) => void | Promise<void>;
   onProjectOpened?: (
     projectRoot: string,
@@ -96,6 +99,7 @@ export class ProjectService {
         projectRoot: string,
         project: Project,
         revision?: number,
+        context?: { source: ProjectSaveSource },
       ) => void | Promise<void>)
     | null;
   private readonly onPostSaveError: (error: unknown) => void;
@@ -372,7 +376,9 @@ export class ProjectService {
         combinedCommitGuard,
       );
       try {
-        await this.onProjectSaved?.(projectRoot, project, revision);
+        await this.onProjectSaved?.(projectRoot, project, revision, {
+          source: enforceAuthoritativeSnapshot ? 'explicit-save' : 'transaction',
+        });
       } catch (error) {
         this.onPostSaveError(error);
       }

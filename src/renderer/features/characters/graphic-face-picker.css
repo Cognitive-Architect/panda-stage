@@ -1,4 +1,7 @@
 .graphic-face-picker { min-width: 0; display: grid; gap: var(--ui-space-2); }
+.graphic-face-picker-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ui-space-2); min-width: 0; }
+.graphic-face-picker-summary { color: var(--ui-color-text-secondary); font-size: 12px; line-height: 1.4; min-width: 0; overflow-wrap: anywhere; }
+.character-claim-scope { margin: 0; color: var(--ui-color-text-secondary); font-size: 12px; line-height: 1.4; }
 .graphic-face-selected { display: grid; gap: var(--ui-space-2); }
 .graphic-face-selected canvas { width: 100%; max-height: 100px; object-fit: contain; }
 .graphic-face-options { display: grid; gap: var(--ui-space-2); }

@@ -23,6 +23,10 @@ import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
 
+export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
+  return typeof Element !== 'undefined' && target instanceof Element &&
+    Boolean(target.closest('[data-shot-list-keyboard-scope="true"]'));
+}
 export function shouldDeleteSelectedLayer(
   event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'> & ImeKeyboardEvent,
   selectedLayerId: string | null,
@@ -35,7 +39,8 @@ export function shouldDeleteSelectedLayer(
     (event.key === 'Delete' || event.key === 'Backspace') &&
     !isImeComposingEvent(event) &&
     !isEditableKeyboardTarget(event.target) &&
-    !isMenuOrModalKeyboardTarget(event.target)
+    !isMenuOrModalKeyboardTarget(event.target) &&
+    !isShotListKeyboardTarget(event.target)
   );
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PROJECT_SCHEMA_VERSION } from '../../src/domain/constants';
+import { PROJECT_SCHEMA_VERSION } from '../../src/domain';
 import {
   ProjectResourceImportPreviewRequestSchema,
   ProjectResourceImportPreviewResponseSchema,

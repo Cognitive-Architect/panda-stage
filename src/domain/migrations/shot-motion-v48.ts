@@ -32,14 +32,14 @@ const LegacyLayerSchema = z.looseObject({
   layerMotionTracks: z.array(LayerAnimationTrackSchema).optional(),
 }).superRefine((layer, context) => {
   if ('shotMotion' in layer || (layer.animationClip?.version === 2 && layer.layerMotionTracks?.length)) {
-    context.addIssue({ code: 'custom', message: 'V48 Layer has conflicting animation containers.' });
+    context.addIssue({ code: 'custom', message: 'V48/V49 Layer has conflicting animation containers.' });
   }
 });
 
 const LegacyShotSchema = z.looseObject({ layers: z.array(LegacyLayerSchema) });
 
 const LegacyProjectSchema = z.looseObject({
-  schemaVersion: z.literal(48),
+  schemaVersion: z.literal([48, 49]),
   shots: z.array(LegacyShotSchema),
   shotTemplates: z.array(z.looseObject({ snapshot: LegacyShotSchema })).optional(),
 });
