@@ -1,0 +1,105 @@
+import { z } from 'zod';
+import { IPC_CHANNELS } from '../channels';
+import {
+  AssetImportDroppedRequestSchema,
+  AssetImportProjectRequestSchema,
+  AssetImportResponseSchema,
+} from '../../asset-import-api';
+import {
+  AssetMetadataCancelRequestSchema,
+  AssetMetadataCancelResponseSchema,
+  AssetMetadataRequestSchema,
+  AssetMetadataResponseSchema,
+} from '../../asset-metadata-api';
+import { AssetDeleteRequestSchema, AssetDeleteResponseSchema } from '../../asset-delete-api';
+import {
+  AssetThumbnailReadRequestSchema,
+  AssetThumbnailReadResponseSchema,
+} from '../../asset-thumbnail-api';
+import {
+  AssetCanvasImageReadRequestSchema,
+  AssetCanvasImageReadResponseSchema,
+} from '../../asset-canvas-image-api';
+import {
+  AssetDialogueSilenceRequestSchema,
+  AssetPreviewAudioInfoResponseSchema,
+  AssetPreviewAudioReadRequestSchema,
+  AssetPreviewAudioReadResponseSchema,
+} from '../../asset-preview-audio-api';
+import {
+  MouthPoseAnalysisCancelSchema,
+  MouthPoseAnalysisRequestSchema,
+  MouthPoseAnalysisResponseSchema,
+} from '../../mouth-pose-analysis-api';
+import { DialogueSilenceIntervalsSchema } from '../../dialogue-silence';
+import type { InvokeContract } from '../invoke-contract';
+
+/**
+ * Raster-asset, audio and imported-asset contracts.
+ *
+ * Two channels keep a non-object response on purpose: mouth-pose cancel
+ * replies with nothing (`z.void()`), and dialogue silence is nullable because
+ * Main answers `null` for an unusable request instead of failing the invoke.
+ */
+export const assetsInvoke = {
+  choose: {
+    channel: IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
+    request: AssetImportProjectRequestSchema,
+    response: AssetImportResponseSchema,
+  },
+  importDropped: {
+    channel: IPC_CHANNELS.ASSET_IMPORT_DROPPED,
+    request: AssetImportDroppedRequestSchema,
+    response: AssetImportResponseSchema,
+  },
+  refreshMetadata: {
+    channel: IPC_CHANNELS.ASSET_METADATA_REFRESH,
+    request: AssetMetadataRequestSchema,
+    response: AssetMetadataResponseSchema,
+  },
+  cancelMetadata: {
+    channel: IPC_CHANNELS.ASSET_METADATA_CANCEL,
+    request: AssetMetadataCancelRequestSchema,
+    response: AssetMetadataCancelResponseSchema,
+  },
+  remove: {
+    channel: IPC_CHANNELS.ASSET_DELETE,
+    request: AssetDeleteRequestSchema,
+    response: AssetDeleteResponseSchema,
+  },
+  readThumbnail: {
+    channel: IPC_CHANNELS.ASSET_THUMBNAIL_READ,
+    request: AssetThumbnailReadRequestSchema,
+    response: AssetThumbnailReadResponseSchema,
+  },
+  readCanvasImage: {
+    channel: IPC_CHANNELS.ASSET_CANVAS_IMAGE_READ,
+    request: AssetCanvasImageReadRequestSchema,
+    response: AssetCanvasImageReadResponseSchema,
+  },
+  readAudio: {
+    channel: IPC_CHANNELS.ASSET_PREVIEW_AUDIO_READ,
+    request: AssetPreviewAudioReadRequestSchema,
+    response: AssetPreviewAudioReadResponseSchema,
+  },
+  getAudioInfo: {
+    channel: IPC_CHANNELS.ASSET_PREVIEW_AUDIO_INFO,
+    request: AssetPreviewAudioReadRequestSchema,
+    response: AssetPreviewAudioInfoResponseSchema,
+  },
+  analyzeMouthPoses: {
+    channel: IPC_CHANNELS.ASSET_MOUTH_POSE_ANALYSIS,
+    request: MouthPoseAnalysisRequestSchema,
+    response: MouthPoseAnalysisResponseSchema,
+  },
+  cancelMouthPoseAnalysis: {
+    channel: IPC_CHANNELS.ASSET_MOUTH_POSE_CANCEL,
+    request: MouthPoseAnalysisCancelSchema,
+    response: z.void(),
+  },
+  analyzeDialogueSilence: {
+    channel: IPC_CHANNELS.ASSET_DIALOGUE_SILENCE,
+    request: AssetDialogueSilenceRequestSchema,
+    response: DialogueSilenceIntervalsSchema.nullable(),
+  },
+} as const satisfies Record<string, InvokeContract>;
