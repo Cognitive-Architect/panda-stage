@@ -1,4 +1,5 @@
 import { TimelineLayerTracks } from './TimelineLayerTracks';
+import { TimelineGraphEditor } from './TimelineGraphEditor';
 import { MouthPoseLane } from './MouthPoseLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
 import { LayerMotionLane } from './LayerMotionLane';
@@ -1132,6 +1133,28 @@ export function TimelineDock({
             <Spline aria-hidden="true" focusable="false" size={16} />
           </button>
         ) : null}
+        {desktop && hasShot && (
+          <div className="timeline-view-switcher" role="group" aria-label="时间轴视图模式">
+            <button
+              type="button"
+              className="timeline-filter-pill"
+              data-testid="timeline-view-dopesheet"
+              aria-pressed={ui.viewMode === 'dopesheet'}
+              onClick={() => timelineUiStore.setViewMode('dopesheet')}
+            >
+              关键帧
+            </button>
+            <button
+              type="button"
+              className="timeline-filter-pill"
+              data-testid="timeline-view-graph"
+              aria-pressed={ui.viewMode === 'graph'}
+              onClick={() => timelineUiStore.setViewMode('graph')}
+            >
+              曲线图
+            </button>
+          </div>
+        )}
         <div
           className="character-motion-toolbar-host"
           data-testid="character-motion-toolbar-host"
@@ -1427,7 +1450,20 @@ export function TimelineDock({
                       project={snapshot.project}
                     />
                   ) : null}
-                  {desktop && shot && snapshot && trackProjection ? (
+                  {desktop && ui.viewMode === 'graph' && shot && snapshot ? (
+                    <TimelineGraphEditor
+                      key={`graph:${trackScopeKey}`}
+                      shot={shot}
+                      snapshot={snapshot}
+                      selectedLayerId={selectedLayerId}
+                      batchLayerIds={batchLayerIds}
+                      currentTimeMs={ui.currentTimeMs}
+                      timeDisplayMode={ui.timeDisplayMode}
+                      pixelsPerMs={pixelsPerMs}
+                      trackWidth={trackWidth}
+                      disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded}
+                    />
+                  ) : desktop && shot && snapshot && trackProjection ? (
                     <TimelineLayerTracks
                       key={trackScopeKey}
                       shot={shot}

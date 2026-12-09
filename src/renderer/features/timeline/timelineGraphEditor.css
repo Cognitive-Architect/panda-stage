@@ -1,0 +1,210 @@
+.timeline-graph-editor {
+  display: flex;
+  flex-direction: column;
+  min-height: 196px;
+  background: var(--ui-color-surface-app, #111316);
+}
+
+.timeline-graph-toolbar {
+  position: sticky;
+  left: 0;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-panel);
+  font-size: 11px;
+  flex-wrap: wrap;
+}
+
+.timeline-graph-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.timeline-graph-btn:hover:not(:disabled) {
+  background: var(--ui-color-action-hover);
+  border-color: var(--ui-color-selected-border);
+}
+
+.timeline-graph-btn[aria-pressed='true'] {
+  background: var(--ui-color-selected-surface);
+  border-color: var(--ui-color-selected-border);
+  color: var(--ui-color-selected-border);
+}
+
+.timeline-graph-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 96px;
+}
+
+.timeline-graph-body {
+  display: grid;
+  grid-template-columns: var(--timeline-lane-label-width) max-content;
+  min-height: 170px;
+}
+
+.timeline-graph-sidebar {
+  position: sticky;
+  left: 0;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-right: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-panel);
+  overflow-y: auto;
+  max-height: 220px;
+}
+
+.timeline-graph-curve-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 2px 4px;
+  border-radius: var(--ui-radius-small);
+  font-size: 11px;
+  color: var(--ui-color-text-primary);
+}
+
+.timeline-graph-curve-item[data-hidden='true'] {
+  opacity: 0.45;
+}
+
+.timeline-graph-curve-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.timeline-graph-curve-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-graph-curve-unit {
+  flex: none;
+  font-size: 10px;
+  color: var(--ui-color-text-muted);
+}
+
+.timeline-graph-curve-action {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--ui-color-text-secondary);
+  cursor: pointer;
+}
+
+.timeline-graph-curve-action:hover {
+  background: var(--ui-color-action-hover);
+  color: var(--ui-color-text-primary);
+}
+
+.timeline-graph-curve-action[aria-pressed='true'] {
+  color: var(--ui-color-selected-border);
+}
+
+.timeline-graph-add-select {
+  margin-top: 4px;
+  height: 22px;
+  font-size: 11px;
+  background: var(--ui-color-surface-work);
+  color: var(--ui-color-text-primary);
+  border: 1px solid var(--ui-color-border);
+  border-radius: var(--ui-radius-small);
+}
+
+.timeline-graph-canvas-wrap {
+  position: relative;
+  min-height: 180px;
+  background: var(--ui-color-surface-app, #111316);
+}
+
+.timeline-graph-svg {
+  display: block;
+  touch-action: none;
+  user-select: none;
+}
+
+.timeline-graph-grid-line {
+  stroke: rgb(255 255 255 / 7%);
+  stroke-width: 1;
+}
+
+.timeline-graph-grid-label {
+  fill: var(--ui-color-text-muted, #8a94a2);
+  font-size: 10px;
+  font-family: Consolas, monospace;
+}
+
+.timeline-graph-curve-path {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.timeline-graph-handle-arm {
+  stroke: rgb(255 255 255 / 45%);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+}
+
+.timeline-graph-handle-dot {
+  fill: var(--ui-color-surface-panel, #1a1d22);
+  stroke: var(--ui-color-selected-border, #54cdf3);
+  stroke-width: 1.5;
+  cursor: grab;
+}
+
+.timeline-graph-key-node {
+  cursor: pointer;
+  stroke-width: 1.5;
+}
+
+.timeline-graph-key-node[data-selected='true'] {
+  stroke: var(--ui-color-selected-border, #54cdf3);
+  fill: #ffffff;
+}
+
+.timeline-graph-empty {
+  padding: 18px 16px;
+  font-size: 12px;
+  color: var(--ui-color-text-muted);
+}
+
+.timeline-graph-error {
+  position: sticky;
+  left: 0;
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--ui-color-error-text, #ffd4d0);
+  background: var(--ui-color-surface-panel);
+}

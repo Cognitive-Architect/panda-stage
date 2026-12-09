@@ -1,7 +1,7 @@
 import { NumericField } from '../../ui/NumericField';
 import { snapBezierHandleY } from './curveHandleSnapping';
 import './curveNumericFields.css';
-import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import {
   RICH_EASING_DIRECTIONS, RICH_EASING_FAMILIES, animationTargetIdentity, bakeRichEasingToPropertySegments,
   characterFaceAndMouthPartIds, editAnimationPropertyKey, editOpacityEventKey, evaluateAnimationEase,
@@ -16,6 +16,8 @@ import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
 import { AnimationKeyRangeControls } from './AnimationKeyRangeControls';
 import type { AnimationCurveDraft } from './AnimationCurveDraft';
+import { commitDiscreteKeyEasing } from './dopeSheetEditing';
+import { GRAPH_BEZIER_PRESETS } from './graphEditorMath';
 import { formatTimecode } from './timeGeometry';
 import { useTimelineUi } from './timelineUiStore';
 
@@ -90,6 +92,11 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
   onClose?: () => void;
 }): React.JSX.Element {
   const tracks: CurveTrack[] = [...(layer.shotMotion?.tracks ?? [])];
+  const selectedTimeItems = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getSelectedTimeItems,
+  );
+  const selectedBatchKeys = selectedTimeItems.filter((item) => item.kind === 'property-key');
   for (const event of shot.timelineEvents) {
     if (event.layerId !== layer.id || event.type !== 'opacity' || event.endMs <= event.startMs) continue;
     tracks.push({
@@ -518,6 +525,99 @@ export function AnimationCurvePanel({ snapshot, shot, layer, onDraft, onClose }:
       <Button variant="secondary" data-testid="rich-easing-cancel" onClick={cancelPropertyDraft}>取消</Button>
     </div> : null}
     {track && key && !trackMissing ? <>
+      {next || selectedBatchKeys.length > 1 ? (
+        <div
+          className="animation-easing-preset-grid"
+          data-testid="easing-preset-grid"
+          role="group"
+          aria-label="常用缓动预设"
+          style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBlock: 6 }}
+        >
+          {GRAPH_BEZIER_PRESETS.map((preset) => {
+            const miniPoints = Array.from({ length: 17 }, (_, i) => {
+              const x = i / 16;
+              const y = evaluateAnimationEase(
+                x,
+                preset.interpolation,
+                preset.bezier && preset.id !== 'linear' ? { bezier: preset.bezier } : undefined,
+              );
+              return `${(2 + x * 24).toFixed(1)},${(16 - y * 14).toFixed(1)}`;
+            }).join(' ');
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`easing-mini-preset-${preset.id}`}
+                disabled={trackReadOnly}
+                title={
+                  selectedBatchKeys.length > 1
+                    ? `批量应用「${preset.label}」到 ${selectedBatchKeys.length} 个已选键（自动排除尾键）`
+                    : preset.label
+                }
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 6px',
+                  fontSize: 11,
+                  borderRadius: 4,
+                  border: '1px solid var(--ui-color-border, #30353d)',
+                  background: 'var(--ui-color-surface-work, #20242a)',
+                  color: 'var(--ui-color-text-primary, #e3e7ed)',
+                  cursor: trackReadOnly ? 'not-allowed' : 'pointer',
+                }}
+                onClick={() => {
+                  if (selectedBatchKeys.length > 1) {
+                    try {
+                      const res = commitDiscreteKeyEasing(
+                        snapshot,
+                        instance,
+                        shot.id,
+                        selectedBatchKeys,
+                        preset.interpolation,
+                        preset.bezier && preset.id !== 'linear' ? { bezier: preset.bezier } : undefined,
+                      );
+                      setError(
+                        res.updatedCount === 0
+                          ? '所选关键帧均为尾键，没有可设置缓动的后续区间。'
+                          : '',
+                      );
+                    } catch (cause) {
+                      setError(cause instanceof Error ? cause.message : '无法批量设置缓动。');
+                    }
+                    return;
+                  }
+                  commit({
+                    interpolationToNext: preset.interpolation,
+                    curveToNext:
+                      preset.bezier && preset.id !== 'linear'
+                        ? { bezier: preset.bezier }
+                        : undefined,
+                  });
+                }}
+              >
+                <svg width={28} height={18} viewBox="0 0 28 18" aria-hidden="true">
+                  <polyline
+                    points={miniPoints}
+                    fill="none"
+                    stroke="var(--ui-color-selected-border, #54cdf3)"
+                    strokeWidth={1.5}
+                  />
+                </svg>
+                <span>{preset.label}</span>
+              </button>
+            );
+          })}
+          {selectedBatchKeys.length > 1 ? (
+            <span
+              data-testid="easing-batch-hint"
+              style={{ width: '100%', fontSize: 11, color: 'var(--ui-color-text-secondary, #a0a8b6)' }}
+            >
+              多键模式：已选 {selectedBatchKeys.length} 键（点击预设批量应用到有效出段，自动排除尾键）
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       {next ? <svg ref={svg} viewBox="0 0 320 128" aria-label="区段贝塞尔曲线" className="animation-curve-graph"
         onPointerMove={move} onPointerCancel={cancel} onLostPointerCapture={cancel} onPointerUp={(event) => {
           const active = drag.current;
