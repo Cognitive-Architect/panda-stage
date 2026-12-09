@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer } from 'electron';
 import {
   FlaWorkerErrorSchema,
   FlaWorkerProgressSchema,
@@ -6,25 +6,28 @@ import {
   FlaWorkerStartRequestSchema,
 } from '../shared/fla-import-api';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
+import { subscribeValidated } from './invoke';
 
 const api = {
   ready(): void {
     ipcRenderer.send(IPC_CHANNELS.FLA_WORKER_READY);
   },
   onStart(callback: (request: unknown) => void): () => void {
-    const listener = (_event: IpcRendererEvent, value: unknown) => {
-      const parsed = FlaWorkerStartRequestSchema.safeParse(value);
-      if (parsed.success) callback(parsed.data);
-    };
-    ipcRenderer.on(IPC_CHANNELS.FLA_WORKER_START, listener);
-    return () => ipcRenderer.removeListener(IPC_CHANNELS.FLA_WORKER_START, listener);
+    return subscribeValidated(
+      IPC_CHANNELS.FLA_WORKER_START,
+      (value) => {
+        const parsed = FlaWorkerStartRequestSchema.safeParse(value);
+        return parsed.success ? parsed.data : null;
+      },
+      callback,
+    );
   },
   onCancel(callback: (sessionId: string) => void): () => void {
-    const listener = (_event: IpcRendererEvent, value: unknown) => {
-      if (typeof value === 'string') callback(value);
-    };
-    ipcRenderer.on(IPC_CHANNELS.FLA_WORKER_CANCEL, listener);
-    return () => ipcRenderer.removeListener(IPC_CHANNELS.FLA_WORKER_CANCEL, listener);
+    return subscribeValidated(
+      IPC_CHANNELS.FLA_WORKER_CANCEL,
+      (value) => (typeof value === 'string' ? value : null),
+      callback,
+    );
   },
   progress(payload: unknown): void {
     const parsed = FlaWorkerProgressSchema.safeParse(payload);

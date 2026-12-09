@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge } from 'electron';
 import { ProjectSchema } from '../domain';
 import {
   ExportFrameFailedSchema,
@@ -9,53 +9,31 @@ import {
   ExportFormalLoadedSchema,
   ExportProbeLoadedSchema,
   ExportRenderFrameRequestSchema,
+  type ExportFormalLoaded,
   type ExportFrameFailed,
   type ExportFrameReady,
+  type ExportProbeLoaded,
   type ExportLoadProbeRequest,
   type ExportLoadFormalRequest,
   type ExportRenderFrameRequest,
   type ExportCancelRenderRequest,
 } from '../shared/export-types';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
-import {
-  HiddenReadyRequestSchema,
-  HiddenReadyResponseSchema,
-} from '../shared/ipc/contracts';
+import { hiddenInvoke } from '../shared/ipc/invoke/hidden';
+import { invokeContract, sendValidated, subscribeStrict } from './invoke';
 
-type Unsubscribe = () => void;
-
-function onValidatedMessage<T>(
-  channel: string,
-  parse: (rawPayload: unknown) => T,
-  callback: (payload: T) => void,
-): Unsubscribe {
-  const listener = (_event: Electron.IpcRendererEvent, rawPayload: unknown) => {
-    callback(parse(rawPayload));
-  };
-  ipcRenderer.on(channel, listener);
-  return () => ipcRenderer.removeListener(channel, listener);
-}
+const hiddenReady = invokeContract(hiddenInvoke.ready);
 
 const hiddenApi = Object.freeze({
-  ready: async () => {
-    const request = HiddenReadyRequestSchema.parse({
-      role: 'hidden-renderer',
-      loadedAtMs: Date.now(),
-    });
-    const response: unknown = await ipcRenderer.invoke(
-      IPC_CHANNELS.HIDDEN_READY,
-      request,
-    );
-    return HiddenReadyResponseSchema.parse(response);
-  },
+  ready: () => hiddenReady({ role: 'hidden-renderer', loadedAtMs: Date.now() }),
   onLoadProbe: (callback: (request: ExportLoadProbeRequest) => void) =>
-    onValidatedMessage(
+    subscribeStrict(
       IPC_CHANNELS.EXPORT_LOAD_PROBE,
       (payload) => ExportLoadProbeRequestSchema.parse(payload),
       callback,
     ),
   onLoadFormal: (callback: (request: ExportLoadFormalRequest) => void) =>
-    onValidatedMessage(
+    subscribeStrict(
       IPC_CHANNELS.EXPORT_LOAD_FORMAL,
       (payload) => {
         const parsed = ExportLoadFormalRequestSchema.parse(payload);
@@ -66,16 +44,14 @@ const hiddenApi = Object.freeze({
       },
       callback,
     ),
-  probeLoaded: (rawPayload: unknown) => {
-    const payload = ExportProbeLoadedSchema.parse(rawPayload);
-    ipcRenderer.send(IPC_CHANNELS.EXPORT_PROBE_LOADED, payload);
+  probeLoaded: (rawPayload: ExportProbeLoaded) => {
+    sendValidated(IPC_CHANNELS.EXPORT_PROBE_LOADED, ExportProbeLoadedSchema, rawPayload);
   },
-  formalLoaded: (rawPayload: unknown) => {
-    const payload = ExportFormalLoadedSchema.parse(rawPayload);
-    ipcRenderer.send(IPC_CHANNELS.EXPORT_FORMAL_LOADED, payload);
+  formalLoaded: (rawPayload: ExportFormalLoaded) => {
+    sendValidated(IPC_CHANNELS.EXPORT_FORMAL_LOADED, ExportFormalLoadedSchema, rawPayload);
   },
   onRenderFrame: (callback: (request: ExportRenderFrameRequest) => void) =>
-    onValidatedMessage(
+    subscribeStrict(
       IPC_CHANNELS.EXPORT_RENDER_FRAME,
       (payload) => ExportRenderFrameRequestSchema.parse(payload),
       callback,
@@ -83,18 +59,16 @@ const hiddenApi = Object.freeze({
   onCancelExport: (
     callback: (request: ExportCancelRenderRequest) => void,
   ) =>
-    onValidatedMessage(
+    subscribeStrict(
       IPC_CHANNELS.EXPORT_CANCEL_RENDER,
       (payload) => ExportCancelRenderRequestSchema.parse(payload),
       callback,
     ),
   frameReady: (rawPayload: ExportFrameReady) => {
-    const payload = ExportFrameReadySchema.parse(rawPayload);
-    ipcRenderer.send(IPC_CHANNELS.EXPORT_FRAME_READY, payload);
+    sendValidated(IPC_CHANNELS.EXPORT_FRAME_READY, ExportFrameReadySchema, rawPayload);
   },
   frameFailed: (rawPayload: ExportFrameFailed) => {
-    const payload = ExportFrameFailedSchema.parse(rawPayload);
-    ipcRenderer.send(IPC_CHANNELS.EXPORT_FRAME_FAILED, payload);
+    sendValidated(IPC_CHANNELS.EXPORT_FRAME_FAILED, ExportFrameFailedSchema, rawPayload);
   },
 });
 

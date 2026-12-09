@@ -8,8 +8,9 @@
  * src/preload/fla-parser.ts.
  */
 
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer } from 'electron';
 import { IPC_CHANNELS } from '../shared/ipc/channels';
+import { subscribeValidated } from './invoke';
 import {
   FLA_STATIC_TEXT_LIMITS,
   isValidFlaStaticTextGraphicFraming,
@@ -124,11 +125,13 @@ const api = {
     ipcRenderer.send(IPC_CHANNELS.FLA_SNAPSHOT_RENDERER_READY);
   },
   onRender(callback: (request: FlaSnapshotRenderRequest) => void): () => void {
-    const listener = (_event: IpcRendererEvent, value: unknown): void => {
-      if (isRenderRequest(value)) callback(value);
-    };
-    ipcRenderer.on(IPC_CHANNELS.FLA_SNAPSHOT_RENDER, listener);
-    return () => ipcRenderer.removeListener(IPC_CHANNELS.FLA_SNAPSHOT_RENDER, listener);
+    // The structural guard is the contract here, not a Zod schema: the payload
+    // carries a bounded SVG string and must stay cheap to check.
+    return subscribeValidated(
+      IPC_CHANNELS.FLA_SNAPSHOT_RENDER,
+      (value) => (isRenderRequest(value) ? value : null),
+      callback,
+    );
   },
   renderResult(payload: FlaSnapshotRenderResult): void {
     if (isRenderResult(payload)) {
