@@ -53,7 +53,7 @@ export function FlaGraphicInternalTimelineWorkspace({
   const [selectedRange, setSelectedRange] = useState<{ start: number; end: number } | null>(null);
   const [internalPlaying, setInternalPlaying] = useState(false);
   const [internalLoop, setInternalLoop] = useState(true);
-  const [showTrsControls, setShowTrsControls] = useState(false);
+  const [showTrsControls, setShowTrsControls] = useState(true);
   const rafRef = useRef<number>(0);
 
   const animation = project.animations.find((candidate) => candidate.id === context.animationId);

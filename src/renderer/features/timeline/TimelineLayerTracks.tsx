@@ -491,6 +491,9 @@ export function TimelineLayerTracks({
         }
       } else {
         selectionStore.selectTimeItems(leafRefs);
+        selectionStore.selectRootKeys(
+          isUnambiguousRootKey(layer, shot, timeMs) ? [timeMs] : [],
+        );
       }
     } else {
       selectLayer(layer);
