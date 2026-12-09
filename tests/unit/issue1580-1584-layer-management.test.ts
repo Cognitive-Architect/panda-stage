@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 import { randomUUID } from 'node:crypto';
-import { act, createElement } from 'react';
+import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import demo from '../../demo-project/project-v1.example.json';
 import {
+  evaluatedLayerWorldMatrix,
+  evaluateShotAtTime,
   LayerService,
   migrateProject,
   ProjectSchema,
@@ -589,6 +591,97 @@ describe('RF-P3 Layer Management (#1580–#1584)', () => {
     // Remaining multi-selected layer charA stays selected!
     expect(selectionStore.getSelectedLayerIds()).toEqual([charA.id]);
     expect(selectionStore.getSelectedLayerId()).toBe(charA.id);
+  });
+
+  it('#1635: batch deletion confirms relationship changes, preserves the current pose, and undoes once', () => {
+    const { project, shotId, bg, charA, propB, ctrlC, lockedD } = createLayerFixture();
+    const service = new LayerService();
+    const mask = makeLayer(project.assets.find(({ kind }) => kind === 'image')!.id, '遮罩', 5, {
+      maskTargets: [charA.id],
+    });
+    const start = ProjectSchema.parse({
+      ...project,
+      shots: project.shots.map((shot) => shot.id === shotId ? {
+        ...shot,
+        layers: [...shot.layers, mask],
+        timelineEvents: [{
+          id: randomUUID(), layerId: charA.id, type: 'move',
+          startMs: 0, endMs: 2000, easing: 'linear',
+          from: { x: 500, y: 400 }, to: { x: 900, y: 400 },
+        }],
+      } : shot),
+    });
+    const withParent = service.setParent(start, shotId, propB.id, charA.id, 0);
+    const linked = service.setParentKey(withParent, shotId, ctrlC.id, 500, charA.id);
+    editorProjectStore.open('D:/p3-1635-batch-delete.pandastage', linked);
+    shotStore.select(shotId);
+    timelineUiStore.seek(1000, 3000);
+    selectionStore.setSelectedLayerIds([charA.id, lockedD.id], charA.id);
+
+    const before = editorProjectStore.getSnapshot()!;
+    const undoBefore = editorProjectStore.history.getSnapshot().undoCount;
+    const shotOf = (value: Project) => value.shots.find(({ id }) => id === shotId)!;
+    const childX = (value: Project, timeMs: number) => evaluatedLayerWorldMatrix(
+      evaluateShotAtTime(shotOf(value), timeMs, value).layers.find(({ id }) => id === propB.id)!,
+    ).tx;
+    expect(childX(before.project, 1000) - childX(before.project, 0)).toBeCloseTo(200);
+
+    function MountedBatchControls() {
+      const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+      return createElement(BatchLayerControls, {
+        snapshot,
+        shotId,
+        layers: shotOf(snapshot.project).layers.filter(({ id }) => id !== bg.id),
+      });
+    }
+    act(() => root.render(createElement(MountedBatchControls)));
+    const controls = container.querySelector<HTMLDetailsElement>('[data-testid="batch-layer-controls"]')!;
+    act(() => { controls.open = true; });
+    const click = (text: string) => {
+      const button = [...controls.querySelectorAll('button')].find((el) => el.textContent === text);
+      expect(button).toBeDefined();
+      act(() => button!.click());
+    };
+    const expectUnchanged = () => {
+      expect(editorProjectStore.getSnapshot()).toBe(before);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
+    };
+
+    click('删除图层（1）');
+    const impact = controls.querySelector('[role="alert"]')?.textContent;
+    expect(impact).toContain(charA.name);
+    expect(impact).not.toContain(lockedD.name);
+    expect(impact).toContain('1 个子图层将解除基础父级');
+    expect(impact).toContain('1 个图层的动态交接段将冻结姿态');
+    expect(impact).toContain('1 个遮罩图层将移除失效遮罩引用');
+    expect(impact).toContain('不会删除素材文件');
+    expectUnchanged();
+
+    click('取消删除');
+    expect(controls.querySelector('[role="alert"]')).toBeNull();
+    expectUnchanged();
+
+    click('删除图层（1）');
+    click('确认删除图层（1）');
+    const after = editorProjectStore.getSnapshot()!;
+    const remaining = shotOf(after.project).layers;
+    expect(remaining.map(({ id }) => id)).toEqual(shotOf(before.project).layers
+      .filter(({ id }) => id !== charA.id).map(({ id }) => id));
+    expect(remaining.find(({ id }) => id === propB.id)?.parentLayerId).toBeUndefined();
+    expect(remaining.find(({ id }) => id === ctrlC.id)?.parentKeys?.[0]?.parentLayerId).toBeNull();
+    expect(remaining.find(({ id }) => id === mask.id)?.maskTargets).toEqual([]);
+    expect(remaining.find(({ id }) => id === lockedD.id)?.locked).toBe(true);
+    expect(after.project.assets).toEqual(before.project.assets);
+    expect(childX(after.project, 1000)).toBeCloseTo(childX(before.project, 1000));
+    expect(selectionStore.getSelectedLayerIds()).toEqual([lockedD.id]);
+    expect(after.revision).toBe(before.revision + 1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore + 1);
+    expect([...controls.querySelectorAll('button')].find((el) => el.textContent === '删除图层（0）')?.disabled)
+      .toBe(true);
+
+    act(() => editorProjectStore.undo());
+    expect(shotOf(editorProjectStore.getSnapshot()!.project)).toEqual(shotOf(before.project));
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(undoBefore);
   });
 
   it('#1634 R02: collapsing BatchLayerControls preserves formal selection, primary, and range anchor', () => {

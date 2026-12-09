@@ -4,6 +4,7 @@ import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/Edi
 import { layoutPreviewStore } from '../../stores/layoutPreviewStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
+import { timelineUiStore } from '../timeline/timelineUiStore';
 import { BatchLayoutControls } from './BatchLayoutControls';
 import { BatchRenameFields } from './BatchRenameFields';
 import {
@@ -116,8 +117,9 @@ export function BatchLayerControls({ snapshot, shotId, layers }: {
           });
           return;
         }
+        const { currentTimeMs } = timelineUiStore.getSnapshot();
         apply('批量删除图层',
-          (project) => editable.reduce((next, layer) => service.deleteLayer(next, shotId, layer.id), project));
+          (project) => editable.reduce((next, layer) => service.deleteLayer(next, shotId, layer.id, currentTimeMs), project));
       }}>{pendingDelete ? '确认删除图层' : '删除图层'}（{editable.length}）</button>
       {pendingDelete ? <button type="button" onClick={() => setDeleteSelection(undefined)}>取消删除</button> : null}
     </div>
