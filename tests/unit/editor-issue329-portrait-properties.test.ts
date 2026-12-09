@@ -73,7 +73,7 @@ describe('Issue #329 portrait Properties first pass', () => {
     // Only inspect the transform surface: unrelated object confirmations
     // legitimately have their own Apply/Cancel actions.
     const transformPanel = inspector.match(
-      /const transformPanel = \(\n([\s\S]*?)\n  \);/u,
+      /const transformPanel = \(\n([\s\S]*?)\n {2}\);/u,
     )?.[1];
     expect(transformPanel).toBeDefined();
     expect(transformPanel).toContain('<LayerTransformPanel');
