@@ -14,7 +14,6 @@ import {
   describeDurationInputError,
   formatDurationInput,
   formatLosslessShotDuration,
-  isImeComposingEvent,
   isShotInlineEditDirty,
   isValidShotDuration,
   parseDurationInput,
@@ -23,6 +22,7 @@ import {
   validateShotSessionCommit,
 } from '../../src/renderer/features/shots/shotObjectEditing';
 import { shouldDeleteSelectedLayer } from '../../src/renderer/features/properties/LayerOrderControls';
+import { isImeComposingEvent } from '../../src/renderer/ui/keyboard';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';

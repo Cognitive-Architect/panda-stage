@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, X } from 'lucide-react';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import {
   SHOT_CREATE_DEFAULT_DURATION_MS,
   SHOT_CREATE_DURATION_PRESETS_MS,
 } from './ShotCreateForm';
-import {
-  isImeComposingEvent,
-  parseStrictShotDurationMs,
-} from './shotObjectEditing';
+import { parseStrictShotDurationMs } from './shotObjectEditing';
 
 export interface ShotInlineCreateDraft {
   name: string;

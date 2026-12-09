@@ -16,6 +16,7 @@ import { ProjectResourceImportDialog, type ProjectResourceImportSessionState } f
 import { describeCrossProjectImportResult } from '../assets/projectResourceImportFlow';
 import {
   isEditableKeyboardTarget,
+  isImeComposingEvent,
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
 import { AutoScenePanel } from './AutoScenePanel';
@@ -37,7 +38,6 @@ import {
 } from './shotObjectCommands';
 import {
   formatDurationInput,
-  isImeComposingEvent,
   isShotInlineEditDirty,
   reconcileShotInlineEditWithFormalValue,
   validateShotSessionCommit,

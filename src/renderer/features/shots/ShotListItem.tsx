@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import type { Project, Shot } from '../../../domain';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import { formatShotDuration, formatCompactShotDuration } from './ShotEditor';
 import { ShotObjectContextMenu, ShotObjectMenuTrigger } from './ShotObjectMenu';
 import { ShotThumbnail } from './ShotThumbnailView';
@@ -17,7 +18,6 @@ import type {
 import {
   formatDurationInput,
   formatLosslessShotDuration,
-  isImeComposingEvent,
   parseStrictShotDurationMs,
 } from './shotObjectEditing';
 import {

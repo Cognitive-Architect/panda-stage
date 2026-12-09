@@ -95,24 +95,6 @@ export function validateShotSessionCommit(
 }
 
 /**
- * Returns true while an IME composition session is active (including legacy
- * Chromium/Windows keyCode 229), so Enter/Esc/shortcuts never commit or cancel
- * mid-composition.
- */
-export function isImeComposingEvent(event: {
-  isComposing?: boolean;
-  keyCode?: number;
-  nativeEvent?: { isComposing?: boolean; keyCode?: number };
-}): boolean {
-  return Boolean(
-    event.isComposing ||
-      event.keyCode === 229 ||
-      event.nativeEvent?.isComposing ||
-      event.nativeEvent?.keyCode === 229,
-  );
-}
-
-/**
  * Strict Q25 decimal seconds parser -> safe integer milliseconds.
  * Rejects blank, non-decimal/scientific notation, >3 fractional digits,
  * unsafe integers, and values below SHOT_MIN_DURATION_MS with no silent
