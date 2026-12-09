@@ -30,7 +30,7 @@ import {
   resolveSummaryKeySelectionState,
 } from '../../../../src/renderer/features/timeline/dopeSheetSelection';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
 import {
@@ -417,6 +417,95 @@ describe('P5-S02 formal selectionStore, summary partial state, hidden selection 
     } finally {
       await act(async () => root.unmount());
       container.remove();
+    }
+  });
+});
+
+describe('#1636 Dope Sheet selection scaling', () => {
+  it.each([
+    { name: '0.5× visible only', button: 'half', includeHidden: false, end: 500, resultA: 292, resultB: 500 },
+    { name: '2× visible only', button: 'double', includeHidden: false, end: 500, resultA: 958, resultB: 500 },
+    { name: '2× all selected', button: 'double', includeHidden: true, end: 500, resultA: 958, resultB: 958 },
+    { name: '0.5× snaps to the original frame', button: 'half', includeHidden: false, end: 83, resultA: 83, resultB: 500 },
+    { name: '2× collides with an unselected key', button: 'double', includeHidden: false, end: 83, resultA: 83, resultB: 500 },
+  ])('keeps the legal time selection after $name', async ({ button, includeHidden, end, resultA, resultB }) => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const project = new LayerMotionService().applyKeys(
+      buildTwoAnimatedImageLayersProject(),
+      { shotId: IDS.shot, layerId: IDS.layerAsset, timeMs: 125 },
+      { 'transform.offsetX': 35, 'transform.offsetY': 55 },
+    );
+    project.shots[0]!.camera = {
+      mode: 'manual',
+      keys: [{ timeMs: 0, centerX: 960, centerY: 540, zoom: 1, rotationDeg: 0, interpolationToNext: 'linear' }],
+    };
+    editorProjectStore.open('D:/p5-s02-scaling.pandastage', project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerAsset);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const control = (id: string) => host.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`)!;
+    const marker = (layerId: string, timeMs: number) => host.querySelector<HTMLButtonElement>(
+      `[data-testid="timeline-summary-key"][data-layer-id="${layerId}"][data-time-ms="${timeMs}"]`,
+    );
+    const addMarker = (layerId: string, timeMs: number) => marker(layerId, timeMs)!.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, ctrlKey: true }),
+    );
+    const layer = (layerId: string) => editorProjectStore.getSnapshot()!.project.shots[0]!
+      .layers.find((candidate) => candidate.id === layerId)!;
+    const camera = { kind: 'camera-key', timeMs: 0 } as const;
+
+    try {
+      await act(async () => {
+        root.render(createElement(PendingDialoguePlacementProvider, null,
+          createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' })));
+      });
+      act(() => { addMarker(IDS.layerAsset, 42); });
+      act(() => { addMarker(IDS.layerAsset, end); });
+      act(() => { addMarker(LAYER_B_ID, 500); });
+      act(() => selectionStore.addTimeItems([camera]));
+      act(() => control('timeline-filter-selected').click());
+      expect(marker(LAYER_B_ID, 500)).toBeNull();
+      const scope = control('timeline-selection-scope-toggle');
+      expect(scope.getAttribute('aria-pressed')).toBe('false');
+      if (includeHidden) act(() => scope.click());
+
+      const before = editorProjectStore.getSnapshot()!;
+      const historyBefore = editorProjectStore.history.getSnapshot().undoCount;
+      const selectionBefore = selectionStore.getSelectedTimeItems();
+      const originalB = layer(LAYER_B_ID);
+      const scale = control(`timeline-selection-scale-${button}`);
+      expect(scale.disabled).toBe(false);
+      act(() => scale.click());
+
+      expect(marker(IDS.layerAsset, 42)?.dataset.selected).toBe('true');
+      expect(marker(IDS.layerAsset, resultA)?.dataset.selected).toBe('true');
+      expect(selectionStore.getSelectedTimeItems()).toContainEqual(camera);
+      expect(host.querySelector('.timeline-layer-error')?.textContent ?? '').toBe(
+        end === 83 && button === 'double' ? '缩放目标时间 125 ms 已存在未选中的关键帧。' : '',
+      );
+      if (resultA === end) {
+        expect(editorProjectStore.getSnapshot()).toBe(before);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBefore);
+        expect(selectionStore.getSelectedTimeItems()).toBe(selectionBefore);
+      } else {
+        expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+        expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBefore + 1);
+        const xKeys = layer(IDS.layerAsset).shotMotion!.tracks.find((track) => track.property === 'transform.offsetX')!.keys;
+        expect(xKeys.map((key) => key.timeMs)).toEqual([0, 42, 83, 125, resultA]);
+        expect(marker(IDS.layerAsset, end)).toBeNull();
+      }
+      if (!includeHidden) expect(layer(LAYER_B_ID)).toEqual(originalB);
+      expect(selectionStore.getSelectedPropertyKeys().filter((key) => key.layerId === LAYER_B_ID)
+        .map((key) => key.timeMs)).toEqual([resultB]);
+
+      act(() => control('timeline-filter-all').click());
+      expect(marker(LAYER_B_ID, resultB)?.dataset.selected).toBe('true');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
     }
   });
 });

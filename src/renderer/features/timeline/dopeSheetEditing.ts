@@ -175,7 +175,7 @@ export function commitDiscreteKeyScale(
     return { committed: false, remappedKeys: keys };
   }
   editorProjectStore.updateProject(result.project, '缩放属性关键帧选段');
-  selectionStore.selectTimeItems(toTimeSelectionRefs(result.remappedKeys));
+  selectRemappedDiscreteKeys(keys, result.remappedKeys);
   return { committed: true, remappedKeys: result.remappedKeys };
 }
 
