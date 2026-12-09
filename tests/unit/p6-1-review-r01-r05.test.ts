@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, useState, useSyncExternalStore } from 'react';
+import { act, createElement, Fragment, useRef, useState, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,12 +13,13 @@ import { CharacterAssemblyWorkbench } from '../../src/renderer/features/characte
 import { CharacterFloatHost } from '../../src/renderer/features/characters/characterFloatHost';
 import { CharacterAvatar } from '../../src/renderer/features/characters/CharacterIdentity';
 import { CharacterList } from '../../src/renderer/features/characters/CharacterList';
-import { CharacterManager } from '../../src/renderer/features/characters/CharacterManager';
+import { CharacterManager, type AdaptivePartsAssemblyActionsRef } from '../../src/renderer/features/characters/CharacterManager';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { characterAssemblySessionStore } from '../../src/renderer/stores/characterAssemblySessionStore';
 import { characterStore } from '../../src/renderer/stores/characterStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
+import type { AssetCanvasImageReadResponse } from '../../src/shared/asset-canvas-image-api';
 import { FACE_GRAPHIC_ID, faceSource, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS as BASE_IDS } from './domain/testProject';
 
@@ -548,6 +549,162 @@ describe('#1609 R01–R05 regression coverage', () => {
     expect(activeRafs.size).toBe(0);
   });
 
+  it.each([
+    { surface: 'drawer', mode: 'single-image', characterId: IDS.singleGraphicChar, docked: false },
+    { surface: 'drawer', mode: 'composite', characterId: IDS.compositeChar, docked: false },
+    { surface: 'docked', mode: 'single-image', characterId: IDS.singleGraphicChar, docked: true },
+  ])('R02-A: closing the mounted $surface stops $mode talking preview without writing', async ({ mode, characterId, docked }) => {
+    const base = buildReviewProject();
+    const project = ProjectSchema.parse({
+      ...base,
+      characters: base.characters.map(character => character.id === characterId ? {
+        ...character,
+        talkingAnimationId: IDS.animRaster,
+        talkingAnimationPlayback: { firstFrame: 0, lastFrame: 1, mode: 'loop' },
+      } : character),
+    });
+    editorProjectStore.open('F:/tmp/r02-close', project);
+    shotStore.select(BASE_IDS.shot);
+    const portal = document.createElement('div');
+    portal.setAttribute('data-r01-portal', '');
+    document.body.appendChild(portal);
+    const setMode = vi.fn();
+    const onDrawerOpenChange = vi.fn();
+    function ResourceHarness() {
+      const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+      return createElement(CharacterFloatHost.Provider, { value: { target: portal, setMode } },
+        createElement(ResourceActivityDock, {
+          snapshot, activeActivity: 'characters', compact: false, presentation: 'landscape',
+          ...(docked ? { docked: true, drawerOpen: true, onDrawerOpenChange } : {}),
+        }),
+      );
+    }
+    const activeRafs = new Map<number, FrameRequestCallback>();
+    let nextId = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
+      activeRafs.set(++nextId, callback);
+      return nextId;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { activeRafs.delete(id); });
+    await act(async () => root.render(createElement(ResourceHarness)));
+
+    const manager = container.querySelector('[data-testid="character-manager"]');
+    const openCharacter = async () => {
+      const row = container.querySelector<HTMLButtonElement>(`[data-character-id="${characterId}"]`)!;
+      await act(async () => { row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+    };
+    await openCharacter();
+    const preview = () => portal.querySelector<HTMLButtonElement>('[data-testid="character-talking-preview-toggle"]')!;
+    const close = () => portal.querySelector<HTMLButtonElement>('[data-testid="character-float-close"]')!;
+    const canvas = () => portal.querySelector('[data-testid="character-float-canvas"]');
+    const before = editorProjectStore.getSnapshot();
+    const historyBefore = editorProjectStore.history.getSnapshot().undoCount;
+    act(() => portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')[2]!.click());
+    expect(activeRafs.size).toBe(0);
+    act(() => preview().click());
+    expect(activeRafs.size).toBe(1);
+    const [id, callback] = [...activeRafs][0]!;
+    activeRafs.delete(id);
+    act(() => callback(performance.now() + 60));
+    expect(activeRafs.size).toBe(1);
+    if (mode === 'single-image') expect(canvas()?.querySelector('img')).not.toBeNull();
+
+    if (mode === 'composite') {
+      const handle = characterAssemblySessionStore.getActiveAssemblySessionHandle()!;
+      const draft = handle.getSnapshot()!.draft;
+      await act(async () => {
+        expect(handle.updateDraft({ facePlacement: { ...draft.facePlacement, offsetX: draft.facePlacement.offsetX + 10 } }).ok).toBe(true);
+      });
+      const pending = handle.getSnapshot();
+      const confirm = vi.fn(() => false);
+      vi.stubGlobal('confirm', confirm);
+      act(() => close().click());
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(handle.getSnapshot()).toBe(pending);
+      expect(preview().getAttribute('aria-pressed')).toBe('true');
+      expect(activeRafs.size).toBe(1);
+      confirm.mockReturnValue(true);
+    }
+
+    const stale = [...activeRafs.values()][0]!;
+    await act(async () => close().click());
+    expect(canvas()).toBeNull();
+    expect(container.querySelector('[data-testid="character-manager"]')).toBe(manager);
+    expect(container.querySelector('[data-testid="resource-activity-dock"]')?.getAttribute('data-resource-drawer-open')).toBe(String(docked));
+    expect(onDrawerOpenChange).not.toHaveBeenCalled();
+    expect(activeRafs.size).toBe(0);
+    act(() => stale(performance.now() + 500));
+    expect(activeRafs.size).toBe(0);
+
+    if (docked) {
+      await openCharacter();
+      act(() => portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')[2]!.click());
+    } else {
+      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="resource-activity-rail-characters"]')!.click());
+    }
+    expect(canvas()).not.toBeNull();
+    expect(activeRafs.size).toBe(0);
+    expect(preview().getAttribute('aria-pressed')).toBe('false');
+    if (mode === 'single-image') expect(canvas()?.querySelector('canvas')).not.toBeNull();
+    await act(async () => preview().click());
+    expect(activeRafs.size).toBe(1);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBefore);
+  });
+
+  it('R02-A: Adaptive Parts close releases both mouth and head preview lifecycles', async () => {
+    const base = buildReviewProject();
+    const project = ProjectSchema.parse({
+      ...base,
+      characters: base.characters.map(character => character.id === IDS.adaptiveGraphicChar ? {
+        ...character,
+        talkingAnimationId: IDS.animRaster,
+        talkingAnimationPlayback: { firstFrame: 0, lastFrame: 1, mode: 'loop' },
+        headMotionBinding: { partIds: [IDS.adaptiveGraphicPart] },
+      } : character),
+    });
+    editorProjectStore.open('F:/tmp/r02-adaptive-close', project);
+    shotStore.select(BASE_IDS.shot);
+    function ResourceHarness() {
+      const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
+      const session = useSyncExternalStore(characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot);
+      const actions = useRef<AdaptivePartsAssemblyActionsRef['current']>(null);
+      return createElement(Fragment, null,
+        createElement(ResourceActivityDock, { snapshot, activeActivity: 'characters', compact: false, adaptivePartsActionsRef: actions, presentation: 'landscape' }),
+        session && createElement(CharacterAssemblyWorkbench, { projectSnapshot: snapshot, session, adaptivePartsActionsRef: actions }),
+      );
+    }
+    const activeRafs = new Set<number>();
+    let nextId = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => {
+      activeRafs.add(++nextId);
+      return nextId;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { activeRafs.delete(id); });
+    await act(async () => root.render(createElement(ResourceHarness)));
+    const open = async () => {
+      const row = container.querySelector<HTMLButtonElement>(`[data-character-id="${IDS.adaptiveGraphicChar}"]`)!;
+      await act(async () => { row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
+    };
+    const click = (testId: string) => act(() => container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`)!.click());
+    await open();
+    const before = editorProjectStore.getSnapshot();
+    const historyBefore = editorProjectStore.history.getSnapshot().undoCount;
+    click('adaptive-parts-tab-mouth');
+    click('adaptive-talking-preview-toggle');
+    click('adaptive-mouth-head-preview-toggle');
+    expect(activeRafs.size).toBe(2);
+    click('adaptive-parts-close');
+    expect(characterAssemblySessionStore.getSnapshot()).toBeNull();
+    expect(container.querySelector('[data-testid="adaptive-parts-close"]')).toBeNull();
+    expect(activeRafs.size).toBe(0);
+    await open();
+    click('adaptive-parts-tab-mouth');
+    expect(activeRafs.size).toBe(0);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(historyBefore);
+  });
+
   it('R03: preserves expression add form draft on failure for both image and Graphic sources across single-image and composite characters, then succeeds after fix', () => {
     const project = buildReviewProject();
     editorProjectStore.open('F:/tmp/r03', project);
@@ -821,5 +978,114 @@ describe('#1609 R01–R05 regression coverage', () => {
     expect(container.querySelector('canvas')).toBeNull();
     expect(container.querySelector('[data-character-avatar]')?.getAttribute('data-thumbnail-status')).toBe('missing');
     expect(container.querySelector('[data-thumbnail-fallback="missing"]')).not.toBeNull();
+  });
+
+  it('R05-A: restores a failed Graphic avatar in place and ignores retired preview replies', async () => {
+    const base = buildReviewProject();
+    // This bitmap is a Graphic dependency, not a baked sequence frame whose
+    // separately pinned hash would prevent refreshing its metadata.
+    const project = ProjectSchema.parse({
+      ...base,
+      animations: base.animations.filter(animation => animation.id !== IDS.animRaster),
+      characters: base.characters.map(character => character.talkingAnimationId === IDS.animRaster
+        ? { ...character, talkingAnimationId: undefined, talkingAnimationPlayback: undefined }
+        : character),
+    });
+    const character = project.characters.find(candidate => candidate.id === IDS.adaptiveGraphicChar)!;
+    const assetId = BASE_IDS.assetChar2; // the bound Graphic's same frame-1 bitmap
+    const projectPath = 'F:/tmp/r05-avatar';
+    editorProjectStore.open(projectPath, project);
+    const missing: AssetCanvasImageReadResponse = {
+      ok: false,
+      error: { code: 'ASSET_CANVAS_IMAGE_SOURCE_MISSING', message: 'Missing image', assetId },
+    };
+    const ready: AssetCanvasImageReadResponse = {
+      ok: true, status: 'ready', assetId, bytes: PNG_BYTES, byteLength: PNG_BYTES.length,
+      mimeType: 'image/png', width: 16, height: 16,
+    };
+    const read = vi.mocked(window.pandaStage.assets.readCanvasImage);
+    read.mockResolvedValue(missing);
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: vi.fn(), drawImage, save: vi.fn(), restore: vi.fn(), setTransform: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal('Image', class {
+      naturalWidth = 16;
+      naturalHeight = 16;
+      onload: (() => void) | null = null;
+      set src(value: string) {
+        if (value) queueMicrotask(() => this.onload?.());
+      }
+    });
+    let observe: IntersectionObserverCallback | undefined;
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) { observe = callback; }
+      observe() {}
+      disconnect() {}
+    });
+    const visible = async () => {
+      await act(async () => observe?.([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver));
+    };
+    const avatar = () => container.querySelector('[data-character-avatar]');
+    const status = () => avatar()?.getAttribute('data-thumbnail-status');
+    await act(async () => root.render(createElement(CharacterAvatar, { character })));
+    expect(container.querySelector('canvas')?.dataset.firstFrame).toBe('1');
+    await visible();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ assetId, projectRoot: projectPath }));
+    expect(status()).toBe('missing');
+
+    const changeShot = () => {
+      const current = editorProjectStore.getSnapshot()!.project;
+      editorProjectStore.updateProject({
+        ...current, shots: current.shots.map(shot => ({ ...shot, name: '无关改动' })),
+      });
+    };
+    await act(async () => changeShot());
+    expect(status()).toBe('missing');
+    expect(container.querySelector('canvas')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+
+    // An existing focus-driven retry can recover a file restored with the same
+    // identity. While it remains missing this makes one attempt, not a loop.
+    await act(async () => window.dispatchEvent(new Event('focus')));
+    await visible();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(status()).toBe('missing');
+
+    // The normal metadata refresh path changes only this frame's dependency
+    // version; no focus, navigation or character/source change is necessary.
+    const current = editorProjectStore.getSnapshot()!;
+    const asset = current.project.assets.find(entry => entry.id === assetId)!;
+    const refreshedAsset = { ...asset, sha256: SHA_2 };
+    read.mockResolvedValue(ready);
+    await act(async () => editorProjectStore.applyAssetMetadata({
+      ...current.project, assets: current.project.assets.map(entry => entry.id === assetId ? refreshedAsset : entry),
+    }, refreshedAsset, current.revision, current.revision + 1));
+    expect(status()).toBe('loading');
+    expect(container.querySelector('canvas')?.dataset.firstFrame).toBe('1');
+    await visible();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ assetId, sha256: SHA_2 }));
+    expect(status()).toBe('ready');
+    expect(drawImage).toHaveBeenCalled();
+
+    // Reopening the same Project/path creates a new project instance; unresolved
+    // canvas work from it must not alter a later instance with the same source.
+    const refreshedProject = editorProjectStore.getSnapshot()!.project;
+    let completeOld: ((response: AssetCanvasImageReadResponse) => void) | undefined;
+    read.mockImplementationOnce(() => new Promise(resolve => { completeOld = resolve; }));
+    await act(async () => editorProjectStore.open(projectPath, refreshedProject));
+    await visible();
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(status()).toBe('loading');
+    await act(async () => editorProjectStore.open(projectPath, refreshedProject));
+    await visible();
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(status()).toBe('ready');
+    await act(async () => completeOld?.(missing));
+    expect(status()).toBe('ready');
+    expect(container.querySelector('canvas')?.dataset.firstFrame).toBe('1');
+    expect(read).toHaveBeenCalledTimes(5);
   });
 });
