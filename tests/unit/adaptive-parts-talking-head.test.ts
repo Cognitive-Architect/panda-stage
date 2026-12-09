@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CharacterMotionService,
   CharacterService,
+  LayerMotionService,
   LayerService,
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
@@ -20,6 +21,7 @@ import {
   resolveTalkingHeadMotionTransform,
   saveLayeredCharacterAction,
   saveCharacterBodyPose,
+  setLayerDepth,
   setManualMouthPose,
   suggestCharacterMotionMapping,
   upsertCharacterActionEvent,
@@ -342,8 +344,24 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     const savedPoseId = 'd3000000-0000-4000-8000-000000000008';
     const captureAddress = { shotId: shot.id, layerId: instanceId, timeMs: 500 };
     const applyAddress = { ...captureAddress, timeMs: 1500 };
-    project = saveCharacterBodyPose(project, captureAddress, 'Wave pose',
-      [PART_BODY, armId, PART_HEAD, PART_FRONT_HAIR, PART_FACE, mouthId], () => savedPoseId);
+    const selectedParts = [PART_BODY, armId, PART_HEAD, PART_FRONT_HAIR, PART_FACE, mouthId];
+    const rootOnly = new LayerMotionService().applyTransform(
+      setLayerDepth(project, shot.id, instanceId, 25), { ...captureAddress, autoKey: true }, { x: 720 },
+    );
+    const rootMotion = rootOnly.shots[0]!.layers.find(({ id }) => id === instanceId)!.shotMotion!;
+    expect(rootMotion.adaptiveBasis).toBeUndefined();
+    expect(rootMotion.tracks.map(({ target }) => target.kind)).toEqual(['layer']);
+
+    project = saveCharacterBodyPose(project, captureAddress, 'Wave pose', selectedParts, () => savedPoseId);
+    const rootPoseProject = saveCharacterBodyPose(rootOnly, captureAddress, 'Wave pose', selectedParts, () => savedPoseId);
+    const savedCharacter = project.characters.find(({ id }) => id === setup.characterId) as AdaptivePartsCharacter;
+    const savedPose = savedCharacter.bodyPoses?.find(({ id }) => id === savedPoseId);
+    expect(savedPose?.parts.find(({ partId }) => partId === armId)).toMatchObject({
+      properties: { 'transform.rotationDeg': expect.closeTo(35, 4) },
+      referencePivot: { x: expect.any(Number), y: expect.any(Number) },
+    });
+    expect(rootPoseProject.characters).toEqual(project.characters);
+    expect(rootPoseProject.shots).toEqual(rootOnly.shots);
     project = setManualMouthPose(project, shot.id, instanceId, 'd3000000-0000-4000-8000-000000000009',
       { poseId, startMs: 1400, endMs: 1650 });
     project = migrateProject(JSON.parse(JSON.stringify(project)));

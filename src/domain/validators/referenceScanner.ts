@@ -279,7 +279,7 @@ export function scanAssetReferences(
             kind: 'shot-clip-visual',
             path:
               `shots[${shotIndex}].layers[${layerIndex}].shotMotion` +
-              `.targetBases[${basisIndex}].visualSource.assetId`,
+              `.adaptiveBasis.parts[${basisIndex}].visualSource.assetId`,
             label: `镜头“${shot.name}”的冻结动画视觉“${layer.name}”`,
           });
         }

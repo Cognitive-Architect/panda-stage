@@ -45,14 +45,16 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
     throw new Error('请输入 1 到 64 个字符的未使用姿势名称。');
   }
   const layered = overlays?.layeredCharacterAction;
-  const clip = layered ? layer.shotMotion ?? createCharacterPartAnimationClip(project, address.shotId, layer.id) : undefined;
-  const transforms = layered && hasAdaptiveBasis(clip)
+  const clip = layered && (hasAdaptiveBasis(layer.shotMotion)
+    ? layer.shotMotion
+    : createCharacterPartAnimationClip(project, address.shotId, layer.id));
+  const transforms = layered && clip
     ? resolveLayeredCharacterPartTransforms(clip, character, overlays.animationValues ?? [], layered) : undefined;
   const selected = [...new Set(partIds)].filter(id => availableParts.has(id));
   if (!selected.length) throw new Error('请至少选择一个可用身体部件。');
   const parts = selected.flatMap(partId => {
     const partName = character.parts.find(part => part.partId === partId)?.displayName;
-    if (!transforms || !hasAdaptiveBasis(clip)) {
+    if (!transforms || !clip) {
       return [{ partId, partName, properties: characterMotionValues(project, { ...address, partId, autoKey: true }) }];
     }
     const basis = clip.adaptiveBasis.parts.find(entry => entry.target.partId === partId)!;

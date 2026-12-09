@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CharacterBoneService,
+  LayerMotionService,
   LayerService,
   ProjectSchema,
   characterBoneAllowsPoseTranslation,
@@ -14,6 +15,7 @@ import {
   hasCharacterBoneCompositeKeyOutgoingInterval,
   migrateProject,
   readCharacterBoneAuthoredKeyValues,
+  setLayerDepth,
   type CharacterBone,
   type Project,
 } from '../../src/domain';
@@ -246,6 +248,8 @@ describe('character bone composite key authoring', () => {
 
   it('pastes an authored Bone pose snapshot onto the target frame as one Project update', () => {
     const input = fixture();
+    // Use a frozen pivot different from the current part bounds.
+    layerOf(input.project, input.layerId).shotMotion!.adaptiveBasis!.parts[0]!.pivot.x += 12;
     let project = key(input, BONE_ROOT, 0, { 'transform.rotationDeg': 10 });
     project = service.applyBonePose(project, {
       shotId: input.shotId, layerId: input.layerId, boneId: BONE_ROOT, timeMs: 500,
@@ -285,6 +289,41 @@ describe('character bone composite key authoring', () => {
     expect(layerOf(pasted, input.layerId).shotMotion).not.toBe(
       layerOf(project, input.layerId).shotMotion,
     );
+    expect(layerOf(pasted, input.layerId).shotMotion?.adaptiveBasis).toEqual(layer.shotMotion?.adaptiveBasis);
+  });
+
+  it('pastes a Bone pose on a root-only Character without changing its root motion', () => {
+    const base = buildBoneFixture(3);
+    const { characterId, layerId, shotId, partIds } = base;
+    const address = { shotId, layerId };
+    const motion = new LayerMotionService();
+    const rig = withBones(base.project, characterId, [rootBone(partIds[0])]);
+    const layered = setLayerDepth(rig, shotId, layerId, 25);
+    const moved = motion.applyTransform(layered, { ...address, timeMs: 500, autoKey: true }, { x: 750 });
+    const project = motion.setKeyEasing(moved, { ...address, timeMs: 0 }, 'ease-in-out');
+    const rootOnly = layerOf(project, layerId).shotMotion!;
+    expect(rootOnly.adaptiveBasis).toBeUndefined();
+    expect(rootOnly.tracks).toHaveLength(1);
+    expect(rootOnly.tracks[0]!.keys[0]!.interpolationToNext).toBe('ease-in-out');
+
+    const pasted = service.pasteBonePose(project, {
+      ...address, boneId: BONE_ROOT, targetTimeMs: 750,
+      pose: {
+        'transform.offsetX': 0,
+        'transform.offsetY': 0,
+        'transform.rotationDeg': 35,
+        'transform.scaleX': 1,
+        'transform.scaleY': 1,
+      },
+    });
+    const pastedMotion = layerOf(pasted, layerId).shotMotion!;
+    expect(pastedMotion.adaptiveBasis?.parts.map(({ target }) => target.partId)).toEqual(partIds);
+    expect(pastedMotion.tracks.filter(({ target }) => target.kind === 'layer')).toEqual(rootOnly.tracks);
+    expect(characterBoneCompositeKeyTimes(layerOf(pasted, layerId), BONE_ROOT)).toEqual([0, 750]);
+    const before = evaluateShotAtTime(project.shots[0]!, 750, project).layers.find(({ id }) => id === layerId)!;
+    const after = evaluateShotAtTime(pasted.shots[0]!, 750, pasted).layers.find(({ id }) => id === layerId)!;
+    expect(after.x).toBe(before.x);
+    expect(after.characterBonePose?.find(({ boneId }) => boneId === BONE_ROOT)?.values.rotationDeg).toBe(35);
   });
 
   it('clamps a pasted pose to the current authored FK limits without rewriting old keys', () => {

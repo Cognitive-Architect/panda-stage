@@ -28,6 +28,7 @@ import { pruneCharacterVectorSkins } from '../character-vector-skin';
 import { characterPartSourceBounds } from '../geometry/characterPartLayout';
 import {
   AnimationInterpolationSchema,
+  hasAdaptiveBasis,
   type AnimationInterpolation,
   type AnimationProperty,
 } from '../models/animationCore';
@@ -588,7 +589,7 @@ export class CharacterBoneService {
             pastedRotation,
           ),
         };
-    const clip = layer.shotMotion
+    const clip = hasAdaptiveBasis(layer.shotMotion)
       ? layer.shotMotion
       : createCharacterPartAnimationClip(project, shot.id, layer.id);
     const target = characterBoneTargetRef(layer.id, input.boneId);

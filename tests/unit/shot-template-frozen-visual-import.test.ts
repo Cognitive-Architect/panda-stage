@@ -184,9 +184,12 @@ describe('frozen Clip visual dependency collection (#1486 P2-01)', () => {
     expect(frozenGraphicId).toBe(FACE_GRAPHIC_ID);
 
     const shotReferences = scanAssetReferences(changed, FROZEN_ASSET_ID);
-    expect(
-      shotReferences.some((reference) => reference.kind === 'shot-clip-visual'),
-    ).toBe(true);
+    const layerIndex = changed.shots[0]!.layers.indexOf(layer);
+    expect(shotReferences.filter(({ kind }) => kind === 'shot-clip-visual')).toEqual([
+      expect.objectContaining({
+        path: `shots[0].layers[${layerIndex}].shotMotion.adaptiveBasis.parts[0].visualSource.assetId`,
+      }),
+    ]);
     const templateReferences = scanAssetReferences(withTemplate, FROZEN_ASSET_ID);
     expect(
       templateReferences.some(
