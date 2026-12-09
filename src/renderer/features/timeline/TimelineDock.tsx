@@ -1668,7 +1668,7 @@ export function TimelineDock({
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
                       trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
-                      suspended={clipGesturesSuspended} />
+                      suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} />
                   )) : null}
                   </div>
                 </div>
