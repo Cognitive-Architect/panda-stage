@@ -132,13 +132,17 @@ export function planClipGroupMove(
     });
     includedDialogueIds = dialogueProbe.includedDialogueIds;
     splitAudioClipIds = dialogueProbe.splitAudioClipIds;
-    const includedSet = new Set(includedDialogueIds);
+    // Voice clips can extend before or after their dialogue. Fold their limits
+    // into the shared delta instead of finding out at the final validation.
+    commonMinDeltaMs = Math.max(commonMinDeltaMs, dialogueProbe.allowedDeltaRange.minDeltaMs);
+    commonMaxDeltaMs = Math.min(commonMaxDeltaMs, dialogueProbe.allowedDeltaRange.maxDeltaMs);
+    const includedSet = new Set([...selectedDialogueIds, ...includedDialogueIds]);
     const unselectedDialogues = shot.dialogues.filter(
       (entry) => !includedSet.has(entry.id) && entry.endMs > entry.startMs,
     );
     // Also constrain common bounds by any implicitly included shared-clip dialogues
     // and non-overlap against unselected timed dialogues.
-    for (const id of includedDialogueIds) {
+    for (const id of includedSet) {
       const d = shot.dialogues.find((entry) => entry.id === id);
       if (!d) continue;
       let minD = -d.startMs;

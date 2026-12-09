@@ -125,6 +125,7 @@ describe('WF-EXT FIX B3: frame-snapped spacer extension (P2-05)', () => {
       atMs: 900,
       durationMs: 30,
       layerIds: [TAIL_LAYER_ID],
+      includeDialogueLane: true,
     };
     const plan = service.planInsertGap(project, input);
 
@@ -172,6 +173,7 @@ describe('WF-EXT FIX B3: frame-snapped spacer extension (P2-05)', () => {
       atMs: 900,
       durationMs: 50,
       layerIds: [TAIL_LAYER_ID],
+      includeDialogueLane: true,
     };
 
     // 50ms rounds to 1 frame (42ms). Re-planning with the raw 50ms against the

@@ -11,6 +11,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import {
+  animationTargetIdentity,
   discretePropertyKeyId,
   editAnimationPropertyKey,
   frameIndexForTimeMs,
@@ -39,7 +40,9 @@ import {
   commitDiscreteKeyMove,
   commitDiscreteKeyValues,
   previewDiscreteKeyMove,
+  selectRemappedDiscreteKeys,
 } from './dopeSheetEditing';
+import { partitionSelectedPropertyKeysByVisibility } from './dopeSheetSelection';
 import {
   arePropertiesValueCompatible,
   bezierHandlesToWorld,
@@ -151,6 +154,7 @@ export function TimelineGraphEditor({
 
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<GraphDrag | null>(null);
+  const suppressDragClick = useRef(false);
   const instanceId = editorProjectStore.getProjectInstanceId();
 
   const liveShot = useMemo(() => {
@@ -183,6 +187,26 @@ export function TimelineGraphEditor({
     }
     return displayedCurves.filter((c) => !hiddenSet.has(c.curveId));
   }, [displayedCurves, hiddenSet, isolatedCurveId]);
+  const editableCurveScope = JSON.stringify(
+    visibleCurves.filter((curve) => !curve.locked).map((curve) => curve.curveId),
+  );
+  const visibleEditableKeyIds = useMemo(
+    () => new Set(visibleCurves.flatMap((curve) =>
+      curve.locked ? [] : curve.track.keys.map((key) =>
+        discretePropertyKeyId({
+          layerId: curve.layerId,
+          target: curve.target,
+          property: curve.property,
+          timeMs: key.timeMs,
+        }),
+      ),
+    )),
+    [visibleCurves],
+  );
+  const editableSelectedKeys = partitionSelectedPropertyKeysByVisibility(
+    selectedPropertyKeys,
+    visibleEditableKeyIds,
+  ).visible;
 
   const addableCurves = useMemo(() => {
     const shown = new Set(displayedCurves.map((c) => c.curveId));
@@ -223,14 +247,15 @@ export function TimelineGraphEditor({
       window.removeEventListener('blur', onBlur);
       cancelDrag();
     };
-  }, [shot.id, snapshot.revision, disabled]);
+  }, [shot.id, snapshot.revision, disabled, editableCurveScope]);
 
-  const singleSelectedKey = selectedPropertyKeys.length === 1 ? selectedPropertyKeys[0]! : null;
+  const singleSelectedKey = editableSelectedKeys.length === 1 ? editableSelectedKeys[0]! : null;
   const singleSelectedCurve = singleSelectedKey
-    ? allCurves.find(
+    ? visibleCurves.find(
         (c) =>
           c.layerId === singleSelectedKey.layerId &&
-          c.property === singleSelectedKey.property,
+          c.property === singleSelectedKey.property &&
+          animationTargetIdentity(c.target) === animationTargetIdentity(singleSelectedKey.target),
       ) ?? null
     : null;
   const singleSelectedKeyData = singleSelectedKey && singleSelectedCurve
@@ -308,8 +333,8 @@ export function TimelineGraphEditor({
       timeMs: keyEntry.timeMs,
     };
     const isAlreadySelected = selectedKeyIds.has(discretePropertyKeyId(ref));
-    const activeKeys = isAlreadySelected && selectedPropertyKeys.length > 0
-      ? selectedPropertyKeys
+    const activeKeys = isAlreadySelected && editableSelectedKeys.length > 0
+      ? editableSelectedKeys
       : [ref];
     const allowVertical = arePropertiesValueCompatible(activeKeys.map((k) => k.property));
 
@@ -503,6 +528,7 @@ export function TimelineGraphEditor({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const wasPointerUp = event.type === 'pointerup';
+    suppressDragClick.current = wasPointerUp && drag.moved;
     cancelDrag();
     if (!wasPointerUp || !drag.moved) return;
     if (
@@ -537,9 +563,7 @@ export function TimelineGraphEditor({
         }
         if (nextProj !== drag.snapshot.project) {
           editorProjectStore.updateProject(nextProj, '曲线图编辑关键帧');
-          selectionStore.selectTimeItems(
-            remapped.map((k) => ({ kind: 'property-key', ...k })),
-          );
+          selectRemappedDiscreteKeys(drag.keys, remapped);
         }
         setError('');
       } catch (cause) {
@@ -625,14 +649,14 @@ export function TimelineGraphEditor({
               type="button"
               className="timeline-graph-btn"
               data-testid={`graph-preset-${preset.id}`}
-              disabled={disabled || selectedPropertyKeys.length === 0}
+              disabled={disabled || editableSelectedKeys.length === 0}
               onClick={() =>
                 runAction(() => {
                   commitDiscreteKeyEasing(
                     snapshot,
                     instanceId,
                     shot.id,
-                    selectedPropertyKeys,
+                    editableSelectedKeys,
                     preset.interpolation,
                     preset.bezier && preset.id !== 'linear' ? { bezier: preset.bezier } : undefined,
                   );
@@ -801,10 +825,16 @@ export function TimelineGraphEditor({
               data-testid="timeline-graph-svg"
               width={Math.max(trackWidth, 240)}
               height={GRAPH_HEIGHT_PX}
+              onPointerDownCapture={() => { suppressDragClick.current = false; }}
               onPointerMove={handleSvgPointerMove}
               onPointerUp={handleSvgPointerEnd}
               onPointerCancel={handleSvgPointerEnd}
               onLostPointerCapture={handleSvgPointerEnd}
+              onClickCapture={(event) => {
+                if (!suppressDragClick.current) return;
+                suppressDragClick.current = false;
+                event.stopPropagation();
+              }}
               onClick={(event) => {
                 if ((event.target as Element).tagName === 'svg') {
                   selectionStore.clearTimeSelection();

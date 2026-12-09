@@ -64,6 +64,7 @@ import {
   computePropertyKeyTimeBounds,
   expandGroupSummaryKeyToLeafRefs,
   expandLayerSummaryKeyToLeafRefs,
+  collectTimelinePropertyKeyRefs,
   partitionSelectedPropertyKeysByVisibility,
   resolveSameTrackShiftRange,
   resolveSummaryKeySelectionState,
@@ -218,50 +219,10 @@ export function TimelineLayerTracks({
   );
 
   // Collect all property keys currently visible in the expanded/filtered Dope Sheet.
-  const visiblePropertyKeyIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const model of objects) {
-      const layerOpen = model.expandable && expandedSet.has(model.layer.id);
-      for (const group of model.propertyGroups) {
-        const groupOpen = layerOpen && expandedSet.has(group.groupId);
-        for (const row of group.propertyRows) {
-          for (const key of row.keys) {
-            if (groupOpen) {
-              ids.add(
-                discretePropertyKeyId({
-                  layerId: row.layerId,
-                  target: row.target,
-                  property: row.property,
-                  timeMs: key.timeMs,
-                }),
-              );
-            } else if (!layerOpen) {
-              // Collapsed layer shows summary keys on its main row -> those keys are visible at summary level.
-              ids.add(
-                discretePropertyKeyId({
-                  layerId: row.layerId,
-                  target: row.target,
-                  property: row.property,
-                  timeMs: key.timeMs,
-                }),
-              );
-            } else {
-              // Layer open, group collapsed -> group summary keys are visible.
-              ids.add(
-                discretePropertyKeyId({
-                  layerId: row.layerId,
-                  target: row.target,
-                  property: row.property,
-                  timeMs: key.timeMs,
-                }),
-              );
-            }
-          }
-        }
-      }
-    }
-    return ids;
-  }, [objects, expandedSet]);
+  const visiblePropertyKeyIds = useMemo(
+    () => new Set(collectTimelinePropertyKeyRefs(objects).map(discretePropertyKeyId)),
+    [objects],
+  );
 
   const partitionedSelection = useMemo(
     () => partitionSelectedPropertyKeysByVisibility(selectedPropertyKeys, visiblePropertyKeyIds),
@@ -960,6 +921,7 @@ export function TimelineLayerTracks({
                       key={time}
                       className="timeline-layer-key"
                       data-testid="timeline-summary-key"
+                      data-timeline-summary-keys={leafRefs.map(timelineTimeSelectionKey).join(' ')}
                       data-layer-id={layer.id}
                       data-time-ms={time}
                       data-selected={isFull ? 'true' : 'false'}
@@ -1065,6 +1027,7 @@ export function TimelineLayerTracks({
                                 key={time}
                                 className="timeline-layer-key timeline-group-summary-key"
                                 data-testid="timeline-group-summary-key"
+                                data-timeline-summary-keys={leafRefs.map(timelineTimeSelectionKey).join(' ')}
                                 data-group-id={group.groupId}
                                 data-time-ms={time}
                                 data-selected={summaryState === 'full' ? 'true' : 'false'}

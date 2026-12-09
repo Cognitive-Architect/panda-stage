@@ -6,11 +6,13 @@ import {
   type BatchTimelineEditPlan,
   type CrossTypeBatchShiftPlan,
   type InsertTimeGapPlan,
+  type InsertTimeGapInput,
   type Project,
   type SharedAudioClipPolicy,
 } from '../../domain';
 import {
   EditorProjectStore,
+  type EditorProjectSnapshot,
   editorProjectStore,
 } from './EditorProjectStore';
 import { shotStore } from './shotStore';
@@ -63,25 +65,38 @@ export class TimelineBatchStore {
     );
   }
 
-  planInsertGap(input: {
-    readonly atMs: number;
-    readonly durationMs: number;
-    readonly layerIds?: readonly string[];
-    readonly sharedClipPolicy?: SharedAudioClipPolicy;
-  }): InsertTimeGapPlan {
+  planInsertGap(input: Omit<InsertTimeGapInput, 'shotId'>): InsertTimeGapPlan {
     const { project, shotId } = this.context();
     return this.service.planInsertGap(project, { shotId, ...input });
   }
 
-  applyInsertGap(input: {
-    readonly atMs: number;
-    readonly durationMs: number;
-    readonly layerIds?: readonly string[];
-    readonly sharedClipPolicy?: SharedAudioClipPolicy;
-  }): void {
-    this.editShot(
-      (project, shotId) => this.service.applyInsertGap(project, { shotId, ...input }),
-      'Insert timeline gap',
+  applyInsertGap(
+    input: Omit<InsertTimeGapInput, 'shotId'>,
+    preview?: {
+      readonly snapshot: EditorProjectSnapshot;
+      readonly projectInstanceId: number | null;
+      readonly shotId: string;
+      readonly confirmedExtensionToMs: number | null;
+    },
+  ): void {
+    const stale = () => new Error('留白预览已变化，请重新检查后应用。');
+    this.editorStore.editProject(
+      (project) => {
+        const shotId = this.shotSelection.getCurrentShotId();
+        if (!shotId || (preview && preview.shotId !== shotId)) throw stale();
+        return this.service.applyInsertGap(
+          project,
+          { ...input, shotId },
+          preview ? { extensionToMs: preview.confirmedExtensionToMs } : undefined,
+        );
+      },
+      {
+        label: 'Insert timeline gap',
+        noProjectMessage: '请先打开项目并选择镜头。',
+        guard: preview
+          ? { snapshot: preview.snapshot, projectInstanceId: preview.projectInstanceId, onStale: stale }
+          : undefined,
+      },
     );
   }
 

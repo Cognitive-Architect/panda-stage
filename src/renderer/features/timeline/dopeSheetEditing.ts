@@ -2,6 +2,7 @@ import {
   applyDiscretePropertyKeyMove,
   copyDiscretePropertyKeys,
   deleteDiscretePropertyKeys,
+  discretePropertyKeyId,
   frameIndexForTimeMs,
   frameTimeMs,
   insertDiscretePropertyKeyAtTime,
@@ -76,6 +77,18 @@ function toTimeSelectionRefs(
   }));
 }
 
+/** Replace only processed key identities, retaining filtered keys and selected clips. */
+export function selectRemappedDiscreteKeys(
+  editedKeys: readonly DiscretePropertyKeyRef[],
+  remappedKeys: readonly DiscretePropertyKeyRef[],
+): void {
+  const editedIds = new Set(editedKeys.map(discretePropertyKeyId));
+  const retained = selectionStore.getSelectedTimeItems().filter(
+    (item) => item.kind !== 'property-key' || !editedIds.has(discretePropertyKeyId(item)),
+  );
+  selectionStore.selectTimeItems([...retained, ...toTimeSelectionRefs(remappedKeys)]);
+}
+
 /** Pure read-only preview for dragging discrete property keys from an original snapshot. */
 export function previewDiscreteKeyMove(
   originalProject: Project,
@@ -130,7 +143,7 @@ export function commitDiscreteKeyMove(
     result.project,
     keys.length > 1 ? '批量移动属性关键帧' : '移动属性关键帧',
   );
-  selectionStore.selectTimeItems(toTimeSelectionRefs(result.remappedKeys));
+  selectRemappedDiscreteKeys(keys, result.remappedKeys);
   return { committed: true, remappedKeys: result.remappedKeys };
 }
 
@@ -309,7 +322,7 @@ export function commitDuplicateDiscreteKeys(
     return { committed: false, remappedKeys: [] };
   }
   editorProjectStore.updateProject(result.project, '创建属性关键帧副本');
-  selectionStore.selectTimeItems(toTimeSelectionRefs(result.remappedKeys));
+  selectRemappedDiscreteKeys(keys, result.remappedKeys);
   return { committed: true, remappedKeys: result.remappedKeys };
 }
 

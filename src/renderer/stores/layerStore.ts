@@ -430,7 +430,7 @@ export class LayerStore {
         allowDeleteAuthoredKeyframes,
       });
       return { project: result.project, value: result.removedFrames };
-    }, '删除曝光帧');
+    }, allowDeleteAuthoredKeyframes ? '删除作者关键帧' : '缩短曝光');
   }
 
   /** Inserts or converts a copy/blank authored keyframe at `atOrdinal`; one History entry. */

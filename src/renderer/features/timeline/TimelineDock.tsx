@@ -42,7 +42,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
+import { discretePropertyKeyId, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -72,7 +72,9 @@ import {
 } from './timelineSnapping';
 import { buildTimelineTrackProjection } from './timelineTrackModel';
 import {
+  collectTimelinePropertyKeyRefs,
   normalizeSelectionRect,
+  partitionSelectedPropertyKeysByVisibility,
   rectsIntersect,
   type SelectionRect,
 } from './dopeSheetSelection';
@@ -103,9 +105,11 @@ import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 import { BatchTimeEditPanel } from './BatchTimeEditPanel';
 import { TimelineSpacerBar } from './TimelineSpacerBar';
+import { mirrorDialogueOnlySelection, timelineTimeHits, useTimelineGroupDrag } from './useTimelineGroupDrag';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
@@ -189,6 +193,7 @@ export function TimelineDock({
     selectionStore.getBatchLayerIds,
   );
   const ui = useTimelineUi();
+  const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
   const selectedAudioClipId = useSyncExternalStore(audioClipSelectionStore.subscribe, audioClipSelectionStore.getSelectedAudioClipId);
   const selectedDialogueId = useSyncExternalStore(
     dialogueSelectionStore.subscribe,
@@ -267,6 +272,7 @@ export function TimelineDock({
     additive: boolean;
     moved: boolean;
   } | null>(null);
+  const marqueeClick = useRef(false);
   const [marqueeRect, setMarqueeRect] = useState<SelectionRect | null>(null);
   const laneLabelWidth = desktop
     ? ui.laneLabelWidthPx !== null
@@ -292,7 +298,11 @@ export function TimelineDock({
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
+  const [batchTimeSelection, setBatchTimeSelection] = useState<readonly TimelineTimeSelectionRef[]>();
   const [spacerOpen, setSpacerOpen] = useState(false);
+  const [spacerRulerHost, setSpacerRulerHost] = useState<HTMLDivElement | null>(null);
+  const visiblePropertyRefs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
+  const timeKeyRefs = new Map(visiblePropertyRefs.map((ref) => [timelineTimeSelectionKey(ref), ref]));
   const findButton = useRef<HTMLButtonElement>(null);
   const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
@@ -391,6 +401,15 @@ export function TimelineDock({
 
   const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
+  const groupDrag = useTimelineGroupDrag({
+    snapshot, shot, instanceId: projectInstance, pixelsPerMs,
+    disabled: !desktop || clipGesturesSuspended || isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext),
+    scope: JSON.stringify([trackScopeKey, ui.trackFilter, ui.trackSearchQuery, ui.viewMode, expandedTrackIds,
+      ui.trackFilter === 'selected' ? [selectedLayerId, batchLayerIds] : null]),
+    keys: timeKeyRefs,
+    openInspector: onOpenInspector,
+  });
+
   const playheadPx = timeToPx(ui.currentTimeMs, pixelsPerMs);
   const ticks = generateRulerTicks(
     durationMs,
@@ -618,10 +637,14 @@ export function TimelineDock({
 
   const handleTrackEmptyClick = (event: React.MouseEvent<HTMLDivElement>): void => {
     if (!desktop || playbackActive || productPreviewOpen) return;
+    if (marqueeClick.current) {
+      marqueeClick.current = false;
+      return;
+    }
     const target = event.target as Element | null;
     if (
       target?.closest(
-        'button, input, select, .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip',
+        'button, input, select, [data-timeline-clip-id], .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip',
       )
     ) {
       return;
@@ -635,7 +658,7 @@ export function TimelineDock({
     const target = event.target as Element | null;
     if (
       target?.closest(
-        'button, input, select, .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip, .timeline-selection-bar, .timeline-conflict-bar',
+        'button, input, select, [data-timeline-clip-id], .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip, .timeline-selection-bar, .timeline-conflict-bar',
       )
     ) {
       return;
@@ -688,51 +711,28 @@ export function TimelineDock({
       event.clientX,
       event.clientY,
     );
-    const keyRefMap = new Map<string, TimelineTimeSelectionRef>();
-    for (const model of trackProjection.objects) {
-      for (const group of model.propertyGroups) {
-        for (const row of group.propertyRows) {
-          for (const key of row.keys) {
-            const ref: TimelineTimeSelectionRef = {
-              kind: 'property-key',
-              layerId: row.layerId,
-              target: row.target,
-              property: row.property,
-              timeMs: key.timeMs,
-            };
-            keyRefMap.set(timelineTimeSelectionKey(ref), ref);
-          }
-        }
-      }
-    }
+    marqueeClick.current = true;
+    const hits = timelineTimeHits(stack, timeKeyRefs).flatMap(({ element, refs }) => {
+      const box = element.getBoundingClientRect();
+      return rectsIntersect(screenBox, box) ? refs : [];
+    });
 
-    const hits: TimelineTimeSelectionRef[] = [];
-    const keyElements = stack.querySelectorAll<HTMLElement>('[data-testid="timeline-property-key"][data-key-id]');
-    for (const el of keyElements) {
-      const box = el.getBoundingClientRect();
-      const itemRect: SelectionRect = {
-        left: box.left,
-        top: box.top,
-        right: box.right,
-        bottom: box.bottom,
-        width: box.width,
-        height: box.height,
-      };
-      if (!rectsIntersect(screenBox, itemRect)) continue;
-      const ref = keyRefMap.get(el.dataset.keyId ?? '');
-      if (ref) hits.push(ref);
-    }
-
+    const previous = selectionStore.getSelectedTimeItems();
     if (marquee.additive) {
       selectionStore.addTimeItems(hits);
     } else {
       selectionStore.selectTimeItems(hits);
     }
+    mirrorDialogueOnlySelection(shot, previous);
   };
 
   const handleTimelineKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
-    if (!desktop || !hasShot || !snapshot || !shot || playbackActive || productPreviewOpen) return;
-    if (event.nativeEvent.isComposing) return;
+    if (
+      !desktop || !panelVisible || !ui.expanded || !snapshot || !shot ||
+      playbackActive || productPreviewOpen || ui.viewMode !== 'dopesheet' ||
+      isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) ||
+      event.defaultPrevented || isImeComposingEvent(event.nativeEvent)
+    ) return;
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -745,33 +745,22 @@ export function TimelineDock({
     }
 
     const mod = event.ctrlKey || event.metaKey;
-    const selectedKeys = selectionStore.getSelectedPropertyKeys();
+    const allSelectedKeys = selectionStore.getSelectedPropertyKeys();
+    const { visible: selectedKeys } = partitionSelectedPropertyKeysByVisibility(
+      allSelectedKeys,
+      new Set(visiblePropertyRefs.map(discretePropertyKeyId)),
+    );
     const keyLower = event.key.toLowerCase();
 
     if (mod && keyLower === 'a' && trackProjection) {
       event.preventDefault();
-      const visibleRefs: TimelineTimeSelectionRef[] = [];
-      for (const model of trackProjection.objects) {
-        for (const group of model.propertyGroups) {
-          for (const row of group.propertyRows) {
-            for (const key of row.keys) {
-              visibleRefs.push({
-                kind: 'property-key',
-                layerId: row.layerId,
-                target: row.target,
-                property: row.property,
-                timeMs: key.timeMs,
-              });
-            }
-          }
-        }
-      }
-      selectionStore.selectTimeItems(visibleRefs);
+      selectionStore.selectTimeItems([...timeKeyRefs.values()]);
       return;
     }
 
-    if (mod && keyLower === 'c' && selectedKeys.length > 0) {
+    if (mod && keyLower === 'c' && allSelectedKeys.length > 0) {
       event.preventDefault();
+      if (selectedKeys.length === 0) return;
       try {
         copySelectedDiscreteKeys(snapshot.project, shot.id, selectedKeys);
       } catch {
@@ -791,8 +780,9 @@ export function TimelineDock({
       return;
     }
 
-    if (mod && keyLower === 'd' && selectedKeys.length > 0) {
+    if (mod && keyLower === 'd' && allSelectedKeys.length > 0) {
       event.preventDefault();
+      if (selectedKeys.length === 0) return;
       try {
         commitDuplicateDiscreteKeys(snapshot, projectInstance, shot.id, selectedKeys);
       } catch {
@@ -801,8 +791,9 @@ export function TimelineDock({
       return;
     }
 
-    if ((event.key === 'Delete' || event.key === 'Backspace') && selectedKeys.length > 0) {
+    if ((event.key === 'Delete' || event.key === 'Backspace') && allSelectedKeys.length > 0) {
       event.preventDefault();
+      if (selectedKeys.length === 0) return;
       try {
         commitDiscreteKeyDelete(snapshot, projectInstance, shot.id, selectedKeys);
       } catch {
@@ -811,7 +802,7 @@ export function TimelineDock({
       return;
     }
 
-    if (event.key === 'Escape' && selectedKeys.length > 0) {
+    if (event.key === 'Escape' && allSelectedKeys.length > 0) {
       event.preventDefault();
       selectionStore.clearTimeSelection();
     }
@@ -1121,13 +1112,20 @@ export function TimelineDock({
           aria-expanded={batchTimeOpen && !productPreviewOpen}
           disabled={!hasShot || productPreviewOpen || playbackActive}
           onClick={() => {
-            if (!playbackActive) setBatchTimeOpen((open) => !open);
+            if (playbackActive) return;
+            const stack = trackStackRef.current;
+            const visible = new Set((stack ? timelineTimeHits(stack, timeKeyRefs) : [])
+              .flatMap(({ refs }) => refs.map(timelineTimeSelectionKey)));
+            const formal = selectionStore.getSelectedTimeItems();
+            setBatchTimeSelection(formal.length
+              ? formal.filter((item) => visible.has(timelineTimeSelectionKey(item))) : undefined);
+            setBatchTimeOpen(!batchTimeOpen);
           }}
         >
           <SlidersHorizontal aria-hidden="true" focusable="false" size={16} />
-          {selectedDialogueIds.length > 1 ? (
+          {(formalTimeSelection.length || selectedDialogueIds.length) > 1 ? (
             <span className="timeline-batch-time-count">
-              {selectedDialogueIds.length}
+              {formalTimeSelection.length || selectedDialogueIds.length}
             </span>
           ) : null}
         </button>
@@ -1247,6 +1245,9 @@ export function TimelineDock({
           shotDurationMs={shot.durationMs}
           selectedLayerId={selectedLayerId}
           batchLayerIds={batchLayerIds}
+          rulerHost={spacerRulerHost}
+          laneLabelWidth={laneLabelWidth}
+          pixelsPerMs={pixelsPerMs}
           disabled={playbackActive || !panelVisible || !ui.expanded}
           onClose={() => setSpacerOpen(false)}
         />
@@ -1256,6 +1257,7 @@ export function TimelineDock({
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
+          timeSelection={batchTimeSelection}
           suspended={playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);
@@ -1361,6 +1363,7 @@ export function TimelineDock({
                 aria-label="时间标尺"
                 className="timeline-ruler"
                 data-testid="timeline-ruler"
+                ref={setSpacerRulerHost}
                 data-timeline-layer="ruler"
                 onPointerDown={handleRulerPointerDown}
                 onPointerMove={handleRulerPointerMove}
@@ -1451,12 +1454,32 @@ export function TimelineDock({
                 role="group"
                 ref={trackStackRef}
                 onClick={handleTrackEmptyClick}
+                onClickCapture={groupDrag.onClickCapture}
+                onPointerDownCapture={(event) => {
+                  marqueeClick.current = false;
+                  groupDrag.onPointerDownCapture(event);
+                }}
+                onPointerMoveCapture={groupDrag.onPointerMoveCapture}
+                onPointerUpCapture={groupDrag.onPointerEndCapture}
+                onPointerCancelCapture={groupDrag.onPointerEndCapture}
+                onLostPointerCaptureCapture={groupDrag.onPointerEndCapture}
                 onPointerDown={handleTrackMarqueePointerDown}
                 onPointerMove={handleTrackMarqueePointerMove}
                 onPointerUp={handleTrackMarqueePointerEnd}
                 onPointerCancel={handleTrackMarqueePointerEnd}
                 onLostPointerCapture={handleTrackMarqueePointerEnd}
               >
+                {groupDrag.preview && (
+                  <div className="timeline-group-preview" data-testid="timeline-group-preview"
+                    data-delta-ms={groupDrag.preview.deltaMs} aria-hidden="true">
+                    {groupDrag.preview.boxes.map((box, i) => (
+                      <span className="timeline-group-ghost" key={i} style={{
+                        ...box, left: box.left + groupDrag.preview!.offset,
+                      }} />
+                    ))}
+                  </div>
+                )}
+                {groupDrag.error && <div className="timeline-group-error" role="alert">{groupDrag.error}</div>}
                 {marqueeRect ? (
                   <div
                     aria-hidden="true"
@@ -1473,6 +1496,7 @@ export function TimelineDock({
                 {desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
                   <FlaGraphicInternalTimelineWorkspace
                     context={ui.flaGraphicInternalContext}
+                    suspended={!panelVisible || productPreviewOpen}
                     project={snapshot.project}
                     layerName={
                       shot?.layers.find((candidate) => candidate.id === ui.flaGraphicInternalContext?.layerId)?.name ??

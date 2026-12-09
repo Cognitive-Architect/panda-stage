@@ -100,3 +100,23 @@
   color: var(--danger-text, #f87171);
   font-size: 11px;
 }
+
+/* Uses the same positioned, horizontally scrolled ruler as normal Timeline. */
+.timeline-spacer-ruler {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  z-index: 3;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.timeline-spacer-ruler-preview {
+  position: absolute;
+  inset-block: 0;
+  min-width: 2px;
+  box-sizing: border-box;
+  border-inline: 1px solid var(--ui-color-action-primary);
+  background: color-mix(in srgb, var(--ui-color-action-primary) 23%, transparent);
+  pointer-events: none;
+}

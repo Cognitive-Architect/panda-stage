@@ -324,3 +324,32 @@
   border: 1px solid var(--ui-color-selected-border);
   background: rgb(84 205 243 / 16%);
 }
+
+[data-timeline-clip-id][data-group-selected='true'] {
+  outline: 1px solid var(--ui-color-selected-border);
+  outline-offset: -1px;
+}
+
+.timeline-group-preview {
+  position: absolute;
+  z-index: 11;
+  inset: 0;
+  pointer-events: none;
+}
+
+.timeline-group-ghost {
+  position: absolute;
+  border: 1px solid var(--ui-color-selected-border);
+  background: color-mix(in srgb, var(--ui-color-selected-border), transparent 80%);
+  border-radius: 3px;
+}
+
+.timeline-group-error {
+  position: sticky;
+  z-index: 12;
+  left: 0;
+  top: 0;
+  width: fit-content;
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-panel);
+}

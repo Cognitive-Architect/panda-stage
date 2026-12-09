@@ -136,6 +136,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID, LOCKED_LAYER_ID],
+      includeDialogueLane: true,
     });
 
     expect(plan.changedCount).toBeGreaterThan(0);
@@ -157,6 +158,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID, LOCKED_LAYER_ID],
+      includeDialogueLane: true,
     });
     const shot = applied.shots[0]!;
     expect(shot.dialogues.find((item) => item.id === DIALOGUE_BEFORE)).toMatchObject({
@@ -191,6 +193,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID],
+      includeDialogueLane: true,
     });
     expect(plan.needsShotExtension).toBe(true);
     expect(plan.extensionToMs).toBe(3_400);
@@ -200,6 +203,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID],
+      includeDialogueLane: true,
     });
     expect(applied.shots[0]!.durationMs).toBe(3_400);
     expect(
@@ -216,6 +220,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 5_000,
       durationMs: 500,
       layerIds: [LAYER_ID],
+      includeDialogueLane: true,
     });
     expect(plan.changedCount).toBe(0);
     expect(service.applyInsertGap(project, {
@@ -223,6 +228,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 5_000,
       durationMs: 500,
       layerIds: [LAYER_ID],
+      includeDialogueLane: true,
     })).toBe(project);
   });
 
@@ -372,6 +378,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID, IDS.layerChar],
+      includeDialogueLane: true,
     });
     expect(plan.unsupported.map((item) => item.kind)).toEqual(
       expect.arrayContaining(['manual-mouth-pose', 'mouth-cue', 'character-clip-key']),
@@ -401,6 +408,7 @@ describe('WF-EXT B3 insert time gap', () => {
       atMs: 1_000,
       durationMs: 500,
       layerIds: [LAYER_ID, IDS.layerChar],
+      includeDialogueLane: true,
     });
     const appliedShot = applied.shots[0]!;
     expect(

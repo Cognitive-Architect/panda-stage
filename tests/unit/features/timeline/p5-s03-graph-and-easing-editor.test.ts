@@ -20,7 +20,8 @@ import {
   worldHandleToBezier,
 } from '../../../../src/renderer/features/timeline/graphEditorMath';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { getDopeSheetClipboard } from '../../../../src/renderer/features/timeline/dopeSheetEditing';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../../../src/renderer/stores/selectionStore';
@@ -274,5 +275,152 @@ describe('P5-S03 TimelineGraphEditor & Docked Easing Editor consumers (#1599)', 
       await act(async () => root.unmount());
       container.remove();
     }
+  });
+});
+
+describe('P5 timeline visible selection safety (#1636 R01)', () => {
+  const keyAt = (
+    layerId: string,
+    property: 'transform.offsetX' | 'transform.offsetY' = 'transform.offsetX',
+  ) => ({
+    kind: 'property-key' as const,
+    layerId,
+    target: { kind: 'layer' as const, layerId },
+    property,
+    timeMs: 500,
+  });
+
+  const liveKeys = (
+    layerId: string,
+    property: 'transform.offsetX' | 'transform.offsetY' = 'transform.offsetX',
+  ) =>
+    editorProjectStore.getSnapshot()!.project.shots[0]!.layers
+      .find((layer) => layer.id === layerId)!
+      .shotMotion!.tracks.find((track) => track.property === property)!.keys;
+
+  async function withTimeline(project: Project, run: (container: HTMLDivElement) => Promise<void>) {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    editorProjectStore.open('D:/p5-visible-selection.pandastage', project);
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerAsset);
+    try {
+      await act(async () =>
+        root.render(createElement(PendingDialoguePlacementProvider, null,
+          createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' }))),
+      );
+      await run(container);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  }
+
+  it('copies, duplicates, and deletes only visible selected Dope Sheet keys without discarding a filtered key', async () => {
+    const hiddenLayerId = '60000000-0000-4000-8000-000000000005';
+    const project = buildAnimatedImageProject();
+    const shot = project.shots[0]!;
+    const layer = shot.layers.find((candidate) => candidate.id === IDS.layerAsset)!;
+    shot.layers.push({
+      ...layer,
+      id: hiddenLayerId,
+      name: '过滤隐藏的道具',
+      zIndex: 4,
+      shotMotion: {
+        tracks: layer.shotMotion!.tracks.map((track) => ({
+          ...track,
+          target: { kind: 'layer', layerId: hiddenLayerId },
+        })),
+      },
+    });
+    const visible = keyAt(IDS.layerAsset);
+    const hidden = keyAt(hiddenLayerId);
+
+    await withTimeline(project, async (container) => {
+      const dock = container.querySelector<HTMLElement>('[data-testid="timeline-dock"]')!;
+      const filterSelected = container.querySelector<HTMLButtonElement>('[data-testid="timeline-filter-selected"]')!;
+      const press = async (key: string, ctrlKey = false) =>
+        act(async () => dock.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true })));
+
+      await act(async () => {
+        selectionStore.selectTimeItems([visible, hidden]);
+        filterSelected.click();
+      });
+      const hiddenOriginal = liveKeys(hiddenLayerId);
+
+      await press('c', true);
+      expect(getDopeSheetClipboard()?.entries.map((entry) => entry.sourceLayerId))
+        .toEqual([IDS.layerAsset]);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+
+      await press('d', true);
+      const duplicate = liveKeys(IDS.layerAsset).find((key) => key.timeMs === 542);
+      expect(duplicate?.value).toBe(120);
+      expect(liveKeys(hiddenLayerId)).toEqual(hiddenOriginal);
+      expect(selectionStore.isTimeItemSelected(hidden)).toBe(true);
+      expect(selectionStore.isTimeItemSelected({ ...visible, timeMs: 542 })).toBe(true);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+      await act(async () => selectionStore.selectTimeItems([visible, hidden]));
+      await press('Delete');
+      expect(liveKeys(IDS.layerAsset).some((key) => key.timeMs === 500)).toBe(false);
+      expect(liveKeys(hiddenLayerId)).toEqual(hiddenOriginal);
+      expect(selectionStore.getSelectedTimeItems()).toEqual([hidden]);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+
+      await press('Delete');
+      expect(liveKeys(hiddenLayerId)).toEqual(hiddenOriginal);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+    });
+  });
+
+  it('does not move a selected key on a hidden Graph curve and preserves it after the visible drag', async () => {
+    const visible = keyAt(IDS.layerAsset);
+    const hidden = keyAt(IDS.layerAsset, 'transform.offsetY');
+
+    await withTimeline(buildAnimatedImageProject(), async (container) => {
+      await act(async () => {
+        selectionStore.selectTimeItems([visible, hidden]);
+        container.querySelector<HTMLButtonElement>('[data-testid="timeline-view-graph"]')!.click();
+      });
+      const curveFor = (property: string) => [...container.querySelectorAll<HTMLElement>('[data-testid="graph-curve-item"]')]
+        .find((curve) => curve.dataset.curveId?.endsWith('|' + property))!;
+      await act(async () => curveFor(hidden.property).querySelector<HTMLButtonElement>('button')!.click());
+      const svg = container.querySelector<SVGSVGElement>('[data-testid="timeline-graph-svg"]')!;
+      const graphNode = [...svg.querySelectorAll<SVGCircleElement>('[data-testid="graph-key-node"][data-time-ms="500"]')]
+        .find((node) => node.dataset.curveId === curveFor(visible.property).dataset.curveId)!;
+      expect(graphNode).toBeDefined();
+      expect([...svg.querySelectorAll<SVGCircleElement>('[data-testid="graph-key-node"]')]
+        .some((node) => node.dataset.curveId === curveFor(hidden.property).dataset.curveId)).toBe(false);
+      Object.assign(svg, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: vi.fn() });
+      const hiddenOriginal = liveKeys(IDS.layerAsset, hidden.property);
+      const original = editorProjectStore.getSnapshot();
+      const pointer = (target: Element, type: string, clientY: number) => target.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, button: 0, pointerId: 41, isPrimary: true, clientX: 120, clientY,
+      }));
+
+      await act(async () => {
+        pointer(graphNode, 'pointerdown', 90);
+        pointer(svg, 'pointermove', 62);
+      });
+      expect(editorProjectStore.getSnapshot()).toBe(original);
+      await act(async () => {
+        pointer(svg, 'pointerup', 62);
+        svg.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(liveKeys(IDS.layerAsset).find((key) => key.timeMs === 500)?.value).not.toBe(120);
+      expect(liveKeys(IDS.layerAsset, hidden.property)).toEqual(hiddenOriginal);
+      expect(selectionStore.getSelectedTimeItems()).toHaveLength(2);
+      expect(selectionStore.isTimeItemSelected(visible)).toBe(true);
+      expect(selectionStore.isTimeItemSelected(hidden)).toBe(true);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      const changed = editorProjectStore.getSnapshot()!.project;
+      await act(async () => { editorProjectStore.undo(); });
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(original!.project);
+      await act(async () => { editorProjectStore.redo(); });
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(changed);
+    });
   });
 });

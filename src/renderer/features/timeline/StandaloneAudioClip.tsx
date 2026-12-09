@@ -48,6 +48,7 @@ export function StandaloneAudioClip({
   onOpenInspector?: () => void;
 }): React.JSX.Element {
   const root = useRef<HTMLDivElement>(null);
+  const groupSelected = useSyncExternalStore(selectionStore.subscribe, () => (clip.role === 'sfx' || clip.role === 'bgm') && selectionStore.isTimeItemSelected({ kind: 'clip', clipKind: clip.role, clipId: clip.id }));
   const [preview, setPreview] = useState<AudioClip | null>(null);
   const gesture = useClipPointerSession<Drag>(
     JSON.stringify([shotId, clip.id]),
@@ -94,7 +95,8 @@ export function StandaloneAudioClip({
     if (!snapshot) return;
     audioClipSelectionStore.select(clip.id);
     if (clip.role === 'bgm' || clip.role === 'sfx') {
-      selectionStore.selectTimeItems([{ kind: 'clip', clipKind: clip.role, clipId: clip.id }]);
+      const item = { kind: 'clip' as const, clipKind: clip.role, clipId: clip.id };
+      if (!selectionStore.isTimeItemSelected(item)) selectionStore.selectTimeItems([item]);
     }
     root.current?.focus();
     gesture.start(event, root.current, {
@@ -144,9 +146,11 @@ export function StandaloneAudioClip({
           role="button"
           tabIndex={0}
           aria-label={`${clip.role === 'bgm' ? 'BGM' : '音效'}：${displayName}`}
-          aria-pressed={isSelected}
+          aria-pressed={isSelected || groupSelected}
           className={`timeline-audio-clip standalone-audio-clip${isSelected ? ' selected' : ''}`}
           data-testid="standalone-audio-clip"
+          data-group-selected={groupSelected}
+          data-timeline-clip-id={clip.id} data-timeline-clip-kind={clip.role}
           data-audio-clip-id={clip.id}
           data-role={clip.role}
           data-start-ms={shown.startMs}

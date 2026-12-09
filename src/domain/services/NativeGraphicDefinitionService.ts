@@ -2775,12 +2775,18 @@ export function removeNativeGraphicExposureFrames(
     }
     nextGeometries.push({ ...sourceGeometries[i]! });
   }
-  const remappedProject = remapFrameOrdinalOverridesFromLayers(project, definition.id, oldToNew);
+  // The promoted cell still displays the deleted author's drawing. Keep its
+  // authored metadata with that drawing, not with the removed exposure index.
+  const authoredOldToNew = new Map(oldToNew);
+  for (const [authored, promoted] of deletedAuthoredToNewPromoted) {
+    authoredOldToNew.set(authored, promoted);
+  }
+  const remappedProject = remapFrameOrdinalOverridesFromLayers(project, definition.id, authoredOldToNew);
   const nextStructure = remapAliasContainersByOrdinal(
     { ...structure, frames: nextFrames },
-    oldToNew,
+    authoredOldToNew,
   );
-  const nextOverrides = remapShapeOverrideFramesByOrdinal(definition, oldToNew);
+  const nextOverrides = remapShapeOverrideFramesByOrdinal(definition, authoredOldToNew);
   const nextProject = commitNativeDefinition(remappedProject, definition.id, (current) => {
     const nextDefinition = {
       ...withNativeFrameGeometries(current, nextGeometries),

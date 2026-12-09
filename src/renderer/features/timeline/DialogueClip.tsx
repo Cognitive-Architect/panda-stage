@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Dialogue } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { dialogueStore } from '../../stores/dialogueStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import {
   commitDialogueGesture,
@@ -66,6 +67,7 @@ export function DialogueClip({
   suspended = false,
 }: DialogueClipProps): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
+  const groupSelected = useSyncExternalStore(selectionStore.subscribe, () => selectionStore.isTimeItemSelected({ kind: 'clip', clipKind: 'dialogue', clipId: dialogue.id }));
   const [preview, setPreview] = useState<{ startMs: number; endMs: number } | null>(null);
   const gesture = useClipPointerSession<DialoguePointerDraft>(
     JSON.stringify([projectRoot, shotId, dialogue.id]), setPreview, suspended,
@@ -250,6 +252,8 @@ export function DialogueClip({
       className={`dialogue-clip ${timed ? 'timed' : 'untimed'}${
         selected ? ' selected' : ''
       }`}
+      data-group-selected={groupSelected}
+      data-timeline-clip-id={dialogue.id} data-timeline-clip-kind="dialogue"
       data-dialogue-id={dialogue.id}
       data-end-ms={displayedEndMs}
       data-selected={String(selected)}
@@ -278,6 +282,7 @@ export function DialogueClip({
       onPointerMove={updatePreview}
       onPointerUp={finishDrag}
       role="button"
+      aria-pressed={selected || groupSelected}
       style={{ left: `${left}px`, width: `${width}px` }}
       tabIndex={0}
     >

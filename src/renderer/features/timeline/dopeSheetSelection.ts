@@ -8,9 +8,29 @@ import {
   type TimelineTimeSelectionRef,
 } from '../../stores/selectionStore';
 import type {
+  TimelineObjectTrackModel,
   TimelinePropertyGroupModel,
   TimelinePropertyRowModel,
 } from './timelineTrackModel';
+
+/** Projected editable tracks expose their keys either directly or on a summary row. */
+export function collectTimelinePropertyKeyRefs(
+  objects: readonly TimelineObjectTrackModel[],
+): Extract<TimelineTimeSelectionRef, { kind: 'property-key' }>[] {
+  return objects.flatMap(({ layer, propertyGroups }) =>
+    layer.locked ? [] : propertyGroups.flatMap((group) =>
+      group.propertyRows.flatMap((row) =>
+        row.keys.map(({ timeMs }) => ({
+          kind: 'property-key' as const,
+          layerId: row.layerId,
+          target: row.target,
+          property: row.property,
+          timeMs,
+        })),
+      ),
+    ),
+  );
+}
 
 export interface SelectionRect {
   readonly left: number;
@@ -137,8 +157,8 @@ export function resolveSameTrackShiftRange(
 }
 
 /**
- * Partition selected discrete property keys into those currently visible in the
- * filtered/expanded Dope Sheet vs those hidden by filter or collapsed groups.
+ * Resolve the default edit scope without clearing the formal selection.
+ * The consumer supplies its current visible, editable leaf keys.
  */
 export function partitionSelectedPropertyKeysByVisibility(
   selectedKeys: readonly DiscretePropertyKeyRef[],

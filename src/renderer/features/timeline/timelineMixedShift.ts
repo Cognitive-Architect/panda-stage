@@ -1,17 +1,21 @@
 import {
   AudioClipService,
+  TIMELINE_FPS,
   TimelineEventBatchService,
   applyDiscretePropertyKeyMove,
-  audioClipDurationMs,
+  frameIndexForTimeMs,
+  frameTimeMs,
+  lastValidFrameTime,
+  planClipGroupMove,
   planDiscretePropertyKeyMove,
-  type BatchBoundaryMode,
+  type CrossTypeBatchShiftInput,
   type CrossTypeBatchShiftPlan,
   type DiscretePropertyKeyMovePlan,
-  type DiscretePropertyKeyRef,
   type Project,
   type SharedAudioClipPolicy,
+  type TimelineClipRef,
 } from '../../../domain';
-import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import type { TimelineTimeSelectionRef } from '../../stores/selectionStore';
 
@@ -20,7 +24,11 @@ const audioClipService = new AudioClipService();
 
 export interface MixedTimelineShiftOptions {
   readonly sharedClipPolicy?: SharedAudioClipPolicy;
-  readonly boundaryMode?: BatchBoundaryMode;
+  readonly expectedSession?: {
+    readonly snapshot: EditorProjectSnapshot;
+    readonly instanceId: number | null;
+    readonly shotId: string;
+  };
 }
 
 export interface MixedTimelineShiftPlan {
@@ -35,50 +43,89 @@ export interface MixedTimelineShiftPlan {
   readonly totalParticipants: number;
 }
 
-function partitionTimeSelection(
+/** Subtitle and timed dialogue share one ID. Voice clips move only with their bound dialogues. */
+export function timelineClipRefsForTimeItems(
   project: Project,
   shotId: string,
   items: readonly TimelineTimeSelectionRef[],
-): {
-  discreteKeys: DiscretePropertyKeyRef[];
-  dialogueIds: string[];
-  eventIds: string[];
-  standaloneAudioIds: string[];
-} {
+): TimelineClipRef[] {
   const shot = project.shots.find((candidate) => candidate.id === shotId);
-  const discreteKeys: DiscretePropertyKeyRef[] = [];
-  const dialogueIds: string[] = [];
-  const eventIds: string[] = [];
-  const standaloneAudioIds: string[] = [];
-
+  if (!shot) throw new Error('找不到当前镜头。');
+  const deduped = new Map<string, TimelineClipRef>();
+  const add = (ref: TimelineClipRef) => deduped.set(`${ref.kind}:${ref.clipId}`, ref);
   for (const item of items) {
-    if (item.kind === 'property-key') {
-      discreteKeys.push({
-        layerId: item.layerId,
-        target: item.target,
-        property: item.property,
-        timeMs: item.timeMs,
-      });
-    } else if (item.kind === 'clip') {
-      if (item.clipKind === 'dialogue') {
-        if (!dialogueIds.includes(item.clipId)) dialogueIds.push(item.clipId);
-      } else if (item.clipKind === 'character-action') {
-        if (!eventIds.includes(item.clipId)) eventIds.push(item.clipId);
-      } else if (item.clipKind === 'bgm' || item.clipKind === 'sfx') {
-        if (shot?.audioClips.some((c) => c.id === item.clipId && c.role === item.clipKind)) {
-          if (!standaloneAudioIds.includes(item.clipId)) standaloneAudioIds.push(item.clipId);
-        }
+    if (item.kind !== 'clip') continue;
+    if (item.clipKind === 'dialogue-audio') {
+      const audio = shot.audioClips.find((clip) => clip.id === item.clipId && clip.role === 'dialogue');
+      const bound = audio ? shot.dialogues.filter((dialogue) => dialogue.audioClipId === audio.id) : [];
+      if (bound.length === 0 || bound.some((dialogue) => dialogue.endMs <= dialogue.startMs)) {
+        throw new Error('此配音未完整关联到有时长的对白，无法加入整体移动。');
       }
+      for (const dialogue of bound) add({ kind: 'dialogue', clipId: dialogue.id });
+    } else if (item.clipKind === 'character-action') {
+      const action = shot.timelineEvents.find((event) =>
+        event.type === 'character-action' && event.id === item.clipId &&
+        (item.layerId === undefined || event.layerId === item.layerId),
+      );
+      if (!action) throw new Error('找不到目标动作片段。');
+      add({ kind: 'character-action', layerId: action.layerId, clipId: item.clipId });
+    } else {
+      add({ kind: item.clipKind, clipId: item.clipId });
     }
   }
-  return { discreteKeys, dialogueIds, eventIds, standaloneAudioIds };
+  return [...deduped.values()];
 }
 
 /**
- * Plans a mixed-type direct shift across discrete property keys, character actions,
- * dialogues (including linked performances & shared audio clips), and standalone
- * BGM/SFX clips using ONE common feasible delta so relative spacing is preserved.
+ * Frames are persisted as rounded milliseconds. A single frame count does not
+ * necessarily shift keys at different phases by the same number of ms. Probe
+ * around the requested anchor frame for a count that translates every key
+ * exactly. One second (TIMELINE_FPS frames) always preserves each rounding phase.
  */
+function nearestCommonKeyShift(
+  sourceTimes: readonly number[],
+  requested: number,
+  minDeltaMs: number,
+  maxDeltaMs: number,
+): { deltaFrames: number; deltaMs: number } {
+  const anchor = sourceTimes[0]!;
+  const anchorFrame = frameIndexForTimeMs(anchor);
+  const preferredFrame = frameIndexForTimeMs(anchor + requested);
+  const keys = sourceTimes.map((timeMs) => ({ timeMs, frame: frameIndexForTimeMs(timeMs) }));
+  let best = { deltaFrames: 0, deltaMs: 0 };
+  let bestDistance = Math.abs(requested);
+  for (let frame = preferredFrame - TIMELINE_FPS; frame <= preferredFrame + TIMELINE_FPS; frame += 1) {
+    if (frame <= 0) continue;
+    const deltaMs = frameTimeMs(frame) - anchor;
+    const distance = Math.abs(deltaMs - requested);
+    if (
+      deltaMs < minDeltaMs || deltaMs > maxDeltaMs ||
+      distance > bestDistance ||
+      (distance === bestDistance && Math.abs(deltaMs) >= Math.abs(best.deltaMs))
+    ) continue;
+    const deltaFrames = frame - anchorFrame;
+    if (keys.some((key) =>
+      key.frame + deltaFrames <= 0 || frameTimeMs(key.frame + deltaFrames) - key.timeMs !== deltaMs,
+    )) continue;
+    best = { deltaFrames, deltaMs };
+    bestDistance = distance;
+  }
+  return best;
+}
+
+function crossTypeInput(
+  shotId: string,
+  clips: readonly TimelineClipRef[],
+  sharedClipPolicy: SharedAudioClipPolicy | undefined,
+): Omit<CrossTypeBatchShiftInput, 'deltaMs'> | null {
+  const dialogueIds = clips.filter((ref) => ref.kind === 'dialogue').map((ref) => ref.clipId);
+  const eventIds = clips.filter((ref) => ref.kind === 'character-action').map((ref) => ref.clipId);
+  return dialogueIds.length > 0 || eventIds.length > 0
+    ? { shotId, dialogueIds, eventIds, sharedClipPolicy, boundaryMode: 'reject' }
+    : null;
+}
+
+/** Plan one legal Project time translation for every participating key and clip. */
 export function planMixedTimelineShift(
   project: Project,
   shotId: string,
@@ -87,91 +134,69 @@ export function planMixedTimelineShift(
   options: MixedTimelineShiftOptions = {},
 ): MixedTimelineShiftPlan {
   const shot = project.shots.find((candidate) => candidate.id === shotId);
-  if (!shot) {
-    throw new Error('找不到当前镜头。');
-  }
+  if (!shot) throw new Error('找不到当前镜头。');
+  if (!Number.isFinite(requestedDeltaMs)) throw new Error('移动偏移量必须是有效数字。');
   const roundedDelta = Math.round(requestedDeltaMs);
-  const { discreteKeys, dialogueIds, eventIds, standaloneAudioIds } = partitionTimeSelection(
-    project,
-    shotId,
-    items,
+  const discreteKeys = items.filter((item) => item.kind === 'property-key');
+  const clips = timelineClipRefsForTimeItems(project, shotId, items);
+  const standaloneAudioClipIds = clips
+    .filter((ref) => ref.kind === 'bgm' || ref.kind === 'sfx').map((ref) => ref.clipId);
+  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy);
+  const clipBounds = clips.length > 0
+    ? planClipGroupMove(project, {
+        shotId, clips, requestedDeltaMs: 0, sharedAudioClipPolicy: options.sharedClipPolicy,
+      })
+    : null;
+  const crossBounds = crossInput
+    ? batchService.planCrossTypeShift(project, { ...crossInput, deltaMs: 0 })
+    : null;
+  let minDeltaMs = Math.max(
+    -shot.durationMs,
+    clipBounds?.commonMinDeltaMs ?? -Infinity,
+    crossBounds?.allowedDeltaRange.minDeltaMs ?? -Infinity,
+    crossBounds?.actionPlan?.allowedDeltaRange?.minDeltaMs ?? -Infinity,
   );
-
-  let commonMinDeltaMs = -shot.durationMs;
-  let commonMaxDeltaMs = shot.durationMs;
-
-  // 1. Constrain by discrete property keys (0ms protected keys cannot move; non-zero keys stay in [0, shot.durationMs]).
-  for (const ref of discreteKeys) {
-    if (ref.timeMs === 0) {
-      commonMinDeltaMs = Math.max(commonMinDeltaMs, 0);
-      commonMaxDeltaMs = Math.min(commonMaxDeltaMs, 0);
+  let maxDeltaMs = Math.min(
+    shot.durationMs,
+    clipBounds?.commonMaxDeltaMs ?? Infinity,
+    crossBounds?.allowedDeltaRange.maxDeltaMs ?? Infinity,
+    crossBounds?.actionPlan?.allowedDeltaRange?.maxDeltaMs ?? Infinity,
+  );
+  const lastFrameMs = lastValidFrameTime(shot.durationMs);
+  for (const { timeMs } of discreteKeys) {
+    if (timeMs === 0) {
+      minDeltaMs = Math.max(minDeltaMs, 0);
+      maxDeltaMs = Math.min(maxDeltaMs, 0);
     } else {
-      commonMinDeltaMs = Math.max(commonMinDeltaMs, -ref.timeMs);
-      commonMaxDeltaMs = Math.min(commonMaxDeltaMs, shot.durationMs - ref.timeMs);
+      minDeltaMs = Math.max(minDeltaMs, frameTimeMs(1) - timeMs);
+      maxDeltaMs = Math.min(maxDeltaMs, lastFrameMs - timeMs);
     }
   }
-
-  // 2. Constrain by standalone audio clips.
-  for (const clipId of standaloneAudioIds) {
-    const clip = shot.audioClips.find((c) => c.id === clipId);
-    if (!clip) continue;
-    const dur = audioClipDurationMs(clip);
-    commonMinDeltaMs = Math.max(commonMinDeltaMs, -clip.startMs);
-    commonMaxDeltaMs = Math.min(commonMaxDeltaMs, shot.durationMs - (clip.startMs + dur));
+  if (minDeltaMs > 0 || maxDeltaMs < 0) {
+    throw new Error('所选对象没有共同可行的移动范围。');
   }
+  const bounded = Math.min(maxDeltaMs, Math.max(minDeltaMs, roundedDelta));
+  const { deltaFrames, deltaMs: effectiveDeltaMs } = discreteKeys.length > 0
+    ? nearestCommonKeyShift([...new Set(discreteKeys.map((key) => key.timeMs))], bounded, minDeltaMs, maxDeltaMs)
+    : { deltaFrames: 0, deltaMs: clips.length > 0 ? bounded : 0 };
 
-  // 3. Constrain by dialogues and events to stay within shot bounds.
-  for (const dialogueId of dialogueIds) {
-    const d = shot.dialogues.find((entry) => entry.id === dialogueId);
-    if (!d) continue;
-    commonMinDeltaMs = Math.max(commonMinDeltaMs, -d.startMs);
-    commonMaxDeltaMs = Math.min(commonMaxDeltaMs, shot.durationMs - d.endMs);
+  const discreteKeyPlan = discreteKeys.length > 0
+    ? planDiscretePropertyKeyMove(project, { shotId, keys: discreteKeys, deltaFrames })
+    : null;
+  const crossTypePlan = crossInput && effectiveDeltaMs !== 0
+    ? batchService.planCrossTypeShift(project, { ...crossInput, deltaMs: effectiveDeltaMs })
+    : crossBounds;
+  if (crossTypePlan?.skipped.length) {
+    throw new Error(crossTypePlan.skipped[0]!.reason);
   }
-  for (const eventId of eventIds) {
-    const ev = shot.timelineEvents.find((entry) => entry.id === eventId);
-    if (!ev) continue;
-    if ('startMs' in ev && 'endMs' in ev) {
-      commonMinDeltaMs = Math.max(commonMinDeltaMs, -ev.startMs);
-      commonMaxDeltaMs = Math.min(commonMaxDeltaMs, shot.durationMs - ev.endMs);
-    }
+  if (
+    (discreteKeyPlan?.moves.some(({ key, toTimeMs }) => toTimeMs - key.timeMs !== effectiveDeltaMs)) ||
+    (crossTypePlan && crossTypePlan.deltaMs !== effectiveDeltaMs)
+  ) {
+    throw new Error('所选对象无法按同一个时间偏移移动。');
   }
-
-  if (commonMinDeltaMs > commonMaxDeltaMs) {
-    throw new Error('所选混合对象之间没有共同可行的移动范围（可能包含 0ms 保护关键帧或边界冲突）。');
-  }
-
-  const effectiveDeltaMs = Math.min(
-    commonMaxDeltaMs,
-    Math.max(commonMinDeltaMs, roundedDelta),
-  );
-  const deltaFrames = Math.round((effectiveDeltaMs * 24) / 1_000);
-
-  const discreteKeyPlan =
-    discreteKeys.length > 0
-      ? planDiscretePropertyKeyMove(project, {
-          shotId,
-          keys: discreteKeys,
-          deltaFrames,
-        })
-      : null;
-
-  const crossTypePlan =
-    dialogueIds.length > 0 || eventIds.length > 0
-      ? batchService.planCrossTypeShift(project, {
-          shotId,
-          dialogueIds,
-          eventIds,
-          deltaMs: effectiveDeltaMs,
-          ...(options.sharedClipPolicy ? { sharedClipPolicy: options.sharedClipPolicy } : {}),
-          ...(options.boundaryMode ? { boundaryMode: options.boundaryMode } : {}),
-        })
-      : null;
-
-  const totalParticipants =
-    discreteKeys.length +
-    (crossTypePlan ? crossTypePlan.changedCount : 0) +
-    standaloneAudioIds.length;
-
+  const totalParticipants = (discreteKeyPlan?.moves.length ?? 0) +
+    (crossTypePlan?.changedCount ?? 0) + standaloneAudioClipIds.length;
   return {
     shotId,
     requestedDeltaMs: roundedDelta,
@@ -180,14 +205,12 @@ export function planMixedTimelineShift(
     changed: effectiveDeltaMs !== 0 && totalParticipants > 0,
     discreteKeyPlan,
     crossTypePlan,
-    standaloneAudioClipIds: standaloneAudioIds,
+    standaloneAudioClipIds,
     totalParticipants,
   };
 }
 
-/**
- * Applies a mixed-type direct shift in ONE atomic Project snapshot and ONE History commit.
- */
+/** Applies the mixed translation in one Project edit, from the captured gesture snapshot. */
 export function applyMixedTimelineShift(
   items: readonly TimelineTimeSelectionRef[],
   requestedDeltaMs: number,
@@ -195,51 +218,35 @@ export function applyMixedTimelineShift(
 ): MixedTimelineShiftPlan {
   const snapshot = editorProjectStore.getSnapshot();
   const shotId = shotStore.getCurrentShotId();
-  if (!snapshot || !shotId) {
-    throw new Error('请先打开项目并选择镜头。');
+  const { expectedSession } = options;
+  if (expectedSession && (
+    snapshot !== expectedSession.snapshot ||
+    shotId !== expectedSession.shotId ||
+    editorProjectStore.getProjectInstanceId() !== expectedSession.instanceId
+  )) {
+    throw new Error('时间轴移动手势已失效，请重新拖动。');
   }
-  const plan = planMixedTimelineShift(
-    snapshot.project,
-    shotId,
-    items,
-    requestedDeltaMs,
-    options,
-  );
+  if (!snapshot || !shotId) throw new Error('请先打开项目并选择镜头。');
+
+  const plan = planMixedTimelineShift(snapshot.project, shotId, items, requestedDeltaMs, options);
   if (!plan.changed) return plan;
 
-  const { dialogueIds, eventIds, standaloneAudioIds } = partitionTimeSelection(
-    snapshot.project,
-    shotId,
-    items,
-  );
-
+  const clips = timelineClipRefsForTimeItems(snapshot.project, shotId, items);
+  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy);
   editorProjectStore.editProject((project) => {
     let next = project;
-    if (plan.discreteKeyPlan && plan.discreteKeyPlan.changed) {
+    if (plan.discreteKeyPlan?.changed) {
       next = applyDiscretePropertyKeyMove(next, plan.discreteKeyPlan).project;
     }
-    if (dialogueIds.length > 0 || eventIds.length > 0) {
-      next = batchService.applyCrossTypeShift(next, {
-        shotId,
-        dialogueIds,
-        eventIds,
-        deltaMs: plan.effectiveDeltaMs,
-        ...(options.sharedClipPolicy ? { sharedClipPolicy: options.sharedClipPolicy } : {}),
-        ...(options.boundaryMode ? { boundaryMode: options.boundaryMode } : {}),
-      });
+    if (crossInput) {
+      next = batchService.applyCrossTypeShift(next, { ...crossInput, deltaMs: plan.effectiveDeltaMs });
     }
-    for (const clipId of standaloneAudioIds) {
-      const currentShot = next.shots.find((s) => s.id === shotId);
-      const clip = currentShot?.audioClips.find((c) => c.id === clipId);
-      if (!clip) continue;
-      next = audioClipService.move(next, {
-        shotId,
-        clipId,
-        startMs: clip.startMs + plan.effectiveDeltaMs,
-      });
+    for (const clipId of plan.standaloneAudioClipIds) {
+      const clip = next.shots.find((shot) => shot.id === shotId)?.audioClips.find((clip) => clip.id === clipId);
+      if (!clip) throw new Error('找不到目标音频片段。');
+      next = audioClipService.move(next, { shotId, clipId, startMs: clip.startMs + plan.effectiveDeltaMs });
     }
     return next;
   }, '混合移动时间轴对象');
-
   return plan;
 }

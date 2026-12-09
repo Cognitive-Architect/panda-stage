@@ -4,13 +4,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AudioClipService,
+  applyClipGroupMove,
   DialogueService,
   LayerMotionService,
   ProjectSchema,
+  planClipGroupMove,
   upsertCharacterActionEvent,
   type Project,
 } from '../../../../src/domain';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
+import { audioClipSelectionStore } from '../../../../src/renderer/stores/audioClipSelectionStore';
+import { dialogueSelectionStore } from '../../../../src/renderer/stores/dialogueSelectionStore';
 import { shotStore } from '../../../../src/renderer/stores/shotStore';
 import { selectionStore, type TimelineTimeSelectionRef } from '../../../../src/renderer/stores/selectionStore';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
@@ -151,6 +155,25 @@ function buildMixedProject(): {
   };
 }
 
+function buildSharedVoiceProject() {
+  const fixture = buildMixedProject();
+  const baseShot = fixture.project.shots[0]!;
+  const voiceId = '30000000-0000-4000-8000-000000000602';
+  const secondId = '40000000-0000-4000-8000-000000000602';
+  const line = { ...baseShot.dialogues[0]!, audioClipId: voiceId };
+  const project = ProjectSchema.parse({
+    ...fixture.project,
+    shots: [{
+      ...baseShot,
+      dialogues: [line, { ...line, id: secondId, startMs: 1_600, endMs: 2_200 }],
+      audioClips: [...baseShot.audioClips, {
+        ...baseShot.audioClips[0]!, id: voiceId, role: 'dialogue', startMs: 300, endMs: 2_200,
+      }],
+    }],
+  });
+  return { fixture, project, voiceId, line, secondId };
+}
+
 let mountedRoot: Root | null = null;
 let mountedContainer: HTMLDivElement | null = null;
 
@@ -172,6 +195,129 @@ afterEach(() => {
 });
 
 describe('P5-S06 Mixed-type direct shift (#1602)', () => {
+  it('keeps a sub-frame request net-zero and applies one exact bounded delta to keys and clips', () => {
+    const fixture = buildMixedProject();
+    editorProjectStore.open('F:/tmp/p5-s06-mixed-grid', fixture.project);
+    shotStore.select(IDS.shot);
+    const items: TimelineTimeSelectionRef[] = [
+      {
+        kind: 'property-key', layerId: fixture.propLayerId,
+        target: { kind: 'layer', layerId: fixture.propLayerId },
+        property: 'transform.offsetX', timeMs: 500,
+      },
+      { kind: 'clip', clipKind: 'bgm', clipId: fixture.bgmClipId },
+    ];
+    const before = editorProjectStore.getSnapshot()!;
+    expect(applyMixedTimelineShift(items, 20)).toMatchObject({ changed: false, effectiveDeltaMs: 0 });
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(editorProjectStore.undo()).toBe(false);
+
+    expect(applyMixedTimelineShift(items, 5_000)).toMatchObject({
+      changed: true, clamped: true, effectiveDeltaMs: 1_292,
+    });
+    const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    const track = after.layers.find((layer) => layer.id === fixture.propLayerId)!
+      .shotMotion!.tracks.find((item) => item.property === 'transform.offsetX')!;
+    expect(track.keys.find((key) => key.timeMs === 1_792)?.value).toBe(300);
+    expect(after.audioClips.find((clip) => clip.id === fixture.bgmClipId)).toMatchObject({
+      startMs: 1_992, endMs: 2_992,
+    });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.undo()).toBe(false);
+    expect(editorProjectStore.redo()).toBe(true);
+  });
+
+  it('uses an exact common offset across different rounded frame phases', () => {
+    const fixture = buildMixedProject();
+    const service = new LayerMotionService();
+    let project = fixture.project;
+    for (const timeMs of [542, 583]) {
+      project = service.applyKeys(
+        project,
+        { shotId: IDS.shot, layerId: fixture.propLayerId, timeMs },
+        { 'transform.offsetX': timeMs },
+      );
+    }
+    const refs: TimelineTimeSelectionRef[] = [500, 542, 583].map((timeMs) => ({
+      kind: 'property-key', layerId: fixture.propLayerId,
+      target: { kind: 'layer', layerId: fixture.propLayerId },
+      property: 'transform.offsetX', timeMs,
+    }));
+    refs.push({ kind: 'clip', clipKind: 'bgm', clipId: fixture.bgmClipId });
+    expect(planMixedTimelineShift(project, IDS.shot, refs, 60).effectiveDeltaMs).toBe(0);
+    const plan = planMixedTimelineShift(project, IDS.shot, refs, 100);
+    expect(plan.effectiveDeltaMs).toBe(125);
+    expect(plan.discreteKeyPlan?.moves.map((move) => move.toTimeMs - move.key.timeMs)).toEqual([125, 125, 125]);
+  });
+
+  it('keeps an audio-only millisecond move and refuses stale gestures from a reopened instance', () => {
+    const fixture = buildMixedProject();
+    editorProjectStore.open('F:/tmp/p5-s06-audio-grid', fixture.project);
+    shotStore.select(IDS.shot);
+    const items: TimelineTimeSelectionRef[] = [
+      { kind: 'clip', clipKind: 'bgm', clipId: fixture.bgmClipId },
+    ];
+    const expectedSession = {
+      snapshot: editorProjectStore.getSnapshot()!,
+      instanceId: editorProjectStore.getProjectInstanceId(),
+      shotId: IDS.shot,
+    };
+    editorProjectStore.open('F:/tmp/p5-s06-audio-grid', fixture.project);
+    shotStore.select(IDS.shot);
+    const reopened = editorProjectStore.getSnapshot()!;
+    expect(() => applyMixedTimelineShift(items, 20, { expectedSession })).toThrow('已失效');
+    expect(editorProjectStore.getSnapshot()).toBe(reopened);
+    expect(editorProjectStore.undo()).toBe(false);
+    expect(applyMixedTimelineShift(items, 20).effectiveDeltaMs).toBe(20);
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips
+      .find((clip) => clip.id === fixture.bgmClipId)!.startMs).toBe(720);
+  });
+
+  it('moves an explicitly selected shared voice clip once with each bound dialogue', () => {
+    const { fixture, project, voiceId, line } = buildSharedVoiceProject();
+    editorProjectStore.open('F:/tmp/p5-s06-linked-audio', project);
+    shotStore.select(IDS.shot);
+    const items: TimelineTimeSelectionRef[] = [
+      {
+        kind: 'property-key', layerId: fixture.propLayerId,
+        target: { kind: 'layer', layerId: fixture.propLayerId },
+        property: 'transform.offsetX', timeMs: 500,
+      },
+      { kind: 'clip', clipKind: 'dialogue-audio', clipId: voiceId },
+      { kind: 'clip', clipKind: 'dialogue', clipId: line.id },
+    ];
+    expect(applyMixedTimelineShift(items, 250).effectiveDeltaMs).toBe(250);
+    const moved = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(moved.dialogues.map(({ startMs, endMs, audioClipId }) => [startMs, endMs, audioClipId]))
+      .toEqual([[850, 1_650, voiceId], [1_850, 2_450, voiceId]]);
+    expect(moved.audioClips).toHaveLength(2);
+    expect(moved.audioClips.find((clip) => clip.id === voiceId)).toMatchObject({
+      startMs: 550, endMs: 2_450,
+    });
+    expect(editorProjectStore.undo()).toBe(true);
+    expect(editorProjectStore.undo()).toBe(false);
+  });
+
+  it('clamps clip-only travel to the bound voice and to adjacent unselected dialogue', () => {
+    const { project, voiceId, line, secondId } = buildSharedVoiceProject();
+    const clips = [{ kind: 'dialogue' as const, clipId: line.id }];
+    const voiceBound = planClipGroupMove(project, { shotId: IDS.shot, clips, requestedDeltaMs: -500 });
+    expect(voiceBound).toMatchObject({ effectiveDeltaMs: -300, clamped: true });
+    const moved = applyClipGroupMove(project, voiceBound).shots[0]!;
+    const movedLine = moved.dialogues.find((dialogue) => dialogue.id === line.id)!;
+    expect(movedLine.startMs).toBe(300);
+    expect(movedLine.audioClipId).not.toBe(voiceId);
+    expect(moved.audioClips.find((clip) => clip.id === movedLine.audioClipId)?.startMs).toBe(0);
+    expect(moved.dialogues.find((dialogue) => dialogue.id === secondId)?.startMs).toBe(1_600);
+    expect(moved.audioClips.find((clip) => clip.id === voiceId)?.startMs).toBe(300);
+
+    const neighborBound = planClipGroupMove(project, { shotId: IDS.shot, clips, requestedDeltaMs: 700 });
+    expect(neighborBound).toMatchObject({ effectiveDeltaMs: 200, clamped: true });
+    const adjacent = applyClipGroupMove(project, neighborBound).shots[0]!.dialogues;
+    expect(adjacent.find((dialogue) => dialogue.id === line.id)?.endMs).toBe(1_600);
+    expect(adjacent.find((dialogue) => dialogue.id === secondId)?.startMs).toBe(1_600);
+  });
+
   it('shifts discrete property key + character action + dialogue + BGM together by ONE common feasible delta in 1 History commit', () => {
     const fixture = buildMixedProject();
     editorProjectStore.open('F:/tmp/p5-s06-mixed', fixture.project);
@@ -190,10 +336,10 @@ describe('P5-S06 Mixed-type direct shift (#1602)', () => {
       { kind: 'clip', clipKind: 'bgm', clipId: fixture.bgmClipId },
     ];
 
-    // Request +5000ms (past shot end 3000ms) -> clamped to ONE common delta (+1300ms, bounded by BGM end 1700 -> 3000).
+    // Request +5000ms (past shot end 3000ms) -> clamped to the last common grid offset (+1292ms, bounded by BGM’s end).
     const plan = planMixedTimelineShift(fixture.project, IDS.shot, mixedItems, 5_000);
     expect(plan.clamped).toBe(true);
-    expect(plan.effectiveDeltaMs).toBe(1_300);
+    expect(plan.effectiveDeltaMs).toBe(1_292);
 
     // Apply exact +250ms in ONE atomic History step.
     const applied = applyMixedTimelineShift(mixedItems, 250);
@@ -204,8 +350,7 @@ describe('P5-S06 Mixed-type direct shift (#1602)', () => {
     const xTrack = afterShot.layers
       .find((l) => l.id === fixture.propLayerId)!
       .shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!;
-    // Discrete key shifted by +250ms (snapped to 24fps frame grid: ~750ms).
-    expect(xTrack.keys.some((k) => Math.abs(k.timeMs - 750) <= 25)).toBe(true);
+    expect(xTrack.keys.find((key) => key.timeMs === 750)?.value).toBe(300);
     const afterAction = afterShot.timelineEvents.find((e) => e.id === fixture.actionEventId)!;
     expect('startMs' in afterAction && afterAction.startMs).toBe(650);
     const afterDialogue = afterShot.dialogues.find((d) => d.id === fixture.dialogueId)!;
@@ -225,6 +370,233 @@ describe('P5-S06 Mixed-type direct shift (#1602)', () => {
         .shotMotion!.tracks.find((t) => t.property === 'transform.offsetX')!
         .keys.some((k) => k.timeMs === 500),
     ).toBe(true);
+  });
+});
+
+describe('#1636 mounted timeline group gestures', () => {
+  function mountMixed(fixture: ReturnType<typeof buildMixedProject>) {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const width = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(1060);
+    editorProjectStore.open('F:/tmp/p5-review-direct-manipulation', fixture.project);
+    shotStore.select(IDS.shot);
+    timelineUiStore.setViewMode('dopesheet');
+    timelineUiStore.setTrackFilter('all');
+    timelineUiStore.setExpanded(true);
+    timelineUiStore.setSnapEnabled(false);
+    timelineUiStore.setZoom(1, 0);
+
+    const container = document.createElement('div');
+    mountedContainer = container;
+    document.body.appendChild(container);
+    mountedRoot = createRoot(container);
+    act(() => mountedRoot!.render(createElement(PendingDialoguePlacementProvider, null,
+      createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' }))));
+    width.mockRestore();
+    const stack = container.querySelector<HTMLDivElement>('[data-timeline-layer="track-stack"]')!;
+    expect(stack).not.toBeNull();
+    Object.assign(stack, {
+      setPointerCapture: vi.fn(), releasePointerCapture: vi.fn(), hasPointerCapture: () => true,
+    });
+    const scale = Number(container.querySelector<HTMLElement>('[data-testid="timeline-ruler-scroll"]')?.dataset.pixelsPerMs);
+    expect(scale).toBeGreaterThan(0);
+    return { container, stack, scale };
+  }
+
+  function pointer(element: Element, type: string, x: number, y = 0, ctrlKey = false) {
+    act(() => element.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 51,
+      isPrimary: true, button: 0, ctrlKey,
+    })));
+  }
+
+  function positions(fixture: ReturnType<typeof buildMixedProject>) {
+    const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    return [
+      shot.layers.find(({ id }) => id === fixture.propLayerId)?.shotMotion?.tracks
+        .find(({ property }) => property === 'transform.offsetX')?.keys.find(({ value }) => value === 300)?.timeMs,
+      shot.timelineEvents.find(({ id }) => id === fixture.actionEventId)?.startMs,
+      shot.dialogues.find(({ id }) => id === fixture.dialogueId)?.startMs,
+      shot.audioClips.find(({ id }) => id === fixture.bgmClipId)?.startMs,
+    ];
+  }
+
+  it('drags a real selected key, action, subtitle and BGM, preserving spacing and one undo/redo', () => {
+    const fixture = buildMixedProject();
+    const { stack, scale } = mountMixed(fixture);
+    const key = stack.querySelector<HTMLButtonElement>(
+      `[data-testid="timeline-summary-key"][data-layer-id="${fixture.propLayerId}"][data-time-ms="500"]`,
+    )!;
+    const action = stack.querySelector<HTMLElement>(`[data-action-id="${fixture.actionEventId}"] button`)!;
+    const dialogue = stack.querySelector<HTMLElement>(`[data-dialogue-id="${fixture.dialogueId}"]`)!;
+    const bgm = stack.querySelector<HTMLElement>(`[data-timeline-clip-id="${fixture.bgmClipId}"]`)!;
+    expect([key, action, dialogue, bgm].every(Boolean)).toBe(true);
+    act(() => key.click());
+    for (const clip of [action, dialogue, bgm]) {
+      pointer(clip, 'pointerdown', 100, 1, true);
+      pointer(clip, 'pointerup', 100, 1, true);
+    }
+    expect(selectionStore.getSelectedTimeItems().map(({ kind }) => kind)).toEqual([
+      'property-key', 'clip', 'clip', 'clip',
+    ]);
+    const before = editorProjectStore.getSnapshot()!;
+    const initial = [500, 400, 600, 700];
+    expect(positions(fixture)).toEqual(initial);
+
+    // Visible but off-grid movement: 20 ms is closer to no common frame shift.
+    pointer(bgm, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 20 * scale);
+    pointer(stack, 'pointerup', 100 + 20 * scale);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+
+    // Boundary-limited drag previews 1,292 ms together but cancel does not write.
+    pointer(key, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 5_000 * scale);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')?.getAttribute('data-delta-ms')).toBe('1292');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    pointer(stack, 'pointercancel', 100 + 5_000 * scale);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')).toBeNull();
+
+    // A new selection in a second panel also invalidates the still-captured gesture.
+    pointer(key, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 250 * scale);
+    const captured = selectionStore.getSelectedTimeItems();
+    act(() => selectionStore.selectTimeItems(captured.slice(0, 1)));
+    pointer(stack, 'pointerup', 100 + 250 * scale);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(selectionStore.getSelectedTimeItems()).toHaveLength(1);
+    act(() => selectionStore.selectTimeItems(captured));
+
+    // Anchor the same group on a clip this time; completing it commits only once.
+    pointer(action, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 250 * scale);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')?.getAttribute('data-delta-ms')).toBe('250');
+    expect(positions(fixture)).toEqual(initial);
+    pointer(stack, 'pointerup', 100 + 250 * scale);
+    expect(positions(fixture)).toEqual(initial.map((time) => time + 250));
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+    expect(selectionStore.getSelectedPropertyKeys()[0]?.timeMs).toBe(750);
+    expect(selectionStore.getSelectedClips()).toHaveLength(3);
+    act(() => {
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.undo()).toBe(false);
+    });
+    expect(positions(fixture)).toEqual(initial);
+    act(() => expect(editorProjectStore.redo()).toBe(true));
+    expect(positions(fixture)).toEqual(initial.map((time) => time + 250));
+  });
+
+  it('box-selects actual clips, reuses that selection in Batch Time, and drags clips without a key', () => {
+    const fixture = buildMixedProject();
+    const { stack, scale, container } = mountMixed(fixture);
+    const action = stack.querySelector<HTMLElement>(`[data-action-id="${fixture.actionEventId}"]`)!;
+    const dialogue = stack.querySelector<HTMLElement>(`[data-dialogue-id="${fixture.dialogueId}"]`)!;
+    const bgm = stack.querySelector<HTMLElement>(`[data-timeline-clip-id="${fixture.bgmClipId}"]`)!;
+    vi.spyOn(action, 'getBoundingClientRect').mockReturnValue(new DOMRect(150, 110, 90, 12));
+    vi.spyOn(dialogue, 'getBoundingClientRect').mockReturnValue(new DOMRect(160, 130, 90, 12));
+    vi.spyOn(bgm, 'getBoundingClientRect').mockReturnValue(new DOMRect(170, 150, 90, 12));
+
+    pointer(stack, 'pointerdown', 100, 100);
+    pointer(stack, 'pointermove', 300, 180);
+    pointer(stack, 'pointerup', 300, 180);
+    // The synthesized click after releasing a box must not erase its result.
+    act(() => stack.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })));
+    expect(selectionStore.getSelectedClips().map((item) => item.clipKind).sort()).toEqual([
+      'bgm', 'character-action', 'dialogue',
+    ]);
+
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="timeline-batch-time-toggle"]')!.click());
+    expect(container.textContent).toContain('使用时间轴已选 3 项');
+    expect(container.querySelector('[data-testid="batch-time-dialogue-list"]')).toBeNull();
+    const apply = container.querySelector<HTMLButtonElement>('[data-testid="batch-time-apply"]')!;
+    expect(apply.disabled).toBe(false);
+    act(() => apply.click());
+    expect(positions(fixture)).toEqual([500, 900, 1_100, 1_200]);
+    act(() => { expect(editorProjectStore.undo()).toBe(true); });
+    expect(positions(fixture)).toEqual([500, 400, 600, 700]);
+
+    const before = editorProjectStore.getSnapshot()!;
+    pointer(bgm, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 221 * scale);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')?.getAttribute('data-delta-ms')).toBe('221');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    pointer(stack, 'pointerup', 100 + 221 * scale);
+    expect(positions(fixture)).toEqual([500, 621, 821, 921]);
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(before.revision + 1);
+    act(() => {
+      expect(editorProjectStore.undo()).toBe(true);
+      expect(editorProjectStore.undo()).toBe(false);
+    });
+    expect(positions(fixture)).toEqual([500, 400, 600, 700]);
+  });
+
+  it('keeps a hidden action out of Batch Time and cancels direct drag if selected-only layer membership changes', () => {
+    const fixture = buildMixedProject();
+    const { container, stack, scale } = mountMixed(fixture);
+    const bgm = stack.querySelector<HTMLElement>(`[data-timeline-clip-id="${fixture.bgmClipId}"]`)!;
+    const action = stack.querySelector<HTMLElement>(`[data-action-id="${fixture.actionEventId}"] button`)!;
+    pointer(action, 'pointerdown', 100, 1, true);
+    pointer(bgm, 'pointerdown', 100, 1, true);
+    act(() => {
+      selectionStore.select(IDS.layerChar);
+      timelineUiStore.setTrackFilter('selected');
+    });
+    const before = editorProjectStore.getSnapshot()!;
+    pointer(bgm, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 250 * scale);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')).not.toBeNull();
+    act(() => selectionStore.select(IDS.layerAsset));
+    pointer(stack, 'pointerup', 100 + 250 * scale);
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')).toBeNull();
+
+    act(() => selectionStore.selectTimeItems(selectionStore.getSelectedClips().filter((item) => item.clipKind === 'character-action')));
+    expect(selectionStore.getSelectedClips()).toHaveLength(1);
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="timeline-batch-time-toggle"]')!.click());
+    expect(container.querySelector<HTMLInputElement>(
+      `[data-testid="batch-time-action-list"] input:checked`,
+    )).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[data-testid="batch-time-apply"]')?.disabled).toBe(true);
+  });
+
+  it('keeps native dialogue-only multi-selection and moves bound voice when dragging an actual mixed clip group', () => {
+    const { fixture, project, voiceId, line, secondId } = buildSharedVoiceProject();
+    const { stack, scale } = mountMixed({ ...fixture, project });
+    const subtitle = stack.querySelector<HTMLElement>(`[data-dialogue-id="${line.id}"]`)!;
+    const second = stack.querySelector<HTMLElement>(`[data-dialogue-id="${secondId}"]`)!;
+    const voice = stack.querySelector<HTMLElement>(`[data-timeline-clip-id="${voiceId}"]`)!;
+    const bgm = stack.querySelector<HTMLElement>(`[data-timeline-clip-id="${fixture.bgmClipId}"]`)!;
+    pointer(subtitle, 'pointerdown', 100, 1, true);
+    pointer(second, 'pointerdown', 100, 1, true);
+    expect(dialogueSelectionStore.getSelectedDialogueIds()).toEqual([line.id, secondId]);
+    pointer(voice, 'pointerdown', 100, 1, true);
+    pointer(bgm, 'pointerdown', 100, 1, true);
+
+    // A plain click on a grouped clip focuses its existing inspector without
+    // turning the timeline's group into a single selection.
+    pointer(bgm, 'pointerdown', 100);
+    pointer(stack, 'pointerup', 100);
+    expect(audioClipSelectionStore.getSelectedAudioClipId()).toBe(fixture.bgmClipId);
+    expect(selectionStore.getSelectedClips()).toHaveLength(4);
+    pointer(bgm, 'pointerdown', 100, 1, true);
+    expect(audioClipSelectionStore.getSelectedAudioClipId()).toBeNull();
+    expect(bgm.getAttribute('aria-pressed')).toBe('false');
+    pointer(bgm, 'pointerdown', 100, 1, true);
+
+    const before = editorProjectStore.getSnapshot()!;
+    pointer(voice, 'pointerdown', 100);
+    pointer(stack, 'pointermove', 100 + 200 * scale);
+    expect(stack.querySelector('[data-testid="timeline-group-preview"]')?.getAttribute('data-delta-ms')).toBe('200');
+    expect(editorProjectStore.getSnapshot()).toBe(before);
+    pointer(stack, 'pointerup', 100 + 200 * scale);
+    const after = editorProjectStore.getSnapshot()!;
+    const moved = after.project.shots[0]!;
+    expect(after.revision).toBe(before.revision + 1);
+    expect(moved.dialogues.map((entry) => [entry.startMs, entry.audioClipId])).toEqual([
+      [800, voiceId], [1_800, voiceId],
+    ]);
+    expect(moved.audioClips.find(({ id }) => id === voiceId)?.startMs).toBe(500);
+    expect(moved.audioClips.find(({ id }) => id === fixture.bgmClipId)?.startMs).toBe(900);
   });
 });
 

@@ -1,5 +1,5 @@
 import './flaGraphicInternalTimeline.css';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Copy,
@@ -11,6 +11,7 @@ import {
   Repeat,
   StepBack,
   StepForward,
+  Trash2,
 } from 'lucide-react';
 import {
   isNativeFlaGraphicDefinition,
@@ -21,6 +22,7 @@ import {
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
 import { isImeComposingEvent } from '../../ui/keyboard';
 import { buildGraphicExposureCellModel } from './flaGraphicExposureModel';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
@@ -33,7 +35,31 @@ export interface FlaGraphicInternalTimelineWorkspaceProps {
   readonly context: FlaGraphicInternalTimelineContext;
   readonly project: Project;
   readonly layerName: string;
+  readonly suspended?: boolean;
   readonly onExit?: () => void;
+}
+
+export function FlaGraphicInternalTimelineWorkspace(
+  props: FlaGraphicInternalTimelineWorkspaceProps,
+): React.JSX.Element | null {
+  const { context, suspended } = props;
+  if (suspended || context.suspended) return null;
+  return (
+    <GraphicInternalSession
+      key={JSON.stringify([context.sessionKey, context.layerId, context.animationId])}
+      {...props}
+    />
+  );
+}
+
+function hasSameGraphicSession(
+  live: FlaGraphicInternalTimelineContext | null,
+  target: FlaGraphicInternalTimelineContext,
+): live is FlaGraphicInternalTimelineContext {
+  return Boolean(
+    live && !live.suspended && live.sessionKey === target.sessionKey &&
+    live.animationId === target.animationId && live.layerId === target.layerId,
+  );
 }
 
 /**
@@ -42,7 +68,7 @@ export interface FlaGraphicInternalTimelineWorkspaceProps {
  * supports non-tail exposure editing on native Graphics, preserves imported Graphic local editing,
  * and provides independent internal preview playback without mutating main shot playhead.
  */
-export function FlaGraphicInternalTimelineWorkspace({
+function GraphicInternalSession({
   context,
   project,
   layerName,
@@ -54,7 +80,7 @@ export function FlaGraphicInternalTimelineWorkspace({
   const [internalPlaying, setInternalPlaying] = useState(false);
   const [internalLoop, setInternalLoop] = useState(true);
   const [showTrsControls, setShowTrsControls] = useState(true);
-  const rafRef = useRef<number>(0);
+  const rafRef = useRef<number | null>(null);
 
   const animation = project.animations.find((candidate) => candidate.id === context.animationId);
   const definition =
@@ -75,6 +101,16 @@ export function FlaGraphicInternalTimelineWorkspace({
       : 0;
   const activeCell = cellModel.cells[activeExposureIndex] ?? null;
   const fps = Math.max(1, definition?.source.sourceFps ?? context.fps ?? 24);
+  const removalStart = selectedRange?.start ?? activeExposureIndex;
+  const removalEnd = selectedRange?.end ?? activeExposureIndex;
+  const target = project.shots.find((shot) => shot.id === shotStore.getCurrentShotId())
+    ?.layers.find((layer) => layer.id === context.layerId);
+  const canRemoveFrames = target?.source.kind === 'animation' &&
+    target.source.animationId === context.animationId && !target.locked;
+  const canShortenExposure = canRemoveFrames && removalEnd < totalFrames &&
+    cellModel.cells.slice(removalStart, removalEnd + 1).every((cell) => cell.kind === 'held');
+  const canDeleteAuthoredKeyframe = canRemoveFrames &&
+    totalFrames > 1 && activeCell !== null && activeCell.kind !== 'held';
 
   // Count how many layers in the project reference this shared definition.
   const sharedInstanceCount = useMemo(() => {
@@ -91,25 +127,12 @@ export function FlaGraphicInternalTimelineWorkspace({
   }, [definition, project.shots]);
 
   const stopInternalPlayback = () => {
-    if (rafRef.current) {
+    if (rafRef.current !== null) {
       window.cancelAnimationFrame(rafRef.current);
-      rafRef.current = 0;
+      rafRef.current = null;
     }
     setInternalPlaying(false);
   };
-
-  // Stop internal playback immediately when suspended, unmounted, or target changes.
-  useEffect(() => {
-    if (context.suspended) {
-      stopInternalPlayback();
-    }
-    return () => {
-      if (rafRef.current) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
-      }
-    };
-  }, [context.suspended, context.animationId, context.layerId, context.sessionKey]);
 
   const resolveLiveAuthoredOrdinal = (exposureOrdinal: number): number => {
     const liveProject = editorProjectStore.getSnapshot()?.project;
@@ -142,61 +165,65 @@ export function FlaGraphicInternalTimelineWorkspace({
     }
   };
 
-  // Drive internal preview playback strictly inside Graphic scope (never writes main shot currentTimeMs).
-  useEffect(() => {
-    if (!internalPlaying || context.suspended || totalFrames <= 1) return;
+  // Layout cleanup cancels the old session before a target switch can paint.
+  useLayoutEffect(() => {
+    if (!internalPlaying || totalFrames <= 1) return;
+    const projectInstance = editorProjectStore.getProjectInstanceId();
+    const shotId = shotStore.getCurrentShotId();
+    const initialContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
+    if (!initialContext) return;
     const frameDurationMs = 1_000 / fps;
-    let startWall = performance.now();
-    let startOrdinal = activeExposureIndex;
+    const clockStart = performance.now();
+    const startOrdinal = Math.min(initialContext.exposureFrameOrdinal, totalFrames - 1);
+    let active = true;
+
+    const matchesSession = (live: FlaGraphicInternalTimelineContext | null): live is FlaGraphicInternalTimelineContext =>
+      hasSameGraphicSession(live, context) &&
+      editorProjectStore.getProjectInstanceId() === projectInstance &&
+      shotStore.getCurrentShotId() === shotId;
 
     const tick = (now: number) => {
+      // A canceled callback cannot restart itself, even if the same target has since reopened.
+      if (!active || rafRef.current === null) return;
       const liveContext = timelineUiStore.getSnapshot().flaGraphicInternalContext;
-      if (
-        !liveContext ||
-        liveContext.suspended ||
-        liveContext.animationId !== context.animationId ||
-        liveContext.layerId !== context.layerId
-      ) {
+      if (!matchesSession(liveContext)) {
         stopInternalPlayback();
         return;
       }
-      const elapsedFrames = Math.floor(Math.max(0, now - startWall) / frameDurationMs);
-      let nextOrdinal = startOrdinal + elapsedFrames;
-      if (nextOrdinal >= totalFrames) {
-        if (internalLoop) {
-          startWall = now;
-          startOrdinal = 0;
-          nextOrdinal = 0;
-        } else {
-          nextOrdinal = totalFrames - 1;
-          const authored = resolveLiveAuthoredOrdinal(nextOrdinal);
-          timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(nextOrdinal, authored);
-          stopInternalPlayback();
-          return;
-        }
-      }
+      const elapsedFrames = Math.floor(Math.max(0, now - clockStart) / frameDurationMs);
+      const ordinal = startOrdinal + elapsedFrames;
+      const nextOrdinal = internalLoop ? ordinal % totalFrames : Math.min(ordinal, totalFrames - 1);
       if (nextOrdinal !== liveContext.exposureFrameOrdinal) {
-        const authored = resolveLiveAuthoredOrdinal(nextOrdinal);
-        timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(nextOrdinal, authored);
-        const internalMs = Math.round((nextOrdinal * 1_000) / fps);
+        timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(nextOrdinal, resolveLiveAuthoredOrdinal(nextOrdinal));
+        if (
+          !active || rafRef.current === null ||
+          !matchesSession(timelineUiStore.getSnapshot().flaGraphicInternalContext)
+        ) return;
         timelineUiStore.seekFlaGraphicInternalTime(
-          internalMs,
-          Math.max(internalMs, Math.round((totalFrames * 1_000) / fps)),
+          Math.round(nextOrdinal * frameDurationMs),
+          Math.round(totalFrames * frameDurationMs),
         );
+      }
+      if (!active || rafRef.current === null) return;
+      if (!internalLoop && ordinal >= totalFrames) {
+        stopInternalPlayback();
+        return;
       }
       rafRef.current = window.requestAnimationFrame(tick);
     };
 
+    if (!matchesSession(initialContext)) return;
     rafRef.current = window.requestAnimationFrame(tick);
     return () => {
-      if (rafRef.current) {
+      active = false;
+      if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = 0;
+        rafRef.current = null;
       }
     };
-  }, [internalPlaying, internalLoop, context.suspended, context.animationId, context.layerId, totalFrames, fps]);
+  }, [internalPlaying, internalLoop, context.animationId, context.layerId, context.sessionKey, totalFrames, fps]);
 
-  if (!definition || context.suspended) return null;
+  if (!definition) return null;
 
   const runOp = (fn: () => void) => {
     stopInternalPlayback();
@@ -217,27 +244,37 @@ export function FlaGraphicInternalTimelineWorkspace({
         nextOrdinal,
         resolveLiveAuthoredOrdinal(nextOrdinal),
       );
+      setRangeAnchorOrdinal(nextOrdinal);
+      setSelectedRange({ start: nextOrdinal, end: nextOrdinal });
+    });
+  };
+
+  const removeFrames = (start: number, count: number, authored: boolean) => {
+    if (!nativeDefinition) return;
+    runOp(() => {
+      const live = timelineUiStore.getSnapshot().flaGraphicInternalContext;
+      if (
+        !hasSameGraphicSession(live, context) ||
+        live.exposureFrameOrdinal !== context.exposureFrameOrdinal ||
+        editorProjectStore.getSnapshot()?.project !== project
+      ) {
+        throw new Error('当前元件或帧已变化，请重新选择。');
+      }
+      const removed = layerStore.removeNativeGraphicExposureFrames(nativeDefinition.id, start, count, authored);
+      const remainingFrames = totalFrames - removed;
+      const nextOrdinal = Math.min(start, remainingFrames - 1);
+      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(nextOrdinal, resolveLiveAuthoredOrdinal(nextOrdinal));
+      timelineUiStore.seekFlaGraphicInternalTime(Math.round((nextOrdinal * 1_000) / fps), Math.round((remainingFrames * 1_000) / fps));
+      setRangeAnchorOrdinal(nextOrdinal);
+      setSelectedRange({ start: nextOrdinal, end: nextOrdinal });
     });
   };
 
   const handleRemoveExposureFrame = () => {
-    if (!nativeDefinition) return;
-    runOp(() => {
-      const start = selectedRange ? selectedRange.start : activeExposureIndex;
-      const count = selectedRange ? selectedRange.end - selectedRange.start + 1 : 1;
-      layerStore.removeNativeGraphicExposureFrames(nativeDefinition.id, start, count);
-      const liveFrames = listNativeGraphicExposureFrames(
-        editorProjectStore
-          .getSnapshot()!
-          .project.animations.find((a) => a.id === nativeDefinition.id) as FlaGraphicDefinition,
-      );
-      const nextOrdinal = Math.min(start, Math.max(0, liveFrames.length - 1));
-      timelineUiStore.setFlaGraphicInternalExposureFrameOrdinal(
-        nextOrdinal,
-        resolveLiveAuthoredOrdinal(nextOrdinal),
-      );
-      setSelectedRange({ start: nextOrdinal, end: nextOrdinal });
-    });
+    if (canShortenExposure) removeFrames(removalStart, removalEnd - removalStart + 1, false);
+  };
+  const handleDeleteAuthoredKeyframe = () => {
+    if (canDeleteAuthoredKeyframe) removeFrames(activeExposureIndex, 1, true);
   };
 
   const handleInsertKeyframeCopy = () => {
@@ -361,7 +398,7 @@ export function FlaGraphicInternalTimelineWorkspace({
           data-testid="graphic-internal-play-toggle"
           aria-pressed={internalPlaying}
           disabled={totalFrames <= 1}
-          onClick={() => setInternalPlaying((prev) => !prev)}
+          onClick={() => internalPlaying ? stopInternalPlayback() : setInternalPlaying(true)}
         >
           {internalPlaying ? <Pause size={12} /> : <Play size={12} />}
           <span>{internalPlaying ? '暂停' : '内部预览'}</span>
@@ -417,12 +454,23 @@ export function FlaGraphicInternalTimelineWorkspace({
               type="button"
               className="graphic-internal-btn"
               data-testid="graphic-remove-exposure-btn"
-              title="移除当前曝光帧 (Shift+F5)"
-              disabled={totalFrames <= 1}
+              title="只移除所选的延续曝光帧 (Shift+F5)"
+              disabled={!canShortenExposure}
               onClick={handleRemoveExposureFrame}
             >
               <Minus size={12} />
-              <span>删帧</span>
+              <span>缩短曝光</span>
+            </button>
+            <button
+              type="button"
+              className="graphic-internal-btn"
+              data-testid="graphic-delete-authored-keyframe-btn"
+              title="删除当前作者关键帧，保留后续曝光"
+              disabled={!canDeleteAuthoredKeyframe}
+              onClick={handleDeleteAuthoredKeyframe}
+            >
+              <Trash2 size={12} aria-hidden="true" />
+              <span>删除关键帧</span>
             </button>
             <button
               type="button"

@@ -112,12 +112,61 @@ afterEach(() => {
     mountedContainer.remove();
     mountedContainer = null;
   }
+  vi.restoreAllMocks();
   timelineUiStore.setFlaGraphicInternalContext(null);
   timelineUiStore.seek(0, 1_000);
   selectionStore.clearTimeSelection();
   selectionStore.clear();
   editorProjectStore.clear();
 });
+
+function openGraphicTimeline(fixture: ReturnType<typeof buildNativeGraphicTwoInstanceFixture>) {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  editorProjectStore.open('F:/tmp/p5-s05-graphic-session', fixture.project);
+  shotStore.select(fixture.shotId);
+  timelineUiStore.seek(750, fixture.project.shots[0]!.durationMs);
+  timelineUiStore.setExpanded(true);
+  const context = {
+    sessionKey: 'graphic-session-a',
+    layerId: fixture.layerAId,
+    animationId: fixture.animationId,
+    frameOrdinal: 0,
+    exposureFrameOrdinal: 0,
+    selectedNodePath: null,
+    fps: 24,
+    suspended: false,
+  };
+  timelineUiStore.setFlaGraphicInternalContext(context);
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  mountedContainer = container;
+  mountedRoot = createRoot(container);
+  const render = (panelVisible = true) => act(() => {
+    mountedRoot!.render(
+      createElement(
+        PendingDialoguePlacementProvider,
+        null,
+        createElement(TimelineDock as ComponentType<TimelineDockProps>, {
+          docked: true,
+          presentation: 'desktop',
+          panelVisible,
+        }),
+      ),
+    );
+  });
+  render();
+  const button = (id: string) => {
+    const found = container.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+    if (!found) throw new Error(`Missing Graphic timeline button: ${id}`);
+    return found;
+  };
+  const clickCell = (ordinal: number) => {
+    act(() => container.querySelector<HTMLButtonElement>(
+      `[data-testid="graphic-exposure-cell"][data-ordinal="${ordinal}"]`,
+    )!.click());
+  };
+  return { button, context, clickCell, render, container };
+}
 
 describe('P5-S05 Non-tail native Graphic exposure & keyframe editing (#1601)', () => {
   it('inserts and removes held exposure frames in a NON-TAIL span without duplicating authored content', () => {
@@ -319,6 +368,162 @@ describe('P5-S05 TimelineDock mutually-exclusive Graphic workspace & History (#1
     ).toBeNull();
     expect(mountedContainer.querySelector('[data-testid="timeline-lanes"]')).not.toBeNull();
     expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(750);
+  });
+
+  it('deletes only an explicitly selected authored cell, keeps later aliases and instance edits, and protects the last frame (#1636 R08)', () => {
+    const base = buildNativeGraphicTwoInstanceFixture();
+    const project = insertNativeGraphicExposureFrames(base.project, {
+      animationId: base.animationId,
+      atOrdinal: 0,
+      count: 1,
+    }).project;
+    const definition = definitionOf(project, base.animationId);
+    const promotedNode = definition.structure!.frames[0]!.layers[0]!.nodes[0]!;
+    const keptNode = definition.structure!.frames[2]!.layers[0]!.nodes[0]!;
+    definition.structure!.nodeIdentityAliases = {
+      'frame:0': { [promotedNode.id]: 'promoted-node' },
+      'frame:2': { [keptNode.id]: 'kept-node' },
+    };
+    const instance = project.shots[0]!.layers.find((layer) => layer.id === base.layerAId)!;
+    const transform = { ...keptNode.localTransform, tx: 23 };
+    const nodePath = JSON.stringify([keptNode.id]);
+    const promotedPath = JSON.stringify([promotedNode.id]);
+    const promotedTransform = { ...promotedNode.localTransform, tx: 35 };
+    instance.flaGraphicInstanceTransformOverrides = {
+      '0': { [promotedPath]: promotedTransform },
+      '2': { [nodePath]: transform },
+    };
+    const { button, clickCell } = openGraphicTimeline({ ...base, project });
+    const editedProject = () => editorProjectStore.getSnapshot()!.project;
+    const definitionNow = () => definitionOf(editedProject(), base.animationId);
+    const deleteKeyframe = () => button('graphic-delete-authored-keyframe-btn');
+    const shorten = () => button('graphic-remove-exposure-btn');
+
+    expect(shorten().disabled).toBe(true);
+    clickCell(1);
+    expect(deleteKeyframe().disabled).toBe(true);
+    expect(shorten().disabled).toBe(false);
+    act(() => deleteKeyframe().click());
+    expect(editorProjectStore.undo()).toBe(false);
+    act(() => shorten().click());
+    expect(listNativeGraphicExposureFrames(definitionNow())).toHaveLength(2);
+    expect(definitionNow().structure!.frames[0]!.layers[0]!.nodes[0]!.id).toBe(promotedNode.id);
+    act(() => { expect(editorProjectStore.undo()).toBe(true); });
+
+    // Delete the FIRST authored cell explicitly. Its held continuation survives;
+    // the distinct authored drawing previously stored at ordinal 2 moves to 1.
+    clickCell(0);
+    const beforeDeleteRevision = editorProjectStore.getSnapshot()!.revision;
+    act(() => deleteKeyframe().click());
+    expect(editorProjectStore.getSnapshot()!.revision).toBe(beforeDeleteRevision + 1);
+    expect(listNativeGraphicExposureFrames(definitionNow())).toMatchObject([
+      { ordinal: 0, authoredOrdinal: 0 },
+      { ordinal: 1, authoredOrdinal: 1 },
+    ]);
+    expect(definitionNow().structure!.frames[1]!.layers[0]!.nodes[0]!.id).toBe(keptNode.id);
+    expect(definitionNow().structure!.nodeIdentityAliases).toEqual({
+      'frame:0': { [promotedNode.id]: 'promoted-node' },
+      'frame:1': { [keptNode.id]: 'kept-node' },
+    });
+    expect(editedProject().shots[0]!.layers.find((layer) => layer.id === base.layerAId)!
+      .flaGraphicInstanceTransformOverrides).toEqual({
+      '0': { [promotedPath]: promotedTransform },
+      '1': { [nodePath]: transform },
+    });
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(750);
+
+    act(() => { expect(editorProjectStore.undo()).toBe(true); });
+    expect(editorProjectStore.undo()).toBe(false);
+    expect(listNativeGraphicExposureFrames(definitionNow())).toHaveLength(3);
+    act(() => { expect(editorProjectStore.redo()).toBe(true); });
+
+    clickCell(1);
+    act(() => deleteKeyframe().click());
+    expect(deleteKeyframe().disabled).toBe(true);
+    const lastFrame = editedProject();
+    act(() => deleteKeyframe().click());
+    expect(editedProject()).toBe(lastFrame);
+    expect(listNativeGraphicExposureFrames(definitionNow())).toHaveLength(1);
+    expect(timelineUiStore.getSnapshot().flaGraphicInternalContext).toMatchObject({
+      exposureFrameOrdinal: 0,
+      frameOrdinal: 0,
+      internalTimeMs: 0,
+    });
+  });
+
+  it('stops Graphic preview on same-layer session change, target switch, suspension and exit without changing main time (#1636 R09)', () => {
+    const fixture = buildNativeGraphicTwoInstanceFixture();
+    const { button, context, render, container } = openGraphicTimeline(fixture);
+    const pending = new Map<number, FrameRequestCallback>();
+    let nextRequestId = 0;
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      nextRequestId += 1;
+      pending.set(nextRequestId, callback);
+      return nextRequestId;
+    });
+    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation((id) => {
+      pending.delete(id);
+    });
+    vi.spyOn(performance, 'now').mockReturnValue(1_000);
+
+    const play = () => button('graphic-internal-play-toggle');
+    const start = () => {
+      act(() => play().click());
+      expect(play().getAttribute('aria-pressed')).toBe('true');
+      expect(pending.size).toBe(1);
+      return pending.get(nextRequestId)!;
+    };
+    const setContext = (next: Parameters<typeof timelineUiStore.setFlaGraphicInternalContext>[0]) =>
+      act(() => timelineUiStore.setFlaGraphicInternalContext(next));
+
+    const firstFrame = start();
+    // Advance the real preview, then deliberately retain a scheduled callback to
+    // model a stale browser frame after React has disposed the old session.
+    pending.delete(nextRequestId);
+    act(() => firstFrame(1_050));
+    expect(timelineUiStore.getSnapshot().flaGraphicInternalContext!.exposureFrameOrdinal).toBe(1);
+    const stale = pending.get(nextRequestId)!;
+
+    setContext({ ...context, sessionKey: 'graphic-session-a-reopened' });
+    expect(play().getAttribute('aria-pressed')).toBe('false');
+    expect(pending.size).toBe(0);
+    act(() => stale(1_050));
+    expect(timelineUiStore.getSnapshot().flaGraphicInternalContext!.exposureFrameOrdinal).toBe(0);
+    expect(pending.size).toBe(0);
+
+    start();
+    const branchB = { ...context, sessionKey: 'graphic-session-b', layerId: fixture.layerBId };
+    setContext(branchB);
+    expect(play().getAttribute('aria-pressed')).toBe('false');
+    expect(pending.size).toBe(0);
+
+    const frameB = start();
+    pending.delete(nextRequestId);
+    act(() => frameB(1_050));
+    const beforeSuspend = timelineUiStore.getSnapshot().flaGraphicInternalContext!;
+    expect(beforeSuspend).toMatchObject({ exposureFrameOrdinal: 1, internalTimeMs: 42 });
+    const lastFrame = pending.get(nextRequestId)!;
+    setContext({ ...beforeSuspend, suspended: true });
+    expect(pending.size).toBe(0);
+    setContext(beforeSuspend);
+    expect(play().getAttribute('aria-pressed')).toBe('false');
+    act(() => lastFrame(1_100));
+    expect(timelineUiStore.getSnapshot().flaGraphicInternalContext!.internalTimeMs).toBe(42);
+    expect(pending.size).toBe(0);
+
+    start();
+    render(false);
+    expect(container.querySelector('[data-testid="graphic-internal-timeline-workspace"]')).toBeNull();
+    expect(pending.size).toBe(0);
+    render(true);
+    expect(play().getAttribute('aria-pressed')).toBe('false');
+
+    start();
+    act(() => button('graphic-timeline-exit').click());
+    expect(pending.size).toBe(0);
+    expect(timelineUiStore.getSnapshot().flaGraphicInternalContext).toBeNull();
+    expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(750);
+    expect(editorProjectStore.undo()).toBe(false);
   });
 
   it('exposes layerStore non-tail exposure and keyframe methods with 1 History entry each', () => {

@@ -335,8 +335,10 @@ export interface InsertTimeGapInput {
   readonly shotId: string;
   readonly atMs: number;
   readonly durationMs: number;
-  /** Editable layers whose events/keyframes participate; defaults to all unlocked layers. */
+  /** Specified layers only; omitting this selects the whole shot. An empty list selects no layers. */
   readonly layerIds?: readonly string[];
+  /** The dialogue lane is included for a whole shot, or by explicit opt-in alongside layers. */
+  readonly includeDialogueLane?: boolean;
   readonly sharedClipPolicy?: SharedAudioClipPolicy;
 }
 
@@ -1338,7 +1340,8 @@ export class TimelineEventBatchService {
 
     const atMs = input.atMs;
     const durationMs = input.durationMs;
-    const layerFilter = input.layerIds ? new Set(input.layerIds) : null;
+    const layerFilter = input.layerIds === undefined ? null : new Set(input.layerIds);
+    const includeDialogueLane = input.includeDialogueLane ?? (layerFilter === null);
     const includesLayer = (layerId: string): boolean =>
       layerFilter === null || layerFilter.has(layerId);
     const layersById = new Map(shot.layers.map((layer) => [layer.id, layer]));
@@ -1348,7 +1351,7 @@ export class TimelineEventBatchService {
     const skipped: BatchTimelineSkippedEntry[] = [];
     const unsupported: InsertGapUnsupportedEntry[] = [];
 
-    for (const dialogue of shot.dialogues) {
+    for (const dialogue of includeDialogueLane ? shot.dialogues : []) {
       if (dialogue.endMs <= dialogue.startMs) continue;
       if (dialogue.startMs >= atMs) {
         dialogueIds.push(dialogue.id);
@@ -1540,7 +1543,7 @@ export class TimelineEventBatchService {
         .map((dialogue) => dialogue.audioClipId)
         .filter((clipId): clipId is string => clipId !== undefined),
     );
-    for (const clip of shot.audioClips) {
+    for (const clip of layerFilter === null ? shot.audioClips : []) {
       if (referencedClipIds.has(clip.id)) continue;
       if (clip.startMs >= atMs || (clip.startMs < atMs && clip.endMs > atMs)) {
         unsupported.push({
@@ -1551,7 +1554,7 @@ export class TimelineEventBatchService {
       }
     }
 
-    for (const key of shot.camera?.keys ?? []) {
+    for (const key of layerFilter === null ? shot.camera?.keys ?? [] : []) {
       if (key.timeMs >= atMs) {
         unsupported.push({
           kind: 'camera-key',
@@ -1561,7 +1564,7 @@ export class TimelineEventBatchService {
         break;
       }
     }
-    for (const override of shot.camera?.overrides ?? []) {
+    for (const override of layerFilter === null ? shot.camera?.overrides ?? [] : []) {
       if (override.startMs >= atMs || (override.startMs < atMs && override.endMs > atMs)) {
         unsupported.push({
           kind: 'camera-override',
@@ -1739,8 +1742,15 @@ export class TimelineEventBatchService {
    * Applies the planned Spacer as one candidate Project. Shot extension and
    * cross-type shift are composed before the renderer's single History commit.
    */
-  applyInsertGap(project: Project, input: InsertTimeGapInput): Project {
+  applyInsertGap(
+    project: Project,
+    input: InsertTimeGapInput,
+    approval?: { readonly extensionToMs: number | null },
+  ): Project {
     const plan = this.planInsertGap(project, input);
+    if (approval && plan.needsShotExtension && plan.extensionToMs !== approval.extensionToMs) {
+      throw new Error('镜头延长计划已变化，请重新确认。');
+    }
     if (plan.changedCount === 0 || !plan.crossTypePlan) return project;
     const candidate = plan.needsShotExtension && plan.extensionToMs !== null
       ? this.shotService.setDuration(project, plan.shotId, plan.extensionToMs)
