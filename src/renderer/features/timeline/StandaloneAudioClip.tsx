@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { AudioClip, Project } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { audioClipStore } from '../../stores/audioClipStore';
 import { shotStore } from '../../stores/shotStore';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import { canCommitStandaloneAudioGesture, standaloneAudioPreview, type StandaloneAudioGestureIdentity, type StandaloneAudioGestureKind } from './standaloneAudioGesture';
 import { timeToPx } from './timeGeometry';
+import { useClipPointerSession } from './useClipPointerSession';
 
 interface Drag {
-  pointerId: number;
   kind: StandaloneAudioGestureKind;
   identity: StandaloneAudioGestureIdentity;
   project: Project;
@@ -18,29 +19,19 @@ interface Drag {
   draft: AudioClip;
 }
 
-export function StandaloneAudioClip({ clip, displayName, shotId, pixelsPerMs, selected, waveform }: {
+export function StandaloneAudioClip({ clip, displayName, shotId, pixelsPerMs, selected, waveform, suspended = false }: {
   clip: AudioClip; displayName: string; shotId: string; pixelsPerMs: number; selected: boolean;
   waveform?: ReactNode;
+  suspended?: boolean;
 }): React.JSX.Element {
   const root = useRef<HTMLDivElement>(null);
-  const drag = useRef<Drag | null>(null);
-  const [preview, setPreview] = useState(clip);
+  const [preview, setPreview] = useState<AudioClip | null>(null);
+  const gesture = useClipPointerSession<Drag>(JSON.stringify([shotId, clip.id]), setPreview, suspended);
   const [error, setError] = useState<string | null>(null);
-  const shown = drag.current ? preview : clip;
-
-  const cancel = (): void => {
-    const pointerId = drag.current?.pointerId;
-    drag.current = null;
-    if (pointerId !== undefined && root.current?.hasPointerCapture(pointerId)) root.current.releasePointerCapture(pointerId);
-    setPreview(clip);
-  };
-  useEffect(() => {
-    const escape = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && drag.current) { event.preventDefault(); cancel(); }
-    };
-    window.addEventListener('keydown', escape);
-    return () => { window.removeEventListener('keydown', escape); drag.current = null; };
-  }, [clip.id]);
+  const shown = preview ?? clip;
+  useLayoutEffect(() => {
+    if (!selected) gesture.finish();
+  }, [selected]);
 
   const attempt = (action: () => void): void => {
     try { action(); setError(null); }
@@ -48,20 +39,20 @@ export function StandaloneAudioClip({ clip, displayName, shotId, pixelsPerMs, se
   };
   const begin = (event: React.PointerEvent<HTMLElement>, kind: StandaloneAudioGestureKind): void => {
     event.preventDefault(); event.stopPropagation();
-    if (event.button !== 0 || pixelsPerMs <= 0) return;
+    if (event.button !== 0 || pixelsPerMs <= 0 || suspended || gesture.isActive()) return;
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot) return;
     audioClipSelectionStore.select(clip.id);
     root.current?.focus();
-    drag.current = {
-      pointerId: event.pointerId, kind, project: snapshot.project,
+    gesture.start(event, root.current, {
+      kind, project: snapshot.project,
       identity: { projectInstanceId: editorProjectStore.getProjectInstanceId(), revision: snapshot.revision, shotId, clipId: clip.id },
       originX: event.clientX, scale: pixelsPerMs, origin: clip, draft: clip,
-    };
+    });
     setPreview(clip); setError(null);
-    root.current?.setPointerCapture(event.pointerId);
   };
   const handleKey = (event: React.KeyboardEvent<HTMLElement>, kind: StandaloneAudioGestureKind): void => {
+    if (event.defaultPrevented || isImeComposingEvent(event)) return;
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
     event.preventDefault(); event.stopPropagation();
     audioClipSelectionStore.select(clip.id);
@@ -79,37 +70,40 @@ export function StandaloneAudioClip({ clip, displayName, shotId, pixelsPerMs, se
     data-testid="standalone-audio-clip" data-audio-clip-id={clip.id} data-role={clip.role}
     data-start-ms={shown.startMs} data-end-ms={shown.endMs} data-offset-ms={shown.offsetMs} data-selected={String(selected)}
     style={{ left: timeToPx(shown.startMs, pixelsPerMs), width: Math.max(24, timeToPx(shown.endMs - shown.startMs, pixelsPerMs)) }}
-    onClick={event => { event.stopPropagation(); audioClipSelectionStore.select(clip.id); }}
+    onClick={event => {
+      event.stopPropagation();
+      if (event.detail === 0 || pixelsPerMs <= 0) audioClipSelectionStore.select(clip.id);
+    }}
     onPointerDown={event => begin(event, 'move')}
     onPointerMove={event => {
-      const gesture = drag.current;
-      if (!gesture || gesture.pointerId !== event.pointerId) return;
+      const drag = gesture.draftFor(event);
+      if (!drag) return;
       event.stopPropagation();
       attempt(() => {
-        gesture.draft = standaloneAudioPreview(gesture.project, shotId, gesture.origin, gesture.kind, event.clientX - gesture.originX, gesture.scale);
-        setPreview(gesture.draft);
+        drag.draft = standaloneAudioPreview(drag.project, shotId, drag.origin, drag.kind, event.clientX - drag.originX, drag.scale);
+        setPreview(drag.draft);
       });
     }}
     onPointerUp={event => {
-      const gesture = drag.current;
-      if (!gesture || gesture.pointerId !== event.pointerId) return;
-      event.preventDefault(); event.stopPropagation(); cancel();
+      const drag = gesture.finish(event);
+      if (!drag) return;
+      event.preventDefault(); event.stopPropagation();
       const snapshot = editorProjectStore.getSnapshot();
-      if (!snapshot || !canCommitStandaloneAudioGesture(gesture.identity, {
+      if (!snapshot || !canCommitStandaloneAudioGesture(drag.identity, {
         projectInstanceId: editorProjectStore.getProjectInstanceId(), revision: snapshot.revision,
         shotId: shotStore.getCurrentShotId() ?? '', clipId: clip.id,
         selectedClipId: audioClipSelectionStore.getSelectedAudioClipId(),
       })) return;
       attempt(() => {
-        if (gesture.kind === 'move') audioClipStore.move(clip.id, gesture.draft.startMs);
-        else if (gesture.kind === 'start') audioClipStore.trimStart(clip.id, gesture.draft.startMs);
-        else audioClipStore.trimEnd(clip.id, gesture.draft.endMs);
+        if (drag.kind === 'move') audioClipStore.move(clip.id, drag.draft.startMs);
+        else if (drag.kind === 'start') audioClipStore.trimStart(clip.id, drag.draft.startMs);
+        else audioClipStore.trimEnd(clip.id, drag.draft.endMs);
       });
     }}
-    onPointerCancel={event => { event.stopPropagation(); cancel(); }}
-    onLostPointerCapture={() => { if (drag.current) cancel(); }}
+    onPointerCancel={event => { event.stopPropagation(); gesture.finish(event); }}
+    onLostPointerCapture={gesture.lostCapture}
     onKeyDown={event => {
-      if (event.target !== event.currentTarget) return;
+      if (event.target !== event.currentTarget || event.defaultPrevented || isImeComposingEvent(event)) return;
       if (event.key === 'Delete' || event.key === 'Backspace') {
         event.preventDefault(); event.stopPropagation(); attempt(() => audioClipStore.remove(clip.id));
       } else if (event.key === 'Enter' || event.key === ' ') {

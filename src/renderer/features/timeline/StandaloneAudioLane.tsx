@@ -13,10 +13,11 @@ export function standaloneAudioDrop(serialized: string, clientX: number, content
   return { assetId: payload.assetId, startMs: Math.round(clampTime(pxToTime(clientX - contentLeft, pixelsPerMs), durationMs)) };
 }
 
-export function StandaloneAudioLane({ role, project, shotId, trackWidth, pixelsPerMs, selectedClipId, waveformFor }: {
+export function StandaloneAudioLane({ role, project, shotId, trackWidth, pixelsPerMs, selectedClipId, waveformFor, suspended }: {
   role: StandaloneAudioRole; project: Project; shotId: string; trackWidth: number;
   pixelsPerMs: number; selectedClipId: string | null;
   waveformFor?: (clip: AudioClip) => ReactNode;
+  suspended?: boolean;
 }): React.JSX.Element {
   const [hover, setHover] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,7 +43,7 @@ export function StandaloneAudioLane({ role, project, shotId, trackWidth, pixelsP
     >
       {clips.map(clip => <StandaloneAudioClip key={clip.id} clip={clip} displayName={project.assets.find(asset => asset.id === clip.assetId)?.name ?? clip.name}
         shotId={shotId} pixelsPerMs={pixelsPerMs} selected={clip.id === selectedClipId}
-        waveform={waveformFor?.(clip)} />)}
+        waveform={waveformFor?.(clip)} suspended={suspended} />)}
       {clips.length === 0 ? <span className="timeline-audio-empty">拖入{title}</span> : null}
       {error ? <span role="alert" className="standalone-audio-drop-error">{error}</span> : null}
     </div>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { Dialogue } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -9,7 +9,6 @@ import {
   hasDialogueGestureMoved,
   isolateDialoguePointerEvent,
   shouldClearDialogueSelectionOnClick,
-  shouldCommitDialogueGesture,
   type DialogueGestureIdentity,
   type DialogueGestureKind,
 } from './dialogueGesture';
@@ -19,10 +18,10 @@ import {
   snapToFrame,
   timeToPx,
 } from './timeGeometry';
+import { useClipPointerSession } from './useClipPointerSession';
 
 interface DragState {
   kind: DialogueGestureKind;
-  pointerId: number;
   identity: DialogueGestureIdentity;
   wasSelected: boolean;
   didMove: boolean;
@@ -33,6 +32,8 @@ interface DragState {
   draftEndMs: number;
 }
 
+type DialoguePointerDraft = DragState | { kind: 'untimed'; wasSelected: boolean };
+
 export interface DialogueClipProps {
   dialogue: Dialogue;
   characterName: string;
@@ -41,6 +42,7 @@ export interface DialogueClipProps {
   projectRoot: string;
   shotId: string;
   selected: boolean;
+  suspended?: boolean;
 }
 
 function roundedTime(value: number): number {
@@ -61,24 +63,17 @@ export function DialogueClip({
   projectRoot,
   shotId,
   selected,
+  suspended = false,
 }: DialogueClipProps): React.JSX.Element {
-  const dragRef = useRef<DragState | null>(null);
-  const untimedPointerRef = useRef<{
-    pointerId: number;
-    wasSelected: boolean;
-  } | null>(null);
-  const suppressClickRef = useRef(false);
   const rootRef = useRef<HTMLDivElement>(null);
-  const [preview, setPreview] = useState({
-    startMs: dialogue.startMs,
-    endMs: dialogue.endMs,
-  });
+  const [preview, setPreview] = useState<{ startMs: number; endMs: number } | null>(null);
+  const gesture = useClipPointerSession<DialoguePointerDraft>(
+    JSON.stringify([projectRoot, shotId, dialogue.id]), setPreview, suspended,
+  );
   const [error, setError] = useState<string | null>(null);
   const timed = dialogue.endMs > dialogue.startMs;
-  const displayedStartMs = dragRef.current
-    ? preview.startMs
-    : dialogue.startMs;
-  const displayedEndMs = dragRef.current ? preview.endMs : dialogue.endMs;
+  const displayedStartMs = preview?.startMs ?? dialogue.startMs;
+  const displayedEndMs = preview?.endMs ?? dialogue.endMs;
   const rawLeft = timeToPx(displayedStartMs, pixelsPerMs);
   const left = timed
     ? rawLeft
@@ -93,64 +88,15 @@ export function DialogueClip({
       )
     : 18;
 
-  const releaseCapture = (pointerId: number): void => {
-    if (rootRef.current?.hasPointerCapture(pointerId)) {
-      rootRef.current.releasePointerCapture(pointerId);
-    }
-  };
-
-  const discardDrag = (): void => {
-    const drag = dragRef.current;
-    if (drag) releaseCapture(drag.pointerId);
-    dragRef.current = null;
-    untimedPointerRef.current = null;
-    setPreview({ startMs: dialogue.startMs, endMs: dialogue.endMs });
-  };
-
-  const markPointerClickHandled = (): void => {
-    suppressClickRef.current = true;
-    window.setTimeout(() => {
-      suppressClickRef.current = false;
-    }, 0);
-  };
-
-  useEffect(() => {
-    const drag = dragRef.current;
-    if (
-      drag &&
-      !shouldCommitDialogueGesture(drag.identity, {
-        projectRoot,
-        shotId,
-        selectedDialogueId: selected ? dialogue.id : null,
-        dialogueIds: [dialogue.id],
-      }, 'pointerup')
-    ) {
-      discardDrag();
-    }
-  }, [dialogue.id, projectRoot, selected, shotId]);
-
-  useEffect(() => {
-    const cancelOnEscape = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && (dragRef.current || untimedPointerRef.current)) {
-        event.preventDefault();
-        discardDrag();
-      }
-    };
-    window.addEventListener('keydown', cancelOnEscape);
-    return () => {
-      window.removeEventListener('keydown', cancelOnEscape);
-      const drag = dragRef.current;
-      if (drag) releaseCapture(drag.pointerId);
-      dragRef.current = null;
-      untimedPointerRef.current = null;
-    };
-  }, [dialogue.id]);
+  useLayoutEffect(() => {
+    if (!selected) gesture.finish();
+  }, [selected]);
 
   const updatePreview = (
     event: React.PointerEvent<HTMLDivElement>,
   ): void => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
+    const drag = gesture.draftFor(event);
+    if (!drag || drag.kind === 'untimed') return;
     event.stopPropagation();
     const deltaMs = roundedDelta(
       (event.clientX - drag.originClientX) /
@@ -196,27 +142,23 @@ export function DialogueClip({
     kind: DialogueGestureKind,
   ): void => {
     isolateDialoguePointerEvent(event);
+    if (event.button !== 0 || suspended || gesture.isActive()) return;
     if (kind === 'move' && (event.ctrlKey || event.metaKey || event.shiftKey)) {
       if (event.shiftKey) {
         dialogueSelectionStore.selectRange(dialogue.id);
       } else {
         dialogueSelectionStore.toggleInSelection(dialogue.id);
       }
-      markPointerClickHandled();
       return;
     }
     const wasSelected = selected;
     dialogueSelectionStore.select(dialogue.id);
     if (!timed) {
-      untimedPointerRef.current = {
-        pointerId: event.pointerId,
-        wasSelected,
-      };
+      gesture.start(event, null, { kind: 'untimed', wasSelected });
       return;
     }
-    dragRef.current = {
+    gesture.start(event, rootRef.current, {
       kind,
-      pointerId: event.pointerId,
       identity: { projectRoot, shotId, dialogueId: dialogue.id },
       wasSelected,
       didMove: false,
@@ -225,10 +167,8 @@ export function DialogueClip({
       originEndMs: dialogue.endMs,
       draftStartMs: dialogue.startMs,
       draftEndMs: dialogue.endMs,
-    };
-    setPreview({ startMs: dialogue.startMs, endMs: dialogue.endMs });
+    });
     setError(null);
-    rootRef.current?.setPointerCapture(event.pointerId);
   };
 
   const currentGestureContext = () => {
@@ -250,38 +190,16 @@ export function DialogueClip({
   const finishDrag = (
     event: React.PointerEvent<HTMLDivElement>,
   ): void => {
-    const drag = dragRef.current;
-    if (!drag) {
-      const untimedPointer = untimedPointerRef.current;
-      if (!untimedPointer || untimedPointer.pointerId !== event.pointerId) {
-        return;
-      }
-      isolateDialoguePointerEvent(event);
-      untimedPointerRef.current = null;
-      if (
-        shouldClearDialogueSelectionOnClick(
-          untimedPointer.wasSelected,
-          false,
-        )
-      ) {
-        dialogueSelectionStore.clear();
-      }
-      markPointerClickHandled();
-      return;
-    }
-    if (drag.pointerId !== event.pointerId) return;
+    const drag = gesture.finish(event);
+    if (!drag) return;
     isolateDialoguePointerEvent(event);
-    dragRef.current = null;
-    releaseCapture(event.pointerId);
-    if (!drag.didMove) {
-      setPreview({ startMs: dialogue.startMs, endMs: dialogue.endMs });
-      if (shouldClearDialogueSelectionOnClick(drag.wasSelected, false)) {
+    if (drag.kind === 'untimed' || !drag.didMove) {
+      if (dialogueSelectionStore.getSelectedDialogueId() === dialogue.id &&
+        shouldClearDialogueSelectionOnClick(drag.wasSelected, false)) {
         dialogueSelectionStore.clear();
       }
-      markPointerClickHandled();
       return;
     }
-    markPointerClickHandled();
     try {
       const committed = commitDialogueGesture(
         drag.identity,
@@ -304,16 +222,8 @@ export function DialogueClip({
           }
         },
       );
-      if (!committed) {
-        setPreview({
-          startMs: dialogue.startMs,
-          endMs: dialogue.endMs,
-        });
-        return;
-      }
-      setError(null);
+      if (committed) setError(null);
     } catch (nextError) {
-      setPreview({ startMs: dialogue.startMs, endMs: dialogue.endMs });
       setError(
         nextError instanceof Error
           ? nextError.message
@@ -325,15 +235,9 @@ export function DialogueClip({
   const cancelDrag = (
     event: React.PointerEvent<HTMLDivElement>,
   ): void => {
-    if (
-      !dragRef.current &&
-      (!untimedPointerRef.current ||
-        untimedPointerRef.current.pointerId !== event.pointerId)
-    ) {
-      return;
-    }
+    if (!gesture.draftFor(event)) return;
     isolateDialoguePointerEvent(event);
-    discardDrag();
+    gesture.finish(event);
   };
 
   return (
@@ -355,10 +259,8 @@ export function DialogueClip({
       ref={rootRef}
       onClick={(event) => {
         event.stopPropagation();
-        if (suppressClickRef.current) {
-          suppressClickRef.current = false;
-          return;
-        }
+        // Pointer selection has already run at down/up, including a cancelled drag's trailing click.
+        if (event.detail !== 0) return;
         if (event.shiftKey) {
           dialogueSelectionStore.selectRange(dialogue.id);
         } else if (event.ctrlKey || event.metaKey) {
@@ -368,6 +270,7 @@ export function DialogueClip({
         }
       }}
       onPointerCancel={cancelDrag}
+      onLostPointerCapture={gesture.lostCapture}
       onPointerDown={(event) => beginDrag(event, 'move')}
       onPointerMove={updatePreview}
       onPointerUp={finishDrag}

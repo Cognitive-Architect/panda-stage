@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { AudioClip as AudioClipModel, Dialogue } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -10,9 +10,9 @@ import {
   type AudioTrimGestureIdentity,
 } from './audioTrimGesture';
 import { formatTimecode, timeToPx } from './timeGeometry';
+import { useClipPointerSession } from './useClipPointerSession';
 
 interface DragState {
-  pointerId: number;
   identity: AudioTrimGestureIdentity;
   originClientX: number;
   originEndMs: number;
@@ -29,6 +29,7 @@ export interface AudioClipProps {
   selected: boolean;
   shotId: string;
   waveform?: ReactNode;
+  suspended?: boolean;
 }
 
 export function AudioClip({
@@ -41,35 +42,16 @@ export function AudioClip({
   selected,
   shotId,
   waveform,
+  suspended = false,
 }: AudioClipProps): React.JSX.Element {
-  const dragRef = useRef<DragState | null>(null);
-  const handleRef = useRef<HTMLSpanElement>(null);
-  const [previewEndMs, setPreviewEndMs] = useState(clip.endMs);
+  const [previewEndMs, setPreviewEndMs] = useState<number | null>(null);
+  const gesture = useClipPointerSession<DragState>(
+    JSON.stringify([projectRoot, shotId, clip.id, selected && maximumEndMs !== null ? dialogue?.id : null]),
+    setPreviewEndMs,
+    suspended,
+  );
   const [error, setError] = useState<string | null>(null);
-  const displayedEndMs = dragRef.current ? previewEndMs : clip.endMs;
-
-  const discardDrag = (): void => {
-    const drag = dragRef.current;
-    if (drag && handleRef.current?.hasPointerCapture(drag.pointerId)) {
-      handleRef.current.releasePointerCapture(drag.pointerId);
-    }
-    dragRef.current = null;
-    setPreviewEndMs(clip.endMs);
-  };
-
-  useEffect(() => {
-    const cancelOnEscape = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && dragRef.current) {
-        event.preventDefault();
-        discardDrag();
-      }
-    };
-    window.addEventListener('keydown', cancelOnEscape);
-    return () => {
-      window.removeEventListener('keydown', cancelOnEscape);
-      dragRef.current = null;
-    };
-  }, [clip.id]);
+  const displayedEndMs = previewEndMs ?? clip.endMs;
 
   const currentContext = () => {
     const snapshot = editorProjectStore.getSnapshot();
@@ -95,7 +77,7 @@ export function AudioClip({
       data-audio-clip-id={clip.id}
       data-end-ms={displayedEndMs}
       data-selected={String(selected)}
-      data-trimming={String(Boolean(dragRef.current))}
+      data-trimming={String(previewEndMs !== null)}
       data-testid="timeline-audio-clip"
       onClick={(event) => {
         event.stopPropagation();
@@ -123,17 +105,19 @@ export function AudioClip({
           className="timeline-audio-trim-handle"
           data-testid="timeline-audio-trim-handle-end"
           title="拖动右端调整配音时长"
+          onClick={(event) => event.stopPropagation()}
+          onLostPointerCapture={gesture.lostCapture}
           onPointerCancel={(event) => {
             event.preventDefault();
             event.stopPropagation();
-            discardDrag();
+            gesture.finish(event);
           }}
           onPointerDown={(event) => {
             event.preventDefault();
             event.stopPropagation();
+            if (event.button !== 0 || suspended || gesture.isActive()) return;
             dialogueSelectionStore.select(dialogue.id);
-            dragRef.current = {
-              pointerId: event.pointerId,
+            gesture.start(event, event.currentTarget, {
               identity: {
                 projectRoot,
                 shotId,
@@ -143,14 +127,13 @@ export function AudioClip({
               originClientX: event.clientX,
               originEndMs: clip.endMs,
               draftEndMs: clip.endMs,
-            };
+            });
             setPreviewEndMs(clip.endMs);
             setError(null);
-            event.currentTarget.setPointerCapture(event.pointerId);
           }}
           onPointerMove={(event) => {
-            const drag = dragRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
+            const drag = gesture.draftFor(event);
+            if (!drag) return;
             event.stopPropagation();
             drag.draftEndMs = getAudioTrimPreviewEnd(
               drag.originEndMs,
@@ -162,14 +145,10 @@ export function AudioClip({
             setPreviewEndMs(drag.draftEndMs);
           }}
           onPointerUp={(event) => {
-            const drag = dragRef.current;
-            if (!drag || drag.pointerId !== event.pointerId) return;
+            const drag = gesture.finish(event);
+            if (!drag) return;
             event.preventDefault();
             event.stopPropagation();
-            dragRef.current = null;
-            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-              event.currentTarget.releasePointerCapture(event.pointerId);
-            }
             if (drag.draftEndMs === drag.originEndMs) return;
             try {
               commitAudioTrimGesture(
@@ -184,7 +163,6 @@ export function AudioClip({
               );
               setError(null);
             } catch (nextError) {
-              setPreviewEndMs(clip.endMs);
               setError(
                 nextError instanceof Error
                   ? nextError.message
