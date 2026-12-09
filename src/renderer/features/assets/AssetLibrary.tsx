@@ -181,7 +181,6 @@ export function AssetLibrary({
   const flaInspectionLifecycle = useRef<FlaInspectionLifecycle | null>(null);
   const flaInspectionOperation = useRef<FlaInspectionOperation | null>(null);
   const detailsDialogRef = useRef<HTMLDivElement | null>(null);
-  const usageFilterTriggerRef = useRef<HTMLButtonElement | null>(null);
   const usageFilterMenuRef = useRef<HTMLDivElement | null>(null);
   const lastOpenedAssetId = useRef<string | null>(null);
   const pendingFocusReturnAssetId = useRef<string | null>(null);
@@ -469,74 +468,12 @@ export function AssetLibrary({
     setPage(1);
   };
 
-  const updateUsageFilter = (
-    nextUsage: AssetLibraryUsageFilter,
-  ): void => {
-    if (category === 'audio' || category === 'animation') return;
-    if (!clearSelectedAsset()) return;
+  const updateUsageFilter = (nextUsage: AssetLibraryUsageFilter): boolean => {
+    if (category === 'audio' || category === 'animation' || !clearSelectedAsset()) return false;
     setUsageFilter(nextUsage);
-    setUsageFilterMenuOpen(false);
     setPage(1);
-    usageFilterTriggerRef.current?.focus();
+    return true;
   };
-
-  useEffect(() => {
-    if (!usageFilterMenuOpen) return;
-    const onPointerDown = (event: PointerEvent): void => {
-      const target = event.target;
-      if (
-        target instanceof Node &&
-        !usageFilterTriggerRef.current?.contains(target) &&
-        !usageFilterMenuRef.current?.contains(target)
-      ) {
-        setUsageFilterMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setUsageFilterMenuOpen(false);
-        usageFilterTriggerRef.current?.focus();
-        return;
-      }
-      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-      const items = Array.from(
-        usageFilterMenuRef.current?.querySelectorAll<HTMLButtonElement>(
-          '[role="menuitemradio"]',
-        ) ?? [],
-      );
-      if (items.length === 0) return;
-      event.preventDefault();
-      const currentIndex = items.indexOf(
-        document.activeElement as HTMLButtonElement,
-      );
-      const step = event.key === 'ArrowDown' ? 1 : -1;
-      const nextIndex =
-        currentIndex < 0
-          ? step > 0
-            ? 0
-            : items.length - 1
-          : (currentIndex + step + items.length) % items.length;
-      items[nextIndex]?.focus();
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [usageFilterMenuOpen]);
-
-  useEffect(() => {
-    if (!usageFilterMenuOpen) return;
-    const frame = window.requestAnimationFrame(() => {
-      const selected = usageFilterMenuRef.current?.querySelector<HTMLButtonElement>(
-        '[role="menuitemradio"][aria-checked="true"]',
-      );
-      (selected ?? usageFilterMenuRef.current?.querySelector('button'))?.focus();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [usageFilterMenuOpen]);
 
   const goToPage = (requestedPage: number): void => {
     if (!isPortraitBrowser) return;
@@ -1225,74 +1162,78 @@ export function AssetLibrary({
               </div>
             </div>
             <div className="asset-library-usage-filter">
-              <button
-                aria-expanded={category !== 'audio' && category !== 'animation' && usageFilterMenuOpen}
-                aria-haspopup="menu"
-                aria-label={
-                  category === 'audio' || category === 'animation'
-                    ? '按用途筛选（仅图片素材）'
-                    : '按用途筛选'
-                }
-                aria-pressed={usageFilter !== 'all'}
-                className="asset-library-usage-filter-trigger"
-                data-active={usageFilter !== 'all'}
-                data-testid="asset-library-usage-filter"
-                disabled={category === 'audio' || category === 'animation'}
-                onClick={() => {
-                  if (category !== 'audio' && category !== 'animation') {
-                    setUsageFilterMenuOpen((open) => !open);
+              <Menu.Root open={usageFilterMenuOpen} onOpenChange={setUsageFilterMenuOpen} modal={false}>
+                <Menu.Trigger
+                  aria-label={
+                    category === 'audio' || category === 'animation'
+                      ? '按用途筛选（仅图片素材）'
+                      : '按用途筛选'
                   }
-                }}
-                ref={usageFilterTriggerRef}
-                title={
-                  category === 'audio' ? '用途筛选仅适用于图片素材' : undefined
-                }
-                type="button"
-              >
-                <Filter aria-hidden="true" size={18} />
-                {usageFilter !== 'all' ? (
-                  <span aria-hidden="true" className="asset-library-usage-filter-active-dot" />
-                ) : null}
-              </button>
-              {usageFilterMenuOpen && category !== 'audio' && category !== 'animation' ? (
-                <div
-                  aria-label="按用途筛选"
-                  className="asset-library-usage-filter-menu"
-                  data-testid="asset-library-usage-filter-menu"
-                  id="asset-library-usage-filter-menu"
-                  ref={usageFilterMenuRef}
-                  role="menu"
+                  aria-pressed={usageFilter !== 'all'}
+                  className="asset-library-usage-filter-trigger"
+                  data-active={usageFilter !== 'all'}
+                  data-testid="asset-library-usage-filter"
+                  disabled={category === 'audio' || category === 'animation'}
+                  title={
+                    category === 'audio' ? '用途筛选仅适用于图片素材' : undefined
+                  }
+                  type="button"
                 >
-                  {[
-                    { value: 'all' as const, label: '全部' },
-                    ...IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
-                      option.value === 'character'
-                        ? { ...option, label: '人物' }
-                        : option,
-                    ),
-                  ].map((option) => (
-                    <button
-                      aria-checked={usageFilter === option.value}
-                      className="asset-library-usage-filter-option"
-                      data-usage-filter-value={option.value}
-                      key={option.value}
-                      onClick={() => updateUsageFilter(option.value)}
-                      role="menuitemradio"
-                      type="button"
-                    >
-                      <span>{option.label}</span>
-                      <span
-                        aria-hidden="true"
-                        className="asset-library-usage-filter-check-slot"
-                      >
-                        {usageFilter === option.value ? (
-                          <Check size={17} />
-                        ) : null}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
+                  <Filter aria-hidden="true" size={18} />
+                  {usageFilter !== 'all' ? (
+                    <span aria-hidden="true" className="asset-library-usage-filter-active-dot" />
+                  ) : null}
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content
+                    aria-label="按用途筛选"
+                    className="workbench-menu asset-library-usage-filter-menu"
+                    data-testid="asset-library-usage-filter-menu"
+                    align="end"
+                    sideOffset={6}
+                    collisionPadding={12}
+                    loop
+                    ref={usageFilterMenuRef}
+                    onOpenAutoFocus={(event) => {
+                      const selected = usageFilterMenuRef.current?.querySelector<HTMLElement>('[data-state="checked"]');
+                      if (!selected) return;
+                      event.preventDefault();
+                      selected.focus({ preventScroll: true });
+                    }}
+                  >
+                    <Menu.RadioGroup value={usageFilter}>
+                      {[
+                        { value: 'all' as const, label: '全部' },
+                        ...IMAGE_ASSET_USAGE_OPTIONS.map((option) =>
+                          option.value === 'character'
+                            ? { ...option, label: '人物' }
+                            : option,
+                        ),
+                      ].map((option) => (
+                        <Menu.RadioItem
+                          className="asset-library-usage-filter-option"
+                          data-usage-filter-value={option.value}
+                          key={option.value}
+                          value={option.value}
+                          onSelect={(event) => {
+                            if (!updateUsageFilter(option.value)) event.preventDefault();
+                          }}
+                        >
+                          <span>{option.label}</span>
+                          <span
+                            aria-hidden="true"
+                            className="asset-library-usage-filter-check-slot"
+                          >
+                            <Menu.ItemIndicator>
+                              <Check size={17} />
+                            </Menu.ItemIndicator>
+                          </span>
+                        </Menu.RadioItem>
+                      ))}
+                    </Menu.RadioGroup>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
             </div>
           </div>
           <div

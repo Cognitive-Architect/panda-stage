@@ -87,7 +87,6 @@
 }
 
 .asset-library-usage-filter {
-  position: relative;
   flex: 0 0 auto;
 }
 
@@ -128,13 +127,11 @@
   background: var(--ui-color-action-primary);
 }
 
-.asset-library-usage-filter-menu {
-  position: absolute;
-  z-index: 30;
-  top: calc(100% + 6px);
-  right: 0;
-  display: grid;
+.workbench-menu.asset-library-usage-filter-menu {
   width: min(188px, calc(100vw - 24px));
+  min-width: 0;
+  max-height: var(--radix-dropdown-menu-content-available-height);
+  overflow: auto;
   padding: 6px;
   border: 1px solid var(--ui-color-border);
   border-radius: var(--ui-radius-medium);

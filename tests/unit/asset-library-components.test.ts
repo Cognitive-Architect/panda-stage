@@ -310,12 +310,7 @@ describe('asset library components', () => {
       expect(markup).toContain('aria-label="搜索素材"');
       expect(markup).toContain('data-testid="asset-library-usage-filter"');
       expect(markup).toContain('aria-haspopup="menu"');
-      expect(assetLibrarySource).toContain('role="menu"');
-      expect(assetLibrarySource).toContain('role="menuitemradio"');
-      expect(assetLibrarySource).toContain(
-        'data-usage-filter-value={option.value}',
-      );
-      expect(assetLibrarySource).toContain('...IMAGE_ASSET_USAGE_OPTIONS');
+      expect(markup).toContain('aria-expanded="false"');
       expect(IMAGE_ASSET_USAGE_OPTIONS.map(({ value }) => value)).toEqual([
         'uncategorized',
         'background',
