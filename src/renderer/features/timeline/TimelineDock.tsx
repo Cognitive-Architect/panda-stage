@@ -97,6 +97,7 @@ import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { StandaloneAudioLane } from './StandaloneAudioLane';
 import { StandaloneAudioControls } from './StandaloneAudioControls';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
+import { FlaGraphicInternalTimelineWorkspace } from './FlaGraphicInternalTimelineWorkspace';
 import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
@@ -1439,16 +1440,20 @@ export function TimelineDock({
                     }}
                   />
                 ) : null}
+                {desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
+                  <FlaGraphicInternalTimelineWorkspace
+                    context={ui.flaGraphicInternalContext}
+                    project={snapshot.project}
+                    layerName={
+                      shot?.layers.find((candidate) => candidate.id === ui.flaGraphicInternalContext?.layerId)?.name ??
+                      'Graphic'
+                    }
+                  />
+                ) : (
                 <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
                   {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
-                  ) : null}
-                  {desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
-                    <FlaGraphicInternalTimelineBar
-                      context={ui.flaGraphicInternalContext}
-                      project={snapshot.project}
-                    />
                   ) : null}
                   {desktop && ui.viewMode === 'graph' && shot && snapshot ? (
                     <TimelineGraphEditor
@@ -1672,6 +1677,7 @@ export function TimelineDock({
                   )) : null}
                   </div>
                 </div>
+                )}
               </div>
               {ui.snapGuideTimeMs !== null ? (
                 <div
@@ -1684,16 +1690,18 @@ export function TimelineDock({
                   }}
                 />
               ) : null}
-              <div
-                className="timeline-playhead"
-                data-testid="timeline-playhead"
-                style={{
-                  left: `${laneLabelWidth + playheadPx}px`,
-                }}
-                data-current-time={ui.currentTimeMs}
-              >
-                {!desktop && <span className="timeline-playhead-handle" />}
-              </div>
+              {!(desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project) ? (
+                <div
+                  className="timeline-playhead"
+                  data-testid="timeline-playhead"
+                  style={{
+                    left: `${laneLabelWidth + playheadPx}px`,
+                  }}
+                  data-current-time={ui.currentTimeMs}
+                >
+                  {!desktop && <span className="timeline-playhead-handle" />}
+                </div>
+              ) : null}
             </div>
           </div>
         ) : (

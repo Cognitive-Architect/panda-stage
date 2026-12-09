@@ -2427,6 +2427,579 @@ export function shortenNativeGraphicExposure(
   return { project: nextProject, removedFrames };
 }
 
+function remapAliasContainersByOrdinal(
+  structure: FlaGraphicStructure,
+  oldToNewOrdinal: ReadonlyMap<number, number | null>,
+): FlaGraphicStructure {
+  const aliases = structure.nodeIdentityAliases;
+  if (!aliases) return structure;
+  const nextAliases: Record<string, Record<string, string>> = {};
+  for (const [containerKey, value] of Object.entries(aliases)) {
+    const match = /^frame:(\d+)$/.exec(containerKey);
+    if (!match) {
+      nextAliases[containerKey] = value;
+      continue;
+    }
+    const oldOrdinal = Number(match[1]);
+    const mapped = oldToNewOrdinal.has(oldOrdinal)
+      ? oldToNewOrdinal.get(oldOrdinal)!
+      : oldOrdinal;
+    if (mapped !== null) {
+      nextAliases[`frame:${mapped}`] = value;
+    }
+  }
+  const nextStructure = { ...structure };
+  if (Object.keys(nextAliases).length === 0) delete nextStructure.nodeIdentityAliases;
+  else nextStructure.nodeIdentityAliases = nextAliases;
+  return nextStructure;
+}
+
+function remapShapeOverrideFramesByOrdinal(
+  definition: FlaGraphicDefinition,
+  oldToNewOrdinal: ReadonlyMap<number, number | null>,
+): Record<string, Record<string, FlaGraphicShapeNodeOverride>> | undefined {
+  const overrides = definition.flaGraphicSharedShapeOverrides;
+  if (!overrides) return undefined;
+  const next: Record<string, Record<string, FlaGraphicShapeNodeOverride>> = {};
+  for (const [frameKey, value] of Object.entries(overrides)) {
+    const oldOrdinal = Number(frameKey);
+    if (!Number.isSafeInteger(oldOrdinal)) {
+      next[frameKey] = value;
+      continue;
+    }
+    const mapped = oldToNewOrdinal.has(oldOrdinal)
+      ? oldToNewOrdinal.get(oldOrdinal)!
+      : oldOrdinal;
+    if (mapped !== null) {
+      next[String(mapped)] = value;
+    }
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function remapFrameOrdinalOverridesFromLayers(
+  project: Project,
+  animationId: string,
+  oldToNewOrdinal: ReadonlyMap<number, number | null>,
+): Project {
+  const remapMap = <T>(map: Record<string, T> | undefined): Record<string, T> | undefined => {
+    if (!map) return map;
+    let changed = false;
+    const next: Record<string, T> = {};
+    for (const [frameKey, value] of Object.entries(map)) {
+      const oldOrdinal = Number(frameKey);
+      if (!Number.isSafeInteger(oldOrdinal)) {
+        next[frameKey] = value;
+        continue;
+      }
+      const mapped = oldToNewOrdinal.has(oldOrdinal)
+        ? oldToNewOrdinal.get(oldOrdinal)!
+        : oldOrdinal;
+      if (mapped === null) {
+        changed = true;
+        continue;
+      }
+      if (mapped !== oldOrdinal) changed = true;
+      next[String(mapped)] = value;
+    }
+    if (!changed) return map;
+    return Object.keys(next).length > 0 ? next : undefined;
+  };
+  return mapProjectShotLayers(project, (layer) => {
+    if (layer.source.kind !== 'animation' || layer.source.animationId !== animationId) {
+      return layer;
+    }
+    const nextLayer = { ...layer };
+    let layerChanged = false;
+    const transform = remapMap(layer.flaGraphicInstanceTransformOverrides);
+    if (transform !== layer.flaGraphicInstanceTransformOverrides) {
+      layerChanged = true;
+      if (transform) nextLayer.flaGraphicInstanceTransformOverrides = transform;
+      else delete nextLayer.flaGraphicInstanceTransformOverrides;
+    }
+    const shape = remapMap(layer.flaGraphicInstanceShapeOverrides);
+    if (shape !== layer.flaGraphicInstanceShapeOverrides) {
+      layerChanged = true;
+      if (shape) nextLayer.flaGraphicInstanceShapeOverrides = shape;
+      else delete nextLayer.flaGraphicInstanceShapeOverrides;
+    }
+    const text = remapMap(layer.flaGraphicInstanceTextOverrides);
+    if (text !== layer.flaGraphicInstanceTextOverrides) {
+      layerChanged = true;
+      if (text) nextLayer.flaGraphicInstanceTextOverrides = text;
+      else delete nextLayer.flaGraphicInstanceTextOverrides;
+    }
+    return layerChanged ? nextLayer : layer;
+  });
+}
+
+export interface InsertNativeGraphicExposureFramesInput {
+  readonly animationId: string;
+  /** Exposure ordinal whose displayed content is held by the newly inserted frames. */
+  readonly atOrdinal: number;
+  readonly count: number;
+}
+
+export interface InsertNativeGraphicExposureFramesResult {
+  readonly project: Project;
+  readonly addedFrames: number;
+  readonly authoredOrdinal: number;
+  readonly insertedAtOrdinal: number;
+}
+
+/**
+ * Inserts `count` held exposure frames immediately after `atOrdinal` in ANY
+ * span (non-tail or tail) of a native Graphic definition. Subsequent authored
+ * keyframes, hold references, geometries, aliases, and per-instance overrides
+ * shift cleanly by `+count` without duplicating authored node content.
+ */
+export function insertNativeGraphicExposureFrames(
+  project: Project,
+  input: InsertNativeGraphicExposureFramesInput,
+): InsertNativeGraphicExposureFramesResult {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const count = input.count;
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_EXPOSURE_COUNT_INVALID',
+      '插入曝光的帧数必须为正整数。',
+    );
+  }
+  const structure = definition.structure!;
+  const frameCount = structure.frames.length;
+  if (
+    !Number.isSafeInteger(input.atOrdinal) ||
+    input.atOrdinal < 0 ||
+    input.atOrdinal >= frameCount
+  ) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_FRAME_ORDINAL_INVALID',
+      '目标帧超出原生元件范围，无法插入曝光帧。',
+    );
+  }
+  if (frameCount + count > FLA_GRAPHIC_MAX_FRAMES) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_FRAME_LIMIT',
+      `原生元件最多支持 ${FLA_GRAPHIC_MAX_FRAMES} 帧，无法插入曝光帧。`,
+    );
+  }
+  const { authoredOrdinal } = requireNativeAuthoredFrame(definition, input.atOrdinal);
+  const oldToNew = new Map<number, number | null>();
+  for (let i = 0; i < frameCount; i += 1) {
+    oldToNew.set(i, i <= input.atOrdinal ? i : i + count);
+  }
+  const nextFrames: FlaGraphicStructureFrame[] = [];
+  const sourceGeometries = frameGeometries(definition);
+  const nextGeometries: ReturnType<typeof frameGeometries> = [];
+  for (let i = 0; i < frameCount; i += 1) {
+    const existing = structure.frames[i]!;
+    if (i <= input.atOrdinal) {
+      nextFrames.push({ ...existing, ordinal: i });
+      nextGeometries.push({ ...sourceGeometries[i]! });
+      if (i === input.atOrdinal) {
+        for (let k = 1; k <= count; k += 1) {
+          nextFrames.push({
+            ordinal: i + k,
+            layers: [],
+            holdFromOrdinal: authoredOrdinal,
+          });
+          nextGeometries.push({ ...sourceGeometries[i]! });
+        }
+      }
+    } else {
+      const remappedHold =
+        existing.holdFromOrdinal !== undefined
+          ? existing.holdFromOrdinal > input.atOrdinal
+            ? existing.holdFromOrdinal + count
+            : existing.holdFromOrdinal
+          : undefined;
+      const shifted: FlaGraphicStructureFrame = {
+        ...existing,
+        ordinal: i + count,
+      };
+      if (remappedHold !== undefined) {
+        shifted.holdFromOrdinal = remappedHold;
+      } else {
+        delete shifted.holdFromOrdinal;
+      }
+      nextFrames.push(shifted);
+      nextGeometries.push({ ...sourceGeometries[i]! });
+    }
+  }
+  const remappedProject = remapFrameOrdinalOverridesFromLayers(project, definition.id, oldToNew);
+  const nextStructure = remapAliasContainersByOrdinal(
+    { ...structure, frames: nextFrames },
+    oldToNew,
+  );
+  const nextOverrides = remapShapeOverrideFramesByOrdinal(definition, oldToNew);
+  const nextProject = commitNativeDefinition(remappedProject, definition.id, (current) => {
+    const nextDefinition = {
+      ...withNativeFrameGeometries(current, nextGeometries),
+      structure: nextStructure,
+    };
+    if (nextOverrides) nextDefinition.flaGraphicSharedShapeOverrides = nextOverrides;
+    else delete nextDefinition.flaGraphicSharedShapeOverrides;
+    return nextDefinition;
+  });
+  return {
+    project: nextProject,
+    addedFrames: count,
+    authoredOrdinal,
+    insertedAtOrdinal: input.atOrdinal + 1,
+  };
+}
+
+export interface RemoveNativeGraphicExposureFramesInput {
+  readonly animationId: string;
+  readonly startOrdinal: number;
+  readonly count: number;
+  /**
+   * When false (default), refuses if the removal range contains an authored
+   * keyframe so authored content is never silently deleted.
+   */
+  readonly allowDeleteAuthoredKeyframes?: boolean;
+}
+
+export interface RemoveNativeGraphicExposureFramesResult {
+  readonly project: Project;
+  readonly removedFrames: number;
+}
+
+/**
+ * Removes `count` exposure frames starting at `startOrdinal` in ANY span
+ * (non-tail or tail) of a native Graphic definition, keeping at least 1 frame.
+ * Subsequent ordinals, hold references, aliases, and overrides shift cleanly.
+ */
+export function removeNativeGraphicExposureFrames(
+  project: Project,
+  input: RemoveNativeGraphicExposureFramesInput,
+): RemoveNativeGraphicExposureFramesResult {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const count = input.count;
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_EXPOSURE_COUNT_INVALID',
+      '删除曝光的帧数必须为正整数。',
+    );
+  }
+  const structure = definition.structure!;
+  const frameCount = structure.frames.length;
+  if (
+    !Number.isSafeInteger(input.startOrdinal) ||
+    input.startOrdinal < 0 ||
+    input.startOrdinal >= frameCount
+  ) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_FRAME_ORDINAL_INVALID',
+      '目标帧超出原生元件范围，无法删除曝光帧。',
+    );
+  }
+  const endExclusive = Math.min(frameCount, input.startOrdinal + count);
+  const actualCount = endExclusive - input.startOrdinal;
+  if (frameCount - actualCount < 1) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_EXPOSURE_NOT_HELD',
+      '原生元件至少需要保留 1 帧，无法删除全部帧。',
+    );
+  }
+  const allowAuthored = input.allowDeleteAuthoredKeyframes === true;
+  if (!allowAuthored) {
+    for (let i = input.startOrdinal; i < endExclusive; i += 1) {
+      if (structure.frames[i]!.holdFromOrdinal === undefined) {
+        throw new LayerServiceError(
+          'NATIVE_GRAPHIC_EXPOSURE_NOT_HELD',
+          '所选范围包含作者关键帧，不能直接缩短曝光；请选择延长曝光帧，或改为空白关键帧。',
+        );
+      }
+    }
+  }
+  // Track promoted authored frames if an authored keyframe is deleted while later cells still held from it.
+  const promotedSourceByOldOrdinal = new Map<number, number>();
+  if (allowAuthored) {
+    for (let i = input.startOrdinal; i < endExclusive; i += 1) {
+      const removedFrame = structure.frames[i]!;
+      if (removedFrame.holdFromOrdinal !== undefined) continue;
+      // Find first surviving frame after endExclusive that held from `i`.
+      for (let j = endExclusive; j < frameCount; j += 1) {
+        if (structure.frames[j]!.holdFromOrdinal === i) {
+          promotedSourceByOldOrdinal.set(j, i);
+          break;
+        }
+      }
+    }
+  }
+  const oldToNew = new Map<number, number | null>();
+  let nextIdx = 0;
+  for (let i = 0; i < frameCount; i += 1) {
+    if (i >= input.startOrdinal && i < endExclusive) {
+      oldToNew.set(i, null);
+    } else {
+      oldToNew.set(i, nextIdx);
+      nextIdx += 1;
+    }
+  }
+  // Map deleted authored ordinal -> promoted surviving new ordinal (if any)
+  const deletedAuthoredToNewPromoted = new Map<number, number>();
+  for (const [survivingOld, deletedAuthoredOld] of promotedSourceByOldOrdinal.entries()) {
+    const newOrdinal = oldToNew.get(survivingOld);
+    if (typeof newOrdinal === 'number') {
+      deletedAuthoredToNewPromoted.set(deletedAuthoredOld, newOrdinal);
+    }
+  }
+  const sourceGeometries = frameGeometries(definition);
+  const nextFrames: FlaGraphicStructureFrame[] = [];
+  const nextGeometries: ReturnType<typeof frameGeometries> = [];
+  for (let i = 0; i < frameCount; i += 1) {
+    const newOrdinal = oldToNew.get(i);
+    if (newOrdinal === null || newOrdinal === undefined) continue;
+    const existing = structure.frames[i]!;
+    const promotedFrom = promotedSourceByOldOrdinal.get(i);
+    if (promotedFrom !== undefined) {
+      const originalAuthored = structure.frames[promotedFrom]!;
+      nextFrames.push({
+        ordinal: newOrdinal,
+        layers: originalAuthored.layers,
+      });
+    } else if (existing.holdFromOrdinal !== undefined) {
+      const mappedHold =
+        oldToNew.get(existing.holdFromOrdinal) ??
+        deletedAuthoredToNewPromoted.get(existing.holdFromOrdinal) ??
+        null;
+      nextFrames.push(
+        mappedHold !== null
+          ? { ordinal: newOrdinal, layers: [], holdFromOrdinal: mappedHold }
+          : { ordinal: newOrdinal, layers: existing.layers },
+      );
+    } else {
+      nextFrames.push({ ...existing, ordinal: newOrdinal });
+    }
+    nextGeometries.push({ ...sourceGeometries[i]! });
+  }
+  const remappedProject = remapFrameOrdinalOverridesFromLayers(project, definition.id, oldToNew);
+  const nextStructure = remapAliasContainersByOrdinal(
+    { ...structure, frames: nextFrames },
+    oldToNew,
+  );
+  const nextOverrides = remapShapeOverrideFramesByOrdinal(definition, oldToNew);
+  const nextProject = commitNativeDefinition(remappedProject, definition.id, (current) => {
+    const nextDefinition = {
+      ...withNativeFrameGeometries(current, nextGeometries),
+      structure: nextStructure,
+    };
+    if (nextOverrides) nextDefinition.flaGraphicSharedShapeOverrides = nextOverrides;
+    else delete nextDefinition.flaGraphicSharedShapeOverrides;
+    return nextDefinition;
+  });
+  return { project: nextProject, removedFrames: actualCount };
+}
+
+export interface InsertNativeGraphicKeyframeAtInput {
+  readonly animationId: string;
+  readonly atOrdinal: number;
+  readonly mode: 'copy' | 'blank';
+  readonly createId?: () => string;
+}
+
+export interface InsertNativeGraphicKeyframeAtResult {
+  readonly project: Project;
+  readonly frameOrdinal: number;
+}
+
+/**
+ * Inserts or converts a keyframe at `atOrdinal`:
+ * - If `atOrdinal` is a held exposure cell: converts it in place into an
+ *   independent authored keyframe (either deep-cloned copy with fresh node IDs
+ *   or blank), and re-points subsequent held cells in the same span to it.
+ * - If `atOrdinal` is already an authored keyframe: inserts a new authored
+ *   keyframe immediately after `atOrdinal` (at `atOrdinal + 1`), shifting
+ *   subsequent frames by `+1`.
+ */
+export function insertNativeGraphicKeyframeAt(
+  project: Project,
+  input: InsertNativeGraphicKeyframeAtInput,
+): InsertNativeGraphicKeyframeAtResult {
+  const { definition } = resolveNativeEditableDefinition(project, input.animationId);
+  const structure = definition.structure!;
+  const frameCount = structure.frames.length;
+  if (
+    !Number.isSafeInteger(input.atOrdinal) ||
+    input.atOrdinal < 0 ||
+    input.atOrdinal > frameCount
+  ) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_FRAME_ORDINAL_INVALID',
+      '目标帧超出原生元件范围，无法插入关键帧。',
+    );
+  }
+  if (input.atOrdinal === frameCount) {
+    if (input.mode === 'blank') {
+      return addNativeGraphicBlankKeyframe(project, {
+        animationId: input.animationId,
+        frameOrdinal: frameCount,
+      });
+    }
+    return copyNativeGraphicFrame(project, {
+      animationId: input.animationId,
+      sourceFrameOrdinal: Math.max(0, frameCount - 1),
+      createId: input.createId,
+    });
+  }
+  const targetFrame = structure.frames[input.atOrdinal]!;
+  const createId = input.createId ?? (() => crypto.randomUUID());
+
+  const buildAuthoredLayers = (
+    sourceOrdinal: number,
+  ): {
+    layers: FlaGraphicStructureFrame['layers'];
+    copiedOverrides: Record<string, FlaGraphicShapeNodeOverride>;
+  } => {
+    if (input.mode === 'blank') {
+      return { layers: [{ name: '图层 1', nodes: [] }], copiedOverrides: {} };
+    }
+    const source = requireNativeAuthoredFrame(definition, sourceOrdinal);
+    const moves: NativeNodeCopyMove[] = [];
+    const layers = source.frame.layers.map((layer) => ({
+      name: layer.name,
+      nodes: layer.nodes.map((node) => {
+        const nodeId = newNativeNodeId(createId);
+        return cloneNativeNodeForCopy(
+          node,
+          nodeId,
+          [node.id],
+          [nodeId],
+          createId,
+          moves,
+        );
+      }),
+    }));
+    const sourceOverrides =
+      definition.flaGraphicSharedShapeOverrides?.[String(source.authoredOrdinal)] ?? {};
+    const copiedOverrides: Record<string, FlaGraphicShapeNodeOverride> = {};
+    for (const move of moves) {
+      const override = sourceOverrides[move.fromPathKey];
+      if (override) {
+        copiedOverrides[move.toPathKey] = JSON.parse(
+          JSON.stringify(override),
+        ) as FlaGraphicShapeNodeOverride;
+      }
+    }
+    return { layers, copiedOverrides };
+  };
+
+  // Case 1: Held cell -> convert in place into an independent authored keyframe.
+  if (targetFrame.holdFromOrdinal !== undefined) {
+    const oldHoldSource = targetFrame.holdFromOrdinal;
+    const { layers, copiedOverrides } = buildAuthoredLayers(input.atOrdinal);
+    const nextFrames = structure.frames.map((frame, index) => {
+      if (index === input.atOrdinal) {
+        return { ordinal: index, layers };
+      }
+      if (index > input.atOrdinal && frame.holdFromOrdinal === oldHoldSource) {
+        return { ...frame, holdFromOrdinal: input.atOrdinal };
+      }
+      return frame;
+    });
+    const prunedProject = pruneFrameOrdinalOverridesFromLayers(project, definition.id, [
+      input.atOrdinal,
+    ]);
+    const nextStructure = removeAliasContainers(
+      { ...structure, frames: nextFrames },
+      [`frame:${input.atOrdinal}`],
+    );
+    const nextProject = commitNativeDefinition(prunedProject, definition.id, (current) => {
+      const nextOverrides: Record<string, Record<string, FlaGraphicShapeNodeOverride>> = {
+        ...(current.flaGraphicSharedShapeOverrides ?? {}),
+      };
+      if (Object.keys(copiedOverrides).length > 0) {
+        nextOverrides[String(input.atOrdinal)] = copiedOverrides;
+      } else {
+        delete nextOverrides[String(input.atOrdinal)];
+      }
+      const nextDefinition = {
+        ...current,
+        structure: nextStructure,
+      };
+      if (Object.keys(nextOverrides).length > 0) {
+        nextDefinition.flaGraphicSharedShapeOverrides = nextOverrides;
+      } else {
+        delete nextDefinition.flaGraphicSharedShapeOverrides;
+      }
+      return nextDefinition;
+    });
+    return { project: nextProject, frameOrdinal: input.atOrdinal };
+  }
+
+  // Case 2: Already an authored keyframe -> insert new authored keyframe right after it.
+  if (frameCount >= FLA_GRAPHIC_MAX_FRAMES) {
+    throw new LayerServiceError(
+      'NATIVE_GRAPHIC_FRAME_LIMIT',
+      `原生元件最多支持 ${FLA_GRAPHIC_MAX_FRAMES} 帧，无法继续插入关键帧。`,
+    );
+  }
+  const insertAt = input.atOrdinal + 1;
+  const { layers, copiedOverrides } = buildAuthoredLayers(input.atOrdinal);
+  const oldToNew = new Map<number, number | null>();
+  for (let i = 0; i < frameCount; i += 1) {
+    oldToNew.set(i, i < insertAt ? i : i + 1);
+  }
+  const sourceGeometries = frameGeometries(definition);
+  const nextFrames: FlaGraphicStructureFrame[] = [];
+  const nextGeometries: ReturnType<typeof frameGeometries> = [];
+  for (let i = 0; i < frameCount; i += 1) {
+    const existing = structure.frames[i]!;
+    if (i < insertAt) {
+      nextFrames.push({ ...existing, ordinal: i });
+      nextGeometries.push({ ...sourceGeometries[i]! });
+      if (i === input.atOrdinal) {
+        nextFrames.push({ ordinal: insertAt, layers });
+        nextGeometries.push({ ...sourceGeometries[i]! });
+      }
+    } else {
+      const remappedHold =
+        existing.holdFromOrdinal !== undefined
+          ? existing.holdFromOrdinal === input.atOrdinal
+            ? insertAt
+            : existing.holdFromOrdinal >= insertAt
+              ? existing.holdFromOrdinal + 1
+              : existing.holdFromOrdinal
+          : undefined;
+      const shifted: FlaGraphicStructureFrame = {
+        ...existing,
+        ordinal: i + 1,
+      };
+      if (remappedHold !== undefined) {
+        shifted.holdFromOrdinal = remappedHold;
+      } else {
+        delete shifted.holdFromOrdinal;
+      }
+      nextFrames.push(shifted);
+      nextGeometries.push({ ...sourceGeometries[i]! });
+    }
+  }
+  const remappedProject = remapFrameOrdinalOverridesFromLayers(project, definition.id, oldToNew);
+  const nextStructure = remapAliasContainersByOrdinal(
+    { ...structure, frames: nextFrames },
+    oldToNew,
+  );
+  const baseOverrides = remapShapeOverrideFramesByOrdinal(definition, oldToNew) ?? {};
+  if (Object.keys(copiedOverrides).length > 0) {
+    baseOverrides[String(insertAt)] = copiedOverrides;
+  }
+  const nextProject = commitNativeDefinition(remappedProject, definition.id, (current) => {
+    const nextDefinition = {
+      ...withNativeFrameGeometries(current, nextGeometries),
+      structure: nextStructure,
+    };
+    if (Object.keys(baseOverrides).length > 0) {
+      nextDefinition.flaGraphicSharedShapeOverrides = baseOverrides;
+    } else {
+      delete nextDefinition.flaGraphicSharedShapeOverrides;
+    }
+    return nextDefinition;
+  });
+  return { project: nextProject, frameOrdinal: insertAt };
+}
+
 export interface NativeGraphicLayerTarget {
   readonly animationId: string;
   readonly frameOrdinal: number;

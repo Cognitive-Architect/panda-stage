@@ -11,8 +11,11 @@ import {
   duplicateNativeGraphicDefinitionForInstance,
   extendNativeGraphicExposure,
   groupNativeGraphicNodes,
+  insertNativeGraphicExposureFrames,
+  insertNativeGraphicKeyframeAt,
   moveNativeGraphicLayer,
   moveNativeGraphicNode,
+  removeNativeGraphicExposureFrames,
   removeNativeGraphicLayer,
   removeNativeGraphicNode,
   replaceNativeGraphicNode,
@@ -402,6 +405,49 @@ export class LayerStore {
       const result = shortenNativeGraphicExposure(project, { animationId, count });
       return { project: result.project, value: result.removedFrames };
     }, '缩短曝光');
+  }
+
+  /** Inserts held native exposure cells after any ordinal (non-tail or tail); one History entry. */
+  insertNativeGraphicExposureFrames(animationId: string, atOrdinal: number, count = 1): number {
+    return this.editProjectWithResult((project) => {
+      const result = insertNativeGraphicExposureFrames(project, { animationId, atOrdinal, count });
+      return { project: result.project, value: result.addedFrames };
+    }, '插入曝光帧');
+  }
+
+  /** Removes native exposure cells at any ordinal (non-tail or tail); one History entry. */
+  removeNativeGraphicExposureFrames(
+    animationId: string,
+    startOrdinal: number,
+    count = 1,
+    allowDeleteAuthoredKeyframes = false,
+  ): number {
+    return this.editProjectWithResult((project) => {
+      const result = removeNativeGraphicExposureFrames(project, {
+        animationId,
+        startOrdinal,
+        count,
+        allowDeleteAuthoredKeyframes,
+      });
+      return { project: result.project, value: result.removedFrames };
+    }, '删除曝光帧');
+  }
+
+  /** Inserts or converts a copy/blank authored keyframe at `atOrdinal`; one History entry. */
+  insertNativeGraphicKeyframeAt(
+    animationId: string,
+    atOrdinal: number,
+    mode: 'copy' | 'blank' = 'copy',
+  ): number {
+    return this.editProjectWithResult((project) => {
+      const result = insertNativeGraphicKeyframeAt(project, {
+        animationId,
+        atOrdinal,
+        mode,
+        createId: () => crypto.randomUUID(),
+      });
+      return { project: result.project, value: result.frameOrdinal };
+    }, mode === 'copy' ? '插入复制关键帧' : '插入空白关键帧');
   }
 
   addNativeGraphicLayer(animationId: string, frameOrdinal: number, name?: string): Project {
