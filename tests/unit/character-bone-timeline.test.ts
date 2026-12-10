@@ -8,6 +8,7 @@ import {
   characterBoneCompositeKeyEasing,
   characterBoneCompositeKeyTimes,
   characterBonePoseValues,
+  evaluateShotAtTime,
   type CharacterBone,
   type Project,
 } from '../../src/domain';
@@ -248,6 +249,49 @@ describe('Character Motion Lane — character-bone track (#1490)', () => {
     } finally {
       clientWidthSpy.mockRestore();
       await act(async () => root.unmount());
+    }
+  });
+
+  it('copies and pastes a relative Bone key without double-clamping the instance base', async () => {
+    const fixture = boneTimelineFixture({ withBoneKeys: false });
+    const layer = fixture.project.shots[0]!.layers.find(item => item.id === fixture.layerId)!;
+    if (layer.source.kind !== 'character') throw new Error('Expected a Character Layer');
+    const base = withBones(fixture.project, layer.source.characterId,
+      [rootBone(), { ...childBone(), minDeg: -45, maxDeg: 45 }]);
+    const editor = new CharacterBoneService();
+    const address = { shotId: IDS.shot, layerId: fixture.layerId, boneId: BONE_CHILD, timeMs: 500 };
+    const field = 'transform.rotationDeg';
+    fixture.project = editor.applyBonePose(editor.applyBonePose(base, { ...address, autoKey: false }, {
+      [field]: 30,
+    }), address, { [field]: -60 });
+    openFixture(fixture);
+    selectionStore.selectBone(BONE_CHILD);
+    const host = document.body.appendChild(document.createElement('div'));
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(createElement(EditorBoneTimelineHarness)));
+      await act(async () => boneKey(host, BONE_CHILD, 500).click());
+      const copy = host.querySelector<HTMLButtonElement>('[data-testid="character-motion-copy-pose"]')!;
+      expect(copy.disabled).toBe(false);
+      await act(async () => copy.click());
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      await act(async () => timelineUiStore.seek(1000, fixture.durationMs));
+      const paste = host.querySelector<HTMLButtonElement>('[data-testid="character-motion-paste-pose"]')!;
+      expect(paste.disabled).toBe(false);
+      await act(async () => paste.click());
+      const project = editorProjectStore.getSnapshot()!.project;
+      expect(characterBonePoseValues(project, { ...address, timeMs: 1000 })[field]).toBe(-60);
+      const effective = (timeMs: number) => evaluateShotAtTime(project.shots[0]!, timeMs, project)
+        .layers.find(item => item.id === fixture.layerId)?.characterBonePose?.find(pose => pose.boneId === BONE_CHILD)?.values.rotationDeg;
+      expect([effective(500), effective(1000)]).toEqual([-30, -30]);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+      expect(project.characters).toEqual(fixture.project.characters);
+      expect(project.shots[0]!.layers.find(item => item.id === fixture.layerId)?.characterBoneBasePose?.[BONE_CHILD]?.rotationDeg).toBe(30);
+      await act(async () => editorProjectStore.undo());
+      expect(editorProjectStore.getSnapshot()!.project).toEqual(fixture.project);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
     }
   });
 

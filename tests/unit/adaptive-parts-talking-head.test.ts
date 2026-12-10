@@ -3,6 +3,7 @@ import { act, createElement, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CharacterBoneService,
   CharacterMotionService,
   CharacterService,
   LayerMotionService,
@@ -40,6 +41,7 @@ import { characterAssemblySessionStore } from '../../src/renderer/stores/charact
 import { characterStore } from '../../src/renderer/stores/characterStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
+import { withBones } from '../helpers/boneTreeFixtures';
 import { faceSource, graphicFaceProject } from '../helpers/graphicFaceProject';
 import { IDS } from './domain/testProject';
 
@@ -418,6 +420,21 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     expect(capturedCharacter.mode === 'adaptive-parts' && capturedCharacter.bodyPoses?.at(-1)?.parts.map(({ partId }) => partId))
       .toEqual([PART_BODY]);
     expect(() => saveCharacterBodyPose(skewed, captureAddress, 'Skewed head only', [PART_HEAD])).toThrow('改选一帧');
+    const boneId = 'd4000000-0000-4000-8000-000000000016';
+    const withRoot = withBones(skewed, setup.characterId, [
+      { id: boneId, parentBoneId: null, restLocal: { x: 100, y: 100, rotationDeg: 0 } },
+    ]);
+    const withBonePose = new CharacterBoneService().applyBonePose(withRoot, {
+      ...captureAddress, boneId, autoKey: false,
+    }, { 'transform.rotationDeg': 25 });
+    const mixedCapture = saveCharacterBodyPose(withBonePose, { ...captureAddress, boneIds: [boneId] },
+      'Skewed head and a valid bone', [PART_HEAD]);
+    const mixedCharacter = mixedCapture.characters.find(({ id }) => id === setup.characterId);
+    expect(mixedCharacter?.mode === 'adaptive-parts' && mixedCharacter.bodyPoses?.at(-1)).toMatchObject({
+      parts: [], bones: [{ boneId, pose: { rotationDeg: 25 } }],
+    });
+    expect(mixedCapture.shots).toEqual(withBonePose.shots);
+
   });
 
   it('maps a layered action between two characters with an adjusted pivot and a missing part', () => {

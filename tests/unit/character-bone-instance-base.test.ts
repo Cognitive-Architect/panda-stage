@@ -99,6 +99,33 @@ describe('#1642 instance Bone base pose', () => {
     expect(layerOf(reset, rig.layerId).shotMotion).toEqual(layerOf(mixed, rig.layerId).shotMotion);
   });
 
+  it('clamps pasted relative keys against the receiving instance without changing either base', () => {
+    const rig = instanceFixture();
+    const from = { shotId: rig.shotId, layerId: rig.layerId, boneId: CHILD, timeMs: 500 };
+    const to = { ...from, layerId: rig.layerB };
+    const property = 'transform.rotationDeg';
+    const baseA = bones.applyBonePose(rig.project, { ...from, autoKey: false }, { [property]: 30 });
+    const original = bones.applyBonePose(baseA, from, { [property]: -60 });
+    const pose = characterBonePoseValues(original, from);
+    const baseB = bones.applyBonePose(original, { ...to, autoKey: false }, { [property]: -30 });
+    const pasted = bones.pasteBonePose(baseB, { ...to, targetTimeMs: 1000, pose });
+    expect(characterBonePoseValues(pasted, { ...to, timeMs: 1000 })[property]).toBe(-15);
+    const effective = evaluated(pasted, rig.layerB, 1000).characterBonePose?.find(bone => bone.boneId === CHILD)?.values;
+    expect(effective?.rotationDeg).toBe(-45);
+    expect(layerOf(pasted, rig.layerId)).toEqual(layerOf(baseB, rig.layerId));
+    expect(layerOf(pasted, rig.layerB).characterBoneBasePose).toEqual(layerOf(baseB, rig.layerB).characterBoneBasePose);
+    expect(pasted.characters).toEqual(baseB.characters);
+
+    const zero = bones.pasteBonePose(original, { ...to, targetTimeMs: 1000, pose });
+    expect(characterBonePoseValues(zero, { ...to, timeMs: 1000 })[property]).toBe(-45);
+    expect(layerOf(zero, rig.layerB).characterBoneBasePose).toBeUndefined();
+    const precise = 0.123456789;
+    const exact = bones.pasteBonePose(original, { ...from, targetTimeMs: 1000, pose: { ...pose, [property]: precise } });
+    expect(characterBonePoseValues(exact, { ...from, timeMs: 1000 })[property]).toBe(precise);
+    expect(bones.applyBonePose(exact, { ...from, timeMs: 1000 }, { [property]: precise })).toBe(exact);
+
+  });
+
   it('reuses formal end-effector solving from the composed base, without writes to keys for a static gesture', () => {
     const rig = buildLegPairFixture();
     const { pelvis, leftFoot, leftThigh } = LEG_PAIR_BONE_IDS;

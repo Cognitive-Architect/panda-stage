@@ -49,6 +49,13 @@ import { CharacterBonePoseValuesSchema, type CharacterBonePoseValues } from '../
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
 
+// Clamp the effective pose while preserving the relative value stored in the track.
+function clampBonePoseChannel(bone: CharacterBone, rotation: number, baseRotation: number): number {
+  const effective = rotation + baseRotation;
+  const bounded = clampCharacterBonePoseRotation(bone, effective);
+  return bounded === effective ? rotation : bounded - baseRotation;
+}
+
 /** Parts that stay in the face/mouth/head-follow pipeline and are never bone-bound. */
 export { characterBoneProtectedPartIds } from '../character-bone-pose';
 
@@ -610,10 +617,7 @@ export class CharacterBoneService {
         ? changes
         : {
             ...changes,
-            'transform.rotationDeg': clampCharacterBonePoseRotation(
-              requireBone(character, input.boneId),
-              rotations + baseRotation,
-            ) - baseRotation,
+            'transform.rotationDeg': clampBonePoseChannel(requireBone(character, input.boneId), rotations, baseRotation),
           };
     const current = characterBonePoseValues(project, input);
     const properties = (Object.keys(boundedChanges) as AnimationProperty[])
@@ -709,9 +713,10 @@ export class CharacterBoneService {
       ? input.pose
       : {
           ...input.pose,
-          'transform.rotationDeg': clampCharacterBonePoseRotation(
+          'transform.rotationDeg': clampBonePoseChannel(
             requireBone(character, input.boneId),
             pastedRotation,
+            layer.characterBoneBasePose?.[input.boneId]?.rotationDeg ?? 0,
           ),
         };
     const clip = hasAdaptiveBasis(layer.shotMotion)

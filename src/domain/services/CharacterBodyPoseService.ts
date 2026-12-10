@@ -120,7 +120,7 @@ export function saveCharacterBodyPose(project: Project, address: BodyPoseAddress
     const properties = inverse ? encodePartPose(multiplyAffineMatrices(posed, inverse), referencePivot) : undefined;
     return properties ? [{ partId, partName, referencePivot, properties }] : [];
   });
-  if (parts.length !== selected.length) {
+  if (parts.length === 0 && bones.length === 0) {
     throw new Error('所选部件的姿态超出可保存的变换范围。请改选一帧，或缩小选区。');
   }
   const pose = CharacterBodyPoseSchema.parse({ id: createId(), name, parts, ...(bones.length ? { bones } : {}) });
