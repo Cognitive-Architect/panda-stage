@@ -65,7 +65,7 @@ describe('#1655 action workbench', () => {
     const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
       measureText: () => ({ width: 0 }),
       getImageData: () => ({ data: new Uint8ClampedArray(4) }),
-    }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as typeof HTMLCanvasElement.prototype.getContext);
+    }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as unknown as typeof HTMLCanvasElement.prototype.getContext);
     const raw = buildProject();
     const first = { ...raw.shots[0]!, layers: [], backgroundLayerId: null };
     const second = { ...first, id: crypto.randomUUID() };
