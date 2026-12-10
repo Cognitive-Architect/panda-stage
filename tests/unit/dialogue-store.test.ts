@@ -349,22 +349,17 @@ describe('DialogueStore', () => {
     });
   });
 
-  it('rejects manual 458ms overlap without Project or History pollution', () => {
+  it('commits manual 458ms overlap as one undoable timing change', () => {
     const { editor, store, dialogueId } = setupManualAdjacency();
-    const before = editor.getSnapshot()!;
-    const historyBefore = editor.history.getSnapshot();
-
-    expect(() => store.setTiming(dialogueId, 458, 833)).toThrow(
-      /167–459ms/u,
-    );
-
-    expect(editor.getSnapshot()).toBe(before);
-    expect(editor.getSnapshot()).toMatchObject({ dirty: false, revision: 0 });
-    expect(editor.getSnapshot()!.project.shots[0]!.dialogues[1]).toMatchObject({
-      startMs: 1000,
-      endMs: 1042,
-    });
-    expect(editor.history.getSnapshot()).toEqual(historyBefore);
+    const before = editor.getSnapshot()!.project;
+    store.setTiming(dialogueId, 458, 833);
+    expect(editor.getSnapshot()!.project.shots[0]!.dialogues).toMatchObject([
+      { startMs: 167, endMs: 459 },
+      { startMs: 458, endMs: 833 },
+    ]);
+    expect(editor.history.getSnapshot()).toMatchObject({ undoCount: 1, redoCount: 0 });
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(before);
   });
 
   it('selection and inspection of saved Untimed Dialogue stay read-only', () => {

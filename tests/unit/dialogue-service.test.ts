@@ -250,7 +250,7 @@ describe('DialogueService Day28 timing contract', () => {
     });
   });
 
-  it('rejects an occupied explicit Timeline point without relocating it', () => {
+  it('allows an occupied explicit Timeline point without relocating the automatic placement policy', () => {
     const service = dialogueService();
     let project = createAt(service, buildProject(), 0, 'occupied');
     const occupiedId = project.shots[0]!.dialogues[0]!.id;
@@ -264,16 +264,9 @@ describe('DialogueService Day28 timing contract', () => {
     const candidateId = project.shots[0]!.dialogues[1]!.id;
     const before = project;
 
-    expectDialogueError(
-      () =>
-        service.getArrangementTiming(project, {
-          shotId: IDS.shot,
-          dialogueId: candidateId,
-          frameSpanMs: 42,
-          startMs: 0,
-        }),
-      'DIALOGUE_OVERLAP',
-    );
+    expect(service.getArrangementTiming(project, {
+      shotId: IDS.shot, dialogueId: candidateId, frameSpanMs: 42, startMs: 0,
+    })).toEqual({ startMs: 0, endMs: 42 });
     expect(project).toBe(before);
 
     const oneClick = service.arrange(project, {

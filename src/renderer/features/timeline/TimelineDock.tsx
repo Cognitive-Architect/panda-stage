@@ -100,6 +100,7 @@ import {
 } from '../../stores/selectionStore';
 import { resolveTimelineFrameTime } from '../../../domain';
 import { DialogueClip } from './DialogueClip';
+import { placeDialogueSublanes } from './dialogueSublanes';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { usePendingDialoguePlacement } from './PendingDialoguePlacement';
@@ -1051,6 +1052,7 @@ export function TimelineDock({
     ) : null}
   </>;
 
+  const subtitleSublanes = placeDialogueSublanes(shot?.dialogues ?? []);
   return (
     <section
       aria-label="镜头时间轴"
@@ -1701,6 +1703,7 @@ export function TimelineDock({
                     className="timeline-lane timeline-subtitle-lane"
                     data-testid="timeline-subtitle-track"
                     data-track-kind="subtitle"
+                    style={subtitleSublanes.rowCount > 1 ? { flexBasis: `${48 + (subtitleSublanes.rowCount - 1) * 34}px` } : undefined}
                   >
                     <span
                       className="timeline-lane-label"
@@ -1736,6 +1739,7 @@ export function TimelineDock({
                               characters,
                             )}
                             dialogue={dialogue}
+                            laneRow={subtitleSublanes.rowByDialogue.get(dialogue.id)}
                             durationMs={durationMs}
                             key={dialogue.id}
                             pixelsPerMs={pixelsPerMs}

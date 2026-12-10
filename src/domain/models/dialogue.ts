@@ -138,6 +138,8 @@ export const DialogueV22Schema = z
     audioClipId: IdSchema.optional(),
     speakerLayerId: IdSchema.nullable().optional(),
     subtitleHidden: z.boolean().optional(),
+    subtitleWindow: z.object({ startMs: MillisecondsSchema, endMs: MillisecondsSchema }).strict()
+      .refine(({ startMs, endMs }) => endMs > startMs, 'Subtitle window must have positive duration.').optional(),
   })
   .strict()
   .superRefine(refineDialogueSpeaker)

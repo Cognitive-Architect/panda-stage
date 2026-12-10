@@ -149,7 +149,7 @@ export function evaluateEditorCanvasShot(
   project: Project,
   shot: Shot,
   currentTimeMs: number,
-  activeDialogueId: string | null,
+  activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
   cameraViewActive = false,
 ): EvaluatedShot {
@@ -230,7 +230,7 @@ export function buildEditorTemporalCanvasModel({
   shot,
   currentTimeMs,
   cameraViewActive = false,
-  activeDialogueId = null,
+  activeDialogueId,
   dialogueSilence,
   readyAssetIds,
   readyAssetSourceKeys,

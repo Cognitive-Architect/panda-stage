@@ -34,3 +34,23 @@ export function resolveDialogueSpeakerLayer(
     ? candidates.length === 1 ? candidates[0] : undefined
     : candidates.find(({ id }) => id === dialogue.speakerLayerId);
 }
+
+/** One automatic performance per occurrence; independent occurrences can speak together. */
+export function selectDialogueBySpeakerLayer(
+  shot: Pick<Shot, 'layers' | 'backgroundLayerId' | 'dialogues'>,
+  timeMs: number,
+  isVisible: (layerId: string) => boolean,
+  explicitId?: string | null,
+): ReadonlyMap<string, Dialogue> {
+  const speakers = new Map<string, Dialogue>();
+  const candidates = explicitId === undefined ? shot.dialogues :
+    explicitId === null ? [] : shot.dialogues.filter(({ id }) => id === explicitId);
+  for (const line of candidates) {
+    if (timeMs < line.startMs || timeMs >= line.endMs) continue;
+    const layer = resolveDialogueSpeakerLayer(shot, line, isVisible);
+    if (!layer) continue;
+    const previous = speakers.get(layer.id);
+    if (!previous || compareSubtitleCuePriority(line, previous) < 0) speakers.set(layer.id, line);
+  }
+  return speakers;
+}

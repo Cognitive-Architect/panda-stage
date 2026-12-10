@@ -1,5 +1,5 @@
 import type { Dialogue } from '../../domain';
-import type { SubtitleCue } from './subtitle-engine';
+import { compareSubtitleCuePriority, type SubtitleCue } from './subtitle-engine';
 
 export const DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH = 500;
 
@@ -15,8 +15,8 @@ export function buildDialogueSubtitleCues(
     .filter((dialogue) => !dialogue.subtitleHidden && dialogue.endMs > dialogue.startMs)
     .map((dialogue) => ({
       id: dialogue.id,
-      startMs: dialogue.startMs,
-      endMs: dialogue.endMs,
+      startMs: dialogue.subtitleWindow?.startMs ?? dialogue.startMs,
+      endMs: dialogue.subtitleWindow?.endMs ?? dialogue.endMs,
       text: dialogue.text
         .trim()
         .slice(0, DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH),
@@ -29,4 +29,20 @@ export function buildDialogueSubtitleCues(
         left.endMs - right.endMs ||
         (left.id < right.id ? -1 : left.id > right.id ? 1 : 0),
     );
+}
+
+export interface ActiveSubtitleCaption {
+  id: string;
+  text: string;
+  style?: import('../../domain').SubtitleStyle;
+}
+
+export function resolveActiveSubtitleCaptions(
+  styles: readonly import('../../domain').SubtitleStyle[],
+  cues: readonly SubtitleCue[],
+  timeMs: number,
+): ActiveSubtitleCaption[] {
+  return cues.filter(({ startMs, endMs }) => startMs <= timeMs && timeMs < endMs)
+    .sort(compareSubtitleCuePriority)
+    .map(({ id, text, styleId }) => ({ id, text, style: styles.find((style) => style.id === styleId) }));
 }

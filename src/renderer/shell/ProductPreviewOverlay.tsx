@@ -1,3 +1,4 @@
+import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 /**
  * Stage 1B product preview overlay.
  *
@@ -548,6 +549,9 @@ export function ProductPreviewOverlay({
   );
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
+  const captions = useMemo(() => evaluatedShot ? resolveActiveSubtitleCaptions(
+    project.subtitleStyles, cues, evaluatedShot.timeMs,
+  ) : [], [project.subtitleStyles, cues, evaluatedShot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {
@@ -807,6 +811,7 @@ export function ProductPreviewOverlay({
     assetUrls: typeof assets.urls;
     caption: typeof caption;
     captionStyle: typeof captionStyle;
+    captions: typeof captions;
     evaluatedShot: NonNullable<typeof displayedShot>;
     degraded: boolean;
     camera?: CameraView;
@@ -822,6 +827,7 @@ export function ProductPreviewOverlay({
       assetUrls: displayAssetUrls,
       caption,
       captionStyle,
+      captions,
       evaluatedShot: displayedShot,
       degraded: previewDegraded,
       camera,
@@ -831,6 +837,7 @@ export function ProductPreviewOverlay({
     displayAssetUrls,
     caption,
     captionStyle,
+    captions,
     camera,
     displayedShot,
     previewDegraded,
@@ -994,6 +1001,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
+                      captions={captions}
                       evaluatedShot={renderedShot}
                       onDisplayReady={
                         initialReadiness === 'preparing'
@@ -1027,6 +1035,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
+                      captions={captions}
                       degraded
                       evaluatedShot={displayedShot}
                       onDisplayReady={
@@ -1070,6 +1079,7 @@ export function ProductPreviewOverlay({
                     camera={heldVisual.camera}
                     caption={heldVisual.caption}
                     captionStyle={heldVisual.captionStyle}
+                    captions={heldVisual.captions}
                     degraded={heldVisual.degraded}
                     evaluatedShot={heldVisual.evaluatedShot}
                     project={project}
@@ -1089,6 +1099,7 @@ export function ProductPreviewOverlay({
                     camera={camera}
                     caption={caption}
                     captionStyle={captionStyle}
+                      captions={captions}
                     degraded={previewDegraded}
                     evaluatedShot={displayedShot}
                     project={project}

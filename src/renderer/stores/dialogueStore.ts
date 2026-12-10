@@ -124,6 +124,8 @@ export class DialogueStore {
    */
   applyAudioBatch(input: {
     startMs?: number;
+    gapMs?: number;
+    overlap?: boolean;
     rows: readonly DialogueAudioScheduleRowInput[];
     extendShotToMs?: number;
   }): ApplyDialogueAudioScheduleResult {
@@ -132,6 +134,8 @@ export class DialogueStore {
       const applied = this.autoSubtitleAudio.apply(project, {
         shotId,
         startMs,
+        gapMs: input.gapMs,
+        overlap: input.overlap,
         rows: input.rows,
         ...(input.extendShotToMs !== undefined ? { extendShotToMs: input.extendShotToMs } : {}),
       });
@@ -151,6 +155,7 @@ export class DialogueStore {
       speakerLayerId?: string;
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;
+      subtitleWindow?: { startMs: number; endMs: number } | null;
       text?: string;
     },
   ): void {

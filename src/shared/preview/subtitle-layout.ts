@@ -134,3 +134,30 @@ export function subtitleStyleOrDefault(
 ): SubtitleStyle | typeof DEFAULT_SUBTITLE_STYLE {
   return style ?? DEFAULT_SUBTITLE_STYLE;
 }
+
+/** Stack cues in stable priority order using their actual wrapped text height. */
+export function layoutSubtitleStack(
+  captions: readonly import('./dialogue-subtitle').ActiveSubtitleCaption[],
+  stageHeight: number,
+) {
+  const inset = STAGE_CAPTION_SAFE_AREA.verticalPadding;
+  const top = 40;
+  const bottom = stageHeight - top;
+  const gap = 8;
+  const occupied: Array<{ y: number; height: number }> = [];
+  return captions.map((caption) => {
+    const style = subtitleStyleOrDefault(caption.style);
+    const layout = layoutSubtitleText(caption.text, style);
+    const height = Math.min(bottom - top, Math.ceil(layout.lineCount * layout.fontSize * 1.25) + 2 * inset);
+    const preferred = style.position === 'top' ? top :
+      style.position === 'center' ? Math.round((stageHeight - height) / 2) : bottom - height;
+    const starts = [preferred, top, bottom - height, ...occupied.flatMap((entry) =>
+      [entry.y - height - gap, entry.y + entry.height + gap])];
+    starts.sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred) || a - b);
+    const position = starts.find((y) => y >= top && y + height <= bottom &&
+      occupied.every((entry) => y + height + gap <= entry.y || entry.y + entry.height + gap <= y));
+    const y = position ?? preferred;
+    occupied.push({ y, height });
+    return { ...caption, y, height, overcrowded: position === undefined };
+  });
+}

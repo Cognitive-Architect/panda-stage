@@ -394,6 +394,33 @@ export function DialogueInspector({
     </label>
   );
 
+  const subtitleWindow = dialogue.subtitleWindow ?? dialogue;
+  const subtitleTimingControl = dialogue.endMs > dialogue.startMs ? (
+    <details className="dialogue-subtitle-window" key={`${dialogue.id}:${subtitleWindow.startMs}:${subtitleWindow.endMs}`}>
+      <summary>字幕时间</summary>
+      {(['startMs', 'endMs'] as const).map((edge) => (
+        <label className="dialogue-field" key={edge}>
+          <span>{edge === 'startMs' ? '开始（秒）' : '结束（秒）'}</span>
+          <input type="number" step="0.001" min={0} defaultValue={subtitleWindow[edge] / 1000}
+            onBlur={({ currentTarget }) => {
+              const timeMs = Math.round(currentTarget.valueAsNumber * 1000);
+              if (!Number.isFinite(timeMs) || timeMs === subtitleWindow[edge]) return;
+              if (!report('style', () => dialogueStore.update(dialogue.id, {
+                subtitleWindow: {
+                  startMs: edge === 'startMs' ? timeMs : subtitleWindow.startMs,
+                  endMs: edge === 'endMs' ? timeMs : subtitleWindow.endMs,
+                },
+              }), '字幕时间无效。')) currentTarget.value = String(subtitleWindow[edge] / 1000);
+            }} />
+        </label>
+      ))}
+      {dialogue.subtitleWindow && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleWindow: null }), '无法恢复字幕时间。')}>
+        跟随对白时间
+      </button>}
+    </details>
+  ) : null;
+
   const updateSubtitleStyle = (patch: SubtitleStylePatch): void => {
     report(
       'style',
@@ -885,6 +912,7 @@ export function DialogueInspector({
         </section>
 
         {subtitleVisibilityControl}
+        {subtitleTimingControl}
         {subtitleStyleControls}
 
         <section
@@ -1161,6 +1189,7 @@ export function DialogueInspector({
         </div>
 
         {subtitleVisibilityControl}
+        {subtitleTimingControl}
         {subtitleStyleControls}
 
         <section
@@ -1457,6 +1486,7 @@ export function DialogueInspector({
         </div>
 
         {subtitleVisibilityControl}
+        {subtitleTimingControl}
         {subtitleStyleControls}
 
         <section
@@ -1790,6 +1820,7 @@ export function DialogueInspector({
           />
         </label>
         {subtitleVisibilityControl}
+        {subtitleTimingControl}
         {subtitleStyleControls}
         {timed ? (
           <div className="dialogue-timing-fields">

@@ -139,14 +139,13 @@ import { commitPinWarpEditorSession } from './pinWarpEditSession';
 import { resolvePinWarpMesh } from '../../stage/pinWarpCanvas';
 import { StageLayerSpace } from '../../stage/StageLayerSpace';
 import { CoverageMaskClipGroup } from '../../stage/coverageMaskClip';
-import { SubtitleRenderer } from '../subtitles/SubtitleRenderer';
+import { SubtitleStack } from '../subtitles/SubtitleRenderer';
 import {
   flaGraphicExposureSelectionFromContext,
   timelineUiStore,
   useTimelineUi,
 } from '../timeline/timelineUiStore';
-import { selectActiveDialogue } from '../../../domain/selectors/dialogue-speaker';
-import { buildDialogueSubtitleCues } from '../../../shared/preview/dialogue-subtitle';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../../../shared/preview/subtitle-engine';
 import type { CanvasDropPreview } from './useCanvasDrop';
 import {
@@ -1656,7 +1655,6 @@ export function CanvasStage({
     () => evaluateSubtitleAtTime(subtitleCues, effectivePreviewTimeMs),
     [subtitleCues, effectivePreviewTimeMs],
   );
-  const speechDialogueId = shot && selectActiveDialogue(shot.dialogues, effectivePreviewTimeMs)?.id;
   const temporalContextKey =
     snapshot && shot && editorProjectStore.getProjectInstanceId() !== null
       ? `${snapshot.project.id}:${snapshot.projectRoot}:${editorProjectStore.getProjectInstanceId()}:${shot.id}`
@@ -1840,7 +1838,7 @@ export function CanvasStage({
     if (!readAssemblyParts || !snapshot || !shot || positionAuthoringSession || flaGraphicEditScope) return;
     readAssemblyParts.current = (sourceSnapshot, address) => {
       if (sourceSnapshot !== snapshot || address.shotId !== shot.id || address.layerId !== selectedLayerId) return new Map();
-      const displayed = evaluateEditorCanvasShot(snapshot.project, shot, timelineUi.currentTimeMs, selectActiveDialogue(shot.dialogues, timelineUi.currentTimeMs)?.id ?? null, dialogueSilence)
+      const displayed = evaluateEditorCanvasShot(snapshot.project, shot, timelineUi.currentTimeMs, undefined, dialogueSilence)
         .layers.find(({ id }) => id === address.layerId);
       return displayed ? resolveCharacterArmAssemblyParts(snapshot.project, address, displayed) : new Map();
     };
@@ -1851,7 +1849,6 @@ export function CanvasStage({
     () =>
       snapshot && shot && effectivePreviewProject && effectivePreviewShot
         ? buildEditorTemporalCanvasModel({
-            activeDialogueId: speechDialogueId ?? null,
             cameraViewActive,
             dialogueSilence,
             currentTimeMs: effectivePreviewTimeMs,
@@ -1871,7 +1868,6 @@ export function CanvasStage({
           })
         : null,
     [
-      speechDialogueId,
       cameraViewActive,
       dialogueSilence,
       effectivePreviewProject,
@@ -2075,11 +2071,9 @@ export function CanvasStage({
         isStageLayerVisualReady(stageLayer),
     );
   };
-  const activeSubtitleStyle = activeCue
-    ? snapshot?.project.subtitleStyles.find(
-        (style) => style.id === activeCue.styleId,
-      )
-    : undefined;
+  const activeCaptions = useMemo(() => resolveActiveSubtitleCaptions(
+    snapshot?.project.subtitleStyles ?? [], subtitleCues, effectivePreviewTimeMs,
+  ), [snapshot?.project.subtitleStyles, subtitleCues, effectivePreviewTimeMs]);
   const imageForAsset = (asset: {
     id: string;
   }): HTMLImageElement | undefined =>
@@ -3441,10 +3435,7 @@ export function CanvasStage({
                       })
                     : null}
                   </Group>
-                  <SubtitleRenderer
-                    style={activeSubtitleStyle}
-                    text={activeCue?.text ?? null}
-                  />
+                  <SubtitleStack captions={activeCaptions} />
                 </KonvaLayer>
                 <KonvaLayer
                   listening

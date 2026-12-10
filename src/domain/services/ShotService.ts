@@ -103,7 +103,7 @@ function maximumContentEndMs(
   return Math.max(
     0,
     ...content.audioClips.map((clip) => clip.endMs),
-    ...content.dialogues.map((dialogue) => dialogue.endMs),
+    ...content.dialogues.map((dialogue) => Math.max(dialogue.endMs, dialogue.subtitleWindow?.endMs ?? 0)),
     ...content.timelineEvents.map((event) =>
       event.type === 'character-part-attachment' ? event.startMs + 1 : event.endMs),
     ...content.layers.flatMap((layer) => layer.shotMotion?.tracks.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),

@@ -229,6 +229,8 @@ function DialogueBatchTask({
   const [manualAudioByRowId, setManualAudioByRowId] = useState<Record<string, ManualAudioOverride>>(
     () => restored?.manualAudioEntries ?? {},
   );
+  const [scheduleMode, setScheduleMode] = useState<'sequence' | 'overlap'>('sequence');
+  const [scheduleGap, setScheduleGap] = useState(0);
   const [confirmedExtensionToMs, setConfirmedExtensionToMs] = useState<number | null>(null);
   const previousStableRowsRef = useRef<readonly StableDialogueDraftRow[]>(restored?.stableRows ?? []);
   const confirmedAudioByRowIdRef = useRef({ ...restored?.confirmedAudio });
@@ -537,9 +539,11 @@ function DialogueBatchTask({
     return autoSubtitleAudioService.plan(snapshot.project, {
       shotId: currentShotId,
       startMs: timelineUi.currentTimeMs,
+      gapMs: scheduleGap,
+      overlap: scheduleMode === 'overlap',
       rows: readyScheduleRows,
     });
-  }, [currentShotId, readyScheduleRows, snapshot, timelineUi.currentTimeMs]);
+  }, [currentShotId, readyScheduleRows, scheduleGap, scheduleMode, snapshot, timelineUi.currentTimeMs]);
 
   const plannedRowByDraftId = useMemo(() => {
     const map = new Map<
@@ -627,6 +631,8 @@ function DialogueBatchTask({
     try {
       const { plan: committedPlan } = dialogueStore.applyAudioBatch({
         startMs: schedulePlan.startMs,
+        gapMs: scheduleGap,
+        overlap: scheduleMode === 'overlap',
         rows: readyScheduleRows,
         ...(schedulePlan.needsShotExtension &&
         schedulePlan.extensionToMs !== null
@@ -1262,6 +1268,19 @@ function DialogueBatchTask({
             })}
           </ol>
 
+          {hasAudioMode && readyScheduleRows.length > 0 && (
+            <div className="dialogue-batch-schedule-options">
+              <label>排轴方式 <select value={scheduleMode} onChange={({ currentTarget }) => {
+                setScheduleMode(currentTarget.value === 'overlap' ? 'overlap' : 'sequence');
+                setConfirmedExtensionToMs(null);
+              }}><option value="sequence">顺序</option><option value="overlap">同起点重叠</option></select></label>
+              {scheduleMode === 'sequence' && <label>间隔（ms） <input type="number" min={0}
+                value={scheduleGap} onChange={({ currentTarget }) => {
+                  setScheduleGap(Math.max(0, Math.trunc(currentTarget.valueAsNumber || 0)));
+                  setConfirmedExtensionToMs(null);
+                }} /></label>}
+            </div>
+          )}
           {schedulePlan && schedulePlan.blockers.length > 0 ? (
             <div
               className="dialogue-batch-audio-alerts"

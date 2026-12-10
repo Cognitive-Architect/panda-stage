@@ -1,3 +1,4 @@
+import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
   useCallback,
   useEffect,
@@ -35,7 +36,7 @@ import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
 } from '../../shared/preview/subtitle-layout';
-import { SubtitleRenderer } from '../features/subtitles/SubtitleRenderer';
+import { SubtitleRenderer, SubtitleStack } from '../features/subtitles/SubtitleRenderer';
 import {
   createStageCompositeCacheSignature,
   shouldReuseStageCompositeCache,
@@ -85,6 +86,7 @@ interface StageRendererProps {
   prewarmAssetIds?: readonly string[];
   caption: string | null;
   captionStyle?: SubtitleStyle;
+  captions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
   onReady?: (stage: Konva.Stage) => void;
   /** Fires when a complete drawable frame exists, including an intentional Preview fallback. */
@@ -499,6 +501,7 @@ export function StageRenderer({
   prewarmAssetIds = [],
   caption,
   captionStyle,
+  captions,
   camera,
   onReady,
   onDisplayReady,
@@ -574,6 +577,7 @@ export function StageRenderer({
         model: modelResult.model,
         caption,
         captionStyle,
+        captions,
         camera,
       }
     : null;
@@ -651,6 +655,7 @@ export function StageRenderer({
   });
   const displayCaption = displayFrame?.caption ?? caption;
   const displayCaptionStyle = displayFrame?.captionStyle ?? captionStyle;
+  const displayCaptions = displayFrame ? displayFrame.captions : captions;
   const displayCamera = displayFrame ? displayFrame.camera : camera;
   const imageSizes = useMemo(() => {
     const sizes = new Map<string, { width: number; height: number }>();
@@ -721,7 +726,9 @@ export function StageRenderer({
     void (async () => {
       try {
         const fontWaitStartedAt = performance.now();
-        await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
+        if (displayCaptions) {
+          await Promise.all(displayCaptions.map(({ text, style }) => waitForSubtitleFonts(text, style)));
+        } else await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
         if (cancelled) return;
         const stage = stageRef.current;
         const stageRenderer = stageRendererRef.current;
@@ -759,6 +766,7 @@ export function StageRenderer({
   }, [
     displayCaption,
     displayCaptionStyle,
+    displayCaptions,
     drawMode,
     imageState.error,
     imageState.failures,
@@ -949,10 +957,9 @@ export function StageRenderer({
             );
           })}
           </Group>
-          <SubtitleRenderer
-            text={displayCaption}
-            style={displayCaptionStyle}
-          />
+          {displayCaptions
+            ? <SubtitleStack captions={displayCaptions} />
+            : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
           <Text
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"

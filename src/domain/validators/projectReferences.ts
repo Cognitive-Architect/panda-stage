@@ -880,6 +880,10 @@ export function validateProjectReferences(
           `Dialogue references unknown subtitle style: ${dialogue.subtitleStyleId}`,
         );
       }
+      if (dialogue.subtitleWindow && dialogue.subtitleWindow.endMs > shot.durationMs) {
+        addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'subtitleWindow', 'endMs'],
+          'Dialogue subtitle window must end within the shot duration.');
+      }
       if (dialogue.endMs > shot.durationMs) {
         addIssue(
           context,

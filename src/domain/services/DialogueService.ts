@@ -112,6 +112,7 @@ export interface UpdateDialogueInput {
   speakerLayerId?: string;
   useAutomaticSpeaker?: boolean;
   subtitleHidden?: boolean;
+  subtitleWindow?: { startMs: number; endMs: number } | null;
 }
 
 export interface DialogueTextMatch {
@@ -362,21 +363,6 @@ export class DialogueService {
     const dialogueIds: string[] = [];
     const audioClipIds: string[] = [];
     const updatedExistingIds = new Set<string>();
-    // Rows in this batch may legitimately swap/reorder their own old ranges;
-    // every batch-owned placeholder is excluded from overlap until it is the
-    // row currently being written.
-    const batchOwnedIds = new Set(
-      input.lines.flatMap((line) =>
-        line.existingDialogueId !== undefined ? [line.existingDialogueId] : [],
-      ),
-    );
-    const overlapCandidates = (): Dialogue[] =>
-      nextDialogues.filter(
-        (candidate) =>
-          !batchOwnedIds.has(candidate.id) ||
-          updatedExistingIds.has(candidate.id),
-      );
-
     for (const line of input.lines) {
       const text = this.validText(line.text);
       const asset = this.audioAsset(project, line.audioAssetId);
@@ -423,13 +409,6 @@ export class DialogueService {
         }
         updatedExistingIds.add(line.existingDialogueId);
         const existing = nextDialogues[existingIndex]!;
-        this.assertNoOverlap(
-          overlapCandidates().filter(
-            (candidate) => candidate.id !== existing.id,
-          ),
-          { startMs, endMs },
-        );
-
         let updatedDialogue: Dialogue = { ...existing, text, startMs, endMs };
         if (line.speakerType === DIALOGUE_SPEAKER_NARRATOR) {
           updatedDialogue = this.asNarrator(updatedDialogue);
@@ -477,7 +456,6 @@ export class DialogueService {
         dialogueIds.push(existing.id);
         audioClipIds.push(clipId);
       } else {
-        this.assertNoOverlap(overlapCandidates(), { startMs, endMs });
         const speaker = this.resolveNewSpeaker(project, line);
         const dialogueId = this.nextId(usedIds);
         const clipId = this.nextId(usedIds);
@@ -574,6 +552,19 @@ export class DialogueService {
       if (input.subtitleHidden) next.subtitleHidden = true;
       else delete next.subtitleHidden;
     }
+    if (input.subtitleWindow !== undefined) {
+      if (input.subtitleWindow === null) {
+        if (next.subtitleWindow) {
+          next = { ...next };
+          delete next.subtitleWindow;
+        }
+      } else {
+        const window = this.validTimedWindow(shot, input.subtitleWindow.startMs, input.subtitleWindow.endMs);
+        if (window.startMs !== next.subtitleWindow?.startMs || window.endMs !== next.subtitleWindow?.endMs) {
+          next = { ...next, subtitleWindow: window };
+        }
+      }
+    }
     if (next === dialogue) return project;
     return this.replaceShot(project, shot.id, {
       ...shot,
@@ -619,10 +610,6 @@ export class DialogueService {
     const shot = this.shot(project, input.shotId);
     const dialogue = this.dialogue(shot, input.dialogueId);
     const timing = this.validTimedWindow(shot, input.startMs, input.endMs);
-    this.assertNoOverlap(
-      shot.dialogues.filter((candidate) => candidate.id !== dialogue.id),
-      timing,
-    );
     return this.replaceDialogueTiming(project, shot, dialogue.id, timing);
   }
 
@@ -743,10 +730,6 @@ export class DialogueService {
             shot.durationMs,
           )
         : this.explicitArrangementTiming(shot, input.startMs, spanMs);
-    this.assertNoOverlap(
-      shot.dialogues.filter((candidate) => candidate.id !== dialogue.id),
-      timing,
-    );
     return timing;
   }
 
@@ -760,10 +743,6 @@ export class DialogueService {
       shot.durationMs - duration,
     );
     const timing = { startMs, endMs: startMs + duration };
-    this.assertNoOverlap(
-      shot.dialogues.filter((candidate) => candidate.id !== dialogue.id),
-      timing,
-    );
     return this.replaceMovedDialogueTiming(
       project,
       shot,
@@ -865,9 +844,6 @@ export class DialogueService {
         : input.deltaMs;
     const clamped = effectiveDeltaMs !== input.deltaMs;
 
-    const obstacles = shot.dialogues.filter(
-      (candidate) => !effectiveIds.has(candidate.id),
-    );
     const direction = input.deltaMs < 0 ? '向前' : '向后';
     const deltaLabel = this.formatDeltaSeconds(input.deltaMs);
 
@@ -885,22 +861,6 @@ export class DialogueService {
           throw new DialogueServiceError(
             'DIALOGUE_BATCH_OUT_OF_RANGE',
             `再${direction}移动 ${deltaLabel} 秒会超出镜头结尾。`,
-          );
-        }
-
-        const conflict = obstacles.find(
-          (candidate) =>
-            candidate.endMs > candidate.startMs &&
-            startMs < candidate.endMs &&
-            endMs > candidate.startMs,
-        );
-        if (conflict) {
-          throw new DialogueServiceError(
-            'DIALOGUE_OVERLAP',
-            `「${this.dialogueLabel(project, dialogue)}」移动后会与「${this.dialogueLabel(
-              project,
-              conflict,
-            )}」的对白重叠；首尾相接可以。`,
           );
         }
 
@@ -1068,10 +1028,6 @@ export class DialogueService {
       input.edge === 'start'
         ? this.validTimedWindow(shot, input.timeMs, dialogue.endMs)
         : this.validTimedWindow(shot, dialogue.startMs, input.timeMs);
-    this.assertNoOverlap(
-      shot.dialogues.filter((candidate) => candidate.id !== dialogue.id),
-      timing,
-    );
     return this.replaceDialogueTiming(project, shot, dialogue.id, timing);
   }
 
@@ -1687,19 +1643,6 @@ export class DialogueService {
         timing.startMs < dialogue.endMs &&
         timing.endMs > dialogue.startMs,
     );
-  }
-
-  private assertNoOverlap(
-    dialogues: readonly Dialogue[],
-    timing: { startMs: number; endMs: number },
-  ): void {
-    const conflict = this.findOverlap(dialogues, timing);
-    if (conflict) {
-      throw new DialogueServiceError(
-        'DIALOGUE_OVERLAP',
-        `对白与 ${conflict.startMs}–${conflict.endMs}ms 的已有对白重叠；首尾相接可以。`,
-      );
-    }
   }
 
   private validInteger(raw: number, label: string): number {
