@@ -157,6 +157,7 @@ function selectedImages(items: readonly AssetLibraryItem[]): ImageAsset[] | null
 }
 
 export interface AssetLibraryProps {
+  actionLibraryRequest?: number;
   snapshot: EditorProjectSnapshot | null;
   view?: AssetWorkspaceView;
   presentation?: AssetLibraryPresentation;
@@ -187,6 +188,7 @@ export function AssetLibrary({
   crossProjectImportRequestToken,
   closeRequestToken,
   onPreviewDraft,
+  actionLibraryRequest = 0,
   hideHeading = false,
   showFlaAction = true,
   compactImport = false,
@@ -212,6 +214,12 @@ export function AssetLibrary({
     hideHeading ? 'all' : 'background',
   );
   const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('all');
+  useEffect(() => {
+    if (actionLibraryRequest && compactImport) {
+      setWorkbenchCategory('actions');
+      setCategory('all');
+    }
+  }, [actionLibraryRequest, compactImport]);
   const [browsingPreferences, setBrowsingPreferences] = useState<Partial<Record<WorkbenchAssetFilter, {
     display?: BrowserDisplay;
     sort?: BrowserSort;

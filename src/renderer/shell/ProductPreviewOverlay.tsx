@@ -92,6 +92,7 @@ export interface ProductPreviewOverlayProps {
   /** Starts the existing preview transport immediately when the overlay mounts. */
   autoPlay?: boolean;
   initialRange?: ProductPreviewRange;
+  initialTimeMs?: number;
   /** Session-only Camera mode shared with the persistent editor rail. */
   autoCameraEnabled: boolean;
   onAutoCameraChange(enabled: boolean): void;
@@ -114,6 +115,7 @@ export function ProductPreviewOverlay({
   shotId,
   autoPlay = false,
   initialRange = 'project',
+  initialTimeMs = 0,
   autoCameraEnabled,
   onAutoCameraChange,
   surfaceActive,
@@ -129,7 +131,8 @@ export function ProductPreviewOverlay({
   const [range, setRange] = useState<ProductPreviewRange>(initialRange);
   // Playback position and transport flag: the ONLY temporal state in the app
   // that belongs to the preview. Both die with the overlay.
-  const [timeMs, setTimeMs] = useState(0);
+  const [timeMs, setTimeMs] = useState(() => clampProductPreviewTime(initialTimeMs,
+    initialRange === 'shot' ? currentShot?.durationMs ?? 0 : projectDurationMs(project)));
   const [playing, setPlaying] = useState(false);
   const timeMsRef = useRef(timeMs);
   const initialAutoplayConsumedRef = useRef(false);

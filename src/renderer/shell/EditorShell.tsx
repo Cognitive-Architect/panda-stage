@@ -1,3 +1,7 @@
+import { ActionWorkbenchContext, currentActionScope, type ActionWorkbench, type RequestStagePick } from '../features/actions/actionWorkbench';
+import { BuiltinActionWorkspace, actionExpressions, type BuiltinActionDraft } from '../features/actions/BuiltinActionWorkspace';
+import { actionPresetStore } from '../features/actions/actionPresetStore';
+import { getActionPreset, type ActionPresetId } from '../../domain';
 import { CanvasPropertyPreviewProvider } from '../features/properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext, LayerEffectPreviewDispatch, type LayerEffectPreview } from '../stage/LayerEffectPreview';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
@@ -982,6 +986,11 @@ export function EditorShell({
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
+  const draftPreviewTime = useRef(0);
+  const actionDraftSerial = useRef(0);
+  const [builtinActionDraft, setBuiltinActionDraft] = useState<BuiltinActionDraft | null>(null);
+  const [creativeStagePick, setCreativeStagePick] = useState<ActionWorkbench['stagePick']>(null);
+  const pickSerial = useRef(0);
   const [curveMotionStageDraft, setCurveMotionStageDraft] = useState<CurveMotionStageDraft | null>(null);
   const [layerEffectPreview, setLayerEffectPreview] = useState<LayerEffectPreview | null>(null);
   const [animationCurveDraft, setAnimationCurveDraft] = useState<AnimationCurveDraft | null>(null);
@@ -2409,12 +2418,108 @@ export function EditorShell({
     setProductPreviewOpen(true);
   };
 
-  const openDraftPreview = (draft: Project): void => {
+  const openDraftPreview = (draft: Project, startMs = 0): void => {
     if (productPreviewOpenRef.current) return;
     const activeShot = draft.shots.find((shot) => shot.id === shotStore.getCurrentShotId());
     if (!activeShot) return;
+    draftPreviewTime.current = startMs;
     setProductPreviewDraft({ ...draft, shots: [activeShot] });
     openProductPreview();
+  };
+
+  const closeCreativeDraft = () => {
+    pickSerial.current++;
+    setCreativeStagePick(null);
+    setBuiltinActionDraft(null);
+  };
+  const requestStagePick: RequestStagePick = (kind, apply) => {
+    const scope = currentActionScope();
+    if (!scope) return;
+    const token = ++pickSerial.current;
+    workbench.current?.show('stage');
+    setCreativeStagePick({ kind, accept: (hit) => {
+      const now = currentActionScope();
+      if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId) return;
+      if (kind === 'layer' && !hit.layerId) return;
+      pickSerial.current++;
+      setCreativeStagePick(null);
+      apply(hit);
+    } });
+  };
+  const actionEnvironment = (layerId?: string, startMs?: number) => {
+    const snapshot = editorProjectStore.getSnapshot();
+    const scope = currentActionScope();
+    const shot = snapshot && scope ? snapshot.project.shots.find(({ id }) => id === scope.shotId) : undefined;
+    if (!snapshot || !scope || !shot || editorPlaybackActive || productPreviewOpenRef.current || assemblyActive || characterFloatMode) return;
+    const layerIds = layerId ? [layerId] : selectionStore.getSelectedLayerIds();
+    const playhead = startMs ?? timelineUiStore.getSnapshot().currentTimeMs;
+    const timeMs = Math.max(0, Math.min(shot.durationMs - 1, Math.round(playhead)));
+    return { snapshot, shot, scope, layerIds, timeMs };
+  };
+  const openBuiltinAction = (presetId: ActionPresetId, layerId?: string, startMs?: number) => {
+    const environment = actionEnvironment(layerId, startMs);
+    if (!environment?.layerIds.length || !environment.shot.layers.some((layer) =>
+      environment.layerIds.includes(layer.id) && layer.id !== environment.shot.backgroundLayerId &&
+      !layer.locked && layer.source.kind !== 'control')) return false;
+    closeCreativeDraft();
+    setBuiltinActionDraft({ ...environment.scope, token: ++actionDraftSerial.current, presetId,
+      layerIds: [...environment.layerIds], startMs: environment.timeMs });
+    workbench.current?.show('props');
+    rightWorkspace.current?.closeForPropertyFocus();
+    return true;
+  };
+  const runBuiltinFromLibrary = (presetId: ActionPresetId, preview: boolean): string | undefined => {
+    const environment = actionEnvironment();
+    if (!environment) return '当前不能应用动作。';
+    const { snapshot, shot, scope, timeMs } = environment;
+    const preset = getActionPreset(presetId);
+    const preferred = environment.layerIds.length ? environment.layerIds : preview ? shot.layers.filter((layer) =>
+      layer.id !== shot.backgroundLayerId && !layer.locked && layer.source.kind !== 'control' &&
+      (!preset.requiresCharacter || layer.source.kind === 'character')).slice(0, 1).map(({ id }) => id) : [];
+    if (!preferred.length) return '请先选择适用的图层。';
+    const sample = shot.layers.find(({ id }) => id === preferred[0]);
+    const result = (preview ? actionPresetStore.previewBatch : actionPresetStore.applyBatch).call(actionPresetStore, {
+      ...{ shotId: scope.shotId, projectInstanceId: scope.instanceId }, layerIds: preferred, presetId,
+      params: {
+        startMs: timeMs,
+        ...(presetId === 'move-to' && sample ? { targetX: sample.x + 80, targetY: sample.y } : {}),
+        ...(presetId === 'expression-switch' ? { expressionId: actionExpressions(snapshot.project, shot, preferred)[0]?.id } : {}),
+      },
+    });
+    if (preview && result.ok && result.project) openDraftPreview(result.project, timeMs);
+    return [...(result.errors ?? []), ...result.skipped.map(({ name, reason }) => `${name}：${reason}`)].filter(Boolean).join('；') ||
+      (!result.ok ? '没有可用的动作目标。' : undefined);
+  };
+  const builtinDraftShot = builtinActionDraft && builtinActionDraft.instanceId === openInstanceId &&
+    builtinActionDraft.shotId === currentShotId
+    ? projectSnapshot?.project.shots.find(({ id }) => id === builtinActionDraft.shotId) : undefined;
+  const builtinDraftLive = Boolean(builtinDraftShot?.layers.some(({ id }) => builtinActionDraft?.layerIds.includes(id)));
+  useEffect(() => {
+    if (!builtinActionDraft || builtinDraftLive) return;
+    pickSerial.current++;
+    setCreativeStagePick(null);
+    setBuiltinActionDraft(null);
+  }, [builtinActionDraft, builtinDraftLive]);
+  useEffect(() => {
+    if (!builtinActionDraft) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || productPreviewOpenRef.current) return;
+      pickSerial.current++;
+      if (creativeStagePick) setCreativeStagePick(null);
+      else setBuiltinActionDraft(null);
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [builtinActionDraft, creativeStagePick]);
+  const actionWorkbench: ActionWorkbench = {
+    openLibrary: () => {
+      workbench.current?.show('assets');
+      resourceCommands.current?.openActionLibrary();
+    },
+    openPreset: openBuiltinAction,
+    previewPreset: (presetId) => runBuiltinFromLibrary(presetId, true),
+    quickApply: (presetId) => runBuiltinFromLibrary(presetId, false),
+    stagePick: editorPlaybackActive || productPreviewOpen || panelVisibility.props === false ? null : creativeStagePick,
   };
 
   const startCandidateExport = async (candidate: {
@@ -3556,6 +3661,7 @@ export function EditorShell({
               task={exportTask}
             />
           </div>
+          <ActionWorkbenchContext.Provider value={actionWorkbench}>
           <CanvasPropertyPreviewProvider>
           <PendingDialoguePlacementProvider desktopWorkbench>
             <GraphicFrameTargetProvider>
@@ -3693,8 +3799,12 @@ export function EditorShell({
                         dialogueAuditionEnabled={!editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
-                        <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
-                          editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />
+                        {builtinActionDraft && builtinDraftShot && builtinDraftLive
+                          ? <BuiltinActionWorkspace key={builtinActionDraft.token} project={projectSnapshot.project}
+                              shot={builtinDraftShot} draft={builtinActionDraft} onClose={closeCreativeDraft}
+                              onStatus={setStatus} onPreview={openDraftPreview} onPickStage={requestStagePick} />
+                          : <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
+                              editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />}
                       </RightWorkspace>
                     </div>,
                     curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>
@@ -3714,11 +3824,13 @@ export function EditorShell({
             </GraphicFrameTargetProvider>
           </PendingDialoguePlacementProvider>
           </CanvasPropertyPreviewProvider>
+          </ActionWorkbenchContext.Provider>
           {productPreviewOpen ? (
             <ProductPreviewOverlay
               autoPlay
               autoCameraEnabled={autoCameraEnabled}
               initialRange="shot"
+              initialTimeMs={productPreviewDraft ? draftPreviewTime.current : 0}
               dialogueSilence={dialogueSilence}
               onAutoCameraChange={setAutoCameraEnabled}
               onClose={closeProductPreview}

@@ -5,11 +5,13 @@ import {
   ACTION_PRESET_BY_ID,
   type ActionPresetId,
 } from './ActionPreset';
-import { evaluateShotAtTime } from '../evaluate-shot-at-time';
+import { evaluateLayerPreTrackState, evaluateShotAtTime } from '../evaluate-shot-at-time';
 
 export interface CreatePresetEventsOptions {
   /** Override id generation; defaults to `crypto.randomUUID`. */
   createId?: () => string;
+  /** New explicit GUI transactions add their events before relative Layer Tracks. */
+  useLayerBasis?: boolean;
 }
 
 export interface CreatePresetEventsParams {
@@ -168,20 +170,22 @@ export function createPresetEvents(
   // static base-state defined on the Layer. When there are no prior events
   // affecting this layer at `startMs`, the evaluated state equals the static
   // base state, so existing single-event behavior is preserved.
-  const evaluatedShot = evaluateShotAtTime(shot, startMs, project);
-  const evaluatedLayer = evaluatedShot.layers.find(
+  const layerState = options.useLayerBasis
+    ? evaluateLayerPreTrackState(shot, layer, startMs, project)
+    : undefined;
+  const evaluatedLayer = layerState ? undefined : evaluateShotAtTime(shot, startMs, project).layers.find(
     (candidate) => candidate.id === layerId,
   );
-  const baseX = evaluatedLayer?.x ?? layer.x;
-  const baseY = evaluatedLayer?.y ?? layer.y;
-  const baseScaleX = evaluatedLayer?.scaleX ?? layer.scaleX;
-  const baseScaleY = evaluatedLayer?.scaleY ?? layer.scaleY;
-  const baseOpacity = evaluatedLayer?.opacity ?? layer.opacity;
+  const baseX = layerState?.motion.mainPosition.x ?? evaluatedLayer?.x ?? layer.x;
+  const baseY = layerState?.motion.mainPosition.y ?? evaluatedLayer?.y ?? layer.y;
+  const baseScaleX = layerState?.scaleX ?? evaluatedLayer?.scaleX ?? layer.scaleX;
+  const baseScaleY = layerState?.scaleY ?? evaluatedLayer?.scaleY ?? layer.scaleY;
+  const baseOpacity = layerState?.opacity ?? evaluatedLayer?.opacity ?? layer.opacity;
 
-  // Map the preset's event *type* to its logical property so that e.g. a new
-  // `move` event is correctly compared against existing `shake` events (both
-  // mutate `position`). Passing the raw `preset.eventType` would never match.
-  detectOverlap(shot, layerId, propertyOfType(preset.eventType), startMs, endMs);
+  // Explicit GUI transactions have already decided how to handle conflicts.
+  if (!options.useLayerBasis) {
+    detectOverlap(shot, layerId, propertyOfType(preset.eventType), startMs, endMs);
+  }
 
   let event: TimelineEvent;
 

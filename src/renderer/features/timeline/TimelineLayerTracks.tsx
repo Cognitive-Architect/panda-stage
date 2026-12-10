@@ -1,3 +1,4 @@
+import { hasActionPresetDrag, readActionPresetDrag, useActionWorkbench } from '../actions/actionWorkbench';
 import './timelineLayerTracks.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
@@ -179,6 +180,7 @@ export function TimelineLayerTracks({
   openCurve,
   openGraph,
 }: TimelineLayerTracksProps): React.JSX.Element {
+  const actionWorkbench = useActionWorkbench();
   const [menu, setMenu] = useState<string | null>(null);
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState('');
@@ -932,6 +934,24 @@ export function TimelineLayerTracks({
                 data-track-content="layer-summary"
                 data-layer-id={layer.id}
                 style={{ width: trackWidth }}
+                onDragOver={actionWorkbench && !disabled && !playbackActive && !authoringSuspended &&
+                  !background && !layer.locked ? (event) => {
+                    if (!hasActionPresetDrag(event.dataTransfer)) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'copy';
+                  } : undefined}
+                onDrop={actionWorkbench && !disabled && !playbackActive && !authoringSuspended &&
+                  !background && !layer.locked ? (event) => {
+                    if (!hasActionPresetDrag(event.dataTransfer)) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const presetId = readActionPresetDrag(event.dataTransfer);
+                    const offset = event.clientX - event.currentTarget.getBoundingClientRect().left;
+                    const dropTime = resolveTimelineFrameTime(pxToTime(offset, pixelsPerMs), shot.durationMs, snapshot.project.fps);
+                    if (!presetId || !actionWorkbench.openPreset(presetId, layer.id, dropTime)) {
+                      setError('动作拖放已过期，或目标不适用。');
+                    }
+                  } : undefined}
               >
                 {keys.map((time) => {
                   const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time).filter((ref) =>

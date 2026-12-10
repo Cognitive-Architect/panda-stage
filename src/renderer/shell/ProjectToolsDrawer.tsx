@@ -1,3 +1,4 @@
+import { useActionWorkbench } from '../features/actions/actionWorkbench';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import { ArrowLeft, Bomb, Ghost, LayoutGrid, Sparkles, Spline } from 'lucide-react';
 import { useState } from 'react';
@@ -40,6 +41,7 @@ export function ProjectToolsDrawer({
   onPreview,
   onCurveMotionDraft,
 }: ProjectToolsDrawerProps): React.JSX.Element {
+  const actionWorkbench = useActionWorkbench();
   const [view, setView] = useState<ProjectToolsView>('home');
 
   return (
@@ -110,7 +112,7 @@ export function ProjectToolsDrawer({
               className="project-tools-action-preset-launcher"
               data-project-tools-action="action-presets"
               data-testid="project-tools-action-presets"
-              onClick={() => setView('action-presets')}
+              onClick={() => { if (actionWorkbench) { actionWorkbench.openLibrary(); onClose(); } else setView('action-presets'); }}
               type="button"
             >
               <DecorativeIcon icon={Sparkles} size={18} />

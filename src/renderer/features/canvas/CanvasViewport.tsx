@@ -16,6 +16,7 @@ import {
   type ViewportNavigation,
   type CanvasViewportMode,
   type Point,
+  type ActionPresetId,
   type ViewportTransform,
 } from '../../../domain';
 import type {
@@ -40,6 +41,7 @@ export interface CanvasViewportProps {
   animationDropTarget?: AnimationDropTarget | null;
   onAssetDrop?: (payload: AssetDropPayload, point: Point) => void;
   onDropError?: (message: string) => void;
+  onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
   onDropPreview?: (preview: CanvasDropPreview | null) => void;
   onStagePoint: (point: Point | null) => void;
   onTransform?: (transform: ViewportTransform) => void;
@@ -71,6 +73,7 @@ export function CanvasViewport({
   animationDropTarget = null,
   onAssetDrop = () => undefined,
   onDropError = () => undefined,
+  onActionDrop,
   onDropPreview = () => undefined,
   onStagePoint,
   onTransform,
@@ -98,6 +101,7 @@ export function CanvasViewport({
     animationDropTarget,
     onPreview: onDropPreview,
     onDropAsset: onAssetDrop,
+    onActionDrop,
     onError: onDropError,
   });
 

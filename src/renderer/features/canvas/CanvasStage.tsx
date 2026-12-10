@@ -1,3 +1,4 @@
+import { useActionWorkbench } from '../actions/actionWorkbench';
 import {
   CanvasPropertyPreviewContext,
   SetCanvasPropertyPreviewContext,
@@ -2682,6 +2683,13 @@ export function CanvasStage({
   const backgroundListening =
     backgroundSelected && backgroundLayer?.layer.locked === false;
 
+  const creativeWorkbench = useActionWorkbench();
+  const creativePick = !playbackActive && !objectToolbarSuspended && !displayCamera ? creativeWorkbench?.stagePick : null;
+  const stageHitLayerId = (point: { x: number; y: number }): string | undefined => {
+    const hit = konvaStageRef.current?.getIntersection(point) ?? null;
+    const visual = hit?.findAncestor('.selectable-canvas-layer', true)?.id();
+    return visual?.startsWith('canvas-layer-') ? visual.slice('canvas-layer-'.length) : undefined;
+  };
   return (
     <section
       aria-label={showHeading ? undefined : '画布'}
@@ -2705,7 +2713,14 @@ export function CanvasStage({
       {armAssembly && !armVisualUnavailable ? <div className="character-arm-assembly-prompt" role="status" data-testid="character-arm-assembly-prompt">
         {waitingForArmVisual ? '等待角色画面更新…' : characterArmAssemblyPrompt(armAssembly)}
       </div> : null}
+      {creativePick && <div role="status">{creativePick.kind === 'point' ? '点选舞台位置，Esc 取消。' : '点选舞台上的参考图层，Esc 取消。'}</div>}
       <CanvasViewport
+        onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
+          const layerId = stageHitLayerId(point);
+          if (!layerId || !creativeWorkbench.openPreset(presetId, layerId)) {
+            setInteractionStatus('请把动作拖到一个适用的舞台对象上。');
+          }
+        } : undefined}
         dropDisabled={!snapshot || !shot}
         dropInteractionDisabled={(temporalInspection && !activeCharacterInstanceScope) ||
           playbackActive || assemblingArm || Boolean(displayCamera) || cameraTool || Boolean(pickingParent)}
@@ -2989,6 +3004,16 @@ export function CanvasStage({
                 if (event.key === 'Escape' && pickingParent) setParentPick(null);
                 else handleFlaGraphicEditKeyDownCapture(event);
               }}
+              onPointerDownCapture={creativePick ? (event) => {
+                if (event.button !== 0) return;
+                const rect = event.currentTarget.getBoundingClientRect();
+                if (rect.width <= 0 || rect.height <= 0) return;
+                const point = { x: (event.clientX - rect.left) * PROJECT_WIDTH / rect.width,
+                  y: (event.clientY - rect.top) * PROJECT_HEIGHT / rect.height };
+                event.preventDefault();
+                event.stopPropagation();
+                creativePick.accept({ point, layerId: stageHitLayerId(point) });
+              } : undefined}
               onMouseDownCapture={(event) =>
                 event.currentTarget.focus({ preventScroll: true })
               }

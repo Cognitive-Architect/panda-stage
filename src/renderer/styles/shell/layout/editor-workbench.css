@@ -2433,3 +2433,15 @@
 .workbench-properties .character-professional-task-footer {
   margin-block-start: 6px;
 }
+
+.action-library-types,
+.action-library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.action-library-types button[aria-pressed='true'] {
+  color: var(--ui-accent, currentColor);
+}

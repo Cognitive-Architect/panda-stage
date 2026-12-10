@@ -16,3 +16,4 @@ export type {
 } from './createPresetEvents';
 export { applyPresetEvents } from './applyPresetEvents';
 export * from './action-recipe';
+export * from './action-preset-batch';

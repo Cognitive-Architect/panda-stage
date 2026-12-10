@@ -2,8 +2,11 @@ import {
   ACTION_PRESET_BY_ID,
   applyPresetEvents,
   createPresetEvents,
+  transformActionPresetBatchApplication,
   validatePresetApplication,
   type ActionPresetId,
+  type ActionPresetBatchInput,
+  type ActionPresetBatchSkip,
   type CreatePresetEventsParams,
   type Project,
 } from '../../../domain';
@@ -73,6 +76,35 @@ export function transformActionPresetApplication(
  * using the shared `transformActionPresetApplication` rule.
  */
 export class ActionPresetStore {
+  private checkBatchContext(request: ActionPresetBatchRequest): string | undefined {
+    if (!editorProjectStore.getSnapshot()) return '尚未打开项目。';
+    if (request.shotId !== shotStore.getCurrentShotId() ||
+      request.projectInstanceId !== undefined && request.projectInstanceId !== editorProjectStore.getProjectInstanceId()) {
+      return '镜头或工程已切换，请重新打开动作。';
+    }
+    return undefined;
+  }
+
+  previewBatch(request: ActionPresetBatchRequest): ActionPresetBatchResult {
+    const invalid = this.checkBatchContext(request);
+    if (invalid) return actionBatchStoreFailure(invalid);
+    return transformActionPresetBatchApplication(editorProjectStore.getSnapshot()!.project, request);
+  }
+
+  applyBatch(request: ActionPresetBatchRequest): ActionPresetBatchResult {
+    const invalid = this.checkBatchContext(request);
+    if (invalid) return actionBatchStoreFailure(invalid);
+    try {
+      const { value, project } = editorProjectStore.editProjectWithResult<ActionPresetBatchResult>((current) => {
+        const batch = transformActionPresetBatchApplication(current, request);
+        return batch.ok ? { project: batch.project, value: batch, label: batch.label } : { project: current, value: batch };
+      });
+      return value.ok ? { ...value, project } : value;
+    } catch (error) {
+      return actionBatchStoreFailure(error instanceof Error ? error.message : '动作未能应用。');
+    }
+  }
+
   apply(
     presetId: ActionPresetId,
     params: CreatePresetEventsParams = {},
@@ -132,6 +164,23 @@ export class ActionPresetStore {
     }
     return { ok: true, project: transformed.project };
   }
+}
+
+export interface ActionPresetBatchRequest extends ActionPresetBatchInput {
+  /** Identity of the open project instance when the tool was opened. */
+  projectInstanceId?: number;
+}
+
+export interface ActionPresetBatchResult extends ApplyPresetResult {
+  project?: Project;
+  requiredDurationMs?: number;
+  eventIds: readonly string[];
+  appliedLayerIds: readonly string[];
+  skipped: readonly ActionPresetBatchSkip[];
+}
+
+function actionBatchStoreFailure(error: string): ActionPresetBatchResult {
+  return { ok: false, errors: [error], eventIds: [], appliedLayerIds: [], skipped: [] };
 }
 
 export const actionPresetStore = new ActionPresetStore();

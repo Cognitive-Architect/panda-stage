@@ -11,6 +11,7 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon, IconButton } from '../../ui';
+import { useActionWorkbench } from '../actions/actionWorkbench';
 import { actionPresetStore } from '../actions/actionPresetStore';
 import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
@@ -34,6 +35,7 @@ interface CanvasObjectToolbarProps {
 }
 
 export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapshot, instanceId, shot, layer, currentTimeMs }: CanvasObjectToolbarProps): React.JSX.Element | null {
+  const actionWorkbench = useActionWorkbench();
   const [preset, setPreset] = useState<ActionPresetDefinition | null>(null);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
@@ -78,7 +80,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
   const reorder = (direction: 'forward' | 'backward') => execute(() => { layerStore.reorder(layer.id, direction); });
   const hide = () => execute(() => { layerStore.setVisible(layer.id, false); });
   const presetItems = <>
-    {presets.map(item => <Menu.Item key={item.id} onSelect={() => setPreset(item)}>{item.label}…</Menu.Item>)}
+    {presets.map(item => <Menu.Item key={item.id} onSelect={() => { if (actionWorkbench) actionWorkbench.openPreset(item.id, layer.id, time); else setPreset(item); }}>{item.label}…</Menu.Item>)}
     {presets.length > 0 && motionPresets.length > 0 && <Menu.Separator />}
     {motionPresets.map(item => {
       let available = true;
