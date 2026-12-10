@@ -9,6 +9,7 @@ import { audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../audio-contrac
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
 import { isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
+import { resolveDialogueSpeakerLayer, selectActiveDialogue } from './dialogue-speaker';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
@@ -28,8 +29,6 @@ import {
   type VisualResourceReference,
 } from './visualParts';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
-import { buildDialogueSubtitleCues } from '../../shared/preview/dialogue-subtitle';
-import { evaluateSubtitleAtTime } from '../../shared/preview/subtitle-engine';
 
 export const MOUTH_FLAP_PERIOD_MS = 320;
 export const MOUTH_OPEN_MS = 160;
@@ -428,6 +427,9 @@ export function projectShotMouth(
           evaluatedShot.timeMs < event.endMs ? [event.layerId] : [])
       : [],
   );
+  const visibleIds = new Set(evaluatedShot.layers.filter(({ visible }) => visible).map(({ id }) => id));
+  const isVisible = (id: string) => visibleIds.has(id);
+  const dialogueTarget = dialogue ? resolveDialogueSpeakerLayer(shot, dialogue, isVisible) : undefined;
   const talkingCharacters = new Set(project.characters.filter((character) =>
     listCharacterTalkingSources(character).some(({ animationId, playback }) =>
       isCharacterTalkingSourceAvailable(project, animationId, playback))).map((character) => character.id));
@@ -440,13 +442,15 @@ export function projectShotMouth(
     const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
     if (asset?.kind !== 'audio' ||
       (asset.durationMs !== undefined && audioClipSourceTimeMs(clip, evaluatedShot.timeMs) >= asset.durationMs)) continue;
-    const previous = talkingClips.get(voice.characterId);
+    const target = resolveDialogueSpeakerLayer(shot, voice, isVisible);
+    if (!target) continue;
+    const previous = talkingClips.get(target.id);
     if (!previous || clip.startMs > previous.clip.startMs) {
       const analysis = dialogueSilence?.[asset.id];
       const sourceTime = audioClipSourceTimeMs(clip, evaluatedShot.timeMs);
       const silent = Boolean(analysis && analysis.sha256 === asset.sha256 &&
         analysis.intervals.some(([start, end]) => sourceTime >= start && sourceTime < end));
-      talkingClips.set(voice.characterId, { clip, silent });
+      talkingClips.set(target.id, { clip, silent });
     }
   }
   const hasRestFrames = project.characters.some(character =>
@@ -469,7 +473,13 @@ export function projectShotMouth(
     );
     const poseSet = layerCharacter?.mouthPoseSet;
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, evaluatedShot.timeMs) : undefined;
-    const pose = poseEvent && (poseEvent.origin === 'manual' || (poseSet?.driveMode === 'mouth-poses' && cue === 'none'))
+    const poseDialogue = poseEvent?.dialogueId
+      ? shot.dialogues.find(({ id }) => id === poseEvent.dialogueId)
+      : undefined;
+    const generatedTargetMatches = poseDialogue?.speakerLayerId === undefined ||
+      resolveDialogueSpeakerLayer(shot, poseDialogue, isVisible)?.id === layer.id;
+    const pose = poseEvent && (poseEvent.origin === 'manual' ||
+      (generatedTargetMatches && poseSet?.driveMode === 'mouth-poses' && cue === 'none'))
       ? poseSet?.poses.find((candidate) => candidate.id === poseEvent.poseId) : undefined;
     if (pose) {
       changed = true;
@@ -489,7 +499,7 @@ export function projectShotMouth(
     }
 
     const expressionId = layer.currentExpressionId ?? layerCharacter.defaultExpressionId;
-    const talking = talkingClips.get(layerCharacterId);
+    const talking = talkingClips.get(layer.id);
     const dedicated = expressionId ? layerCharacter.expressionTalkingSources?.[expressionId] : undefined;
     const hasTalkingSource = Boolean(layerCharacter.talkingAnimationId ||
       (dedicated && isCharacterTalkingSourceAvailable(project, dedicated.animationId, dedicated.playback)));
@@ -519,7 +529,7 @@ export function projectShotMouth(
       return layer;
     }
 
-    if (cue === 'none' && talkingTargets?.get(layerCharacterId) === layer.id) {
+    if (cue === 'none' && (talking || talkingTargets?.get(layerCharacterId) === layer.id)) {
       if (talking && !talking.silent && hasTalkingSource) {
         changed = true;
         return { ...layer, talkingAnimationElapsedMs: evaluatedShot.timeMs - talking.clip.startMs };
@@ -535,8 +545,8 @@ export function projectShotMouth(
       cue === 'none' &&
       dialogueOpenPhase &&
       !hasTalkingSource &&
-      layerCharacterId === dialogue?.characterId &&
-      (dialoguePoseTargets.size === 0 || dialoguePoseTargets.has(layer.id));
+      dialogueTarget?.id === layer.id &&
+      (dialogue?.speakerLayerId !== undefined || dialoguePoseTargets.size === 0 || dialoguePoseTargets.has(layer.id));
     if (!shouldOpenFromCue && !shouldOpenFromDialogue) {
       if (restPose) {
         changed = true;
@@ -625,7 +635,9 @@ export function projectShotHeadMotion(
   }
 
   if (!dialogue.characterId) return neutralShot;
-  const targetLayerId = uniqueVisibleCharacterLayerIds(shot, neutralShot).get(dialogue.characterId);
+  const targetLayerId = resolveDialogueSpeakerLayer(
+    shot, dialogue, (id) => neutralShot.layers.some((layer) => layer.id === id && layer.visible),
+  )?.id;
   if (!targetLayerId) return neutralShot;
   const character = project.characters.find(
     (candidate) => candidate.id === dialogue.characterId,
@@ -674,10 +686,7 @@ export function projectShotDialogueVisual(
 ): EvaluatedShot {
   const activeDialogueId =
     explicitActiveDialogueId === undefined
-      ? evaluateSubtitleAtTime(
-          buildDialogueSubtitleCues(shot.dialogues),
-          evaluatedShot.timeMs,
-        )?.id ?? null
+      ? selectActiveDialogue(shot.dialogues, evaluatedShot.timeMs)?.id ?? null
       : explicitActiveDialogueId;
   const withMouth = projectShotMouth(
     project,

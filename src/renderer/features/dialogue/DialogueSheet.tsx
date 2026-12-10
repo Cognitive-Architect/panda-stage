@@ -1,3 +1,4 @@
+import * as ContextMenu from '@radix-ui/react-context-menu';
 import {
   useCallback,
   useEffect,
@@ -15,6 +16,7 @@ import {
   Info,
   MessageCircleMore,
   Plus,
+  Search,
   X,
 } from 'lucide-react';
 import { DecorativeIcon } from '../../ui';
@@ -42,7 +44,7 @@ import {
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
 import subtitleEmptyStateArt from './assets/subtitle-empty-state.png';
-import { useTimelineUi } from '../timeline/timelineUiStore';
+import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { formatTimecode, integerFrameSpanMs } from '../timeline/timeGeometry';
 import type { PendingTrayInteractionController } from '../timeline/PendingDialoguePlacement';
 
@@ -276,7 +278,15 @@ export function DialogueSheet({
     dialogueSelectionStore.subscribe,
     dialogueSelectionStore.getSelectedDialogueId,
   );
+  const selectedDialogueIds = useSyncExternalStore(
+    dialogueSelectionStore.subscribe,
+    dialogueSelectionStore.getSelectedDialogueIds,
+  );
   const timelineUi = useTimelineUi();
+  const [dialogueSearch, setDialogueSearch] = useState('');
+  const [inlineEdit, setInlineEdit] = useState<{
+    shotId: string; dialogueId: string; instance: number | null; original: string; text: string;
+  } | null>(null);
   const [draft] = useState(() => new DialogueAuthoringDraft());
   const [authoringMode, setAuthoringMode] =
     useState<DialogueAuthoringMode>('none');
@@ -605,7 +615,32 @@ export function DialogueSheet({
   // so selecting a card is selection, not navigation into a subpage. The
   // selected card gets a modest inline action strip; the surrounding
   // pending cards stay visible / scrollable.
-  const displayedUntimedDialogues = untimedDialogues;
+  const query = rightWorkspace ? dialogueSearch.trim().toLocaleLowerCase() : '';
+  const matchesSearch = (dialogue: Dialogue): boolean =>
+    !query || [dialogue.text, speakerName(dialogue)].some((text) => text.toLocaleLowerCase().includes(query));
+  const displayedUntimedDialogues = untimedDialogues.filter(matchesSearch);
+  const scheduledDialogues = rightWorkspace ? dialogues.filter(isTimedDialogue).filter(matchesSearch)
+    .sort((left, right) => left.startMs - right.startMs || left.endMs - right.endMs) : [];
+  const locateDialogue = (dialogue: Dialogue): void => {
+    if (!shot || suspended || !isTimedDialogue(dialogue)) return;
+    dialogueSelectionStore.select(dialogue.id);
+    timelineUiStore.seek(dialogue.startMs, shot.durationMs);
+  };
+  const startInlineEdit = (dialogue: Dialogue): void => {
+    if (!shot || suspended) return;
+    setInlineEdit({
+      shotId: shot.id, instance: editorProjectStore.getProjectInstanceId(),
+      dialogueId: dialogue.id, original: dialogue.text, text: dialogue.text,
+    });
+  };
+  const currentInlineEdit = inlineEdit && inlineEdit.shotId === shot?.id &&
+    inlineEdit.instance === editorProjectStore.getProjectInstanceId() ? inlineEdit : null;
+  const selectFromList = (dialogueId: string, shift: boolean, toggle: boolean): void => {
+    if (suspended) return;
+    if (shift) dialogueSelectionStore.selectRange(dialogueId);
+    else if (toggle) dialogueSelectionStore.toggleInSelection(dialogueId);
+    else dialogueSelectionStore.select(dialogueId);
+  };
 
   return (
     <div
@@ -661,7 +696,7 @@ export function DialogueSheet({
                 className="dialogue-drawer-title"
                 data-testid="dialogue-drawer-title"
               >
-                字幕
+                对白
               </h2>
             </div>
           ) : !showTimedEditor ? (
@@ -1100,6 +1135,68 @@ export function DialogueSheet({
         </section>
       )}
 
+      {rightWorkspace && !noCurrentShot && authoringMode === 'none' && dialogues.length > 0 && (
+        <div className="dialogue-list-tools">
+          <label className="dialogue-list-search">
+            <DecorativeIcon icon={Search} size={14} />
+            <input aria-label="搜索对白" placeholder="搜索对白" type="search" value={dialogueSearch}
+              onChange={({ currentTarget }) => setDialogueSearch(currentTarget.value)} />
+          </label>
+          <button type="button" className="dialogue-secondary-action" onClick={() => handleOpenAuthoring('batch')}>批量制作</button>
+        </div>
+      )}
+      {rightWorkspace && authoringMode === 'none' && scheduledDialogues.length > 0 && (
+        <ul aria-label="已安排对白" className="dialogue-scheduled-list">
+          {scheduledDialogues.map((dialogue) => (
+            <li key={dialogue.id}>
+              {currentInlineEdit?.dialogueId === dialogue.id ? (
+                <form onSubmit={(event) => {
+                  event.preventDefault();
+                  const text = currentInlineEdit.text.trim();
+                  if (text && !suspended && dialogue.text === currentInlineEdit.original &&
+                    shotStore.getCurrentShotId() === currentInlineEdit.shotId &&
+                    editorProjectStore.getProjectInstanceId() === currentInlineEdit.instance) {
+                    dialogueStore.update(dialogue.id, { text });
+                  }
+                  setInlineEdit(null);
+                }}>
+                  <input autoFocus aria-label="编辑台词" maxLength={DIALOGUE_AUTHORING_TEXT_MAX_LENGTH}
+                    value={currentInlineEdit.text} onKeyDown={(event) => {
+                      if (!event.nativeEvent.isComposing && event.key === 'Escape') {
+                        event.stopPropagation();
+                        setInlineEdit(null);
+                      }
+                    }}
+                    onChange={({ currentTarget }) => setInlineEdit({ ...currentInlineEdit, text: currentTarget.value })} />
+                </form>
+              ) : (
+                <ContextMenu.Root modal={false}>
+                  <ContextMenu.Trigger asChild>
+                    <button type="button" className="dialogue-scheduled-row" aria-pressed={selectedDialogueIds.includes(dialogue.id)}
+                      onClick={(event) => selectFromList(dialogue.id, event.shiftKey, event.ctrlKey || event.metaKey)}
+                      onDoubleClick={() => locateDialogue(dialogue)} onKeyDown={(event) => {
+                        if (event.key !== 'F2' || event.nativeEvent.isComposing) return;
+                        event.preventDefault();
+                        startInlineEdit(dialogue);
+                      }}>
+                      <span className="dialogue-scheduled-speaker">{speakerName(dialogue)}</span>
+                      <span className="dialogue-scheduled-copy" title={dialogue.text}>{dialogue.text}</span>
+                      <span>{formatTimecode(dialogue.startMs)}</span>
+                    </button>
+                  </ContextMenu.Trigger>
+                  <ContextMenu.Portal>
+                    <ContextMenu.Content aria-label="对白操作" className="workbench-menu">
+                      <ContextMenu.Item onSelect={() => locateDialogue(dialogue)}>定位</ContextMenu.Item>
+                      <ContextMenu.Item onSelect={() => startInlineEdit(dialogue)}>编辑台词</ContextMenu.Item>
+                    </ContextMenu.Content>
+                  </ContextMenu.Portal>
+                </ContextMenu.Root>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+
       {rightWorkspace && noCurrentShot ? (
         <SubtitleNoShotEmptyState />
       ) : showTimedEditor && selectedTimedDialogue ? (
@@ -1157,7 +1254,7 @@ export function DialogueSheet({
             onPointerUp={handlePendingTrayPointerUp}
           >
             {displayedUntimedDialogues.map((dialogue) => {
-              const selected = dialogue.id === selectedDialogueId;
+              const selected = selectedDialogueIds.includes(dialogue.id);
               const isDragging = pendingDragDialogueId === dialogue.id;
               return (
                 <li
@@ -1189,7 +1286,11 @@ export function DialogueSheet({
                       className="dialogue-untimed-select dialogue-pending-card-select"
                       data-pending-card-select="true"
                       data-testid="dialogue-untimed-select"
-                      onClick={() => handleSelectDialogue(dialogue.id)}
+                      onClick={(event) => {
+                        if (rightWorkspace && (event.shiftKey || event.ctrlKey || event.metaKey)) {
+                          selectFromList(dialogue.id, event.shiftKey, event.ctrlKey || event.metaKey);
+                        } else handleSelectDialogue(dialogue.id);
+                      }}
                     >
                       <span className="dialogue-untimed-speaker">
                         {speakerName(dialogue)}
@@ -1222,7 +1323,7 @@ export function DialogueSheet({
                       </span>
                     </button>
                   )}
-                  {selected && showInlineActions ? (
+                  {dialogue.id === selectedDialogueId && showInlineActions ? (
                     <div
                       className="dialogue-untimed-action-strip"
                       data-dialogue-id={dialogue.id}
@@ -1301,6 +1402,10 @@ export function DialogueSheet({
             </footer>
           ) : null}
         </section>
+      ) : rightWorkspace && dialogues.length > 0 ? (
+        <button className="dialogue-authoring-open" type="button" onClick={() => handleOpenAuthoring('single')}>
+          <Plus aria-hidden="true" size={16} /> 新建对白
+        </button>
       ) : (
         <div
           className="timeline-subtitle-empty dialogue-task-body dialogue-task-body-empty"

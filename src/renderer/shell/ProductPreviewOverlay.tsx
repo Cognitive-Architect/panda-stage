@@ -536,7 +536,7 @@ export function ProductPreviewOverlay({
         project,
         shot,
         evaluatedShot,
-        activeCue?.id ?? null,
+        undefined,
         dialogueSilence,
       );
       recordPreviewDuration('mouth-projection', startedAt, {
@@ -544,7 +544,7 @@ export function ProductPreviewOverlay({
       });
       return projected;
     },
-    [activeCue?.id, dialogueSilence, evaluatedShot, project, shot],
+    [dialogueSilence, evaluatedShot, project, shot],
   );
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);

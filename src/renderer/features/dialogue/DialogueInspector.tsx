@@ -8,6 +8,7 @@ import {
   type Character,
   type SubtitleStylePatch,
 } from '../../../domain';
+import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
@@ -358,6 +359,40 @@ export function DialogueInspector({
       return false;
     }
   };
+
+  const speakerCandidates = dialogueSpeakerCandidates(shot, dialogue.characterId);
+  const speakerInstanceControl = !narratorSpeaker && (speakerCandidates.length > 0 || dialogue.speakerLayerId === null) ? (
+    <label className="dialogue-field">
+      <span>说话实例</span>
+      <select
+        value={dialogue.speakerLayerId === null ? 'missing' : dialogue.speakerLayerId ?? 'auto'}
+        onChange={({ currentTarget }) => {
+          const value = currentTarget.value;
+          report('speaker', () => dialogueStore.update(dialogue.id, value === 'auto'
+            ? { useAutomaticSpeaker: true }
+            : { speakerLayerId: value }), '说话实例设置失败。');
+        }}
+      >
+        {dialogue.speakerLayerId === null && <option value="missing" disabled>待重新指定</option>}
+        <option value="auto">自动</option>
+        {speakerCandidates.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select>
+    </label>
+  ) : null;
+
+  const subtitleVisibilityControl = (
+    <label className="dialogue-field">
+      <span>显示字幕</span>
+      <input
+        type="checkbox"
+        checked={!dialogue.subtitleHidden}
+        onChange={({ currentTarget }) => {
+          const subtitleHidden = !currentTarget.checked;
+          report('style', () => dialogueStore.update(dialogue.id, { subtitleHidden }), '字幕显示设置失败。');
+        }}
+      />
+    </label>
+  );
 
   const updateSubtitleStyle = (patch: SubtitleStylePatch): void => {
     report(
@@ -849,6 +884,7 @@ export function DialogueInspector({
           ) : null}
         </section>
 
+        {subtitleVisibilityControl}
         {subtitleStyleControls}
 
         <section
@@ -1020,6 +1056,7 @@ export function DialogueInspector({
               thumbnails={characterThumbnails}
             />
           </label>
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1123,6 +1160,7 @@ export function DialogueInspector({
           ) : null}
         </div>
 
+        {subtitleVisibilityControl}
         {subtitleStyleControls}
 
         <section
@@ -1313,6 +1351,7 @@ export function DialogueInspector({
             testId="dialogue-inspector-speaker"
             thumbnails={characterThumbnails}
           />
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p className="dialogue-editor-error" role="alert">
               {error.message}
@@ -1417,6 +1456,7 @@ export function DialogueInspector({
           ) : null}
         </div>
 
+        {subtitleVisibilityControl}
         {subtitleStyleControls}
 
         <section
@@ -1613,6 +1653,7 @@ export function DialogueInspector({
               thumbnails={characterThumbnails}
             />
           </label>
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1748,6 +1789,7 @@ export function DialogueInspector({
             onBlur={commitText}
           />
         </label>
+        {subtitleVisibilityControl}
         {subtitleStyleControls}
         {timed ? (
           <div className="dialogue-timing-fields">

@@ -75,6 +75,7 @@ function refineDialogueSpeaker(
     speakerType?: DialogueSpeakerType;
     characterId?: string;
     voiceProfileId?: string;
+    speakerLayerId?: string | null;
   },
   context: z.RefinementCtx,
 ): void {
@@ -91,6 +92,13 @@ function refineDialogueSpeaker(
         code: 'custom',
         message: 'Narration dialogue must not reference a voice profile.',
         path: ['voiceProfileId'],
+      });
+    }
+    if (dialogue.speakerLayerId !== undefined) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Narration dialogue cannot bind a stage instance.',
+        path: ['speakerLayerId'],
       });
     }
     return;
@@ -128,6 +136,8 @@ export const DialogueV22Schema = z
     characterId: IdSchema.optional(),
     voiceProfileId: IdSchema.optional(),
     audioClipId: IdSchema.optional(),
+    speakerLayerId: IdSchema.nullable().optional(),
+    subtitleHidden: z.boolean().optional(),
   })
   .strict()
   .superRefine(refineDialogueSpeaker)

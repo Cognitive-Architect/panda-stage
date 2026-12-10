@@ -148,6 +148,9 @@ export class DialogueStore {
     input: {
       speakerType?: 'character' | 'narrator';
       characterId?: string;
+      speakerLayerId?: string;
+      useAutomaticSpeaker?: boolean;
+      subtitleHidden?: boolean;
       text?: string;
     },
   ): void {

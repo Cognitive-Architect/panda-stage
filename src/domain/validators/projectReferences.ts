@@ -852,6 +852,18 @@ export function validateProjectReferences(
           `Dialogue references unknown audio clip: ${dialogue.audioClipId}`,
         );
       }
+      if (typeof dialogue.speakerLayerId === 'string') {
+        const speakerLayer = shot.layers.find((layer) => layer.id === dialogue.speakerLayerId);
+        if (!speakerLayer || speakerLayer.id === shot.backgroundLayerId ||
+          speakerLayer.source.kind !== 'character' ||
+          speakerLayer.source.characterId !== dialogue.characterId) {
+          addIssue(
+            context,
+            [...pathPrefix, 'dialogues', dialogueIndex, 'speakerLayerId'],
+            'Dialogue speaker must reference an occurrence of its Character in the same shot.',
+          );
+        }
+      }
       const boundClip = dialogue.audioClipId === undefined
         ? undefined : audioClips.get(dialogue.audioClipId);
       if (boundClip && boundClip.role !== 'dialogue') {

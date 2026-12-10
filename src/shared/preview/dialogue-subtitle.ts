@@ -12,7 +12,7 @@ export function buildDialogueSubtitleCues(
   dialogues: readonly Dialogue[],
 ): SubtitleCue[] {
   return dialogues
-    .filter((dialogue) => dialogue.endMs > dialogue.startMs)
+    .filter((dialogue) => !dialogue.subtitleHidden && dialogue.endMs > dialogue.startMs)
     .map((dialogue) => ({
       id: dialogue.id,
       startMs: dialogue.startMs,

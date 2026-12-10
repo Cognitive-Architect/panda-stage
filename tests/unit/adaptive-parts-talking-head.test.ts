@@ -6,6 +6,7 @@ import {
   CharacterBoneService,
   CharacterMotionService,
   CharacterService,
+  DialogueService,
   LayerMotionService,
   LayerService,
   PROJECT_SCHEMA_VERSION,
@@ -293,6 +294,10 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     const second = new LayerService().createFromAdaptiveCharacter(project, IDS.shot, setup.characterId, { x: 600, y: 540 });
     const instanceId = second.layer.id;
     project = new CharacterService().setTalkingHeadMotionIntensityPercent(second.project, setup.characterId, 0);
+    const authoredLine = project.shots[0]!.dialogues[0]!;
+    project = new DialogueService().update(project, {
+      shotId: IDS.shot, dialogueId: authoredLine.id, speakerLayerId: instanceId,
+    });
     project = setManualMouthPose(project, IDS.shot, instanceId, poseEventId, { poseId, startMs: 250, endMs: 1000 });
     project = upsertExpressionEventAtTime(project, IDS.shot, instanceId, setup.graphicExprId, 500);
     project = upsertCharacterActionEvent(project, IDS.shot, instanceId, { actionId, startMs: 250, endMs: 1000 });

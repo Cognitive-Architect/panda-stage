@@ -1,5 +1,4 @@
-import { buildDialogueSubtitleCues } from '../shared/preview/dialogue-subtitle';
-import { evaluateSubtitleAtTime } from '../shared/preview/subtitle-engine';
+import { resolveDialogueSpeakerLayer, selectActiveDialogue } from './selectors/dialogue-speaker';
 import { solveCameraCenterForWorldPoint, type CameraView } from './camera-projection';
 import { evaluateLayerMotionAtTime } from './evaluate-layer-motion';
 import { evaluateShotAtTime } from './evaluate-shot-at-time';
@@ -169,8 +168,6 @@ export function prepareSpeakerFocusCamera(
 ): SpeakerFocusCameraPlan {
   const full = fullStageCamera(project.width, project.height);
   const autoFraming = resolveShotAutoFraming(shot);
-  const cues = buildDialogueSubtitleCues(shot.dialogues);
-  const dialogueById = new Map(shot.dialogues.map((dialogue) => [dialogue.id, dialogue]));
   const eventsByLayer = new Map<string, TimelineEvent[]>();
   for (const event of shot.timelineEvents) {
     const events = eventsByLayer.get(event.layerId) ?? [];
@@ -180,23 +177,18 @@ export function prepareSpeakerFocusCamera(
   const context = { project, shot, width: project.width, height: project.height, full, autoFraming, eventsByLayer };
 
   const intentAt = (atMs: number): Layer | null => {
-    const cue = evaluateSubtitleAtTime(cues, atMs);
-    const characterId = cue ? dialogueById.get(cue.id)?.characterId : null;
-    if (!characterId) return null;
+    const dialogue = selectActiveDialogue(shot.dialogues, atMs);
+    if (!dialogue) return null;
     const evaluated = evaluateShotAtTime(shot, atMs, project);
-    const matches = shot.layers.filter((layer) =>
-      layer.source.kind === 'character' &&
-      layer.source.characterId === characterId &&
-      layer.id !== shot.backgroundLayerId &&
-      evaluated.layers.find((candidate) => candidate.id === layer.id)?.visible,
-    );
-    return matches.length === 1 ? matches[0]! : null;
+    return resolveDialogueSpeakerLayer(
+      shot, dialogue, (id) => evaluated.layers.some((layer) => layer.id === id && layer.visible),
+    ) ?? null;
   };
 
   // Every cue boundary and visibility change can alter the winner/occurrence.
   const boundaries = [...new Set([
     0,
-    ...cues.flatMap((cue) => [cue.startMs, cue.endMs]),
+    ...shot.dialogues.flatMap(({ startMs, endMs }) => startMs < endMs ? [startMs, endMs] : []),
     ...shot.timelineEvents
       .filter((event) => event.type === 'visibility')
       .map((event) => event.startMs),

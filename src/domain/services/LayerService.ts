@@ -3873,7 +3873,13 @@ export class LayerService {
       }
       return updatedCandidate;
     });
-    const remainingShot = { ...shot, layers: remaining };
+    const remainingShot = {
+      ...shot,
+      layers: remaining,
+      dialogues: shot.dialogues.map((dialogue) => dialogue.speakerLayerId === layerId
+        ? { ...dialogue, speakerLayerId: null }
+        : dialogue),
+    };
     return this.replaceShot(project, {
       ...remainingShot,
       layers: this.normalizeLayerOrder(

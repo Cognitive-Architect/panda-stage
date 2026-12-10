@@ -145,6 +145,7 @@ import {
   timelineUiStore,
   useTimelineUi,
 } from '../timeline/timelineUiStore';
+import { selectActiveDialogue } from '../../../domain/selectors/dialogue-speaker';
 import { buildDialogueSubtitleCues } from '../../../shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../../../shared/preview/subtitle-engine';
 import type { CanvasDropPreview } from './useCanvasDrop';
@@ -1655,6 +1656,7 @@ export function CanvasStage({
     () => evaluateSubtitleAtTime(subtitleCues, effectivePreviewTimeMs),
     [subtitleCues, effectivePreviewTimeMs],
   );
+  const speechDialogueId = shot && selectActiveDialogue(shot.dialogues, effectivePreviewTimeMs)?.id;
   const temporalContextKey =
     snapshot && shot && editorProjectStore.getProjectInstanceId() !== null
       ? `${snapshot.project.id}:${snapshot.projectRoot}:${editorProjectStore.getProjectInstanceId()}:${shot.id}`
@@ -1838,18 +1840,18 @@ export function CanvasStage({
     if (!readAssemblyParts || !snapshot || !shot || positionAuthoringSession || flaGraphicEditScope) return;
     readAssemblyParts.current = (sourceSnapshot, address) => {
       if (sourceSnapshot !== snapshot || address.shotId !== shot.id || address.layerId !== selectedLayerId) return new Map();
-      const displayed = evaluateEditorCanvasShot(snapshot.project, shot, timelineUi.currentTimeMs, activeCue?.id ?? null, dialogueSilence)
+      const displayed = evaluateEditorCanvasShot(snapshot.project, shot, timelineUi.currentTimeMs, selectActiveDialogue(shot.dialogues, timelineUi.currentTimeMs)?.id ?? null, dialogueSilence)
         .layers.find(({ id }) => id === address.layerId);
       return displayed ? resolveCharacterArmAssemblyParts(snapshot.project, address, displayed) : new Map();
     };
     return () => { readAssemblyParts.current = undefined; };
-  }, [activeCue?.id, dialogueSilence, flaGraphicEditScope, positionAuthoringSession, readAssemblyParts, selectedLayerId, shot, snapshot, timelineUi.currentTimeMs]);
+  }, [dialogueSilence, flaGraphicEditScope, positionAuthoringSession, readAssemblyParts, selectedLayerId, shot, snapshot, timelineUi.currentTimeMs]);
 
   const temporalCanvasModel = useMemo(
     () =>
       snapshot && shot && effectivePreviewProject && effectivePreviewShot
         ? buildEditorTemporalCanvasModel({
-            activeDialogueId: activeCue?.id ?? null,
+            activeDialogueId: speechDialogueId ?? null,
             cameraViewActive,
             dialogueSilence,
             currentTimeMs: effectivePreviewTimeMs,
@@ -1869,7 +1871,7 @@ export function CanvasStage({
           })
         : null,
     [
-      activeCue?.id,
+      speechDialogueId,
       cameraViewActive,
       dialogueSilence,
       effectivePreviewProject,

@@ -30,7 +30,7 @@ const RIGHT_ACTIVITIES: readonly {
   label: string;
   icon: LucideIcon;
 }[] = [
-  { id: 'subtitles', label: '字幕', icon: MessageCircleMore },
+  { id: 'subtitles', label: '对白', icon: MessageCircleMore },
   { id: 'properties', label: '属性', icon: SlidersHorizontal },
   { id: 'tools', label: '工具', icon: Wrench },
 ];

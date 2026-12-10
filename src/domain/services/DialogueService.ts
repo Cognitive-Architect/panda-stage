@@ -1,3 +1,4 @@
+import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
 import {
   reconcileDialogueMouthPoses,
   type DialogueMouthPoseMove,
@@ -108,6 +109,9 @@ export interface UpdateDialogueInput {
   speakerType?: DialogueSpeakerType;
   characterId?: string;
   text?: string;
+  speakerLayerId?: string;
+  useAutomaticSpeaker?: boolean;
+  subtitleHidden?: boolean;
 }
 
 export interface DialogueTextMatch {
@@ -539,7 +543,8 @@ export class DialogueService {
     const dialogue = this.dialogue(shot, input.dialogueId);
     let next: Dialogue = dialogue;
     if (input.text !== undefined) {
-      next = { ...next, text: this.validText(input.text) };
+      const text = this.validText(input.text);
+      if (text !== next.text) next = { ...next, text };
     }
     const requestedSpeakerType =
       input.speakerType ??
@@ -553,6 +558,23 @@ export class DialogueService {
         input.characterId ?? dialogue.characterId,
       );
     }
+    if (input.useAutomaticSpeaker) {
+      if (next.speakerLayerId !== undefined) {
+        next = { ...next };
+        delete next.speakerLayerId;
+      }
+    } else if (input.speakerLayerId !== undefined && input.speakerLayerId !== next.speakerLayerId) {
+      if (!dialogueSpeakerCandidates(shot, next.characterId).some(({ id }) => id === input.speakerLayerId)) {
+        throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '请选择当前镜头中的说话实例。');
+      }
+      next = { ...next, speakerLayerId: input.speakerLayerId };
+    }
+    if (input.subtitleHidden !== undefined && input.subtitleHidden !== (next.subtitleHidden ?? false)) {
+      next = { ...next };
+      if (input.subtitleHidden) next.subtitleHidden = true;
+      else delete next.subtitleHidden;
+    }
+    if (next === dialogue) return project;
     return this.replaceShot(project, shot.id, {
       ...shot,
       dialogues: shot.dialogues.map((candidate) =>
@@ -1504,6 +1526,7 @@ export class DialogueService {
     };
     delete narration.characterId;
     delete narration.voiceProfileId;
+    delete narration.speakerLayerId;
     return narration;
   }
 
@@ -1526,6 +1549,9 @@ export class DialogueService {
       voiceProfileId: this.characterVoiceProfileId(dialogue, character),
     };
     delete next.speakerType;
+    if (character.id !== dialogue.characterId && next.speakerLayerId !== undefined) {
+      next.speakerLayerId = null;
+    }
     return next;
   }
 

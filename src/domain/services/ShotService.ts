@@ -297,6 +297,9 @@ function cloneShotContent(
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
       id: dialogueIds.get(dialogue.id)!,
+      ...(typeof dialogue.speakerLayerId === 'string'
+        ? { speakerLayerId: layerIds.get(dialogue.speakerLayerId) ?? null }
+        : {}),
       audioClipId:
         dialogue.audioClipId === undefined
           ? undefined
