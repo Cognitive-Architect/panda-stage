@@ -850,10 +850,19 @@ export function EditorShell({
   const workbench = useRef<WorkbenchControls>(null);
   const resourceCommands = useRef<ResourceCommands>(null);
   const rightWorkspace = useRef<RightWorkspaceHandle>(null);
+  const [creativeStagePick, setCreativeStagePick] = useState<ActionWorkbench['stagePick']>(null);
+  const pickSerial = useRef(0);
+  const clearCreativeStagePick = useCallback(() => {
+    pickSerial.current++;
+    setCreativeStagePick(null);
+  }, []);
   const [panelVisibility, setPanelVisibility] = useState<Partial<Record<WorkbenchPanel, boolean>>>({});
   const updatePanelVisibility = useCallback((panel: WorkbenchPanel, visible: boolean) => {
+    // Dockview parks the mounted canvas. Revoke the callback at the hide
+    // event, rather than letting it resume when the same canvas is shown.
+    if (panel === 'stage' && !visible) clearCreativeStagePick();
     setPanelVisibility(current => current[panel] === visible ? current : { ...current, [panel]: visible });
-  }, []);
+  }, [clearCreativeStagePick]);
   const projectSnapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -1002,8 +1011,6 @@ export function EditorShell({
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
   const [staticArrayDraft, setStaticArrayDraft] = useState<StaticArrayStageDraft | null>(null);
   const [builtinActionDraft, setBuiltinActionDraft] = useState<BuiltinActionDraft | null>(null);
-  const [creativeStagePick, setCreativeStagePick] = useState<ActionWorkbench['stagePick']>(null);
-  const pickSerial = useRef(0);
   const [curveMotionStageDraft, setCurveMotionStageDraft] = useState<CurveMotionStageDraft | null>(null);
   const [layerEffectPreview, setLayerEffectPreview] = useState<LayerEffectPreview | null>(null);
   const [animationCurveDraft, setAnimationCurveDraft] = useState<AnimationCurveDraft | null>(null);
@@ -2441,8 +2448,7 @@ export function EditorShell({
   };
 
   const closeCreativeDraft = () => {
-    pickSerial.current++;
-    setCreativeStagePick(null);
+    clearCreativeStagePick();
     setBuiltinActionDraft(null);
     setCreativeTool(null);
     setStaticArrayDraft(null);
@@ -2457,8 +2463,8 @@ export function EditorShell({
       editorProjectStore.getSnapshot()?.project.shots.find(({ id }) => id === scope.shotId), targets,
     );
     if (!hasLiveTarget()) return;
-    const token = ++pickSerial.current;
     workbench.current?.show('stage');
+    const token = ++pickSerial.current;
     setCreativeStagePick({ kind, accept: (hit) => {
       const now = currentActionScope();
       if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId ||
@@ -2572,9 +2578,8 @@ export function EditorShell({
       : hasEditableCreativeTarget(builtinDraftShot, builtinActionDraft?.layerIds ?? []));
   useEffect(() => {
     if (!creativeStagePick || canUseCreativeStagePick) return;
-    pickSerial.current++;
-    setCreativeStagePick(null);
-  }, [canUseCreativeStagePick, creativeStagePick]);
+    clearCreativeStagePick();
+  }, [canUseCreativeStagePick, clearCreativeStagePick, creativeStagePick]);
   const actionWorkbench: ActionWorkbench = {
     openLibrary: () => {
       workbench.current?.show('assets');
@@ -2584,7 +2589,7 @@ export function EditorShell({
     openTool: openCreativeTool,
     previewPreset: (presetId) => runBuiltinFromLibrary(presetId, true),
     quickApply: (presetId) => runBuiltinFromLibrary(presetId, false),
-    stagePick: canUseCreativeStagePick ? creativeStagePick : null,
+    stagePick: canUseCreativeStagePick && panelVisibility.stage !== false ? creativeStagePick : null,
   };
 
   const startCandidateExport = async (candidate: {
