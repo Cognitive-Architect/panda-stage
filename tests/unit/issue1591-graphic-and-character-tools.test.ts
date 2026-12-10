@@ -251,7 +251,7 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
         ),
       );
       const control = () => host.querySelector<HTMLElement>('[data-testid="graphic-frame-at-time"]')!;
-      const openPicker = [...control().querySelectorAll('button')].find((b) => b.textContent === '选择显示帧')!;
+      const openPicker = [...control().querySelectorAll('button')].find((b) => b.textContent === '帧选择器')!;
       await act(async () => openPicker.click());
       const syncDetails = control().querySelector<HTMLDetailsElement>('[data-testid="graphic-playback-sync"]')!;
       await act(async () => {
@@ -407,7 +407,9 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       );
       expect(add0).toBeDefined();
       await act(async () => add0!.click());
-      expect(keySection().textContent).toContain('当前有键');
+      expect(keySection().dataset.keyState).toBe('key');
+      expect(keySection().textContent).not.toContain('当前有键');
+      expect(trigger().title).toBe('当前有键');
       expect(host.querySelector<HTMLElement>('.image-property-animation-status')?.dataset.animationState).toBe('key');
 
       await act(async () => timelineUiStore.seek(1000, 3000));
@@ -518,11 +520,11 @@ describe('issue #1591 R02/R03 and professional task routing', () => {
       );
 
       const control = () => host.querySelector<HTMLElement>('[data-testid="graphic-frame-at-time"]')!;
-      const openPickerBtn = [...control().querySelectorAll('button')].find((b) => b.textContent === '选择显示帧')!;
+      const openPickerBtn = [...control().querySelectorAll('button')].find((b) => b.textContent === '帧选择器')!;
       await act(async () => openPickerBtn.click());
 
       // Pin Graphic A
-      const pinBtn = [...control().querySelectorAll('button')].find((b) => b.textContent?.includes('固定'))!;
+      const pinBtn = control().querySelector<HTMLButtonElement>('[data-testid="graphic-frame-target-pin"]')!;
       expect(pinBtn).toBeDefined();
       await act(async () => pinBtn.click());
 

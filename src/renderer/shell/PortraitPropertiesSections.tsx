@@ -5,7 +5,6 @@ import {
 } from '../features/properties/LayerBackgroundControl';
 import { LayerOrderControls } from '../features/properties/LayerOrderControls';
 import { ShotLayerListPanel } from '../features/properties/ShotLayerListPanel';
-import { AnimationPlaybackControls } from '../features/properties/AnimationPlaybackControls';
 import {
   LayerTransformPanel,
   useLayerTransformController,
@@ -19,8 +18,8 @@ export interface PortraitPropertiesSectionsProps {
   parentControl?: ReactNode;
   effectsControl?: ReactNode;
   groups?: InspectorPropertyGroups;
-  separatePlayback?: boolean;
   imagePropertyMenu?: boolean;
+  preciseTransformDraft?: boolean;
   imageKeyControl?: ReactNode;
   editingSuspended?: boolean;
   onGroupToggle?: (group: InspectorPropertyGroup, open: boolean) => void;
@@ -37,8 +36,8 @@ export function PortraitPropertiesSections({
   parentControl,
   effectsControl,
   groups,
-  separatePlayback = false,
   imagePropertyMenu = false,
+  preciseTransformDraft,
   imageKeyControl,
   editingSuspended,
   onGroupToggle,
@@ -51,6 +50,7 @@ export function PortraitPropertiesSections({
     compact: true,
     commitBoundaryRef: sectionsRef,
     editingSuspended,
+    preciseTransformDraft,
   });
 
   return (
@@ -70,19 +70,11 @@ export function PortraitPropertiesSections({
           compact
           controller={transformController}
           directNumericEditing={imagePropertyMenu}
+          keyControls={imageKeyControl}
           showLockControl={false}
           showResetTransform
         />
-        {imageKeyControl}
-        {!separatePlayback && <AnimationPlaybackControls />}
       </details>
-      {separatePlayback && <details className="right-inspector-section" data-testid="right-inspector-playback-section"
-        open={groups?.playback}
-        onToggle={event => onGroupToggle?.('playback', event.currentTarget.open)}
-      >
-        <summary>播放</summary>
-        <AnimationPlaybackControls />
-      </details>}
       {parentControl && <details className="right-inspector-section" data-testid="right-inspector-parent-section"
         open={groups?.parent}
         onToggle={event => onGroupToggle?.('parent', event.currentTarget.open)}

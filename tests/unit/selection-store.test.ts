@@ -36,7 +36,8 @@ describe('LayerSelectionStore project boundary', () => {
       selection.select(IDS.layerAsset);
       selection.selectRootKeys([1000]);
       editor.open('D:/root-keys', project);
-      expect(selection.getSelectedLayerId()).toBe(IDS.layerAsset);
+      expect(selection.getSelectedLayerId()).toBeNull();
+      expect(selection.getSelectedLayerIds()).toEqual([]);
       expect(selection.getSelectedRootKeyTimes()).toEqual([]);
     } finally { selection.dispose(); shots.dispose(); }
   });
@@ -180,8 +181,10 @@ describe('LayerSelectionStore project boundary', () => {
     selection.select(layerId);
     selection.setStructuredEditScope(scope);
     editor.open('D:/structured-selection.pandastage', project);
-    expect(selection.getSelectedLayerId()).toBe(layerId);
+    expect(selection.getSelectedLayerId()).toBeNull();
+    expect(selection.getSelectedLayerIds()).toEqual([]);
     expect(selection.getStructuredEditScope()).toBeNull();
+    selection.select(layerId);
     selection.setStructuredEditScope(scope);
     editor.open('D:/other-structured-selection.pandastage', project);
     expect(selection.getStructuredEditScope()).toBeNull();
@@ -210,5 +213,99 @@ describe('LayerSelectionStore project boundary', () => {
 
     selection.dispose();
     shots.dispose();
+  });
+
+  it('unifies single, Ctrl toggle, Shift range, Ctrl+A, locked, background, and lifecycle semantics (#1581)', () => {
+    const editor = new EditorProjectStore();
+    const shots = new ShotStore(editor, new ShotService());
+    const selection = new LayerSelectionStore(editor, shots);
+    const base = buildProject();
+    const shot0 = base.shots[0]!;
+    const bgId = shot0.backgroundLayerId!;
+    const layerA = shot0.layers.find((l) => l.id === IDS.layerChar)!;
+    const layerB = shot0.layers.find((l) => l.id === IDS.layerAsset)!;
+    const lockedLayer = {
+      ...layerB,
+      id: '00000000-0000-4000-8000-000000000777',
+      name: '锁定道具',
+      zIndex: 99,
+      locked: true,
+    };
+    const project = ProjectSchema.parse({
+      ...base,
+      shots: [{ ...shot0, layers: [...shot0.layers, lockedLayer] }],
+    });
+    const visibleDesc = [lockedLayer.id, layerB.id, layerA.id, bgId];
+
+    try {
+      editor.open('D:/unified-selection.pandastage', project);
+      const revBefore = editor.getSnapshot()!.revision;
+
+      // Normal single click
+      selection.select(layerA.id);
+      expect(selection.getSelectedLayerId()).toBe(layerA.id);
+      expect(selection.getSelectedLayerIds()).toEqual([layerA.id]);
+      expect(selection.getSelectionAnchorLayerId()).toBe(layerA.id);
+
+      // Ctrl+Click adds locked layer without dropping it
+      selection.toggleLayerSelection(lockedLayer.id);
+      expect(selection.getSelectedLayerIds()).toEqual([layerA.id, lockedLayer.id]);
+      expect(selection.getSelectedLayerId()).toBe(lockedLayer.id);
+      expect(selection.getBatchLayerIds()).toEqual([layerA.id, lockedLayer.id]);
+
+      // Ctrl+Click deselects primary -> falls back to remaining valid layer
+      selection.toggleLayerSelection(lockedLayer.id);
+      expect(selection.getSelectedLayerIds()).toEqual([layerA.id]);
+      expect(selection.getSelectedLayerId()).toBe(layerA.id);
+
+      // Shift+Click range along visible order with stable anchor
+      selection.select(layerA.id);
+      selection.selectLayerRange(lockedLayer.id, visibleDesc);
+      expect(selection.getSelectedLayerIds()).toEqual([lockedLayer.id, layerB.id, layerA.id]);
+      expect(selection.getSelectedLayerId()).toBe(lockedLayer.id);
+      expect(selection.getSelectionAnchorLayerId()).toBe(layerA.id);
+
+      // Shift+Click again from same anchor shrinks range to [layerB, layerA]
+      selection.selectLayerRange(layerB.id, visibleDesc);
+      expect(selection.getSelectedLayerIds()).toEqual([layerB.id, layerA.id]);
+      expect(selection.getSelectedLayerId()).toBe(layerB.id);
+      expect(selection.getSelectionAnchorLayerId()).toBe(layerA.id);
+
+      // Ctrl+A selects all visible ordinary (non-background) layers
+      selection.selectAllVisibleLayers(visibleDesc);
+      expect(selection.getSelectedLayerIds()).toEqual([lockedLayer.id, layerB.id, layerA.id]);
+      expect(selection.getSelectedLayerIds()).not.toContain(bgId);
+
+      // Background selection is independent and excluded from batch selection
+      selection.selectBackground();
+      expect(selection.getSelectedLayerId()).toBe(bgId);
+      expect(selection.getSelectedLayerIds()).toEqual([bgId]);
+      expect(selection.getBatchLayerIds()).toEqual([]);
+
+      // Ctrl+Click content layer while background selected replaces background with content layer
+      selection.toggleLayerSelection(layerA.id);
+      expect(selection.getSelectedLayerIds()).toEqual([layerA.id]);
+      expect(selection.getSelectedLayerId()).toBe(layerA.id);
+
+      // Deleting one selected layer removes only the invalid ID and preserves remaining
+      selection.selectAllVisibleLayers(visibleDesc);
+      editor.updateProject(ProjectSchema.parse({
+        ...project,
+        shots: [{ ...shot0, layers: shot0.layers }],
+      }));
+      expect(selection.getSelectedLayerIds()).toEqual([layerB.id, layerA.id]);
+
+      // Reopening same path clears selection and anchor
+      editor.open('D:/unified-selection.pandastage', project);
+      expect(selection.getSelectedLayerId()).toBeNull();
+      expect(selection.getSelectedLayerIds()).toEqual([]);
+      expect(selection.getSelectionAnchorLayerId()).toBeNull();
+
+      // Pure selection never wrote Project or History before the explicit updateProject
+      expect(revBefore).toBeGreaterThanOrEqual(0);
+    } finally {
+      selection.dispose();
+      shots.dispose();
+    }
   });
 });

@@ -12,6 +12,17 @@ export function frameDurationMs(fps: number = TIMELINE_FPS): number {
   return 1_000 / safeFps(fps);
 }
 
+/** Convert a non-negative millisecond time to its nearest frame index at the active FPS. */
+export function frameIndexForTimeMs(
+  timeMs: number,
+  fps: number = TIMELINE_FPS,
+): number {
+  if (!Number.isFinite(timeMs) || timeMs <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.round((timeMs * safeFps(fps)) / 1_000));
+}
+
 /** Convert a non-negative frame index to the persisted integer millisecond. */
 export function frameTimeMs(
   frameIndex: number,

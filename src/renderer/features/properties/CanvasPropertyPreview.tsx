@@ -8,6 +8,7 @@ export interface CanvasPropertyPreview {
   shotId: string;
   layerId: string | null;
   previewTimeMs?: number;
+  batchScope?: { ids: readonly string[]; autoKey: boolean };
   timeMs: number;
 }
 

@@ -5,7 +5,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
-import { BatchLayerControls } from '../../src/renderer/features/properties/BatchLayerControls';
+import { ShotLayerListPanel } from '../../src/renderer/features/properties/ShotLayerListPanel';
+import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { ResourceActivityDock } from '../../src/renderer/shell/ResourceActivityDock';
 import { RightWorkspace } from '../../src/renderer/shell/RightWorkspace';
@@ -191,7 +192,7 @@ describe('SYNC-03 workbench entries', () => {
     expect(after.dirty).toBe(false);
   });
 
-  it('exposes six-way align, distribute, equal height and staging in the multi-layer inspector', async () => {
+  it('exposes six-way align, distribute, equal height and staging in the formal layer-selection toolbar', async () => {
     // Two content layers: the background layer is not a batch target.
     const base = migrateProject(exampleProject as never);
     const baseShot = base.shots[0]!;
@@ -221,39 +222,22 @@ describe('SYNC-03 workbench entries', () => {
       .sort((left, right) => left.zIndex - right.zIndex);
     expect(layers).toHaveLength(2);
 
-    act(() => {
-      root.render(
-        createElement(BatchLayerControls, {
-          snapshot,
-          shotId: shot.id,
-          layers,
-        }),
-      );
-    });
-
-    const details = container.querySelector<HTMLElement>(
-      '[data-testid="batch-layer-controls"]',
-    );
-    expect(details).not.toBeNull();
-    details!.querySelector('summary')!.click();
-    const checkboxes = Array.from(
-      container.querySelectorAll<HTMLInputElement>(
-        '[data-testid="batch-layer-controls"] input[type="checkbox"]',
-      ),
-    );
-    expect(checkboxes).toHaveLength(2);
+    await act(async () => { root.render(createElement(ShotLayerListPanel)); });
+    const name = (id: string) => container.querySelector<HTMLButtonElement>(
+      `[data-testid="layer-list-row-${id}"] .workbench-layer-name`,
+    )!;
+    await act(async () => name(layers[0]!.id).click());
     await act(async () => {
-      checkboxes[0]!.closest('label')!.click();
-      checkboxes[1]!.closest('label')!.click();
+      name(layers[1]!.id).dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
     });
-    expect(checkboxes[0]!.checked).toBe(true);
-    expect(checkboxes[1]!.checked).toBe(true);
-
+    expect(selectionStore.getSelectedLayerIds()).toEqual(layers.map(({ id }) => id));
+    const tab = container.querySelector<HTMLButtonElement>('[data-testid="layer-batch-tab-layout"]')!;
+    await act(async () => tab.click());
     const alignGroup = container.querySelector(
-      '[data-testid="batch-layer-controls"] [aria-label="六向对齐"]',
+      '[data-testid="layer-batch-layout-section"] [aria-label="六向对齐"]',
     );
     const distributeGroup = container.querySelector(
-      '[data-testid="batch-layer-controls"] [aria-label="均分、等高与站位"]',
+      '[data-testid="layer-batch-layout-section"] [aria-label="均分、等高与站位"]',
     );
     expect(alignGroup?.querySelectorAll('button')).toHaveLength(6);
     expect(distributeGroup?.querySelectorAll('button')).toHaveLength(4);

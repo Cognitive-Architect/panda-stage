@@ -7,6 +7,8 @@ import {
   ArrowDown,
   ArrowUp,
   BringToFront,
+  ClipboardPaste,
+  Copy,
   Lock,
   SendToBack,
   ShieldCheck,
@@ -18,14 +20,24 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { DecorativeIcon } from '../../ui';
+import { Button, DecorativeIcon } from '../../ui';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget, type ImeKeyboardEvent } from '../../ui/keyboard';
 import { timelineUiStore } from '../timeline/timelineUiStore';
+import {
+  analyzeLayerDeleteImpact,
+  sameLayerDeleteImpact,
+  type LayerDeleteImpact,
+} from './layerDeleteSafety';
+import './inspector-layer-details.css';
 
 export function isShotListKeyboardTarget(target: EventTarget | null): boolean {
   return typeof Element !== 'undefined' && target instanceof Element &&
     Boolean(target.closest('[data-shot-list-keyboard-scope="true"]'));
+}
+export function isLayerListKeyboardTarget(target: EventTarget | null): boolean {
+  return typeof Element !== 'undefined' && target instanceof Element &&
+    Boolean(target.closest('[data-layer-list-keyboard-scope="true"]'));
 }
 export function shouldDeleteSelectedLayer(
   event: Pick<KeyboardEvent, 'key' | 'target' | 'defaultPrevented'> & ImeKeyboardEvent,
@@ -40,7 +52,8 @@ export function shouldDeleteSelectedLayer(
     !isImeComposingEvent(event) &&
     !isEditableKeyboardTarget(event.target) &&
     !isMenuOrModalKeyboardTarget(event.target) &&
-    !isShotListKeyboardTarget(event.target)
+    !isShotListKeyboardTarget(event.target) &&
+    !isLayerListKeyboardTarget(event.target)
   );
 }
 
@@ -144,16 +157,22 @@ export function LayerOrderControls({
     Boolean(backgroundLayerSelected) ||
     Boolean(shot && layer && shot.backgroundLayerId === layer.id);
   const [status, setStatus] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<{
+    projectInstanceId: number | null;
+    shotId: string;
+    layerId: string;
+    impact: LayerDeleteImpact;
+  } | null>(null);
   const [, refreshClipboard] = useState(0);
   const clipboardActions = shot && (layer || layerStore.hasLayerClipboard()) ? (
-    <div className="layer-order-actions">
-      <button type="button" data-ui-button data-ui-variant="secondary" disabled={!layer || isBackgroundLayer || layer.locked}
+    <div className="layer-order-actions layer-clipboard-actions inspector-layer-actions">
+      <Button type="button" variant="secondary" disabled={!layer || isBackgroundLayer || layer.locked}
         onClick={() => {
           if (!layer) return;
           layerStore.copyLayer(layer.id, timelineUiStore.getSnapshot().currentTimeMs);
           refreshClipboard((value) => value + 1);
-        }}>复制图层</button>
-      <button type="button" data-ui-button data-ui-variant="secondary" disabled={!layerStore.hasLayerClipboard()}
+        }}><DecorativeIcon icon={Copy} size={14} />复制图层</Button>
+      <Button type="button" variant="secondary" disabled={!layerStore.hasLayerClipboard()}
         onClick={() => {
           try {
             layerStore.pasteLayer();
@@ -161,7 +180,7 @@ export function LayerOrderControls({
           } catch (error) {
             setStatus(error instanceof Error ? error.message : '无法粘贴图层。');
           }
-        }}>粘贴图层</button>
+        }}><DecorativeIcon icon={ClipboardPaste} size={14} />粘贴图层</Button>
     </div>
   ) : null;
   const orderedContent =
@@ -172,22 +191,132 @@ export function LayerOrderControls({
     ? orderedContent.findIndex((candidate) => candidate.id === layer.id)
     : -1;
 
-  const deleteLayer = (): void => {
-    if (!layer) return;
-    if (isBackgroundLayer) {
+  useEffect(() => {
+    if (!pendingDelete) return;
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const target = shot?.layers.find((candidate) => candidate.id === pendingDelete.layerId);
+    if (
+      !shot ||
+      liveInstanceId !== pendingDelete.projectInstanceId ||
+      shot.id !== pendingDelete.shotId ||
+      selectedLayerId !== pendingDelete.layerId ||
+      !target ||
+      shot.backgroundLayerId === target.id ||
+      target.locked
+    ) {
+      setPendingDelete(null);
+    }
+  }, [pendingDelete, selectedLayerId, shot]);
+
+  const activePendingDelete =
+    pendingDelete &&
+    shot &&
+    layer &&
+    pendingDelete.projectInstanceId === editorProjectStore.getProjectInstanceId() &&
+    pendingDelete.shotId === shot.id &&
+    pendingDelete.layerId === layer.id &&
+    !isBackgroundLayer &&
+    !layer.locked
+      ? pendingDelete
+      : null;
+
+  const commitDeleteLayer = (confirmedImpact?: LayerDeleteImpact): void => {
+    const liveInstanceId = editorProjectStore.getProjectInstanceId();
+    const liveSnapshot = editorProjectStore.getSnapshot();
+    const liveShot = liveSnapshot?.project.shots.find((candidate) => candidate.id === shot?.id);
+    const liveLayer = liveShot?.layers.find((candidate) => candidate.id === layer?.id);
+    if (!liveShot || !liveLayer || shotStore.getCurrentShotId() !== liveShot.id) {
+      setPendingDelete(null);
+      return;
+    }
+    if (liveShot.backgroundLayerId === liveLayer.id) {
+      setPendingDelete(null);
       setStatus('正式背景不能在此进行排序或删除。');
       return;
     }
+    if (confirmedImpact) {
+      if (
+        !activePendingDelete ||
+        liveInstanceId !== activePendingDelete.projectInstanceId ||
+        liveShot.id !== activePendingDelete.shotId ||
+        liveLayer.id !== activePendingDelete.layerId
+      ) {
+        setPendingDelete(null);
+        return;
+      }
+      const liveImpact = analyzeLayerDeleteImpact(liveShot, liveLayer.id);
+      if (!liveImpact || !liveImpact.canDelete) {
+        setPendingDelete(null);
+        if (liveImpact?.blockedReason) setStatus(liveImpact.blockedReason);
+        return;
+      }
+      if (liveImpact.requiresConfirmation && !sameLayerDeleteImpact(confirmedImpact, liveImpact)) {
+        setPendingDelete({ ...activePendingDelete, impact: liveImpact });
+        return;
+      }
+    }
     try {
-      layerStore.deleteLayer(layer.id, timelineUiStore.getSnapshot().currentTimeMs);
-      selectionStore.clear();
-      setStatus(getLayerDeleteSuccessStatus(layer.name, presentation));
+      layerStore.deleteLayer(liveLayer.id, timelineUiStore.getSnapshot().currentTimeMs);
+      setPendingDelete(null);
+      setStatus(getLayerDeleteSuccessStatus(liveLayer.name, presentation));
     } catch (error) {
       setStatus(
         error instanceof Error ? error.message : '图层删除失败。',
       );
     }
   };
+
+  const deleteLayer = (): void => {
+    const liveShot = editorProjectStore
+      .getSnapshot()
+      ?.project.shots.find((candidate) => candidate.id === shot?.id);
+    const liveLayer = liveShot?.layers.find((candidate) => candidate.id === layer?.id);
+    if (!liveLayer || !liveShot) return;
+    if (liveShot.backgroundLayerId === liveLayer.id) {
+      setStatus('正式背景不能在此进行排序或删除。');
+      return;
+    }
+    const impact = analyzeLayerDeleteImpact(liveShot, liveLayer.id);
+    if (!impact) return;
+    if (!impact.canDelete) {
+      setStatus(impact.blockedReason ?? '图层当前无法删除。');
+      return;
+    }
+    if (impact.requiresConfirmation) {
+      setPendingDelete({
+        projectInstanceId: editorProjectStore.getProjectInstanceId(),
+        shotId: liveShot.id,
+        layerId: liveLayer.id,
+        impact,
+      });
+      return;
+    }
+    commitDeleteLayer();
+  };
+
+  const deleteConfirmBanner = activePendingDelete ? (
+    <div className="layer-delete-confirm" data-testid="layer-order-delete-confirm" role="alert">
+      <p>{activePendingDelete.impact.summary}</p>
+      <div className="layer-order-actions">
+        <button
+          type="button"
+          data-ui-button
+          data-ui-variant="danger"
+          onClick={() => commitDeleteLayer(activePendingDelete.impact)}
+        >
+          确认删除
+        </button>
+        <button
+          type="button"
+          data-ui-button
+          data-ui-variant="secondary"
+          onClick={() => setPendingDelete(null)}
+        >
+          取消
+        </button>
+      </div>
+    </div>
+  ) : null;
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -258,6 +387,7 @@ export function LayerOrderControls({
   if (organizationDocked) {
     return <section className="layer-order-controls">
       {clipboardActions}
+      {deleteConfirmBanner}
       <output data-testid="layer-order-status">{status}</output>
     </section>;
   }
@@ -431,6 +561,7 @@ export function LayerOrderControls({
           </>
         )}
         {clipboardActions}
+        {deleteConfirmBanner}
         <output data-testid="layer-order-status">{status}</output>
       </section>
     );
@@ -523,6 +654,7 @@ export function LayerOrderControls({
         </p>
       ) : null}
       {clipboardActions}
+      {deleteConfirmBanner}
       <output data-testid="layer-order-status">{status}</output>
     </section>
   );

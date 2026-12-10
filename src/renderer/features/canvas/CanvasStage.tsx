@@ -461,6 +461,7 @@ export function CanvasStage({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
+  const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
   const characterNodeSelected = selectedCharacterNodeId !== null && selectedCharacterNodeId !== 'root';
@@ -573,7 +574,12 @@ export function CanvasStage({
   const activePropertyPreview = !playbackActive && !armAssembly && propertyPreview &&
     propertyPreview.instance === projectInstanceId && propertyPreview.revision === snapshot?.revision &&
     propertyPreview.shotId === currentShotId && propertyPreview.layerId === selectedLayerId &&
-    propertyPreview.timeMs === timelineUi.currentTimeMs ? propertyPreview.project : null;
+    propertyPreview.timeMs === timelineUi.currentTimeMs &&
+    (!propertyPreview.batchScope || (
+      propertyPreview.batchScope.ids === selectedLayerIds &&
+      propertyPreview.batchScope.autoKey === timelineUi.layerMotionAutoKey
+    )) ? propertyPreview.project : null;
+  const activeBatchPropertyPreview = propertyPreview?.batchScope ? activePropertyPreview : null;
   const activeLayoutPreview = !playbackActive && !armAssembly && layoutPreview &&
     layoutPreview.projectInstanceId === projectInstanceId &&
     layoutPreview.projectId === snapshot?.project.id &&
@@ -583,7 +589,7 @@ export function CanvasStage({
     layoutPreview.timeMs === timelineUi.currentTimeMs
     ? layoutPreview
     : null;
-  const activeScenePreview = !playbackActive && !armAssembly && scenePreview &&
+  const activeScenePreview = !playbackActive && !armAssembly && !activeBatchPropertyPreview && scenePreview &&
     scenePreview.projectInstanceId === projectInstanceId &&
     scenePreview.projectId === snapshot?.project.id &&
     scenePreview.projectRoot === snapshot?.projectRoot &&
@@ -610,6 +616,7 @@ export function CanvasStage({
     }
   }, [activeCharacterBonePreview, characterBonePreview]);
   const effectiveCameraProject =
+    activeBatchPropertyPreview ??
     activeCameraCurveDraft?.project ??
     activeDepthPreview?.previewProject ??
     activePropertyPreview ??
@@ -619,7 +626,8 @@ export function CanvasStage({
   const effectiveCameraShot =
     effectiveCameraProject?.shots.find(({ id }) => id === currentShotId) ?? shot;
   const propertyCameraTime = activePropertyPreview && propertyPreview?.layerId === null ? propertyPreview.previewTimeMs : undefined;
-  const effectiveCameraTimeMs = activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
+  const effectiveCameraTimeMs = activeBatchPropertyPreview ? timelineUi.currentTimeMs
+    : activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
   const cameraTool = !playbackActive && !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
   const shotCameraPlan = useMemo(
@@ -648,12 +656,15 @@ export function CanvasStage({
   const activeCurveDraft = !playbackActive && !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
-  const effectivePreviewTimeMs = activeScenePreview
-    ? 0
+  const effectivePreviewTimeMs = activeBatchPropertyPreview ? timelineUi.currentTimeMs
+    : activeScenePreview ? 0
     : activeCurveDraft?.timeMs ??
       activeCameraCurveDraft?.timeMs ??
       timelineUi.currentTimeMs;
   const effectivePreviewProject =
+    // The active numeric gesture temporarily owns the canvas; a separate P3
+    // layout draft can resume after cancel without being merged into this edit.
+    activeBatchPropertyPreview ??
     activeScenePreview?.previewProject ??
     activeLayoutPreview?.previewProject ??
     activeDepthPreview?.previewProject ??

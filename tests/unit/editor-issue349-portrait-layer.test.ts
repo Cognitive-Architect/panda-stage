@@ -48,7 +48,7 @@ describe('Issue #349 portrait Properties Layer refinement', () => {
     expect(order).toContain('aria-checked={Boolean(layer?.locked)}');
     expect(order).toContain('layerStore.setLocked');
     expect(order).toContain('layerStore.deleteLayer');
-    expect(order).toContain('selectionStore.clear');
+    expect(order).toContain('analyzeLayerDeleteImpact');
     expect(order).toContain('layer-order-position');
     expect(order).toContain('layer-order-protected-state');
     expect(order).toContain('layer-order-danger-zone');

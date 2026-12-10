@@ -447,6 +447,7 @@ export function CharacterEditor({
 }: CharacterEditorProps): React.JSX.Element {
   const floatHost = useContext(CharacterFloatHost);
   const floatTarget = floatHost?.target ?? null;
+  const isFloatHosted = Boolean(floatHost);
   const setFloatMode = floatHost?.setMode;
   const floatMode = floatEnabled && floatTarget && view === 'detail' && character && character.mode !== 'adaptive-parts'
     ? character.mode : null;
@@ -596,21 +597,40 @@ export function CharacterEditor({
     setHasStartedTalkingHeadMotionPreview(false);
   }, [character?.id, projectInstanceId, projectSnapshot?.projectRoot]);
 
-  useEffect(() => {
-    if (!talkingPreviewPlaying || !hasAvailableTalkingSource || (floatMode && floatOperations !== 'mouth')) {
+  // Closing the resource surface can remove the portal while this editor stays
+  // mounted. Clear transient previews, not workbench tabs or editing drafts.
+  useLayoutEffect(() => {
+    if (!isFloatHosted || floatMode) return;
+    setPreviewExpressionId(undefined);
+    setPreviewMouth(false);
+    setMouthPosePreviewId(undefined);
+    setIsTalkingHeadMotionPreviewing(false);
+    setHasStartedTalkingHeadMotionPreview(false);
+  }, [floatMode, isFloatHosted]);
+
+  const canPlayCentralTalkingPreview = Boolean(
+    floatMode && floatOperations === 'mouth' && hasAvailableTalkingSource,
+  );
+  useLayoutEffect(() => {
+    if (!canPlayCentralTalkingPreview || !talkingPreviewPlaying) {
       setTalkingPreviewPlaying(false);
       setTalkingPreviewElapsedMs(0);
       return undefined;
     }
     const startedAt = performance.now();
+    let active = true;
     let frameId = 0;
     const tick = (now: number): void => {
+      if (!active) return;
       setTalkingPreviewElapsedMs(Math.max(0, now - startedAt));
       frameId = window.requestAnimationFrame(tick);
     };
     frameId = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(frameId);
-  }, [floatMode, floatOperations, hasAvailableTalkingSource, talkingPreviewPlaying]);
+    return () => {
+      active = false;
+      window.cancelAnimationFrame(frameId);
+    };
+  }, [canPlayCentralTalkingPreview, character?.id, projectInstanceId, talkingPreviewPlaying]);
 
   useEffect(() => {
     if (!character) return;
@@ -888,7 +908,7 @@ export function CharacterEditor({
           </button>
         </div>
       </div>
-      {!floatMode && hasStartedTalkingHeadMotionPreview && project ? (
+      {!floatMode && floatEnabled && hasStartedTalkingHeadMotionPreview && project ? (
         <CharacterTalkingHeadMotionPreview
           character={headedCompositeCharacter}
           intensityPercent={talkingHeadMotionIntensityPercent}

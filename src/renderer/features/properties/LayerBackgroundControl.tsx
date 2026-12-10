@@ -12,7 +12,8 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import type { LayerTransformController } from './LayerTransformPanel';
 import { CircleOff, Droplet, Image, ImagePlus, Scan } from 'lucide-react';
-import { DecorativeIcon } from '../../ui';
+import { Button, DecorativeIcon } from '../../ui';
+import './inspector-layer-details.css';
 
 export type LayerBackgroundControlState =
   | 'empty'
@@ -108,7 +109,7 @@ export function LayerOpacityControl({
   );
   return (
     <div className="layer-opacity-control" data-testid="layer-opacity-control">
-      <div className="layer-opacity-label-row">
+      <div className={`layer-opacity-label-row${docked ? ' layer-opacity-compact-row' : ''}`}>
         <label className="layer-opacity-label" htmlFor="layer-opacity-range">
           <span className="ui-icon-label">
             <DecorativeIcon icon={Droplet} size={16} />
@@ -423,7 +424,7 @@ export function LayerBackgroundControl({
                 data-testid="current-background-state"
               >
                 <span>当前背景</span>
-                <strong data-testid="current-background-name">
+                <strong data-testid="current-background-name" title={model.backgroundLayer?.name}>
                   {model.backgroundLayer?.name ?? '未设置'}
                 </strong>
               </div>
@@ -435,7 +436,7 @@ export function LayerBackgroundControl({
               {model.canSelect || model.canSet || model.canClear || model.canFill ? (
                 <div className="layer-background-actions">
                   {model.canSet ? (
-                    <button
+                    <Button
                       aria-label="将选择的图层设为当前镜头背景"
                       className="layer-background-primary"
                       data-testid="set-current-shot-background"
@@ -446,10 +447,10 @@ export function LayerBackgroundControl({
                         <DecorativeIcon icon={ImagePlus} size={16} />
                         <span>设为背景</span>
                       </span>
-                    </button>
+                    </Button>
                   ) : null}
                   {model.canSelect ? (
-                    <button
+                    <Button variant="secondary"
                       aria-label="选择当前镜头背景"
                       data-testid="select-current-shot-background"
                       onClick={selectBackground}
@@ -463,10 +464,10 @@ export function LayerBackgroundControl({
                             : '选择当前背景'}
                         </span>
                       </span>
-                    </button>
+                    </Button>
                   ) : null}
                   {model.canFill ? (
-                    <button
+                    <Button variant="secondary"
                       aria-label="将当前镜头背景填充到画布"
                       data-testid="fill-current-shot-background"
                       onClick={fillBackground}
@@ -476,10 +477,10 @@ export function LayerBackgroundControl({
                         <DecorativeIcon icon={Scan} size={16} />
                         <span>填充画布</span>
                       </span>
-                    </button>
+                    </Button>
                   ) : null}
                   {model.canClear ? (
-                    <button
+                    <Button variant="secondary"
                       aria-label="清除当前镜头背景标识"
                       data-testid="clear-current-shot-background"
                       onClick={clearBackground}
@@ -489,7 +490,7 @@ export function LayerBackgroundControl({
                         <DecorativeIcon icon={CircleOff} size={16} />
                         <span>清除背景</span>
                       </span>
-                    </button>
+                    </Button>
                   ) : null}
                 </div>
               ) : null}
@@ -522,7 +523,7 @@ export function LayerBackgroundControl({
                 <h3>画布背景</h3>
                 <p>为当前镜头选择或更换正式背景。</p>
               </div>
-              <strong data-testid="current-background-name">
+              <strong data-testid="current-background-name" title={model.backgroundLayer?.name}>
                 {model.backgroundLayer?.name ?? '未设置'}
               </strong>
               <div className="layer-background-actions">
@@ -589,7 +590,7 @@ export function LayerBackgroundControl({
           <div>
             <p className="eyebrow">正式背景</p>
             <h3>背景管理</h3>
-            <strong data-testid="current-background-name">
+            <strong data-testid="current-background-name" title={model.backgroundLayer?.name}>
               {model.backgroundLayer?.name ?? '未设置正式背景'}
             </strong>
           </div>

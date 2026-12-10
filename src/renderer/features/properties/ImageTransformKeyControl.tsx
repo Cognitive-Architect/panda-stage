@@ -132,8 +132,9 @@ export function ImageTransformKeyControl({
   };
 
   return (
-    <div className="layer-transform-action-row inspector-keyframe-row" data-testid="inspector-image-keyframes" data-key-state={keyState}>
-      <span className="inspector-keyframe-summary">{label} · {status}</span>
+    <div className="inspector-keyframe-row" data-testid="inspector-image-keyframes" data-key-state={keyState}>
+      {(readOnly || hasDraft || (!rootMotion && timeMs === 0 && !atKey) || !hasMenuActions) &&
+        <span className="inspector-keyframe-summary">{status}</span>}
       {hasMenuActions && <Menu.Root onOpenChange={open => {
         if (open) openedScope.current = scope;
       }}>
@@ -143,6 +144,7 @@ export function ImageTransformKeyControl({
             data-testid="inspector-image-keyframe-menu-trigger"
             data-key-state={keyState}
             aria-label={label + '操作'}
+            title={status}
             disabled={suspended}
             type="button"
             variant="secondary"

@@ -1515,12 +1515,7 @@ export function AssetLibrary({
           importDropRef.current.onDrop(event);
           return;
         }
-        if (draggingAssetId) {
-          event.preventDefault();
-          setStatus(
-            '素材拖动已结束；画布放置将在后续工单提供。',
-          );
-        }
+        if (draggingAssetId) event.preventDefault();
         setDraggingAssetId(null);
         setDragOver(false);
       }}
@@ -1861,14 +1856,8 @@ export function AssetLibrary({
                 onDragEnd={() => {
                   setDraggingAssetId(null);
                   setDragOver(false);
-                  if (!compactImport) setStatus('素材拖动已结束。');
                 }}
-                onDragStart={(assetId) => {
-                  setDraggingAssetId(assetId);
-                  if (!compactImport) setStatus(
-                    '正在拖动素材；载荷仅包含受控身份 ID 和枚举类型。',
-                  );
-                }}
+                onDragStart={setDraggingAssetId}
                 onRebuildThumbnail={(assetId) =>
                   void refreshAssetMetadata(assetId)
                 }
@@ -1964,10 +1953,7 @@ export function AssetLibrary({
         >
           {compactImport ? <h3 id="asset-details-view-heading" className="asset-library-heading-visually-hidden">素材详情</h3> : (
             <div className="asset-details-view-heading">
-              <div>
-              <p className="eyebrow">素材浏览</p>
               <h3 id="asset-details-view-heading">素材详情</h3>
-              </div>
               <button data-testid="asset-details-back" onClick={() => onViewChange('browser')} type="button">
                 返回素材库
               </button>

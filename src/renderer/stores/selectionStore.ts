@@ -1,9 +1,20 @@
-import { toggleSelectionId } from '../ui/selectionIds';
+import { eligibleSelectionIds, sameSelectionIds, toggleSelectionId } from '../ui/selectionIds';
 import {
   EditorProjectStore,
   editorProjectStore,
 } from './EditorProjectStore';
-import { layerCompositeKeyTimes, resolveCharacterBoneTree, type FlaShapeVertexTarget, type Shot } from '../../domain';
+import {
+  animationTargetIdentity,
+  discretePropertyKeyId,
+  layerCompositeKeyTimes,
+  resolveCharacterBoneTree,
+  sameAnimationTarget,
+  type AnimationProperty,
+  type AnimationTargetRef,
+  type DiscretePropertyKeyRef,
+  type FlaShapeVertexTarget,
+  type Shot,
+} from '../../domain';
 import { adaptivePartIdForNodeId, characterPartNodeId, resolveCharacterView, type CharacterNodeId } from '../features/characters/characterView';
 import type { FlaGraphicEditScopeState } from '../features/canvas/flaGraphicEditScope';
 import {
@@ -11,7 +22,122 @@ import {
   type ShotStore,
 } from './shotStore';
 
+export type TimelineTimeSelectionRef =
+  | {
+      readonly kind: 'property-key';
+      readonly layerId: string;
+      readonly target: AnimationTargetRef;
+      readonly property: AnimationProperty;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'opacity-endpoint';
+      readonly layerId: string;
+      readonly eventId: string;
+      readonly endpoint: 'start' | 'end';
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'parent-key';
+      readonly layerId: string;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'depth-key';
+      readonly layerId: string;
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'camera-key';
+      readonly timeMs: number;
+    }
+  | {
+      readonly kind: 'character-source-key';
+      readonly layerId: string;
+      readonly eventId: string;
+      readonly copyId?: string;
+      readonly target: AnimationTargetRef;
+      readonly sourceFrame: number;
+      readonly cycle: number;
+      readonly projectedTimeMs: number;
+    }
+  | {
+      readonly kind: 'clip';
+      readonly clipKind: 'character-action' | 'dialogue' | 'dialogue-audio' | 'bgm' | 'sfx';
+      readonly clipId: string;
+      readonly layerId?: string;
+    };
+
+export function timelineTimeSelectionKey(ref: TimelineTimeSelectionRef): string {
+  switch (ref.kind) {
+    case 'property-key':
+      return `prop:${discretePropertyKeyId(ref)}`;
+    case 'opacity-endpoint':
+      return `opacity:${ref.layerId}:${ref.eventId}:${ref.endpoint}:${ref.timeMs}`;
+    case 'parent-key':
+      return `parent:${ref.layerId}:${ref.timeMs}`;
+    case 'depth-key':
+      return `depth:${ref.layerId}:${ref.timeMs}`;
+    case 'camera-key':
+      return `camera:${ref.timeMs}`;
+    case 'character-source-key':
+      return `src:${ref.layerId}:${ref.eventId}:${ref.copyId ?? ''}:${animationTargetIdentity(ref.target)}:${ref.sourceFrame}:${ref.cycle}`;
+    case 'clip':
+      return `clip:${ref.clipKind}:${ref.clipId}`;
+  }
+}
+
+function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef): boolean {
+  switch (ref.kind) {
+    case 'property-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      const track = layer?.shotMotion?.tracks.find(
+        (t) => t.property === ref.property && sameAnimationTarget(t.target, ref.target),
+      );
+      return Boolean(track?.keys.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'opacity-endpoint': {
+      const event = shot.timelineEvents.find(
+        (e) => e.id === ref.eventId && e.layerId === ref.layerId && e.type === 'opacity',
+      );
+      if (!event || event.type !== 'opacity') return false;
+      return ref.endpoint === 'start' ? event.startMs === ref.timeMs : event.endMs === ref.timeMs;
+    }
+    case 'parent-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      return Boolean(layer?.parentKeys?.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'depth-key': {
+      const layer = shot.layers.find((l) => l.id === ref.layerId);
+      return Boolean(layer?.depthKeys?.some((k) => k.timeMs === ref.timeMs));
+    }
+    case 'camera-key':
+      return Boolean(shot.camera?.keys?.some((k) => k.timeMs === ref.timeMs));
+    case 'character-source-key': {
+      return shot.timelineEvents.some(
+        (e) => e.id === ref.eventId && e.type === 'character-action' && e.layerId === ref.layerId,
+      );
+    }
+    case 'clip': {
+      if (ref.clipKind === 'character-action') {
+        return shot.timelineEvents.some(
+          (e) => e.type === 'character-action' && e.id === ref.clipId,
+        );
+      }
+      if (ref.clipKind === 'dialogue') {
+        return shot.dialogues.some((d) => d.id === ref.clipId);
+      }
+      if (ref.clipKind === 'dialogue-audio') {
+        return shot.audioClips.some((c) => c.id === ref.clipId && c.role === 'dialogue');
+      }
+      return shot.audioClips.some((c) => c.id === ref.clipId && c.role === ref.clipKind);
+    }
+  }
+}
+
 type Listener = () => void;
+
+const EMPTY_LAYER_IDS: readonly string[] = [];
 
 interface SelectionContext {
   projectInstanceId: number | null;
@@ -104,9 +230,13 @@ export class LayerSelectionStore {
   private selectedFlaShapeVertex: FlaShapeVertexTarget | null = null;
   private flaShapeTweenHintEditActive = false;
   private selectedLayerId: string | null = null;
-  private batchLayerIds: readonly string[] = [];
-  private batchContext: SelectionContext | null = null;
+  private selectedLayerIds: readonly string[] = [];
+  private selectionAnchorLayerId: string | null = null;
   private selectedContext: SelectionContext | null = null;
+  /** Formal discriminated timeline time-object selection (keys, endpoints, source keys, clips). */
+  private selectedTimeItems: readonly TimelineTimeSelectionRef[] = [];
+  private timeSelectionContext: SelectionContext | null = null;
+  private timeSelectionAnchorId: string | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly unsubscribeEditor: () => void;
   private readonly unsubscribeShot: () => void;
@@ -129,21 +259,259 @@ export class LayerSelectionStore {
   readonly getSelectedLayerId = (): string | null =>
     this.selectedLayerId;
 
-  readonly getBatchLayerIds = (): readonly string[] => this.batchLayerIds;
+  /** Unified formal layer selection set (primary + multi-select; background is always singleton). */
+  readonly getSelectedLayerIds = (): readonly string[] => this.selectedLayerIds;
 
+  /** Stable range anchor for Shift+Click range selection. */
+  readonly getSelectionAnchorLayerId = (): string | null => this.selectionAnchorLayerId;
+
+  /**
+   * Non-background layer IDs in the unified formal selection set.
+   * Shared by batch parenting and inspector batch tools (no second selection owner).
+   */
+  readonly getBatchLayerIds = (): readonly string[] => {
+    const bgId = this.currentContext()?.shot.backgroundLayerId;
+    if (bgId && this.selectedLayerIds.length === 1 && this.selectedLayerIds[0] === bgId) {
+      return EMPTY_LAYER_IDS;
+    }
+    return this.selectedLayerIds;
+  };
+
+  /** Ctrl/Cmd+Click toggle: adds/removes a layer in the unified selection set. */
+  readonly toggleLayerSelection = (layerId: string): void => {
+    const context = this.currentContext();
+    if (!context || !context.shot.layers.some(({ id }) => id === layerId)) return;
+    if (context.shot.backgroundLayerId === layerId) {
+      if (this.selectedLayerId === layerId) {
+        this.clear();
+      } else {
+        this.applySelection([layerId], layerId, null, context);
+      }
+      return;
+    }
+    const baseIds = this.selectedLayerIds.filter((id) => id !== context.shot.backgroundLayerId);
+    const wasSelected = baseIds.includes(layerId);
+    const nextIds = toggleSelectionId(baseIds, layerId);
+    if (nextIds.length === 0) {
+      this.clear();
+      return;
+    }
+    const nextPrimary = wasSelected
+      ? this.selectedLayerId === layerId
+        ? nextIds[nextIds.length - 1] ?? null
+        : this.selectedLayerId && nextIds.includes(this.selectedLayerId)
+          ? this.selectedLayerId
+          : nextIds[nextIds.length - 1] ?? null
+      : layerId;
+    const nextAnchor = !wasSelected
+      ? layerId
+      : this.selectionAnchorLayerId && context.shot.layers.some(({ id }) => id === this.selectionAnchorLayerId && id !== context.shot.backgroundLayerId)
+        ? this.selectionAnchorLayerId
+        : nextPrimary;
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+  };
+
+  /**
+   * Shift+Click range selection along the caller's visible layer order.
+   * Excludes the formal background layer and keeps the range anchor stable.
+   */
+  readonly selectLayerRange = (
+    targetLayerId: string,
+    orderedVisibleLayerIds: readonly string[],
+    additive = false,
+  ): void => {
+    const context = this.currentContext();
+    if (!context || !context.shot.layers.some(({ id }) => id === targetLayerId)) return;
+    if (context.shot.backgroundLayerId === targetLayerId) {
+      this.applySelection([targetLayerId], targetLayerId, null, context);
+      return;
+    }
+    const validContentIds = new Set(
+      context.shot.layers
+        .filter((layer) => layer.id !== context.shot.backgroundLayerId)
+        .map((layer) => layer.id),
+    );
+    const visibleContentIds = orderedVisibleLayerIds.filter((id) => validContentIds.has(id));
+    const targetIndex = visibleContentIds.indexOf(targetLayerId);
+    if (targetIndex < 0) {
+      this.applySelection([targetLayerId], targetLayerId, targetLayerId, context);
+      return;
+    }
+    const anchorCandidate =
+      this.selectionAnchorLayerId && visibleContentIds.includes(this.selectionAnchorLayerId)
+        ? this.selectionAnchorLayerId
+        : this.selectedLayerId && visibleContentIds.includes(this.selectedLayerId)
+          ? this.selectedLayerId
+          : targetLayerId;
+    const anchorIndex = visibleContentIds.indexOf(anchorCandidate);
+    const start = Math.min(anchorIndex, targetIndex);
+    const end = Math.max(anchorIndex, targetIndex);
+    const rangeIds = visibleContentIds.slice(start, end + 1);
+    const nextIds = additive
+      ? eligibleSelectionIds(
+          [...this.selectedLayerIds.filter((id) => id !== context.shot.backgroundLayerId), ...rangeIds],
+          validContentIds,
+        )
+      : rangeIds;
+    this.applySelection(nextIds, targetLayerId, anchorCandidate, context);
+  };
+
+  /** Ctrl+A: selects all currently visible ordinary (non-background) layers. */
+  readonly selectAllVisibleLayers = (orderedVisibleLayerIds: readonly string[]): void => {
+    const context = this.currentContext();
+    if (!context) return;
+    const validContentIds = new Set(
+      context.shot.layers
+        .filter((layer) => layer.id !== context.shot.backgroundLayerId)
+        .map((layer) => layer.id),
+    );
+    const nextIds = eligibleSelectionIds(orderedVisibleLayerIds, validContentIds);
+    if (nextIds.length === 0) {
+      this.clear();
+      return;
+    }
+    const nextPrimary =
+      this.selectedLayerId && nextIds.includes(this.selectedLayerId)
+        ? this.selectedLayerId
+        : nextIds[0]!;
+    const nextAnchor =
+      this.selectionAnchorLayerId && nextIds.includes(this.selectionAnchorLayerId)
+        ? this.selectionAnchorLayerId
+        : nextPrimary;
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+  };
+
+  /** Replaces the unified selection with an explicit list of content layer IDs. */
+  readonly setSelectedLayerIds = (layerIds: readonly string[], primaryLayerId?: string | null): void => {
+    const context = this.currentContext();
+    if (!context) return;
+    const validContentIds = new Set(
+      context.shot.layers
+        .filter((layer) => layer.id !== context.shot.backgroundLayerId)
+        .map((layer) => layer.id),
+    );
+    const nextIds = eligibleSelectionIds(layerIds, validContentIds);
+    if (nextIds.length === 0) {
+      this.clear();
+      return;
+    }
+    const nextPrimary =
+      primaryLayerId && nextIds.includes(primaryLayerId)
+        ? primaryLayerId
+        : this.selectedLayerId && nextIds.includes(this.selectedLayerId)
+          ? this.selectedLayerId
+          : nextIds[nextIds.length - 1]!;
+    const nextAnchor =
+      this.selectionAnchorLayerId && nextIds.includes(this.selectionAnchorLayerId)
+        ? this.selectionAnchorLayerId
+        : nextPrimary;
+    this.applySelection(nextIds, nextPrimary, nextAnchor, context);
+  };
+
+  /** Compatibility adapter: toggles a content layer inside the unified formal selection. */
   readonly toggleBatchLayer = (layerId: string): void => {
     const context = this.currentContext();
-    if (!context || context.shot.backgroundLayerId === layerId ||
-      !context.shot.layers.some(({ id }) => id === layerId)) return;
-    this.batchContext = context;
-    this.batchLayerIds = toggleSelectionId(this.batchLayerIds, layerId);
+    if (!context || context.shot.backgroundLayerId === layerId) return;
+    this.toggleLayerSelection(layerId);
+  };
+
+  /** Compatibility adapter: clears the unified formal selection. */
+  readonly clearBatchLayers = (): void => {
+    this.clear();
+  };
+
+  readonly getSelectedTimeItems = (): readonly TimelineTimeSelectionRef[] => this.selectedTimeItems;
+
+  readonly getTimeSelectionAnchorId = (): string | null => this.timeSelectionAnchorId;
+
+  readonly getSelectedPropertyKeys = (): readonly DiscretePropertyKeyRef[] =>
+    this.selectedTimeItems.filter(
+      (item): item is Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> =>
+        item.kind === 'property-key',
+    );
+
+  readonly getSelectedClips = (): readonly Extract<TimelineTimeSelectionRef, { kind: 'clip' }>[] =>
+    this.selectedTimeItems.filter(
+      (item): item is Extract<TimelineTimeSelectionRef, { kind: 'clip' }> =>
+        item.kind === 'clip',
+    );
+
+  readonly isTimeItemSelected = (item: TimelineTimeSelectionRef): boolean => {
+    const id = timelineTimeSelectionKey(item);
+    return this.selectedTimeItems.some((candidate) => timelineTimeSelectionKey(candidate) === id);
+  };
+
+  readonly selectTimeItems = (
+    items: readonly TimelineTimeSelectionRef[],
+    options: { readonly anchorId?: string | null } = {},
+  ): void => {
+    const context = this.currentContext();
+    if (!context) {
+      this.clearTimeSelection();
+      return;
+    }
+    const seen = new Set<string>();
+    const valid: TimelineTimeSelectionRef[] = [];
+    for (const item of items) {
+      if (!isTimelineTimeItemValidInShot(context.shot, item)) continue;
+      const id = timelineTimeSelectionKey(item);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      valid.push(item);
+    }
+    const nextAnchor =
+      options.anchorId !== undefined
+        ? options.anchorId && seen.has(options.anchorId)
+          ? options.anchorId
+          : null
+        : valid.length > 0
+          ? timelineTimeSelectionKey(valid[valid.length - 1]!)
+          : null;
+    const unchanged =
+      valid.length === this.selectedTimeItems.length &&
+      valid.every(
+        (item, idx) =>
+          timelineTimeSelectionKey(item) === timelineTimeSelectionKey(this.selectedTimeItems[idx]!),
+      ) &&
+      nextAnchor === this.timeSelectionAnchorId;
+    if (unchanged) return;
+    this.selectedTimeItems = valid;
+    this.timeSelectionContext = valid.length > 0 ? context : null;
+    this.timeSelectionAnchorId = nextAnchor;
     for (const listener of this.listeners) listener();
   };
 
-  readonly clearBatchLayers = (): void => {
-    if (!this.batchLayerIds.length) return;
-    this.batchContext = null;
-    this.batchLayerIds = [];
+  readonly toggleTimeItem = (item: TimelineTimeSelectionRef): void => {
+    const id = timelineTimeSelectionKey(item);
+    const exists = this.selectedTimeItems.some(
+      (candidate) => timelineTimeSelectionKey(candidate) === id,
+    );
+    if (exists) {
+      const next = this.selectedTimeItems.filter(
+        (candidate) => timelineTimeSelectionKey(candidate) !== id,
+      );
+      this.selectTimeItems(next, {
+        anchorId: this.timeSelectionAnchorId === id ? null : this.timeSelectionAnchorId,
+      });
+    } else {
+      this.selectTimeItems([...this.selectedTimeItems, item], { anchorId: id });
+    }
+  };
+
+  readonly addTimeItems = (items: readonly TimelineTimeSelectionRef[]): void => {
+    if (items.length === 0) return;
+    this.selectTimeItems([...this.selectedTimeItems, ...items], {
+      anchorId:
+        this.timeSelectionAnchorId ??
+        timelineTimeSelectionKey(items[items.length - 1]!),
+    });
+  };
+
+  readonly clearTimeSelection = (): void => {
+    if (this.selectedTimeItems.length === 0 && this.timeSelectionAnchorId === null) return;
+    this.selectedTimeItems = [];
+    this.timeSelectionContext = null;
+    this.timeSelectionAnchorId = null;
     for (const listener of this.listeners) listener();
   };
 
@@ -263,11 +631,12 @@ export class LayerSelectionStore {
     if (!context || !layer) {
       throw new Error(`找不到当前镜头中的图层：${layerId}`);
     }
-    this.setSelectedLayerId(layer.id, context);
+    const isBackground = context.shot.backgroundLayerId === layer.id;
+    this.applySelection([layer.id], layer.id, isBackground ? null : layer.id, context);
   }
 
   clear(): void {
-    this.setSelectedLayerId(null, null);
+    this.applySelection([], null, null, null);
   }
 
   dispose(): void {
@@ -317,45 +686,81 @@ export class LayerSelectionStore {
 
   private reconcileSelection(): void {
     const context = this.currentContext();
-    if (this.batchLayerIds.length) {
-      if (!context || context.projectInstanceId !== this.batchContext?.projectInstanceId ||
-        context.shotId !== this.batchContext?.shotId) {
-        this.clearBatchLayers();
+    if (this.selectedTimeItems.length > 0) {
+      if (
+        !context ||
+        context.projectInstanceId !== this.timeSelectionContext?.projectInstanceId ||
+        context.shotId !== this.timeSelectionContext?.shotId
+      ) {
+        this.clearTimeSelection();
       } else {
-        const remaining = this.batchLayerIds.filter((id) =>
-          id !== context.shot.backgroundLayerId && context.shot.layers.some((layer) => layer.id === id));
-        if (remaining.length !== this.batchLayerIds.length) {
-          this.batchLayerIds = remaining;
+        const remaining = this.selectedTimeItems.filter((item) =>
+          isTimelineTimeItemValidInShot(context.shot, item),
+        );
+        if (remaining.length !== this.selectedTimeItems.length) {
+          const remainingIds = new Set(remaining.map(timelineTimeSelectionKey));
+          this.selectedTimeItems = remaining;
+          if (this.timeSelectionAnchorId && !remainingIds.has(this.timeSelectionAnchorId)) {
+            this.timeSelectionAnchorId = null;
+          }
+          if (remaining.length === 0) this.timeSelectionContext = null;
           for (const listener of this.listeners) listener();
         }
       }
     }
-    if (!this.selectedLayerId || !this.selectedContext) return;
+    if (this.selectedLayerIds.length === 0 && !this.selectedLayerId && !this.selectionAnchorLayerId) {
+      return;
+    }
+    // Switching project, switching shot, or reopening the same path (new projectInstanceId)
+    // clears all stale selection, range anchor, and sub-selection session state.
     if (
       !context ||
+      !this.selectedContext ||
+      context.projectInstanceId !== this.selectedContext.projectInstanceId ||
       context.projectId !== this.selectedContext.projectId ||
       context.projectRoot !== this.selectedContext.projectRoot ||
-      context.shotId !== this.selectedContext.shotId ||
-      !context.shot.layers.some(
-        (layer) => layer.id === this.selectedLayerId,
-      )
+      context.shotId !== this.selectedContext.shotId
     ) {
-      this.setSelectedLayerId(null, null);
-    } else if (context.projectInstanceId !== this.selectedContext.projectInstanceId) {
-      this.selectedRootKeyTimes = [];
-      this.selectedCharacterActionId = null;
-      this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
-      this.selectedBoneId = null;
-      this.pinWarpEditActive = false;
-      this.selectedContext = context;
-      this.structuredEditScope = null;
-      this.selectedStructuredNodePath = null;
-      this.selectedStructuredRegionRef = null;
-      this.flaShapeVertexEditActive = false;
-      this.flaShapeTweenHintEditActive = false;
-      this.selectedFlaShapeVertex = null;
-      for (const listener of this.listeners) listener();
-    } else if (
+      this.applySelection([], null, null, null);
+      return;
+    }
+
+    const existingIds = new Set(context.shot.layers.map((layer) => layer.id));
+    const bgId = context.shot.backgroundLayerId;
+    let remainingIds = this.selectedLayerIds.filter((id) => existingIds.has(id));
+    // Formal background cannot coexist with content layers in multi-selection.
+    if (bgId && remainingIds.length > 1 && remainingIds.includes(bgId)) {
+      remainingIds = remainingIds.filter((id) => id !== bgId);
+    }
+
+    if (remainingIds.length === 0) {
+      this.applySelection([], null, null, null);
+      return;
+    }
+
+    const nextPrimary =
+      this.selectedLayerId && remainingIds.includes(this.selectedLayerId)
+        ? this.selectedLayerId
+        : remainingIds[remainingIds.length - 1] ?? null;
+    const nextAnchor =
+      this.selectionAnchorLayerId &&
+      existingIds.has(this.selectionAnchorLayerId) &&
+      this.selectionAnchorLayerId !== bgId
+        ? this.selectionAnchorLayerId
+        : nextPrimary && nextPrimary !== bgId
+          ? nextPrimary
+          : null;
+
+    if (
+      !sameSelectionIds(remainingIds, this.selectedLayerIds) ||
+      nextPrimary !== this.selectedLayerId ||
+      nextAnchor !== this.selectionAnchorLayerId
+    ) {
+      this.applySelection(remainingIds, nextPrimary, nextAnchor, context);
+      return;
+    }
+
+    if (
       this.selectedCharacterNodeId &&
       !this.characterNodeExists(this.selectedCharacterNodeId)
     ) {
@@ -363,7 +768,7 @@ export class LayerSelectionStore {
     } else if (this.selectedBoneId && !this.characterBoneExists(this.selectedBoneId)) {
       this.selectBone(null);
     }
-    if (this.selectedCharacterActionId && !context?.shot.timelineEvents.some(event =>
+    if (this.selectedCharacterActionId && !context.shot.timelineEvents.some(event =>
       event.type === 'character-action' && event.id === this.selectedCharacterActionId && event.layerId === this.selectedLayerId)) {
       this.selectCharacterAction(null);
     }
@@ -373,24 +778,36 @@ export class LayerSelectionStore {
     if (this.selectedRootKeyTimes.length) this.selectRootKeys(this.selectedRootKeyTimes);
   }
 
-  private setSelectedLayerId(
-    layerId: string | null,
+  private applySelection(
+    layerIds: readonly string[],
+    primaryLayerId: string | null,
+    anchorLayerId: string | null,
     context: SelectionContext | null,
   ): void {
-    if (layerId === this.selectedLayerId) return;
-    this.selectedLayerId = layerId;
-    this.selectedRootKeyTimes = [];
-    this.selectedCharacterActionId = null;
-    this.selectedCharacterNodeId = layerId && this.characterNodeExists('root') ? 'root' : null;
-    this.selectedBoneId = null;
-    this.pinWarpEditActive = false;
+    const primaryChanged = primaryLayerId !== this.selectedLayerId;
+    const setChanged = !sameSelectionIds(layerIds, this.selectedLayerIds);
+    const anchorChanged = anchorLayerId !== this.selectionAnchorLayerId;
+    if (!primaryChanged && !setChanged && !anchorChanged) return;
+
+    this.selectedLayerIds = layerIds;
+    this.selectedLayerId = primaryLayerId;
+    this.selectionAnchorLayerId = anchorLayerId;
     this.selectedContext = context;
-    this.structuredEditScope = null;
-    this.selectedStructuredNodePath = null;
-    this.selectedStructuredRegionRef = null;
-    this.flaShapeVertexEditActive = false;
-    this.flaShapeTweenHintEditActive = false;
-    this.selectedFlaShapeVertex = null;
+
+    if (primaryChanged) {
+      this.selectedRootKeyTimes = [];
+      this.selectedCharacterActionId = null;
+      this.selectedCharacterNodeId = primaryLayerId && this.characterNodeExists('root') ? 'root' : null;
+      this.selectedBoneId = null;
+      this.pinWarpEditActive = false;
+      this.structuredEditScope = null;
+      this.selectedStructuredNodePath = null;
+      this.selectedStructuredRegionRef = null;
+      this.flaShapeVertexEditActive = false;
+      this.flaShapeTweenHintEditActive = false;
+      this.selectedFlaShapeVertex = null;
+    }
+
     for (const listener of this.listeners) listener();
   }
 }

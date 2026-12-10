@@ -34,6 +34,10 @@
   align-items: start;
 }
 
+.right-inspector-heading-has-dock-title > button:first-of-type {
+  grid-column: 2;
+}
+
 .right-inspector-heading h2,
 .right-inspector-heading p,
 .right-inspector-selection p,

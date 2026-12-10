@@ -1,4 +1,5 @@
 import { TimelineLayerTracks } from './TimelineLayerTracks';
+import { TimelineGraphEditor } from './TimelineGraphEditor';
 import { MouthPoseLane } from './MouthPoseLane';
 import { CharacterMotionLane } from './CharacterMotionLane';
 import { LayerMotionLane } from './LayerMotionLane';
@@ -13,45 +14,81 @@ import {
 } from 'react';
 import {
   ChevronDown,
+  ChevronFirst,
+  ChevronLast,
+  ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   CircleAlert,
   CircleDashed,
-  ChevronUp,
   Clock3,
   Frame,
-  StepBack,
-  StepForward,
-  MessageSquareText,
+  Hash,
   LoaderCircle,
+  Magnet,
+  MessageSquareText,
   Pause,
   Play,
-  Spline,
+  Repeat,
   Search,
   SkipBack,
   SlidersHorizontal,
+  Space,
+  Spline,
+  StepBack,
+  StepForward,
   Volume2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
+import { discretePropertyKeyId, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import {
   anchoredTimelineScroll,
   clampZoom,
+  collectNavigableKeyTimes,
   computePixelsPerMs,
+  formatTimelineReadout,
+  generateRulerTicks,
   MAX_TIMELINE_ZOOM,
   MIN_TIMELINE_ZOOM,
-  formatTimecode,
-  generateRulerTicks,
   pxToTime,
+  resolveAdjacentKeyTime,
   timeToPx,
 } from './timeGeometry';
 import {
+  clampTimelineLabelWidth,
   isFlaGraphicInternalTimelineInteractive,
   timelineUiStore,
   useTimelineUi,
+  type TimelineTrackFilter,
 } from './timelineUiStore';
+import {
+  collectShotSnapCandidates,
+  snapTimeWithFrameGrid,
+} from './timelineSnapping';
+import { buildTimelineTrackProjection } from './timelineTrackModel';
+import {
+  collectTimelinePropertyKeyRefs,
+  normalizeSelectionRect,
+  partitionSelectedPropertyKeysByVisibility,
+  rectsIntersect,
+  type SelectionRect,
+} from './dopeSheetSelection';
+import {
+  commitDiscreteKeyDelete,
+  commitDuplicateDiscreteKeys,
+  commitPasteDiscreteKeys,
+  copySelectedDiscreteKeys,
+} from './dopeSheetEditing';
+import {
+  timelineTimeSelectionKey,
+  type TimelineTimeSelectionRef,
+} from '../../stores/selectionStore';
+import { resolveTimelineFrameTime } from '../../../domain';
 import { DialogueClip } from './DialogueClip';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -63,12 +100,16 @@ import { audioClipSelectionStore } from '../../stores/audioClipSelectionStore';
 import { StandaloneAudioLane } from './StandaloneAudioLane';
 import { StandaloneAudioControls } from './StandaloneAudioControls';
 import { FlaGraphicInternalTimelineBar } from './FlaGraphicInternalTimelineBar';
+import { FlaGraphicInternalTimelineWorkspace } from './FlaGraphicInternalTimelineWorkspace';
 import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
+import { isImeComposingEvent } from '../../ui/keyboard';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 import { BatchTimeEditPanel } from './BatchTimeEditPanel';
+import { TimelineSpacerBar } from './TimelineSpacerBar';
+import { mirrorDialogueOnlySelection, timelineTimeHits, useTimelineGroupDrag } from './useTimelineGroupDrag';
 
 const TIMELINE_LANE_LABEL_WIDTH = 82;
 const PORTRAIT_TIMELINE_LANE_LABEL_WIDTH = 58;
@@ -147,7 +188,12 @@ export function TimelineDock({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerId,
   );
+  const batchLayerIds = useSyncExternalStore(
+    selectionStore.subscribe,
+    selectionStore.getBatchLayerIds,
+  );
   const ui = useTimelineUi();
+  const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
   const selectedAudioClipId = useSyncExternalStore(audioClipSelectionStore.subscribe, audioClipSelectionStore.getSelectedAudioClipId);
   const selectedDialogueId = useSyncExternalStore(
     dialogueSelectionStore.subscribe,
@@ -206,12 +252,57 @@ export function TimelineDock({
   const [viewportWidth, setViewportWidth] = useState(0);
   const viewportWidthRef = useRef(0);
   const verticalScroll = useRef(0);
-  const laneLabelWidth = desktop ? desktopLabelWidth(viewportWidth || 650)
-    : presentation === 'portrait' ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH : TIMELINE_LANE_LABEL_WIDTH;
+  const labelResizeRef = useRef<{
+    pointerId: number;
+    element: HTMLDivElement;
+    startClientX: number;
+    startWidth: number;
+  } | null>(null);
+  const loopDragRef = useRef<{
+    pointerId: number;
+    element: HTMLDivElement;
+    edge: 'start' | 'end';
+  } | null>(null);
+  const trackStackRef = useRef<HTMLDivElement>(null);
+  const marqueeRef = useRef<{
+    pointerId: number;
+    element: HTMLDivElement;
+    startClientX: number;
+    startClientY: number;
+    additive: boolean;
+    moved: boolean;
+  } | null>(null);
+  const marqueeClick = useRef(false);
+  const [marqueeRect, setMarqueeRect] = useState<SelectionRect | null>(null);
+  const laneLabelWidth = desktop
+    ? ui.laneLabelWidthPx !== null
+      ? clampTimelineLabelWidth(ui.laneLabelWidthPx, viewportWidth || 650)
+      : desktopLabelWidth(viewportWidth || 650)
+    : presentation === 'portrait'
+      ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH
+      : TIMELINE_LANE_LABEL_WIDTH;
   const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
+  const trackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
+  const expandedTrackIds = ui.expandedTracksByScope[trackScopeKey] ?? [];
+  const trackProjection =
+    desktop && shot && snapshot
+      ? buildTimelineTrackProjection({
+          project: snapshot.project,
+          shot,
+          selectedLayerId,
+          batchLayerIds,
+          filter: ui.trackFilter,
+          searchQuery: ui.trackSearchQuery,
+        })
+      : null;
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
+  const [batchTimeSelection, setBatchTimeSelection] = useState<readonly TimelineTimeSelectionRef[]>();
+  const [spacerOpen, setSpacerOpen] = useState(false);
+  const [spacerRulerHost, setSpacerRulerHost] = useState<HTMLDivElement | null>(null);
+  const visiblePropertyRefs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
+  const timeKeyRefs = new Map(visiblePropertyRefs.map((ref) => [timelineTimeSelectionKey(ref), ref]));
   const findButton = useRef<HTMLButtonElement>(null);
   const batchTimeButton = useRef<HTMLButtonElement>(null);
   const {
@@ -258,12 +349,36 @@ export function TimelineDock({
 
   const endRulerDrag = (interrupted: boolean): void => {
     const drag = rulerDragRef.current;
-    if (!drag) return;
-    rulerDragRef.current = null;
-    if (interrupted) drag.stopAudition?.();
-    if (drag.element.hasPointerCapture(drag.pointerId)) {
-      drag.element.releasePointerCapture(drag.pointerId);
+    if (drag) {
+      rulerDragRef.current = null;
+      if (interrupted) drag.stopAudition?.();
+      if (drag.element.hasPointerCapture(drag.pointerId)) {
+        drag.element.releasePointerCapture(drag.pointerId);
+      }
     }
+    const resize = labelResizeRef.current;
+    if (resize) {
+      labelResizeRef.current = null;
+      if (resize.element.hasPointerCapture(resize.pointerId)) {
+        resize.element.releasePointerCapture(resize.pointerId);
+      }
+    }
+    const loopDrag = loopDragRef.current;
+    if (loopDrag) {
+      loopDragRef.current = null;
+      if (loopDrag.element.hasPointerCapture(loopDrag.pointerId)) {
+        loopDrag.element.releasePointerCapture(loopDrag.pointerId);
+      }
+    }
+    const marquee = marqueeRef.current;
+    if (marquee) {
+      marqueeRef.current = null;
+      if (marquee.element.hasPointerCapture(marquee.pointerId)) {
+        marquee.element.releasePointerCapture(marquee.pointerId);
+      }
+      setMarqueeRect(null);
+    }
+    timelineUiStore.setSnapGuideTimeMs(null);
   };
 
   useLayoutEffect(() => {
@@ -286,8 +401,28 @@ export function TimelineDock({
 
   const pixelsPerMs = computePixelsPerMs(contentWidth, durationMs, ui.zoom);
   const trackWidth = durationMs * pixelsPerMs;
+  const groupDrag = useTimelineGroupDrag({
+    snapshot, shot, instanceId: projectInstance, pixelsPerMs,
+    disabled: !desktop || clipGesturesSuspended || isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext),
+    scope: JSON.stringify([trackScopeKey, ui.trackFilter, ui.trackSearchQuery, ui.viewMode, expandedTrackIds,
+      ui.trackFilter === 'selected' ? [selectedLayerId, batchLayerIds] : null]),
+    keys: timeKeyRefs,
+    openInspector: onOpenInspector,
+  });
+
   const playheadPx = timeToPx(ui.currentTimeMs, pixelsPerMs);
-  const ticks = generateRulerTicks(durationMs, pixelsPerMs, desktop ? Math.ceil(trackWidth / 86) : undefined);
+  const ticks = generateRulerTicks(
+    durationMs,
+    pixelsPerMs,
+    desktop ? Math.ceil(trackWidth / 86) : undefined,
+    ui.timeDisplayMode,
+  );
+  const navigableKeyTimes = collectNavigableKeyTimes(
+    shot,
+    ui.focusedTrackLayerId ?? selectedLayerId,
+  );
+  const prevKeyTime = resolveAdjacentKeyTime(ui.currentTimeMs, -1, navigableKeyTimes);
+  const nextKeyTime = resolveAdjacentKeyTime(ui.currentTimeMs, 1, navigableKeyTimes);
   useLayoutEffect(() => {
     const viewport = scrollRef.current;
     if (viewport?.clientWidth) syncTimelineRulerScroll(viewport, ui.scrollPx);
@@ -306,11 +441,22 @@ export function TimelineDock({
     const viewport = scrollRef.current;
     if (!desktop || !viewport || !hasShot) return;
     const wheel = (event: WheelEvent) => {
-      if ((!event.ctrlKey && !event.altKey) || !event.deltaY || productPreviewOpen) return;
-      event.preventDefault();
-      const x = Math.min(contentWidth, Math.max(0, event.clientX - viewport.getBoundingClientRect().left - laneLabelWidth));
-      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * viewport.clientHeight : event.deltaY;
-      zoomTimeline(timelineUiStore.getSnapshot().zoom * Math.exp(-delta / 460), x);
+      if (productPreviewOpen) return;
+      if ((event.ctrlKey || event.altKey) && event.deltaY) {
+        event.preventDefault();
+        const x = Math.min(contentWidth, Math.max(0, event.clientX - viewport.getBoundingClientRect().left - laneLabelWidth));
+        const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * viewport.clientHeight : event.deltaY;
+        zoomTimeline(timelineUiStore.getSnapshot().zoom * Math.exp(-delta / 460), x);
+        return;
+      }
+      if (event.shiftKey && event.deltaY) {
+        event.preventDefault();
+        const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+        const maxScroll = Math.max(0, viewport.scrollWidth - viewport.clientWidth);
+        const nextScroll = Math.min(maxScroll, Math.max(0, viewport.scrollLeft + delta));
+        viewport.scrollLeft = nextScroll;
+        timelineUiStore.setScrollPx(nextScroll);
+      }
     };
     viewport.addEventListener('wheel', wheel, { passive: false });
     return () => viewport.removeEventListener('wheel', wheel);
@@ -368,12 +514,34 @@ export function TimelineDock({
     return () => registerDropTarget(null);
   }, [durationMs, hasShot, pixelsPerMs, presentation, productPreviewOpen, registerDropTarget, ui.expanded]);
 
-  const seekFromClientX = (clientX: number): void => {
+  const seekFromClientX = (clientX: number, bypassAuxSnap = false): void => {
     const track = trackRef.current;
     if (!track || !hasShot) return;
     const rect = track.getBoundingClientRect();
-    const time = pxToTime(clientX - rect.left - laneLabelWidth, pixelsPerMs);
-    timelineUiStore.seek(time, durationMs);
+    const rawTime = pxToTime(clientX - rect.left - laneLabelWidth, pixelsPerMs);
+    let targetTime = rawTime;
+    if (desktop && shot) {
+      const snapResult = snapTimeWithFrameGrid({
+        rawTimeMs: rawTime,
+        durationMs,
+        pixelsPerMs,
+        snapEnabled: timelineUiStore.getSnapshot().snapEnabled,
+        bypassAuxiliarySnap: bypassAuxSnap,
+        alignToFrameGrid: true,
+        candidates: collectShotSnapCandidates({
+          shot,
+          playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
+          ticks,
+          includePlayhead: false,
+          includeKeys: true,
+          includeClipEdges: true,
+          includeTicks: false,
+        }),
+      });
+      targetTime = snapResult.timeMs;
+      timelineUiStore.setSnapGuideTimeMs(snapResult.guideTimeMs);
+    }
+    timelineUiStore.seek(targetTime, durationMs);
     const position = timelineUiStore.getSnapshot().currentTimeMs;
     if (!scrubAudio || productPreviewOpen || playbackActive || position === lastAudition.current) return;
     lastAudition.current = position;
@@ -384,23 +552,259 @@ export function TimelineDock({
     void samples?.audition(position).catch(() => undefined);
   };
 
-  const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
+  const handleRulerPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (!hasShot || !event.isPrimary || event.button !== 0 || rulerDragRef.current || productPreviewOpen) return;
-    if (desktop && event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer')) return;
+    if (desktop && event.target instanceof Element && event.target.closest('.timeline-lane-label, .timeline-ruler-label-spacer, .timeline-names-resizer, .timeline-loop-handle')) return;
     lastAudition.current = null;
     event.currentTarget.setPointerCapture(event.pointerId);
     rulerDragRef.current = { pointerId: event.pointerId, element: event.currentTarget };
-    seekFromClientX(event.clientX);
+    seekFromClientX(event.clientX, event.altKey);
   };
 
-  const handlePointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
+  const handleRulerPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (rulerDragRef.current?.pointerId !== event.pointerId) return;
-    seekFromClientX(event.clientX);
+    seekFromClientX(event.clientX, event.altKey);
   };
 
-  const handlePointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
+  const handleRulerPointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
     if (rulerDragRef.current?.pointerId === event.pointerId) {
       endRulerDrag(event.type !== 'pointerup');
+    }
+  };
+
+  const handleNamesResizerPointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (!desktop || !event.isPrimary || event.button !== 0) return;
+    event.stopPropagation();
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    labelResizeRef.current = {
+      pointerId: event.pointerId,
+      element: event.currentTarget,
+      startClientX: event.clientX,
+      startWidth: laneLabelWidth,
+    };
+  };
+
+  const handleNamesResizerPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const resize = labelResizeRef.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    const nextWidth = resize.startWidth + (event.clientX - resize.startClientX);
+    timelineUiStore.setLaneLabelWidthPx(nextWidth, viewportWidth || 650);
+  };
+
+  const handleNamesResizerPointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const resize = labelResizeRef.current;
+    if (!resize || resize.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    labelResizeRef.current = null;
+    if (resize.element.hasPointerCapture(resize.pointerId)) {
+      resize.element.releasePointerCapture(resize.pointerId);
+    }
+  };
+
+  const handleLoopEdgePointerDown = (
+    edge: 'start' | 'end',
+    event: React.PointerEvent<HTMLDivElement>,
+  ): void => {
+    if (!desktop || !hasShot || !event.isPrimary || event.button !== 0 || productPreviewOpen) return;
+    event.stopPropagation();
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    loopDragRef.current = { pointerId: event.pointerId, element: event.currentTarget, edge };
+  };
+
+  const handleLoopEdgePointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const drag = loopDragRef.current;
+    const track = trackRef.current;
+    if (!drag || drag.pointerId !== event.pointerId || !track || !hasShot) return;
+    event.stopPropagation();
+    const rect = track.getBoundingClientRect();
+    const time = pxToTime(event.clientX - rect.left - laneLabelWidth, pixelsPerMs);
+    if (drag.edge === 'start') timelineUiStore.setPlaybackLoopIn(time, durationMs);
+    else timelineUiStore.setPlaybackLoopOut(time, durationMs);
+  };
+
+  const handleLoopEdgePointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const drag = loopDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.stopPropagation();
+    loopDragRef.current = null;
+    if (drag.element.hasPointerCapture(drag.pointerId)) {
+      drag.element.releasePointerCapture(drag.pointerId);
+    }
+  };
+
+  const handleTrackEmptyClick = (event: React.MouseEvent<HTMLDivElement>): void => {
+    if (!desktop || playbackActive || productPreviewOpen) return;
+    if (marqueeClick.current) {
+      marqueeClick.current = false;
+      return;
+    }
+    const target = event.target as Element | null;
+    if (
+      target?.closest(
+        'button, input, select, [data-timeline-clip-id], .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip',
+      )
+    ) {
+      return;
+    }
+    selectionStore.selectRootKeys([]);
+    selectionStore.clearTimeSelection();
+  };
+
+  const handleTrackMarqueePointerDown = (event: React.PointerEvent<HTMLDivElement>): void => {
+    if (!desktop || !hasShot || playbackActive || productPreviewOpen || !event.isPrimary || event.button !== 0) return;
+    const target = event.target as Element | null;
+    if (
+      target?.closest(
+        'button, input, select, [data-timeline-clip-id], .timeline-lane-label, .timeline-layer-key, .timeline-character-action, .dialogue-clip, .audio-clip, .standalone-audio-clip, .timeline-selection-bar, .timeline-conflict-bar',
+      )
+    ) {
+      return;
+    }
+    event.currentTarget.setPointerCapture(event.pointerId);
+    marqueeRef.current = {
+      pointerId: event.pointerId,
+      element: event.currentTarget,
+      startClientX: event.clientX,
+      startClientY: event.clientY,
+      additive: event.ctrlKey || event.metaKey || event.shiftKey,
+      moved: false,
+    };
+  };
+
+  const handleTrackMarqueePointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const marquee = marqueeRef.current;
+    const stack = trackStackRef.current;
+    if (!marquee || marquee.pointerId !== event.pointerId || !stack) return;
+    const dx = event.clientX - marquee.startClientX;
+    const dy = event.clientY - marquee.startClientY;
+    if (!marquee.moved && Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
+    marquee.moved = true;
+    const stackRect = stack.getBoundingClientRect();
+    setMarqueeRect(
+      normalizeSelectionRect(
+        marquee.startClientX - stackRect.left,
+        marquee.startClientY - stackRect.top,
+        event.clientX - stackRect.left,
+        event.clientY - stackRect.top,
+      ),
+    );
+  };
+
+  const handleTrackMarqueePointerEnd = (event: React.PointerEvent<HTMLDivElement>): void => {
+    const marquee = marqueeRef.current;
+    const stack = trackStackRef.current;
+    if (!marquee || marquee.pointerId !== event.pointerId) return;
+    marqueeRef.current = null;
+    if (marquee.element.hasPointerCapture(marquee.pointerId)) {
+      marquee.element.releasePointerCapture(marquee.pointerId);
+    }
+    const wasPointerUp = event.type === 'pointerup';
+    setMarqueeRect(null);
+    if (!wasPointerUp || !marquee.moved || !stack || !shot || !trackProjection) return;
+
+    const screenBox = normalizeSelectionRect(
+      marquee.startClientX,
+      marquee.startClientY,
+      event.clientX,
+      event.clientY,
+    );
+    marqueeClick.current = true;
+    const hits = timelineTimeHits(stack, timeKeyRefs).flatMap(({ element, refs }) => {
+      const box = element.getBoundingClientRect();
+      return rectsIntersect(screenBox, box) ? refs : [];
+    });
+
+    const previous = selectionStore.getSelectedTimeItems();
+    if (marquee.additive) {
+      selectionStore.addTimeItems(hits);
+    } else {
+      selectionStore.selectTimeItems(hits);
+    }
+    mirrorDialogueOnlySelection(shot, previous);
+  };
+
+  const handleTimelineKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
+    if (
+      !desktop || !panelVisible || !ui.expanded || !snapshot || !shot ||
+      playbackActive || productPreviewOpen || ui.viewMode !== 'dopesheet' ||
+      isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) ||
+      event.defaultPrevented || isImeComposingEvent(event.nativeEvent)
+    ) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const mod = event.ctrlKey || event.metaKey;
+    const allSelectedKeys = selectionStore.getSelectedPropertyKeys();
+    const { visible: selectedKeys } = partitionSelectedPropertyKeysByVisibility(
+      allSelectedKeys,
+      new Set(visiblePropertyRefs.map(discretePropertyKeyId)),
+    );
+    const keyLower = event.key.toLowerCase();
+
+    if (mod && keyLower === 'a' && trackProjection) {
+      event.preventDefault();
+      selectionStore.selectTimeItems([...timeKeyRefs.values()]);
+      return;
+    }
+
+    if (mod && keyLower === 'c' && allSelectedKeys.length > 0) {
+      event.preventDefault();
+      if (selectedKeys.length === 0) return;
+      try {
+        copySelectedDiscreteKeys(snapshot.project, shot.id, selectedKeys);
+      } catch {
+        // Ignore non-copyable selection
+      }
+      return;
+    }
+
+    if (mod && keyLower === 'v') {
+      event.preventDefault();
+      try {
+        const targetTime = resolveTimelineFrameTime(ui.currentTimeMs, shot.durationMs);
+        commitPasteDiscreteKeys(snapshot, projectInstance, shot.id, targetTime);
+      } catch {
+        // Conflict/incompatibility handled locally
+      }
+      return;
+    }
+
+    if (mod && keyLower === 'd' && allSelectedKeys.length > 0) {
+      event.preventDefault();
+      if (selectedKeys.length === 0) return;
+      try {
+        commitDuplicateDiscreteKeys(snapshot, projectInstance, shot.id, selectedKeys);
+      } catch {
+        // Conflict handled locally
+      }
+      return;
+    }
+
+    if ((event.key === 'Delete' || event.key === 'Backspace') && allSelectedKeys.length > 0) {
+      event.preventDefault();
+      if (selectedKeys.length === 0) return;
+      try {
+        commitDiscreteKeyDelete(snapshot, projectInstance, shot.id, selectedKeys);
+      } catch {
+        // Zero-frame / lock protection handled locally
+      }
+      return;
+    }
+
+    if (event.key === 'Escape' && allSelectedKeys.length > 0) {
+      event.preventDefault();
+      selectionStore.clearTimeSelection();
     }
   };
 
@@ -532,6 +936,8 @@ export function TimelineDock({
       data-waveform-leases={timelineAudio.leaseCount}
       data-presentation={presentation}
       data-testid="timeline-dock"
+      tabIndex={desktop ? -1 : undefined}
+      onKeyDown={handleTimelineKeyDown}
       style={
         {
           '--timeline-lane-label-width': `${laneLabelWidth}px`,
@@ -570,12 +976,28 @@ export function TimelineDock({
           data-testid="timeline-timecode"
           data-current-time={ui.currentTimeMs}
           data-duration={durationMs}
+          data-display-mode={ui.timeDisplayMode}
         >
           <Clock3 aria-hidden="true" focusable="false" size={14} />
           <span>
-            {formatTimecode(ui.currentTimeMs)} / {formatTimecode(durationMs)}
+            {formatTimelineReadout(ui.currentTimeMs, ui.timeDisplayMode)} /{' '}
+            {formatTimelineReadout(durationMs, ui.timeDisplayMode)}
           </span>
         </output>
+        {desktop && (
+          <button
+            type="button"
+            className="timeline-time-mode-toggle"
+            data-testid="timeline-time-mode-toggle"
+            aria-label={ui.timeDisplayMode === 'frames' ? '切换为时间码' : '切换为帧号'}
+            title={ui.timeDisplayMode === 'frames' ? '切换为时间码' : '切换为帧号'}
+            aria-pressed={ui.timeDisplayMode === 'frames'}
+            disabled={!hasShot}
+            onClick={() => timelineUiStore.toggleTimeDisplayMode()}
+          >
+            <Hash aria-hidden="true" size={14} />
+          </button>
+        )}
         <button
           type="button"
           className="timeline-return-to-start"
@@ -595,6 +1017,80 @@ export function TimelineDock({
             onClick={() => onPlaybackStep ? onPlaybackStep(-1) : timelineUiStore.stepFrame(-1, durationMs)}><StepBack aria-hidden="true" size={16} /></button>
           <button type="button" aria-label="后一帧" title="后一帧" disabled={!hasShot || productPreviewOpen}
             onClick={() => onPlaybackStep ? onPlaybackStep(1) : timelineUiStore.stepFrame(1, durationMs)}><StepForward aria-hidden="true" size={16} /></button>
+          <button
+            type="button"
+            data-testid="timeline-prev-key"
+            aria-label="上一关键帧"
+            title="上一关键帧"
+            disabled={!hasShot || productPreviewOpen || prevKeyTime === null}
+            onClick={() => {
+              if (prevKeyTime !== null) timelineUiStore.seek(prevKeyTime, durationMs);
+            }}
+          >
+            <ChevronFirst aria-hidden="true" size={15} />
+          </button>
+          <button
+            type="button"
+            data-testid="timeline-next-key"
+            aria-label="下一关键帧"
+            title="下一关键帧"
+            disabled={!hasShot || productPreviewOpen || nextKeyTime === null}
+            onClick={() => {
+              if (nextKeyTime !== null) timelineUiStore.seek(nextKeyTime, durationMs);
+            }}
+          >
+            <ChevronLast aria-hidden="true" size={15} />
+          </button>
+          <button
+            type="button"
+            className="timeline-loop-toggle"
+            data-testid="timeline-loop-toggle"
+            aria-label="循环播放区间"
+            title={
+              ui.playbackLoopRange
+                ? `循环 ${formatTimelineReadout(ui.playbackLoopRange.startMs, ui.timeDisplayMode)} – ${formatTimelineReadout(ui.playbackLoopRange.endMs, ui.timeDisplayMode)}`
+                : '切换循环播放'
+            }
+            aria-pressed={Boolean(ui.playbackLoopRange?.enabled)}
+            disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.togglePlaybackLoop(durationMs)}
+          >
+            <Repeat aria-hidden="true" size={14} />
+          </button>
+          <button
+            type="button"
+            className="timeline-loop-bound"
+            data-testid="timeline-loop-in"
+            aria-label="设入点"
+            title="以当前播放头设为循环入点"
+            disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.setPlaybackLoopIn(ui.currentTimeMs, durationMs)}
+          >
+            入
+          </button>
+          <button
+            type="button"
+            className="timeline-loop-bound"
+            data-testid="timeline-loop-out"
+            aria-label="设出点"
+            title="以当前播放头设为循环出点"
+            disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.setPlaybackLoopOut(ui.currentTimeMs, durationMs)}
+          >
+            出
+          </button>
+          <button
+            type="button"
+            className="timeline-snap-toggle"
+            data-testid="timeline-snap-toggle"
+            aria-label="时间吸附"
+            title="辅助吸附（拖动时按 Alt 临时解除）"
+            aria-pressed={ui.snapEnabled}
+            disabled={!hasShot || productPreviewOpen}
+            onClick={() => timelineUiStore.toggleSnapEnabled()}
+          >
+            <Magnet aria-hidden="true" size={14} />
+          </button>
           <div className="timeline-exact-time">
             <NumericField label="定位时间（毫秒）" scrubLabel="ms" value={String(ui.currentTimeMs)} min={0} max={durationMs} step={1}
               disabled={!hasShot || productPreviewOpen} scope={String(projectInstance) + ':' + currentShotId}
@@ -616,22 +1112,67 @@ export function TimelineDock({
           aria-expanded={batchTimeOpen && !productPreviewOpen}
           disabled={!hasShot || productPreviewOpen || playbackActive}
           onClick={() => {
-            if (!playbackActive) setBatchTimeOpen((open) => !open);
+            if (playbackActive) return;
+            const stack = trackStackRef.current;
+            const visible = new Set((stack ? timelineTimeHits(stack, timeKeyRefs) : [])
+              .flatMap(({ refs }) => refs.map(timelineTimeSelectionKey)));
+            const formal = selectionStore.getSelectedTimeItems();
+            setBatchTimeSelection(formal.length
+              ? formal.filter((item) => visible.has(timelineTimeSelectionKey(item))) : undefined);
+            setBatchTimeOpen(!batchTimeOpen);
           }}
         >
           <SlidersHorizontal aria-hidden="true" focusable="false" size={16} />
-          {selectedDialogueIds.length > 1 ? (
+          {(formalTimeSelection.length || selectedDialogueIds.length) > 1 ? (
             <span className="timeline-batch-time-count">
-              {selectedDialogueIds.length}
+              {formalTimeSelection.length || selectedDialogueIds.length}
             </span>
           ) : null}
         </button>
+        {desktop && (
+          <button
+            type="button"
+            className={`timeline-batch-time-toggle ${spacerOpen ? 'is-active' : ''}`}
+            data-testid="timeline-spacer-toggle"
+            aria-label="插入留白"
+            title="插入留白工具"
+            aria-pressed={spacerOpen && !productPreviewOpen}
+            disabled={!hasShot || productPreviewOpen || playbackActive}
+            onClick={() => {
+              if (!playbackActive) setSpacerOpen((open) => !open);
+            }}
+          >
+            <Space aria-hidden="true" focusable="false" size={16} />
+          </button>
+        )}
         {hasCurveTracks && !productPreviewOpen && onOpenCurve ? (
           <button type="button" className="animation-curve-toggle" aria-label="属性曲线" title="属性曲线"
             onClick={onOpenCurve}>
             <Spline aria-hidden="true" focusable="false" size={16} />
           </button>
         ) : null}
+        {desktop && hasShot && (
+          <div className="timeline-view-switcher" role="group" aria-label="时间轴视图模式">
+            <button
+              type="button"
+              className="timeline-filter-pill"
+              data-testid="timeline-view-dopesheet"
+              aria-pressed={ui.viewMode === 'dopesheet'}
+              onClick={() => timelineUiStore.setViewMode('dopesheet')}
+            >
+              关键帧
+            </button>
+            <button
+              type="button"
+              className="timeline-filter-pill"
+              data-testid="timeline-view-graph"
+              aria-pressed={ui.viewMode === 'graph'}
+              onClick={() => timelineUiStore.setViewMode('graph')}
+            >
+              曲线图
+            </button>
+          </div>
+        )}
         <div
           className="character-motion-toolbar-host"
           data-testid="character-motion-toolbar-host"
@@ -697,17 +1238,106 @@ export function TimelineDock({
             findButton.current?.focus();
           }} />
       ) : null}
+      {spacerOpen && desktop && !productPreviewOpen && snapshot && shot ? (
+        <TimelineSpacerBar
+          key={`spacer:${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
+          currentTimeMs={ui.currentTimeMs}
+          shotDurationMs={shot.durationMs}
+          selectedLayerId={selectedLayerId}
+          batchLayerIds={batchLayerIds}
+          rulerHost={spacerRulerHost}
+          laneLabelWidth={laneLabelWidth}
+          pixelsPerMs={pixelsPerMs}
+          disabled={playbackActive || !panelVisible || !ui.expanded}
+          onClose={() => setSpacerOpen(false)}
+        />
+      ) : null}
       {batchTimeOpen && !productPreviewOpen && snapshot && shot ? (
         <BatchTimeEditPanel
           key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}`}
           project={snapshot.project}
           shot={shot}
+          timeSelection={batchTimeSelection}
           suspended={playbackActive || !panelVisible || !ui.expanded}
           onClose={() => {
             setBatchTimeOpen(false);
             batchTimeButton.current?.focus();
           }}
         />
+      ) : null}
+      {desktop && ui.expanded && hasShot && trackProjection ? (
+        <div
+          className="timeline-filter-bar"
+          data-testid="timeline-filter-bar"
+          role="toolbar"
+          aria-label="轨道筛选与搜索"
+        >
+          <div className="timeline-filter-pills" role="group" aria-label="轨道筛选">
+            {(
+              [
+                ['all', '全部'],
+                ['selected', '已选'],
+                ['animated', '有动画'],
+              ] as readonly [TimelineTrackFilter, string][]
+            ).map(([filterKey, label]) => (
+              <button
+                key={filterKey}
+                type="button"
+                className="timeline-filter-pill"
+                data-testid={`timeline-filter-${filterKey}`}
+                aria-pressed={ui.trackFilter === filterKey}
+                onClick={() => timelineUiStore.setTrackFilter(filterKey)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="timeline-track-search">
+            <Search size={12} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索轨道"
+              data-testid="timeline-track-search"
+              placeholder="搜索轨道"
+              value={ui.trackSearchQuery}
+              onChange={(event) => timelineUiStore.setTrackSearchQuery(event.target.value)}
+            />
+            {ui.trackSearchQuery ? (
+              <button
+                type="button"
+                className="timeline-track-search-clear"
+                aria-label="清空轨道搜索"
+                onClick={() => timelineUiStore.setTrackSearchQuery('')}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            ) : null}
+          </div>
+          <div className="timeline-expand-actions">
+            <button
+              type="button"
+              data-testid="timeline-expand-all"
+              aria-label="全部展开"
+              title="全部展开"
+              disabled={trackProjection.expandableIds.length === 0}
+              onClick={() =>
+                timelineUiStore.expandAllTracks(trackScopeKey, trackProjection.expandableIds)
+              }
+            >
+              <ChevronsUpDown size={13} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              data-testid="timeline-collapse-all"
+              aria-label="全部折叠"
+              title="全部折叠"
+              disabled={expandedTrackIds.length === 0}
+              onClick={() => timelineUiStore.collapseAllTracks(trackScopeKey)}
+            >
+              <ChevronsDownUp size={13} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       ) : null}
       {ui.expanded ? (
         hasShot ? (
@@ -728,22 +1358,80 @@ export function TimelineDock({
               }}
               data-duration={durationMs}
               data-testid="timeline-ruler-track"
-              onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerEnd}
-              onPointerCancel={handlePointerEnd}
-              onLostPointerCapture={handlePointerEnd}
             >
               <div
                 aria-label="时间标尺"
                 className="timeline-ruler"
                 data-testid="timeline-ruler"
+                ref={setSpacerRulerHost}
                 data-timeline-layer="ruler"
+                onPointerDown={handleRulerPointerDown}
+                onPointerMove={handleRulerPointerMove}
+                onPointerUp={handleRulerPointerEnd}
+                onPointerCancel={handleRulerPointerEnd}
+                onLostPointerCapture={handleRulerPointerEnd}
               >
                 <span
                   aria-hidden="true"
                   className="timeline-ruler-label-spacer"
                 />
+                {desktop ? (
+                  <div
+                    role="separator"
+                    aria-orientation="vertical"
+                    aria-label="调整轨道名称列宽"
+                    className="timeline-names-resizer"
+                    data-testid="timeline-names-resizer"
+                    style={{ left: laneLabelWidth - 3 }}
+                    onPointerDown={handleNamesResizerPointerDown}
+                    onPointerMove={handleNamesResizerPointerMove}
+                    onPointerUp={handleNamesResizerPointerEnd}
+                    onPointerCancel={handleNamesResizerPointerEnd}
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      timelineUiStore.setLaneLabelWidthPx(null);
+                    }}
+                  />
+                ) : null}
+                {desktop && ui.playbackLoopRange ? (
+                  <div
+                    className="timeline-loop-range"
+                    data-testid="timeline-loop-range"
+                    data-enabled={ui.playbackLoopRange.enabled ? 'true' : 'false'}
+                    style={{
+                      left: laneLabelWidth + timeToPx(ui.playbackLoopRange.startMs, pixelsPerMs),
+                      width: Math.max(
+                        8,
+                        timeToPx(
+                          ui.playbackLoopRange.endMs - ui.playbackLoopRange.startMs,
+                          pixelsPerMs,
+                        ),
+                      ),
+                    }}
+                    title="双击重置为完整镜头播放区间"
+                    onDoubleClick={(event) => {
+                      event.stopPropagation();
+                      timelineUiStore.clearPlaybackLoopRange();
+                    }}
+                  >
+                    <div
+                      className="timeline-loop-handle timeline-loop-handle-start"
+                      data-testid="timeline-loop-handle-start"
+                      onPointerDown={(event) => handleLoopEdgePointerDown('start', event)}
+                      onPointerMove={handleLoopEdgePointerMove}
+                      onPointerUp={handleLoopEdgePointerEnd}
+                      onPointerCancel={handleLoopEdgePointerEnd}
+                    />
+                    <div
+                      className="timeline-loop-handle timeline-loop-handle-end"
+                      data-testid="timeline-loop-handle-end"
+                      onPointerDown={(event) => handleLoopEdgePointerDown('end', event)}
+                      onPointerMove={handleLoopEdgePointerMove}
+                      onPointerUp={handleLoopEdgePointerEnd}
+                      onPointerCancel={handleLoopEdgePointerEnd}
+                    />
+                  </div>
+                ) : null}
                 {desktop && <span className="timeline-playhead-handle" aria-hidden="true" style={{ left: laneLabelWidth + playheadPx }} />}
                 {ticks.map((tick) => (
                   <div
@@ -764,17 +1452,98 @@ export function TimelineDock({
                 data-testid="timeline-track-stack"
                 data-timeline-layer="track-stack"
                 role="group"
+                ref={trackStackRef}
+                onClick={handleTrackEmptyClick}
+                onClickCapture={groupDrag.onClickCapture}
+                onPointerDownCapture={(event) => {
+                  marqueeClick.current = false;
+                  groupDrag.onPointerDownCapture(event);
+                }}
+                onPointerMoveCapture={groupDrag.onPointerMoveCapture}
+                onPointerUpCapture={groupDrag.onPointerEndCapture}
+                onPointerCancelCapture={groupDrag.onPointerEndCapture}
+                onLostPointerCaptureCapture={groupDrag.onPointerEndCapture}
+                onPointerDown={handleTrackMarqueePointerDown}
+                onPointerMove={handleTrackMarqueePointerMove}
+                onPointerUp={handleTrackMarqueePointerEnd}
+                onPointerCancel={handleTrackMarqueePointerEnd}
+                onLostPointerCapture={handleTrackMarqueePointerEnd}
               >
+                {groupDrag.preview && (
+                  <div className="timeline-group-preview" data-testid="timeline-group-preview"
+                    data-delta-ms={groupDrag.preview.deltaMs} aria-hidden="true">
+                    {groupDrag.preview.boxes.map((box, i) => (
+                      <span className="timeline-group-ghost" key={i} style={{
+                        ...box, left: box.left + groupDrag.preview!.offset,
+                      }} />
+                    ))}
+                  </div>
+                )}
+                {groupDrag.error && <div className="timeline-group-error" role="alert">{groupDrag.error}</div>}
+                {marqueeRect ? (
+                  <div
+                    aria-hidden="true"
+                    className="timeline-marquee-box"
+                    data-testid="timeline-marquee-box"
+                    style={{
+                      left: marqueeRect.left,
+                      top: marqueeRect.top,
+                      width: marqueeRect.width,
+                      height: marqueeRect.height,
+                    }}
+                  />
+                ) : null}
+                {desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project ? (
+                  <FlaGraphicInternalTimelineWorkspace
+                    context={ui.flaGraphicInternalContext}
+                    suspended={!panelVisible || productPreviewOpen}
+                    project={snapshot.project}
+                    layerName={
+                      shot?.layers.find((candidate) => candidate.id === ui.flaGraphicInternalContext?.layerId)?.name ??
+                      'Graphic'
+                    }
+                  />
+                ) : (
                 <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
                   {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
                   ) : null}
-                  {desktop && shot && snapshot ? <TimelineLayerTracks
-                    key={String(projectInstance) + ":" + shot.id} shot={shot} snapshot={snapshot}
-                    selectedLayerId={selectedLayerId} currentTimeMs={ui.currentTimeMs} pixelsPerMs={pixelsPerMs} trackWidth={trackWidth}
-                    disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded} activeTracks={<>{mainTracks}{motionTracks}</>}
-                    openInspector={onOpenInspector} openCurve={onOpenCurve} /> : mainTracks}
+                  {desktop && ui.viewMode === 'graph' && shot && snapshot ? (
+                    <TimelineGraphEditor
+                      key={`graph:${trackScopeKey}`}
+                      shot={shot}
+                      snapshot={snapshot}
+                      selectedLayerId={selectedLayerId}
+                      batchLayerIds={batchLayerIds}
+                      currentTimeMs={ui.currentTimeMs}
+                      timeDisplayMode={ui.timeDisplayMode}
+                      pixelsPerMs={pixelsPerMs}
+                      trackWidth={trackWidth}
+                      disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded}
+                    />
+                  ) : desktop && shot && snapshot && trackProjection ? (
+                    <TimelineLayerTracks
+                      key={trackScopeKey}
+                      shot={shot}
+                      snapshot={snapshot}
+                      objects={trackProjection.objects}
+                      scopeKey={trackScopeKey}
+                      expandedTrackIds={expandedTrackIds}
+                      currentTimeMs={ui.currentTimeMs}
+                      timeDisplayMode={ui.timeDisplayMode}
+                      pixelsPerMs={pixelsPerMs}
+                      trackWidth={trackWidth}
+                      disabled={productPreviewOpen || playbackActive || !panelVisible || !ui.expanded}
+                      productPreviewOpen={productPreviewOpen}
+                      playbackActive={playbackActive}
+                      authoringSuspended={!panelVisible || !ui.expanded}
+                      motionToolbarHost={motionToolbarHost}
+                      openInspector={onOpenInspector}
+                      openCurve={onOpenCurve}
+                      openGraph={() => timelineUiStore.setViewMode('graph')}
+                    />
+                  ) : mainTracks}
                   <div
                     className="timeline-media-lanes"
                     onPointerDown={mediaPointerDown}
@@ -782,7 +1551,7 @@ export function TimelineDock({
                     onPointerUp={mediaPointerEnd}
                     onPointerCancel={mediaPointerEnd}
                   >
-                  {!desktop && motionTracks}
+                  {motionTracks}
                   <div
                     className="timeline-lane timeline-subtitle-lane"
                     data-testid="timeline-subtitle-track"
@@ -958,21 +1727,35 @@ export function TimelineDock({
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
                       trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
-                      suspended={clipGesturesSuspended} />
+                      suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} />
                   )) : null}
                   </div>
                 </div>
+                )}
               </div>
-              <div
-                className="timeline-playhead"
-                data-testid="timeline-playhead"
-                style={{
-                  left: `${laneLabelWidth + playheadPx}px`,
-                }}
-                data-current-time={ui.currentTimeMs}
-              >
-                {!desktop && <span className="timeline-playhead-handle" />}
-              </div>
+              {ui.snapGuideTimeMs !== null ? (
+                <div
+                  aria-hidden="true"
+                  className="timeline-snap-guide"
+                  data-testid="timeline-snap-guide"
+                  data-snap-time-ms={ui.snapGuideTimeMs}
+                  style={{
+                    left: `${laneLabelWidth + timeToPx(ui.snapGuideTimeMs, pixelsPerMs)}px`,
+                  }}
+                />
+              ) : null}
+              {!(desktop && !playbackActive && isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) && snapshot?.project) ? (
+                <div
+                  className="timeline-playhead"
+                  data-testid="timeline-playhead"
+                  style={{
+                    left: `${laneLabelWidth + playheadPx}px`,
+                  }}
+                  data-current-time={ui.currentTimeMs}
+                >
+                  {!desktop && <span className="timeline-playhead-handle" />}
+                </div>
+              ) : null}
             </div>
           </div>
         ) : (

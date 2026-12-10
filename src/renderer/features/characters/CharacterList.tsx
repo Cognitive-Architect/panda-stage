@@ -277,7 +277,6 @@ export function CharacterList({
           }
         >
           <div>
-            <p className="eyebrow">角色资源</p>
             <strong>{mode === 'create' ? '新建角色' : '角色列表'}</strong>
           </div>
           {mode === 'create' ? (
@@ -288,9 +287,9 @@ export function CharacterList({
             >
               返回角色列表
             </button>
-          ) : (
-            <span>{characters.length}</span>
-          )}
+          ) : characters.length > 0 ? (
+            <span>{characters.length} 个角色</span>
+          ) : null}
         </div>
       ) : null}
       {mode !== 'create' ? (

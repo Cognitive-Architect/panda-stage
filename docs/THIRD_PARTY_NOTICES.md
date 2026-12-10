@@ -163,3 +163,52 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## RF-P5 Timeline & Curve Workspace (#1597–#1602)
+
+The RF-P5 timeline and curve workspace adapts focused geometry, snapping,
+selection, and micro-preview algorithms from the following upstream sources
+without importing their runtimes or state stores; formal Project models,
+evaluation, History, and IPC remain Panda Stage code.
+
+### OpenCut Classic (`cf5e79e`, MIT)
+
+- Upstream: https://github.com/OpenCut-app/OpenCut (commit `cf5e79e`)
+- License: MIT ([OpenCut MIT license](licenses/opencut-LICENSE))
+- Panda implementations:
+  - `src/renderer/features/timeline/timelineSnapping.ts` (pixel-threshold snap
+    candidate resolution and priority tie-break)
+  - `src/renderer/features/timeline/dopeSheetSelection.ts` (marquee hit-test
+    and pointer-threshold selection helpers)
+  - `src/domain/services/TimelineClipGroupService.ts` (common feasible delta
+    range for multi-clip group move preserving relative spacing)
+
+### Godot Engine (`5ba7e0a`, MIT)
+
+- Upstream: https://github.com/godotengine/godot (commit `5ba7e0a`)
+- License: MIT (`LICENSE.txt`)
+- Reference: `editor/animation/animation_bezier_editor.cpp`
+- Panda implementation:
+  - `src/renderer/features/timeline/graphEditorMath.ts` (Value Graph
+    world-space ↔ normalized Bézier handle conversion, monotone time clamping,
+    and curve viewport coordinate mapping)
+
+### Flare (`1796982`, BSD-3-Clause)
+
+- Upstream: https://github.com/Flare-Animate/Flare (commit `1796982`)
+- License: BSD-3-Clause
+- Reference: timeline cell/row culling, resizable lane header, and loop-range
+  geometry
+- Panda implementations:
+  - `src/renderer/features/timeline/flaGraphicExposureModel.ts` (visible-range
+    exposure cell/span projection)
+  - `src/renderer/features/timeline/TimelineDock.tsx` (resizable lane label
+    column and playback loop-range bar)
+
+### Animora (`5866ed2`, MIT)
+
+- Upstream: Animora (commit `5866ed2`)
+- License: MIT ([Animora MIT license](licenses/animora-LICENSE))
+- Panda implementation:
+  - `src/renderer/features/timeline/AnimationCurvePanel.tsx` (micro-SVG easing
+    preset selector grid)

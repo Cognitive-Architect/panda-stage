@@ -14,9 +14,10 @@ import {
   type Shot,
 } from '../../../domain';
 import { layerStore } from '../../stores/layerStore';
-import { IconButton } from '../../ui/Button';
+import { Button, IconButton } from '../../ui/Button';
 import { InspectorNumericFields } from '../../ui/NumericField';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import './inspector-layer-details.css';
 
 const DETACH_OPTION_VALUE = '__detach__';
 
@@ -125,6 +126,15 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
     }
   };
 
+  const handoffHasParameters = handoffAttachments.length > 0 || crossDepthHandoff;
+  const handoffAction = (
+    <Button type="button" variant="secondary" className="layer-parent-handoff-action"
+      data-testid="layer-parent-handoff-apply"
+      disabled={layer.locked || !handoffTargetId} onClick={applyHandoff}>
+      {handoffTargetId === DETACH_OPTION_VALUE ? '解绑' : '绑定'}
+    </Button>
+  );
+
   return <div className="layer-parent-control">
     {(parentId || baseTargets.length > 0) && <label className="layer-parent-field">
       <span>{parentKeys.length > 0 ? '基础父级' : '父级图层'}</span>{' '}
@@ -182,25 +192,28 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
           <span>当前：{activeParentLayer ? activeParentLayer.name : '独立'}</span>
         </div>
         <div className="layer-parent-handoff-fields">
-          <label className="layer-parent-field">
-            {docked && <span>新父级</span>}
-            <select
-              aria-label="在此帧切换父级"
-              value={handoffTargetId}
-              disabled={layer.locked}
-              onChange={(event) => {
-                setHandoffTargetId(event.currentTarget.value);
-                setHandoffAttachmentKey('');
-                setHandoffDepthMode('preserve');
-              }}
-            >
-              <option value="">选择交接目标…</option>
-              <option value={DETACH_OPTION_VALUE}>解除绑定（独立）</option>
-              {handoffTargets.map((target) => (
-                <option key={target.id} value={target.id}>{target.name}</option>
-              ))}
-            </select>
-          </label>
+          <div className="layer-parent-handoff-target">
+            <label className="layer-parent-field">
+              {docked && <span>新父级</span>}
+              <select
+                aria-label="在此帧切换父级"
+                value={handoffTargetId}
+                disabled={layer.locked}
+                onChange={(event) => {
+                  setHandoffTargetId(event.currentTarget.value);
+                  setHandoffAttachmentKey('');
+                  setHandoffDepthMode('preserve');
+                }}
+              >
+                <option value="">选择交接目标…</option>
+                <option value={DETACH_OPTION_VALUE}>解除绑定（独立）</option>
+                {handoffTargets.map((target) => (
+                  <option key={target.id} value={target.id}>{target.name}</option>
+                ))}
+              </select>
+            </label>
+            {!handoffHasParameters && handoffAction}
+          </div>
           {selectedHandoffParent && handoffAttachments.length > 0 && (
             <label className="layer-parent-field">
               {docked && <span>挂接点</span>}
@@ -232,13 +245,7 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
               </select>
             </label>
           )}
-          <button
-            type="button"
-            disabled={layer.locked || !handoffTargetId}
-            onClick={applyHandoff}
-          >
-            {handoffTargetId === DETACH_OPTION_VALUE ? '在此帧解绑' : '在此帧绑定'}
-          </button>
+          {handoffHasParameters && handoffAction}
         </div>
 
         {parentKeys.length > 0 && (
@@ -289,8 +296,9 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
                         }
                       }}
                     />
-                    <button
-                      type="button"
+                    <IconButton
+                      variant="secondary"
+                      icon={<RotateCcw size={12} />}
                       disabled={layer.locked}
                       aria-label={`重新对齐 ${formatKeyTime(key.timeMs)} 交接帧`}
                       title="重新对齐"
@@ -302,11 +310,10 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
                           setError(cause instanceof Error ? cause.message : '无法重新对齐交接帧。');
                         }
                       }}
-                    >
-                      <RotateCcw size={12} aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
+                    />
+                    <IconButton
+                      variant="secondary"
+                      icon={<Trash2 size={12} />}
                       disabled={layer.locked}
                       aria-label={`删除 ${formatKeyTime(key.timeMs)} 交接帧`}
                       title="删除交接帧"
@@ -318,9 +325,7 @@ export function LayerParentControl({ layer, project, shot }: { layer: Layer; pro
                           setError(cause instanceof Error ? cause.message : '无法删除交接帧。');
                         }
                       }}
-                    >
-                      <Trash2 size={12} aria-hidden="true" />
-                    </button>
+                    />
                   </span>
                 </div>
               );

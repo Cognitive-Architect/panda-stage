@@ -6,7 +6,35 @@ import {
 } from '../../../domain';
 import { shotStore } from '../../stores/shotStore';
 import type { FlaGraphicExposureSelection } from '../canvas/flaGraphicEditScope';
-import { clampTime, clampZoom, snapToFrame, stepTimelineTime } from './timeGeometry';
+import {
+  clampTime,
+  clampZoom,
+  snapToFrame,
+  stepTimelineTime,
+  type TimelineTimeDisplayMode,
+} from './timeGeometry';
+
+export type TimelineViewMode = 'dopesheet' | 'graph';
+export type TimelineTrackFilter = 'all' | 'selected' | 'animated';
+
+export interface TimelinePlaybackLoopRange {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly enabled: boolean;
+}
+
+export const MIN_TIMELINE_LABEL_WIDTH_PX = 120;
+export const MAX_TIMELINE_LABEL_WIDTH_PX = 340;
+export const DEFAULT_TIMELINE_LABEL_WIDTH_PX = 206;
+
+export function clampTimelineLabelWidth(widthPx: number, viewportWidthPx?: number): number {
+  if (!Number.isFinite(widthPx)) return DEFAULT_TIMELINE_LABEL_WIDTH_PX;
+  const maxByViewport =
+    viewportWidthPx && Number.isFinite(viewportWidthPx) && viewportWidthPx > 0
+      ? Math.max(MIN_TIMELINE_LABEL_WIDTH_PX, Math.min(MAX_TIMELINE_LABEL_WIDTH_PX, Math.floor(viewportWidthPx * 0.45)))
+      : MAX_TIMELINE_LABEL_WIDTH_PX;
+  return Math.min(maxByViewport, Math.max(MIN_TIMELINE_LABEL_WIDTH_PX, Math.round(widthPx)));
+}
 
 type Listener = () => void;
 
@@ -111,6 +139,26 @@ export interface TimelineUiState {
   expanded: boolean;
   /** Active Shared Definition internal timeline session context, if any. */
   flaGraphicInternalContext: FlaGraphicInternalTimelineContext | null;
+  /** Ruler & readout format: timecode (mm:ss.mmm) or formal frame index (F#). */
+  timeDisplayMode: TimelineTimeDisplayMode;
+  /** Active bottom timeline view mode (shared horizontal viewport & selection). */
+  viewMode: TimelineViewMode;
+  /** Auxiliary magnetic snapping toggle (never disables formal frame grid). */
+  snapEnabled: boolean;
+  /** Transient vertical snap guide time shown during an active gesture. */
+  snapGuideTimeMs: number | null;
+  /** Track visibility filter (session-only; hidden legal selections stay intact). */
+  trackFilter: TimelineTrackFilter;
+  /** Track name search query (session-only). */
+  trackSearchQuery: string;
+  /** User-adjusted left name column width in pixels (null = responsive default). */
+  laneLabelWidthPx: number | null;
+  /** Expanded object & property-group track IDs remembered per projectInstance:shotId. */
+  expandedTracksByScope: Readonly<Record<string, readonly string[]>>;
+  /** Temporary playback in/out loop range (null = full shot). */
+  playbackLoopRange: TimelinePlaybackLoopRange | null;
+  /** Explicitly focused layer track for prev/next key navigation without switching selection. */
+  focusedTrackLayerId: string | null;
 }
 
 const INITIAL_STATE: TimelineUiState = {
@@ -122,6 +170,16 @@ const INITIAL_STATE: TimelineUiState = {
   scrollPx: 0,
   expanded: true,
   flaGraphicInternalContext: null,
+  timeDisplayMode: 'timecode',
+  viewMode: 'dopesheet',
+  snapEnabled: true,
+  snapGuideTimeMs: null,
+  trackFilter: 'all',
+  trackSearchQuery: '',
+  laneLabelWidthPx: null,
+  expandedTracksByScope: {},
+  playbackLoopRange: null,
+  focusedTrackLayerId: null,
 };
 
 /**
@@ -365,12 +423,197 @@ export class TimelineUiStore {
     this.patch({ expanded });
   }
 
-  /** Reset playhead + scroll on shot change. Zoom is intentionally kept. */
+  setTimeDisplayMode(mode: TimelineTimeDisplayMode): void {
+    if (mode === this.state.timeDisplayMode) return;
+    this.patch({ timeDisplayMode: mode });
+  }
+
+  toggleTimeDisplayMode(): void {
+    this.setTimeDisplayMode(this.state.timeDisplayMode === 'timecode' ? 'frames' : 'timecode');
+  }
+
+  setViewMode(viewMode: TimelineViewMode): void {
+    if (viewMode === this.state.viewMode) return;
+    this.patch({ viewMode });
+  }
+
+  setSnapEnabled(enabled: boolean): void {
+    if (enabled === this.state.snapEnabled) return;
+    this.patch({
+      snapEnabled: enabled,
+      snapGuideTimeMs: enabled ? this.state.snapGuideTimeMs : null,
+    });
+  }
+
+  toggleSnapEnabled(): void {
+    this.setSnapEnabled(!this.state.snapEnabled);
+  }
+
+  setSnapGuideTimeMs(timeMs: number | null): void {
+    const next = timeMs !== null && Number.isFinite(timeMs) ? Math.max(0, Math.round(timeMs)) : null;
+    if (next === this.state.snapGuideTimeMs) return;
+    this.patch({ snapGuideTimeMs: next });
+  }
+
+  setTrackFilter(trackFilter: TimelineTrackFilter): void {
+    if (trackFilter === this.state.trackFilter) return;
+    this.patch({ trackFilter });
+  }
+
+  setTrackSearchQuery(query: string): void {
+    if (query === this.state.trackSearchQuery) return;
+    this.patch({ trackSearchQuery: query });
+  }
+
+  setLaneLabelWidthPx(widthPx: number | null, viewportWidthPx?: number): void {
+    const next = widthPx === null ? null : clampTimelineLabelWidth(widthPx, viewportWidthPx);
+    if (next === this.state.laneLabelWidthPx) return;
+    this.patch({ laneLabelWidthPx: next });
+  }
+
+  setFocusedTrackLayerId(layerId: string | null): void {
+    if (layerId === this.state.focusedTrackLayerId) return;
+    this.patch({ focusedTrackLayerId: layerId });
+  }
+
+  getExpandedTrackIds(scopeKey: string): readonly string[] {
+    return this.state.expandedTracksByScope[scopeKey] ?? [];
+  }
+
+  isTrackExpanded(scopeKey: string, trackId: string): boolean {
+    return this.getExpandedTrackIds(scopeKey).includes(trackId);
+  }
+
+  setTrackExpanded(scopeKey: string, trackId: string, expanded: boolean): void {
+    const current = this.state.expandedTracksByScope[scopeKey] ?? [];
+    const has = current.includes(trackId);
+    if (expanded === has) return;
+    const next = expanded ? [...current, trackId] : current.filter((id) => id !== trackId);
+    this.patch({
+      expandedTracksByScope: {
+        ...this.state.expandedTracksByScope,
+        [scopeKey]: next,
+      },
+    });
+  }
+
+  toggleTrackExpanded(scopeKey: string, trackId: string): void {
+    this.setTrackExpanded(scopeKey, trackId, !this.isTrackExpanded(scopeKey, trackId));
+  }
+
+  expandAllTracks(scopeKey: string, trackIds: readonly string[]): void {
+    const unique = [...new Set(trackIds)];
+    const current = this.state.expandedTracksByScope[scopeKey] ?? [];
+    if (current.length === unique.length && unique.every((id) => current.includes(id))) return;
+    this.patch({
+      expandedTracksByScope: {
+        ...this.state.expandedTracksByScope,
+        [scopeKey]: unique,
+      },
+    });
+  }
+
+  collapseAllTracks(scopeKey: string): void {
+    const current = this.state.expandedTracksByScope[scopeKey];
+    if (!current || current.length === 0) return;
+    this.patch({
+      expandedTracksByScope: {
+        ...this.state.expandedTracksByScope,
+        [scopeKey]: [],
+      },
+    });
+  }
+
+  setPlaybackLoopRange(
+    range: TimelinePlaybackLoopRange | null,
+    durationMs: number,
+  ): void {
+    if (!range || !Number.isFinite(durationMs) || durationMs <= 0) {
+      if (this.state.playbackLoopRange === null) return;
+      this.patch({ playbackLoopRange: null });
+      return;
+    }
+    const rawStart = clampTime(snapToFrame(range.startMs), durationMs);
+    const rawEnd = range.endMs >= durationMs
+      ? Math.round(durationMs)
+      : clampTime(snapToFrame(range.endMs), durationMs);
+    const startMs = Math.min(rawStart, rawEnd);
+    const endMs = Math.max(rawStart, rawEnd);
+    if (endMs <= startMs) {
+      if (this.state.playbackLoopRange === null) return;
+      this.patch({ playbackLoopRange: null });
+      return;
+    }
+    const prev = this.state.playbackLoopRange;
+    if (
+      prev &&
+      prev.startMs === startMs &&
+      prev.endMs === endMs &&
+      prev.enabled === range.enabled
+    ) {
+      return;
+    }
+    this.patch({
+      playbackLoopRange: { startMs, endMs, enabled: range.enabled },
+    });
+  }
+
+  setPlaybackLoopIn(timeMs: number, durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const current = this.state.playbackLoopRange;
+    const inMs = clampTime(snapToFrame(timeMs), durationMs);
+    const currentEnd = current ? clampTime(current.endMs, durationMs) : Math.round(durationMs);
+    const endMs = currentEnd > inMs ? currentEnd : Math.round(durationMs);
+    if (endMs <= inMs) return;
+    this.setPlaybackLoopRange(
+      { startMs: inMs, endMs, enabled: current?.enabled ?? true },
+      durationMs,
+    );
+  }
+
+  setPlaybackLoopOut(timeMs: number, durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const current = this.state.playbackLoopRange;
+    const outMs = timeMs >= durationMs ? Math.round(durationMs) : clampTime(snapToFrame(timeMs), durationMs);
+    const currentStart = current ? clampTime(current.startMs, durationMs) : 0;
+    const startMs = currentStart < outMs ? currentStart : 0;
+    if (outMs <= startMs) return;
+    this.setPlaybackLoopRange(
+      { startMs, endMs: outMs, enabled: current?.enabled ?? true },
+      durationMs,
+    );
+  }
+
+  togglePlaybackLoop(durationMs: number): void {
+    if (!Number.isFinite(durationMs) || durationMs <= 0) return;
+    const current = this.state.playbackLoopRange;
+    if (!current) {
+      this.setPlaybackLoopRange(
+        { startMs: 0, endMs: Math.round(durationMs), enabled: true },
+        durationMs,
+      );
+      return;
+    }
+    this.setPlaybackLoopRange(
+      { ...current, enabled: !current.enabled },
+      durationMs,
+    );
+  }
+
+  clearPlaybackLoopRange(): void {
+    if (this.state.playbackLoopRange === null) return;
+    this.patch({ playbackLoopRange: null });
+  }
+
+  /** Reset playhead + scroll + transient shot states on shot change. Zoom is intentionally kept. */
   resetForShot(): void {
     if (
       this.state.currentTimeMs === 0 &&
       this.state.scrollPx === 0 &&
-      this.state.flaGraphicInternalContext === null
+      this.state.flaGraphicInternalContext === null &&
+      this.state.playbackLoopRange === null &&
+      this.state.snapGuideTimeMs === null &&
+      this.state.focusedTrackLayerId === null
     ) {
       return;
     }
@@ -378,6 +621,9 @@ export class TimelineUiStore {
       currentTimeMs: 0,
       scrollPx: 0,
       flaGraphicInternalContext: null,
+      playbackLoopRange: null,
+      snapGuideTimeMs: null,
+      focusedTrackLayerId: null,
     });
   }
 

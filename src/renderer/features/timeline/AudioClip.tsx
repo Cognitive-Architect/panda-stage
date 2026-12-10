@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import { useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { AudioClip as AudioClipModel, Dialogue } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { dialogueStore } from '../../stores/dialogueStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import {
   commitAudioTrimGesture,
@@ -44,6 +45,7 @@ export function AudioClip({
   waveform,
   suspended = false,
 }: AudioClipProps): React.JSX.Element {
+  const groupSelected = useSyncExternalStore(selectionStore.subscribe, () => selectionStore.isTimeItemSelected({ kind: 'clip', clipKind: 'dialogue-audio', clipId: clip.id }));
   const [previewEndMs, setPreviewEndMs] = useState<number | null>(null);
   const gesture = useClipPointerSession<DragState>(
     JSON.stringify([projectRoot, shotId, clip.id, selected && maximumEndMs !== null ? dialogue?.id : null]),
@@ -74,6 +76,8 @@ export function AudioClip({
     <div
       aria-label={`音频：${displayName}`}
       className={`timeline-audio-clip${selected ? ' selected' : ''}`}
+      data-group-selected={groupSelected}
+      data-timeline-clip-id={clip.id} data-timeline-clip-kind="dialogue-audio" data-start-ms={clip.startMs}
       data-audio-clip-id={clip.id}
       data-end-ms={displayedEndMs}
       data-selected={String(selected)}
@@ -84,7 +88,8 @@ export function AudioClip({
         if (dialogue) dialogueSelectionStore.select(dialogue.id);
       }}
       onPointerDown={(event) => event.stopPropagation()}
-      role={dialogue ? 'button' : undefined}
+      role={dialogue || groupSelected ? 'button' : undefined}
+      aria-pressed={dialogue || groupSelected ? selected || groupSelected : undefined}
       style={{
         left: `${timeToPx(clip.startMs, pixelsPerMs)}px`,
         width: `${Math.max(

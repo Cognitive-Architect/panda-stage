@@ -1,0 +1,122 @@
+.timeline-spacer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle, #2f333d);
+  background: var(--surface-subtle, #1c1f26);
+  font-size: 12px;
+  color: var(--text-primary, #e6e8ee);
+}
+
+.timeline-spacer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.timeline-spacer-label {
+  color: var(--text-secondary, #9aa2b1);
+  font-size: 11px;
+}
+
+.timeline-spacer-segmented {
+  display: inline-flex;
+  border: 1px solid var(--border-subtle, #343944);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.timeline-spacer-seg-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  background: transparent;
+  color: var(--text-secondary, #9aa2b1);
+  border: 0;
+  cursor: pointer;
+}
+
+.timeline-spacer-seg-btn.is-active {
+  background: var(--accent-subtle, rgba(77, 148, 255, 0.2));
+  color: var(--text-primary, #eef3ff);
+  font-weight: 500;
+}
+
+.timeline-spacer-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.timeline-spacer-input {
+  width: 72px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle, #343944);
+  background: var(--surface-input, #14171d);
+  color: var(--text-primary, #e6e8ee);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-spacer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle, #343944);
+  background: var(--surface-elevated, #252932);
+  color: var(--text-primary, #e6e8ee);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.timeline-spacer-btn.is-primary {
+  background: var(--accent-primary, #3b82f6);
+  border-color: var(--accent-primary, #3b82f6);
+  color: #fff;
+}
+
+.timeline-spacer-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.timeline-spacer-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary, #9aa2b1);
+}
+
+.timeline-spacer-warning {
+  color: var(--warning-text, #f59e0b);
+  font-size: 11px;
+}
+
+.timeline-spacer-error {
+  color: var(--danger-text, #f87171);
+  font-size: 11px;
+}
+
+/* Uses the same positioned, horizontally scrolled ruler as normal Timeline. */
+.timeline-spacer-ruler {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  z-index: 3;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.timeline-spacer-ruler-preview {
+  position: absolute;
+  inset-block: 0;
+  min-width: 2px;
+  box-sizing: border-box;
+  border-inline: 1px solid var(--ui-color-action-primary);
+  background: color-mix(in srgb, var(--ui-color-action-primary) 23%, transparent);
+  pointer-events: none;
+}

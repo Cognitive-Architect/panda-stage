@@ -123,7 +123,7 @@ describe('Issue #365 compact landscape Character Detail', () => {
     }
   });
 
-  it('keeps the corrective scoped to the existing landscape owners and drawer', () => {
+  it('keeps the compact layout scoped to the landscape detail', () => {
     const editor = source(
       'src/renderer/features/characters/CharacterEditor.tsx',
     );
@@ -138,7 +138,7 @@ describe('Issue #365 compact landscape Character Detail', () => {
     expect(editor).toContain('onSetDefaultTransform(scale, flipX)');
     expect(manager).toContain('onCloseDrawer={requestCloseDrawer}');
     expect(dock).toContain('collapseLandscapeCharacterDetailHeader');
-    expect(dock).toContain('onCloseDrawer={() => setDrawerOpen(false)}');
+    // The mounted R02-A cases in p6-1-review-r01-r05 cover docked and drawer exits.
     expect(styles).toContain('/* Issue #365:');
     expect(styles).toContain('.character-detail-navigation-title');
     expect(styles).toContain('.character-thumbnail-fallback');

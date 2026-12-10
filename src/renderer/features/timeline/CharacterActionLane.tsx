@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from 'react';
 import { MoreHorizontal } from 'lucide-react';
 import type { CharacterActionEvent, Layer, Shot } from '../../../domain';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
@@ -36,6 +36,7 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
   openInspector?: () => void;
 }): React.JSX.Element {
   const track = useRef<HTMLDivElement>(null);
+  const timeItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
   const drag = useRef<ActionDrag | null>(null);
   const [draft, setDraft] = useState<{ id: string; range: CameraOverrideDraftRange } | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
@@ -112,6 +113,7 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
   return <div ref={track} className="timeline-action-strip">
     {events.map(event => {
       const range = draft?.id === event.id ? draft.range : event;
+      const groupSelected = timeItems.some((item) => item.kind === 'clip' && item.clipKind === 'character-action' && item.clipId === event.id);
       const title = actions?.find(action => action.id === event.actionId)?.name ?? '动作';
       const remove = () => {
         if (layer.locked || disabled) return;
@@ -121,10 +123,12 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
         setError(result.ok ? '' : result.error ?? '无法删除动作段。');
       };
       return <div key={event.id} className="timeline-character-action" data-testid="timeline-character-action"
+        data-timeline-clip-id={event.id} data-timeline-clip-kind="character-action" data-timeline-clip-layer={layer.id}
+        data-group-selected={groupSelected}
         data-action-id={event.id} data-start-ms={range.startMs} data-end-ms={range.endMs}
         data-selected={selectedActionId === event.id} data-draft={draft?.id === event.id || undefined}
         style={{ left: timeToPx(range.startMs, pixelsPerMs), width: Math.max(12, timeToPx(range.endMs - range.startMs, pixelsPerMs)) }}>
-        <button type="button" aria-label={title} title={title} aria-pressed={selectedActionId === event.id} disabled={disabled}
+        <button type="button" aria-label={title} title={title} aria-pressed={selectedActionId === event.id || groupSelected} disabled={disabled}
           onPointerDown={pointer => begin(pointer, event)} onPointerMove={move}
           onPointerUp={pointer => {
             if (drag.current?.pointerId !== pointer.pointerId) return;

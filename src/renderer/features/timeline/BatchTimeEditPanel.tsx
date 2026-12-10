@@ -22,16 +22,20 @@ import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { dialogueStore } from '../../stores/dialogueStore';
 import { timelineBatchStore } from '../../stores/timelineBatchStore';
-import { selectionStore } from '../../stores/selectionStore';
+import { selectionStore, timelineTimeSelectionKey, type TimelineTimeSelectionRef } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSpeakerName } from '../dialogue/dialogueSpeaker';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
 import { useTimelineUi } from './timelineUiStore';
+import { applyMixedTimelineShift, planMixedTimelineShift, type MixedTimelineShiftPlan } from './timelineMixedShift';
+import { selectRemappedDiscreteKeys } from './dopeSheetEditing';
+import { expandLayerSummaryKeyToLeafRefs } from './dopeSheetSelection';
 
 export interface BatchTimeEditPanelProps {
   project: Project;
   shot: Shot;
   suspended?: boolean;
+  timeSelection?: readonly TimelineTimeSelectionRef[];
   onClose: () => void;
 }
 
@@ -66,6 +70,7 @@ type PreviewResult =
       readonly splitAudioClipIds: readonly string[];
       readonly skipped: readonly BatchTimelineSkippedEntry[];
       readonly crossTypePlan?: CrossTypeBatchShiftPlan;
+      readonly mixedPlan?: MixedTimelineShiftPlan;
       readonly dialoguePlan?: DialogueBatchMovePlan;
       readonly actionPlan?: BatchTimelineEditPlan;
     }
@@ -233,6 +238,7 @@ export function BatchTimeEditPanel({
   project,
   shot,
   suspended = false,
+  timeSelection,
   onClose,
 }: BatchTimeEditPanelProps): React.JSX.Element {
   const selectedDialogueIds = useSyncExternalStore(
@@ -258,14 +264,35 @@ export function BatchTimeEditPanel({
     }
     wasSuspended.current = suspended;
   }, [selectedDialogueIds, suspended]);
+  // A collapsed, unambiguous root summary already has an existing precise
+  // batch entry. Keep it preselected only if it exactly denotes the captured
+  // leaves; a single property key must never expand into a whole transform.
+  const [inheritsRootSummary] = useState(() => {
+    if (!timeSelection?.length) return false;
+    const layer = shot.layers.find(({ id }) => id === selectionStore.getSelectedLayerId());
+    if (!layer) return false;
+    const summary = new Set(selectionStore.getSelectedRootKeyTimes()
+      .filter((time) => time > 0)
+      .flatMap((time) => expandLayerSummaryKeyToLeafRefs(layer, time)).map(timelineTimeSelectionKey));
+    return summary.size === timeSelection.length &&
+      timeSelection.every((item) => summary.has(timelineTimeSelectionKey(item)));
+  });
   const [selectedActionIds, setSelectedActionIds] = useState<readonly string[]>(() => {
     const layerId = selectionStore.getSelectedLayerId();
-    const eventId = selectionStore.getSelectedCharacterActionId();
-    return [
-      ...selectionStore.getSelectedRootKeyTimes().filter(time => time > 0)
-        .map(time => `layer-motion:${layerId}:${time}`),
-      ...(eventId ? [eventId] : []),
-    ];
+    const eventId = timeSelection ? null : selectionStore.getSelectedCharacterActionId();
+    if (timeSelection && !inheritsRootSummary) {
+      return timeSelection
+        .filter((item): item is Extract<typeof item, { kind: 'clip' }> =>
+          item.kind === 'clip' && item.clipKind === 'character-action')
+        .map((item) => item.clipId);
+    }
+    return Array.from(
+      new Set([
+        ...selectionStore.getSelectedRootKeyTimes().filter(time => time > 0)
+          .map(time => `layer-motion:${layerId}:${time}`),
+        ...(eventId ? [eventId] : []),
+      ]),
+    );
   });
   // A queued/detached callback must not reclaim a newer draft or project instance.
   const renderContext = { snapshot: editorProjectStore.getSnapshot(),
@@ -276,6 +303,8 @@ export function BatchTimeEditPanel({
     return () => { liveContext.current = null; };
   });
   const [mode, setMode] = useState<BatchTimeMode>('shift');
+  const [useFormalSelection, setUseFormalSelection] = useState(Boolean(timeSelection?.length) && !inheritsRootSummary);
+  const inheritSelection = mode === 'shift' && useFormalSelection && Boolean(timeSelection?.length);
   const [deltaInput, setDeltaInput] = useState('0.50');
   const [durationInput, setDurationInput] = useState('1.00');
   const [sharedClipPolicy, setSharedClipPolicy] =
@@ -417,8 +446,12 @@ export function BatchTimeEditPanel({
   );
 
   const hasSharedClipWithUnselected = useMemo(() => {
-    if (activeDialogueIds.length === 0) return false;
-    const selectedSet = new Set(activeDialogueIds);
+    const selectedSet = new Set(inheritSelection
+      ? shot.dialogues.filter((dialogue) => timeSelection?.some((item) => item.kind === 'clip' &&
+        ((item.clipKind === 'dialogue' && item.clipId === dialogue.id) ||
+         (item.clipKind === 'dialogue-audio' && item.clipId === dialogue.audioClipId)))).map(({ id }) => id)
+      : activeDialogueIds);
+    if (!selectedSet.size) return false;
     const clipIds = new Set(
       shot.dialogues
         .filter((d) => selectedSet.has(d.id) && d.audioClipId)
@@ -427,7 +460,7 @@ export function BatchTimeEditPanel({
     return shot.dialogues.some(
       (d) => !selectedSet.has(d.id) && d.audioClipId && clipIds.has(d.audioClipId),
     );
-  }, [activeDialogueIds, shot.dialogues]);
+  }, [activeDialogueIds, shot.dialogues, inheritSelection, timeSelection]);
 
   /** Shared clip between a dialogue that moves and one that stays put. */
   const hasSharedClipAcrossInsertPoint = useMemo(() => {
@@ -473,6 +506,7 @@ export function BatchTimeEditPanel({
             atMs: gapAtMs,
             durationMs: parsedGapDurationMs,
             layerIds: gapLayerIds,
+            includeDialogueLane: true,
             sharedClipPolicy,
           }),
         };
@@ -486,11 +520,39 @@ export function BatchTimeEditPanel({
     }
 
     if (mode === 'shift') {
-      if (!hasDialogues && !hasActions) return null;
+      if (!inheritSelection && !hasDialogues && !hasActions) return null;
       if (parsedDeltaMs === null) {
         return { ok: false, message: '请输入有效的偏移秒数，例如 0.50 或 -0.50。' };
       }
       try {
+        if (inheritSelection && timeSelection) {
+          const mixedPlan = planMixedTimelineShift(project, shot.id, timeSelection, parsedDeltaMs, { sharedClipPolicy });
+          const ranges = timeSelection.flatMap((item) => {
+            if (item.kind === 'property-key') return [item.timeMs];
+            if (item.kind !== 'clip') return [];
+            const entry = item.clipKind === 'dialogue'
+              ? shot.dialogues.find(({ id }) => id === item.clipId)
+              : item.clipKind === 'character-action'
+                ? shot.timelineEvents.find(({ id }) => id === item.clipId)
+                : shot.audioClips.find(({ id }) => id === item.clipId);
+            return entry ? [entry.startMs, 'endMs' in entry && typeof entry.endMs === 'number' ? entry.endMs : entry.startMs] : [];
+          });
+          const cross = mixedPlan.crossTypePlan;
+          return {
+            ok: true, mode: 'shift', mixedPlan, requestedDeltaMs: parsedDeltaMs,
+            effectiveDeltaMs: mixedPlan.effectiveDeltaMs,
+            deltaFrames: mixedPlan.discreteKeyPlan?.deltaFrames,
+            frameSnapped: mixedPlan.discreteKeyPlan !== null,
+            earliestStartMs: ranges.length ? Math.min(...ranges) + mixedPlan.effectiveDeltaMs : 0,
+            latestEndMs: ranges.length ? Math.max(...ranges) + mixedPlan.effectiveDeltaMs : 0,
+            changedCount: mixedPlan.changed ? mixedPlan.totalParticipants : 0,
+            dialogueCount: cross?.dialoguePlan?.entries.length ?? 0,
+            actionCount: cross?.actionPlan?.entries.length ?? 0,
+            includedDialogueIds: cross?.dialoguePlan?.includedDialogueIds ?? [],
+            splitAudioClipIds: cross?.dialoguePlan?.splitAudioClipIds ?? [],
+            skipped: cross?.skipped ?? [],
+          };
+        }
         if (hasDialogues && hasActions) {
           const crossTypePlan = timelineBatchStore.planCrossTypeShift({
             dialogueIds: activeDialogueIds,
@@ -619,6 +681,8 @@ export function BatchTimeEditPanel({
     gapLayerIds,
     gapAtMs,
     sharedClipPolicy,
+    inheritSelection,
+    timeSelection,
   ]);
 
   const previewChangedCount = preview?.ok
@@ -667,13 +731,29 @@ export function BatchTimeEditPanel({
           atMs: gapAtMs,
           durationMs: preview.plan.durationMs,
           layerIds: gapLayerIds,
+          includeDialogueLane: true,
           sharedClipPolicy,
+        }, {
+          snapshot: snapshotBefore,
+          projectInstanceId: renderContext.instanceId,
+          shotId: shot.id,
+          confirmedExtensionToMs: confirmedGapExtensionToMs,
         });
         onClose();
         return;
       }
       if (preview.mode === 'shift') {
-        if (preview.crossTypePlan) {
+        if (preview.mixedPlan && timeSelection) {
+          const result = applyMixedTimelineShift(timeSelection, preview.requestedDeltaMs, {
+            sharedClipPolicy,
+            expectedSession: { snapshot: snapshotBefore, instanceId: renderContext.instanceId, shotId: shot.id },
+          });
+          const moves = result.discreteKeyPlan?.moves;
+          if (result.changed && moves?.length) {
+            selectRemappedDiscreteKeys(moves.map(({ key }) => key),
+              moves.map(({ key, toTimeMs }) => ({ ...key, timeMs: toTimeMs })));
+          }
+        } else if (preview.crossTypePlan) {
           const moves = includeLinkedPerformance
             ? // Remap with the exact per-key moves the batch performed: a single
               // integer delta fabricates identities on the 24fps grid.
@@ -916,7 +996,7 @@ export function BatchTimeEditPanel({
         </div>
       ) : null}
 
-      {mode === 'shift' &&
+      {mode === 'shift' && !inheritSelection &&
       activeDialogueIds.length > 0 &&
       (availablePerformanceLinks.eventIds.length > 0 ||
         availablePerformanceLinks.layerMotionSpans.length > 0 ||
@@ -996,7 +1076,15 @@ export function BatchTimeEditPanel({
         </div>
       ) : null}
 
-      {mode !== 'insert-gap' ? <>
+      {mode === 'shift' && timeSelection?.length ? (
+        <div className="batch-time-selection-toolbar">
+          {inheritSelection ? <span>使用时间轴已选 {timeSelection.length} 项</span> : null}
+          <button type="button" onClick={() => setUseFormalSelection(!useFormalSelection)}>
+            {inheritSelection ? '改用列表与关联表演' : '使用时间轴选区'}
+          </button>
+        </div>
+      ) : null}
+      {mode !== 'insert-gap' && !inheritSelection ? <>
       <div className="batch-time-selection-toolbar">
         {mode === 'shift' && timedDialogues.length > 0 ? (
           <button

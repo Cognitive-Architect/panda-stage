@@ -120,6 +120,73 @@ export class AudioClipService {
     });
   }
 
+  rename(project: Project, input: AudioClipTarget & { name: string }): Project {
+    const { shot, clip } = this.target(project, input);
+    const trimmed = input.name.trim();
+    if (!trimmed) throw new Error('音频片段名称不能为空。');
+    if (trimmed === clip.name) return project;
+    return this.replace(project, shot, clip, { ...clip, name: trimmed });
+  }
+
+  resetTrim(project: Project, input: AudioClipTarget): Project {
+    const { shot, clip } = this.target(project, input);
+    const asset = this.readyAsset(project, clip.assetId);
+    const nextStart = Math.max(0, clip.startMs - clip.offsetMs);
+    const nextOffset = clip.offsetMs - (clip.startMs - nextStart);
+    const nextEnd = Math.min(shot.durationMs, nextStart + asset.durationMs! - nextOffset);
+    if (nextEnd <= nextStart) {
+      throw new Error('音频片段没有可恢复的有效源区间。');
+    }
+    return this.replace(project, shot, clip, {
+      ...clip,
+      startMs: nextStart,
+      endMs: nextEnd,
+      offsetMs: nextOffset,
+    });
+  }
+
+  duplicate(project: Project, input: AudioClipTarget & { startMs?: number }): Project {
+    const { shot, clip } = this.target(project, input);
+    const duration = audioClipDurationMs(clip);
+    const requestedStart = input.startMs ?? Math.min(clip.endMs, Math.max(0, shot.durationMs - duration));
+    this.integer(requestedStart);
+    const startMs = Math.max(0, Math.min(requestedStart, Math.max(0, shot.durationMs - duration)));
+    const endMs = Math.min(shot.durationMs, startMs + duration);
+    if (endMs <= startMs) {
+      throw new Error('镜头剩余时长不足，无法创建音频副本。');
+    }
+    const copy: AudioClip = {
+      ...clip,
+      id: (this.options.createId ?? (() => crypto.randomUUID()))(),
+      startMs,
+      endMs,
+    };
+    return this.commit(project, shot, [...shot.audioClips, copy]);
+  }
+
+  split(project: Project, input: AudioClipTarget & { atMs: number }): Project {
+    const { shot, clip } = this.target(project, input);
+    this.integer(input.atMs);
+    if (input.atMs <= clip.startMs || input.atMs >= clip.endMs) {
+      throw new Error('分割点必须严格位于音频片段起止时间之间。');
+    }
+    const leftDuration = input.atMs - clip.startMs;
+    const left: AudioClip = {
+      ...clip,
+      endMs: input.atMs,
+    };
+    const right: AudioClip = {
+      ...clip,
+      id: (this.options.createId ?? (() => crypto.randomUUID()))(),
+      startMs: input.atMs,
+      offsetMs: clip.offsetMs + leftDuration,
+    };
+    const nextClips = shot.audioClips.flatMap((candidate) =>
+      candidate.id === clip.id ? [left, right] : [candidate],
+    );
+    return this.commit(project, shot, nextClips);
+  }
+
   remove(project: Project, input: AudioClipTarget): Project {
     const { shot, clip } = this.target(project, input);
     return this.commit(

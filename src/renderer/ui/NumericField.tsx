@@ -23,6 +23,10 @@ interface NumericFieldProps {
   onInvalid?: () => void;
   onTextChange?: (text: string) => void;
   committedValue?: string;
+  /** Presentation only: keep the precise value for focus, scrub and commit. */
+  idleDisplayValue?: string;
+  /** Relative gestures edit each target from its own baseline; typing stays absolute. */
+  relative?: { min?: number; max?: number; onPreview?: (delta: number) => void; onCommit: (delta: number) => void };
   onPreview?: (value: number) => void;
   onCommit: (value: number) => void;
   onCancel?: () => void;
@@ -42,21 +46,22 @@ function multiplier(event: { shiftKey: boolean; altKey: boolean }): number {
 }
 
 export function NumericField({ label, scrubLabel, value, step, min, max, disabled, scope, testId, id, fallbackValue, scrubStartValue, wrapScrubControl = control => control, placeholder, onEmptyCommit,
-  onInvalid, onTextChange, committedValue = value, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
+  onInvalid, onTextChange, committedValue = value, idleDisplayValue, relative, onPreview, onCommit, onCancel }: NumericFieldProps): React.JSX.Element {
   const inInspector = useContext(InspectorNumericFields);
   const errorId = useId();
   const [error, setError] = useState('');
   const composing = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const [text, setText] = useState<string | null>(null);
+  const [focused, setFocused] = useState(false);
   const [scrubValue, setScrubValue] = useState<number | null>(null);
   const scrub = useRef<Scrub | null>(null);
   const lastTextCommit = useRef<string | null>(null);
-  const callbacks = useRef({ onCancel, onCommit });
-  callbacks.current = { onCancel, onCommit };
+  const callbacks = useRef({ onCancel, onCommit: relative?.onCommit ?? onCommit });
+  callbacks.current = { onCancel, onCommit: relative?.onCommit ?? onCommit };
 
   const normalize = (next: number): number => Math.min(max ?? Infinity,
-    Math.max(min ?? -Infinity, Number(next.toFixed(8))));
+    Math.max(min ?? -Infinity, idleDisplayValue === undefined ? Number(next.toFixed(8)) : next));
   const finishScrub = (commit: boolean) => {
     const active = scrub.current;
     if (!active) return;
@@ -107,10 +112,15 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
 
   const begin = (event: PointerEvent<HTMLButtonElement>) => {
     if (disabled || !event.isPrimary || event.button !== 0 || scrub.current) return;
-    const initial = scrubStartValue ?? (value.trim() ? Number(value) : fallbackValue);
+    const initial = relative ? 0 : scrubStartValue ?? (value.trim() ? Number(value) : fallbackValue);
     if (initial === undefined) return;
     if (!Number.isFinite(initial)) return;
     event.preventDefault();
+    if (relative) {
+      setText(null);
+      setError('');
+      lastTextCommit.current = null;
+    }
     event.currentTarget.setPointerCapture(event.pointerId);
     scrub.current = { pointer: event.pointerId, element: event.currentTarget,
       x: event.clientX, initial, offset: 0, value: initial };
@@ -123,22 +133,30 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
     active.x = event.clientX;
     const offset = Number((active.offset + dx * step * multiplier(event) / 2).toFixed(8));
     const unclamped = active.initial + offset;
-    const next = Math.min(max ?? Infinity, Math.max(min ?? -Infinity, unclamped));
+    const gestureMin = relative ? relative.min : min;
+    const gestureMax = relative ? relative.max : max;
+    const next = Math.min(gestureMax ?? Infinity, Math.max(gestureMin ?? -Infinity, unclamped));
     active.offset = next === unclamped ? offset : next - active.initial;
     if (next === active.value) return;
     active.value = next;
     setScrubValue(next);
-    onPreview?.(next);
+    if (relative) relative.onPreview?.(next);
+    else onPreview?.(next);
   };
 
   const isAvailable = (input: HTMLElement) =>
     !disabled && !input.closest('[inert], [hidden], details:not([open])');
 
+  // The displayed delta belongs to the pointer gesture, not the text draft.
+  // Keep it out of text events even if they arrive before the release render.
+  const isRelativeScrubDisplay = () => Boolean(relative && (scrub.current || scrubValue !== null));
+
   const commitText = (input: HTMLInputElement) => {
-    if (composing.current || !isAvailable(input)) return;
+    if (isRelativeScrubDisplay() || composing.current || !isAvailable(input)) return;
     const raw = input.value;
     const baseline = committedValue;
-    if (raw === baseline || (!onTextChange && raw === lastTextCommit.current)) return;
+    if (raw === baseline || (!focused && text === null && raw === idleDisplayValue) ||
+        (!onTextChange && raw === lastTextCommit.current)) return;
     if (!onTextChange) lastTextCommit.current = raw;
     const resetText = () => {
       setText(null);
@@ -166,7 +184,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       onPointerDown={begin} onPointerMove={move}
       onPointerUp={event => {
         if (event.pointerId !== scrub.current?.pointer) return;
-        finishScrub(event.currentTarget.getClientRects().length > 0 && !event.currentTarget.closest('[inert], [hidden]'));
+        finishScrub(event.currentTarget.getClientRects().length > 0 && isAvailable(event.currentTarget));
       }}
       onPointerCancel={() => finishScrub(false)} onLostPointerCapture={() => finishScrub(false)}>
       {scrubLabel}
@@ -178,15 +196,22 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       aria-invalid={Boolean(error) || undefined} aria-describedby={error ? errorId : undefined}
       onCompositionStart={() => { composing.current = true; }}
       onCompositionEnd={() => { composing.current = false; }}
-      value={scrubValue !== null ? String(scrubValue) : text ?? value}
-      onFocus={event => { lastTextCommit.current = null; event.currentTarget.select(); }}
+      value={scrubValue !== null ? (relative && scrubValue > 0 ? `+${scrubValue}` : String(scrubValue)) : text ?? (focused ? value : idleDisplayValue ?? value)}
+      onFocus={event => {
+        lastTextCommit.current = null;
+        if (idleDisplayValue !== undefined && text === null && scrubValue === null) event.currentTarget.value = value;
+        setFocused(true);
+        event.currentTarget.select();
+      }}
       onChange={event => {
+        if (isRelativeScrubDisplay()) return;
         lastTextCommit.current = null;
         setError('');
         if (onTextChange) onTextChange(event.target.value);
         else setText(event.target.value);
       }}
       onBlur={event => {
+        setFocused(false);
         const section = event.currentTarget.closest('details');
         if (section && event.relatedTarget instanceof Element &&
           event.relatedTarget.closest('summary')?.parentElement === section) {
@@ -198,6 +223,12 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onKeyDown={event => {
         if (composing.current || event.defaultPrevented || isImeComposingEvent(event)) return;
+        if (isRelativeScrubDisplay() &&
+            (event.key === 'Enter' || event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
@@ -214,8 +245,16 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
           if (!isAvailable(event.currentTarget)) return;
           const raw = event.currentTarget.value;
           const typed = Number(raw);
-          if (!raw.trim() || !Number.isFinite(typed)) return;
           const activelyEdited = onTextChange ? raw !== committedValue : text !== null || raw !== value;
+          if (relative && !activelyEdited) {
+            event.preventDefault();
+            event.stopPropagation();
+            const delta = step * multiplier(event) * (event.key === 'ArrowUp' ? 1 : -1);
+            const limited = Math.min(relative.max ?? Infinity, Math.max(relative.min ?? -Infinity, delta));
+            if (limited !== 0) relative.onCommit(limited);
+            return;
+          }
+          if (!raw.trim() || !Number.isFinite(typed)) return;
           const current = !activelyEdited && scrubValue === null && scrubStartValue !== undefined && Number.isFinite(scrubStartValue)
             ? scrubStartValue
             : typed;

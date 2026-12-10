@@ -6,6 +6,7 @@ import {
   type CharacterExpression,
   type ExpressionCharacter,
   type ImageAsset,
+  type MouthPoseSource,
   type Project,
 } from '../../../domain';
 import { resolveCharacterFaceSourceOrNull } from '../../../domain/selectors/characterFaceSource';
@@ -221,16 +222,12 @@ export function CharacterAvatar({
     editorProjectStore.getSnapshot,
     editorProjectStore.getSnapshot,
   );
-  const [graphicPreviewState, setGraphicPreviewState] = useState<{
-    key: string;
-    result: GraphicFacePreviewResult;
-  } | null>(null);
   const defaultExpression = getCharacterDefaultExpression(character);
   const adaptiveFallback =
     !defaultExpression && !fallbackAssetId
       ? getAdaptiveCharacterFallbackAvatarSource(character)
       : undefined;
-  const graphicSource =
+  const graphicSource: Extract<MouthPoseSource, { kind: 'fla-graphic' }> | undefined =
     defaultExpression?.visualSource ??
     (adaptiveFallback?.kind === 'fla-graphic' ? adaptiveFallback : undefined);
   const assetId = graphicSource
@@ -238,21 +235,70 @@ export function CharacterAvatar({
     : (defaultExpression?.assetId ??
         fallbackAssetId ??
         (adaptiveFallback?.kind === 'image' ? adaptiveFallback.assetId : undefined));
-  const graphicKey = graphicSource
-    ? `${snapshot?.projectRoot ?? ''}\u0000${graphicSource.animationId}\u0000${graphicSource.firstFrame}`
-    : '';
   const graphicResolved =
     graphicSource && snapshot
       ? resolveCharacterFaceSourceOrNull(snapshot.project, graphicSource)
       : null;
-  const graphicMissingInProject = Boolean(graphicSource && snapshot && !graphicResolved);
-  const activeGraphicResult =
-    graphicPreviewState?.key === graphicKey ? graphicPreviewState.result : undefined;
-  const graphicFailed = graphicMissingInProject || activeGraphicResult === 'failed';
+  const resourceIds = new Set(graphicResolved?.flaGraphic?.resourceAssetIds);
+  if (graphicResolved?.assetId) resourceIds.add(graphicResolved.assetId);
+  const sourceKey = graphicSource ? JSON.stringify([
+    editorProjectStore.getProjectInstanceId(),
+    snapshot?.projectRoot,
+    graphicSource.animationId,
+    graphicSource.firstFrame,
+    graphicSource.internalTimeMs,
+    Boolean(graphicResolved),
+    [...resourceIds].sort().map(id => {
+      const asset = snapshot?.project.assets.find(asset => asset.id === id && asset.kind === 'image');
+      return [id, asset?.sha256, asset?.relativePath];
+    }),
+  ]) : 'image';
+  return (
+    <CharacterAvatarVisual
+      assetId={assetId}
+      character={character}
+      className={className}
+      defaultExpression={defaultExpression}
+      graphicMissingInProject={Boolean(graphicSource && snapshot && !graphicResolved)}
+      graphicSource={graphicSource}
+      key={sourceKey}
+      onThumbnailError={onThumbnailError}
+      thumbnail={thumbnail}
+    />
+  );
+}
+
+function CharacterAvatarVisual({
+  assetId,
+  character,
+  className,
+  defaultExpression,
+  graphicMissingInProject,
+  graphicSource,
+  onThumbnailError,
+  thumbnail,
+}: Pick<CharacterAvatarProps, 'character' | 'className' | 'thumbnail'> & {
+  assetId?: string;
+  defaultExpression?: CharacterExpression;
+  graphicMissingInProject: boolean;
+  graphicSource?: Extract<MouthPoseSource, { kind: 'fla-graphic' }>;
+  onThumbnailError: (assetId: string) => void;
+}): React.JSX.Element {
+  const [graphicResult, setGraphicResult] = useState<GraphicFacePreviewResult>('pending');
+  const hasGraphicSource = Boolean(graphicSource);
+  useEffect(() => {
+    if (!hasGraphicSource || graphicMissingInProject || graphicResult !== 'failed') return;
+    // Match the Stage's focus retry for a file restored in place with the same
+    // metadata. Only a failed preview is retried, once per return to the app.
+    const retry = () => setGraphicResult('pending');
+    window.addEventListener('focus', retry);
+    return () => window.removeEventListener('focus', retry);
+  }, [graphicMissingInProject, graphicResult, hasGraphicSource]);
+  const graphicFailed = graphicMissingInProject || graphicResult === 'failed';
   const effectiveThumbnail: ThumbnailState | undefined = graphicSource
     ? graphicFailed
       ? { status: 'missing', reason: graphicMissingInProject ? 'source' : 'error' }
-      : activeGraphicResult === 'ready'
+      : graphicResult === 'ready'
         ? { status: 'ready', dataUrl: '' }
         : { status: 'loading' }
     : thumbnail;
@@ -281,9 +327,8 @@ export function CharacterAvatar({
     >
       {graphicSource && !graphicFailed ? (
         <GraphicFacePreview
-          key={graphicKey}
           label={character.name}
-          onThumbnailResult={(result) => setGraphicPreviewState({ key: graphicKey, result })}
+          onThumbnailResult={setGraphicResult}
           source={graphicSource}
         />
       ) : thumbnail?.status === 'ready' && assetId ? (

@@ -70,8 +70,15 @@ describe('Issue #329 portrait Properties first pass', () => {
       'src/renderer/features/properties/LayerTransformPanel.tsx',
     );
 
-    expect(inspector).not.toContain('取消');
-    expect(inspector).not.toContain('应用');
+    // Only inspect the transform surface: unrelated object confirmations
+    // legitimately have their own Apply/Cancel actions.
+    const transformPanel = inspector.match(
+      /const transformPanel = \(\n([\s\S]*?)\n {2}\);/u,
+    )?.[1];
+    expect(transformPanel).toBeDefined();
+    expect(transformPanel).toContain('<LayerTransformPanel');
+    expect(transformPanel).not.toMatch(/<(?:form|button|Button)\b|\bon(?:Submit|Apply|Cancel)=/u);
+    expect(inspector).not.toContain('layerStore.updateTransform');
     expect(transform).toContain('layerStore.updateTransform');
     expect(transform).toContain('commitPendingDraft');
   });

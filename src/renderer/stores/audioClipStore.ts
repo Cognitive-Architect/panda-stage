@@ -42,6 +42,31 @@ export class AudioClipStore {
     this.editShot((project, shotId) => this.service.setVolume(project, { shotId, clipId, volume }), 'Change standalone audio gain');
   }
 
+  rename(clipId: string, name: string): void {
+    this.editShot((project, shotId) => this.service.rename(project, { shotId, clipId, name }), '重命名音频片段');
+  }
+
+  resetTrim(clipId: string): void {
+    this.editShot((project, shotId) => this.service.resetTrim(project, { shotId, clipId }), '恢复音频裁剪');
+  }
+
+  duplicate(clipId: string, startMs?: number): string {
+    const { value: id } = this.editor.editProjectWithResult(
+      (project) => {
+        const shotId = this.requireShotId();
+        const next = this.service.duplicate(project, { shotId, clipId, startMs });
+        return { project: next, value: next.shots.find((shot) => shot.id === shotId)!.audioClips.at(-1)!.id };
+      },
+      { label: '创建音频片段副本', noProjectMessage: 'Open a Project and select a Shot before authoring audio.' },
+    );
+    this.selection.select(id);
+    return id;
+  }
+
+  split(clipId: string, atMs: number): void {
+    this.editShot((project, shotId) => this.service.split(project, { shotId, clipId, atMs }), '分割音频片段');
+  }
+
   remove(clipId: string): void {
     this.editShot((project, shotId) => this.service.remove(project, { shotId, clipId }), 'Delete standalone audio');
   }
