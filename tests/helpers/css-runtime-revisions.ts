@@ -4,6 +4,10 @@ import { expect } from 'vitest';
 // Issue #1427 approves new runtime bytes for these visual stylesheet owners.
 // The split manifest and its historical receipts retain their original hashes.
 const designV2Revisions: Record<string, { sha: string; length: number }> = {
+  // #1637 F002 keeps docked header actions aligned and removes the old
+  // portrait capabilities list. The original relocation receipts stay intact.
+  G007: { sha: '64e8973a8f2153d9458e046f2254ee2e6fcb88ede73b2b3d5cf86225388d5cc5', length: 2766 },
+  G079: { sha: '40303069fbd4ad1ec963244dd3b7413c85fd7473cf10353f3b81a234ecebe379', length: 2497 },
   // Issues #1432–#1434 retire the replaced drawer and layout selectors.
   G049: { sha: '8779cc0e3c4fa0750935bca33da52fa2333ee794837de7c28b9df4ecf09293b3', length: 5944 },
   // R07-FIX (#1517) retires the BottomWorkspace-only height/resize rules.

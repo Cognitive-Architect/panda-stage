@@ -181,6 +181,74 @@ describe('#1637 common inspector properties', () => {
     expect(coordinate(before().project, 'y')).toEqual(initialYs);
   });
 
+  it.each(['Enter', 'ArrowUp', 'ArrowDown', 'Tab', 'blur', 'input'] as const)(
+    'does not turn a focused relative drag into an absolute edit on %s',
+    key => {
+      mount(); selectThree();
+      const initial = before();
+      const input = field('x');
+      const drag = dragControl();
+      act(() => input.focus());
+      act(() => drag('pointerdown', 10));
+      act(() => drag('pointermove', 110));
+      const expected = [initialXs[0]! + 50, initialXs[1], initialXs[2]! + 50];
+      expect(document.activeElement).toBe(input);
+      expect(input.value).toBe('+50');
+      expect(coordinate(preview!.project, 'x')).toEqual(expected);
+
+      act(() => {
+        if (key === 'blur') {
+          field('y').focus();
+        } else if (key === 'input') {
+          setInput(input, '125');
+        } else {
+          const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+          input.dispatchEvent(event);
+          if (key === 'Tab') {
+            expect(event.defaultPrevented).toBe(false);
+            field('y').focus(); // happy-dom does not perform the Tab default action.
+          }
+        }
+      });
+      expect(before()).toBe(initial);
+      expect(history()).toBe(0);
+      expect(coordinate(preview!.project, 'x')).toEqual(expected);
+      expect(input.value).toBe('+50');
+
+      act(() => drag('pointerup', 110));
+      act(() => field('y').focus());
+      expect(preview).toBeNull();
+      expect(history()).toBe(1);
+      expect(coordinate(before().project, 'x')).toEqual(expected);
+      expect(coordinate(before().project, 'y')).toEqual(initialYs);
+      act(() => editorProjectStore.undo());
+      expect(before().project).toEqual(initial.project);
+    },
+  );
+
+  it('clears a cancelled relative drag after focus moves and still accepts the next absolute edit', () => {
+    mount(); selectThree();
+    const initial = before();
+    const input = field('x');
+    const drag = dragControl();
+    act(() => input.focus());
+    act(() => drag('pointerdown', 10));
+    act(() => drag('pointermove', 110));
+    expect(input.value).toBe('+50');
+    expect(preview).not.toBeNull();
+    act(() => field('y').focus());
+    act(() => drag('pointercancel', 110));
+    act(() => drag('pointerup', 110));
+    expect(preview).toBeNull();
+    expect(before()).toBe(initial);
+    expect(history()).toBe(0);
+    expect(input.value).toBe('');
+
+    edit(input, '50');
+    expect(coordinate(before().project, 'x')).toEqual([50, initialXs[1], 50]);
+    expect(history()).toBe(1);
+  });
+
   it('does not write for Escape, invalid values, net-zero, or a stale selection/time/Auto Key gesture', () => {
     mount(); selectThree();
     const initial = before();

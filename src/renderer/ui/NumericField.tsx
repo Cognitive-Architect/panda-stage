@@ -147,8 +147,12 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
   const isAvailable = (input: HTMLElement) =>
     !disabled && !input.closest('[inert], [hidden], details:not([open])');
 
+  // The displayed delta belongs to the pointer gesture, not the text draft.
+  // Keep it out of text events even if they arrive before the release render.
+  const isRelativeScrubDisplay = () => Boolean(relative && (scrub.current || scrubValue !== null));
+
   const commitText = (input: HTMLInputElement) => {
-    if (composing.current || !isAvailable(input)) return;
+    if (isRelativeScrubDisplay() || composing.current || !isAvailable(input)) return;
     const raw = input.value;
     const baseline = committedValue;
     if (raw === baseline || (!focused && text === null && raw === idleDisplayValue) ||
@@ -200,6 +204,7 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
         event.currentTarget.select();
       }}
       onChange={event => {
+        if (isRelativeScrubDisplay()) return;
         lastTextCommit.current = null;
         setError('');
         if (onTextChange) onTextChange(event.target.value);
@@ -218,6 +223,12 @@ export function NumericField({ label, scrubLabel, value, step, min, max, disable
       }}
       onKeyDown={event => {
         if (composing.current || event.defaultPrevented || isImeComposingEvent(event)) return;
+        if (isRelativeScrubDisplay() &&
+            (event.key === 'Enter' || event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
         if (event.key === 'Escape') {
           event.preventDefault();
           event.stopPropagation();
