@@ -554,9 +554,28 @@ export function buildShotFromTemplateSnapshot(
       const shotMotion = layer.shotMotion
         ? remapMotionDefinitions(layer.shotMotion, characterSourceId, remap)
         : undefined;
+      const characterPartOverrides = characterSourceId && layer.characterPartOverrides
+        ? Object.fromEntries(Object.entries(layer.characterPartOverrides).map(([partId, override]) => {
+            const visual = override.visual;
+            const source = visual?.source;
+            return [
+              remap.partId?.(characterSourceId, partId) ?? partId,
+              visual && source ? {
+                ...override,
+                visual: {
+                  ...visual,
+                  source: source.kind === 'image'
+                    ? { ...source, assetId: remap.assetId?.(source.assetId) ?? source.assetId }
+                    : { ...source, animationId: remap.animationId?.(source.animationId) ?? source.animationId },
+                },
+              } : override,
+            ];
+          }))
+        : undefined;
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(characterPartOverrides ? { characterPartOverrides } : {}),
         ...(parentAttachment ? { parentAttachment } : {}),
         ...(parentKeys ? { parentKeys } : {}),
         ...(shotMotion ? { shotMotion } : {}),

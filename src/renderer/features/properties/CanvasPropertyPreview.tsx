@@ -1,5 +1,6 @@
 import { createContext, useState, type Dispatch, type ReactNode, type SetStateAction } from 'react';
 import type { Project } from '../../../domain';
+import type { CharacterInstanceEditScope } from '../../stores/selectionStore';
 
 export interface CanvasPropertyPreview {
   project: Project;
@@ -9,6 +10,7 @@ export interface CanvasPropertyPreview {
   layerId: string | null;
   previewTimeMs?: number;
   batchScope?: { ids: readonly string[]; autoKey: boolean };
+  characterPartScope?: { instanceEdit: CharacterInstanceEditScope; partId: string; autoKey: boolean };
   timeMs: number;
 }
 

@@ -3693,7 +3693,7 @@ export function EditorShell({
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
                         <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
-                          editingSuspended={panelVisibility.props === false || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />
+                          editingSuspended={panelVisibility.props === false || productPreviewOpen || assemblyActive || editorPlaybackActive || Boolean(characterFloatMode)} />
                       </RightWorkspace>
                     </div>,
                     curve: <div className="workbench-scroll" inert={assemblyActive || editorPlaybackActive || Boolean(characterFloatMode) || undefined}>

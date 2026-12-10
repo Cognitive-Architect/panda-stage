@@ -12,6 +12,8 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
+import { CharacterPartTransformSchema, CharacterPartVisualSourceCurrentSchema } from './character';
+import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 
 export const AssetLayerSourceSchema = z
   .object({
@@ -300,6 +302,30 @@ export const CharacterEndEffectorLocksSchema = z
 
 export type CharacterEndEffectorLock = z.infer<typeof CharacterEndEffectorLockSchema>;
 
+export const CharacterPartInstanceAdjustmentSchema = z.strictObject({
+  offsetX: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
+  offsetY: FiniteNumberSchema.min(-1_000_000).max(1_000_000),
+  rotationDeg: FiniteNumberSchema.min(-180).max(180),
+  scaleX: FiniteNumberSchema.min(CHARACTER_PART_MIN_SCALE).max(CHARACTER_PART_MAX_SCALE),
+  scaleY: FiniteNumberSchema.min(CHARACTER_PART_MIN_SCALE).max(CHARACTER_PART_MAX_SCALE),
+});
+export type CharacterPartInstanceAdjustment = z.infer<typeof CharacterPartInstanceAdjustmentSchema>;
+
+export const CharacterPartInstanceVisualSchema = z.strictObject({
+  source: CharacterPartVisualSourceCurrentSchema,
+  /** Maps replacement source coordinates into the stable original Part source space. */
+  alignment: CharacterPartTransformSchema,
+  /** Explicit downgrade from vector skin to the existing rigid Bone binding. */
+  deformation: z.literal('rigid').optional(),
+});
+export type CharacterPartInstanceVisual = z.infer<typeof CharacterPartInstanceVisualSchema>;
+
+export const CharacterPartInstanceOverrideSchema = z.strictObject({
+  visual: CharacterPartInstanceVisualSchema.optional(),
+  adjustment: CharacterPartInstanceAdjustmentSchema.optional(),
+}).refine(({ visual, adjustment }) => !!visual || !!adjustment, 'Empty Character Part override.');
+export type CharacterPartInstanceOverride = z.infer<typeof CharacterPartInstanceOverrideSchema>;
+
 export const LayerSchema = z
   .strictObject({
     id: IdSchema,
@@ -329,6 +355,8 @@ export const LayerSchema = z
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
+    /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
+    characterPartOverrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
     parentLayerId: IdSchema.optional(),
     /** Maps authored local animation into the current parent's space (or world when detached). */
     parentSpaceOffset: LayerSpaceMatrixSchema.optional(),
@@ -360,6 +388,12 @@ export const LayerSchema = z
   .superRefine((layer, context) => {
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
+    if (layer.characterPartOverrides && layer.source.kind !== 'character') {
+      context.addIssue({
+        code: 'custom', path: ['characterPartOverrides'],
+        message: 'Character Part overrides require a Character layer.',
+      });
+    }
     if (layer.animationSourceRange && layer.source.kind !== 'animation') {
       context.addIssue({
         code: 'custom',

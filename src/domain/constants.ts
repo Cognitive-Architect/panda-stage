@@ -1,4 +1,5 @@
-export const PROJECT_SCHEMA_VERSION = 52 as const;
+export const PROJECT_SCHEMA_VERSION = 53 as const;
+export const READABLE_PROJECT_SCHEMA_VERSIONS = [48, 49, 52, PROJECT_SCHEMA_VERSION] as const;
 
 /** Positive playback-rate bounds for a character-action source-time window (#1492). */
 export const CHARACTER_ACTION_SOURCE_MIN_RATE = 0.05 as const;

@@ -67,7 +67,8 @@ export class CharacterMotionGesture {
     this.finished = true;
     const label = isCharacterNodeMotionInput(this.input)
       ? this.input.autoKey ? '编辑脸部动作' : '编辑脸部默认姿势'
-      : this.input.autoKey ? '编辑部件动作' : '编辑角色默认姿势';
+      : this.input.autoKey ? '编辑部件动作'
+        : this.input.editScope === 'instance' ? '编辑实例部件基础姿势' : '编辑角色默认姿势';
     this.editor.editProject(() => this.preview(changes), {
       label,
       guard: {

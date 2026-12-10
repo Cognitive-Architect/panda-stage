@@ -9,6 +9,7 @@ export type AssetReferenceKind =
   | 'character-body'
   | 'character-head'
   | 'character-part'
+  | 'character-part-instance'
   | 'character-expression'
   | 'character-mouth'
   | 'shot-background'
@@ -214,8 +215,23 @@ export function scanAssetReferences(
     }
   });
 
+  const scanPartInstance = (
+    layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
+  ): void => {
+    for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
+      if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
+        references.push({
+          kind: 'character-part-instance',
+          path: `${layerPath}.characterPartOverrides.${partId}.visual.source.assetId`,
+          label: `${label}的角色实例“${layer.name}”部件素材`,
+        });
+      }
+    }
+  };
+
   project.shots.forEach((shot, shotIndex) => {
     shot.layers.forEach((layer, layerIndex) => {
+      scanPartInstance(layer, `shots[${shotIndex}].layers[${layerIndex}]`, `镜头“${shot.name}”`);
       if (layer.source.kind === 'video') {
         if (layer.source.assetId === assetId) {
           references.push({
@@ -290,6 +306,7 @@ export function scanAssetReferences(
   project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
     snapshot.layers.forEach((layer, layerIndex) => {
+      scanPartInstance(layer, `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]`, `镜头模板“${template.name}”`);
       if (layer.source.kind === 'video') {
         if (layer.source.assetId === assetId) {
           references.push({
@@ -354,6 +371,7 @@ export type AnimationDefinitionReferenceKind =
   | 'character-talking'
   | 'character-action'
   | 'character-part'
+  | 'character-part-instance'
   | 'animation-segment';
 
 export interface AnimationDefinitionReference {
@@ -387,6 +405,15 @@ export function scanAnimationDefinitionReferences(
           path: `${path}.layers[${layerIndex}].source.animationId`,
           label: `${label}的${isBackground ? '背景' : '动画'}图层“${layer.name}”`,
         });
+      }
+      for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
+        if (visual?.source.kind === 'fla-graphic' && visual.source.animationId === animationId) {
+          references.push({
+            kind: 'character-part-instance',
+            path: `${path}.layers[${layerIndex}].characterPartOverrides.${partId}.visual.source.animationId`,
+            label: `${label}的角色实例“${layer.name}”部件素材`,
+          });
+        }
       }
       const clip = layer.shotMotion;
       if (clip?.adaptiveBasis) {

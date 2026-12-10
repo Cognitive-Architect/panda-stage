@@ -278,6 +278,14 @@ export function findProvablyReusableTargetAsset(
   );
 }
 
+/** All Layer-owned visual sources, not just those reachable from its definition. */
+function* layerPartVisualSources(layer: Shot['layers'][number]) {
+  for (const basis of layer.shotMotion?.adaptiveBasis?.parts ?? []) yield basis.visualSource;
+  for (const { visual } of Object.values(layer.characterPartOverrides ?? {})) {
+    if (visual) yield visual.source;
+  }
+}
+
 /**
  * Forward dependency closure collector using a visited set + type/source-ID maps.
  * Guarantees each shared dependency is collected once even across cycles or
@@ -538,17 +546,9 @@ export function collectProjectResourceClosure(
         collectedTemplateCharacterIds.add(source.characterId);
         collectCharacter(source.characterId);
       }
-      // Frozen Clip v1 visual sources may reference assets/animations that the
-      // current Character definition no longer uses; they are still real
-      // template dependencies and must be imported.
-      if (layer.shotMotion?.adaptiveBasis) {
-        for (const basis of layer.shotMotion.adaptiveBasis.parts) {
-          if (basis.visualSource.kind === 'image') {
-            collectAsset(basis.visualSource.assetId, 'image', templateLabel);
-          } else {
-            collectAnimation(basis.visualSource.animationId, templateLabel);
-          }
-        }
+      for (const visual of layerPartVisualSources(layer)) {
+        if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
+        else collectAnimation(visual.animationId, templateLabel);
       }
       if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
     }
@@ -799,7 +799,7 @@ interface TemplateDirectDependencyIds {
 
 /**
  * Collects only the ids a selected template snapshot directly references,
- * including frozen Clip v1 visual sources. Transitive Graphic-frame assets are
+ * including Layer-owned frozen and instance visuals. Transitive Graphic-frame assets are
  * expanded later through the regular animation closure.
  */
 function collectTemplateDirectDependencyIds(
@@ -825,14 +825,9 @@ function collectTemplateDirectDependencyIds(
       } else if (source.kind === 'animation') {
         animationIds.add(source.animationId);
       }
-      if (layer.shotMotion?.adaptiveBasis) {
-        for (const basis of layer.shotMotion.adaptiveBasis.parts) {
-          if (basis.visualSource.kind === 'image') {
-            assetIds.add(basis.visualSource.assetId);
-          } else {
-            animationIds.add(basis.visualSource.animationId);
-          }
-        }
+      for (const visual of layerPartVisualSources(layer)) {
+        if (visual.kind === 'image') assetIds.add(visual.assetId);
+        else animationIds.add(visual.animationId);
       }
     }
     for (const clip of template.snapshot.audioClips) {
@@ -2106,13 +2101,32 @@ export function buildImportedProjectCandidate(options: {
     }
     return targetId;
   };
+  // A retained frozen basis may own a Part that is no longer in the
+  // Character definition. Give it a remapped identity for this import, but
+  // keep it out of the live definition's import provenance map.
+  const frozenOnlyPartIdMaps = new Map<string, Map<string, string>>();
+  const selectedTemplates = new Set(closure.shotTemplateIds);
+  for (const template of sourceProject.shotTemplates ?? []) {
+    if (!selectedTemplates.has(template.id)) continue;
+    for (const layer of template.snapshot.layers) {
+      if (layer.source.kind !== 'character') continue;
+      const sourceId = layer.source.characterId;
+      const livePartIds = characterPartIdMaps.get(sourceId);
+      for (const { target: { partId } } of layer.shotMotion?.adaptiveBasis?.parts ?? []) {
+        if (livePartIds?.has(partId)) continue;
+        const frozenIds = frozenOnlyPartIdMaps.get(sourceId) ?? new Map<string, string>();
+        if (!frozenIds.has(partId)) frozenIds.set(partId, allocateId());
+        frozenOnlyPartIdMaps.set(sourceId, frozenIds);
+      }
+    }
+  }
+
   const remapPart = (
     characterSourceId: string,
     partSourceId: string,
   ): string => {
-    const targetId = characterPartIdMaps
-      .get(characterSourceId)
-      ?.get(partSourceId);
+    const targetId = characterPartIdMaps.get(characterSourceId)?.get(partSourceId)
+      ?? frozenOnlyPartIdMaps.get(characterSourceId)?.get(partSourceId);
     if (!targetId) {
       throw new Error(`Missing remapped part ID for ${partSourceId}.`);
     }

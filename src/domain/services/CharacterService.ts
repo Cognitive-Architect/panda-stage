@@ -664,18 +664,32 @@ export class CharacterService {
       return this.replaceCharacter(project, next);
     }
 
+    const prunePartInstanceOverrides = (layer: Layer): Layer => {
+      if (!layer.characterPartOverrides ||
+          !Object.keys(layer.characterPartOverrides).some((id) => removedPartIds.has(id))) {
+        return layer;
+      }
+      const remaining = Object.fromEntries(Object.entries(layer.characterPartOverrides)
+        .filter(([id]) => !removedPartIds.has(id)));
+      const nextLayer = { ...layer };
+      if (Object.keys(remaining).length) nextLayer.characterPartOverrides = remaining;
+      else delete nextLayer.characterPartOverrides;
+      return nextLayer;
+    };
+
     let shotsChanged = false;
     const shots = project.shots.map((shot) => {
       let layerChanged = false;
-      const layers = shot.layers.map((layer) => {
-        if (
-          layer.source.kind !== 'character' ||
-          layer.source.characterId !== character.id ||
-          !layer.shotMotion?.adaptiveBasis
-        ) {
-          return layer;
+      const layers = shot.layers.map((original) => {
+        if (original.source.kind !== 'character' || original.source.characterId !== character.id) {
+          return original;
         }
+        // Remove the same stable Part from the instance and its authored basis
+        // together, never modifying another Character's overrides.
+        const layer = prunePartInstanceOverrides(original);
+        if (layer !== original) layerChanged = true;
         const clip = layer.shotMotion;
+        if (!clip?.adaptiveBasis) return layer;
         const hasRemovedTarget =
           clip.adaptiveBasis!.parts.some((basis) => removedPartIds.has(basis.target.partId)) ||
           clip.tracks.some((track) =>
@@ -792,13 +806,12 @@ export class CharacterService {
         );
       };
       const layers = template.snapshot.layers.map((layer) => {
-        let nextLayer = layer;
-        if (
-          layer.source.kind === 'character' &&
-          layer.source.characterId === character.id &&
-          layer.shotMotion?.adaptiveBasis
-        ) {
-          const clip = layer.shotMotion;
+        const matchesCharacter = layer.source.kind === 'character' &&
+          layer.source.characterId === character.id;
+        let nextLayer = matchesCharacter ? prunePartInstanceOverrides(layer) : layer;
+        if (nextLayer !== layer) templateChanged = true;
+        if (matchesCharacter && nextLayer.shotMotion?.adaptiveBasis) {
+          const clip = nextLayer.shotMotion;
           const hasRemovedTarget =
             clip.adaptiveBasis!.parts.some((basis) =>
               removedPartIds.has(basis.target.partId),

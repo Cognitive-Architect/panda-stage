@@ -7,14 +7,18 @@ import type {
 import { audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
 import { isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
-import type { AudioClip, ImageAsset, Project, Shot } from '../models';
+import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
+import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import {
   evaluateLayerPreTrackState,
   evaluateShotAtTime,
   resolveEffectiveMouthCue,
+  hasFlaGraphicTemporalPlayback,
+  resolveAnimationPlaybackFrameState,
 } from '../evaluate-shot-at-time';
 import {
   resolveLayerVisualParts,
@@ -114,6 +118,35 @@ export function resolveTalkingHeadMotionTransform(
   };
 }
 
+function* characterPartReplacementSources(project: Project, layer: Layer): Iterable<CharacterPartVisualSource> {
+  if (layer.source.kind !== 'character' || !layer.characterPartOverrides) return;
+  const owner = layer.source.characterId;
+  const character = project.characters.find(entry => entry.id === owner);
+  if (character?.mode !== 'adaptive-parts') return;
+  const protectedParts = characterBoneProtectedPartIds(character);
+  for (const [partId, override] of Object.entries(layer.characterPartOverrides)) {
+    if (override.visual && !protectedParts.has(partId)) yield override.visual.source;
+  }
+}
+
+function partGraphicResourceIds(
+  definition: FlaGraphicDefinition,
+  source: Extract<CharacterPartVisualSource, { kind: 'fla-graphic' }>,
+  frameOrdinal: number,
+  internalTimeMs?: number,
+): readonly string[] {
+  const visual = evaluateFlaGraphicVisual({
+    definition, frameOrdinal, mode: 'instance',
+    ...(internalTimeMs === undefined ? {} : { internalTimeMs }),
+    instanceTransformOverrides: source.instanceTransformOverrides,
+  });
+  if (!visual) return [];
+  const scoped = source.nodePath
+    ? selectFlaGraphicSubtreeVisual(visual, source.nodePath, { regionRef: source.regionRef, regionVector: source.regionVector })
+    : visual;
+  return scoped.resourceAssetIds;
+}
+
 /**
  * Lists the image assets a single Shot may display over time.
  *
@@ -139,9 +172,31 @@ export function listShotRuntimeImageAssets(
     eventsByCharacter.set(owner, poses);
   }
   const assetIndex = new Map(project.assets.map((asset) => [asset.id, asset]));
-  for (const assetId of listCharacterActionVisualAssetIds(project, shot)) {
+  const addImage = (assetId: string): void => {
     const asset = assetIndex.get(assetId);
     if (asset?.kind === 'image') assets.set(asset.id, asset);
+  };
+  // A baked action on the first frame can hide a normal Character Part.
+  // Its replacement still needs to be ready when that action ends.
+  for (const layer of shot.layers) {
+    for (const source of characterPartReplacementSources(project, layer)) {
+      if (source.kind === 'image') {
+        addImage(source.assetId);
+        continue;
+      }
+      const definition = project.animations.find(entry => entry.id === source.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition)) continue;
+      const ordinal = source.poseFrameOrdinal ?? definition.frames[0]?.ordinal ?? 0;
+      for (const frame of definition.frames) {
+        if (source.nodePath && frame.ordinal !== ordinal) continue;
+        for (const assetId of partGraphicResourceIds(
+          definition, source, frame.ordinal, source.nodePath ? undefined : frame.startMs,
+        )) addImage(assetId);
+      }
+    }
+  }
+  for (const assetId of listCharacterActionVisualAssetIds(project, shot)) {
+    addImage(assetId);
   }
   for (const character of project.characters) {
     const set = character.mouthPoseSet;
@@ -204,6 +259,24 @@ export function listShotGraphicImageAssetsAtTime(project: Project, shot: Shot, t
   const needed = new Set<string>();
   const syntheticVideoFrames = new Map<string, ImageAsset>();
   for (const layer of shot.layers) {
+    if (layer.source.kind === 'character') {
+      for (const source of characterPartReplacementSources(project, layer)) {
+        if (source.kind !== 'fla-graphic') continue;
+        const definition = graphics.get(source.animationId);
+        if (!definition) continue;
+        const playback = !source.nodePath && hasFlaGraphicTemporalPlayback(definition)
+          ? resolveAnimationPlaybackFrameState(
+              definition, layer.startTimeMs ?? 0, 0, { mode: 'loop', endBehavior: 'hold' },
+              Math.max(0, Math.min(Math.round(timeMs), shot.durationMs)),
+            )
+          : null;
+        const ordinal = source.nodePath
+          ? source.poseFrameOrdinal ?? definition.frames[0]?.ordinal ?? 0
+          : playback?.frame.ordinal ?? definition.frames[0]?.ordinal ?? 0;
+        for (const id of partGraphicResourceIds(definition, source, ordinal, playback?.internalTimeMs)) needed.add(id);
+      }
+      continue;
+    }
     if (layer.source.kind === 'video') {
       const evaluated = evaluateLayerPreTrackState(shot, layer, timeMs, project);
       if (!evaluated.visible || !evaluated.assetId) continue;

@@ -11,6 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  LayerService,
+  ShotService,
   PROJECT_FPS,
   PROJECT_HEIGHT,
   PROJECT_SCHEMA_VERSION,
@@ -277,6 +279,113 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
+  it('copies an instance-only Graphic and its nested pixels from a Shot template onto disk (RF-P6.2 S01)', async () => {
+    const dir = await makeTempDir('panda-p62-part-override-import-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const graphic = sourceProject.animations[0] as FlaGraphicDefinition;
+    const character = sourceProject.characters.find(({ id }) => id === characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const replacementId = randomUUID();
+    const leafId = randomUUID();
+    const frameId = randomUUID();
+    const framePath = 'assets/replacement.svg';
+    const leafPath = 'assets/replacement.png';
+    await writeFile(path.join(sourceRoot, leafPath), TINY_PNG_B);
+    await writeFile(path.join(sourceRoot, framePath), TINY_SVG);
+    const frame = graphic.frames[0]!;
+    const replacement: FlaGraphicDefinition = {
+      ...graphic, id: replacementId, name: 'Replacement',
+      source: { ...graphic.source, renderTargetId: 'symbol:Replacement' },
+      frames: [{ ...frame, assetId: frameId }],
+      structure: {
+        version: 1,
+        frames: [{
+          ordinal: 0, layers: [{
+            name: 'Replacement', nodes: [{
+              type: 'symbol', id: 'nested-replacement', symbolRef: 'Replacement', drawOrder: 0,
+              localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+              children: [{
+                type: 'bitmap', id: 'replacement-bitmap', drawOrder: 0,
+                bitmapRef: 'replacement.png', assetId: leafId,
+                localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+              }],
+            }],
+          }],
+        }],
+      },
+    };
+    const shots = new ShotService();
+    const layerService = new LayerService();
+    const withShot = shots.create(ProjectSchema.parse({
+      ...sourceProject,
+      animations: [...sourceProject.animations, replacement],
+      assets: [
+        ...sourceProject.assets,
+        {
+          id: leafId, kind: 'image', name: 'Replacement bitmap',
+          relativePath: leafPath, mimeType: 'image/png', width: 1, height: 1,
+          sha256: sha256(TINY_PNG_B), usage: 'prop', keywords: [],
+        }, {
+          id: frameId, kind: 'image', name: 'Replacement frame',
+          relativePath: framePath, mimeType: 'image/svg+xml', width: 100, height: 100,
+          sha256: frame.sha256, usage: 'character', keywords: [],
+          flaGraphicFrame: { definitionId: replacementId, ordinal: 0 },
+        },
+      ],
+    }), { name: 'Painted Part', durationMs: 3000 });
+    const shotId = withShot.shots[0]!.id;
+    const first = layerService.createFromAdaptiveCharacter(withShot, shotId, characterId, { x: 300, y: 300 });
+    const second = layerService.createFromAdaptiveCharacter(first.project, shotId, characterId, { x: 600, y: 300 });
+    const partId = character.parts[0]!.partId;
+    const draft = structuredClone(second.project);
+    const a = draft.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
+    a.characterPartOverrides = {
+      [partId]: { visual: {
+        source: { kind: 'fla-graphic', animationId: replacementId },
+        alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+      } },
+    };
+    const source = shots.saveShotTemplate(ProjectSchema.parse(draft), shotId, { name: 'Painted Part' });
+    const template = source.shotTemplates![0]!;
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const target = await projectService.create(targetRoot, { name: 'Part import target' });
+    const snapshot = { project: target.project, revision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: () => snapshot });
+    const scope = { projectRoot: targetRoot, project: target.project, baseRevision: 0, openInstanceId: 8 };
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('Could not select template source');
+    const output = await importer.importResources({
+      ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }],
+    });
+    const reopened = await projectService.openReadOnly(targetRoot);
+    expect(reopened.project).toEqual(output.project);
+    const pastedLayers = reopened.project.shots[0]!.layers;
+    const pastedA = pastedLayers.find((layer) => layer.characterPartOverrides)!;
+    const pastedB = pastedLayers.find((layer) => layer.source.kind === 'character' && layer.id !== pastedA.id)!;
+    expect(pastedA.id).not.toBe(first.layer.id);
+    expect(pastedB.id).not.toBe(second.layer.id);
+    expect(pastedB.source).toEqual(pastedA.source);
+    expect(pastedB.characterPartOverrides).toBeUndefined();
+    const [newPartId, override] = Object.entries(pastedA.characterPartOverrides!)[0]!;
+    expect(newPartId).not.toBe(partId);
+    const nestedSource = override.visual?.source;
+    if (nestedSource?.kind !== 'fla-graphic') throw new Error('Missing remapped Graphic instance source');
+    expect(nestedSource.animationId).not.toBe(replacementId);
+    const nestedBitmap = reopened.project.assets.find(({ name }) => name === 'Replacement bitmap')!;
+    expect(nestedBitmap.id).not.toBe(leafId);
+    expect(await readFile(path.join(targetRoot, nestedBitmap.relativePath))).toEqual(TINY_PNG_B);
+    const nestedGraphic = reopened.project.animations.find(({ id }) => id === nestedSource.animationId);
+    expect(nestedGraphic).toMatchObject({
+      name: 'Replacement',
+      structure: { frames: [{ layers: [{ nodes: [{ children: [{ assetId: nestedBitmap.id }] }] }] }] },
+    });
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
   it('U5 previews and atomically imports one Graphic character with 301 dependencies', async () => {
     const tempDir = await makeTempDir('panda-wf05-capacity-');
     const source = await createSourceFixture(tempDir);

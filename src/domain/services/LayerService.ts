@@ -5550,6 +5550,9 @@ export class LayerService {
           }
         : {}),
       ...structuredClone(remapLayerMotionOwner(layer, duplicateId)),
+      ...(layer.characterPartOverrides
+        ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
+        : {}),
       ...(layer.flaGraphicInstanceTextOverrides
         ? { flaGraphicInstanceTextOverrides: structuredClone(layer.flaGraphicInstanceTextOverrides) } : {}),
       id: duplicateId,

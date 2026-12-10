@@ -2,6 +2,7 @@ import type { Project } from './models/project';
 import type { Asset } from './models/asset';
 import type { FlaGraphicDefinition } from './models/animation';
 import { resolveCharacterPartVisualSource } from './models/character';
+import { characterBoneProtectedPartIds } from './character-bone-pose';
 import {
   resolveFlaGraphicStructureFrame,
   resolveFlaGraphicSymbolChildren,
@@ -405,8 +406,10 @@ function addShotAnimationMedia(
           (candidate) => candidate.id === layerSource.characterId,
         );
         if (character?.mode === 'adaptive-parts') {
-          for (const part of character.parts) {
-            const visualSource = resolveCharacterPartVisualSource(part);
+          const protectedParts = layer?.characterPartOverrides ? characterBoneProtectedPartIds(character) : undefined;
+          const overrideSources = Object.entries(layer?.characterPartOverrides ?? {}).flatMap(([partId, entry]) =>
+            entry.visual && !protectedParts?.has(partId) ? [entry.visual.source] : []);
+          for (const visualSource of [...character.parts.map(resolveCharacterPartVisualSource), ...overrideSources]) {
             if (visualSource.kind === 'fla-graphic') {
               if (!visualSource.nodePath) {
                 if (!visualSource.regionRef && !visualSource.regionVector) {

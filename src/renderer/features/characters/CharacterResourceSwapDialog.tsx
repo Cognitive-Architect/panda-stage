@@ -31,6 +31,8 @@ export interface CharacterResourceSwapDialogProps {
   confirmLabel?: string;
   graphicSelectionMode?: 'frame' | 'definition';
   currentValue: ResourceSwapValue;
+  /** A stage instance can recompute alignment on the same selected source. */
+  allowSameValueConfirm?: boolean;
   returnFocusTo?: HTMLElement | null;
   onCancel: () => void;
   onConfirm: (nextValue: ResourceSwapValue) => void;
@@ -149,6 +151,7 @@ export function CharacterResourceSwapDialog({
   confirmLabel = '确认替换',
   graphicSelectionMode = 'frame',
   currentValue,
+  allowSameValueConfirm = false,
   returnFocusTo,
   onCancel,
   onConfirm,
@@ -256,7 +259,7 @@ export function CharacterResourceSwapDialog({
 
   const handleConfirm = (): void => {
     if (!canConfirm) return;
-    if (isSameResourceSwapValue(pending, currentValue, graphicSelectionMode)) {
+    if (!allowSameValueConfirm && isSameResourceSwapValue(pending, currentValue, graphicSelectionMode)) {
       handleClose();
       return;
     }

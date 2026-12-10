@@ -7,7 +7,7 @@ import {
   type CharacterVectorSkinFallbackCode,
 } from '../character-vector-skin';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
+import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import {
   AdaptivePartsCharacterSchema,
@@ -17,6 +17,7 @@ import {
   type AdaptivePartsCharacter,
   type CharacterPart,
   type CharacterVectorSkin,
+  type CharacterPartVisualSource,
 } from '../models/character';
 import { isFlaGraphicDefinition, type FlaGraphicDefinition } from '../models/animation';
 import { ProjectSchema, type Project } from '../models/project';
@@ -104,66 +105,48 @@ function boneDisplayName(character: AdaptivePartsCharacter, boneId: string): str
   return bone?.name?.trim() || `骨骼 ${Math.max(0, index) + 1}`;
 }
 
-function definitionOf(
-  project: Project,
-  part: CharacterPart,
-): { definition: FlaGraphicDefinition; visualSource: ReturnType<typeof resolveCharacterPartVisualSource> } | null {
-  const visualSource = resolveCharacterPartVisualSource(part);
-  if (visualSource.kind !== 'fla-graphic') return null;
-  const definition = project.animations.find(
-    (candidate): candidate is FlaGraphicDefinition =>
-      isFlaGraphicDefinition(candidate) && candidate.id === visualSource.animationId,
-  );
-  return definition && definition.structure ? { definition, visualSource } : null;
+function definitionOf(project: Project, source: CharacterPartVisualSource): FlaGraphicDefinition | undefined {
+  if (source.kind !== 'fla-graphic') return undefined;
+  return project.animations.find((candidate): candidate is FlaGraphicDefinition =>
+    isFlaGraphicDefinition(candidate) && candidate.id === source.animationId && !!candidate.structure);
 }
 
 /**
- * Evaluates the Part's authored Definition frame and isolates its selected
- * subtree/region, so the create-time check really inspects vector content.
+ * Evaluates the authored frame and isolates its exact subtree/region, shared by
+ * weight authoring and instance replacement compatibility checks.
  */
+export function characterPartSkinSourceVisual(
+  project: Project,
+  visualSource: CharacterPartVisualSource,
+): EvaluatedFlaGraphicVisual | null {
+  if (visualSource.kind !== 'fla-graphic') return null;
+  const definition = definitionOf(project, visualSource);
+  if (!definition) return null;
+  const { nodePath, regionRef, regionVector } = visualSource;
+  if (!nodePath && (regionRef || regionVector)) return null;
+  const evaluated = evaluateFlaGraphicVisual({
+    definition,
+    frameOrdinal: visualSource.poseFrameOrdinal ?? definition.frames[0]?.ordinal ?? 0,
+    mode: 'instance',
+    instanceTransformOverrides: visualSource.instanceTransformOverrides,
+  });
+  if (!evaluated) return null;
+  return nodePath
+    ? selectFlaGraphicSubtreeVisual(
+        evaluated,
+        nodePath,
+        regionRef || regionVector ? { ...(regionRef ? { regionRef } : {}), ...(regionVector ? { regionVector } : {}) } : undefined,
+      )
+    : evaluated;
+}
+
 function partVectorVisual(
   project: Project,
   part: CharacterPart,
   skin: CharacterVectorSkin,
 ): ReturnType<typeof evaluateVectorSkinDeformation> {
-  const resolved = definitionOf(project, part);
-  if (!resolved) return { ok: false, code: 'not-vector-content' };
-  const { definition, visualSource } = resolved;
-  const frameOrdinal = 'poseFrameOrdinal' in visualSource && visualSource.poseFrameOrdinal !== undefined
-    ? visualSource.poseFrameOrdinal
-    : (definition.frames[0]?.ordinal ?? 0);
-  const evaluated = evaluateFlaGraphicVisual({
-    definition,
-    frameOrdinal,
-    mode: 'instance',
-    ...('instanceTransformOverrides' in visualSource && visualSource.instanceTransformOverrides
-      ? { instanceTransformOverrides: visualSource.instanceTransformOverrides }
-      : {}),
-  });
-  if (!evaluated) return { ok: false, code: 'not-vector-content' };
-  const nodePath = 'nodePath' in visualSource ? visualSource.nodePath : undefined;
-  const regionSelection = 'regionRef' in visualSource || 'regionVector' in visualSource
-    ? {
-        ...('regionRef' in visualSource && visualSource.regionRef
-          ? { regionRef: visualSource.regionRef }
-          : {}),
-        ...('regionVector' in visualSource && visualSource.regionVector
-          ? { regionVector: visualSource.regionVector }
-          : {}),
-      }
-    : undefined;
-  // The formal Part resolver only scopes a region under a node path; a region
-  // selection without one renders an empty subtree and must not be skin-bindable.
-  if (!nodePath && regionSelection && Object.keys(regionSelection).length > 0) {
-    return { ok: false, code: 'not-vector-content' };
-  }
-  const visual = nodePath
-    ? selectFlaGraphicSubtreeVisual(
-        evaluated,
-        nodePath,
-        regionSelection && Object.keys(regionSelection).length > 0 ? regionSelection : undefined,
-      )
-    : evaluated;
+  const visual = characterPartSkinSourceVisual(project, resolveCharacterPartVisualSource(part));
+  if (!visual) return { ok: false, code: 'not-vector-content' };
   return evaluateVectorSkinDeformation({
     visual,
     posedClipTransform: IDENTITY,
@@ -214,7 +197,7 @@ export class CharacterVectorSkinService {
     if (skins.some((skin) => skin.partId === input.partId)) {
       throw new Error('该部件已有蒙皮，请先删除。');
     }
-    if (!definitionOf(project, part)) {
+    if (!definitionOf(project, resolveCharacterPartVisualSource(part))) {
       throw new Error('请选择矢量元件部件。');
     }
     const skin = CharacterVectorSkinSchema.parse({

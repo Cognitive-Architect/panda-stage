@@ -115,6 +115,8 @@ export interface SelectableLayerProps {
   viewportScale?: number;
   directEditingEnabled?: boolean;
   inheritedSpace?: boolean;
+  interactionDisabled?: boolean;
+  onEnterCharacterInstance?: (layerId: string, partId: string | null) => void;
   onSelect: (layerId: string, nodeId?: CharacterNodeId) => void;
   onCommitPosition: (
     layerId: string,
@@ -148,6 +150,13 @@ function stopAndSelect(
 ): void {
   event.cancelBubble = true;
   onSelect(layerId);
+}
+
+/** Resolve the actual Konva Part target, not a bounding-box guess or list ordinal. */
+export function characterInstancePartIdForHit(hit: Konva.Node | null): string | null {
+  const part = hit?.findAncestor((node: Konva.Node) => typeof node.getAttr('characterInstancePartId') === 'string', true);
+  const id: unknown = part?.getAttr('characterInstancePartId');
+  return typeof id === 'string' ? id : null;
 }
 
 interface LayerGesture {
@@ -220,6 +229,8 @@ export function SelectableLayer({
   visualSourceKeys,
   directEditingEnabled = true,
   inheritedSpace = false,
+  interactionDisabled = false,
+  onEnterCharacterInstance,
   onSelect,
   onCommitPosition,
   onCommitTransform,
@@ -236,10 +247,10 @@ export function SelectableLayer({
   const selectionStroke = readCanvasControlColor('action-primary');
   const guideStroke = readCanvasControlColor('text-secondary');
   const headGroupRef: { current: Konva.Group | null } = { current: null };
-  const canSelect = true;
+  const canSelect = !interactionDisabled;
   const positionAuthoringEnabled = positionAuthoringSession !== null;
   const canMove =
-    (directEditingEnabled || positionAuthoringEnabled) && !layer.locked;
+    canSelect && (directEditingEnabled || positionAuthoringEnabled) && !layer.locked;
   const editingPart = Boolean(
     characterMotion?.selectedPartId ||
       characterMotion?.selectedTargetId ||
@@ -516,6 +527,7 @@ export function SelectableLayer({
         fill="transparent"
         height={bounds.height}
         key={`${part.partId}:hit`}
+        {...(node?.role === 'part' ? { characterInstancePartId: node.partId } : {})}
         listening={canSelect}
         name={selectedNode ? 'character-node-selection' : 'composite-visual-hit-area'}
         stroke={selectedNode ? selectionStroke : undefined}
@@ -629,6 +641,10 @@ export function SelectableLayer({
       onClick={(event) =>
         stopAndSelect(event, layer.id, onSelect)
       }
+      onDblClick={onEnterCharacterInstance ? (event) => {
+        event.cancelBubble = true;
+        onEnterCharacterInstance(layer.id, characterInstancePartIdForHit(event.target));
+      } : undefined}
       onDragEnd={(event) => {
         if (gesture && event.target !== nodeRef.current) return;
         if (gesture) {

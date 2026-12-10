@@ -665,6 +665,48 @@ export function validateProjectReferences(
       }
     });
 
+    // Layer-owned Part overrides use the same stable Part identity in Shots
+    // and retained template snapshots. An authored frozen basis owns its Part
+    // set even if the shared Character definition has subsequently changed.
+    shot.layers.forEach((layer, layerIndex) => {
+      if (!layer.characterPartOverrides || layer.source.kind !== 'character') return;
+      const path = [...pathPrefix, 'layers', layerIndex, 'characterPartOverrides'];
+      const character = characters.get(layer.source.characterId);
+      if (character?.mode !== 'adaptive-parts') {
+        addIssue(context, path, 'Part instance overrides require an Adaptive Parts Character.');
+        return;
+      }
+      const basis = layer.shotMotion?.adaptiveBasis;
+      const partIds = new Set(basis
+        ? basis.parts.map(({ target }) => target.partId)
+        : character.parts.map(({ partId }) => partId));
+      for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides)) {
+        if (!partIds.has(partId)) {
+          addIssue(context, [...path, partId], `Part instance override refers to an unknown Part: ${partId}`);
+        }
+        if (!visual) continue;
+        const sourcePath = [...path, partId, 'visual', 'source'];
+        const { source } = visual;
+        if (source.kind === 'image') {
+          const asset = assets.get(source.assetId);
+          if (asset?.kind !== 'image') {
+            addIssue(context, [...sourcePath, 'assetId'], 'Part instance override requires an existing image asset.');
+          } else {
+            const { crop, exportScale } = source.imageMapping;
+            if (asset.width !== Math.round(crop.width * exportScale) ||
+                asset.height !== Math.round(crop.height * exportScale)) {
+              addIssue(context, [...sourcePath, 'imageMapping'], 'Part instance override image mapping must match its asset dimensions.');
+            }
+          }
+          continue;
+        }
+        const definition = animations.get(source.animationId);
+        if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) {
+          addIssue(context, [...sourcePath, 'animationId'], 'Part instance override requires a structured FLA Graphic Definition.');
+        }
+      }
+    });
+
     // Frozen Clip v1 visual sources stay valid for the life of the shot/template;
     // they are real references even after the Character definition changes.
     shot.layers.forEach((layer, layerIndex) => {

@@ -28,6 +28,8 @@ import {
 } from '../models/animationCore';
 import type { Project } from '../models/project';
 import { CharacterService } from './CharacterService';
+import { CharacterPartInstanceService } from './CharacterPartInstanceService';
+import { characterPartInstanceBase, NEUTRAL_PART_INSTANCE_ADJUSTMENT } from '../character-part-instance';
 import {
   deleteCharacterActionInstanceKey,
   pasteCharacterActionInstancePose,
@@ -60,6 +62,8 @@ export const CHARACTER_MOTION_PROPERTIES: readonly AnimationProperty[] = [
 export type CharacterMotionValues = Record<AnimationProperty, number>;
 export interface CharacterMotionInput {
   shotId: string; layerId: string; partId: string; timeMs: number; autoKey: boolean;
+  /** Explicit Stage instance authoring; old definition consumers stay on their existing route. */
+  editScope?: 'instance' | 'definition';
   /**
    * Optional explicit instance-copy edit context. When omitted the service
    * resolves the active instance-scoped action copy. Null selects Shot motion.
@@ -136,6 +140,14 @@ function motionValuesForPart(
   actionEdit: ReturnType<typeof instanceActionEditFor>,
 ): CharacterMotionValues {
   if (!input.autoKey) {
+    if (input.editScope === 'instance') {
+      const adjustment = layer.characterPartOverrides?.[input.partId]?.adjustment ?? NEUTRAL_PART_INSTANCE_ADJUSTMENT;
+      return {
+        'transform.offsetX': adjustment.offsetX, 'transform.offsetY': adjustment.offsetY,
+        'transform.rotationDeg': adjustment.rotationDeg,
+        'transform.scaleX': adjustment.scaleX, 'transform.scaleY': adjustment.scaleY,
+      };
+    }
     const part = character.parts.find(p => p.partId === input.partId);
     if (!part) throw new Error('角色默认姿势中已没有此部件。');
     const adjustment = part.staticAdjustment;
@@ -256,13 +268,25 @@ export class CharacterMotionService {
     if (layer.locked) throw new Error('角色图层已锁定。');
     // #1506: inside an instance copy the write target is a SOURCE frame, so the
     // Shot frame-grid check only applies to the ordinary Layer-clip path.
-    const actionEdit = instanceActionEditFor(project, input, input.timeMs);
-    if (!actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
+    const editsInstanceBase = !input.autoKey && input.editScope === 'instance';
+    if (editsInstanceBase && !characterPartInstanceBase(project, layer, character, input.partId)) {
+      throw new Error('当前角色实例已没有此部件。');
+    }
+    const actionEdit = editsInstanceBase ? undefined : instanceActionEditFor(project, input, input.timeMs);
+    if (!editsInstanceBase && !actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
       throw new Error('请选择镜头内的有效帧。');
     }
     const current = motionValuesForPart(layer, character, input, actionEdit);
     const properties = (Object.keys(changes) as AnimationProperty[]).filter(property => changes[property] !== current[property]);
     if (!properties.length) return project;
+    if (editsInstanceBase) {
+      const values = { ...current, ...changes };
+      return new CharacterPartInstanceService().setAdjustment(project, input, {
+        offsetX: values['transform.offsetX'], offsetY: values['transform.offsetY'],
+        rotationDeg: ((values['transform.rotationDeg'] + 180) % 360 + 360) % 360 - 180,
+        scaleX: values['transform.scaleX'], scaleY: values['transform.scaleY'],
+      });
+    }
     if (!input.autoKey) {
       if (actionEdit) throw new Error('当前动作段使用独立副本，请开启自动关键帧后再调整姿势。');
       const part = character.parts.find(p => p.partId === input.partId);

@@ -146,7 +146,87 @@ interface SelectionContext {
   shotId: string;
 }
 
+export interface CharacterInstanceEditScope {
+  readonly projectInstanceId: number;
+  readonly shotId: string;
+  readonly layerId: string;
+  readonly characterId: string;
+}
+
+interface CharacterInstanceOuterSelection {
+  readonly layerIds: readonly string[];
+  readonly primaryLayerId: string | null;
+  readonly anchorLayerId: string | null;
+}
+
 export class LayerSelectionStore {
+  private characterInstanceEditScope: CharacterInstanceEditScope | null = null;
+  private characterInstanceOuterSelection: CharacterInstanceOuterSelection | null = null;
+  readonly getCharacterInstanceEditScope = (): CharacterInstanceEditScope | null =>
+    this.characterInstanceEditScope;
+
+  /** Enter only a real adaptive-parts instance, never a shared Definition. */
+  readonly enterCharacterInstanceEdit = (layerId: string): boolean => {
+    const context = this.currentContext();
+    const layer = context?.shot.layers.find((entry) => entry.id === layerId);
+    if (!context || context.projectInstanceId === null || !layer ||
+        layer.locked || !layer.visible || layer.id === context.shot.backgroundLayerId ||
+        layer.source.kind !== 'character') return false;
+    const characterId = layer.source.characterId;
+    const project = this.editorStore.getSnapshot()?.project;
+    const character = project?.characters.find(({ id }) => id === characterId);
+    if (character?.mode !== 'adaptive-parts' || !project ||
+        !resolveCharacterView(project, layer)?.nodes.some(({ role }) => role === 'part')) return false;
+
+    if (this.characterInstanceEditScope?.layerId === layerId) return true;
+    const outer = this.characterInstanceOuterSelection ?? {
+      layerIds: this.selectedLayerIds,
+      primaryLayerId: this.selectedLayerId,
+      anchorLayerId: this.selectionAnchorLayerId,
+    };
+    this.applySelection([layerId], layerId, layerId, context);
+    this.characterInstanceOuterSelection = outer;
+    this.characterInstanceEditScope = {
+      projectInstanceId: context.projectInstanceId,
+      shotId: context.shotId,
+      layerId,
+      characterId,
+    };
+    this.selectedCharacterNodeId = null;
+    this.selectedBoneId = null;
+    this.selectedCharacterActionId = null;
+    this.selectedRootKeyTimes = [];
+    for (const listener of this.listeners) listener();
+    return true;
+  };
+
+  /** Exit restores only the still-legal outer selection in the same open Shot. */
+  readonly exitCharacterInstanceEdit = (): boolean => {
+    const scope = this.characterInstanceEditScope;
+    if (!scope) return false;
+    const outer = this.characterInstanceOuterSelection;
+    this.characterInstanceEditScope = null;
+    this.characterInstanceOuterSelection = null;
+    this.selectedCharacterNodeId = null;
+    this.selectedBoneId = null;
+    this.selectedCharacterActionId = null;
+
+    const context = this.currentContext();
+    if (outer && context?.projectInstanceId === scope.projectInstanceId && context.shotId === scope.shotId) {
+      const existingIds = new Set(context.shot.layers.map(({ id }) => id));
+      const layerIds = outer.layerIds.filter((id) => existingIds.has(id));
+      const primary = outer.primaryLayerId && layerIds.includes(outer.primaryLayerId)
+        ? outer.primaryLayerId : layerIds.at(-1) ?? null;
+      const anchor = outer.anchorLayerId && existingIds.has(outer.anchorLayerId) &&
+        outer.anchorLayerId !== context.shot.backgroundLayerId
+        ? outer.anchorLayerId
+        : primary === context.shot.backgroundLayerId ? null : primary;
+      if (this.applySelection(layerIds, primary, anchor, context)) return true;
+    }
+    for (const listener of this.listeners) listener();
+    return true;
+  };
+
   /** Ordinary layer-root keys only; never Bone/Part or action SOURCE times. */
   private selectedRootKeyTimes: readonly number[] = [];
   readonly getSelectedRootKeyTimes = (): readonly number[] => this.selectedRootKeyTimes;
@@ -725,6 +805,17 @@ export class LayerSelectionStore {
       return;
     }
 
+    const instanceScope = this.characterInstanceEditScope;
+    if (instanceScope) {
+      const layer = context.shot.layers.find(({ id }) => id === instanceScope.layerId);
+      const project = this.editorStore.getSnapshot()?.project;
+      if (layer?.source.kind !== 'character' || layer.locked || !layer.visible ||
+          layer.source.characterId !== instanceScope.characterId ||
+          !project || !resolveCharacterView(project, layer)?.nodes.some(({ role }) => role === 'part')) {
+        this.exitCharacterInstanceEdit();
+        return;
+      }
+    }
     const existingIds = new Set(context.shot.layers.map((layer) => layer.id));
     const bgId = context.shot.backgroundLayerId;
     let remainingIds = this.selectedLayerIds.filter((id) => existingIds.has(id));
@@ -783,12 +874,18 @@ export class LayerSelectionStore {
     primaryLayerId: string | null,
     anchorLayerId: string | null,
     context: SelectionContext | null,
-  ): void {
+  ): boolean {
     const primaryChanged = primaryLayerId !== this.selectedLayerId;
     const setChanged = !sameSelectionIds(layerIds, this.selectedLayerIds);
     const anchorChanged = anchorLayerId !== this.selectionAnchorLayerId;
-    if (!primaryChanged && !setChanged && !anchorChanged) return;
+    if (!primaryChanged && !setChanged && !anchorChanged) return false;
 
+    if (this.characterInstanceEditScope && (primaryChanged || setChanged)) {
+      this.characterInstanceEditScope = null;
+      this.characterInstanceOuterSelection = null;
+      this.selectedCharacterNodeId = null;
+      this.selectedBoneId = null;
+    }
     this.selectedLayerIds = layerIds;
     this.selectedLayerId = primaryLayerId;
     this.selectionAnchorLayerId = anchorLayerId;
@@ -809,6 +906,7 @@ export class LayerSelectionStore {
     }
 
     for (const listener of this.listeners) listener();
+    return true;
   }
 }
 
