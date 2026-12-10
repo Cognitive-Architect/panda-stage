@@ -2525,8 +2525,10 @@ export function EditorShell({
       },
     });
     if (preview && result.ok && result.project) openDraftPreview(result.project, timeMs);
-    return [...(result.errors ?? []), ...result.skipped.map(({ name, reason }) => `${name}：${reason}`)].filter(Boolean).join('；') ||
-      (!result.ok ? '没有可用的动作目标。' : undefined);
+    const messages = [...(result.errors ?? []), ...result.skipped.map(({ name, reason }) => `${name}：${reason}`)];
+    return messages.length > 0
+      ? messages.reduce((left, right) => `${left}；${right}`)
+      : !result.ok ? '没有可用的动作目标。' : undefined;
   };
   const builtinDraftShot = builtinActionDraft && builtinActionDraft.instanceId === openInstanceId &&
     builtinActionDraft.shotId === currentShotId
