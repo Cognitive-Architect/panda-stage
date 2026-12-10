@@ -16,6 +16,7 @@ import {
   type ResizeDialogueInput,
   type SetDialogueTimingInput,
   type SharedAudioClipPolicy,
+  type UpdateDialogueInput,
 } from '../../domain';
 import {
   EditorProjectStore,
@@ -147,6 +148,15 @@ export class DialogueStore {
     return result;
   }
 
+  updatePresentation(
+    dialogueIds: readonly string[],
+    changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled'>,
+  ): void {
+    if (dialogueIds.length === 0) return;
+    this.editShot((project, shotId) => [...new Set(dialogueIds)].reduce((next, dialogueId) =>
+      this.service.update(next, { ...changes, shotId, dialogueId }), project), '批量编辑对白表现');
+  }
+
   update(
     dialogueId: string,
     input: {
@@ -155,6 +165,9 @@ export class DialogueStore {
       speakerLayerId?: string;
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;
+      subtitleStyleInherits?: boolean;
+      subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
+      autoSpeechDisabled?: boolean;
       subtitleWindow?: { startMs: number; endMs: number } | null;
       text?: string;
     },

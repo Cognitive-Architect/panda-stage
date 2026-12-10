@@ -27,6 +27,10 @@ export function selectMouthPoseGeneration(project: Project, selection: MouthPose
   if (!shot || !layer || layer.locked || !character?.mouthPoseSet || characterId !== dialogue?.characterId) {
     throw new Error('请选择当前对白角色的一个可编辑镜头实例，并配置口型。');
   }
+  if (dialogue?.autoSpeechDisabled) throw new Error('请先启用这条对白的自动说话表现。');
+  if (dialogue?.speakerLayerId !== undefined && dialogue.speakerLayerId !== selection.layerId) {
+    throw new Error('请选择该对白绑定的说话实例。');
+  }
   if (!dialogue || !clip || clip.role !== 'dialogue' || asset?.kind !== 'audio' ||
       asset.durationMs === undefined || !asset.sha256) {
     throw new Error('请先为这段对白绑定可读的配音。');
@@ -135,11 +139,15 @@ export function setManualMouthPose(project: Project, shotId: string, layerId: st
   return replaceEvents(project, shot, [...shot.timelineEvents.filter((event) => event.id !== id), updated]);
 }
 
-export function resolveMouthPoseEvent(shot: Shot, layerId: string, timeMs: number): MouthPoseEvent | undefined {
+export function resolveMouthPoseEvent(
+  shot: Shot, layerId: string, timeMs: number,
+  acceptsGenerated: (event: MouthPoseEvent) => boolean = () => true,
+): MouthPoseEvent | undefined {
   let winner: MouthPoseEvent | undefined;
   for (const event of shot.timelineEvents) {
     if (event.type !== 'mouth-pose' || event.layerId !== layerId ||
-        event.startMs > timeMs || timeMs >= event.endMs) continue;
+        event.startMs > timeMs || timeMs >= event.endMs ||
+        (event.origin === 'generated' && !acceptsGenerated(event))) continue;
     if (!winner || (event.origin === winner.origin
       ? event.startMs > winner.startMs || (event.startMs === winner.startMs && event.id > winner.id)
       : event.origin === 'manual')) winner = event;

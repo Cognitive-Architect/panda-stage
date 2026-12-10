@@ -1,4 +1,4 @@
-import type { Dialogue } from '../../domain';
+import type { Character, Dialogue, Shot, SubtitleStyle } from '../../domain';
 import { compareSubtitleCuePriority, type SubtitleCue } from './subtitle-engine';
 
 export const DIALOGUE_SUBTITLE_MAX_TEXT_LENGTH = 500;
@@ -34,15 +34,37 @@ export function buildDialogueSubtitleCues(
 export interface ActiveSubtitleCaption {
   id: string;
   text: string;
-  style?: import('../../domain').SubtitleStyle;
+  style?: SubtitleStyle;
+}
+
+export function resolveDialogueSubtitleStyle(
+  styles: readonly SubtitleStyle[],
+  shot: Pick<Shot, 'defaultSubtitleStyleId'>,
+  dialogue: Dialogue,
+  characters: readonly Character[] = [],
+): SubtitleStyle | undefined {
+  const styleId = dialogue.subtitleStyleInherits ? shot.defaultSubtitleStyleId : dialogue.subtitleStyleId;
+  const style = styles.find(({ id }) => id === styleId) ??
+    styles.find(({ id }) => id === shot.defaultSubtitleStyleId) ?? styles[0];
+  const preference = dialogue.subtitleStyleInherits
+    ? characters.find(({ id }) => id === dialogue.characterId)?.subtitleStylePreference : undefined;
+  return style && (preference || dialogue.subtitleLocalStyle)
+    ? { ...style, ...preference, ...dialogue.subtitleLocalStyle } : style;
 }
 
 export function resolveActiveSubtitleCaptions(
-  styles: readonly import('../../domain').SubtitleStyle[],
+  styles: readonly SubtitleStyle[],
   cues: readonly SubtitleCue[],
   timeMs: number,
+  shot?: Pick<Shot, 'defaultSubtitleStyleId' | 'dialogues'>,
+  characters: readonly Character[] = [],
 ): ActiveSubtitleCaption[] {
   return cues.filter(({ startMs, endMs }) => startMs <= timeMs && timeMs < endMs)
     .sort(compareSubtitleCuePriority)
-    .map(({ id, text, styleId }) => ({ id, text, style: styles.find((style) => style.id === styleId) }));
+    .map(({ id, text, styleId }) => {
+      const line = shot?.dialogues.find((dialogue) => dialogue.id === id);
+      const style = shot && line ? resolveDialogueSubtitleStyle(styles, shot, line, characters) :
+        styles.find((style) => style.id === styleId);
+      return { id, text, style };
+    });
 }

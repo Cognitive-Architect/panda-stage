@@ -550,8 +550,8 @@ export function ProductPreviewOverlay({
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
   const captions = useMemo(() => evaluatedShot ? resolveActiveSubtitleCaptions(
-    project.subtitleStyles, cues, evaluatedShot.timeMs,
-  ) : [], [project.subtitleStyles, cues, evaluatedShot]);
+    project.subtitleStyles, cues, evaluatedShot.timeMs, shot ?? undefined, project.characters,
+  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, shot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {

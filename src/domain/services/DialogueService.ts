@@ -1,3 +1,4 @@
+import { SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
 import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
 import {
   reconcileDialogueMouthPoses,
@@ -112,6 +113,9 @@ export interface UpdateDialogueInput {
   speakerLayerId?: string;
   useAutomaticSpeaker?: boolean;
   subtitleHidden?: boolean;
+  subtitleStyleInherits?: boolean;
+  subtitleLocalStyle?: SubtitleStyleOverride | null;
+  autoSpeechDisabled?: boolean;
   subtitleWindow?: { startMs: number; endMs: number } | null;
 }
 
@@ -305,6 +309,7 @@ export class DialogueService {
       id: this.nextId(this.collectIds(project)),
       ...speaker,
       subtitleStyleId: shot.defaultSubtitleStyleId,
+      subtitleStyleInherits: true,
       startMs: timeMs,
       endMs: timeMs,
       text: this.validText(input.text),
@@ -331,6 +336,7 @@ export class DialogueService {
         id: this.nextId(usedIds),
         ...speaker,
         subtitleStyleId: shot.defaultSubtitleStyleId,
+        subtitleStyleInherits: true,
         startMs: timeMs,
         endMs: timeMs,
         text: this.validText(line.text),
@@ -551,6 +557,29 @@ export class DialogueService {
       next = { ...next };
       if (input.subtitleHidden) next.subtitleHidden = true;
       else delete next.subtitleHidden;
+    }
+    if (input.subtitleStyleInherits !== undefined && input.subtitleStyleInherits !== (next.subtitleStyleInherits ?? false)) {
+      next = { ...next };
+      if (input.subtitleStyleInherits) next.subtitleStyleInherits = true;
+      else delete next.subtitleStyleInherits;
+    }
+    if (input.subtitleLocalStyle !== undefined) {
+      if (input.subtitleLocalStyle === null) {
+        if (next.subtitleLocalStyle) {
+          next = { ...next };
+          delete next.subtitleLocalStyle;
+        }
+      } else {
+        const local = SubtitleStyleOverrideSchema.parse({ ...next.subtitleLocalStyle, ...input.subtitleLocalStyle });
+        if (JSON.stringify(local) !== JSON.stringify(next.subtitleLocalStyle ?? {})) {
+          next = { ...next, subtitleLocalStyle: local };
+        }
+      }
+    }
+    if (input.autoSpeechDisabled !== undefined && input.autoSpeechDisabled !== (next.autoSpeechDisabled ?? false)) {
+      next = { ...next };
+      if (input.autoSpeechDisabled) next.autoSpeechDisabled = true;
+      else delete next.autoSpeechDisabled;
     }
     if (input.subtitleWindow !== undefined) {
       if (input.subtitleWindow === null) {

@@ -401,6 +401,7 @@ export function projectShotMouth(
   );
   const fallbackOpenLayers = new Set<string>();
   for (const [layerId, line] of activeByLayer) {
+    if (line.autoSpeechDisabled) continue;
     const clip = line.audioClipId && shot.audioClips.find(({ id }) => id === line.audioClipId);
     const asset = clip ? project.assets.find(({ id }) => id === clip.assetId) : undefined;
     const character = project.characters.find(({ id }) => id === line.characterId);
@@ -420,7 +421,7 @@ export function projectShotMouth(
       isCharacterTalkingSourceAvailable(project, animationId, playback))).map((character) => character.id));
   const talkingClips = new Map<string, { clip: AudioClip; silent: boolean }>();
   for (const voice of shot.dialogues) {
-    if (!voice.characterId || !voice.audioClipId ||
+    if (voice.autoSpeechDisabled || !voice.characterId || !voice.audioClipId ||
       !talkingCharacters.has(voice.characterId)) continue;
     const clip = shot.audioClips.find((candidate) => candidate.id === voice.audioClipId);
     if (clip?.role !== 'dialogue' || !isAudioClipActiveAtTime(clip, evaluatedShot.timeMs)) continue;
@@ -443,7 +444,7 @@ export function projectShotMouth(
   const hasRestFrames = project.characters.some(character =>
     listCharacterTalkingSources(character).some(({ playback }) => playback?.restFrame !== undefined));
   const hasPoseRest = project.characters.some((character) => character.mouthPoseSet?.driveMode === 'mouth-poses');
-  if (fallbackOpenLayers.size === 0 && !hasAnyMouthCue && talkingClips.size === 0 && !hasRestFrames && !hasPoseRest) return evaluatedShot;
+  if (activeByLayer.size === 0 && fallbackOpenLayers.size === 0 && !hasAnyMouthCue && talkingClips.size === 0 && !hasRestFrames && !hasPoseRest) return evaluatedShot;
   const talkingTargets = talkingClips.size > 0 || hasRestFrames
     ? uniqueVisibleCharacterLayerIds(shot, evaluatedShot)
     : null;
@@ -459,14 +460,15 @@ export function projectShotMouth(
       (candidate) => candidate.id === layerCharacterId,
     );
     const poseSet = layerCharacter?.mouthPoseSet;
-    const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, evaluatedShot.timeMs) : undefined;
-    const poseDialogue = poseEvent?.dialogueId
-      ? shot.dialogues.find(({ id }) => id === poseEvent.dialogueId)
-      : undefined;
-    const generatedTargetMatches = poseDialogue?.speakerLayerId === undefined ||
-      resolveDialogueSpeakerLayer(shot, poseDialogue, isVisible)?.id === layer.id;
+    const voiceForLayer = activeByLayer.get(layer.id);
+    const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
+      const line = shot.dialogues.find(({ id }) => id === generated.dialogueId);
+      return Boolean(line && !line.autoSpeechDisabled &&
+        (!voiceForLayer || voiceForLayer.id === line.id) &&
+        (line.speakerLayerId === undefined || resolveDialogueSpeakerLayer(shot, line, isVisible)?.id === layer.id));
+    }) : undefined;
     const pose = poseEvent && (poseEvent.origin === 'manual' ||
-      (generatedTargetMatches && poseSet?.driveMode === 'mouth-poses' && cue === 'none'))
+      (poseSet?.driveMode === 'mouth-poses' && cue === 'none'))
       ? poseSet?.poses.find((candidate) => candidate.id === poseEvent.poseId) : undefined;
     if (pose) {
       changed = true;
@@ -516,6 +518,11 @@ export function projectShotMouth(
       return layer;
     }
 
+    if (cue === 'none' && voiceForLayer && !voiceForLayer.autoSpeechDisabled &&
+      !voiceForLayer.audioClipId && hasTalkingSource) {
+      changed = true;
+      return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
+    }
     if (cue === 'none' && (talking || talkingTargets?.get(layerCharacterId) === layer.id)) {
       if (talking && !talking.silent && hasTalkingSource) {
         changed = true;
@@ -612,7 +619,7 @@ export function projectShotHeadMotion(
   let changed = false;
   const layers = neutralShot.layers.map((layer) => {
     const line = activeByLayer.get(layer.id);
-    if (!line) return layer;
+    if (!line || line.autoSpeechDisabled) return layer;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =
       (character?.mode === 'composite' && Boolean(character.head)) ||

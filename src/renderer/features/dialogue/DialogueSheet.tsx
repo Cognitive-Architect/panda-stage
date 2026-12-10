@@ -637,6 +637,19 @@ export function DialogueSheet({
   };
   const currentInlineEdit = inlineEdit && inlineEdit.shotId === shot?.id &&
     inlineEdit.instance === editorProjectStore.getProjectInstanceId() ? inlineEdit : null;
+  const updateListPresentation = (
+    dialogueId: string, changes: Parameters<typeof dialogueStore.updatePresentation>[1],
+  ): void => {
+    if (suspended || !snapshot || !shot || editorProjectStore.getSnapshot() !== snapshot ||
+      shotStore.getCurrentShotId() !== shot.id) return;
+    const targets = selectedDialogueIds.includes(dialogueId) ? selectedDialogueIds : [dialogueId];
+    try {
+      dialogueStore.updatePresentation(targets, changes);
+      setQueueError(null);
+    } catch (problem) {
+      setQueueError({ dialogueId, message: problem instanceof Error ? problem.message : '未能更新对白。' });
+    }
+  };
   const selectFromList = (dialogueId: string, shift: boolean, toggle: boolean): void => {
     if (suspended) return;
     if (shift) dialogueSelectionStore.selectRange(dialogueId);
@@ -1191,10 +1204,19 @@ export function DialogueSheet({
                     <ContextMenu.Content aria-label="对白操作" className="workbench-menu">
                       <ContextMenu.Item onSelect={() => locateDialogue(dialogue)}>定位</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => startInlineEdit(dialogue)}>编辑台词</ContextMenu.Item>
+                      <ContextMenu.Separator />
+                      <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: true })}>隐藏字幕</ContextMenu.Item>
+                      <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: false })}>显示字幕</ContextMenu.Item>
+                      <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { autoSpeechDisabled: true })}>关闭自动说话表现</ContextMenu.Item>
+                      <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { autoSpeechDisabled: false })}>启用自动说话表现</ContextMenu.Item>
+                      <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, {
+                        subtitleStyleInherits: true, subtitleLocalStyle: null,
+                      })}>恢复默认字幕样式</ContextMenu.Item>
                     </ContextMenu.Content>
                   </ContextMenu.Portal>
                 </ContextMenu.Root>
               )}
+              {queueError?.dialogueId === dialogue.id && <small role="alert">{queueError.message}</small>}
             </li>
           ))}
         </ul>

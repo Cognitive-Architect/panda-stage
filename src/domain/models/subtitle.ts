@@ -37,3 +37,9 @@ export const SubtitleStyleV22Schema = z
 export const SubtitleStyleSchema = SubtitleStyleV22Schema;
 
 export type SubtitleStyle = z.infer<typeof SubtitleStyleSchema>;
+
+/** Optional styling applied to one Dialogue without creating a shared style. */
+export const SubtitleStyleOverrideSchema = SubtitleStyleSchema.pick({
+  fontSize: true, textColor: true, strokeColor: true, strokeWidth: true, position: true,
+}).partial();
+export type SubtitleStyleOverride = z.infer<typeof SubtitleStyleOverrideSchema>;

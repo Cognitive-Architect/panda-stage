@@ -1,36 +1,7 @@
-import { z } from 'zod';
-import { ColorSchema } from '../models/common';
-import {
-  ProjectSchema,
-  SUBTITLE_STYLE_FONT_SIZE_MAX,
-  SUBTITLE_STYLE_FONT_SIZE_MIN,
-  SUBTITLE_STYLE_STROKE_WIDTH_MAX,
-  SubtitleStyleSchema,
-  type Project,
-  type SubtitleStyle,
-} from '../models';
+import { ProjectSchema, SubtitleStyleSchema, type Project, type SubtitleStyle } from '../models';
+import { SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
 
-const SubtitleStylePatchSchema = z
-  .object({
-    fontSize: z
-      .number()
-      .int()
-      .min(SUBTITLE_STYLE_FONT_SIZE_MIN)
-      .max(SUBTITLE_STYLE_FONT_SIZE_MAX)
-      .optional(),
-    textColor: ColorSchema.optional(),
-    strokeColor: ColorSchema.optional(),
-    strokeWidth: z
-      .number()
-      .finite()
-      .min(0)
-      .max(SUBTITLE_STYLE_STROKE_WIDTH_MAX)
-      .optional(),
-    position: z.enum(['top', 'center', 'bottom']).optional(),
-  })
-  .strict();
-
-export type SubtitleStylePatch = z.infer<typeof SubtitleStylePatchSchema>;
+export type SubtitleStylePatch = SubtitleStyleOverride;
 
 export type SubtitleStyleServiceErrorCode =
   | 'SUBTITLE_STYLE_NOT_FOUND'
@@ -63,6 +34,26 @@ export class SubtitleStyleService {
     this.now = options.now ?? (() => new Date());
   }
 
+  setCharacterPreference(project: Project, characterId: string, patch: SubtitleStylePatch | null): Project {
+    const character = project.characters.find(({ id }) => id === characterId);
+    if (!character) throw new Error('找不到说话角色。');
+    const next = patch === null ? undefined : SubtitleStyleOverrideSchema.parse({
+      ...character.subtitleStylePreference, ...patch,
+    });
+    if (JSON.stringify(next) === JSON.stringify(character.subtitleStylePreference)) return project;
+    return ProjectSchema.parse({
+      ...project,
+      characters: project.characters.map((candidate) => {
+        if (candidate.id !== characterId) return candidate;
+        const updated = { ...candidate };
+        if (next) updated.subtitleStylePreference = next;
+        else delete updated.subtitleStylePreference;
+        return updated;
+      }),
+      updatedAt: this.now().toISOString(),
+    });
+  }
+
   update(
     project: Project,
     styleId: string,
@@ -78,7 +69,7 @@ export class SubtitleStyleService {
       );
     }
 
-    const parsedPatch = SubtitleStylePatchSchema.safeParse(rawPatch);
+    const parsedPatch = SubtitleStyleOverrideSchema.safeParse(rawPatch);
     if (!parsedPatch.success) {
       throw new SubtitleStyleServiceError(
         'INVALID_SUBTITLE_STYLE_PATCH',

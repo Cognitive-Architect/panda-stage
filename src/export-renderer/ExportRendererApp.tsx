@@ -236,8 +236,8 @@ export function ExportRendererApp(): React.JSX.Element {
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
   const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
-    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs),
-  [formalRequest, project.subtitleStyles, subtitleCues, evaluatedShot.timeMs]);
+    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, shot, project.characters),
+  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, shot]);
 
   const acknowledgeLoad = useCallback((request: ExportLoadProbeRequest) => {
     window.pandaStageHidden.probeLoaded({

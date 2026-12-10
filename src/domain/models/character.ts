@@ -1,5 +1,6 @@
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
+import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -27,6 +28,7 @@ const CharacterBaseShape = {
   name: NameSchema,
   baseAssetId: IdSchema,
   defaultVoiceProfileId: IdSchema,
+  subtitleStylePreference: SubtitleStyleOverrideSchema.optional(),
   expressions: z.array(CharacterExpressionV19Schema).min(1),
   defaultExpressionId: IdSchema,
   mouthOpenAssetId: IdSchema.optional(),
@@ -38,6 +40,7 @@ const CharacterIdentityShape = {
   id: IdSchema,
   name: NameSchema,
   defaultVoiceProfileId: IdSchema,
+  subtitleStylePreference: SubtitleStyleOverrideSchema.optional(),
   defaultScale: FiniteNumberSchema.min(0.1).max(10),
   defaultFlipX: z.boolean(),
 };

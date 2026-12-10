@@ -9,6 +9,7 @@ import {
   type SubtitleStylePatch,
 } from '../../../domain';
 import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
+import { resolveDialogueSubtitleStyle } from '../../../shared/preview/dialogue-subtitle';
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
@@ -207,9 +208,9 @@ export function DialogueInspector({
   const speakerName = dialogue
     ? dialogueSpeakerName(dialogue, characters)
     : '未知角色';
-  const subtitleStyle = snapshot?.project.subtitleStyles.find(
-    (style) => style.id === dialogue?.subtitleStyleId,
-  );
+  const subtitleStyle = snapshot && shot && dialogue
+    ? resolveDialogueSubtitleStyle(snapshot.project.subtitleStyles, shot, dialogue, characters)
+    : undefined;
   const audioClip = dialogue?.audioClipId
     ? shot?.audioClips.find(
         (candidate) => candidate.id === dialogue.audioClipId,
@@ -261,6 +262,7 @@ export function DialogueInspector({
   const [error, setError] = useState<DialogueInspectorError | null>(null);
   const [audioTrimEditorOpen, setAudioTrimEditorOpen] = useState(false);
   const [audioPickerOpen, setAudioPickerOpen] = useState(false);
+  const [subtitleEditScope, setSubtitleEditScope] = useState<'shared' | 'character' | 'local'>('shared');
   const audioPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const audioPickerOptionsRef = useRef<HTMLDivElement>(null);
   const [audioTrimDurationMs, setAudioTrimDurationMs] = useState(
@@ -421,12 +423,48 @@ export function DialogueInspector({
     </details>
   ) : null;
 
+  const subtitleStyleScope = (
+    <div className="dialogue-subtitle-style-scope">
+      <label className="dialogue-field">
+        <span>修改范围</span>
+        <select value={subtitleEditScope === 'character' && !character ? 'shared' : subtitleEditScope}
+          onChange={({ currentTarget }) => setSubtitleEditScope(
+            currentTarget.value === 'local' || currentTarget.value === 'character' ? currentTarget.value : 'shared',
+          )}>
+          <option value="shared">共享样式</option>
+          {character && <option value="character">角色偏好（继承时生效）</option>}
+          <option value="local">仅这条字幕</option>
+        </select>
+      </label>
+      <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, {
+          subtitleStyleInherits: true, subtitleLocalStyle: null,
+        }), '无法恢复字幕默认样式。')}>
+        恢复镜头默认
+      </button>
+      {dialogue.subtitleStyleInherits && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleStyleInherits: false }),
+          '无法恢复已绑定样式。')}>使用已绑定样式</button>}
+    </div>
+  );
+
   const updateSubtitleStyle = (patch: SubtitleStylePatch): void => {
+    if (subtitleEditScope === 'local') {
+      report('style', () => dialogueStore.update(dialogue.id, { subtitleLocalStyle: patch }), '字幕样式更新失败。');
+      return;
+    }
+    if (subtitleEditScope === 'character' && character) {
+      report('style', () => editorProjectStore.editProject(
+        (current) => subtitleStyleService.setCharacterPreference(current, character.id, patch),
+        { label: '修改角色字幕偏好', noProjectMessage: '请先打开项目。' },
+      ), '角色字幕偏好更新失败。');
+      return;
+    }
     report(
       'style',
       () =>
         editorProjectStore.editProject(
-          (current) => subtitleStyleService.update(current, dialogue.subtitleStyleId, patch),
+          (current) => subtitleStyleService.update(current, dialogue.subtitleStyleInherits ? shot.defaultSubtitleStyleId : dialogue.subtitleStyleId, patch),
           { label: 'Edit subtitle style', noProjectMessage: '请先打开项目。' },
         ),
       '字幕样式更新失败。',
@@ -481,6 +519,17 @@ export function DialogueInspector({
     );
     if (applied) setAudioTrimEditorOpen(false);
   };
+
+  const autoSpeechControl = timed && character ? (
+    <label className="dialogue-field">
+      <span>自动说话表现</span>
+      <input type="checkbox" checked={!dialogue.autoSpeechDisabled}
+        onChange={({ currentTarget }) => {
+          const autoSpeechDisabled = !currentTarget.checked;
+          report('speaker', () => dialogueStore.update(dialogue.id, { autoSpeechDisabled }), '说话表现设置失败。');
+        }} />
+    </label>
+  ) : null;
 
   const mouthPoseDraftControl = snapshot && shot && timed ? <MouthPoseDraftControl
     key={`${shot.id}:${dialogue.id}:${dialogue.startMs}:${dialogue.endMs}`} snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
@@ -913,6 +962,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1107,6 +1157,7 @@ export function DialogueInspector({
               {audioSummary}
             </p>
           ) : null}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
 
@@ -1190,6 +1241,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1397,6 +1449,7 @@ export function DialogueInspector({
             <h3>配音</h3>
           </div>
           {audioBindingControl}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
 
@@ -1487,6 +1540,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1705,6 +1759,7 @@ export function DialogueInspector({
             {docked ? <strong>配音</strong> : <h3>配音</h3>}
           </SecondaryHeading>
           {audioBindingControl}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </SecondarySection>
 
@@ -1821,6 +1876,7 @@ export function DialogueInspector({
         </label>
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitleStyleScope}
         {subtitleStyleControls}
         {timed ? (
           <div className="dialogue-timing-fields">
@@ -1883,6 +1939,7 @@ export function DialogueInspector({
             {error.message}
           </p>
         ) : null}
+        {autoSpeechControl}
         {mouthPoseDraftControl}
         <button
           type="button"

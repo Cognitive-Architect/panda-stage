@@ -2072,8 +2072,8 @@ export function CanvasStage({
     );
   };
   const activeCaptions = useMemo(() => resolveActiveSubtitleCaptions(
-    snapshot?.project.subtitleStyles ?? [], subtitleCues, effectivePreviewTimeMs,
-  ), [snapshot?.project.subtitleStyles, subtitleCues, effectivePreviewTimeMs]);
+    snapshot?.project.subtitleStyles ?? [], subtitleCues, effectivePreviewTimeMs, shot ?? undefined, snapshot?.project.characters,
+  ), [snapshot?.project.subtitleStyles, snapshot?.project.characters, subtitleCues, effectivePreviewTimeMs, shot]);
   const imageForAsset = (asset: {
     id: string;
   }): HTMLImageElement | undefined =>
