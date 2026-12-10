@@ -1,3 +1,4 @@
+import { CREATIVE_TOOL_GROUPS } from '../features/tools/creativeToolCatalog';
 import { useActionWorkbench } from '../features/actions/actionWorkbench';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import { ArrowLeft, Bomb, Ghost, LayoutGrid, Sparkles, Spline } from 'lucide-react';
@@ -43,6 +44,18 @@ export function ProjectToolsDrawer({
 }: ProjectToolsDrawerProps): React.JSX.Element {
   const actionWorkbench = useActionWorkbench();
   const [view, setView] = useState<ProjectToolsView>('home');
+  if (actionWorkbench?.openTool) {
+    return <section className="workbench-scroll creative-tool-launcher" aria-label="创作工具" data-testid="project-tools-drawer">
+      <button type="button" onClick={() => { actionWorkbench.openLibrary(); onClose(); }}>动作库</button>
+      {CREATIVE_TOOL_GROUPS.map(({ label, tools }) => <div key={label}>
+        <strong>{label}</strong>
+        {tools.map(({ id, label: toolLabel }) => <button key={id} type="button" data-testid={`project-tools-${id}`}
+          onClick={() => { if (actionWorkbench.openTool?.(id)) onClose(); }}>{toolLabel}</button>)}
+      </div>)}
+      <DesktopAutomationCard />
+    </section>;
+  }
+
 
   return (
     <section

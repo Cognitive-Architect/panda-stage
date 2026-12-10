@@ -1,4 +1,4 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   GRID_ARRAY_DEFAULT_COLS,
   GRID_ARRAY_DEFAULT_ROWS,
@@ -21,6 +21,7 @@ import {
   type Layer,
   type PathArrayInput,
   type Point,
+  type Project,
   type RadialArrayInput,
   type StaticArrayOrientationMode,
 } from '../../../domain';
@@ -29,9 +30,16 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
+import type { StaticArrayStageDraft, StaticArrayHandle } from '../canvas/StaticArrayStageOverlay';
 
 export interface GridArrayPanelProps {
   onCancel(): void;
+  onPreview?(project: Project, timeMs: number): void;
+  onStageDraft?(draft: StaticArrayStageDraft | null): void;
+  onApplied?(layers: readonly Layer[]): void;
+  targetLayerId?: string;
+  initialTimeMs?: number;
+  suspended?: boolean;
 }
 
 export type StaticArrayMode = 'grid' | 'radial' | 'path';
@@ -100,33 +108,32 @@ const MODE_OPTIONS: readonly { readonly mode: StaticArrayMode; readonly label: s
   { mode: 'path', label: '沿路径', testId: 'array-mode-path' },
 ] as const;
 
-function resolveGridArrayTarget(): GridArrayTargetState {
-  const snapshot = editorProjectStore.getSnapshot();
-  const shotId = shotStore.getCurrentShotId();
-  const selectedLayerId = selectionStore.getSelectedLayerId();
+function resolveGridArrayTarget(
+  snapshot = editorProjectStore.getSnapshot(),
+  shotId = shotStore.getCurrentShotId(),
+  selectedLayerId = selectionStore.getSelectedLayerId(),
+): GridArrayTargetState {
   if (!snapshot || !shotId) {
     return { ok: false, message: '请先打开项目并选择镜头。' };
   }
   const shot = snapshot.project.shots.find((candidate) => candidate.id === shotId);
-  if (!shot || !selectedLayerId) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
-  }
-  const layer = shot.layers.find((candidate) => candidate.id === selectedLayerId);
-  if (!layer) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
-  }
+  const layer = shot?.layers.find((candidate) => candidate.id === selectedLayerId);
+  if (!shot || !layer) return { ok: false, message: '请选择一张图片或一个 FLA 图形动画图层。' };
   if (shot.backgroundLayerId === layer.id) {
     return { ok: false, message: '背景图层不能执行排兵布阵。' };
   }
-  if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-    return { ok: false, message: '排兵布阵仅支持 FLA 图形动画图层。' };
-  }
-  const animationId = layer.source.animationId;
-  const definition = snapshot.project.animations.find(
-    (candidate) => candidate.id === animationId,
-  );
-  if (!definition || !isFlaGraphicDefinition(definition)) {
-    return { ok: false, message: '排兵布阵仅支持 FLA 图形动画图层。' };
+  const source = layer.source;
+  if (source.kind === 'asset') {
+    if (!snapshot.project.assets.some(({ id, kind }) => id === source.assetId && kind === 'image')) {
+      return { ok: false, message: '图片素材不可用。' };
+    }
+    if (layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset || layer.cameraSpace === 'screen') {
+      return { ok: false, message: '排列舞台图片时，请选择未绑定父层的舞台图层。' };
+    }
+  } else if (source.kind !== 'animation' || !layer.animationPlayback ||
+    !snapshot.project.animations.some((definition) =>
+      definition.id === source.animationId && isFlaGraphicDefinition(definition))) {
+    return { ok: false, message: '排兵布阵支持图片和 FLA 图形动画图层。' };
   }
   if (layer.locked) {
     return { ok: false, message: `图层“${layer.name}”已锁定，请先解锁。` };
@@ -224,14 +231,16 @@ function buildDefaultPathDraft(target: GridArrayTarget | null): PathArrayDraft {
 
 export function parseGridArrayDraft(
   draft: GridArrayDraft,
-  sourceBase?: { readonly x: number; readonly y: number },
+  sourceBase?: Point,
+  origin?: Point,
 ): ParsedGridArrayDraft {
   const rows = parsePositiveInt(draft.rows);
   const cols = parsePositiveInt(draft.cols);
   if (rows === null || cols === null) {
     return { ok: false, message: '行数和列数必须是大于等于 1 的整数。' };
   }
-  if (rows * cols > GRID_ARRAY_MAX_INSTANCES) {
+  const displaced = Boolean(origin && sourceBase && (origin.x !== sourceBase.x || origin.y !== sourceBase.y));
+  if (rows * cols + Number(displaced) > GRID_ARRAY_MAX_INSTANCES) {
     return {
       ok: false,
       message: `排兵布阵总数不能超过 ${GRID_ARRAY_MAX_INSTANCES} 个（含源图层）。`,
@@ -247,14 +256,15 @@ export function parseGridArrayDraft(
   if (spacingY === null) {
     return { ok: false, message: '纵向间距必须是大于 0 的有效数字。' };
   }
-  if (sourceBase && (rows > 1 || cols > 1)) {
-    const maxX = sourceBase.x + (cols === 1 ? 0 : (cols - 1) * spacingX);
-    const maxY = sourceBase.y + (rows === 1 ? 0 : (rows - 1) * spacingY);
+  const base = origin ?? sourceBase;
+  if (base && (rows > 1 || cols > 1 || displaced)) {
+    const maxX = base.x + (cols === 1 ? 0 : (cols - 1) * spacingX);
+    const maxY = base.y + (rows === 1 ? 0 : (rows - 1) * spacingY);
     if (
       !Number.isFinite(maxX) ||
       !Number.isFinite(maxY) ||
-      sourceBase.x < 0 ||
-      sourceBase.y < 0 ||
+      base.x < 0 ||
+      base.y < 0 ||
       maxX > PROJECT_WIDTH ||
       maxY > PROJECT_HEIGHT
     ) {
@@ -266,7 +276,7 @@ export function parseGridArrayDraft(
   }
   return {
     ok: true,
-    input: { rows, cols, spacingX, spacingY },
+    input: { rows, cols, spacingX, spacingY, ...(displaced ? { origin } : {}) },
   };
 }
 
@@ -402,18 +412,21 @@ function parsePathArrayDraft(draft: PathArrayDraft): ParsedPathArrayDraft {
   };
 }
 
-export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Element {
-  useSyncExternalStore(
-    editorProjectStore.subscribe,
-    editorProjectStore.getSnapshot,
-  );
-  useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
-  useSyncExternalStore(
-    selectionStore.subscribe,
-    selectionStore.getSelectedLayerId,
-  );
+function clampStagePoint(point: Point): Point {
+  return {
+    x: roundCoord(Math.max(0, Math.min(PROJECT_WIDTH, point.x))),
+    y: roundCoord(Math.max(0, Math.min(PROJECT_HEIGHT, point.y))),
+  };
+}
 
-  const targetState = resolveGridArrayTarget();
+export function GridArrayPanel({
+  onCancel, onPreview, onApplied, onStageDraft, targetLayerId, initialTimeMs = 0, suspended = false,
+}: GridArrayPanelProps): React.JSX.Element {
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
+  const selectedLayerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
+  const targetState = useMemo(() => resolveGridArrayTarget(snapshot, shotId, targetLayerId ?? selectedLayerId),
+    [snapshot, shotId, selectedLayerId, targetLayerId]);
   const activeTarget = targetState.ok ? targetState.target : null;
   const activeTargetKey = activeTarget?.key ?? '';
 
@@ -422,22 +435,19 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
   const [cols, setCols] = useState(String(GRID_ARRAY_DEFAULT_COLS));
   const [spacingX, setSpacingX] = useState(String(GRID_ARRAY_DEFAULT_SPACING_X));
   const [spacingY, setSpacingY] = useState(String(GRID_ARRAY_DEFAULT_SPACING_Y));
-  const [radialDraft, setRadialDraft] = useState<RadialArrayDraft>(() =>
-    buildDefaultRadialDraft(activeTarget),
-  );
-  const [pathDraft, setPathDraft] = useState<PathArrayDraft>(() =>
-    buildDefaultPathDraft(activeTarget),
-  );
+  const [originOverride, setOriginOverride] = useState<{ readonly key: string; readonly point: Point }>();
+  const [radialDraft, setRadialDraft] = useState<RadialArrayDraft>(() => buildDefaultRadialDraft(activeTarget));
+  const [pathDraft, setPathDraft] = useState<PathArrayDraft>(() => buildDefaultPathDraft(activeTarget));
   const [status, setStatus] = useState('');
+  const [previewTime] = useState(initialTimeMs);
 
-  const effectiveRadialDraft =
-    radialDraft.targetKey === activeTargetKey
-      ? radialDraft
-      : buildDefaultRadialDraft(activeTarget);
-  const effectivePathDraft =
-    pathDraft.targetKey === activeTargetKey
-      ? pathDraft
-      : buildDefaultPathDraft(activeTarget);
+  const origin = originOverride?.key === activeTargetKey ? originOverride.point : undefined;
+  const effectiveRadialDraft = useMemo(() =>
+    radialDraft.targetKey === activeTargetKey ? radialDraft : buildDefaultRadialDraft(activeTarget),
+  [activeTarget, activeTargetKey, radialDraft]);
+  const effectivePathDraft = useMemo(() =>
+    pathDraft.targetKey === activeTargetKey ? pathDraft : buildDefaultPathDraft(activeTarget),
+  [activeTarget, activeTargetKey, pathDraft]);
 
   const updateRadialDraft = (patch: Partial<RadialArrayDraft>): void => {
     setRadialDraft({ ...effectiveRadialDraft, ...patch });
@@ -452,78 +462,127 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
   const parsedCols = parsePositiveInt(cols);
   const spacingXDisabled = !targetState.ok || parsedCols === 1;
   const spacingYDisabled = !targetState.ok || parsedRows === 1;
+  const parsedGrid = useMemo(() => parseGridArrayDraft({ rows, cols, spacingX, spacingY }, activeTarget?.layer, origin),
+    [activeTarget, cols, origin, rows, spacingX, spacingY]);
+  const parsedRadial = useMemo(() => parseRadialArrayDraft(effectiveRadialDraft), [effectiveRadialDraft]);
+  const parsedPath = useMemo(() => parsePathArrayDraft(effectivePathDraft), [effectivePathDraft]);
 
-  const parsedGrid = parseGridArrayDraft(
-    { rows, cols, spacingX, spacingY },
-    activeTarget ? { x: activeTarget.layer.x, y: activeTarget.layer.y } : undefined,
-  );
-  const parsedRadial = parseRadialArrayDraft(effectiveRadialDraft);
-  const parsedPath = parsePathArrayDraft(effectivePathDraft);
-
-  const activeParsed =
-    mode === 'grid'
-      ? parsedGrid
-      : mode === 'radial'
-        ? parsedRadial
-        : parsedPath;
-
-  const canSubmit = targetState.ok && activeParsed.ok;
-  const feedbackMessage = !targetState.ok
-    ? targetState.message
-    : !activeParsed.ok
-      ? activeParsed.message
-      : status;
-
-  const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
-    event.preventDefault();
-    const live = resolveGridArrayTarget();
-    if (!live.ok) {
-      setStatus(live.message);
-      return;
+  const revision = snapshot?.revision;
+  const stageDraft = useMemo<StaticArrayStageDraft | null>(() => {
+    if (!activeTarget || revision === undefined || suspended || !onStageDraft) return null;
+    const base = {
+      projectInstanceId: activeTarget.projectInstanceId, revision,
+      shotId: activeTarget.shotId, layerId: activeTarget.layer.id,
+    };
+    const handle = (id: string, point: Point, apply: (value: Point) => void): StaticArrayHandle => ({
+      id, point,
+      move(value) {
+        const live = resolveGridArrayTarget(undefined, undefined, targetLayerId);
+        if (!live.ok || live.target.key !== activeTarget.key ||
+          editorProjectStore.getSnapshot()?.revision !== revision) return;
+        apply(clampStagePoint(value));
+        setStatus('');
+      },
+    });
+    if (mode === 'grid') {
+      const at = origin ?? { x: activeTarget.layer.x, y: activeTarget.layer.y };
+      const xSpacing = parsePositiveFinite(spacingX);
+      const ySpacing = parsePositiveFinite(spacingY);
+      const handles = [handle('origin', at, (point) => setOriginOverride({ key: activeTarget.key, point }))];
+      const guides: [Point, Point][] = [];
+      if (parsedCols !== 1 && xSpacing !== null) {
+        const point = { x: at.x + xSpacing, y: at.y };
+        guides.push([at, point]);
+        handles.push(handle('spacing-x', point, (p) => setSpacingX(String(Math.max(1, p.x - at.x)))));
+      }
+      if (parsedRows !== 1 && ySpacing !== null) {
+        const point = { x: at.x, y: at.y + ySpacing };
+        guides.push([at, point]);
+        handles.push(handle('spacing-y', point, (p) => setSpacingY(String(Math.max(1, p.y - at.y)))));
+      }
+      const samples = parsedGrid.ok ? Array.from({ length: parsedGrid.input.rows }, (_, row) =>
+        Array.from({ length: parsedGrid.input.cols }, (_, col) => ({
+          x: at.x + col * parsedGrid.input.spacingX, y: at.y + row * parsedGrid.input.spacingY,
+        }))).flat() : [];
+      return { ...base, handles, samples, guides };
     }
-    if (
-      !activeTarget ||
-      live.target.projectInstanceId !== activeTarget.projectInstanceId ||
-      live.target.projectId !== activeTarget.projectId ||
-      live.target.projectRoot !== activeTarget.projectRoot ||
-      live.target.shotId !== activeTarget.shotId ||
-      live.target.layer.id !== activeTarget.layer.id
-    ) {
+    if (mode === 'radial') {
+      const { centerX, centerY, radius, startAngleDeg } = effectiveRadialDraft;
+      const cx = parseFinite(centerX); const cy = parseFinite(centerY);
+      const r = parsePositiveFinite(radius); const angle = parseFinite(startAngleDeg);
+      if (cx === null || cy === null || r === null || angle === null) return null;
+      const center = { x: cx, y: cy };
+      const radians = angle * Math.PI / 180;
+      const edge = { x: cx + r * Math.cos(radians), y: cy + r * Math.sin(radians) };
+      const samples = parsedRadial.ok ? sampleRadialArrayLayout(parsedRadial.input).map((sample) => sample.position) : [];
+      return {
+        ...base, samples, circle: { center, radius: r }, guides: [[center, edge]],
+        handles: [
+          handle('center', center, (point) => setRadialDraft({
+            ...effectiveRadialDraft, centerX: String(point.x), centerY: String(point.y),
+          })),
+          handle('radius', edge, (point) => setRadialDraft({
+            ...effectiveRadialDraft, radius: String(Math.max(1, roundCoord(Math.hypot(point.x - cx, point.y - cy)))),
+            startAngleDeg: String(roundCoord(Math.atan2(point.y - cy, point.x - cx) * 180 / Math.PI)),
+          })),
+        ],
+      };
+    }
+    const handles = (['p0', 'p1', 'p2', 'p3'] as const).map((id) => {
+      const x = parseFinite(effectivePathDraft[`${id}x`]);
+      const y = parseFinite(effectivePathDraft[`${id}y`]);
+      return x === null || y === null ? null : handle(id, { x, y }, (point) => setPathDraft({
+        ...effectivePathDraft, [`${id}x`]: String(point.x), [`${id}y`]: String(point.y),
+      }));
+    });
+    if (!parsedPath.ok) return { ...base, handles: handles.filter((item) => item !== null), samples: [] };
+    const { curve } = parsedPath.input;
+    const sample = samplePathArrayLayout(parsedPath.input);
+    return {
+      ...base, handles: handles.filter((item) => item !== null), curve,
+      guides: [[curve.p0, curve.p1], [curve.p2, curve.p3]],
+      samples: sample.ok ? sample.samples.map((item) => item.position) : [],
+    };
+  }, [
+    activeTarget, effectivePathDraft, effectiveRadialDraft, mode, onStageDraft, origin, parsedCols, parsedGrid,
+    parsedPath, parsedRadial, parsedRows, revision, spacingX, spacingY, suspended, targetLayerId,
+  ]);
+
+  useLayoutEffect(() => { onStageDraft?.(stageDraft); }, [onStageDraft, stageDraft]);
+  useLayoutEffect(() => () => onStageDraft?.(null), [onStageDraft]);
+
+  const activeParsed = mode === 'grid' ? parsedGrid : mode === 'radial' ? parsedRadial : parsedPath;
+  const canSubmit = !suspended && targetState.ok && activeParsed.ok;
+  const feedbackMessage = !targetState.ok ? targetState.message : !activeParsed.ok ? activeParsed.message : status;
+  const added = mode === 'grid' && parsedGrid.ok ? parsedGrid.input.rows * parsedGrid.input.cols - Number(!parsedGrid.input.origin)
+    : mode === 'radial' && parsedRadial.ok ? parsedRadial.input.count
+      : mode === 'path' && parsedPath.ok ? parsedPath.input.count : null;
+
+  function run(kind: 'preview' | 'apply'): void {
+    if (!canSubmit || editorProjectStore.getSnapshot() !== snapshot) return;
+    const live = resolveGridArrayTarget(undefined, undefined, targetLayerId);
+    if (!live.ok || live.target.key !== activeTarget?.key) {
       setStatus('选区或镜头已变化，请确认目标后再生成。');
       return;
     }
-
+    const id = live.target.layer.id;
+    const draft = mode === 'grid' && parsedGrid.ok ? { mode, input: parsedGrid.input } as const
+      : mode === 'radial' && parsedRadial.ok ? { mode, input: parsedRadial.input } as const
+        : mode === 'path' && parsedPath.ok ? { mode, input: parsedPath.input } as const : null;
+    if (!draft) return;
     try {
-      if (mode === 'grid') {
-        const validated = parseGridArrayDraft(
-          { rows, cols, spacingX, spacingY },
-          { x: live.target.layer.x, y: live.target.layer.y },
-        );
-        if (!validated.ok) {
-          setStatus(validated.message);
-          return;
-        }
-        layerStore.duplicateAnimationLayerGrid(live.target.layer.id, validated.input);
-      } else if (mode === 'radial') {
-        const validated = parseRadialArrayDraft(effectiveRadialDraft);
-        if (!validated.ok) {
-          setStatus(validated.message);
-          return;
-        }
-        layerStore.duplicateAnimationLayerRadial(live.target.layer.id, validated.input);
-      } else {
-        const validated = parsePathArrayDraft(effectivePathDraft);
-        if (!validated.ok) {
-          setStatus(validated.message);
-          return;
-        }
-        layerStore.duplicateAnimationLayerAlongPath(live.target.layer.id, validated.input);
+      if (kind === 'preview') onPreview?.(layerStore.previewStaticArray(id, draft), previewTime);
+      else {
+        const layers = draft.mode === 'grid' ? layerStore.duplicateAnimationLayerGrid(id, draft.input)
+          : draft.mode === 'radial' ? layerStore.duplicateAnimationLayerRadial(id, draft.input)
+            : layerStore.duplicateAnimationLayerAlongPath(id, draft.input);
+        if (layers.length > 0) onApplied?.(layers);
       }
       setStatus('');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '阵列生成失败。');
     }
-  };
+  }
 
   return (
     <form
@@ -532,7 +591,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
       data-array-mode={mode}
       data-testid="grid-array-panel"
       noValidate
-      onSubmit={handleSubmit}
+      onSubmit={(event) => { event.preventDefault(); run('apply'); }}
     >
       <div
         aria-label="阵列模式"
@@ -544,6 +603,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
           <button
             aria-pressed={mode === option.mode}
             data-testid={option.testId}
+            disabled={suspended}
             key={option.mode}
             onClick={() => {
               setMode(option.mode);
@@ -563,7 +623,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="行数"
               data-testid="grid-array-rows"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="numeric"
               min={1}
               max={GRID_ARRAY_MAX_INSTANCES}
@@ -581,7 +641,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="列数"
               data-testid="grid-array-cols"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="numeric"
               min={1}
               max={GRID_ARRAY_MAX_INSTANCES}
@@ -599,7 +659,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="横向间距"
               data-testid="grid-array-spacing-x"
-              disabled={spacingXDisabled}
+              disabled={suspended || spacingXDisabled}
               inputMode="decimal"
               min={1}
               onChange={(event) => {
@@ -616,7 +676,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="纵向间距"
               data-testid="grid-array-spacing-y"
-              disabled={spacingYDisabled}
+              disabled={suspended || spacingYDisabled}
               inputMode="decimal"
               min={1}
               onChange={(event) => {
@@ -636,7 +696,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="副本数量"
               data-testid="radial-array-count"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="numeric"
               min={STATIC_ARRAY_MIN_COUNT}
               max={STATIC_ARRAY_MAX_COUNT}
@@ -651,7 +711,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="半径"
               data-testid="radial-array-radius"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               min={1}
               onChange={(event) => updateRadialDraft({ radius: event.target.value })}
@@ -665,7 +725,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="圆心 X"
               data-testid="radial-array-center-x"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updateRadialDraft({ centerX: event.target.value })}
               type="number"
@@ -677,7 +737,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="圆心 Y"
               data-testid="radial-array-center-y"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updateRadialDraft({ centerY: event.target.value })}
               type="number"
@@ -689,7 +749,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="起始角度"
               data-testid="radial-array-start-angle"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updateRadialDraft({ startAngleDeg: event.target.value })}
               step={15}
@@ -702,7 +762,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <select
               aria-label="朝向"
               data-testid="radial-array-orientation"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               onChange={(event) =>
                 updateRadialDraft({
                   orientation: event.target.value as StaticArrayOrientationMode,
@@ -722,7 +782,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="副本数量"
               data-testid="path-array-count"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="numeric"
               min={STATIC_ARRAY_MIN_COUNT}
               max={STATIC_ARRAY_MAX_COUNT}
@@ -737,7 +797,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <select
               aria-label="朝向"
               data-testid="path-array-orientation"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               onChange={(event) =>
                 updatePathDraft({
                   orientation: event.target.value as StaticArrayOrientationMode,
@@ -754,7 +814,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="起点 X"
               data-testid="path-array-p0-x"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p0x: event.target.value })}
               type="number"
@@ -766,7 +826,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="起点 Y"
               data-testid="path-array-p0-y"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p0y: event.target.value })}
               type="number"
@@ -778,7 +838,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="控制点1 X"
               data-testid="path-array-p1-x"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p1x: event.target.value })}
               type="number"
@@ -790,7 +850,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="控制点1 Y"
               data-testid="path-array-p1-y"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p1y: event.target.value })}
               type="number"
@@ -802,7 +862,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="控制点2 X"
               data-testid="path-array-p2-x"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p2x: event.target.value })}
               type="number"
@@ -814,7 +874,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="控制点2 Y"
               data-testid="path-array-p2-y"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p2y: event.target.value })}
               type="number"
@@ -826,7 +886,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="终点 X"
               data-testid="path-array-p3-x"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p3x: event.target.value })}
               type="number"
@@ -838,7 +898,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
             <input
               aria-label="终点 Y"
               data-testid="path-array-p3-y"
-              disabled={!targetState.ok}
+              disabled={suspended || !targetState.ok}
               inputMode="decimal"
               onChange={(event) => updatePathDraft({ p3y: event.target.value })}
               type="number"
@@ -848,6 +908,25 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
         </div>
       )}
 
+      {mode === 'grid' && origin && (
+        <details>
+          <summary>阵列起点精调</summary>
+          <div className="grid-array-fields">
+            {(['x', 'y'] as const).map((axis) => <label key={axis} className="grid-array-field">
+              <span>{`起点 ${axis.toUpperCase()}`}</span>
+              <input type="number" value={origin[axis]} disabled={suspended}
+                onChange={(event) => {
+                  const value = parseFinite(event.target.value);
+                  if (value !== null) setOriginOverride({ key: activeTargetKey, point: { ...origin, [axis]: value } });
+                }} />
+            </label>)}
+            <Button type="button" disabled={suspended} onClick={() => setOriginOverride(undefined)}>恢复从模板摆放</Button>
+          </div>
+        </details>
+      )}
+      {!feedbackMessage && added !== null && <output className="grid-array-status">
+        {`新增 ${added} 层 · 含模板共 ${added + 1} 层`}
+      </output>}
       {feedbackMessage ? (
         <output
           className="grid-array-status"
@@ -859,6 +938,7 @@ export function GridArrayPanel({ onCancel }: GridArrayPanelProps): React.JSX.Ele
       ) : null}
 
       <div className="grid-array-actions">
+        {onPreview && <Button type="button" disabled={!canSubmit} onClick={() => run('preview')}>预览</Button>}
         <Button
           data-testid="grid-array-submit"
           disabled={!canSubmit}

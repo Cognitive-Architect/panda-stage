@@ -409,11 +409,7 @@ export class LayerMotionService {
    * `transform.offsetX` and `transform.offsetY` keys on the Layer's v2 Clip.
    */
   applyCurveMotion(project: Project, input: LayerCurveMotionInput): Project {
-    const { shot, layer } = assertMutableLayerContext(
-      project,
-      input.shotId,
-      input.layerId,
-    );
+    const { shot, layer } = reusableActionLayerContext(project, input);
     if (
       !Number.isSafeInteger(input.startFrame) ||
       !Number.isSafeInteger(input.endFrame) ||
@@ -476,7 +472,7 @@ export class LayerMotionService {
     const existingClip = layerRootMotionClip(layer);
     const clip = existingClip
       ? structuredClone(existingClip)
-      : createLayerAnimationClip(project, shot.id, layer.id);
+      : reusableActionLayerClip(project, shot, layer);
     const localPivot = rootMotionLocalPivot(clip);
 
     const samplesNeedParentSpace = Boolean(layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset);

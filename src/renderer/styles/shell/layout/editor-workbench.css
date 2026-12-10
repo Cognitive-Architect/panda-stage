@@ -2445,3 +2445,21 @@
 .action-library-types button[aria-pressed='true'] {
   color: var(--ui-accent, currentColor);
 }
+
+.creative-tools-heading,
+.creative-tool-launcher > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.creative-tools-heading > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.workbench-tool-menu-label { padding-inline: 8px; }

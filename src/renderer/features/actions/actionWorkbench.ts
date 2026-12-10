@@ -1,6 +1,7 @@
 import { createContext, useContext } from 'react';
 import { ACTION_PRESETS, type ActionPresetId, type Point } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
+import type { CreativeToolId } from '../tools/creativeToolCatalog';
 import { shotStore } from '../../stores/shotStore';
 
 export const ACTION_PRESET_DRAG = 'application/x-pandastage-action-preset';
@@ -40,6 +41,7 @@ export function readActionPresetDrag(data: DataTransfer): ActionPresetId | undef
 
 export interface ActionWorkbench {
   openLibrary(): void;
+  openTool?(tool: CreativeToolId, layerId?: string): boolean;
   openPreset(presetId: ActionPresetId, layerId?: string, startMs?: number): boolean;
   previewPreset(presetId: ActionPresetId): string | undefined;
   quickApply(presetId: ActionPresetId): string | undefined;

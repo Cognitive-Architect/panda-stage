@@ -1,3 +1,4 @@
+import { CREATIVE_TOOL_GROUPS, type CreativeToolId } from '../features/tools/creativeToolCatalog';
 import { useEffect, type ReactNode, type Ref } from 'react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { Download, LoaderCircle, Pause, Play, Redo2, Save, Undo2, X } from 'lucide-react';
@@ -41,6 +42,7 @@ interface WorkbenchCommandBarProps {
   onExport(): void;
   onExportSettings(): void;
   onCanvasView(mode: 'fit' | 'actual'): void;
+  onOpenTool?(tool: CreativeToolId): void;
 }
 
 const QUIET_STATUS_MESSAGES = new Set([
@@ -70,7 +72,7 @@ export function WorkbenchCommandBar({
   windowMenu, fileMenuTrigger, snapshot, shotId, busy, navigationBlocked, modalOpen, previewOpen,
   exportBusy, exportOpen, saveState, saveFailureFeedbackDismissed = false, status, onDismissStatus, onShotChange, onNew, onOpen,
   onSave, onClose, onProjectCenter, onFolder, onImport, onPreview, onExport,
-  onExportSettings, onCanvasView, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
+  onExportSettings, onCanvasView, onOpenTool, playbackStatus = 'idle', playbackAvailable = true, onPlaybackToggle, onPlaybackStep,
 }: WorkbenchCommandBarProps) {
   const blocked = busy || modalOpen || previewOpen;
   const navigationDisabled = blocked || navigationBlocked;
@@ -154,6 +156,13 @@ export function WorkbenchCommandBar({
         <Menu.Item disabled={blocked} onSelect={() => onCanvasView('actual')}>画布实际大小</Menu.Item>
         <Menu.Item disabled={previewDisabled} onSelect={onPreview} data-testid="quick-action-preview">成片预览…</Menu.Item>
       </CommandMenu>
+      {onOpenTool && <CommandMenu label="工具" testId="workbench-tool-menu">
+        {CREATIVE_TOOL_GROUPS.map(({ label, tools }) => <Menu.Group key={label}>
+          <Menu.Label className="workbench-tool-menu-label">{label}</Menu.Label>
+          {tools.map(({ id, label: toolLabel }) => <Menu.Item key={id} disabled={blocked || playbackStatus !== 'idle'}
+            onSelect={() => onOpenTool(id)}>{toolLabel}…</Menu.Item>)}
+        </Menu.Group>)}
+      </CommandMenu>}
       {windowMenu}
       <span className="workbench-project-name" title={snapshot.project.name}>{snapshot.project.name}</span>
     </div>

@@ -1,10 +1,15 @@
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../constants';
-import { lastValidFrameTime, TIMELINE_FPS } from '../timeline/frame-grid';
+import { frameIndexForTimeMs, isValidFrameTime, lastValidFrameTime } from '../timeline/frame-grid';
 
 export type BackgroundScrollDirection = 'left' | 'right' | 'up' | 'down';
-export type BackgroundTileInput =
+export type BackgroundTileInput = {
+  readonly startTimeMs?: number;
+  /** Explicit opt-in: hide the source from the first generated frame without deleting it. */
+  readonly hideTemplate?: boolean;
+} & (
   | { readonly mode: 'static' }
-  | { readonly mode: 'loop'; readonly direction: BackgroundScrollDirection; readonly periodFrames: number };
+  | { readonly mode: 'loop'; readonly direction: BackgroundScrollDirection; readonly periodFrames: number }
+);
 
 export function planBackgroundTiles(width: number, height: number, durationMs: number, input: BackgroundTileInput) {
   if (input.mode !== 'static' && input.mode !== 'loop') throw new Error('请选择铺排模式。');
@@ -14,20 +19,26 @@ export function planBackgroundTiles(width: number, height: number, durationMs: n
   const loop = input.mode === 'loop' ? input : null;
   const horizontal = loop?.direction === 'left' || loop?.direction === 'right';
   const vertical = loop?.direction === 'up' || loop?.direction === 'down';
-  const lastFrame = Math.round(lastValidFrameTime(durationMs) * TIMELINE_FPS / 1000);
+  const startTimeMs = input.startTimeMs ?? 0;
+  const lastTimeMs = lastValidFrameTime(durationMs);
+  if (!isValidFrameTime(startTimeMs) || startTimeMs > lastTimeMs) {
+    throw new Error('起点必须在当前镜头的合法帧范围内。');
+  }
+  const startFrame = frameIndexForTimeMs(startTimeMs);
+  const lastFrame = frameIndexForTimeMs(lastTimeMs) - startFrame;
   if (loop && (!horizontal && !vertical)) throw new Error('请选择循环方向。');
   if (loop && (!Number.isSafeInteger(loop.periodFrames) || loop.periodFrames < 1 || loop.periodFrames > lastFrame)) {
-    throw new Error(`循环周期必须是 1–${lastFrame} 帧之间的整数。`);
+    throw new Error(lastFrame < 1 ? '起点之后没有足够帧，请提前起点或切换静态铺排。' : `循环周期必须是 1–${lastFrame} 帧之间的整数。`);
   }
 
   const columns = Math.ceil(PROJECT_WIDTH / width) + (horizontal ? 2 : 0);
   const rows = Math.ceil(PROJECT_HEIGHT / height) + (vertical ? 2 : 0);
   const count = rows * columns;
   if (count > 100) throw new Error('铺排最多生成 100 个副本，请放大源图层。');
-  if (loop && count * (lastFrame + 1) > 50_000) {
+  if (loop && count * (lastFrame + 1 + Number(startFrame > 0)) > 50_000) {
     throw new Error('循环关键帧过多，请放大源图层或缩短镜头。');
   }
-  return { width, height, columns, rows, count, lastFrame, horizontal, vertical };
+  return { width, height, columns, rows, count, startFrame, lastFrame, horizontal, vertical };
 }
 
 export function sampleScrollingTile(

@@ -7,6 +7,7 @@ import {
 import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../../ui/keyboard';
 import { LayerEffectPreviewContext } from '../../stage/LayerEffectPreview';
 import { CurveMotionStageOverlay, type CurveMotionStageDraft } from './CurveMotionStageOverlay';
+import { StaticArrayStageOverlay, type StaticArrayStageDraft } from './StaticArrayStageOverlay';
 import { hasVisibleModal } from '../../ui/hasVisibleModal';
 import {
   createRef,
@@ -387,6 +388,7 @@ export interface CanvasStageProps {
   autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
+  staticArrayDraft?: StaticArrayStageDraft | null;
   dialogueSilence?: DialogueSilence;
   showHeading?: boolean;
   showToolbar?: boolean;
@@ -432,6 +434,7 @@ export function CanvasStage({
   autoCameraEnabled = false,
   curveDraft,
   curveMotionDraft,
+  staticArrayDraft,
   dialogueSilence,
   showHeading = true,
   showToolbar = true,
@@ -560,7 +563,7 @@ export function CanvasStage({
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
   const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
     curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
-    curveMotionDraft?.layerId === selectedLayerId ? curveMotionDraft : null;
+    shot?.layers.some(({ id }) => id === curveMotionDraft?.layerId) ? curveMotionDraft : null;
   const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const [motionError, setMotionError] = useState('');
@@ -2208,6 +2211,19 @@ export function CanvasStage({
   const scopedArmTool = useCharacterArmTool({
     projectInstanceId, shotId: currentShotId ?? '', layerId: selectedLayerId ?? '', chainId: scopedArmChain?.id,
   });
+  const activeStaticArray = !playbackActive && !armAssembly &&
+    staticArrayDraft?.projectInstanceId === projectInstanceId && staticArrayDraft?.revision === snapshot?.revision &&
+    staticArrayDraft?.shotId === currentShotId && shot?.layers.some(({ id }) => id === staticArrayDraft?.layerId)
+    ? staticArrayDraft : null;
+  const arrayStageLayer = activeStaticArray
+    ? stageModel?.layers.find(({ layer }) => layer.id === activeStaticArray.layerId) : undefined;
+  const arrayProjection = arrayStageLayer
+    ? resolveLayerCameraTransform(arrayStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
+    : null;
+  const curveStageLayer = activeCurveMotion
+    ? stageModel?.layers.find(({ layer }) => layer.id === activeCurveMotion.layerId) : undefined;
+  const curveMotionProjection = curveStageLayer
+    ? resolveLayerCameraTransform(curveStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT) : null;
   const selectedLayerProjection = selectedStageLayer
     ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
     : null;
@@ -2490,10 +2506,10 @@ export function CanvasStage({
     !activeCurveMotion && !activeEffects && !activeDepthPreview && !activeCameraCurveDraft && !activeCurveDraft &&
     !positionAuthoringSession && !flaGraphicEditActive &&
     !activeScenePreview && !activeLayoutPreview);
-  const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
+  const transformerVisible = !pinWarpToolActive && !playbackActive && !armAssembly && !activeCurveMotion && !activeStaticArray && !selectedBoneId && (structuredTransformerVisible || layerTransformerVisible);
   const selectionGeometryTarget = !activeCharacterInstanceScope && !pinWarpToolActive && !armAssembly && !cameraTool && !pickingParent && !flaGraphicEditActive &&
     !playbackActive && !selectedBoneId && !activeScenePreview && !activeLayoutPreview &&
-    !characterNodeSelected && !activeCurveMotion && selectedStageLayer?.render.visible &&
+    !characterNodeSelected && !activeCurveMotion && !activeStaticArray && selectedStageLayer?.render.visible &&
     !selectedStageLayer.render.isBackground && isStageLayerVisualReady(selectedStageLayer)
     ? selectedStageLayer.layer.id : null;
   const gestureContext = JSON.stringify([projectInstanceId, currentShotId, selectedLayerId, selectedCharacterNodeId, selectedBoneId, pinWarpToolActive, snapshot?.revision, timelineUi.currentTimeMs, playbackActive, cameraTool, cameraViewActive, pickingParent, armAssembly !== null, Boolean(activeScenePreview), Boolean(activeLayoutPreview)]);
@@ -3468,10 +3484,16 @@ export function CanvasStage({
                   name="transformer-overlay-layer"
                   ref={configureEditorLayer}
                 >
-                  {activeCurveMotion && !cameraTool && (!displayCamera || selectedLayerProjection) ? (
-                    <StageLayerSpace projection={displayCamera ? selectedLayerProjection ?? undefined : undefined}>
+                  {activeStaticArray && !cameraTool && (!displayCamera || arrayProjection) && (
+                    <StageLayerSpace projection={displayCamera ? arrayProjection ?? undefined : undefined}>
+                      <StaticArrayStageOverlay draft={activeStaticArray} scale={transform.scale *
+                        (displayCamera && arrayProjection ? Math.abs(arrayProjection.scaleX) : 1)} />
+                    </StageLayerSpace>
+                  )}
+                  {activeCurveMotion && !cameraTool && (!displayCamera || curveMotionProjection) ? (
+                    <StageLayerSpace projection={displayCamera ? curveMotionProjection ?? undefined : undefined}>
                       <CurveMotionStageOverlay draft={activeCurveMotion} scale={transform.scale *
-                        (displayCamera && selectedLayerProjection ? Math.abs(selectedLayerProjection.scaleX) : 1)} />
+                        (displayCamera && curveMotionProjection ? Math.abs(curveMotionProjection.scaleX) : 1)} />
                     </StageLayerSpace>
                   ) : null}
                   {!activeScenePreview && !cameraTool && !pickingParent && transformerVisible && selectedStageLayer && selectedLayerProjection ? (

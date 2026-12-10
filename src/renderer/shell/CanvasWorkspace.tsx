@@ -1,3 +1,4 @@
+import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageOverlay';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
 import { CanvasStage } from '../features/canvas/CanvasStage';
@@ -10,6 +11,7 @@ export interface CanvasWorkspaceProps {
   autoCameraEnabled?: boolean;
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
+  staticArrayDraft?: StaticArrayStageDraft | null;
   dialogueSilence?: DialogueSilence;
   showHeading?: boolean;
   showToolbar?: boolean;
@@ -26,6 +28,7 @@ export interface CanvasWorkspaceProps {
 export function CanvasWorkspace({
   curveDraft,
   curveMotionDraft,
+  staticArrayDraft,
   dialogueSilence,
   showHeading = true,
   objectToolbarSuspended,
@@ -44,6 +47,7 @@ export function CanvasWorkspace({
       <CanvasStage
         curveDraft={curveDraft}
         curveMotionDraft={curveMotionDraft}
+        staticArrayDraft={staticArrayDraft}
         dialogueSilence={dialogueSilence}
         showHeading={showHeading}
         objectToolbarSuspended={objectToolbarSuspended}

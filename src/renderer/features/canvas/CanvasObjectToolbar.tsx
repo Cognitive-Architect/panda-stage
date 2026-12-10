@@ -12,6 +12,7 @@ import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon, IconButton } from '../../ui';
 import { useActionWorkbench } from '../actions/actionWorkbench';
+import { CREATIVE_TOOL_GROUPS } from '../tools/creativeToolCatalog';
 import { actionPresetStore } from '../actions/actionPresetStore';
 import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
@@ -123,6 +124,15 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
           {!controls && <Menu.Item onSelect={hide}>隐藏图层</Menu.Item>}
         </>}
         <Menu.Item onSelect={lock}>{lockLabel}</Menu.Item>
+        {actionWorkbench?.openTool && !layer.locked && !controls &&
+          <Menu.Sub>
+            <Menu.SubTrigger>创作工具</Menu.SubTrigger>
+            <Menu.Portal><Menu.SubContent className="workbench-menu">
+              {CREATIVE_TOOL_GROUPS.flatMap(({ tools }) => tools.map(({ id, label }) =>
+                <Menu.Item key={id} onSelect={() => actionWorkbench.openTool?.(id, layer.id)}>{label}…</Menu.Item>
+              ))}
+            </Menu.SubContent></Menu.Portal>
+          </Menu.Sub>}
       </Menu.Content></Menu.Portal>
     </Menu.Root> : <>
       {canKey && button('添加关键帧', DiamondPlus, addKey, hasKey)}

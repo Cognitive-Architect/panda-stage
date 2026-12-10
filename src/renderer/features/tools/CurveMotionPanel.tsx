@@ -9,7 +9,9 @@ import {
   evaluatedLayerWorldMatrix,
   frameTimeMs,
   getLayerCurveMotionConflict,
-  isFlaGraphicDefinition,
+  canAuthorLayerRootMotion,
+  findLayerMotionGraphic,
+  LayerMotionService,
   lastValidFrameTime,
   projectShotDialogueVisual,
   layerCurveMotionPositionTracks,
@@ -33,6 +35,11 @@ import { Button, SegmentedTabs } from '../../ui';
 export interface CurveMotionPanelProps {
   onCancel(): void;
   onStageDraft?(draft: CurveMotionStageDraft | null): void;
+  targetLayerId?: string;
+  initialTimeMs?: number;
+  suspended?: boolean;
+  onPreview?(project: Project, timeMs: number): void;
+  onApplied?(layers: readonly Layer[]): void;
 }
 
 interface CurveMotionTarget {
@@ -74,6 +81,7 @@ type ParsedCurveMotionDraft =
     }
   | { readonly ok: false; readonly p0: Point | null; readonly message: string };
 
+const motionService = new LayerMotionService();
 const NON_NEGATIVE_INT_PATTERN = /^\d+$/u;
 
 function frameIndexFromMs(timeMs: number): number {
@@ -94,24 +102,18 @@ function resolveCurveMotionTarget(
   }
   const shot = snapshot.project.shots.find((candidate) => candidate.id === shotId);
   if (!shot || !selectedLayerId) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请选择一个可编辑的图片或动画图层。' };
   }
   const layer = shot.layers.find((candidate) => candidate.id === selectedLayerId);
   if (!layer) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请选择一个可编辑的图片或动画图层。' };
   }
   if (shot.backgroundLayerId === layer.id) {
     return { ok: false, message: '背景图层不能生成曲线运动。' };
   }
-  if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-    return { ok: false, message: '曲线运动仅支持 FLA 图形动画图层。' };
-  }
-  const animationId = layer.source.animationId;
-  const definition = snapshot.project.animations.find(
-    (candidate) => candidate.id === animationId,
-  );
-  if (!definition || !isFlaGraphicDefinition(definition)) {
-    return { ok: false, message: '曲线运动仅支持 FLA 图形动画图层。' };
+  if (layer.source.kind !== 'asset' && layer.source.kind !== 'animation' &&
+      !findLayerMotionGraphic(snapshot.project, layer) && !canAuthorLayerRootMotion(layer)) {
+    return { ok: false, message: '该图层不支持曲线运动。' };
   }
   if (layer.locked) {
     return { ok: false, message: `图层“${layer.name}”已锁定，请先解锁。` };
@@ -340,7 +342,7 @@ function formatPoint(point: Point | null): string {
 
 export function CurveMotionPanel({
   onCancel,
-  onStageDraft,
+  onStageDraft, targetLayerId, initialTimeMs, suspended = false, onPreview, onApplied,
 }: CurveMotionPanelProps): React.JSX.Element {
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -353,31 +355,37 @@ export function CurveMotionPanel({
   );
   const { currentTimeMs } = useTimelineUi();
 
-  const targetState = useMemo(() => resolveCurveMotionTarget(snapshot, shotId, layerId),
-    [snapshot, shotId, layerId]);
-  const activeTarget = targetState.ok ? targetState.target : null;
+  const effectiveLayerId = targetLayerId ?? layerId;
+  const targetState = useMemo(() => resolveCurveMotionTarget(snapshot, shotId, effectiveLayerId),
+    [snapshot, shotId, effectiveLayerId]);
+  const [replacePosition, setReplacePosition] = useState(targetLayerId === undefined);
+  const hasExistingMotion = targetState.ok && targetState.target.replacing;
+  const activeTarget = useMemo(() => targetState.ok
+    ? { ...targetState.target, replacing: targetState.target.replacing && replacePosition } : null,
+    [targetState, replacePosition]);
 
   const [draft, setDraft] = useState<CurveMotionDraft>(() =>
-    buildInitialDraft(activeTarget, currentTimeMs),
+    buildInitialDraft(activeTarget, initialTimeMs ?? currentTimeMs),
   );
   const [status, setStatus] = useState('');
 
   const effectiveDraft = useMemo(() =>
-    activeTarget && !draft.targetKey ? buildInitialDraft(activeTarget, currentTimeMs) : draft,
-  [activeTarget, currentTimeMs, draft]);
+    activeTarget && !draft.targetKey ? buildInitialDraft(activeTarget, initialTimeMs ?? currentTimeMs) : draft,
+  [activeTarget, currentTimeMs, draft, initialTimeMs]);
   const stale = Boolean(activeTarget && effectiveDraft.targetKey &&
     (effectiveDraft.targetKey !== activeTarget.key || effectiveDraft.revision !== activeTarget.revision));
   const updateDraft = useCallback((patch: Partial<CurveMotionDraft>): void => {
-    const live = resolveCurveMotionTarget();
-    if (stale || !live.ok || live.target.key !== effectiveDraft.targetKey ||
+    const live = resolveCurveMotionTarget(undefined, undefined, targetLayerId ?? undefined);
+    if (suspended || stale || !live.ok || live.target.key !== effectiveDraft.targetKey ||
       live.target.revision !== effectiveDraft.revision) return;
     setDraft({ ...effectiveDraft, ...patch });
     setStatus('');
-  }, [effectiveDraft, stale]);
+  }, [effectiveDraft, stale, suspended, targetLayerId]);
 
   const parsed = useMemo(() => activeTarget && !stale ? parseCurveMotionDraft(effectiveDraft, activeTarget) : null,
     [activeTarget, effectiveDraft, stale]);
-  const canSubmit = Boolean(parsed?.ok);
+  const replacementRequired = hasExistingMotion && !replacePosition;
+  const canSubmit = Boolean(parsed?.ok && !replacementRequired && !suspended);
   const fitStart = parseNonNegativeInt(effectiveDraft.startFrame);
   const fitEnd = parseNonNegativeInt(effectiveDraft.endFrame);
   const canFit = activeTarget?.replacing && !stale && fitStart !== null && fitEnd !== null &&
@@ -386,7 +394,7 @@ export function CurveMotionPanel({
     ? targetState.message
     : stale
       ? '工程或选区已变更，请重新开始曲线编辑。'
-      : parsed && !parsed.ok ? parsed.message : status;
+      : replacementRequired ? '该图层有位移关键帧。请明确选择替换区段。' : parsed && !parsed.ok ? parsed.message : status;
   const replacedTimes = useMemo(() => {
     if (!activeTarget?.replacing || !parsed?.ok) return [];
     const start = frameTimeMs(parsed.input.startFrame);
@@ -396,7 +404,7 @@ export function CurveMotionPanel({
     return [...times].sort((a, b) => a - b);
   }, [activeTarget, parsed]);
   const stageDraft = useMemo<CurveMotionStageDraft | null>(() => {
-    if (!onStageDraft || !activeTarget || !parsed?.ok) return null;
+    if (!onStageDraft || !activeTarget || !parsed?.ok || suspended) return null;
     const { input, p0 } = parsed;
     const curve = { p0, p1: input.p1, p2: input.p2, p3: input.p3 };
     const points = sampleCubicBezierBySteps(curve, Math.min(16, input.endFrame - input.startFrame), input.speedMode).points;
@@ -417,13 +425,14 @@ export function CurveMotionPanel({
         });
       },
     };
-  }, [activeTarget, onStageDraft, parsed, replacedTimes, updateDraft]);
+  }, [activeTarget, onStageDraft, parsed, replacedTimes, updateDraft, suspended]);
   useEffect(() => { onStageDraft?.(stageDraft); }, [onStageDraft, stageDraft]);
   useEffect(() => () => { onStageDraft?.(null); }, [onStageDraft]);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    const live = resolveCurveMotionTarget();
+    if (!canSubmit) return;
+    const live = resolveCurveMotionTarget(undefined, undefined, targetLayerId ?? undefined);
     if (!live.ok) {
       setStatus(live.message);
       return;
@@ -432,14 +441,19 @@ export function CurveMotionPanel({
       setStatus('选区、镜头或工程会话已变化，请重新开始曲线编辑。');
       return;
     }
-    const validated = parseCurveMotionDraft(effectiveDraft, live.target);
+    const validated = parseCurveMotionDraft(effectiveDraft, { ...live.target, replacing: live.target.replacing && replacePosition });
     if (!validated.ok) {
       setStatus(validated.message);
       return;
     }
     try {
-      layerStore.applyCurveMotion(live.target.layer.id, validated.input);
+      const preview = (event.nativeEvent as SubmitEvent).submitter?.dataset.toolIntent === 'preview';
+      const next = preview ? motionService.applyCurveMotion(live.target.project, {
+        ...validated.input, layerId: live.target.layer.id, shotId: live.target.shot.id,
+      }) : layerStore.applyCurveMotion(live.target.layer.id, validated.input);
       setStatus('');
+      if (preview) onPreview?.(next, frameTimeMs(validated.input.startFrame));
+      else onApplied?.([live.target.layer]);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '曲线运动生成失败。');
     }
@@ -632,7 +646,12 @@ export function CurveMotionPanel({
       {activeTarget?.replacing && parsed?.ok ? (
         <p>拟合以区段内的位置估算控制点。端点沿用原动画。橙色标记为区段内待替换位置（{replacedTimes.length} 帧）。</p>
       ) : null}
+      {targetLayerId && hasExistingMotion && <label>
+        <input type="checkbox" checked={replacePosition} onChange={(event) => setReplacePosition(event.currentTarget.checked)} />
+        替换所选区段内的 X/Y 位移
+      </label>}
       <div className="grid-array-actions">
+        {onPreview && <Button type="submit" data-tool-intent="preview" disabled={!canSubmit} variant="secondary">预览</Button>}
         {activeTarget?.replacing && !stale ? (
           <Button type="button" variant="secondary" disabled={!canFit} data-testid="curve-motion-fit" onClick={() => {
             if (!canFit) return;
@@ -641,7 +660,7 @@ export function CurveMotionPanel({
           }}>拟合当前区段</Button>
         ) : null}
         {stale && activeTarget ? <Button type="button" onClick={() => {
-          setDraft(buildInitialDraft(activeTarget, currentTimeMs));
+          setDraft(buildInitialDraft(activeTarget, initialTimeMs ?? currentTimeMs));
           setStatus('');
         }}>重新开始</Button> : null}
         <Button
