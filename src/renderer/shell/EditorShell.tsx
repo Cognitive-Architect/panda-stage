@@ -5,7 +5,7 @@ import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageO
 import { ActionWorkbenchContext, currentActionScope, type ActionWorkbench, type RequestStagePick } from '../features/actions/actionWorkbench';
 import { BuiltinActionWorkspace, actionExpressions, type BuiltinActionDraft } from '../features/actions/BuiltinActionWorkspace';
 import { actionPresetStore } from '../features/actions/actionPresetStore';
-import { getActionPreset, type ActionPresetId } from '../../domain';
+import { getActionPreset, type ActionPresetId, type Shot } from '../../domain';
 import { CanvasPropertyPreviewProvider } from '../features/properties/CanvasPropertyPreview';
 import { LayerEffectPreviewContext, LayerEffectPreviewDispatch, type LayerEffectPreview } from '../stage/LayerEffectPreview';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
@@ -816,6 +816,12 @@ export interface EditorShellProps {
 interface ProductPreviewProjectIdentity {
   projectId: string;
   projectRoot: string;
+}
+
+function hasEditableCreativeTarget(shot: Shot | undefined, layerIds: readonly string[]): boolean {
+  return shot?.layers.some((layer) =>
+    layerIds.includes(layer.id) && layer.id !== shot.backgroundLayerId &&
+    !layer.locked && layer.source.kind !== 'control') ?? false;
 }
 
 function committedSettlementMessage(
@@ -2446,11 +2452,17 @@ export function EditorShell({
   const requestStagePick: RequestStagePick = (kind, apply) => {
     const scope = currentActionScope();
     if (!scope) return;
+    const targets = creativeTool ? [creativeTool.layerId] : builtinActionDraft?.layerIds ?? [];
+    const hasLiveTarget = () => hasEditableCreativeTarget(
+      editorProjectStore.getSnapshot()?.project.shots.find(({ id }) => id === scope.shotId), targets,
+    );
+    if (!hasLiveTarget()) return;
     const token = ++pickSerial.current;
     workbench.current?.show('stage');
     setCreativeStagePick({ kind, accept: (hit) => {
       const now = currentActionScope();
-      if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId) return;
+      if (pickSerial.current !== token || now?.shotId !== scope.shotId || now.instanceId !== scope.instanceId ||
+        !hasLiveTarget()) return;
       if (kind === 'layer' && !hit.layerId) return;
       pickSerial.current++;
       setCreativeStagePick(null);
@@ -2469,9 +2481,7 @@ export function EditorShell({
   };
   const openBuiltinAction = (presetId: ActionPresetId, layerId?: string, startMs?: number) => {
     const environment = actionEnvironment(layerId, startMs);
-    if (!environment?.layerIds.length || !environment.shot.layers.some((layer) =>
-      environment.layerIds.includes(layer.id) && layer.id !== environment.shot.backgroundLayerId &&
-      !layer.locked && layer.source.kind !== 'control')) return false;
+    if (!environment || !hasEditableCreativeTarget(environment.shot, environment.layerIds)) return false;
     closeCreativeDraft();
     setBuiltinActionDraft({ ...environment.scope, token: ++actionDraftSerial.current, presetId,
       layerIds: [...environment.layerIds], startMs: environment.timeMs });
@@ -2557,6 +2567,14 @@ export function EditorShell({
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
   }, [builtinActionDraft, creativeStagePick, creativeTool]);
+  const canUseCreativeStagePick = !creativeToolSuspended &&
+    (creativeTool ? hasEditableCreativeTarget(creativeToolShot, [creativeTool.layerId])
+      : hasEditableCreativeTarget(builtinDraftShot, builtinActionDraft?.layerIds ?? []));
+  useEffect(() => {
+    if (!creativeStagePick || canUseCreativeStagePick) return;
+    pickSerial.current++;
+    setCreativeStagePick(null);
+  }, [canUseCreativeStagePick, creativeStagePick]);
   const actionWorkbench: ActionWorkbench = {
     openLibrary: () => {
       workbench.current?.show('assets');
@@ -2566,7 +2584,7 @@ export function EditorShell({
     openTool: openCreativeTool,
     previewPreset: (presetId) => runBuiltinFromLibrary(presetId, true),
     quickApply: (presetId) => runBuiltinFromLibrary(presetId, false),
-    stagePick: editorPlaybackActive || productPreviewOpen || panelVisibility.props === false ? null : creativeStagePick,
+    stagePick: canUseCreativeStagePick ? creativeStagePick : null,
   };
 
   const startCandidateExport = async (candidate: {

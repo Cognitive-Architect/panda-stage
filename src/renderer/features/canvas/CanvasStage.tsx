@@ -1,3 +1,4 @@
+import './creativeStagePick.css';
 import { DynamicToolStageGuide, type DynamicToolGuide } from './DynamicToolStageGuide';
 import { useActionWorkbench } from '../actions/actionWorkbench';
 import {
@@ -2732,7 +2733,6 @@ export function CanvasStage({
       {armAssembly && !armVisualUnavailable ? <div className="character-arm-assembly-prompt" role="status" data-testid="character-arm-assembly-prompt">
         {waitingForArmVisual ? '等待角色画面更新…' : characterArmAssemblyPrompt(armAssembly)}
       </div> : null}
-      {creativePick && <div role="status">{creativePick.kind === 'point' ? '点选舞台位置，Esc 取消。' : '点选舞台上的参考图层，Esc 取消。'}</div>}
       <CanvasViewport
         onActionDrop={creativeWorkbench && !objectToolbarSuspended && !displayCamera ? (presetId, point) => {
           const layerId = stageHitLayerId(point);
@@ -2812,6 +2812,9 @@ export function CanvasStage({
         ) : null}
         viewportChrome={(
           <>
+            {creativePick && <div className="canvas-stage-pick-hint" role="status">
+              {creativePick.kind === 'point' ? '点选舞台位置，Esc 取消。' : '点选舞台上的参考图层，Esc 取消。'}
+            </div>}
             {activeScenePreview ? (
               <div
                 className="canvas-scene-preview-badge"
