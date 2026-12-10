@@ -5,11 +5,11 @@ import type {
   EvaluatedLayer,
   EvaluatedShot,
 } from '../evaluate-shot-at-time';
-import { audioClipSourceTimeMs, isAudioClipActiveAtTime } from '../audio-contract';
+import { audioClipSourceTimeMs } from '../audio-contract';
 import { resolveMouthPoseEvent } from '../services/mouthPoses';
 import { isCharacterTalkingSourceAvailable, listCharacterTalkingSources, resolveCharacterFaceSourceOrNull, resolveCharacterTalkingFace } from './characterFaceSource';
 import type { AudioClip, CharacterPartVisualSource, FlaGraphicDefinition, ImageAsset, Layer, Project, Shot } from '../models';
-import { resolveDialogueSpeakerLayer, selectDialogueBySpeakerLayer } from './dialogue-speaker';
+import { selectDialoguePerformanceBySpeakerLayer } from './dialogue-speaker';
 import { isFlaGraphicDefinition } from '../models/animation';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
@@ -379,6 +379,18 @@ function uniqueVisibleCharacterLayerIds(
   return layerIdsByCharacter;
 }
 
+type FrameDialoguePerformance = ReturnType<typeof selectDialoguePerformanceBySpeakerLayer>;
+
+function resolveFrameDialoguePerformance(
+  project: Project,
+  shot: Shot,
+  evaluatedShot: EvaluatedShot,
+  activeDialogueId?: string | null,
+): FrameDialoguePerformance {
+  const visibleIds = new Set(evaluatedShot.layers.filter(({ visible }) => visible).map(({ id }) => id));
+  return selectDialoguePerformanceBySpeakerLayer(project, shot, evaluatedShot.timeMs, (id) => visibleIds.has(id), activeDialogueId);
+}
+
 /**
  * Applies the transient Mouth projection used by Editor Live Scrub and Product
  * Preview. The bound AudioClip starts an open-first 320ms cycle: 160ms Mouth,
@@ -392,54 +404,48 @@ export function projectShotMouth(
   activeDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
 ): EvaluatedShot {
+  const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, activeDialogueId);
+  return projectResolvedMouth(project, shot, evaluatedShot, active, activeDialogueId, dialogueSilence);
+}
+
+function projectResolvedMouth(
+  project: Project,
+  shot: Shot,
+  evaluatedShot: EvaluatedShot,
+  activeByLayer: FrameDialoguePerformance,
+  activeDialogueId?: string | null,
+  dialogueSilence?: DialogueSilence,
+): EvaluatedShot {
   const timeMs = evaluatedShot.timeMs;
-  const visibleIds = new Set(evaluatedShot.layers.filter(({ visible }) => visible).map(({ id }) => id));
-  const isVisible = (id: string) => visibleIds.has(id);
-  const activeByLayer = selectDialogueBySpeakerLayer(shot, timeMs, isVisible, activeDialogueId);
   const hasAnyMouthCue = shot.timelineEvents.some(
     (event) => event.type === 'mouth-cue' || event.type === 'mouth-pose',
   );
   const fallbackOpenLayers = new Set<string>();
-  for (const [layerId, line] of activeByLayer) {
-    if (line.autoSpeechDisabled) continue;
-    const clip = line.audioClipId && shot.audioClips.find(({ id }) => id === line.audioClipId);
-    const asset = clip ? project.assets.find(({ id }) => id === clip.assetId) : undefined;
+  for (const [layerId, { line, voice }] of activeByLayer) {
+    if (line.autoSpeechDisabled || !voice) continue;
+    const { clip } = voice;
     const character = project.characters.find(({ id }) => id === line.characterId);
-    if (!clip || asset?.kind !== 'audio' || !isAudioClipActiveAtTime(clip, timeMs) ||
-      (timeMs - clip.startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
+    if ((timeMs - clip.startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (!character.mouthOpenAssetId && !character.mouthOpenVisualSource)) continue;
-    if (line.speakerLayerId === undefined && character.mouthPoseSet?.driveMode === 'mouth-poses') {
-      const legacyTargets = shot.timelineEvents.filter((event) =>
-        event.type === 'mouth-pose' && event.dialogueId === line.id && event.startMs <= timeMs && timeMs < event.endMs);
-      if (legacyTargets.length && !legacyTargets.some((event) => event.layerId === layerId)) continue;
-    }
     fallbackOpenLayers.add(layerId);
   }
   const talkingCharacters = new Set(project.characters.filter((character) =>
     listCharacterTalkingSources(character).some(({ animationId, playback }) =>
       isCharacterTalkingSourceAvailable(project, animationId, playback))).map((character) => character.id));
   const talkingClips = new Map<string, { clip: AudioClip; silent: boolean }>();
-  for (const voice of shot.dialogues) {
-    if (voice.autoSpeechDisabled || !voice.characterId || !voice.audioClipId ||
-      !talkingCharacters.has(voice.characterId)) continue;
-    const clip = shot.audioClips.find((candidate) => candidate.id === voice.audioClipId);
-    if (clip?.role !== 'dialogue' || !isAudioClipActiveAtTime(clip, evaluatedShot.timeMs)) continue;
-    const asset = project.assets.find((candidate) => candidate.id === clip.assetId);
-    if (asset?.kind !== 'audio' ||
-      (asset.durationMs !== undefined && audioClipSourceTimeMs(clip, evaluatedShot.timeMs) >= asset.durationMs)) continue;
-    const target = resolveDialogueSpeakerLayer(shot, voice, isVisible);
-    if (!target) continue;
-    const owner = activeByLayer.get(target.id);
-    if (activeDialogueId === undefined && owner && owner.id !== voice.id) continue;
-    const previous = talkingClips.get(target.id);
-    if (!previous || clip.startMs > previous.clip.startMs) {
-      const analysis = dialogueSilence?.[asset.id];
-      const sourceTime = audioClipSourceTimeMs(clip, evaluatedShot.timeMs);
-      const silent = Boolean(analysis && analysis.sha256 === asset.sha256 &&
-        analysis.intervals.some(([start, end]) => sourceTime >= start && sourceTime < end));
-      talkingClips.set(target.id, { clip, silent });
-    }
+  // A targeted mouth preview can isolate a fallback/cue without stopping
+  // independent dedicated talking tracks elsewhere in the shot.
+  const dedicatedByLayer = activeDialogueId === undefined ? activeByLayer
+    : resolveFrameDialoguePerformance(project, shot, evaluatedShot);
+  for (const [layerId, { line, voice }] of dedicatedByLayer) {
+    if (line.autoSpeechDisabled || !line.characterId || !talkingCharacters.has(line.characterId) || !voice) continue;
+    const { clip, asset } = voice;
+    const analysis = dialogueSilence?.[asset.id];
+    const sourceTime = audioClipSourceTimeMs(clip, timeMs);
+    const silent = Boolean(analysis && analysis.sha256 === asset.sha256 &&
+      analysis.intervals.some(([start, end]) => sourceTime >= start && sourceTime < end));
+    talkingClips.set(layerId, { clip, silent });
   }
   const hasRestFrames = project.characters.some(character =>
     listCharacterTalkingSources(character).some(({ playback }) => playback?.restFrame !== undefined));
@@ -460,9 +466,10 @@ export function projectShotMouth(
       (candidate) => candidate.id === layerCharacterId,
     );
     const poseSet = layerCharacter?.mouthPoseSet;
-    const voiceForLayer = activeByLayer.get(layer.id);
+    const performance = activeByLayer.get(layer.id);
+    const voiceForLayer = performance?.line;
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
-      return Boolean(voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled);
+      return Boolean(performance?.voice && voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled);
     }) : undefined;
     const pose = poseEvent && (poseEvent.origin === 'manual' ||
       (poseSet?.driveMode === 'mouth-poses' && cue === 'none'))
@@ -600,7 +607,7 @@ function clearHeadGroupMotion(evaluatedShot: EvaluatedShot): EvaluatedShot {
 }
 
 /**
- * Applies one deterministic motion to the unique visible occurrence owned by
+ * Applies one deterministic motion to the resolved visible occurrence owned by
  * the active Dialogue. Ambiguous duplicate Character occurrences stay neutral.
  */
 export function projectShotHeadMotion(
@@ -609,21 +616,29 @@ export function projectShotHeadMotion(
   evaluatedShot: EvaluatedShot,
   activeDialogueId?: string | null,
 ): EvaluatedShot {
+  const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, activeDialogueId);
+  return projectResolvedHeadMotion(project, evaluatedShot, active);
+}
+
+function projectResolvedHeadMotion(
+  project: Project,
+  evaluatedShot: EvaluatedShot,
+  activeByLayer: FrameDialoguePerformance,
+): EvaluatedShot {
   const neutralShot = clearHeadGroupMotion(evaluatedShot);
-  const visible = new Set(neutralShot.layers.filter(({ visible }) => visible).map(({ id }) => id));
-  const activeByLayer = selectDialogueBySpeakerLayer(shot, neutralShot.timeMs, (id) => visible.has(id), activeDialogueId);
   if (activeByLayer.size === 0) return neutralShot;
   let changed = false;
   const layers = neutralShot.layers.map((layer) => {
-    const line = activeByLayer.get(layer.id);
-    if (!line || line.autoSpeechDisabled) return layer;
+    const performance = activeByLayer.get(layer.id);
+    if (!performance || performance.line.autoSpeechDisabled) return layer;
+    const { line, startMs, endMs } = performance;
     const character = project.characters.find(({ id }) => id === line.characterId);
     const supportsHeadMotion =
       (character?.mode === 'composite' && Boolean(character.head)) ||
       (character?.mode === 'adaptive-parts' && Boolean(character.headMotionBinding?.partIds.length));
     if (!character || !supportsHeadMotion) return layer;
     const headGroupTransform = resolveTalkingHeadMotionTransform(
-      neutralShot.timeMs - line.startMs, line.endMs - line.startMs,
+      neutralShot.timeMs - startMs, endMs - startMs,
       character.talkingHeadMotionIntensityPercent ?? 100,
     );
     if (!headGroupTransform.translateX && !headGroupTransform.translateY && !headGroupTransform.rotationDeg) return layer;
@@ -644,14 +659,9 @@ export function projectShotDialogueVisual(
   explicitActiveDialogueId?: string | null,
   dialogueSilence?: DialogueSilence,
 ): EvaluatedShot {
-  const withMouth = projectShotMouth(
-    project,
-    shot,
-    evaluatedShot,
-    explicitActiveDialogueId,
-    dialogueSilence,
-  );
-  const withHead = projectShotHeadMotion(project, shot, withMouth, explicitActiveDialogueId);
+  const active = resolveFrameDialoguePerformance(project, shot, evaluatedShot, explicitActiveDialogueId);
+  const withMouth = projectResolvedMouth(project, shot, evaluatedShot, active, explicitActiveDialogueId, dialogueSilence);
+  const withHead = projectResolvedHeadMotion(project, withMouth, active);
   const hasActiveAttachment = shot.layers.some((layer) => {
     const binding = resolveLayerParentBindingAtTime(layer, withHead.timeMs);
     return Boolean(binding.parentLayerId && binding.parentAttachment);

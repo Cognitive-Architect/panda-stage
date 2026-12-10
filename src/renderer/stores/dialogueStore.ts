@@ -159,10 +159,11 @@ export class DialogueStore {
     voice?: PrepareDialogueAudioInput;
     clearVoice?: boolean;
     remove?: boolean;
-  }[]): readonly string[] {
+  }[]): { succeededIds: readonly string[]; failures: readonly { dialogueId: string; message: string }[] } {
     return this.editShotWithResult((project, shotId) => {
       let next = project;
-      const failures: string[] = [];
+      const succeededIds: string[] = [];
+      const failures: { dialogueId: string; message: string }[] = [];
       const used = new Set<string>();
       for (const row of rows) {
         if (used.has(row.dialogueId)) continue;
@@ -185,11 +186,12 @@ export class DialogueStore {
             }
           }
           next = candidate;
+          succeededIds.push(row.dialogueId);
         } catch (error) {
-          failures.push(error instanceof Error ? error.message : '无法应用这一行。');
+          failures.push({ dialogueId: row.dialogueId, message: error instanceof Error ? error.message : '无法应用这一行。' });
         }
       }
-      return { project: next, value: failures };
+      return { project: next, value: { succeededIds, failures } };
     }, '批量编辑已有对白').value;
   }
 

@@ -11,6 +11,7 @@ import { isValidFrameTime } from '../timeline/frame-grid';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
+import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { isNarratorDialogue } from '../models/dialogue';
 
 function addIssue(
@@ -1006,10 +1007,16 @@ export function validateProjectReferences(
         }
         if (event.dialogueId) {
           const dialogue = shot.dialogues.find((item) => item.id === event.dialogueId);
+          const voice = dialogue && event.origin === 'generated'
+            ? resolveDialogueVoice(shot, dialogue, (id) => assets.get(id)) : undefined;
+          const fits = (window: { startMs: number; endMs: number } | undefined) =>
+            window !== undefined && window.startMs <= event.startMs && event.endMs <= window.endMs;
+          // Older projects could persist generated rest segments anywhere in
+          // the Dialogue window. Keep that shape readable; the evaluator only
+          // uses generated poses in the effective voice window.
           if (!dialogue || !characterId || dialogue.characterId !== characterId ||
-              event.startMs < dialogue.startMs || event.endMs > dialogue.endMs ||
-              (event.origin === 'generated' && !dialogue.audioClipId)) {
-            addIssue(context, [...path, 'dialogueId'], 'Mouth pose must belong to the same character and fit its dialogue window.');
+              (event.origin === 'generated' ? !voice || !(fits(voice) || fits(dialogue)) : !fits(dialogue))) {
+            addIssue(context, [...path, 'dialogueId'], 'Mouth pose must belong to the same character and fit its voice or dialogue window.');
           }
         }
       }

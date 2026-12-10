@@ -1,5 +1,6 @@
 import { compareSubtitleCuePriority } from '../../shared/preview/subtitle-engine';
-import type { Dialogue, Shot } from '../models';
+import type { Dialogue, Project, Shot } from '../models';
+import { resolveDialogueVoice } from './dialogue-voice';
 
 /** Speech and speaker focus do not depend on the caption visibility. */
 export function selectActiveDialogue(dialogues: readonly Dialogue[], timeMs: number): Dialogue | undefined {
@@ -25,32 +26,44 @@ export function dialogueSpeakerCandidates(
 export function resolveDialogueSpeakerLayer(
   shot: Pick<Shot, 'layers' | 'backgroundLayerId'>,
   dialogue: Pick<Dialogue, 'characterId' | 'speakerLayerId'>,
-  isVisible: (layerId: string) => boolean,
+  isVisible?: (layerId: string) => boolean,
 ) {
   if (dialogue.speakerLayerId === null) return undefined;
-  const candidates = dialogueSpeakerCandidates(shot, dialogue.characterId)
-    .filter(({ id }) => isVisible(id));
-  return dialogue.speakerLayerId === undefined
+  const candidates = dialogueSpeakerCandidates(shot, dialogue.characterId);
+  const layer = dialogue.speakerLayerId === undefined
     ? candidates.length === 1 ? candidates[0] : undefined
     : candidates.find(({ id }) => id === dialogue.speakerLayerId);
+  return layer && (!isVisible || isVisible(layer.id)) ? layer : undefined;
 }
 
+type DialoguePerformance = {
+  line: Dialogue;
+  startMs: number;
+  endMs: number;
+  voice?: NonNullable<ReturnType<typeof resolveDialogueVoice>>;
+};
+
 /** One automatic performance per occurrence; independent occurrences can speak together. */
-export function selectDialogueBySpeakerLayer(
-  shot: Pick<Shot, 'layers' | 'backgroundLayerId' | 'dialogues'>,
+export function selectDialoguePerformanceBySpeakerLayer(
+  project: Pick<Project, 'assets'>,
+  shot: Pick<Shot, 'layers' | 'backgroundLayerId' | 'dialogues' | 'audioClips'>,
   timeMs: number,
   isVisible: (layerId: string) => boolean,
   explicitId?: string | null,
-): ReadonlyMap<string, Dialogue> {
-  const speakers = new Map<string, Dialogue>();
-  const candidates = explicitId === undefined ? shot.dialogues :
-    explicitId === null ? [] : shot.dialogues.filter(({ id }) => id === explicitId);
-  for (const line of candidates) {
-    if (timeMs < line.startMs || timeMs >= line.endMs) continue;
+): ReadonlyMap<string, DialoguePerformance> {
+  const speakers = new Map<string, DialoguePerformance>();
+  for (const line of shot.dialogues) {
+    if (explicitId !== undefined && line.id !== explicitId) continue;
+    const voice = resolveDialogueVoice(shot, line, (id) => project.assets.find((asset) => asset.id === id));
+    if (line.audioClipId && !voice) continue;
+    const { startMs, endMs } = voice ?? line;
+    if (timeMs < startMs || timeMs >= endMs) continue;
     const layer = resolveDialogueSpeakerLayer(shot, line, isVisible);
     if (!layer) continue;
     const previous = speakers.get(layer.id);
-    if (!previous || compareSubtitleCuePriority(line, previous) < 0) speakers.set(layer.id, line);
+    if (!previous || compareSubtitleCuePriority(line, previous.line) < 0) {
+      speakers.set(layer.id, { line, startMs, endMs, voice });
+    }
   }
   return speakers;
 }

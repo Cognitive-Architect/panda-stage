@@ -554,7 +554,9 @@ export function DialogueInspector({
   ) : null;
 
   const mouthPoseDraftControl = snapshot && shot && timed ? <MouthPoseDraftControl
-    key={`${shot.id}:${dialogue.id}:${dialogue.startMs}:${dialogue.endMs}`} snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
+    key={JSON.stringify([shot.id, dialogue.id, audioClip?.id, audioClip?.assetId,
+      audioClip?.startMs ?? dialogue.startMs, audioClip?.endMs ?? dialogue.endMs, audioClip?.offsetMs])}
+    snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
   const preparedVoiceControl = !timed && audioAssets.some(isAudioAssetReady) ? (
     <DialoguePreparedAudioPicker assets={audioAssets.filter(isAudioAssetReady)} assetId={dialogue.preparedAudio?.assetId}
       onSelect={(assetId) => report('audio', () => dialogueStore.prepareVoice(dialogue.id, assetId ? { assetId } : null),

@@ -1,9 +1,9 @@
 // @vitest-environment happy-dom
-import { act, createElement, useSyncExternalStore } from 'react';
+import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { DialogueService, ProjectSchema, setManualMouthPose } from '../../src/domain';
-import { MouthPoseDraftControl } from '../../src/renderer/features/dialogue/MouthPoseDraftControl';
+import { DialogueInspector } from '../../src/renderer/features/dialogue/DialogueInspector';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
 import type { MouthPoseAnalysisRequest, MouthPoseAnalysisResponse } from '../../src/shared/mouth-pose-analysis-api';
@@ -46,12 +46,6 @@ it('discards a late analysis after a same-file recrop and applies the new result
   const withManual = setManualMouthPose(original, IDS.shot, IDS.layerChar, MANUAL,
     { startMs: 250, endMs: 500, poseId: REST, dialogueId: line.id });
   const manualPose = withManual.shots[0]!.timelineEvents.find(({ id }) => id === MANUAL);
-  function Harness() {
-    const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
-    if (!snapshot) return null;
-    const shot = snapshot.project.shots[0]!;
-    return createElement(MouthPoseDraftControl, { snapshot, shot, dialogue: shot.dialogues[0]! });
-  }
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
@@ -60,7 +54,7 @@ it('discards a late analysis after a same-file recrop and applies the new result
   try {
     editorProjectStore.open('/tmp/p63-analysis-race.pandastage', ProjectSchema.parse(withManual));
     shotStore.select(IDS.shot);
-    await act(async () => root.render(createElement(Harness)));
+    await act(async () => root.render(createElement(DialogueInspector, { dialogueId: line.id, presentation: 'properties' })));
     await act(async () => button('分析配音')!.click());
     expect(analyze.mock.calls[0]?.[0]).toMatchObject({ assetId: AUDIO, sourceStartMs: 250, durationMs: 1000 });
     await act(async () => {
@@ -90,6 +84,30 @@ it('discards a late analysis after a same-file recrop and applies the new result
     await act(async () => { editorProjectStore.undo(); });
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.audioClips[0]?.offsetMs).toBe(500);
     expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(withManual.shots[0]!.timelineEvents);
+
+    await act(async () => {
+      const snapshot = editorProjectStore.getSnapshot()!;
+      const manualTiming = service.update(snapshot.project, { shotId: IDS.shot, dialogueId: line.id, audioDurationMode: 'manual' });
+      const moved = service.editBoundAudio(manualTiming, {
+        shotId: IDS.shot, dialogueId: line.id, startMs: 1100, sourceStartMs: 600, sourceEndMs: 1050,
+      });
+      editorProjectStore.updateProject(moved, '独立移动配音');
+    });
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="口型分析开始秒数"]')?.value).toBe('1.1');
+    expect(host.querySelector<HTMLInputElement>('input[aria-label="口型分析结束秒数"]')?.value).toBe('1.55');
+    await act(async () => button('分析配音')!.click());
+    expect(analyze.mock.calls[2]?.[0]).toMatchObject({ assetId: AUDIO, sourceStartMs: 600, durationMs: 450 });
+    await act(async () => replies[2]!([{ category: 'open', startMs: 0, endMs: 450 }]));
+    await act(async () => button('应用草稿')!.click());
+    const result = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(result.dialogues[0]).toMatchObject({ startMs: 0, endMs: 1000 });
+    expect(result.timelineEvents).toContainEqual(manualPose);
+    expect(result.timelineEvents.find((event) => event.type === 'mouth-pose' && event.origin === 'generated'))
+      .toMatchObject({ startMs: 1100, endMs: 1550 });
+    await act(async () => { editorProjectStore.undo(); });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual([manualPose]);
+    await act(async () => { editorProjectStore.redo(); });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.timelineEvents).toEqual(result.timelineEvents);
   } finally {
     await act(async () => root.unmount());
     host.remove();

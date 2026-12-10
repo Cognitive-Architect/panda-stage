@@ -13,6 +13,8 @@ import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
 import { evaluateShotAtTime } from './evaluate-shot-at-time';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
+import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
+import { resolveDialogueVoice } from './selectors/dialogue-voice';
 import { resolveLayerVisualParts } from './selectors/visualParts';
 import { resolveBackgroundVisualDimensions } from './selectors/canvasLayers';
 import { findTalkingAnimation, listCharacterTalkingSources, listTalkingAnimationImageIds, resolveCharacterFaceSource, resolveTalkingAnimationFace } from './selectors/characterFaceSource';
@@ -194,8 +196,8 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
 function characterVisibleDuringMouthOpen(
   project: Project,
   shot: Project['shots'][number],
-  audioClip: Project['shots'][number]['audioClips'][number],
-  characterLayerIds: ReadonlySet<string>,
+  audioClip: { startMs: number; endMs: number },
+  speakerLayerId: string,
 ): boolean {
   const activeEndMs = Math.min(audioClip.endMs, shot.durationMs);
   if (audioClip.startMs >= activeEndMs) return false;
@@ -218,7 +220,7 @@ function characterVisibleDuringMouthOpen(
     const segmentEndMs = stateChangeTimes[index + 1] ?? activeEndMs;
     if (segmentStartMs >= segmentEndMs) continue;
     const visible = evaluateShotAtTime(shot, segmentStartMs, project).layers.some(
-      (layer) => characterLayerIds.has(layer.id) && layer.visible,
+      (layer) => layer.id === speakerLayerId && layer.visible,
     );
     if (!visible) continue;
 
@@ -247,7 +249,17 @@ function addShotVisualAssets(
     const asset = project.assets.find((candidate) => candidate.id === assetId);
     if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage);
   }
-  for (const timeMs of shotVisualSampleTimes(shot)) {
+  const visualTimes = new Set(shotVisualSampleTimes(shot));
+  const voices = shot.dialogues.map((dialogue) => ({
+    dialogue, voice: resolveDialogueVoice(shot, dialogue, (id) => project.assets.find((asset) => asset.id === id)),
+  }));
+  // A voice ending can uncover another generated pose already in progress.
+  // Its own start/end markers alone do not sample that transition.
+  for (const { dialogue, voice } of voices) {
+    visualTimes.add((voice ?? dialogue).startMs);
+    visualTimes.add((voice ?? dialogue).endMs);
+  }
+  for (const timeMs of visualTimes) {
     const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
     const projected = projectShotMouth(project, shot, evaluatedShot);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
@@ -303,15 +315,10 @@ function addShotVisualAssets(
     }
   }
 
-  for (const dialogue of shot.dialogues) {
-    const audioClip = shot.audioClips.find(
-      (clip) => clip.id === dialogue.audioClipId,
-    );
-    if (!dialogue.audioClipId || !audioClip) continue;
-    const audioAsset = project.assets.find(
-      (asset) => asset.id === audioClip.assetId,
-    );
-    if (audioAsset?.kind !== 'audio') continue;
+  for (const { dialogue, voice } of voices) {
+    if (!voice || dialogue.autoSpeechDisabled) continue;
+    const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
+    if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
     const character = project.characters.find(
       (candidate) => candidate.id === dialogue.characterId,
     );
@@ -320,16 +327,6 @@ function addShotVisualAssets(
       (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (listCharacterTalkingSources(character).length === 0 && !character.mouthOpenAssetId && !character.mouthOpenVisualSource)
     ) continue;
-    const characterLayerIds = new Set(
-      outputLayers
-        .filter(
-          (layer) =>
-            layer.source.kind === 'character' &&
-            layer.source.characterId === dialogue.characterId,
-        )
-        .map((layer) => layer.id),
-    );
-    if (characterLayerIds.size === 0) continue;
     for (const { animationId } of listCharacterTalkingSources(character)) {
       const talking = findTalkingAnimation(project, animationId);
       if (!talking) continue;
@@ -341,8 +338,8 @@ function addShotVisualAssets(
     const visibleDuringMouthOpen = characterVisibleDuringMouthOpen(
       project,
       shot,
-      audioClip,
-      characterLayerIds,
+      voice,
+      speaker.id,
     );
     if (!visibleDuringMouthOpen) continue;
     if (character.mouthOpenVisualSource) {

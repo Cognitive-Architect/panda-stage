@@ -700,7 +700,7 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
     expect(dupEval.layers.every((l) => l.headGroupTransform === undefined)).toBe(true);
   });
 
-  it('isolates automatic talking animation to each unique visible character instance', () => {
+  it('isolates automatic talking animation to each resolved character instance regardless of visibility', () => {
     const setup = buildPhaseCProject();
     const service = new CharacterService();
     const configured = service.setTalkingAnimation(setup.project, setup.characterId, faceSource(0).animationId);
@@ -768,18 +768,23 @@ describe('Phase C: AdaptiveParts Talking Head Motion + Combined A/B/C Parity (#1
       }],
     };
     expect(frameAt(225, hidingShot).get(setup.layerId)?.talkingAnimationElapsedMs).toBeUndefined();
-    const advanced = frameAt(375, hidingShot);
-    expect(advanced.get(setup.layerId)?.talkingAnimationElapsedMs).toBe(275);
-    expect(advanced.get(setup.layerId)?.headGroupTransform).toBeDefined();
-    expect(advanced.get(duplicate.layer.id)?.visible).toBe(false);
-    expect(advanced.get(duplicate.layer.id)?.talkingAnimationElapsedMs).toBeUndefined();
-    expect(advanced.get(other.layer.id)?.talkingAnimationElapsedMs).toBe(175);
-    expect(resolveLayerVisualParts(project, hidingShot, advanced.get(setup.layerId)!, 375)
+    const stillAmbiguous = frameAt(375, hidingShot);
+    expect(stillAmbiguous.get(setup.layerId)?.talkingAnimationElapsedMs).toBeUndefined();
+    expect(stillAmbiguous.get(setup.layerId)?.headGroupTransform).toBeUndefined();
+    expect(stillAmbiguous.get(duplicate.layer.id)?.visible).toBe(false);
+    expect(stillAmbiguous.get(duplicate.layer.id)?.talkingAnimationElapsedMs).toBeUndefined();
+    expect(stillAmbiguous.get(other.layer.id)?.talkingAnimationElapsedMs).toBe(175);
+    const boundShot = { ...hidingShot, dialogues: hidingShot.dialogues.map(line => line.id === DIALOGUE_ID
+      ? { ...line, speakerLayerId: setup.layerId } : line) };
+    const bound = frameAt(375, boundShot);
+    expect(bound.get(setup.layerId)?.talkingAnimationElapsedMs).toBe(275);
+    expect(bound.get(setup.layerId)?.headGroupTransform).toBeDefined();
+    expect(resolveLayerVisualParts(project, boundShot, bound.get(setup.layerId)!, 375)
       .parts.find(part => part.flaGraphic)?.flaGraphic?.frameOrdinal).toBe(2);
-    expect(resolveLayerVisualParts(project, hidingShot, advanced.get(other.layer.id)!, 375)
+    expect(resolveLayerVisualParts(project, boundShot, bound.get(other.layer.id)!, 375)
       .parts.find(part => part.flaGraphic)?.flaGraphic?.frameOrdinal).toBe(0);
-    expect(frameAt(375, hidingShot)).toEqual(advanced);
-    expect(frameAt(1300, hidingShot).get(setup.layerId)?.talkingAnimationElapsedMs).toBeUndefined();
+    expect(frameAt(375, boundShot)).toEqual(bound);
+    expect(frameAt(1300, boundShot).get(setup.layerId)?.talkingAnimationElapsedMs).toBeUndefined();
   });
 
   it('supports UI head part binding (设为头部/移出头部 + 头 tag), intensity slider (0-200%), preview button without dirtying, and Undo/Redo', () => {

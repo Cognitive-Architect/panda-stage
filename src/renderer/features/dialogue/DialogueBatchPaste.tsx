@@ -18,11 +18,13 @@ import {
   DialogueAudioManifestError,
   type AudioAsset,
   type Character,
+  type Dialogue,
   type DialogueAudioManifestRow,
   type DialogueManifestPendingIdentity,
   type DialogueAudioMatchRequest,
   type DialogueAudioScheduleRowInput,
   type DialogueDraftRowSeed,
+  type Shot,
   type StableDialogueDraftRow,
 } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -70,6 +72,13 @@ interface ImportedAudioBinding {
   readonly sourceStartMs: number;
   readonly sourceEndMs: number;
   readonly textHash?: string;
+}
+
+function formalAudioBinding(shot: Shot, line: Dialogue): ImportedAudioBinding | undefined {
+  const clip = shot.audioClips.find(({ id }) => id === line.audioClipId);
+  return clip ? {
+    assetId: clip.assetId, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + clip.endMs - clip.startMs,
+  } : line.preparedAudio;
 }
 
 /**
@@ -238,8 +247,8 @@ function DialogueBatchTask({
     () => restored?.speakerLayers ?? {},
   );
   const currentShot = snapshot?.project.shots.find(({ id }) => id === currentShotId);
-  const chosenLayer = (rowId: string, characterId: string | undefined): string | undefined => {
-    const requested = speakerLayers[rowId];
+  const chosenLayer = (rowId: string, characterId: string | undefined, formalLayer?: string | null): string | undefined => {
+    const requested = speakerLayers[rowId] ?? formalLayer;
     return requested && currentShot && dialogueSpeakerCandidates(currentShot, characterId).some(({ id }) => id === requested)
       ? requested : undefined;
   };
@@ -767,12 +776,8 @@ function DialogueBatchTask({
       const speaker = dialogueSpeakerName(line, characters);
       if (line.characterId) assignments[index + 1] = line.characterId;
       pending.set(index + 1, { lineKey, dialogueId: line.id, speaker, text: line.text });
-      const clip = currentShot.audioClips.find(({ id }) => id === line.audioClipId);
-      if (clip || line.preparedAudio) {
-        imported.set(lineKey, clip ? {
-          assetId: clip.assetId, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + clip.endMs - clip.startMs,
-        } : line.preparedAudio!);
-      }
+      const binding = formalAudioBinding(currentShot, line);
+      if (binding) imported.set(lineKey, binding);
       return `${speaker}：${line.text.replaceAll(/\r\n?|\n/gu, marker)}`;
     });
     manifestRequestRef.current += 1;
@@ -817,50 +822,129 @@ function DialogueBatchTask({
     }
     return true;
   };
-  const executeFormalEdits = (rows: Parameters<typeof dialogueStore.editFormalRows>[0]): void => {
+  const executeFormalEdits = (rows: Parameters<typeof dialogueStore.editFormalRows>[0], preflightFailures: readonly string[] = []): void => {
     if (!scopeIsLive()) return;
     try {
-      const failures = dialogueStore.editFormalRows(rows);
-      formalBase.current = editorProjectStore.getSnapshot();
-      setCommitError(failures.length ? failures.join('；') : null);
+      if (!rows.length) {
+        setCommitError(preflightFailures.length ? preflightFailures.join('；') : null);
+        return;
+      }
+      const { succeededIds, failures } = dialogueStore.editFormalRows(rows);
+      const current = editorProjectStore.getSnapshot();
+      formalBase.current = current;
+      const shot = current?.project.shots.find(({ id }) => id === currentShotId);
+      if (current && shot && succeededIds.length) {
+        const succeeded = new Set(succeededIds);
+        const edits = new Map(rows.filter(({ dialogueId }) => succeeded.has(dialogueId)).map((row) => [row.dialogueId, row]));
+        const rawLines = draftState.batchRaw.split(/\r?\n/u);
+        const assignments = { ...draftState.batchMapping };
+        const removePositions = new Set<number>();
+        const rebasedAudio = new Set<string>();
+        const rebasedLayers = new Set<string>();
+        let rawChanged = false;
+        for (const row of scopedRows) {
+          const edit = edits.get(row.existingDialogueId!);
+          if (!edit) continue;
+          if (edit.remove) {
+            removePositions.add(row.sourceLineNumber);
+            continue;
+          }
+          const line = shot.dialogues.find(({ id }) => id === edit.dialogueId);
+          if (!line) continue;
+          const speakerEdited = edit.changes?.speakerType !== undefined || edit.changes?.characterId !== undefined;
+          if (speakerEdited || edit.changes?.text !== undefined) {
+            const speaker = dialogueSpeakerName(line, current.project.characters);
+            const text = line.text.replaceAll(/\r\n?|\n/gu, manifestLineBreakRef.current ?? ' ');
+            rawLines[row.sourceLineNumber - 1] = `${speaker}：${text}`;
+            if (line.characterId) assignments[row.sourceLineNumber] = line.characterId;
+            else delete assignments[row.sourceLineNumber];
+            rawChanged = true;
+          }
+          if (speakerEdited || edit.changes?.speakerLayerId !== undefined || edit.changes?.useAutomaticSpeaker) {
+            rebasedLayers.add(row.draftRowId);
+          }
+          // Unapplied audio choices for a different speaker cease to be valid
+          // when the row is reassigned. Do not let them reappear on a later
+          // reassignment back to the former speaker.
+          if (speakerEdited || edit.voice || edit.clearVoice) {
+            rebasedAudio.add(row.draftRowId);
+            delete confirmedAudioByRowIdRef.current[row.draftRowId];
+          }
+          if (edit.voice || edit.clearVoice) {
+            const lineKey = row.lineKey ?? lineKeyByDraftRowIdRef.current.get(row.draftRowId);
+            if (lineKey) importedAudioByLineKeyRef.current.set(lineKey, formalAudioBinding(shot, line) ?? {
+              assetId: null, sourceStartMs: 0, sourceEndMs: 0,
+            });
+          }
+        }
+        if (rebasedAudio.size) setManualAudioByRowId((prev) => Object.fromEntries(
+          Object.entries(prev).filter(([id]) => !rebasedAudio.has(id)),
+        ));
+        if (rebasedLayers.size) setSpeakerLayers((prev) => Object.fromEntries(
+          Object.entries(prev).filter(([id]) => !rebasedLayers.has(id)),
+        ));
+        if (removePositions.size) applySourceEdit({ kind: 'remove-many', positions: removePositions });
+        else if (rawChanged) {
+          // Rebase successful source edits without rematching duplicate text or
+          // replacing unrelated pending edits in the same worksheet.
+          for (const row of stableDraftRows) {
+            if (row.lineKey) explicitlyEditedRowsRef.current.set(row.sourceLineNumber, row.lineKey);
+          }
+          manifestRequestRef.current += 1;
+          draft.setBatchRaw(rawLines.join('\n'), assignments);
+        }
+      }
+      const positions = new Map(scopedRows.map(({ existingDialogueId, sourceLineNumber }) => [existingDialogueId, sourceLineNumber]));
+      const errors = [...preflightFailures, ...failures.map(({ dialogueId, message }) => {
+        const position = positions.get(dialogueId);
+        return position === undefined ? message : `第 ${position} 行：${message}`;
+      })];
+      setCommitError(errors.length ? errors.join('；') : null);
     } catch (error) {
       setCommitError(error instanceof Error ? error.message : '无法更新所选对白。');
     }
   };
   const applyFormalRows = (speaker: string, style: string, caption: string, automatic: string): void => {
-    const matches = new Map((matchReport?.readyRows ?? []).map((item) => [item.draftRowId, item]));
-    executeFormalEdits(scopedRows.flatMap((row) => {
+    const matches = new Map((matchReport?.rows ?? []).map((item) => [item.draftRowId, item]));
+    const failures: string[] = [];
+    const edits = scopedRows.flatMap((row) => {
       const original = currentShot?.dialogues.find(({ id }) => id === row.existingDialogueId);
       if (!original) return [];
-      const selectedLayer = chosenLayer(row.draftRowId, row.characterId);
-      const sameSpeaker = !speaker && (row.characterId === original.characterId);
-      const targetCharacterId = speaker || row.characterId;
+      const targetCharacterId = speaker === 'narrator' ? undefined : speaker || row.characterId;
+      const sameSpeaker = targetCharacterId === original.characterId;
+      const layerDraft = speakerLayers[row.draftRowId];
+      const selectedLayer = layerDraft && chosenLayer(row.draftRowId, targetCharacterId);
       const match = matches.get(row.draftRowId);
       const manual = manualAudioByRowId[row.draftRowId];
-      const changedVoice = manual && manual.speakerKey === dialogueDraftSpeakerKey(row);
+      const changedVoice = manual?.speakerKey === dialogueDraftSpeakerKey(row) ? manual : undefined;
+      if (changedVoice?.assetId && !match?.ready) {
+        failures.push(`第 ${row.sourceLineNumber} 行：${match?.issueMessage ?? '配音不可用。'}`);
+        return [];
+      }
       return [{ dialogueId: original.id, changes: {
         ...(row.text !== original.text ? { text: row.text } : {}),
-        ...(targetCharacterId === 'narrator' || (!targetCharacterId && original.characterId)
-          ? { speakerType: 'narrator' as const }
-          : targetCharacterId && targetCharacterId !== original.characterId ? { characterId: targetCharacterId } : {}),
-        ...(selectedLayer && !speaker ? { speakerLayerId: selectedLayer } :
-          sameSpeaker && speakerLayers[row.draftRowId] === '' ? { useAutomaticSpeaker: true } : {}),
+        ...(sameSpeaker ? {} : targetCharacterId ? { characterId: targetCharacterId } : { speakerType: 'narrator' as const }),
+        ...(selectedLayer ? { speakerLayerId: selectedLayer } :
+          sameSpeaker && layerDraft === '' ? { useAutomaticSpeaker: true } : {}),
         ...(style === 'inherit' ? { subtitleStyleInherits: true, subtitleLocalStyle: null } :
           style ? { subtitleStyleId: style, subtitleLocalStyle: null } : {}),
         ...(caption ? { subtitleHidden: caption === 'hide' } : {}),
         ...(automatic ? { autoSpeechDisabled: automatic === 'off' } : {}),
-      }, clearVoice: changedVoice && manual.assetId === null,
-      voice: changedVoice && match?.audioAssetId ? { assetId: match.audioAssetId,
-        sourceStartMs: match.sourceStartMs ?? undefined, sourceEndMs: match.sourceEndMs ?? undefined } : undefined }];
-    }));
+      }, clearVoice: changedVoice?.assetId === null,
+      voice: changedVoice?.assetId ? { assetId: changedVoice.assetId,
+        sourceStartMs: changedVoice.sourceStartMs, sourceEndMs: changedVoice.sourceEndMs } : undefined }];
+    });
+    executeFormalEdits(edits, failures);
   };
   const matchFormalVoices = (): void => {
     const matches = new Map((matchReport?.readyRows ?? []).map((row) => [row.draftRowId, row]));
     const voices = scopedRows.flatMap((row) => {
       const match = matches.get(row.draftRowId);
+      const manual = manualAudioByRowId[row.draftRowId];
+      const explicit = manual?.speakerKey === dialogueDraftSpeakerKey(row) ? manual : undefined;
       return match?.audioAssetId ? [{ dialogueId: row.existingDialogueId!, voice: {
-        assetId: match.audioAssetId, sourceStartMs: match.sourceStartMs ?? undefined,
-        sourceEndMs: match.sourceEndMs ?? undefined,
+        assetId: match.audioAssetId, sourceStartMs: explicit ? explicit.sourceStartMs : match.sourceStartMs ?? undefined,
+        sourceEndMs: explicit ? explicit.sourceEndMs : match.sourceEndMs ?? undefined,
       } }] : [];
     });
     if (!voices.length) {
@@ -1278,7 +1362,7 @@ function DialogueBatchTask({
                       : line.status
                   }
                   data-testid="dialogue-batch-line"
-                  key={matchRow?.draftRowId ?? `line-${line.lineNumber}`}
+                  key={draftRow?.draftRowId ?? `line-${line.lineNumber}`}
                   onDragOver={(event) => {
                     if (matchRow && event.dataTransfer.types.includes(ASSET_DRAG_MIME)) event.preventDefault();
                   }}
@@ -1384,7 +1468,8 @@ function DialogueBatchTask({
 
                   {draftRow && speakerInstances.length > 1 && (
                     <BatchSpeakerInstancePicker layers={speakerInstances}
-                      selectedId={chosenLayer(draftRow.draftRowId, draftRow.characterId)}
+                      selectedId={chosenLayer(draftRow.draftRowId, draftRow.characterId,
+                        currentShot?.dialogues.find(({ id }) => id === draftRow.existingDialogueId)?.speakerLayerId)}
                       onSelect={(id) => {
                         setSpeakerLayers((previous) => ({ ...previous, [draftRow.draftRowId]: id }));
                         setConfirmedExtensionToMs(null);

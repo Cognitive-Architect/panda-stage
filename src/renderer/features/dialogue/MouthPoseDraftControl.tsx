@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   applyMouthPoseDraft, selectMouthPoseGeneration, type Dialogue, type ImageAsset, type MouthPoseDraftSegment, type Shot,
 } from '../../../domain';
+import { resolveDialogueSpeakerLayer } from '../../../domain/selectors/dialogue-speaker';
+import { resolveDialogueVoice } from '../../../domain/selectors/dialogue-voice';
 import { shotStore } from '../../stores/shotStore';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { useProjectImageThumbnails } from '../characters/CharacterIdentity';
@@ -19,20 +21,18 @@ type Draft = DraftAuthority & { segments: MouthPoseDraftSegment[] };
 export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   snapshot: EditorProjectSnapshot; shot: Shot; dialogue: Dialogue;
 }) {
-  const [from, setFrom] = useState(String(dialogue.startMs / 1_000));
-  const [to, setTo] = useState(String(dialogue.endMs / 1_000));
+  const voice = resolveDialogueVoice(shot, dialogue, (id) => snapshot.project.assets.find((asset) => asset.id === id));
+  const [from, setFrom] = useState(String((voice ?? dialogue).startMs / 1_000));
+  const [to, setTo] = useState(String((voice ?? dialogue).endMs / 1_000));
   const [pending, setPending] = useState<DraftAuthority>();
   const [draft, setDraft] = useState<Draft>();
   const [error, setError] = useState('');
   const [inspected, setInspected] = useState(0);
   const request = useRef<string | undefined>(undefined);
   const character = snapshot.project.characters.find((item) => item.id === dialogue.characterId);
-  const layers = shot.layers.filter((layer) =>
-    layer.source.kind === 'character' && layer.source.characterId === character?.id);
+  const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
-  const layerId = dialogue.speakerLayerId === undefined
-    ? layers.length === 1 && !layers[0]!.locked ? layers[0]!.id : ''
-    : layers.find(({ id, locked }) => id === dialogue.speakerLayerId && !locked)?.id ?? '';
+  const layerId = speaker && !speaker.locked ? speaker.id : '';
   const isLive = (authority: DraftAuthority): boolean =>
     editorProjectStore.getSnapshot() === authority.snapshot &&
     editorProjectStore.getProjectInstanceId() === authority.projectInstanceId &&
@@ -65,7 +65,7 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
     let id: string | undefined;
     try {
       const source = selectMouthPoseGeneration(snapshot.project, selection);
-      const authority = { snapshot, projectInstanceId, key, selection };
+      const authority = { snapshot, projectInstanceId, key, selection: { ...selection, ...source.audio } };
       if (!isLive(authority)) return;
       id = crypto.randomUUID();
       request.current = id;
@@ -84,10 +84,8 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
         if (prev?.category === segment.category && prev.endMs === segment.startMs) prev.endMs = segment.endMs;
         else segments.push(segment);
       };
-      push({ startMs: selection.startMs, endMs: source.audio.startMs, category: 'rest' });
       for (const item of analyzed) push({ category: item.category,
         startMs: source.audio.startMs + item.startMs, endMs: source.audio.startMs + item.endMs });
-      push({ startMs: source.audio.endMs, endMs: selection.endMs, category: 'rest' });
       setInspected(0);
       setDraft({ ...authority, segments });
       request.current = undefined;
@@ -127,14 +125,14 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   return <details className="dialogue-mouth-pose" data-testid="dialogue-mouth-pose">
     <summary>生成口型</summary>
     {dialogue.autoSpeechDisabled ? <p>已关闭自动说话表现。</p> : !character.mouthPoseSet ? <p>请先在角色的「可编辑口型」中配置姿态。</p> : <>
-      {!layerId && <p>请先在对白属性中绑定具体说话实例。</p>}
+      {!layerId && <p>{speaker?.locked ? '说话实例已锁定。' : '请先在对白属性中绑定具体说话实例。'}</p>}
       <label>开始（秒） <input aria-label="口型分析开始秒数" type="number" min="0" step="0.001" value={from}
         onChange={(event) => { cancel(); setFrom(event.currentTarget.value); }} /></label>
       <label>结束（秒） <input aria-label="口型分析结束秒数" type="number" min="0" step="0.001" value={to}
         onChange={(event) => { cancel(); setTo(event.currentTarget.value); }} /></label>
       {busy ? <button type="button" onClick={cancel}>取消分析</button>
-        : <button type="button" disabled={!layerId || !dialogue.audioClipId} onClick={() => void generate()}>分析配音</button>}
-      {!dialogue.audioClipId ? <p>绑定配音后可生成草稿。时间轴仍可手动添加口型。</p> : null}
+        : <button type="button" disabled={!layerId || !voice} onClick={() => void generate()}>分析配音</button>}
+      {!voice ? <p>绑定配音后可生成草稿。时间轴仍可手动添加口型。</p> : null}
       {character.mouthPoseSet.driveMode === 'asset-loop' ? <p>当前为素材循环。切换到口型帧后，自动生成的口型段会生效。</p> : null}
       {currentDraft ? <>
         {oldCue ? <p role="status">旧张闭嘴标记会盖过自动段。可在时间轴选择并删除对应标记。</p> : null}
