@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useRef, useState, useSyncExternalStore } from 'react';
+import { GripVertical, Trash2 } from 'lucide-react';
 import {
   ACTION_PRESETS,
   actionRecipeBindingOptions,
   actionRecipeStepLabel,
   applyActionRecipe,
+  applyReusableActionBatch,
   saveActionRecipe,
+  resolveTimelineFrameTime,
   userMotionPresetContinuationSpanMs,
   type ActionPresetDefinition,
   type Layer,
@@ -15,8 +18,8 @@ import type { ActionRecipe, ActionRecipeStep } from '../../../domain/models/acti
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { Button } from '../../ui';
-import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { Button, IconButton } from '../../ui';
+import { timelineUiStore } from '../timeline/timelineUiStore';
 import { formatTimecode } from '../timeline/timeGeometry';
 
 type PresetStep = Extract<ActionRecipeStep, { kind: 'preset' }>;
@@ -30,13 +33,17 @@ function ActionRecipeRun({ project, shot, layer, recipe, onPreview }: {
   shot: Shot;
   layer: Layer;
   recipe: ActionRecipe;
-  onPreview?: (draft: Project) => void;
+  onPreview?: (draft: Project, startMs: number) => void;
 }): React.JSX.Element {
   const [resolved, setResolved] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
-  const { currentTimeMs } = useTimelineUi();
+  const [feedback, setFeedback] = useState('');
+  const [startMs, setStartMs] = useState(() => timelineUiStore.getSnapshot().currentTimeMs);
+  const currentTimeMs = resolveTimelineFrameTime(startMs, shot.durationMs);
   const instance = editorProjectStore.getProjectInstanceId();
   const target = { shotId: shot.id, layerId: layer.id };
+  const selectedLayers = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
+  const targets = selectedLayers.includes(layer.id) ? selectedLayers : [layer.id];
   const planned = recipe.steps.map((step) => {
     const options = actionRecipeBindingOptions(project, target, step);
     const suggestions = 'preferredName' in step && step.preferredName
@@ -47,26 +54,31 @@ function ActionRecipeRun({ project, shot, layer, recipe, onPreview }: {
   });
   const unresolved = planned.some(({ hasRole, value, options }) =>
     hasRole && value !== SKIP && !options.some((option) => option.id === value));
-  const canExecute = !layer.locked && shot.backgroundLayerId !== layer.id && !unresolved &&
-    planned.some(({ value }) => value !== SKIP);
+  const canExecute = targets.some((id) =>
+    shot.layers.some((candidate) => candidate.id === id && !candidate.locked && shot.backgroundLayerId !== id)) &&
+    !unresolved && planned.some(({ value }) => value !== SKIP);
 
   const run = (preview: boolean): void => {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot || instance !== editorProjectStore.getProjectInstanceId() ||
       shotStore.getCurrentShotId() !== shot.id || selectionStore.getSelectedLayerId() !== layer.id) return;
     try {
-      const bindings = Object.fromEntries(planned.filter(({ hasRole }) => hasRole)
-        .map(({ step, value }) => [step.id, value === SKIP ? null : value]));
-      if (preview) {
-        const draft = applyActionRecipe(snapshot.project, recipe.id,
-          { ...target, startMs: timelineUiStore.getSnapshot().currentTimeMs }, bindings);
-        onPreview?.(draft);
-      } else {
-        editorProjectStore.editProject(
-          (project) => applyActionRecipe(project, recipe.id, { ...target, startMs: timelineUiStore.getSnapshot().currentTimeMs }, bindings),
-          '运行操作配方',
-        );
-      }
+      const result = applyReusableActionBatch(snapshot.project, target, targets, (project, layerId) => {
+        const bindingTarget = { shotId: shot.id, layerId };
+        const bindings = Object.fromEntries(planned.filter(({ hasRole }) => hasRole).map(({ step, value, options }) => {
+          if (value === SKIP) return [step.id, null];
+          if (layerId === layer.id) return [step.id, value];
+          const chosen = options.find(({ id }) => id === value);
+          const matches = actionRecipeBindingOptions(project, bindingTarget, step).filter(({ name }) => name === chosen?.name);
+          if (matches.length !== 1) throw new Error(`${actionRecipeStepLabel(project, step)}找不到唯一的同名对应项。`);
+          return [step.id, matches[0]!.id];
+        }));
+        return applyActionRecipe(project, recipe.id, { ...bindingTarget, startMs: currentTimeMs }, bindings);
+      });
+      if (result.project === snapshot.project) throw new Error(result.skipped.join('；') || '没有适用的配方步骤。');
+      setFeedback(result.skipped.length ? `已跳过：${result.skipped.join('；')}` : '');
+      if (preview) onPreview?.(result.project, currentTimeMs);
+      else editorProjectStore.updateProject(result.project, '运行操作配方');
       setError('');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法执行配方。');
@@ -74,7 +86,8 @@ function ActionRecipeRun({ project, shot, layer, recipe, onPreview }: {
   };
 
   return <>
-    <output>{layer.name} · {formatTimecode(currentTimeMs)}</output>
+    <label>应用起点 (ms)<input type="number" min={0} max={shot.durationMs} value={startMs}
+      onChange={(event) => { setStartMs(Number(event.target.value)); setError(''); }} /></label>
     <ol className="action-recipe-steps">
       {planned.map(({ step, options, value, hasRole }, index) => <li key={step.id}>
         <span>{actionRecipeStepLabel(project, step)} · {formatTimecode(currentTimeMs + step.offsetMs)}</span>
@@ -92,24 +105,29 @@ function ActionRecipeRun({ project, shot, layer, recipe, onPreview }: {
       </li>)}
     </ol>
     {onPreview ? <Button variant="secondary" disabled={!canExecute} onClick={() => run(true)}>预览配方</Button> : null}
-    <Button disabled={!canExecute} onClick={() => run(false)}>执行配方</Button>
-    {error ? <p role="alert">{error}</p> : null}
+    <Button disabled={!canExecute} onClick={() => run(false)}>执行配方{targets.length > 1 ? ` · ${targets.length} 个对象` : ''}</Button>
+    {error ? <p role="alert">{error}</p> : feedback ? <p role="status">{feedback}</p> : null}
   </>;
 }
 
-export function ActionRecipeControls({ project, shot, layer, onPreview }: {
+export function ActionRecipeControls({ project, shot, layer, onPreview, embedded = false, catalogSelectionId }: {
   project: Project;
   shot: Shot;
   layer: Layer | null;
-  onPreview?: (draft: Project) => void;
+  onPreview?: (draft: Project, startMs: number) => void;
+  embedded?: boolean;
+  catalogSelectionId?: string;
 }): React.JSX.Element {
   const instance = editorProjectStore.getProjectInstanceId();
-  const [recipeId, setRecipeId] = useState('');
+  const [recipeId, setRecipeId] = useState(catalogSelectionId ?? '');
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState('');
   const [steps, setSteps] = useState<ActionRecipeStep[]>([]);
   const [newType, setNewType] = useState('enter-left');
   const [error, setError] = useState('');
+  const [activeStepId, setActiveStepId] = useState<string>();
+  const dragStepId = useRef<string>(undefined);
+  const editBase = useRef<string>(undefined);
   const recipes = project.actionRecipes ?? [];
   const recipe = recipes.find(({ id }) => id === recipeId);
 
@@ -117,11 +135,23 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
     setRecipeId(previous?.id ?? '');
     setName(previous?.name ?? '');
     setSteps(previous?.steps ?? []);
+    setActiveStepId(previous?.steps[0]?.id);
+    editBase.current = previous ? JSON.stringify(previous) : undefined;
     setEditing(true);
     setError('');
   };
   const update = (edited: ActionRecipeStep): void =>
-    setSteps(steps.map((step) => step.id === edited.id ? edited : step));
+    setSteps((prev) => prev.map((step) => step.id === edited.id ? edited : step));
+  const moveStep = (id: string, index: number): void => {
+    setSteps((prev) => {
+      const at = prev.findIndex((step) => step.id === id);
+      if (at < 0 || at === index || index < 0 || index >= prev.length) return prev;
+      const next = [...prev];
+      next.splice(index, 0, next.splice(at, 1)[0]!);
+      return next;
+    });
+    setActiveStepId(id);
+  };
   const addStep = (): void => {
     const last = steps.at(-1);
     const motionId = newType.startsWith('motion:') ? newType.slice('motion:'.length) : undefined;
@@ -141,6 +171,7 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
       }
     }
     const base = { id: crypto.randomUUID(), offsetMs };
+    setActiveStepId(base.id);
     if (newType === 'expression' || newType === 'action') {
       setSteps([...steps, { ...base, kind: newType, durationMs: 500 }]);
       return;
@@ -156,6 +187,9 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
     const snapshot = editorProjectStore.getSnapshot();
     if (!snapshot || instance !== editorProjectStore.getProjectInstanceId()) return;
     try {
+      if (recipeId && JSON.stringify(snapshot.project.actionRecipes?.find(({ id }) => id === recipeId)) !== editBase.current) {
+        throw new Error('此配方已变化，请重新打开后再编辑。');
+      }
       const next = editorProjectStore.editProject(
         (project) => saveActionRecipe(project, { name, steps }, recipe?.id),
         '保存操作配方',
@@ -168,10 +202,9 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
     }
   };
 
-  return <details className="user-motion-preset" data-testid="action-recipe-controls">
-    <summary>操作配方</summary>
+  const controls = <>
     {!editing ? <>
-      {recipes.length ? <label>配方<select value={recipeId} onChange={(event) => setRecipeId(event.target.value)}>
+      {catalogSelectionId === undefined && recipes.length > 0 ? <label>配方<select value={recipeId} onChange={(event) => setRecipeId(event.target.value)}>
         <option value="">选择配方</option>
         {recipes.map(({ id, name: label }) => <option key={id} value={id}>{label}</option>)}
       </select></label> : null}
@@ -182,25 +215,59 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
       {recipe && !layer ? <p>选择要执行配方的图层。</p> : null}
     </> : <>
       <label>配方名称<input value={name} maxLength={200} onChange={(event) => setName(event.target.value)} /></label>
-      <ol className="action-recipe-steps">{steps.map((step, index) => {
+      <ol className="action-recipe-steps action-recipe-editor">{steps.map((step, index) => {
         const fields = step.kind === 'preset'
           ? BUILTINS.find(({ id }) => id === step.presetId)?.parameterFields.filter((field) => field.kind === 'number') ?? [] : [];
-        return <li key={step.id}>
-          <strong>{actionRecipeStepLabel(project, step)}</strong>
-          <label>相对起点 (ms)<input type="number" min={0} value={step.offsetMs}
-            onChange={(event) => update({ ...step, offsetMs: Number(event.target.value) })} /></label>
-          {'durationMs' in step ? <label>时长 (ms)<input type="number" min={1} value={step.durationMs}
-            onChange={(event) => update({ ...step, durationMs: Number(event.target.value) })} /></label> : null}
-          {step.kind === 'expression' || step.kind === 'action' ? <label>匹配名称<input value={step.preferredName ?? ''}
-            maxLength={200} onChange={(event) => update({ ...step, preferredName: event.target.value || undefined })} /></label> : null}
-          {step.kind === 'preset' ? fields.map((field) => {
-            const parameter = field.name as NumericParameter;
-            return <label key={parameter}>{field.label}<input type="number" step="any" value={step.parameters?.[parameter] ?? ''}
-              onChange={(event) => update({ ...step, parameters: { ...step.parameters,
-                [parameter]: event.target.value === '' ? undefined : Number(event.target.value) } })} /></label>;
-          }) : null}
-          <Button variant="secondary" aria-label={`移除第 ${index + 1} 步`}
-            onClick={() => setSteps(steps.filter(({ id }) => id !== step.id))}>移除</Button>
+        const active = step.id === activeStepId;
+        const label = actionRecipeStepLabel(project, step);
+        return <li key={step.id} onDragOver={(event) => {
+          if (!dragStepId.current) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+        }} onDrop={(event) => {
+          if (!dragStepId.current) return;
+          event.preventDefault();
+          moveStep(dragStepId.current, index);
+          dragStepId.current = undefined;
+        }}>
+          <div className="action-recipe-step-row">
+            <IconButton variant="secondary" aria-label={`排序第 ${index + 1} 步：${label}`}
+              title="拖拽或用方向键调整步骤" icon={<GripVertical size={14} />} draggable
+              onDragStart={(event) => {
+                dragStepId.current = step.id;
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('application/x-panda-recipe-step', step.id);
+              }}
+              onDragEnd={() => { dragStepId.current = undefined; }}
+              onKeyDown={(event) => {
+                if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+                event.preventDefault();
+                event.stopPropagation();
+                moveStep(step.id, index + (event.key === 'ArrowUp' ? -1 : 1));
+              }} />
+            <Button variant="secondary" aria-expanded={active} onClick={() => setActiveStepId(active ? undefined : step.id)}>
+              {label} · {formatTimecode(step.offsetMs)}
+            </Button>
+            <IconButton variant="secondary" aria-label={`移除第 ${index + 1} 步`} icon={<Trash2 size={14} />}
+              onClick={() => {
+                setSteps(steps.filter(({ id }) => id !== step.id));
+                if (active) setActiveStepId(steps[index + 1]?.id ?? steps[index - 1]?.id);
+              }} />
+          </div>
+          {active ? <div className="action-recipe-step-properties">
+            <label>相对起点 (ms)<input type="number" min={0} value={step.offsetMs}
+              onChange={(event) => update({ ...step, offsetMs: Number(event.target.value) })} /></label>
+            {'durationMs' in step ? <label>时长 (ms)<input type="number" min={1} value={step.durationMs}
+              onChange={(event) => update({ ...step, durationMs: Number(event.target.value) })} /></label> : null}
+            {step.kind === 'expression' || step.kind === 'action' ? <label>匹配名称<input value={step.preferredName ?? ''}
+              maxLength={200} onChange={(event) => update({ ...step, preferredName: event.target.value || undefined })} /></label> : null}
+            {step.kind === 'preset' ? fields.map((field) => {
+              const parameter = field.name as NumericParameter;
+              return <label key={parameter}>{field.label}<input type="number" step="any" value={step.parameters?.[parameter] ?? ''}
+                onChange={(event) => update({ ...step, parameters: { ...step.parameters,
+                  [parameter]: event.target.value === '' ? undefined : Number(event.target.value) } })} /></label>;
+            }) : null}
+          </div> : null}
         </li>;
       })}</ol>
       <label>添加步骤<select value={newType} onChange={(event) => setNewType(event.target.value)}>
@@ -214,5 +281,9 @@ export function ActionRecipeControls({ project, shot, layer, onPreview }: {
       <Button variant="secondary" onClick={() => { setEditing(false); setError(''); }}>取消</Button>
       {error ? <p role="alert">{error}</p> : null}
     </>}
-  </details>;
+  </>;
+  return embedded ? <section className="user-motion-preset" data-testid="action-recipe-controls">{controls}</section>
+    : <details className="user-motion-preset" data-testid="action-recipe-controls">
+      <summary>操作配方</summary>{controls}
+    </details>;
 }

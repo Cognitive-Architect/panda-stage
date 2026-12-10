@@ -76,7 +76,7 @@ export interface ResourceCommands {
 
 export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   snapshot: EditorProjectSnapshot;
   /** Force the existing resource owner into the landscape drawer contract. */
   compact?: boolean;

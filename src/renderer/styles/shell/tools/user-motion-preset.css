@@ -44,3 +44,49 @@
   flex: 1;
   min-width: 0;
 }
+
+.audio-motion-waveform {
+  display: block;
+  inline-size: 100%;
+  block-size: 2rem;
+  color: var(--ui-color-text-secondary);
+}
+
+.audio-motion-waveform path {
+  stroke: currentColor;
+  stroke-width: .65px;
+}
+
+.audio-motion-waveform rect {
+  fill: var(--ui-color-action-primary);
+  opacity: .2;
+}
+
+.action-recipe-editor {
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.action-recipe-step-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ui-space-1);
+}
+
+.action-recipe-step-row > button[aria-expanded] {
+  text-align: start;
+  white-space: normal;
+}
+
+.action-resource-detail > label {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  margin-block: var(--ui-space-2);
+}
+
+.action-resource-detail :is(input, select) {
+  flex: 1;
+  min-width: 0;
+}

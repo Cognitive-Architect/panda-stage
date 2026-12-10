@@ -166,7 +166,7 @@ export interface AssetLibraryProps {
   flaReviewRequestToken?: number;
   crossProjectImportRequestToken?: number;
   closeRequestToken?: number;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   hideHeading?: boolean;
   showFlaAction?: boolean;
   compactImport?: boolean;
@@ -1799,9 +1799,9 @@ export function AssetLibrary({
                 </button>
               ))}
             </nav> : null}
-            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft) => {
+            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft, startMs) => {
               closeAudioPreview();
-              onPreviewDraft(draft);
+              onPreviewDraft(draft, startMs);
             } : undefined}
               nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
                 onKeyDown={compactImport ? event => {

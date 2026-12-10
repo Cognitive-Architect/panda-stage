@@ -40,7 +40,7 @@ const presetIcons = {
 } satisfies Record<ActionPresetId, typeof Eye>;
 
 export function ActionPresetPanel({ onPreview, compact = false, query = '', nameDescending = false, contentRef, onScroll }: {
-  onPreview?: (project: Project) => void;
+  onPreview?: (project: Project, startMs?: number) => void;
   compact?: boolean;
   query?: string;
   nameDescending?: boolean;
@@ -48,6 +48,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   onScroll?: UIEventHandler<HTMLDivElement>;
 }): React.JSX.Element {
   const workbench = useActionWorkbench();
+  const [catalogSelectionId, setCatalogSelectionId] = useState('');
   const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -215,7 +216,7 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
       </div>}
       {compact && <div className="action-library-types" role="group" aria-label="动作资源">
         {([['built-in', '内置动作'], ['motion', '我的运动预设'], ['segment', '动画片段'], ['recipe', '动作配方']] as const).map(([id, label]) =>
-          <button type="button" key={id} aria-pressed={resourceKind === id} onClick={() => setResourceKind(id)}>{label}</button>)}
+          <button type="button" key={id} aria-pressed={resourceKind === id} onClick={() => { setResourceKind(id); setCatalogSelectionId(''); }}>{label}</button>)}
       </div>}
       {resourceKind === 'built-in' && presets.length === 0 && <span>没有匹配的动作</span>}
       <div className="action-preset-content" ref={contentRef} onScroll={onScroll}
@@ -276,16 +277,34 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
             />
           </div>
         ) : null}
-        {(!compact || resourceKind === 'motion') && snapshot && shot && layer && isSupportedLayerMotionLayer(snapshot.project, shot, layer) ? (
-          <UserMotionPresetControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id])}
-            snapshot={snapshot} shot={shot} layer={layer} onPreview={onPreview} />
+        {compact && resourceKind !== 'built-in' && project && (() => {
+          const entries = resourceKind === 'motion' ? project.userMotionPresets ?? [] :
+            resourceKind === 'segment' ? project.animationSegments ?? [] : project.actionRecipes ?? [];
+          const direction = nameDescending ? -1 : 1;
+          const visible = entries.filter(({ name }) => name.toLowerCase().includes(normalizedQuery))
+            .sort((a, b) => direction * a.name.localeCompare(b.name, 'zh-CN'));
+          return <div className="action-preset-grid" aria-label="可复用动作">
+            {visible.map(({ id, name }) => <button className="workbench-preset-row" key={id} type="button"
+              aria-pressed={catalogSelectionId === id} onClick={() => setCatalogSelectionId(id)}>{name}</button>)}
+            {!visible.length && normalizedQuery && <span>没有匹配的动作</span>}
+            {catalogSelectionId && <button type="button" onClick={() => setCatalogSelectionId('')}>新建</button>}
+          </div>;
+        })()}
+        {(!compact || resourceKind === 'motion') && snapshot && shot && (!compact ? layer &&
+          isSupportedLayerMotionLayer(snapshot.project, shot, layer) : true) ? (
+          <UserMotionPresetControls key={JSON.stringify([instanceId, shot.id, layer?.id, catalogSelectionId])}
+            snapshot={snapshot} shot={shot} layer={layer?.id === shot.backgroundLayerId ? null : layer}
+            onPreview={onPreview} embedded={compact} catalogSelectionId={compact ? catalogSelectionId : undefined} />
         ) : null}
         {(!compact || resourceKind === 'segment') && project && shot && (project.animations.length || project.animationSegments?.length) ? (
-          <AnimationSegmentControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id])}
-            project={project} shot={shot} layer={layer} onPreview={onPreview} />
+          <AnimationSegmentControls key={JSON.stringify([instanceId, shot.id, catalogSelectionId])}
+            project={project} shot={shot} layer={layer} onPreview={onPreview} embedded={compact}
+            catalogSelectionId={compact ? catalogSelectionId : undefined} />
         ) : null}
-        {(!compact || resourceKind === 'recipe') && project && shot ? <ActionRecipeControls key={editorProjectStore.getProjectInstanceId()}
-          project={project} shot={shot} layer={layer} onPreview={onPreview} /> : null}
+        {(!compact || resourceKind === 'recipe') && project && shot ? <ActionRecipeControls
+          key={JSON.stringify([instanceId, shot.id, catalogSelectionId])}
+          project={project} shot={shot} layer={layer} onPreview={onPreview} embedded={compact}
+          catalogSelectionId={compact ? catalogSelectionId : undefined} /> : null}
         {!compact && project && shot && layer && isSupportedLayerMotionLayer(project, shot, layer) &&
           shot.audioClips.length ? (
             <AudioMotionControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id])}
