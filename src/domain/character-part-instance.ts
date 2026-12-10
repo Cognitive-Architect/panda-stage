@@ -9,6 +9,7 @@ import {
 } from './models/character';
 import type { CharacterPartInstanceAdjustment, Layer } from './models/layer';
 import type { Project } from './models/project';
+import type { CharacterPartAttachmentEvent, TimelineEvent } from './models/timeline-event';
 import { evaluateFlaGraphicVisual } from './evaluate-fla-graphic';
 import { measureFlaGraphicSubtreeBounds } from './fla-graphic-subtree';
 import {
@@ -166,4 +167,23 @@ export function isCharacterPartInstanceSourceAvailable(
     asset.id === source.assetId && asset.kind === 'image' &&
     asset.width === Math.round(source.imageMapping.crop.width * source.imageMapping.exportScale) &&
     asset.height === Math.round(source.imageMapping.crop.height * source.imageMapping.exportScale));
+}
+
+/** Latest authored attachment for each stable Part at an absolute Shot time. */
+export function resolveCharacterPartAttachmentsAtTime(
+  events: readonly TimelineEvent[], layerId: string, timeMs: number,
+): ReadonlyMap<string, CharacterPartAttachmentEvent> {
+  const active = new Map<string, CharacterPartAttachmentEvent>();
+  for (const event of events) {
+    if (event.type !== 'character-part-attachment' || event.layerId !== layerId || event.startMs > timeMs) continue;
+    const previous = active.get(event.partId);
+    if (!previous || event.startMs > previous.startMs) active.set(event.partId, event);
+  }
+  return active;
+}
+
+export function resolveCharacterPartAttachmentAtTime(
+  events: readonly TimelineEvent[], layerId: string, partId: string, timeMs: number,
+): CharacterPartAttachmentEvent | undefined {
+  return resolveCharacterPartAttachmentsAtTime(events, layerId, timeMs).get(partId);
 }

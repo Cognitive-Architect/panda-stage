@@ -677,6 +677,16 @@ export class CharacterService {
       return nextLayer;
     };
 
+    const prunePartAttachmentKeys = (content: Pick<Shot, 'layers' | 'timelineEvents'>): Shot['timelineEvents'] => {
+      const ownedLayerIds = new Set(content.layers.flatMap((layer) =>
+        layer.source.kind === 'character' && layer.source.characterId === character.id ? [layer.id] : []));
+      const remaining = content.timelineEvents.filter((event) =>
+        event.type !== 'character-part-attachment' ||
+        !ownedLayerIds.has(event.layerId) ||
+        !removedPartIds.has(event.partId));
+      return remaining.length === content.timelineEvents.length ? content.timelineEvents : remaining;
+    };
+
     let shotsChanged = false;
     const shots = project.shots.map((shot) => {
       let layerChanged = false;
@@ -716,9 +726,10 @@ export class CharacterService {
           shotMotion: prunedClip,
         };
       });
-      if (!layerChanged) return shot;
+      const timelineEvents = prunePartAttachmentKeys(shot);
+      if (!layerChanged && timelineEvents === shot.timelineEvents) return shot;
       shotsChanged = true;
-      return { ...shot, layers };
+      return { ...shot, layers, timelineEvents };
     });
 
     let templatesChanged = false;
@@ -883,11 +894,12 @@ export class CharacterService {
         }
         return nextLayer;
       });
-      if (!templateChanged) return template;
+      const timelineEvents = prunePartAttachmentKeys(template.snapshot);
+      if (!templateChanged && timelineEvents === template.snapshot.timelineEvents) return template;
       templatesChanged = true;
       return {
         ...template,
-        snapshot: { ...template.snapshot, layers },
+        snapshot: { ...template.snapshot, layers, timelineEvents },
       };
     });
 

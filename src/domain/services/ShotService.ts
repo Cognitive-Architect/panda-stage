@@ -2,6 +2,7 @@ import type { CharacterNodeId } from '../models/animationCore';
 import {
   ProjectSchema,
   type Project,
+  type CharacterPartVisualSource,
   type Shot,
   type ShotCameraAutoFraming,
   type TimelineEvent,
@@ -103,7 +104,8 @@ function maximumContentEndMs(
     0,
     ...content.audioClips.map((clip) => clip.endMs),
     ...content.dialogues.map((dialogue) => dialogue.endMs),
-    ...content.timelineEvents.map((event) => event.endMs),
+    ...content.timelineEvents.map((event) =>
+      event.type === 'character-part-attachment' ? event.startMs + 1 : event.endMs),
     ...content.layers.flatMap((layer) => layer.shotMotion?.tracks.map((track) => track.keys.at(-1)?.timeMs ?? 0) ?? []),
     ...content.layers.map((layer) => layer.depthKeys?.at(-1)?.timeMs ?? 0),
     ...content.layers.map((layer) => layer.parentKeys?.at(-1)?.timeMs ?? 0),
@@ -439,6 +441,15 @@ function remapMotionDefinitions(
   };
 }
 
+function remapPartVisualSource(
+  source: CharacterPartVisualSource,
+  remap: Partial<ShotTemplateDefinitionRemap>,
+): CharacterPartVisualSource {
+  return source.kind === 'image'
+    ? { ...source, assetId: remap.assetId?.(source.assetId) ?? source.assetId }
+    : { ...source, animationId: remap.animationId?.(source.animationId) ?? source.animationId };
+}
+
 function remapShotLayerSourceDefinition(
   source: Shot['layers'][number]['source'],
   remap: Partial<ShotTemplateDefinitionRemap>,
@@ -557,16 +568,13 @@ export function buildShotFromTemplateSnapshot(
       const characterPartOverrides = characterSourceId && layer.characterPartOverrides
         ? Object.fromEntries(Object.entries(layer.characterPartOverrides).map(([partId, override]) => {
             const visual = override.visual;
-            const source = visual?.source;
             return [
               remap.partId?.(characterSourceId, partId) ?? partId,
-              visual && source ? {
+              visual ? {
                 ...override,
                 visual: {
                   ...visual,
-                  source: source.kind === 'image'
-                    ? { ...source, assetId: remap.assetId?.(source.assetId) ?? source.assetId }
-                    : { ...source, animationId: remap.animationId?.(source.animationId) ?? source.animationId },
+                  source: remapPartVisualSource(visual.source, remap),
                 },
               } : override,
             ];
@@ -588,6 +596,16 @@ export function buildShotFromTemplateSnapshot(
     dialogues: [],
     timelineEvents: snapshot.timelineEvents.map((event) => {
       const characterSourceId = layerCharacterSource.get(event.layerId);
+      if (event.type === 'character-part-attachment' && characterSourceId) {
+        const { attachment } = event;
+        return {
+          ...event,
+          partId: remap.partId?.(characterSourceId, event.partId) ?? event.partId,
+          attachment: attachment.kind === 'source'
+            ? { ...attachment, visual: { ...attachment.visual, source: remapPartVisualSource(attachment.visual.source, remap) } }
+            : attachment,
+        };
+      }
       if (event.type === 'expression' && remap.expressionId && characterSourceId) {
         return {
           ...event,

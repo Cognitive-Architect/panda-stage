@@ -12,6 +12,7 @@ import {
   Lock,
   MoreHorizontal,
   Plus,
+  Replace,
   SlidersHorizontal,
   Spline,
   Trash2,
@@ -107,7 +108,7 @@ function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean
   for (const key of layer.parentKeys ?? []) otherTimes.add(key.timeMs);
   for (const key of layer.depthKeys ?? []) otherTimes.add(key.timeMs);
   for (const event of shot.timelineEvents) {
-    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action') {
+    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action' && event.type !== 'character-part-attachment') {
       otherTimes.add(event.startMs);
     }
   }
@@ -670,6 +671,7 @@ export function TimelineLayerTracks({
           expandable,
           summaryKeyTimesMs: keys,
           actions,
+          attachmentRows,
           propertyGroups,
           opacityRow,
           hasParentKeys,
@@ -786,6 +788,13 @@ export function TimelineLayerTracks({
                     <span>{layer.name}</span>
                   </button>
                 )}
+                {!open && attachmentRows.length > 0 ? (
+                  <button type="button" className="timeline-layer-disclosure timeline-attachment-badge"
+                    aria-label="展开部件换件轨道" title="展开部件换件轨道" disabled={disabled}
+                    onClick={toggleObjectExpanded}>
+                    <Replace size={12} aria-hidden="true" />
+                  </button>
+                ) : null}
                 <div className="timeline-layer-quick-toggles">
                   {!background && layer.source.kind !== 'control' ? (
                     <button
@@ -1306,6 +1315,40 @@ export function TimelineLayerTracks({
                     </div>
                   );
                 })}
+
+                {attachmentRows.map(({ partId, label, points }) => (
+                  <div key={partId} className="timeline-lane timeline-detail-lane timeline-property-row"
+                    data-testid="timeline-part-attachment-row" data-layer-id={layer.id}>
+                    <div className="timeline-lane-label timeline-sub-label" onPointerDown={(event) => event.stopPropagation()}>
+                      <span className="timeline-sub-label-text" title={`${label} · 换件`}>{label} · 换件</span>
+                    </div>
+                    <div className="timeline-lane-content" data-track-content="part-attachment" style={{ width: trackWidth }}>
+                      {points.map((point) => {
+                        const ref = { kind: 'part-attachment' as const, layerId: layer.id, partId, eventId: point.id };
+                        const pointSelected = selectedTimeIds.has(timelineTimeSelectionKey(ref));
+                        const labelText = `${label} · ${point.attachment.kind === 'inherit' ? '继承实例基础' : '换件'} ${formatTimelineReadout(point.startMs, timeDisplayMode)}`;
+                        return (
+                          <button key={point.id} type="button" className="timeline-layer-key timeline-part-attachment-point"
+                            data-testid="timeline-part-attachment-point" data-timeline-attachment-id={point.id}
+                            data-timeline-clip-layer={layer.id} data-timeline-attachment-part={partId}
+                            data-start-ms={point.startMs} data-selected={pointSelected}
+                            data-current={frame === point.startMs} data-attachment-kind={point.attachment.kind}
+                            style={{ left: timeToPx(point.startMs, pixelsPerMs) }}
+                            aria-label={labelText} aria-pressed={pointSelected}
+                            title={labelText} disabled={disabled}
+                            onClick={(event) => {
+                              if (!isCurrent() || disabled || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                              selectionStore.selectTimeItems([ref]);
+                              timelineUiStore.setFocusedTrackLayerId(layer.id);
+                              timelineUiStore.seek(point.startMs, shot.durationMs);
+                            }}>
+                            <i aria-hidden="true" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
 
                 {opacityRow ? (
                   <div

@@ -18,7 +18,8 @@ import type {
   TimelineEvent,
   GraphicPlaybackEvent,
 } from './models';
-import type { MouthCueEvent, MouthCueState } from './models/timeline-event';
+import type { CharacterPartAttachmentEvent, MouthCueEvent, MouthCueState } from './models/timeline-event';
+import { resolveCharacterPartAttachmentsAtTime } from './character-part-instance';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
@@ -91,6 +92,8 @@ export interface EvaluatedLayer {
   animationValues?: EvaluatedAnimationValue[];
   /** Absolute Shot timestamp used for both outer motion and Graphic internal playback. */
   animationTimeMs?: number;
+  /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
+  characterPartAttachments?: readonly CharacterPartAttachmentEvent[];
   /** Transient evaluated Composite Face pose for Character Node Clip v3. */
   faceTransform?: EvaluatedCharacterNodePose;
   /**
@@ -990,12 +993,19 @@ export function evaluateShotAtTime(
             };
           })()
         : undefined;
+      const layerEvents = eventsByLayer.get(layer.id) ?? [];
+      const characterPartAttachments = character?.mode === 'adaptive-parts' &&
+        layerEvents.some(event => event.type === 'character-part-attachment')
+        // A floored Export sample (41ms) and authoring Frame 1 (42ms) are
+        // the same raster frame; use the existing visual-switch clock.
+        ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
+        : undefined;
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
         timeMs,
         project,
-        eventsByLayer.get(layer.id) ?? [],
+        layerEvents,
         options?.graphicFrameTimeMs,
       );
       // #1460: the pin-warp mesh is resolved once per frame by the single
@@ -1082,6 +1092,7 @@ export function evaluateShotAtTime(
         id: layer.id,
         ...(pinWarp ? { pinWarp } : {}),
         ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+        ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
         ...(faceTransform ? { faceTransform } : {}),
         ...(characterBonePose?.length ? { characterBonePose } : {}),
         assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',

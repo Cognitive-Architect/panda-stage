@@ -73,6 +73,8 @@ export function propertyOfType(type: TimelineEvent['type']): string {
       return 'graphic-frame';
     case 'graphic-playback':
       return 'graphic-playback';
+    case 'character-part-attachment':
+      return 'character-part-attachment';
   }
 }
 

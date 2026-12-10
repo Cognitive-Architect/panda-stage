@@ -12,6 +12,7 @@ export * from './DialogueAudioManifest';
 export * from './DialogueService';
 export * from './ExpressionEventService';
 export * from './GraphicFrameEventService';
+export * from './CharacterPartAttachmentEventService';
 export * from './AnimationPropertyCurveService';
 export * from './DiscretePropertyKeyService';
 export * from './CharacterBodyPoseService';

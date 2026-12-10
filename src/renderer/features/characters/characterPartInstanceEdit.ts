@@ -3,6 +3,7 @@ import {
   CharacterPartInstanceService,
   characterPartInstanceBaseVisualSource,
 } from '../../../domain/services/CharacterPartInstanceService';
+import { CharacterPartAttachmentEventService } from '../../../domain/services/CharacterPartAttachmentEventService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { selectionStore, type CharacterInstanceEditScope } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -19,6 +20,12 @@ export interface CharacterPartInstanceEditTarget {
   readonly autoKey: boolean;
 }
 
+export type CharacterPartAttachmentWriteTarget = 'auto' | 'base' | 'key';
+
+function writesAttachmentKey(target: CharacterPartInstanceEditTarget, writeTarget: CharacterPartAttachmentWriteTarget): boolean {
+  return writeTarget === 'key' || (writeTarget === 'auto' && target.autoKey);
+}
+
 export interface CharacterPartInstanceReplaceOptions {
   readonly target: CharacterPartInstanceEditTarget;
   readonly source: CharacterPartVisualSource;
@@ -27,6 +34,7 @@ export interface CharacterPartInstanceReplaceOptions {
   readonly visibleBounds?: VisualLocalRect;
   readonly originalVisibleBounds?: VisualLocalRect;
   readonly isCurrent?: () => boolean;
+  readonly writeTarget?: CharacterPartAttachmentWriteTarget;
 }
 
 export function characterPartInstanceImageSource(asset: ImageAsset): CharacterPartVisualSource {
@@ -80,7 +88,7 @@ function pixelBounds(asset: ImageAsset, image: HTMLImageElement | undefined): Vi
 
 /** Both Inspector and an explicit Stage Part drop use the same guarded edit. */
 export async function replaceCharacterPartInstanceSource({
-  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, isCurrent,
+  target, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds, isCurrent, writeTarget = 'auto',
 }: CharacterPartInstanceReplaceOptions): Promise<boolean> {
   const active = () => targetCurrent(target) && (isCurrent?.() ?? true);
   if (!active()) return false;
@@ -125,27 +133,51 @@ export async function replaceCharacterPartInstanceSource({
     }
   }
   if (!active()) return false;
+  const key = writesAttachmentKey(target, writeTarget);
+  const input = { ...address, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds };
   return editorProjectStore.editProjectWithResult((project) => ({
-    project: new CharacterPartInstanceService().replace(project, {
-      ...address, source, sizeMode, allowRigidFallback, visibleBounds, originalVisibleBounds,
-    }),
+    project: key
+      ? new CharacterPartAttachmentEventService().setSource(project, { ...input, timeMs: target.timeMs })
+      : new CharacterPartInstanceService().replace(project, input),
     value: undefined,
   }), {
-    label: '替换角色实例部件',
+    label: key ? '添加部件换件点' : '替换角色实例部件',
     guard: { snapshot, projectInstanceId: scope.projectInstanceId, onStale: () => new Error('部件目标已变化。') },
   }).changed;
 }
 
-export function restoreCharacterPartInstanceSource(target: CharacterPartInstanceEditTarget): boolean {
+export function restoreCharacterPartInstanceSource(
+  target: CharacterPartInstanceEditTarget,
+  writeTarget: CharacterPartAttachmentWriteTarget = 'auto',
+): boolean {
   if (!targetCurrent(target)) return false;
   const { snapshot, scope, partId } = target;
+  const key = writesAttachmentKey(target, writeTarget);
+  const address = { shotId: scope.shotId, layerId: scope.layerId, partId };
   return editorProjectStore.editProjectWithResult((project) => ({
-    project: new CharacterPartInstanceService().restore(project, {
-      shotId: scope.shotId, layerId: scope.layerId, partId,
-    }),
+    project: key
+      ? new CharacterPartAttachmentEventService().setInherit(project, { ...address, timeMs: target.timeMs })
+      : new CharacterPartInstanceService().restore(project, address),
     value: undefined,
   }), {
-    label: '恢复角色实例部件',
+    label: key ? '插入恢复继承点' : '恢复角色实例部件',
     guard: { snapshot, projectInstanceId: scope.projectInstanceId, onStale: () => new Error('部件目标已变化。') },
+  }).changed;
+}
+
+export function deleteCharacterPartAttachmentAtTarget(
+  target: CharacterPartInstanceEditTarget, eventId: string,
+): boolean {
+  if (!targetCurrent(target)) return false;
+  const { snapshot, scope, partId } = target;
+  const stored = snapshot.project.shots.find(shot => shot.id === scope.shotId)?.timelineEvents.find(event =>
+    event.id === eventId && event.type === 'character-part-attachment' && event.layerId === scope.layerId && event.partId === partId);
+  if (!stored) return false;
+  return editorProjectStore.editProjectWithResult((project) => ({
+    project: new CharacterPartAttachmentEventService().delete(project, { shotId: scope.shotId, layerId: scope.layerId, eventId }),
+    value: undefined,
+  }), {
+    label: '删除部件换件点',
+    guard: { snapshot, projectInstanceId: scope.projectInstanceId, onStale: () => new Error('换件点目标已变化。') },
   }).changed;
 }

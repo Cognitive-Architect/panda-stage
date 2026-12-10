@@ -1,5 +1,6 @@
+import './character-part-attachment.css';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Replace, RotateCcw } from 'lucide-react';
+import { Replace, RotateCcw, Trash2 } from 'lucide-react';
 import {
   isFlaGraphicDefinition,
   type CharacterPartVisualSource,
@@ -16,27 +17,42 @@ import { useProjectImageThumbnails } from '../characters/CharacterIdentity';
 import {
   captureCharacterPartInstanceEditTarget,
   characterPartInstanceImageSource,
+  deleteCharacterPartAttachmentAtTarget,
   replaceCharacterPartInstanceSource,
   restoreCharacterPartInstanceSource,
   type CharacterPartInstanceEditTarget,
+  type CharacterPartAttachmentWriteTarget,
 } from '../characters/characterPartInstanceEdit';
 
 type SizeMode = 'fit' | 'original';
-type PickRequest = { target: CharacterPartInstanceEditTarget; sizeMode: SizeMode };
+type PickRequest = {
+  target: CharacterPartInstanceEditTarget;
+  sizeMode: SizeMode;
+  writeTarget: CharacterPartAttachmentWriteTarget;
+  currentSource: CharacterPartVisualSource;
+};
 type Replacement = PickRequest & { source: CharacterPartVisualSource };
 
 const EMPTY_IMAGES: readonly ImageAsset[] = [];
 
 export function CharacterPartInstanceSourceControl({
-  snapshot, partId, partName, source, overridden, disabled,
+  snapshot, partId, partName, source, baseSource, overridden, disabled, autoKey, activeKind, currentPointId, legalKeyFrame,
 }: {
   snapshot: EditorProjectSnapshot;
   partId: string;
   partName: string;
   source: CharacterPartVisualSource;
+  baseSource: CharacterPartVisualSource;
+  autoKey: boolean;
+  activeKind?: 'source' | 'inherit';
+  currentPointId?: string;
+  legalKeyFrame: boolean;
   overridden: boolean;
   disabled: boolean;
 }) {
+  const [writeTarget, setWriteTarget] = useState<CharacterPartAttachmentWriteTarget>('auto');
+  const keyMode = writeTarget === 'key' || (writeTarget === 'auto' && autoKey);
+  const canReplace = !disabled && (!keyMode || legalKeyFrame);
   const [picker, setPicker] = useState<PickRequest | null>(null);
   const [fallback, setFallback] = useState<Replacement | null>(null);
   const [busy, setBusy] = useState(false);
@@ -53,20 +69,24 @@ export function CharacterPartInstanceSourceControl({
   const graphics = useMemo(() => project.animations.filter(isFlaGraphicDefinition).filter(definition => Boolean(definition.structure)),
     [project.animations]);
   const { thumbnails, onThumbnailError } = useProjectImageThumbnails(projectRoot, picker ? images : EMPTY_IMAGES, project);
-  const currentValue: ResourceSwapValue = source.kind === 'image'
-    ? { kind: 'image', assetId: source.assetId }
-    : { kind: 'fla-graphic', animationId: source.animationId };
-  const sourceName = source.kind === 'image'
-    ? images.find(asset => asset.id === source.assetId)?.name
-    : project.animations.find(animation => animation.id === source.animationId)?.name;
+  const pickerIsKey = picker?.writeTarget === 'key' || (picker?.writeTarget === 'auto' && picker.target.autoKey);
+  const pickerSource = picker?.currentSource ?? baseSource;
+  const currentValue: ResourceSwapValue = pickerSource.kind === 'image'
+    ? { kind: 'image', assetId: pickerSource.assetId }
+    : { kind: 'fla-graphic', animationId: pickerSource.animationId };
+  const nameOf = (partSource: CharacterPartVisualSource) => partSource.kind === 'image'
+    ? images.find(asset => asset.id === partSource.assetId)?.name
+    : project.animations.find(animation => animation.id === partSource.animationId)?.name;
+  const sourceName = nameOf(source);
+  const baseName = nameOf(baseSource);
 
   const openPicker = (sizeMode: SizeMode, trigger: HTMLButtonElement) => {
     const target = captureCharacterPartInstanceEditTarget(partId);
-    if (!target || disabled || busy) return;
+    if (!target || !canReplace || busy) return;
     returnFocus.current = trigger;
     setError('');
     setFallback(null);
-    setPicker({ target, sizeMode });
+    setPicker({ target, sizeMode, writeTarget, currentSource: keyMode ? source : baseSource });
   };
 
   const submit = async (request: Replacement, allowRigidFallback = false) => {
@@ -91,7 +111,13 @@ export function CharacterPartInstanceSourceControl({
     const request = picker;
     setPicker(null);
     if (!request || disabled) return;
-    if (value.kind === 'image') {
+    const current = request.currentSource;
+    if ((value.kind === 'image' && current.kind === 'image' && value.assetId === current.assetId) ||
+        (value.kind === 'fla-graphic' && current.kind === 'fla-graphic' && value.animationId === current.animationId)) {
+      // Keeping the selected entry preserves its actual crop, node path,
+      // author frame and instance transforms, not just its library ID.
+      void submit({ ...request, source: current });
+    } else if (value.kind === 'image') {
       const asset = images.find(entry => entry.id === value.assetId);
       if (asset) void submit({ ...request, source: characterPartInstanceImageSource(asset) });
     } else {
@@ -101,35 +127,63 @@ export function CharacterPartInstanceSourceControl({
 
   const restore = () => {
     const target = captureCharacterPartInstanceEditTarget(partId);
-    if (!target || disabled || busy) return;
+    if (!target || !canReplace || busy) return;
     setError('');
     setFallback(null);
     try {
-      restoreCharacterPartInstanceSource(target);
+      restoreCharacterPartInstanceSource(target, writeTarget);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '无法恢复部件素材。');
     }
+  };
+
+  const deletePoint = () => {
+    const target = captureCharacterPartInstanceEditTarget(partId);
+    if (!target || !currentPointId || disabled || busy) return;
+    setError('');
+    setFallback(null);
+    try { deleteCharacterPartAttachmentAtTarget(target, currentPointId); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '无法删除换件点。'); }
   };
 
   return (
     <details className="right-inspector-section" data-testid="character-instance-source" open>
       <summary>部件素材</summary>
       {!sourceName && <p role="status">当前素材不可用，可选择新素材或恢复。</p>}
-      {sourceName && <div className="character-part-identity-copy"><span title={sourceName}>{sourceName}</span></div>}
+      {sourceName && <div className="character-part-identity-copy">
+        <span title={sourceName}>当前：{sourceName}{currentPointId ? ' · 此帧有换件点' : activeKind === 'source' ? ' · 沿用换件' : ''}</span>
+        {activeKind === 'source' && <span title={baseName}>基础：{baseName ?? '素材不可用'}</span>}
+      </div>}
       <div className="fla-subtree-action-row">
-        <Button type="button" variant="secondary" disabled={disabled || busy}
+        <label className="part-attachment-write-target">写入 <select aria-label="部件素材写入目标" value={writeTarget} disabled={disabled || busy}
+          onChange={event => {
+            setError('');
+            setFallback(null);
+            setWriteTarget(event.currentTarget.value as CharacterPartAttachmentWriteTarget);
+          }}>
+          <option value="auto">跟随自动关键帧（{autoKey ? '此帧' : '基础'}）</option>
+          <option value="base">实例基础</option>
+          <option value="key">此帧换件点</option>
+        </select></label>
+      </div>
+      <div className="fla-subtree-action-row">
+        <Button type="button" variant="secondary" disabled={!canReplace || busy}
           data-testid="character-instance-source-replace" onClick={event => openPicker('fit', event.currentTarget)}>
           <span className="ui-icon-label"><DecorativeIcon icon={Replace} size={15} /><span>替换</span></span>
         </Button>
-        <Button type="button" variant="secondary" disabled={disabled || busy}
+        <Button type="button" variant="secondary" disabled={!canReplace || busy}
           data-testid="character-instance-source-original" onClick={event => openPicker('original', event.currentTarget)}>
           原始尺寸替换
         </Button>
-        {overridden && (
-          <IconButton type="button" variant="secondary" disabled={disabled || busy}
-            aria-label="恢复基础素材" title="恢复基础素材" icon={<DecorativeIcon icon={RotateCcw} size={15} />}
+        {(overridden || keyMode) && (
+          <IconButton type="button" variant="secondary" disabled={!canReplace || busy}
+            aria-label={keyMode ? '在此帧恢复继承' : '恢复基础素材'} title={keyMode ? '在此帧恢复继承' : '恢复基础素材'}
+            icon={<DecorativeIcon icon={RotateCcw} size={15} />}
             data-testid="character-instance-source-restore" onClick={restore} />
         )}
+        {currentPointId && <IconButton type="button" variant="secondary" disabled={disabled || busy}
+          aria-label="删除此帧换件点" title="删除此帧换件点" icon={<DecorativeIcon icon={Trash2} size={15} />}
+          data-testid="character-instance-source-key-delete" onClick={deletePoint} />}
       </div>
       {busy && <span role="status">正在准备素材…</span>}
       {error && <p role="alert">{error}</p>}
@@ -145,8 +199,8 @@ export function CharacterPartInstanceSourceControl({
         <CharacterResourceSwapDialog open currentValue={currentValue}
           title={`替换素材 · ${partName}`} graphicDefinitions={graphics} graphicSelectionMode="definition"
           thumbnails={thumbnails} imageAssets={images} onThumbnailError={onThumbnailError}
-          returnFocusTo={returnFocus.current} allowSameValueConfirm={overridden &&
-            (source.kind === 'image' || (!source.nodePath && !source.regionRef && !source.regionVector))}
+          returnFocusTo={returnFocus.current} allowSameValueConfirm={Boolean(pickerIsKey || (overridden &&
+            (pickerSource.kind === 'image' || (!pickerSource.nodePath && !pickerSource.regionRef && !pickerSource.regionVector))))}
           onCancel={() => setPicker(null)} onConfirm={confirm} />
       )}
     </details>

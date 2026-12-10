@@ -6,10 +6,12 @@ import {
   type AnimationTargetRef,
   type AnimationTrack,
   type CharacterActionEvent,
+  type CharacterPartAttachmentEvent,
   type Layer,
   type OpacityEvent,
   type Project,
   type Shot,
+  type TimelineEvent,
 } from '../../../domain';
 import type { TimelineTrackFilter } from './timelineUiStore';
 
@@ -57,6 +59,12 @@ export interface TimelinePropertyGroupModel {
   readonly summaryTimesMs: readonly number[];
 }
 
+export interface TimelineAttachmentRowModel {
+  readonly partId: string;
+  readonly label: string;
+  readonly points: readonly CharacterPartAttachmentEvent[];
+}
+
 export interface TimelineObjectTrackModel {
   readonly layer: Layer;
   readonly isBackground: boolean;
@@ -66,6 +74,7 @@ export interface TimelineObjectTrackModel {
   readonly hasAnimation: boolean;
   readonly summaryKeyTimesMs: readonly number[];
   readonly actions: readonly CharacterActionEvent[];
+  readonly attachmentRows: readonly TimelineAttachmentRowModel[];
   readonly propertyGroups: readonly TimelinePropertyGroupModel[];
   readonly opacityRow: TimelineOpacityRowModel | null;
   readonly hasParentKeys: boolean;
@@ -118,14 +127,18 @@ function targetDisplayName(
 }
 
 export function collectLayerSummaryKeyTimes(layer: Layer, shot: Shot): number[] {
+  return collectLayerSummaryKeyTimesFromEvents(layer, shot.timelineEvents);
+}
+
+function collectLayerSummaryKeyTimesFromEvents(layer: Layer, events: readonly TimelineEvent[]): number[] {
   const timeKeys = new Set<number>(layerCompositeKeyTimes(layer));
   for (const track of layer.shotMotion?.tracks ?? []) {
     for (const key of track.keys) timeKeys.add(key.timeMs);
   }
   for (const key of layer.parentKeys ?? []) timeKeys.add(key.timeMs);
   for (const key of layer.depthKeys ?? []) timeKeys.add(key.timeMs);
-  for (const event of shot.timelineEvents) {
-    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action') {
+  for (const event of events) {
+    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action' && event.type !== 'character-part-attachment') {
       timeKeys.add(event.startMs);
       if ('endMs' in event && typeof event.endMs === 'number') {
         timeKeys.add(event.endMs);
@@ -206,26 +219,46 @@ export function buildTimelineTrackProjection({
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const batchSet = new Set(batchLayerIds);
   const sortedLayers = [...shot.layers].sort((a, b) => b.zIndex - a.zIndex);
+  const layerEvents = new Map<string, TimelineEvent[]>();
+  const attachmentPoints = new Map<string, Map<string, CharacterPartAttachmentEvent[]>>();
+  for (const event of shot.timelineEvents) {
+    if (!('layerId' in event)) continue;
+    if (event.type === 'character-part-attachment') {
+      let rows = attachmentPoints.get(event.layerId);
+      if (!rows) attachmentPoints.set(event.layerId, rows = new Map());
+      const points = rows.get(event.partId);
+      if (points) points.push(event);
+      else rows.set(event.partId, [event]);
+    } else {
+      const events = layerEvents.get(event.layerId);
+      if (events) events.push(event);
+      else layerEvents.set(event.layerId, [event]);
+    }
+  }
 
   const allModels: TimelineObjectTrackModel[] = sortedLayers.map((layer) => {
     const isBackground = layer.id === shot.backgroundLayerId;
     const isSelected = layer.id === selectedLayerId;
     const isBatchSelected = batchSet.has(layer.id);
-    const actions = shot.timelineEvents.filter(
+    const events = layerEvents.get(layer.id) ?? [];
+    const actions = events.filter(
       (event): event is CharacterActionEvent =>
-        event.type === 'character-action' && event.layerId === layer.id,
+        event.type === 'character-action',
     );
-    const opacityEvents = shot.timelineEvents.filter(
+    const opacityEvents = events.filter(
       (event): event is OpacityEvent =>
-        event.type === 'opacity' && event.layerId === layer.id && event.endMs > event.startMs,
+        event.type === 'opacity' && event.endMs > event.startMs,
     );
+    const attachmentRows = Array.from(attachmentPoints.get(layer.id) ?? [], ([partId, points]) => ({
+      partId,
+      label: targetDisplayName(project, layer, { kind: 'character-part', layerId: layer.id, partId }),
+      points: points.sort((a, b) => a.startMs - b.startMs),
+    }));
     const propertyGroups = buildPropertyGroups(project, layer);
-    const summaryKeyTimesMs = collectLayerSummaryKeyTimes(layer, shot);
+    const summaryKeyTimesMs = collectLayerSummaryKeyTimesFromEvents(layer, events);
     const hasParentKeys = Boolean(layer.parentKeys?.length);
     const hasDepthKeys = Boolean(layer.depthKeys?.length);
-    const hasNonActionEvents = shot.timelineEvents.some(
-      (event) => 'layerId' in event && event.layerId === layer.id && event.type !== 'character-action',
-    );
+    const hasNonActionEvents = attachmentRows.length > 0 || events.some((event) => event.type !== 'character-action');
     const hasAnimation =
       summaryKeyTimesMs.length > 0 ||
       actions.length > 0 ||
@@ -245,6 +278,7 @@ export function buildTimelineTrackProjection({
       hasAnimation,
       summaryKeyTimesMs,
       actions,
+      attachmentRows,
       propertyGroups,
       opacityRow:
         opacityEvents.length > 0
@@ -283,7 +317,9 @@ export function buildTimelineTrackProjection({
         const action = character?.actions?.find((cand) => cand.id === a.actionId);
         return (action?.name ?? a.actionId).toLocaleLowerCase().includes(normalizedQuery);
       });
-      if (!nameMatch && !groupMatch && !actionMatch) return false;
+      const attachmentMatch = model.attachmentRows.some((row) => row.label.toLocaleLowerCase().includes(normalizedQuery))
+        || (model.attachmentRows.length > 0 && '部件换件'.includes(normalizedQuery));
+      if (!nameMatch && !groupMatch && !actionMatch && !attachmentMatch) return false;
     }
     return true;
   });

@@ -5,7 +5,7 @@ import {
 } from '../constants';
 import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
 import { AnimationSourceRangeSchema } from './animationSourceRange';
-import { AnimationPlaybackSchema } from './layer';
+import { AnimationPlaybackSchema, CharacterPartInstanceVisualSchema } from './layer';
 import {
   FiniteNumberSchema,
   IdSchema,
@@ -241,9 +241,26 @@ export const GraphicPlaybackEventSchema = z.object({
   }
 });
 
+export const CharacterPartAttachmentSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('source'), visual: CharacterPartInstanceVisualSchema }),
+  z.strictObject({ kind: z.literal('inherit') }),
+]);
+
+export const CharacterPartAttachmentEventSchema = z.strictObject({
+  ...TimelineEventBaseShape,
+  type: z.literal('character-part-attachment'),
+  partId: IdSchema,
+  attachment: CharacterPartAttachmentSchema,
+}).superRefine((event, context) => {
+  if (event.startMs !== event.endMs) {
+    context.addIssue({ code: 'custom', path: ['endMs'], message: 'Character Part attachment switches are point events.' });
+  }
+});
+
 export const TimelineEventSchema = z.discriminatedUnion('type', [
   ...timelineEventV40Options,
   GraphicPlaybackEventSchema,
+  CharacterPartAttachmentEventSchema,
 ]).superRefine(validateRange);
 
 export type MoveEvent = z.infer<typeof MoveEventSchema>;
@@ -258,4 +275,6 @@ export type MouthPoseEvent = z.infer<typeof MouthPoseEventSchema>;
 export type CharacterActionEvent = z.infer<typeof CharacterActionEventSchema>;
 export type GraphicFrameEvent = z.infer<typeof GraphicFrameEventSchema>;
 export type GraphicPlaybackEvent = z.infer<typeof GraphicPlaybackEventSchema>;
+export type CharacterPartAttachment = z.infer<typeof CharacterPartAttachmentSchema>;
+export type CharacterPartAttachmentEvent = z.infer<typeof CharacterPartAttachmentEventSchema>;
 export type TimelineEvent = z.infer<typeof TimelineEventSchema>;

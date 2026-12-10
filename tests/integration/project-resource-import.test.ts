@@ -279,7 +279,7 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
-  it('copies an instance-only Graphic and its nested pixels from a Shot template onto disk (RF-P6.2 S01)', async () => {
+  it.each(['instance override', 'attachment key'] as const)('copies a Graphic used only by an %s and its nested pixels from a Shot template onto disk', async (owner) => {
     const dir = await makeTempDir('panda-p62-part-override-import-');
     const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
     const graphic = sourceProject.animations[0] as FlaGraphicDefinition;
@@ -339,12 +339,22 @@ describe('ProjectResourceImportService integration', () => {
     const partId = character.parts[0]!.partId;
     const draft = structuredClone(second.project);
     const a = draft.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
-    a.characterPartOverrides = {
-      [partId]: { visual: {
-        source: { kind: 'fla-graphic', animationId: replacementId },
-        alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
-      } },
+    const visual = {
+      source: { kind: 'fla-graphic' as const, animationId: replacementId },
+      alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
     };
+    const sourceKeyId = randomUUID();
+    const inheritKeyId = randomUUID();
+    if (owner === 'instance override') {
+      a.characterPartOverrides = { [partId]: { visual } };
+    } else {
+      draft.shots[0]!.timelineEvents.push(
+        { type: 'character-part-attachment', id: sourceKeyId, layerId: a.id, partId,
+          startMs: 500, endMs: 500, attachment: { kind: 'source', visual } },
+        { type: 'character-part-attachment', id: inheritKeyId, layerId: a.id, partId,
+          startMs: 1500, endMs: 1500, attachment: { kind: 'inherit' } },
+      );
+    }
     const source = shots.saveShotTemplate(ProjectSchema.parse(draft), shotId, { name: 'Painted Part' });
     const template = source.shotTemplates![0]!;
     const sourceDocument = JSON.stringify(source);
@@ -363,16 +373,38 @@ describe('ProjectResourceImportService integration', () => {
     });
     const reopened = await projectService.openReadOnly(targetRoot);
     expect(reopened.project).toEqual(output.project);
-    const pastedLayers = reopened.project.shots[0]!.layers;
-    const pastedA = pastedLayers.find((layer) => layer.characterPartOverrides)!;
+    const pastedShot = reopened.project.shots[0]!;
+    const pastedLayers = pastedShot.layers;
+    const attachmentKeys = pastedShot.timelineEvents.filter((event) => event.type === 'character-part-attachment');
+    const sourceKey = attachmentKeys.find((event) => event.attachment.kind === 'source');
+    const pastedA = pastedLayers.find((layer) =>
+      owner === 'attachment key' ? layer.id === sourceKey?.layerId : !!layer.characterPartOverrides)!;
     const pastedB = pastedLayers.find((layer) => layer.source.kind === 'character' && layer.id !== pastedA.id)!;
     expect(pastedA.id).not.toBe(first.layer.id);
     expect(pastedB.id).not.toBe(second.layer.id);
     expect(pastedB.source).toEqual(pastedA.source);
     expect(pastedB.characterPartOverrides).toBeUndefined();
-    const [newPartId, override] = Object.entries(pastedA.characterPartOverrides!)[0]!;
+    let newPartId;
+    let nestedSource;
+    if (owner === 'attachment key') {
+      if (sourceKey?.attachment.kind !== 'source') throw new Error('Missing remapped attachment key');
+      expect(attachmentKeys).toHaveLength(2);
+      expect(sourceKey.id).not.toBe(sourceKeyId);
+      const inheritKey = attachmentKeys.find((event) => event.attachment.kind === 'inherit')!;
+      expect(inheritKey.id).not.toBe(inheritKeyId);
+      expect(inheritKey).toMatchObject({ layerId: pastedA.id, partId: sourceKey.partId, startMs: 1500, endMs: 1500 });
+      expect(sourceKey).toMatchObject({ startMs: 500, endMs: 500, attachment: { visual: { alignment: visual.alignment } } });
+      expect(pastedA.characterPartOverrides).toBeUndefined();
+      newPartId = sourceKey.partId;
+      nestedSource = sourceKey.attachment.visual.source;
+    } else {
+      const [partId, override] = Object.entries(pastedA.characterPartOverrides!)[0]!;
+      newPartId = partId;
+      nestedSource = override.visual?.source;
+    }
     expect(newPartId).not.toBe(partId);
-    const nestedSource = override.visual?.source;
+    const pastedCharacter = reopened.project.characters.find(({ id }) => pastedA.source.kind === 'character' && id === pastedA.source.characterId);
+    expect(pastedCharacter?.mode === 'adaptive-parts' && pastedCharacter.parts.some(({ partId }) => partId === newPartId)).toBe(true);
     if (nestedSource?.kind !== 'fla-graphic') throw new Error('Missing remapped Graphic instance source');
     expect(nestedSource.animationId).not.toBe(replacementId);
     const nestedBitmap = reopened.project.assets.find(({ name }) => name === 'Replacement bitmap')!;

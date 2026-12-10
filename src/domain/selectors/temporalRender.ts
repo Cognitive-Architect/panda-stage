@@ -12,6 +12,8 @@ import { isFlaGraphicDefinition } from '../models/animation';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
+import type { CharacterPartAttachmentEvent } from '../models/timeline-event';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import {
   evaluateLayerPreTrackState,
@@ -118,14 +120,41 @@ export function resolveTalkingHeadMotionTransform(
   };
 }
 
-function* characterPartReplacementSources(project: Project, layer: Layer): Iterable<CharacterPartVisualSource> {
-  if (layer.source.kind !== 'character' || !layer.characterPartOverrides) return;
+function partEventsByLayer(shot: Shot): ReadonlyMap<string, CharacterPartAttachmentEvent[]> {
+  const grouped = new Map<string, CharacterPartAttachmentEvent[]>();
+  for (const event of shot.timelineEvents) {
+    if (event.type !== 'character-part-attachment') continue;
+    const bucket = grouped.get(event.layerId);
+    if (bucket) bucket.push(event);
+    else grouped.set(event.layerId, [event]);
+  }
+  return grouped;
+}
+
+function* characterPartReplacementSources(
+  project: Project, layer: Layer, events: readonly CharacterPartAttachmentEvent[] = [], timeMs?: number,
+): Iterable<CharacterPartVisualSource> {
+  if (layer.source.kind !== 'character' || (!layer.characterPartOverrides && !events.length)) return;
   const owner = layer.source.characterId;
   const character = project.characters.find(entry => entry.id === owner);
   if (character?.mode !== 'adaptive-parts') return;
   const protectedParts = characterBoneProtectedPartIds(character);
-  for (const [partId, override] of Object.entries(layer.characterPartOverrides)) {
-    if (override.visual && !protectedParts.has(partId)) yield override.visual.source;
+  const bases = layer.characterPartOverrides ?? {};
+  if (timeMs === undefined) {
+    for (const [partId, override] of Object.entries(bases)) {
+      if (override.visual && !protectedParts.has(partId)) yield override.visual.source;
+    }
+    for (const event of events) {
+      if (event.attachment.kind === 'source' && !protectedParts.has(event.partId)) yield event.attachment.visual.source;
+    }
+    return;
+  }
+  const active = resolveCharacterPartAttachmentsAtTime(events, layer.id, timeMs);
+  for (const partId of new Set([...Object.keys(bases), ...active.keys()])) {
+    if (protectedParts.has(partId)) continue;
+    const attachment = active.get(partId)?.attachment;
+    const visual = attachment?.kind === 'source' ? attachment.visual : bases[partId]?.visual;
+    if (visual) yield visual.source;
   }
 }
 
@@ -145,6 +174,18 @@ function partGraphicResourceIds(
     ? selectFlaGraphicSubtreeVisual(visual, source.nodePath, { regionRef: source.regionRef, regionVector: source.regionVector })
     : visual;
   return scoped.resourceAssetIds;
+}
+
+function syntheticGraphicVideoAsset(project: Project, assetId: string): ImageAsset | null {
+  const frame = parseFlaVideoFrameAssetKey(assetId);
+  if (!frame) return null;
+  const video = project.assets.find(candidate => candidate.id === frame.assetId);
+  if (video?.kind !== 'video') return null;
+  return {
+    id: assetId, kind: 'image', name: video.name, relativePath: video.relativePath,
+    mimeType: 'image/png', ...(video.sha256 ? { sha256: video.sha256 } : {}),
+    width: video.width, height: video.height, usage: 'uncategorized', keywords: [],
+  };
 }
 
 /**
@@ -175,11 +216,16 @@ export function listShotRuntimeImageAssets(
   const addImage = (assetId: string): void => {
     const asset = assetIndex.get(assetId);
     if (asset?.kind === 'image') assets.set(asset.id, asset);
+    else {
+      const synthetic = syntheticGraphicVideoAsset(project, assetId);
+      if (synthetic) assets.set(assetId, synthetic);
+    }
   };
   // A baked action on the first frame can hide a normal Character Part.
   // Its replacement still needs to be ready when that action ends.
+  const attachmentEvents = partEventsByLayer(shot);
   for (const layer of shot.layers) {
-    for (const source of characterPartReplacementSources(project, layer)) {
+    for (const source of characterPartReplacementSources(project, layer, attachmentEvents.get(layer.id))) {
       if (source.kind === 'image') {
         addImage(source.assetId);
         continue;
@@ -258,47 +304,37 @@ export function listShotGraphicImageAssetsAtTime(project: Project, shot: Shot, t
   const graphics = new Map(project.animations.filter(isFlaGraphicDefinition).map((entry) => [entry.id, entry]));
   const needed = new Set<string>();
   const syntheticVideoFrames = new Map<string, ImageAsset>();
+  const addFrameResource = (assetId: string): void => {
+    const synthetic = syntheticGraphicVideoAsset(project, assetId);
+    if (synthetic) syntheticVideoFrames.set(assetId, synthetic);
+    else needed.add(assetId);
+  };
+  const attachmentEvents = partEventsByLayer(shot);
+  const shotTimeMs = Math.max(0, Math.min(Math.round(timeMs), shot.durationMs));
   for (const layer of shot.layers) {
     if (layer.source.kind === 'character') {
-      for (const source of characterPartReplacementSources(project, layer)) {
+      for (const source of characterPartReplacementSources(project, layer, attachmentEvents.get(layer.id), shotTimeMs)) {
         if (source.kind !== 'fla-graphic') continue;
         const definition = graphics.get(source.animationId);
         if (!definition) continue;
         const playback = !source.nodePath && hasFlaGraphicTemporalPlayback(definition)
           ? resolveAnimationPlaybackFrameState(
               definition, layer.startTimeMs ?? 0, 0, { mode: 'loop', endBehavior: 'hold' },
-              Math.max(0, Math.min(Math.round(timeMs), shot.durationMs)),
+              shotTimeMs,
             )
           : null;
         const ordinal = source.nodePath
           ? source.poseFrameOrdinal ?? definition.frames[0]?.ordinal ?? 0
           : playback?.frame.ordinal ?? definition.frames[0]?.ordinal ?? 0;
-        for (const id of partGraphicResourceIds(definition, source, ordinal, playback?.internalTimeMs)) needed.add(id);
+        for (const id of partGraphicResourceIds(definition, source, ordinal, playback?.internalTimeMs)) addFrameResource(id);
       }
       continue;
     }
     if (layer.source.kind === 'video') {
       const evaluated = evaluateLayerPreTrackState(shot, layer, timeMs, project);
       if (!evaluated.visible || !evaluated.assetId) continue;
-      const videoFrame = parseFlaVideoFrameAssetKey(evaluated.assetId);
-      if (!videoFrame) continue;
-      const videoAsset = project.assets.find(
-        (candidate) => candidate.id === videoFrame.assetId && candidate.kind === 'video',
-      );
-      if (videoAsset?.kind === 'video') {
-        syntheticVideoFrames.set(evaluated.assetId, {
-          id: evaluated.assetId,
-          kind: 'image',
-          name: videoAsset.name,
-          relativePath: videoAsset.relativePath,
-          mimeType: 'image/png',
-          ...(videoAsset.sha256 ? { sha256: videoAsset.sha256 } : {}),
-          width: videoAsset.width,
-          height: videoAsset.height,
-          usage: 'uncategorized',
-          keywords: [],
-        });
-      }
+      const synthetic = syntheticGraphicVideoAsset(project, evaluated.assetId);
+      if (synthetic) syntheticVideoFrames.set(evaluated.assetId, synthetic);
       continue;
     }
     const definition = layer.source.kind === 'animation' ? graphics.get(layer.source.animationId) : undefined;
@@ -315,7 +351,7 @@ export function listShotGraphicImageAssetsAtTime(project: Project, shot: Shot, t
       instanceShapeOverrides: layer.flaGraphicInstanceShapeOverrides,
       instanceTextOverrides: layer.flaGraphicInstanceTextOverrides,
     });
-    for (const assetId of visual?.resourceAssetIds ?? []) needed.add(assetId);
+    for (const assetId of visual?.resourceAssetIds ?? []) addFrameResource(assetId);
   }
   return [
     ...project.assets.filter((asset): asset is ImageAsset => asset.kind === 'image' && needed.has(asset.id)),

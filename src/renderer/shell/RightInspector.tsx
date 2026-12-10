@@ -16,11 +16,15 @@ import {
   useSyncExternalStore,
 } from 'react';
 import {
+  characterBoneProtectedPartIds,
   isFlaGraphicDefinition,
   isLegacyCharacterImageLayer,
   resolveCharacterPartVisualSource,
+  resolveCharacterPartAttachmentAtTime,
+  resolveTimelineFrameTime,
   type Asset,
   type CharacterFaceGraphicSource,
+  type CharacterPartVisualSource,
   type Layer,
 } from '../../domain';
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
@@ -142,6 +146,7 @@ export function getRightInspectorLayerSummary(
   layer: Layer | null,
   partId?: string | null,
   nodeId?: CharacterNodeId | null,
+  effectivePartSource?: CharacterPartVisualSource,
 ): RightInspectorLayerSummary {
   if (!layer || !snapshot) {
     return { asset: null, typeLabel: '图层' };
@@ -190,7 +195,7 @@ export function getRightInspectorLayerSummary(
   if (character?.mode === 'adaptive-parts' && partId) {
     const part = character.parts.find(candidate => candidate.partId === partId);
     const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
-    const visualSource = layer.characterPartOverrides?.[partId]?.visual?.source
+    const visualSource = effectivePartSource ?? layer.characterPartOverrides?.[partId]?.visual?.source
       ?? clip?.adaptiveBasis.parts.find(basis => basis.target.partId === partId)?.visualSource
       ?? (part ? resolveCharacterPartVisualSource(part) : undefined);
     const assetId = visualSource?.kind === 'image' ? visualSource.assetId
@@ -200,7 +205,7 @@ export function getRightInspectorLayerSummary(
       asset: snapshot.project.assets.find(candidate => candidate.id === assetId) ?? null,
       typeLabel: '角色图层',
       partVisualKind: visualSource?.kind,
-      ...(visualSource?.kind === 'fla-graphic' && layer.characterPartOverrides?.[partId]?.visual ? {
+      ...(visualSource?.kind === 'fla-graphic' && (effectivePartSource || layer.characterPartOverrides?.[partId]?.visual) ? {
         graphicSource: { kind: 'fla-graphic', animationId: visualSource.animationId, firstFrame: visualSource.poseFrameOrdinal ?? 0 },
       } : {}),
     };
@@ -491,13 +496,32 @@ export function RightInspector({
     : undefined;
   const instancePartOverride = selectedPartId && editingCharacterInstance
     ? selection.layer?.characterPartOverrides?.[selectedPartId]?.visual : undefined;
-  const instancePartSource = instancePartOverride?.source ?? instancePartBaseSource;
+  const instanceCharacter = snapshot && instanceEditScope
+    ? snapshot.project.characters.find(character => character.id === instanceEditScope.characterId)
+    : undefined;
+  const protectedInstancePart = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
+    characterBoneProtectedPartIds(instanceCharacter).has(selectedPartId));
+  const instanceBaseSource = protectedInstancePart ? instancePartBaseSource : instancePartOverride?.source ?? instancePartBaseSource;
+  const attachment = selectedPartId && editingCharacterInstance && currentShot && selection.layer && !protectedInstancePart
+    ? resolveCharacterPartAttachmentAtTime(currentShot.timelineEvents, selection.layer.id, selectedPartId, motionUi.currentTimeMs)
+    : undefined;
+  const instancePartSource = attachment?.attachment.kind === 'source'
+    ? attachment.attachment.visual.source : instanceBaseSource;
+  const snappedAttachmentTime = currentShot && motionUi.currentTimeMs < currentShot.durationMs
+    ? resolveTimelineFrameTime(motionUi.currentTimeMs, currentShot.durationMs) : undefined;
+  const legalAttachmentKeyFrame = currentShot !== undefined && snappedAttachmentTime !== undefined &&
+    snappedAttachmentTime < currentShot.durationMs;
+  const currentAttachmentPoint = legalAttachmentKeyFrame && editingCharacterInstance && selectedPartId && selection.layer && currentShot
+    ? currentShot.timelineEvents.find(event => event.type === 'character-part-attachment' &&
+      event.layerId === selection.layer!.id && event.partId === selectedPartId && event.startMs === snappedAttachmentTime)
+    : undefined;
   const motionNode = isCharacterNodeMotionEditable(selectedNode) ? selectedNode : undefined;
   const layerSummary = getRightInspectorLayerSummary(
     snapshot,
     selection.layer,
     selectedPartId,
     selectedNodeId,
+    attachment?.attachment.kind === 'source' || protectedInstancePart ? instancePartSource : undefined,
   );
   const structuredSelection = useStructuredGraphicSelection();
   const ordinaryImage = embedded && compactPresentation && selection.state !== 'background' &&
@@ -1303,11 +1327,17 @@ export function RightInspector({
           </div>
         );
       })()}
-      {layerInspectorActive && editingCharacterInstance && instancePartSource && snapshot && selectedPartId && selectedNode && (
+      {layerInspectorActive && editingCharacterInstance && protectedInstancePart && (
+        <p role="status">此部件由角色表情、口型或随头控制。</p>
+      )}
+      {layerInspectorActive && editingCharacterInstance && !protectedInstancePart && instancePartSource && instanceBaseSource && snapshot && selectedPartId && selectedNode && (
         <CharacterPartInstanceSourceControl
           key={JSON.stringify([projectInstance, currentShotId, selectedLayerId, selectedPartId])}
           snapshot={snapshot} partId={selectedPartId} partName={selectedNode.name}
-          source={instancePartSource} overridden={Boolean(instancePartOverride)} disabled={editingSuspended || Boolean(selection.layer?.locked)} />
+          source={instancePartSource} baseSource={instanceBaseSource} overridden={Boolean(instancePartOverride)}
+          autoKey={motionUi.characterMotionAutoKey} activeKind={attachment?.attachment.kind}
+          currentPointId={currentAttachmentPoint?.id} legalKeyFrame={legalAttachmentKeyFrame}
+          disabled={editingSuspended || Boolean(selection.layer?.locked)} />
       )}
       {layerInspectorActive && <>
       {dockedCharacter && boneControl ? (

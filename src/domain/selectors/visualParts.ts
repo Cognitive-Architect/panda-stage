@@ -1834,12 +1834,27 @@ export function resolveLayerVisualParts(
     const replacements = new Map<string, CharacterPartInstanceVisual>();
     const rigidPartIds = new Set<string>();
     const originalBitmapFallbackIds = new Set<string>();
-    if (partOverrides) {
-      for (const [partId, entry] of Object.entries(partOverrides)) {
-        if (protectedParts.has(partId) || !entry.visual ||
-            !isCharacterPartInstanceSourceAvailable(project, entry.visual.source, isImageUnavailable)) continue;
-        replacements.set(partId, entry.visual);
-        if (entry.visual.deformation === 'rigid') rigidPartIds.add(partId);
+    if (partOverrides || evaluated.characterPartAttachments?.length) {
+      const active = new Map(evaluated.characterPartAttachments?.map(event => [event.partId, event.attachment]));
+      const partIds = new Set([...Object.keys(partOverrides ?? {}), ...active.keys()]);
+      for (const partId of partIds) {
+        if (protectedParts.has(partId)) continue;
+        const attachment = active.get(partId);
+        const authoredBase = partOverrides?.[partId]?.visual;
+        const requested = attachment?.kind === 'source' ? attachment.visual : authoredBase;
+        // If an authored source file is temporarily lost, fall back locally to
+        // the instance base, then the original Part. Keep the key intact.
+        const visual = requested &&
+            isCharacterPartInstanceSourceAvailable(project, requested.source, isImageUnavailable)
+          ? requested
+          : authoredBase && isCharacterPartInstanceSourceAvailable(project, authoredBase.source, isImageUnavailable)
+            ? authoredBase : undefined;
+        if (!visual) continue;
+        replacements.set(partId, visual);
+        if (visual.deformation === 'rigid') rigidPartIds.add(partId);
+        if (authoredBase && authoredBase !== visual && authoredBase.source.kind === 'image') {
+          originalBitmapFallbackIds.add(authoredBase.source.assetId);
+        }
         const original = characterPartInstanceBase(project, layer, character, partId)?.source;
         if (original?.kind === 'image') originalBitmapFallbackIds.add(original.assetId);
       }
@@ -1917,14 +1932,14 @@ export function resolveLayerVisualParts(
         ...(poses ? { poses } : {}),
       });
     } else {
-      if (partOverrides) {
+      if (partOverrides || replacements.size) {
         // Keep the source pose and fixed Character anchor untouched; only the
         // displayed Part transforms and source point mapping are replaced.
         visualDefinition = {
           sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
           parts: character.parts.map(part => {
             const partId = part.partId;
-            const adjustment = protectedParts.has(partId) ? undefined : partOverrides[partId]?.adjustment;
+            const adjustment = protectedParts.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
             const replacement = replacements.get(partId);
             const base = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
             const reference = adjustment ? characterPartInstanceBase(project, layer, character, partId) : undefined;

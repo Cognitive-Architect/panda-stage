@@ -153,6 +153,8 @@ function referenceLabelsForShot(
 
 function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
   const times = new Set<number>([0]);
+  const attachmentLayerIds = new Set(shot.timelineEvents.flatMap((event) =>
+    event.type === 'character-part-attachment' ? [event.layerId] : []));
   for (const event of shot.timelineEvents) {
     if (
       event.type === 'expression' ||
@@ -160,10 +162,18 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
       event.type === 'mouth-cue' ||
       event.type === 'graphic-frame' ||
       event.type === 'graphic-playback' ||
+      event.type === 'character-part-attachment' ||
       event.type === 'mouth-pose'
     ) {
       times.add(event.startMs);
       if (event.type === 'mouth-pose' || event.type === 'graphic-playback') times.add(event.endMs);
+    }
+  }
+  // A baked Character action can hide the Parts at a switch point; as its
+  // half-open interval ends, sample what the formal renderer actually reveals.
+  for (const event of shot.timelineEvents) {
+    if (event.type === 'character-action' && attachmentLayerIds.has(event.layerId) && event.endMs < shot.durationMs) {
+      times.add(event.endMs);
     }
   }
   for (const layer of shot.layers) {
@@ -406,10 +416,14 @@ function addShotAnimationMedia(
           (candidate) => candidate.id === layerSource.characterId,
         );
         if (character?.mode === 'adaptive-parts') {
-          const protectedParts = layer?.characterPartOverrides ? characterBoneProtectedPartIds(character) : undefined;
+          const activeAttachments = evaluatedLayer.characterPartAttachments ?? [];
+          const protectedParts = layer?.characterPartOverrides || activeAttachments.length
+            ? characterBoneProtectedPartIds(character) : undefined;
           const overrideSources = Object.entries(layer?.characterPartOverrides ?? {}).flatMap(([partId, entry]) =>
             entry.visual && !protectedParts?.has(partId) ? [entry.visual.source] : []);
-          for (const visualSource of [...character.parts.map(resolveCharacterPartVisualSource), ...overrideSources]) {
+          const attachmentSources = activeAttachments.flatMap(({ partId, attachment }) =>
+            attachment.kind === 'source' && !protectedParts?.has(partId) ? [attachment.visual.source] : []);
+          for (const visualSource of [...character.parts.map(resolveCharacterPartVisualSource), ...overrideSources, ...attachmentSources]) {
             if (visualSource.kind === 'fla-graphic') {
               if (!visualSource.nodePath) {
                 if (!visualSource.regionRef && !visualSource.regionVector) {

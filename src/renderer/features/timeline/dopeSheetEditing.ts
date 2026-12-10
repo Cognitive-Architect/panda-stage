@@ -16,6 +16,7 @@ import {
   type AnimationProperty,
   type AnimationTargetRef,
   type DiscreteKeyConflictPolicy,
+  type CharacterPartAttachmentEvent,
   type DiscretePropertyKeyClipboard,
   type DiscretePropertyKeyRef,
   type Project,
@@ -30,27 +31,53 @@ import {
 } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 
-interface ScopedDopeSheetClipboard {
-  readonly projectInstanceId: number | null;
-  readonly clipboard: DiscretePropertyKeyClipboard;
+export interface PartAttachmentClipboard {
+  readonly shotId: string;
+  readonly events: readonly CharacterPartAttachmentEvent[];
 }
 
-let activeClipboard: ScopedDopeSheetClipboard | null = null;
+type DopeSheetClipboard = { kind: 'property-key'; value: DiscretePropertyKeyClipboard } |
+  { kind: 'part-attachment'; value: PartAttachmentClipboard };
+
+let activeClipboard: { readonly projectInstanceId: number | null; readonly clipboard: DopeSheetClipboard } | null = null;
+const clipboardListeners = new Set<() => void>();
+
+export function subscribeDopeSheetClipboard(listener: () => void): () => void {
+  clipboardListeners.add(listener);
+  return () => { clipboardListeners.delete(listener); };
+}
+
+function setClipboard(clipboard: DopeSheetClipboard | null): void {
+  activeClipboard = clipboard ? { projectInstanceId: editorProjectStore.getProjectInstanceId(), clipboard } : null;
+  for (const listener of clipboardListeners) listener();
+}
+
+function getClipboard(): DopeSheetClipboard | null {
+  if (activeClipboard && activeClipboard.projectInstanceId !== editorProjectStore.getProjectInstanceId()) {
+    activeClipboard = null;
+  }
+  return activeClipboard?.clipboard ?? null;
+}
 
 export function getDopeSheetClipboard(): DiscretePropertyKeyClipboard | null {
-  if (!activeClipboard) return null;
-  if (activeClipboard.projectInstanceId !== editorProjectStore.getProjectInstanceId()) {
-    activeClipboard = null;
-    return null;
-  }
-  return activeClipboard.clipboard;
+  const clipboard = getClipboard();
+  return clipboard?.kind === 'property-key' ? clipboard.value : null;
+}
+
+export function getPartAttachmentClipboard(): PartAttachmentClipboard | null {
+  const clipboard = getClipboard();
+  return clipboard?.kind === 'part-attachment' ? clipboard.value : null;
+}
+
+export function setPartAttachmentClipboard(value: PartAttachmentClipboard): void {
+  setClipboard({ kind: 'part-attachment', value });
 }
 
 export function clearDopeSheetClipboard(): void {
-  activeClipboard = null;
+  setClipboard(null);
 }
 
-function isLiveTransactionValid(
+export function isLiveTransactionValid(
   expectedSnapshot: EditorProjectSnapshot,
   expectedInstanceId: number | null,
   expectedShotId: string,
@@ -260,10 +287,7 @@ export function copySelectedDiscreteKeys(
   keys: readonly DiscretePropertyKeyRef[],
 ): DiscretePropertyKeyClipboard {
   const clipboard = copyDiscretePropertyKeys(project, { shotId, keys });
-  activeClipboard = {
-    projectInstanceId: editorProjectStore.getProjectInstanceId(),
-    clipboard,
-  };
+  setClipboard({ kind: 'property-key', value: clipboard });
   return clipboard;
 }
 

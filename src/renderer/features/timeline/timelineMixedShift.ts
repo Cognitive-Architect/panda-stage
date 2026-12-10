@@ -36,6 +36,7 @@ export interface MixedTimelineShiftPlan {
   readonly requestedDeltaMs: number;
   readonly effectiveDeltaMs: number;
   readonly clamped: boolean;
+  readonly frameSnapped: boolean;
   readonly changed: boolean;
   readonly discreteKeyPlan: DiscretePropertyKeyMovePlan | null;
   readonly crossTypePlan: CrossTypeBatchShiftPlan | null;
@@ -83,19 +84,19 @@ export function timelineClipRefsForTimeItems(
  * exactly. One second (TIMELINE_FPS frames) always preserves each rounding phase.
  */
 function nearestCommonKeyShift(
-  sourceTimes: readonly number[],
+  sourceKeys: readonly { timeMs: number; firstFrame: number }[],
   requested: number,
   minDeltaMs: number,
   maxDeltaMs: number,
 ): { deltaFrames: number; deltaMs: number } {
-  const anchor = sourceTimes[0]!;
+  const anchor = sourceKeys[0]!.timeMs;
   const anchorFrame = frameIndexForTimeMs(anchor);
   const preferredFrame = frameIndexForTimeMs(anchor + requested);
-  const keys = sourceTimes.map((timeMs) => ({ timeMs, frame: frameIndexForTimeMs(timeMs) }));
+  const keys = sourceKeys.map((key) => ({ ...key, frame: frameIndexForTimeMs(key.timeMs) }));
   let best = { deltaFrames: 0, deltaMs: 0 };
   let bestDistance = Math.abs(requested);
   for (let frame = preferredFrame - TIMELINE_FPS; frame <= preferredFrame + TIMELINE_FPS; frame += 1) {
-    if (frame <= 0) continue;
+    if (frame < 0) continue;
     const deltaMs = frameTimeMs(frame) - anchor;
     const distance = Math.abs(deltaMs - requested);
     if (
@@ -105,7 +106,7 @@ function nearestCommonKeyShift(
     ) continue;
     const deltaFrames = frame - anchorFrame;
     if (keys.some((key) =>
-      key.frame + deltaFrames <= 0 || frameTimeMs(key.frame + deltaFrames) - key.timeMs !== deltaMs,
+      key.frame + deltaFrames < key.firstFrame || frameTimeMs(key.frame + deltaFrames) - key.timeMs !== deltaMs,
     )) continue;
     best = { deltaFrames, deltaMs };
     bestDistance = distance;
@@ -117,9 +118,10 @@ function crossTypeInput(
   shotId: string,
   clips: readonly TimelineClipRef[],
   sharedClipPolicy: SharedAudioClipPolicy | undefined,
+  attachmentEventIds: readonly string[],
 ): Omit<CrossTypeBatchShiftInput, 'deltaMs'> | null {
   const dialogueIds = clips.filter((ref) => ref.kind === 'dialogue').map((ref) => ref.clipId);
-  const eventIds = clips.filter((ref) => ref.kind === 'character-action').map((ref) => ref.clipId);
+  const eventIds = [...clips.filter((ref) => ref.kind === 'character-action').map((ref) => ref.clipId), ...attachmentEventIds];
   return dialogueIds.length > 0 || eventIds.length > 0
     ? { shotId, dialogueIds, eventIds, sharedClipPolicy, boundaryMode: 'reject' }
     : null;
@@ -141,7 +143,37 @@ export function planMixedTimelineShift(
   const clips = timelineClipRefsForTimeItems(project, shotId, items);
   const standaloneAudioClipIds = clips
     .filter((ref) => ref.kind === 'bgm' || ref.kind === 'sfx').map((ref) => ref.clipId);
-  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy);
+  const attachmentRefs = items.filter((item) => item.kind === 'part-attachment');
+  const attachmentsById = new Map(attachmentRefs.length > 0
+    ? shot.timelineEvents.filter((event) => event.type === 'character-part-attachment').map((event) => [event.id, event])
+    : []);
+  const attachmentPoints = attachmentRefs.map(({ layerId, partId, eventId }) => {
+    const event = attachmentsById.get(eventId);
+    if (!event || event.layerId !== layerId || event.partId !== partId) throw new Error('找不到选中的部件换件点。');
+    return event.startMs;
+  });
+  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy, attachmentRefs.map(({ eventId }) => eventId));
+  if (crossInput && attachmentRefs.length > 0 && discreteKeys.length === 0 && clips.length === 0) {
+    // Rounded 24fps timestamps do not always move by the same millisecond
+    // count. A point-only batch can share one frame step instead.
+    const crossTypePlan = batchService.planCrossTypeShift(project, {
+      ...crossInput, deltaMs: roundedDelta, boundaryMode: 'clamp',
+    });
+    if (crossTypePlan.skipped.length) throw new Error(crossTypePlan.skipped[0]!.reason);
+    const totalParticipants = crossTypePlan.changedCount;
+    return {
+      shotId,
+      requestedDeltaMs: roundedDelta,
+      effectiveDeltaMs: crossTypePlan.deltaMs,
+      clamped: crossTypePlan.deltaMs !== roundedDelta,
+      frameSnapped: true,
+      changed: totalParticipants > 0,
+      discreteKeyPlan: null,
+      crossTypePlan,
+      standaloneAudioClipIds,
+      totalParticipants,
+    };
+  }
   const clipBounds = clips.length > 0
     ? planClipGroupMove(project, {
         shotId, clips, requestedDeltaMs: 0, sharedAudioClipPolicy: options.sharedClipPolicy,
@@ -172,12 +204,20 @@ export function planMixedTimelineShift(
       maxDeltaMs = Math.min(maxDeltaMs, lastFrameMs - timeMs);
     }
   }
+  for (const timeMs of attachmentPoints) {
+    minDeltaMs = Math.max(minDeltaMs, -timeMs);
+    maxDeltaMs = Math.min(maxDeltaMs, lastValidFrameTime(shot.durationMs - 1) - timeMs);
+  }
   if (minDeltaMs > 0 || maxDeltaMs < 0) {
     throw new Error('所选对象没有共同可行的移动范围。');
   }
   const bounded = Math.min(maxDeltaMs, Math.max(minDeltaMs, roundedDelta));
-  const { deltaFrames, deltaMs: effectiveDeltaMs } = discreteKeys.length > 0
-    ? nearestCommonKeyShift([...new Set(discreteKeys.map((key) => key.timeMs))], bounded, minDeltaMs, maxDeltaMs)
+  const points = [
+    ...discreteKeys.map(({ timeMs }) => ({ timeMs, firstFrame: 1 })),
+    ...attachmentPoints.map((timeMs) => ({ timeMs, firstFrame: 0 })),
+  ];
+  const { deltaFrames, deltaMs: effectiveDeltaMs } = points.length > 0
+    ? nearestCommonKeyShift(points, bounded, minDeltaMs, maxDeltaMs)
     : { deltaFrames: 0, deltaMs: clips.length > 0 ? bounded : 0 };
 
   const discreteKeyPlan = discreteKeys.length > 0
@@ -202,6 +242,7 @@ export function planMixedTimelineShift(
     requestedDeltaMs: roundedDelta,
     effectiveDeltaMs,
     clamped: effectiveDeltaMs !== roundedDelta,
+    frameSnapped: points.length > 0,
     changed: effectiveDeltaMs !== 0 && totalParticipants > 0,
     discreteKeyPlan,
     crossTypePlan,
@@ -232,7 +273,8 @@ export function applyMixedTimelineShift(
   if (!plan.changed) return plan;
 
   const clips = timelineClipRefsForTimeItems(snapshot.project, shotId, items);
-  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy);
+  const crossInput = crossTypeInput(shotId, clips, options.sharedClipPolicy,
+    items.flatMap((item) => item.kind === 'part-attachment' ? [item.eventId] : []));
   editorProjectStore.editProject((project) => {
     let next = project;
     if (plan.discreteKeyPlan?.changed) {

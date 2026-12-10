@@ -7,10 +7,13 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   migrateProject,
+  resolveCharacterPartVisualSource,
+  type CharacterPartInstanceOverride,
 } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { RECOVERY_SCHEMA_VERSION } from '../../src/shared/recovery-api';
+import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 
 const tempRoots: string[] = [];
 
@@ -241,6 +244,39 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
     expect(reopenedV52.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
     expect(reopenedV52.migrated).toBe(false);
     expect(reopenedV52.project).toEqual(openedV52.project);
+  });
+
+  it('opens V53 with an existing Part override without inventing keys or writing the original file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'panda-stage-v53-part-override-'));
+    tempRoots.push(dir);
+    const projectRoot = join(dir, 'wardrobe-v53.pandastage');
+    const service = new ProjectService();
+    const created = await service.create(projectRoot, { name: 'Seed V53' });
+    const { project, layerId, characterId, imagePartId } = characterPartAnimationFixture();
+    const definition = project.characters.find(({ id }) => id === characterId)!;
+    if (definition.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const part = definition.parts.find(({ partId }) => partId === imagePartId)!;
+    const override: Record<string, CharacterPartInstanceOverride> = {
+      [imagePartId]: {
+        visual: { source: resolveCharacterPartVisualSource(part),
+          alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      },
+    };
+    project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides = override;
+    const projectPath = join(projectRoot, 'project.json');
+    const original = `${JSON.stringify({ ...project, id: created.project.id, schemaVersion: 53 }, null, 2)}\n`;
+    await writeFile(projectPath, original);
+    const opened = await service.open(projectRoot);
+    expect(opened.sourceVersion).toBe(53);
+    expect(opened.migrated).toBe(true);
+    expect(opened.project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides).toEqual(override);
+    expect(opened.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+    expect(await readFile(projectPath, 'utf8')).toBe(original);
+    await service.save(projectRoot, opened.project);
+    const reopened = await service.open(projectRoot);
+    expect(reopened.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
+    expect(reopened.migrated).toBe(false);
+    expect(reopened.project).toEqual(opened.project);
   });
 
   it('detects and restores a UI2 V49 recovery snapshot containing legacy motion and V49 audio/animation metadata', async () => {

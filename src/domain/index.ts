@@ -46,6 +46,7 @@ export * from './animation-track-ops';
 export * from './evaluate-animation-core';
 export * from './character-node-animation';
 export * from './character-part-animation';
+export { resolveCharacterPartAttachmentAtTime, resolveCharacterPartAttachmentsAtTime } from './character-part-instance';
 export * from './character-bone-pose';
 export * from './character-vector-skin';
 export * from './character-end-effector-lock';

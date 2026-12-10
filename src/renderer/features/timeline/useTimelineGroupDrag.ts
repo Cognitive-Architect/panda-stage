@@ -12,7 +12,7 @@ import { collectShotSnapCandidates, resolveTimelineSnap } from './timelineSnappi
 import { timelineUiStore } from './timelineUiStore';
 
 type ClipItem = Extract<TimelineTimeSelectionRef, { kind: 'clip' }>;
-const hitSelector = '[data-timeline-clip-id], [data-key-id], [data-timeline-summary-keys]';
+const hitSelector = '[data-timeline-attachment-id], [data-timeline-clip-id], [data-key-id], [data-timeline-summary-keys]';
 const separateControl = '[data-timeline-clip-control], [data-action-trim], .timeline-action-menu, .dialogue-clip-handle, .timeline-audio-trim-handle, .standalone-audio-trim';
 
 export function timelineTimeHits(
@@ -23,8 +23,10 @@ export function timelineTimeHits(
     const id = element.dataset.timelineClipId;
     const clipKind = element.dataset.timelineClipKind as ClipItem['clipKind'] | undefined;
     const layerId = element.dataset.timelineClipLayer;
-    const refs: readonly TimelineTimeSelectionRef[] = id && clipKind
-      ? [{ kind: 'clip', clipKind, clipId: id, ...(layerId ? { layerId } : {}) }]
+    const { timelineAttachmentId: eventId, timelineAttachmentPart: partId } = element.dataset;
+    const refs: readonly TimelineTimeSelectionRef[] = eventId && layerId && partId
+      ? [{ kind: 'part-attachment', eventId, partId, layerId }]
+      : id && clipKind ? [{ kind: 'clip', clipKind, clipId: id, ...(layerId ? { layerId } : {}) }]
       : (element.dataset.timelineSummaryKeys?.split(' ') ?? [element.dataset.keyId ?? ''])
           .flatMap((keyId) => {
             const key = keys.get(keyId);
@@ -49,6 +51,8 @@ export function mirrorDialogueOnlySelection(shot: Shot, previous: readonly Timel
     : shot.dialogues.filter((dialogue) => dialogue.audioClipId === item.clipId).map(({ id }) => id)));
 }
 
+type PreviewBox = { left: number; top: number; width: number; height: number };
+
 interface Session {
   element: HTMLDivElement;
   pointerId: number;
@@ -64,7 +68,7 @@ interface Session {
   originalSelection: readonly TimelineTimeSelectionRef[];
   clips: readonly TimelineClipRef[];
   mixed: boolean;
-  boxes: readonly { left: number; top: number; width: number; height: number }[];
+  boxes: readonly (PreviewBox & { attachmentEventId?: string })[];
   moved: boolean;
   delta: number | null;
 }
@@ -83,7 +87,7 @@ export function useTimelineGroupDrag({
 }) {
   const active = useRef<Session | null>(null);
   const consumeClick = useRef(false);
-  const [preview, setPreview] = useState<{ boxes: Session['boxes']; offset: number; deltaMs: number } | null>(null);
+  const [preview, setPreview] = useState<{ boxes: readonly PreviewBox[]; deltaMs: number } | null>(null);
   const [error, setError] = useState('');
 
   const clear = () => {
@@ -129,37 +133,37 @@ export function useTimelineGroupDrag({
     const hits = timelineTimeHits(element, keys);
     const anchor = hits.find((hit) => hit.element === target);
     if (!anchor) return;
-    const anchorClip = anchor.refs.find((ref): ref is ClipItem => ref.kind === 'clip');
+    const anchorItem = anchor.refs.find((ref) => ref.kind === 'clip' || ref.kind === 'part-attachment');
     const originalSelection = selectionStore.getSelectedTimeItems();
     const selectedIds = new Set(originalSelection.map(timelineTimeSelectionKey));
     const anchorSelected = anchor.refs.every((ref) => selectedIds.has(timelineTimeSelectionKey(ref)));
     if (event.ctrlKey || event.metaKey || event.shiftKey) {
-      if (!anchorClip) return; // Existing precise-key modifier semantics.
+      if (!anchorItem) return; // Existing precise-key modifier semantics.
       event.stopPropagation();
       consumeClick.current = true;
       if (event.shiftKey) {
         const lane = target.closest('[data-track-content], .timeline-lane-content');
         const laneClips = hits.filter((hit) => lane && lane.contains(hit.element))
           .sort((a, b) => Number(a.element.dataset.startMs) - Number(b.element.dataset.startMs))
-          .flatMap((hit) => hit.refs.filter((ref): ref is ClipItem => ref.kind === 'clip'));
+          .flatMap((hit) => hit.refs.filter((ref) => ref.kind === anchorItem.kind));
         const start = laneClips.findIndex((ref) => timelineTimeSelectionKey(ref) === selectionStore.getTimeSelectionAnchorId());
-        const end = laneClips.findIndex((ref) => timelineTimeSelectionKey(ref) === timelineTimeSelectionKey(anchorClip));
+        const end = laneClips.findIndex((ref) => timelineTimeSelectionKey(ref) === timelineTimeSelectionKey(anchorItem));
         const range = start < 0 || end < 0
-          ? [anchorClip]
+          ? [anchorItem]
           : laneClips.slice(Math.min(start, end), Math.max(start, end) + 1);
-        if (anchorClip.clipKind === 'dialogue' &&
+        if (anchorItem.kind === 'clip' && anchorItem.clipKind === 'dialogue' &&
           originalSelection.every((item) => item.kind === 'clip' && item.clipKind === 'dialogue')) {
-          selectionStore.selectTimeItems(range, { anchorId: timelineTimeSelectionKey(anchorClip) });
+          selectionStore.selectTimeItems(range, { anchorId: timelineTimeSelectionKey(anchorItem) });
         } else selectionStore.addTimeItems(range);
       } else {
-        selectionStore.toggleTimeItem(anchorClip);
-        if (anchorSelected) {
-          if (anchorClip.clipKind === 'character-action' && selectionStore.getSelectedCharacterActionId() === anchorClip.clipId) {
+        selectionStore.toggleTimeItem(anchorItem);
+        if (anchorSelected && anchorItem.kind === 'clip') {
+          if (anchorItem.clipKind === 'character-action' && selectionStore.getSelectedCharacterActionId() === anchorItem.clipId) {
             selectionStore.selectCharacterAction(null);
-          } else if ((anchorClip.clipKind === 'bgm' || anchorClip.clipKind === 'sfx') &&
-            audioClipSelectionStore.getSelectedAudioClipId() === anchorClip.clipId) {
+          } else if ((anchorItem.clipKind === 'bgm' || anchorItem.clipKind === 'sfx') &&
+            audioClipSelectionStore.getSelectedAudioClipId() === anchorItem.clipId) {
             audioClipSelectionStore.clear();
-          } else if (anchorClip.clipKind === 'dialogue' && dialogueSelectionStore.getSelectedDialogueId() === anchorClip.clipId) {
+          } else if (anchorItem.clipKind === 'dialogue' && dialogueSelectionStore.getSelectedDialogueId() === anchorItem.clipId) {
             dialogueSelectionStore.clear();
           }
         }
@@ -167,15 +171,15 @@ export function useTimelineGroupDrag({
       mirrorDialogueOnlySelection(shot, originalSelection);
       return;
     }
-    if (anchorClip && !anchorSelected) selectionStore.selectTimeItems([anchorClip]);
+    if (anchorItem && !anchorSelected) selectionStore.selectTimeItems([anchorItem]);
     const capturedSelection = selectionStore.getSelectedTimeItems();
     const visibleIds = new Set(hits.flatMap((hit) => hit.refs.map(timelineTimeSelectionKey)));
     const items = anchorSelected
       ? originalSelection.filter((ref) => visibleIds.has(timelineTimeSelectionKey(ref)))
       : anchor.refs;
-    const mixed = items.some((item) => item.kind === 'property-key');
-    if (!items.some((item) => item.kind === 'clip') ||
-        items.length < 2) return;
+    const hasAttachment = items.some((item) => item.kind === 'part-attachment');
+    const mixed = hasAttachment || items.some((item) => item.kind === 'property-key');
+    if (!hasAttachment && (!items.some((item) => item.kind === 'clip') || items.length < 2)) return;
     if (target.closest('[aria-disabled="true"]') ||
         (event.target.closest('button') as HTMLButtonElement | null)?.disabled) return;
 
@@ -185,18 +189,19 @@ export function useTimelineGroupDrag({
     const anchorMs = Number(target.dataset.timeMs ?? target.dataset.startMs);
     try {
       const clips = timelineClipRefsForTimeItems(snapshot.project, shot.id, items);
-      if (!Number.isFinite(anchorMs) || clips.length === 0) return;
+      if (!Number.isFinite(anchorMs) || (clips.length === 0 && !hasAttachment)) return;
       const itemIds = new Set(items.map(timelineTimeSelectionKey));
       const bounds = element.getBoundingClientRect();
       const boxes = hits.filter((hit) => hit.refs.some((ref) => itemIds.has(timelineTimeSelectionKey(ref))))
         .map(({ element: item }) => {
           const rect = item.getBoundingClientRect();
-          return { left: rect.left - bounds.left, top: rect.top - bounds.top, width: rect.width, height: rect.height };
+          return { left: rect.left - bounds.left, top: rect.top - bounds.top,
+            width: rect.width, height: rect.height, attachmentEventId: item.dataset.timelineAttachmentId };
         });
       element.setPointerCapture(event.pointerId);
       const focusElement = event.target.closest<HTMLElement>('button, [tabindex]') ?? target;
       active.current = { element, pointerId: event.pointerId, originX: event.clientX, anchorMs,
-        anchor: anchorClip ?? anchor.refs[0]!, focusElement,
+        anchor: anchorItem ?? anchor.refs[0]!, focusElement,
         scale: pixelsPerMs, snapshot, instanceId, shot, items, originalSelection: capturedSelection, clips, mixed, boxes, moved: false, delta: null };
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : '这些片段不能一起移动。');
@@ -214,7 +219,7 @@ export function useTimelineGroupDrag({
     const ui = timelineUiStore.getSnapshot();
     const excludeIds = new Set(session.items.flatMap((item) => item.kind === 'property-key'
       ? [`key:${item.layerId}:${item.property}:${item.timeMs}`]
-      : []));
+      : item.kind === 'part-attachment' ? [`event:${item.eventId}:start`, `event:${item.eventId}:end`] : []));
     for (const clip of session.clips) {
       const prefix = clip.kind === 'character-action' ? 'event' : clip.kind === 'dialogue' ? 'dialogue' : 'audio';
       excludeIds.add(`${prefix}:${clip.clipId}:start`);
@@ -235,12 +240,26 @@ export function useTimelineGroupDrag({
       : null;
     const requested = snap ? snap.snappedTimeMs - session.anchorMs : raw;
     try {
-      const plan = session.mixed
+      const mixedPlan = session.mixed
         ? planMixedTimelineShift(session.snapshot.project, session.shot.id, session.items, requested)
-        : planClipGroupMove(session.snapshot.project, { shotId: session.shot.id, clips: session.clips, requestedDeltaMs: requested });
+        : null;
+      const plan = mixedPlan ?? planClipGroupMove(session.snapshot.project, {
+        shotId: session.shot.id, clips: session.clips, requestedDeltaMs: requested,
+      });
+      const pointDeltas = new Map(mixedPlan?.crossTypePlan?.actionPlan?.entries
+        .filter((entry) => entry.eventType === 'character-part-attachment')
+        .map((entry) => [entry.eventId, entry.nextStartMs - entry.startMs]));
+      const deltaForPoint = (eventId?: string) =>
+        (eventId ? pointDeltas.get(eventId) : undefined) ?? plan.effectiveDeltaMs;
       session.delta = plan.changed ? requested : null;
-      setPreview(plan.changed ? { boxes: session.boxes, offset: plan.effectiveDeltaMs * session.scale, deltaMs: plan.effectiveDeltaMs } : null);
-      timelineUiStore.setSnapGuideTimeMs(plan.changed && snap && plan.effectiveDeltaMs === requested ? snap.guideTimeMs : null);
+      setPreview(plan.changed ? {
+        boxes: session.boxes.map(({ left, attachmentEventId, ...box }) => ({
+          ...box, left: left + deltaForPoint(attachmentEventId) * session.scale,
+        })),
+        deltaMs: plan.effectiveDeltaMs,
+      } : null);
+      const anchorDelta = deltaForPoint(session.anchor.kind === 'part-attachment' ? session.anchor.eventId : undefined);
+      timelineUiStore.setSnapGuideTimeMs(plan.changed && snap && anchorDelta === requested ? snap.guideTimeMs : null);
       setError('');
     } catch (cause) {
       session.delta = null;
@@ -266,6 +285,9 @@ export function useTimelineGroupDrag({
         session.focusElement.focus({ preventScroll: true });
         if (anchor.kind === 'property-key') {
           timelineUiStore.setFocusedTrackLayerId(anchor.layerId);
+        } else if (anchor.kind === 'part-attachment') {
+          timelineUiStore.setFocusedTrackLayerId(anchor.layerId);
+          timelineUiStore.seek(session.anchorMs, session.shot.durationMs);
         } else if (anchor.kind === 'clip') {
           if (anchor.clipKind === 'character-action' && anchor.layerId) {
             selectionStore.select(anchor.layerId);
@@ -313,7 +335,7 @@ export function useTimelineGroupDrag({
         event.target.closest(separateControl)) return;
     const target = event.target.closest(hitSelector);
     const ref = timelineTimeHits(event.currentTarget, keys).find((hit) => hit.element === target)?.refs[0];
-    if (ref?.kind !== 'clip') return;
+    if (ref?.kind !== 'clip' && ref?.kind !== 'part-attachment') return;
     if (event.ctrlKey || event.metaKey || event.shiftKey) {
       const previous = selectionStore.getSelectedTimeItems();
       selectionStore.toggleTimeItem(ref);

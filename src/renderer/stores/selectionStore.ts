@@ -62,6 +62,12 @@ export type TimelineTimeSelectionRef =
       readonly projectedTimeMs: number;
     }
   | {
+      readonly kind: 'part-attachment';
+      readonly layerId: string;
+      readonly partId: string;
+      readonly eventId: string;
+    }
+  | {
       readonly kind: 'clip';
       readonly clipKind: 'character-action' | 'dialogue' | 'dialogue-audio' | 'bgm' | 'sfx';
       readonly clipId: string;
@@ -82,6 +88,8 @@ export function timelineTimeSelectionKey(ref: TimelineTimeSelectionRef): string 
       return `camera:${ref.timeMs}`;
     case 'character-source-key':
       return `src:${ref.layerId}:${ref.eventId}:${ref.copyId ?? ''}:${animationTargetIdentity(ref.target)}:${ref.sourceFrame}:${ref.cycle}`;
+    case 'part-attachment':
+      return `attachment:${ref.layerId}:${ref.partId}:${ref.eventId}`;
     case 'clip':
       return `clip:${ref.clipKind}:${ref.clipId}`;
   }
@@ -118,6 +126,9 @@ function isTimelineTimeItemValidInShot(shot: Shot, ref: TimelineTimeSelectionRef
         (e) => e.id === ref.eventId && e.type === 'character-action' && e.layerId === ref.layerId,
       );
     }
+    case 'part-attachment':
+      return shot.timelineEvents.some((event) => event.type === 'character-part-attachment' &&
+        event.id === ref.eventId && event.layerId === ref.layerId && event.partId === ref.partId);
     case 'clip': {
       if (ref.clipKind === 'character-action') {
         return shot.timelineEvents.some(

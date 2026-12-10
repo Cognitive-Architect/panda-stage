@@ -6,7 +6,8 @@ import {
 } from '../models/flaGraphicStructure';
 import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
 import { isFlaGraphicDefinition } from '../models/animation';
-import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveCharacterPartVisualSource, type CharacterPartVisualSource } from '../models/character';
+import { isValidFrameTime } from '../timeline/frame-grid';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
@@ -665,45 +666,56 @@ export function validateProjectReferences(
       }
     });
 
-    // Layer-owned Part overrides use the same stable Part identity in Shots
-    // and retained template snapshots. An authored frozen basis owns its Part
-    // set even if the shared Character definition has subsequently changed.
+    // An authored frozen basis owns its Part set even after its shared definition changes.
+    const partIdsByLayer = new Map<string, ReadonlySet<string>>();
+    const adaptivePartIds = (layer: Shot['layers'][number]): ReadonlySet<string> | undefined => {
+      const existing = partIdsByLayer.get(layer.id);
+      if (existing) return existing;
+      const character = layer.source.kind === 'character' ? characters.get(layer.source.characterId) : undefined;
+      if (character?.mode !== 'adaptive-parts') return undefined;
+      const basis = layer.shotMotion?.adaptiveBasis;
+      const ids = new Set(basis
+        ? basis.parts.map(({ target }) => target.partId)
+        : character.parts.map(({ partId }) => partId));
+      partIdsByLayer.set(layer.id, ids);
+      return ids;
+    };
+
+    const validatePartVisualSource = (
+      source: CharacterPartVisualSource, sourcePath: PropertyKey[], owner: string,
+    ): void => {
+      if (source.kind === 'image') {
+        const asset = assets.get(source.assetId);
+        if (asset?.kind !== 'image') {
+          addIssue(context, [...sourcePath, 'assetId'], `${owner} requires an existing image asset.`);
+        } else {
+          const { crop, exportScale } = source.imageMapping;
+          if (asset.width !== Math.round(crop.width * exportScale) ||
+              asset.height !== Math.round(crop.height * exportScale)) {
+            addIssue(context, [...sourcePath, 'imageMapping'], `${owner} image mapping must match its asset dimensions.`);
+          }
+        }
+        return;
+      }
+      const definition = animations.get(source.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) {
+        addIssue(context, [...sourcePath, 'animationId'], `${owner} requires a structured FLA Graphic Definition.`);
+      }
+    };
+
     shot.layers.forEach((layer, layerIndex) => {
       if (!layer.characterPartOverrides || layer.source.kind !== 'character') return;
       const path = [...pathPrefix, 'layers', layerIndex, 'characterPartOverrides'];
-      const character = characters.get(layer.source.characterId);
-      if (character?.mode !== 'adaptive-parts') {
+      const partIds = adaptivePartIds(layer);
+      if (!partIds) {
         addIssue(context, path, 'Part instance overrides require an Adaptive Parts Character.');
         return;
       }
-      const basis = layer.shotMotion?.adaptiveBasis;
-      const partIds = new Set(basis
-        ? basis.parts.map(({ target }) => target.partId)
-        : character.parts.map(({ partId }) => partId));
       for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides)) {
         if (!partIds.has(partId)) {
           addIssue(context, [...path, partId], `Part instance override refers to an unknown Part: ${partId}`);
         }
-        if (!visual) continue;
-        const sourcePath = [...path, partId, 'visual', 'source'];
-        const { source } = visual;
-        if (source.kind === 'image') {
-          const asset = assets.get(source.assetId);
-          if (asset?.kind !== 'image') {
-            addIssue(context, [...sourcePath, 'assetId'], 'Part instance override requires an existing image asset.');
-          } else {
-            const { crop, exportScale } = source.imageMapping;
-            if (asset.width !== Math.round(crop.width * exportScale) ||
-                asset.height !== Math.round(crop.height * exportScale)) {
-              addIssue(context, [...sourcePath, 'imageMapping'], 'Part instance override image mapping must match its asset dimensions.');
-            }
-          }
-          continue;
-        }
-        const definition = animations.get(source.animationId);
-        if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) {
-          addIssue(context, [...sourcePath, 'animationId'], 'Part instance override requires a structured FLA Graphic Definition.');
-        }
+        if (visual) validatePartVisualSource(visual.source, [...path, partId, 'visual', 'source'], 'Part instance override');
       }
     });
 
@@ -851,6 +863,7 @@ export function validateProjectReferences(
     });
 
     const graphicFrameKeys = new Set<string>();
+    const partAttachmentKeys = new Set<string>();
     const graphicPlaybackRanges = new Map<string, { startMs: number; endMs: number; index: number }[]>();
     shot.timelineEvents.forEach((event, eventIndex) => {
       const layer = layers.get(event.layerId);
@@ -867,6 +880,23 @@ export function validateProjectReferences(
           [...pathPrefix, 'timelineEvents', eventIndex, 'endMs'],
           'Timeline event must end within the shot duration.',
         );
+      }
+      if (event.type === 'character-part-attachment') {
+        const path = [...pathPrefix, 'timelineEvents', eventIndex];
+        if (layer && !adaptivePartIds(layer)?.has(event.partId)) {
+          addIssue(context, [...path, 'partId'], 'Part attachment key must target a Part of its Adaptive Parts layer.');
+        }
+        if (!isValidFrameTime(event.startMs) || event.startMs >= shot.durationMs) {
+          addIssue(context, [...path, 'startMs'], 'Part attachment key must be on a Timeline frame before the shot end.');
+        }
+        const key = `${event.layerId}:${event.partId}:${event.startMs}`;
+        if (partAttachmentKeys.has(key)) {
+          addIssue(context, [...path, 'startMs'], 'Only one Part attachment key per layer, Part and time.');
+        }
+        partAttachmentKeys.add(key);
+        if (event.attachment.kind === 'source') {
+          validatePartVisualSource(event.attachment.visual.source, [...path, 'attachment', 'visual', 'source'], 'Part attachment key');
+        }
       }
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
         const path = [...pathPrefix, 'timelineEvents', eventIndex];

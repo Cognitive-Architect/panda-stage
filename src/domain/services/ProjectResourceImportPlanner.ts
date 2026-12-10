@@ -286,6 +286,15 @@ function* layerPartVisualSources(layer: Shot['layers'][number]) {
   }
 }
 
+/** Include persisted keys even when the source is used at only one point in the shot. */
+function* timelinePartVisualSources(events: Shot['timelineEvents']) {
+  for (const event of events) {
+    if (event.type === 'character-part-attachment' && event.attachment.kind === 'source') {
+      yield event.attachment.visual.source;
+    }
+  }
+}
+
 /**
  * Forward dependency closure collector using a visited set + type/source-ID maps.
  * Guarantees each shared dependency is collected once even across cycles or
@@ -556,6 +565,10 @@ export function collectProjectResourceClosure(
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
         collectAnimation(event.animationId, templateLabel);
       }
+    }
+    for (const visual of timelinePartVisualSources(snapshot.timelineEvents)) {
+      if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
+      else collectAnimation(visual.animationId, templateLabel);
     }
     for (const clip of snapshot.audioClips) {
       collectAsset(clip.assetId, 'audio', templateLabel);
@@ -829,6 +842,10 @@ function collectTemplateDirectDependencyIds(
         if (visual.kind === 'image') assetIds.add(visual.assetId);
         else animationIds.add(visual.animationId);
       }
+    }
+    for (const visual of timelinePartVisualSources(template.snapshot.timelineEvents)) {
+      if (visual.kind === 'image') assetIds.add(visual.assetId);
+      else animationIds.add(visual.animationId);
     }
     for (const clip of template.snapshot.audioClips) {
       assetIds.add(clip.assetId);

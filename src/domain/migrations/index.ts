@@ -29,9 +29,9 @@ export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
 export function migrateProject(input: unknown): Project {
   const version = detectSchemaVersion(input);
   if (version === 48 || version === 49) return ProjectSchema.parse(upgradeV48ShotMotion(input));
-  // V53 only adds optional Layer-owned Part overrides. Old data inherits the
-  // prior effective basis and never needs synthesized override records.
-  return ProjectSchema.parse(version === 52
+  // V53 adds optional Layer-owned Part overrides; V54 adds attachment keys.
+  // Old data keeps its prior effective basis and needs no synthesized records.
+  return ProjectSchema.parse(version !== PROJECT_SCHEMA_VERSION
     ? { ...ProjectEnvelope.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION }
     : input);
 }
