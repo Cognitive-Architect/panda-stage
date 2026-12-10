@@ -203,6 +203,7 @@ describe('Editable mouth poses (#1226)', () => {
       } : character),
       shots: base.shots.map((shot) => ({ ...shot, durationMs: 3_000,
         layers: [...shot.layers, { ...shot.layers.find((layer) => layer.id === IDS.layerChar), id: other, zIndex: 99 }],
+        dialogues: shot.dialogues.map((line) => ({ ...line, speakerLayerId: IDS.layerChar })),
         audioClips: shot.audioClips.map((clip) => ({ ...clip, endMs: 1_140, offsetMs: 100 })),
       })),
     });
@@ -212,7 +213,15 @@ describe('Editable mouth poses (#1226)', () => {
     let project = projectWithPoses();
     expect(selectMouthPoseGeneration(project, selection)).toMatchObject({ sourceStartMs: 200, audio: { startMs: 440, endMs: 960 } });
     project = applyMouthPoseDraft(project, selection, draft, randomUUID);
-    project = applyMouthPoseDraft(project, { ...selection, layerId: other }, draft, randomUUID);
+    expect(() => applyMouthPoseDraft(project, { ...selection, layerId: other }, draft, randomUUID))
+      .toThrow('绑定具体说话实例');
+    const secondLine = randomUUID();
+    const activeShot = project.shots[0]!;
+    project = ProjectSchema.parse({
+      ...project, shots: [{ ...activeShot, dialogues: [...activeShot.dialogues,
+        { ...activeShot.dialogues[0]!, id: secondLine, speakerLayerId: other }] }],
+    });
+    project = applyMouthPoseDraft(project, { ...selection, dialogueId: secondLine, layerId: other }, draft, randomUUID);
     const otherEvent = resolveMouthPoseEvent(project.shots[0]!, other, 600);
     const manualId = randomUUID();
     project = setManualMouthPose(project, IDS.shot, IDS.layerChar, manualId,

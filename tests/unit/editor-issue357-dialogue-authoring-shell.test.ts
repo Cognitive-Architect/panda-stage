@@ -168,7 +168,7 @@ describe('Issue #357 State D/E unified subtitle authoring shell', () => {
     // interrupts authoring exactly as before.
     expect(sheet).toContain('if (suspended) {');
     expect(sheet).toContain('selectedDialogueId === lastVisibleSelectionRef.current');
-    expect(sheet).toContain("if (authoringMode !== 'none') draft.clear();");
+    expect(sheet).toContain("if (authoringMode !== 'none' && !rightWorkspace) draft.clear();");
     expect(sheet).toContain('handleSelectDialogue(dialogue.id)');
     expect(sheet).toContain('dialogueSelectionStore.toggle(dialogueId);');
     expect(sheet).toContain('dialogue-authoring-queue-heading');

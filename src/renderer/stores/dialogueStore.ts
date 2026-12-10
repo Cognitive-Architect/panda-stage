@@ -14,6 +14,7 @@ import {
   type Project,
   type PrepareDialogueAudioInput,
   type ResizeBoundAudioEndInput,
+  type EditBoundDialogueAudioInput,
   type ResizeDialogueInput,
   type SetDialogueTimingInput,
   type SharedAudioClipPolicy,
@@ -151,6 +152,47 @@ export class DialogueStore {
     return result;
   }
 
+  /** Apply edits to existing formal rows as one History entry, retaining rejected rows for correction. */
+  editFormalRows(rows: readonly {
+    dialogueId: string;
+    changes?: Omit<UpdateDialogueInput, 'shotId' | 'dialogueId'>;
+    voice?: PrepareDialogueAudioInput;
+    clearVoice?: boolean;
+    remove?: boolean;
+  }[]): readonly string[] {
+    return this.editShotWithResult((project, shotId) => {
+      let next = project;
+      const failures: string[] = [];
+      const used = new Set<string>();
+      for (const row of rows) {
+        if (used.has(row.dialogueId)) continue;
+        used.add(row.dialogueId);
+        try {
+          let candidate = next;
+          if (row.remove) candidate = this.service.remove(candidate, shotId, row.dialogueId);
+          else {
+            if (row.changes) candidate = this.service.update(candidate, { ...row.changes, shotId, dialogueId: row.dialogueId });
+            if (row.clearVoice) {
+              const line = candidate.shots.find(({ id }) => id === shotId)?.dialogues.find(({ id }) => id === row.dialogueId);
+              if (line?.audioClipId) candidate = this.service.unbindAudio(candidate, shotId, row.dialogueId);
+              else if (line?.preparedAudio) candidate = this.service.prepareDialogueAudio(candidate, shotId, row.dialogueId, null);
+            } else if (row.voice) {
+              const line = candidate.shots.find(({ id }) => id === shotId)?.dialogues.find(({ id }) => id === row.dialogueId);
+              if (!line) throw new Error('已有对白不存在。');
+              candidate = line.endMs > line.startMs
+                ? this.service.bindAudio(candidate, { ...row.voice, dialogueId: line.id, shotId })
+                : this.service.prepareDialogueAudio(candidate, shotId, line.id, row.voice);
+            }
+          }
+          next = candidate;
+        } catch (error) {
+          failures.push(error instanceof Error ? error.message : '无法应用这一行。');
+        }
+      }
+      return { project: next, value: failures };
+    }, '批量编辑已有对白').value;
+  }
+
   updatePresentation(
     dialogueIds: readonly string[],
     changes: Pick<UpdateDialogueInput, 'subtitleHidden' | 'subtitleStyleInherits' | 'subtitleLocalStyle' | 'autoSpeechDisabled'>,
@@ -168,6 +210,7 @@ export class DialogueStore {
       speakerLayerId?: string;
       useAutomaticSpeaker?: boolean;
       subtitleHidden?: boolean;
+      subtitleAnchorY?: number | null;
       subtitleStyleInherits?: boolean;
       subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
       autoSpeechDisabled?: boolean;
@@ -219,6 +262,10 @@ export class DialogueStore {
         this.service.bindAudio(project, { shotId, dialogueId, assetId } satisfies BindDialogueAudioInput),
       'Bind dialogue audio',
     );
+  }
+
+  editBoundAudio(input: Omit<EditBoundDialogueAudioInput, 'shotId'>): void {
+    this.editShot((project, shotId) => this.service.editBoundAudio(project, { ...input, shotId }), '精调对白配音');
   }
 
   unbindAudio(dialogueId: string): void {

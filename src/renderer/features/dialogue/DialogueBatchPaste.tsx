@@ -35,7 +35,7 @@ import {
   getCharacterAvatarAssetId,
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
-import { ArrowDown, ArrowUp, CirclePlus, Download, Mic, Trash2, Upload, Volume2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, CircleAlert, CirclePlus, Download, Mic, Trash2, Upload, Volume2 } from 'lucide-react';
 import {
   parseDialoguePaste,
   resolveDialoguePaste,
@@ -53,6 +53,7 @@ import { ASSET_DRAG_MIME, isCurrentAssetBrowserDrop, parseAssetDropPayload } fro
 import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
 import { BatchSpeakerInstancePicker } from './DialoguePreparedAudioPicker';
 import { editBatchSourceLines, type BatchLineEdit } from './dialogueBatchLineEdits';
+import { DialogueFormalBatchActions } from './DialogueFormalBatchActions';
 import { DialogueBatchAudioRow } from './DialogueBatchAudioRow';
 
 interface ManualAudioOverride {
@@ -94,6 +95,7 @@ interface BatchDraftSession {
   readonly manifestLineBreak: string | null;
   readonly manualAudioEntries: Record<string, ManualAudioOverride>;
   readonly speakerLayers?: Record<string, string>;
+  readonly formalSnapshot?: ReturnType<typeof editorProjectStore.getSnapshot>;
 }
 
 const autoSubtitleAudioService = new AutoSubtitleAudioService();
@@ -160,6 +162,7 @@ interface DialogueBatchPasteProps {
   onPartialSuccess?: () => void;
   showDefaultExpression?: boolean;
   auditionEnabled?: boolean;
+  initialFormalIds?: readonly string[];
 }
 
 export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.Element {
@@ -187,7 +190,7 @@ export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.El
 }
 
 function DialogueBatchTask({
-  draft, onSuccess, onPartialSuccess, showDefaultExpression = true, auditionEnabled = true,
+  draft, onSuccess, onPartialSuccess, showDefaultExpression = true, auditionEnabled = true, initialFormalIds,
   snapshot, currentShotId, projectInstanceId, sessionKey, draftState, generation,
 }: DialogueBatchPasteProps & {
   snapshot: ReturnType<typeof editorProjectStore.getSnapshot>;
@@ -229,6 +232,8 @@ function DialogueBatchTask({
   const importedAudioByLineKeyRef = useRef(new Map(restored?.importedAudio));
   const lineKeyByDraftRowIdRef = useRef(new Map(restored?.lineKeyByDraftRowId));
   const manifestLineBreakRef = useRef(restored?.manifestLineBreak ?? null);
+  const [expandedWorksheet, setExpandedWorksheet] = useState(false);
+  const formalBase = useRef(restored?.formalSnapshot ?? null);
   const [speakerLayers, setSpeakerLayers] = useState<Record<string, string>>(
     () => restored?.speakerLayers ?? {},
   );
@@ -513,6 +518,7 @@ function DialogueBatchTask({
       manifestLineBreak: manifestLineBreakRef.current,
       manualAudioEntries: manualAudioByRowId,
       speakerLayers,
+      formalSnapshot: formalBase.current,
     } satisfies BatchDraftSession);
   });
 
@@ -743,11 +749,15 @@ function DialogueBatchTask({
     }
   };
 
-  const loadFormalDialogues = (): void => {
+  const loadedFormalScope = useRef<readonly string[] | undefined>(undefined);
+  const loadFormalDialogues = useCallback((onlyIds?: readonly string[]): void => {
     if (!currentShot || !snapshot || hasContent || editorProjectStore.getSnapshot() !== snapshot ||
       editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
       shotStore.getCurrentShotId() !== currentShot.id) return;
-    const lines = [...currentShot.dialogues].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    const lines = currentShot.dialogues.filter(({ id }) => !onlyIds || onlyIds.includes(id))
+      .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    if (!lines.length) return;
+    if (onlyIds) formalBase.current = snapshot;
     const marker = pickDialogueAudioManifestLineBreak(lines.map(({ text }) => text));
     const pending = new Map<number, PendingManifestLine>();
     const imported = new Map<string, ImportedAudioBinding>();
@@ -779,7 +789,98 @@ function DialogueBatchTask({
     setCommitError(null);
     setConfirmedExtensionToMs(null);
     draft.setBatchRaw(raw.join('\n'), assignments);
+  }, [characters, currentShot, draft, hasContent, projectInstanceId, snapshot]);
+
+  useEffect(() => {
+    if (!initialFormalIds?.length || loadedFormalScope.current === initialFormalIds || hasContent) return;
+    loadedFormalScope.current = initialFormalIds;
+    loadFormalDialogues(initialFormalIds);
+  }, [hasContent, initialFormalIds, loadFormalDialogues]);
+
+  const scopedRows = initialFormalIds ? stableDraftRows.filter(({ existingDialogueId }) =>
+    existingDialogueId !== undefined && initialFormalIds.includes(existingDialogueId)) : [];
+  const fingerprint = (state: ReturnType<typeof editorProjectStore.getSnapshot>) => {
+    const proposed = state?.project.shots.find(({ id }) => id === currentShotId);
+    return JSON.stringify(initialFormalIds?.map((id) => {
+      const line = proposed?.dialogues.find((row) => row.id === id);
+      return [line, proposed?.audioClips.find((clip) => clip.id === line?.audioClipId)];
+    }));
   };
+  const scopeIsLive = (): boolean => {
+    if (!auditionEnabled || !currentShot || !snapshot || !initialFormalIds ||
+      shotStore.getCurrentShotId() !== currentShot.id ||
+      editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
+      editorProjectStore.getSnapshot() !== snapshot ||
+      !formalBase.current || fingerprint(formalBase.current) !== fingerprint(snapshot)) {
+      setCommitError('已有对白或工程已变化，请重新载入所选对白。');
+      return false;
+    }
+    return true;
+  };
+  const executeFormalEdits = (rows: Parameters<typeof dialogueStore.editFormalRows>[0]): void => {
+    if (!scopeIsLive()) return;
+    try {
+      const failures = dialogueStore.editFormalRows(rows);
+      formalBase.current = editorProjectStore.getSnapshot();
+      setCommitError(failures.length ? failures.join('；') : null);
+    } catch (error) {
+      setCommitError(error instanceof Error ? error.message : '无法更新所选对白。');
+    }
+  };
+  const applyFormalRows = (speaker: string, style: string, caption: string, automatic: string): void => {
+    const matches = new Map((matchReport?.readyRows ?? []).map((item) => [item.draftRowId, item]));
+    executeFormalEdits(scopedRows.flatMap((row) => {
+      const original = currentShot?.dialogues.find(({ id }) => id === row.existingDialogueId);
+      if (!original) return [];
+      const selectedLayer = chosenLayer(row.draftRowId, row.characterId);
+      const sameSpeaker = !speaker && (row.characterId === original.characterId);
+      const targetCharacterId = speaker || row.characterId;
+      const match = matches.get(row.draftRowId);
+      const manual = manualAudioByRowId[row.draftRowId];
+      const changedVoice = manual && manual.speakerKey === dialogueDraftSpeakerKey(row);
+      return [{ dialogueId: original.id, changes: {
+        ...(row.text !== original.text ? { text: row.text } : {}),
+        ...(targetCharacterId === 'narrator' || (!targetCharacterId && original.characterId)
+          ? { speakerType: 'narrator' as const }
+          : targetCharacterId && targetCharacterId !== original.characterId ? { characterId: targetCharacterId } : {}),
+        ...(selectedLayer && !speaker ? { speakerLayerId: selectedLayer } :
+          sameSpeaker && speakerLayers[row.draftRowId] === '' ? { useAutomaticSpeaker: true } : {}),
+        ...(style === 'inherit' ? { subtitleStyleInherits: true, subtitleLocalStyle: null } :
+          style ? { subtitleStyleId: style, subtitleLocalStyle: null } : {}),
+        ...(caption ? { subtitleHidden: caption === 'hide' } : {}),
+        ...(automatic ? { autoSpeechDisabled: automatic === 'off' } : {}),
+      }, clearVoice: changedVoice && manual.assetId === null,
+      voice: changedVoice && match?.audioAssetId ? { assetId: match.audioAssetId,
+        sourceStartMs: match.sourceStartMs ?? undefined, sourceEndMs: match.sourceEndMs ?? undefined } : undefined }];
+    }));
+  };
+  const matchFormalVoices = (): void => {
+    const matches = new Map((matchReport?.readyRows ?? []).map((row) => [row.draftRowId, row]));
+    const voices = scopedRows.flatMap((row) => {
+      const match = matches.get(row.draftRowId);
+      return match?.audioAssetId ? [{ dialogueId: row.existingDialogueId!, voice: {
+        assetId: match.audioAssetId, sourceStartMs: match.sourceStartMs ?? undefined,
+        sourceEndMs: match.sourceEndMs ?? undefined,
+      } }] : [];
+    });
+    if (!voices.length) {
+      setCommitError('所选对白没有可应用的配音。');
+      return;
+    }
+    executeFormalEdits(voices);
+  };
+  const shiftFormalRows = (deltaMs: number): void => {
+    if (!scopeIsLive() || !currentShot) return;
+    const ids = scopedRows.map((row) => row.existingDialogueId!).filter((id) =>
+      currentShot.dialogues.some((line) => line.id === id && line.endMs > line.startMs));
+    if (!ids.length) return;
+    try {
+      dialogueStore.moveMany(ids, deltaMs);
+      formalBase.current = editorProjectStore.getSnapshot();
+      setCommitError(null);
+    } catch (error) { setCommitError(error instanceof Error ? error.message : '无法移动所选对白。'); }
+  };
+
 
   const handleExportManifest = (): void => {
     if (!snapshot || !currentShotId || stableDraftRows.length === 0) return;
@@ -1015,6 +1116,8 @@ function DialogueBatchTask({
           startMs={audition.startMs} endMs={audition.endMs} onClose={stopAudition} />
       )}
       <section className="dialogue-batch-input-section">
+        <details open={!initialFormalIds}>
+        <summary>粘贴或编辑原文</summary>
         <label id="dialogue-batch-format-hint" htmlFor="dialogue-batch-input">
           每行一条，格式：角色：台词 或 旁白：台词
         </label>
@@ -1034,6 +1137,7 @@ function DialogueBatchTask({
             draft.setBatchRaw(event.target.value);
           }}
         />
+        </details>
         <div className="dialogue-batch-manifest-actions">
           <button
             className="dialogue-batch-manifest-action"
@@ -1079,14 +1183,21 @@ function DialogueBatchTask({
         ) : null}
       </section>
 
-      {!hasContent && currentShot && currentShot.dialogues.length > 0 && (
-        <button className="dialogue-secondary-action" type="button" onClick={loadFormalDialogues}>
+      {!initialFormalIds && !hasContent && currentShot && currentShot.dialogues.length > 0 && (
+        <button className="dialogue-secondary-action" type="button" onClick={() => loadFormalDialogues()}>
           载入当前镜头对白
         </button>
       )}
-      <button className="dialogue-secondary-action" type="button" onClick={() => applySourceEdit({
+      {!initialFormalIds && <button className="dialogue-secondary-action" type="button" onClick={() => applySourceEdit({
         kind: 'insert', after: draftState.batchRaw ? draftState.batchRaw.split(/\r?\n/u).length : 0, text: '旁白：',
-      })}>添加一行</button>
+      })}>添加一行</button>}
+      {initialFormalIds && (
+        <DialogueFormalBatchActions count={scopedRows.length} characters={characters}
+          styles={snapshot?.project.subtitleStyles ?? []} disabled={!scopedRows.length || !auditionEnabled}
+          apply={applyFormalRows} match={matchFormalVoices} shift={shiftFormalRows} remove={() => executeFormalEdits(
+            scopedRows.map(({ existingDialogueId }) => ({ dialogueId: existingDialogueId!, remove: true })),
+          )} />
+      )}
       {hasContent ? (
         <>
           <div
@@ -1097,11 +1208,11 @@ function DialogueBatchTask({
           >
             <strong>识别结果</strong>
             <span className="dialogue-batch-recognition-ready">
-              <span aria-hidden="true">✓</span>
+              <Check size={13} aria-hidden="true" />
               {`${resolution.readyCount} 条已识别`}
             </span>
             <span className="dialogue-batch-recognition-pending">
-              <span aria-hidden="true">⚠</span>
+              <CircleAlert size={13} aria-hidden="true" />
               {`${pendingCount} 条待确认`}
             </span>
             {matchReport && matchReport.readyCount > 0 ? (
@@ -1119,6 +1230,10 @@ function DialogueBatchTask({
             ) : null}
           </div>
 
+          <button className="dialogue-secondary-action" type="button" aria-expanded={expandedWorksheet}
+            onClick={() => setExpandedWorksheet((value) => !value)}>{expandedWorksheet ? '折回紧凑视图' : '展开工作表'}</button>
+          <div className="p63-batch-worktable" data-expanded={expandedWorksheet}>
+          <div className="p63-batch-column-labels" aria-hidden="true"><span>序号与台词</span><span>说话人</span><span>实例</span><span>配音</span></div>
           <ol
             aria-label="批量字幕识别结果"
             className="dialogue-batch-preview"
@@ -1221,7 +1336,7 @@ function DialogueBatchTask({
                         aria-label="已识别"
                         className="dialogue-batch-row-status"
                       >
-                        ✓
+                        <Check size={13} aria-hidden="true" />
                       </span>
                       {resolvedRow.character ? (
                         <CharacterAvatar
@@ -1248,12 +1363,6 @@ function DialogueBatchTask({
                         <strong>
                           {resolvedRow.character?.name ?? NARRATOR_SPEAKER_NAME}
                         </strong>
-                        <span>
-                          {restoreDialogueAudioManifestLineBreaks(
-                            resolvedRow.line.text,
-                            manifestLineBreakRef.current,
-                          )}
-                        </span>
                       </div>
                     </div>
                   ) : (
@@ -1262,7 +1371,7 @@ function DialogueBatchTask({
                         aria-hidden="true"
                         className="dialogue-batch-row-status"
                       >
-                        ⚠
+                        <CircleAlert size={13} aria-hidden="true" />
                       </span>
                       <div className="dialogue-batch-row-copy">
                         <strong>{exceptionHeading(line)}</strong>
@@ -1281,6 +1390,7 @@ function DialogueBatchTask({
                         setConfirmedExtensionToMs(null);
                       }} />
                   )}
+                  {!(draftRow && speakerInstances.length > 1) && <span className="p63-batch-no-instance" />}
                   {hasAudioMode && matchRow ? (
                     <DialogueBatchAudioRow
                       audioAssets={audioAssets}
@@ -1344,8 +1454,9 @@ function DialogueBatchTask({
               );
             })}
           </ol>
+          </div>
 
-          {hasAudioMode && readyScheduleRows.length > 0 && (
+          {!initialFormalIds && hasAudioMode && readyScheduleRows.length > 0 && (
             <div className="dialogue-batch-schedule-options">
               <label>排轴方式 <select value={scheduleMode} onChange={({ currentTarget }) => {
                 setScheduleMode(currentTarget.value === 'overlap' ? 'overlap' : 'sequence');
@@ -1358,7 +1469,7 @@ function DialogueBatchTask({
                 }} /></label>}
             </div>
           )}
-          {schedulePlan && schedulePlan.blockers.length > 0 ? (
+          {!initialFormalIds && schedulePlan && schedulePlan.blockers.length > 0 ? (
             <div
               className="dialogue-batch-audio-alerts"
               data-testid="dialogue-batch-audio-conflict"
@@ -1372,7 +1483,7 @@ function DialogueBatchTask({
             </div>
           ) : null}
 
-          {schedulePlan?.needsShotExtension &&
+          {!initialFormalIds && schedulePlan?.needsShotExtension &&
           schedulePlan.extensionToMs !== null ? (
             <label
               className="dialogue-batch-extend-confirm"
@@ -1416,6 +1527,7 @@ function DialogueBatchTask({
           <footer
             className="dialogue-authoring-footer dialogue-batch-footer-actions"
             data-testid="dialogue-authoring-footer"
+            hidden={Boolean(initialFormalIds)}
           >
             {hasAudioMode ? (
               <button

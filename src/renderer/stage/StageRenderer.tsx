@@ -35,6 +35,7 @@ import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRende
 import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
+  subtitleStackNeedsRoom,
 } from '../../shared/preview/subtitle-layout';
 import { SubtitleRenderer, SubtitleStack } from '../features/subtitles/SubtitleRenderer';
 import {
@@ -859,6 +860,9 @@ export function StageRenderer({
       data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
       data-testid="stage-renderer"
     >
+      {showStageLabel && displayCaptions && subtitleStackNeedsRoom(displayCaptions, displayModel!.height) && (
+        <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
+      )}
       <Stage
         height={displayModel!.height}
         listening={false}

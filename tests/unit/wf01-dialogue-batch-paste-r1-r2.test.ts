@@ -11,6 +11,9 @@ import {
   type Project,
 } from '../../src/domain';
 import { DialogueAuthoringDraft } from '../../src/renderer/features/dialogue/dialogueAuthoringDraft';
+import { DialogueSheet, type DialogueSheetProps } from '../../src/renderer/features/dialogue/DialogueSheet';
+import { DialogueInspector } from '../../src/renderer/features/dialogue/DialogueInspector';
+import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
 import { DialogueBatchPaste } from '../../src/renderer/features/dialogue/DialogueBatchPaste';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { dialogueStore } from '../../src/renderer/stores/dialogueStore';
@@ -404,5 +407,92 @@ it('loads a formal line with its stable identity and current binding, not the nu
   const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
   expect(shot.dialogues.map(({ id }) => id)).toEqual(project.shots[0]!.dialogues.map(({ id }) => id));
   expect(shot.audioClips).toMatchObject([{ assetId: confirmed.id, offsetMs: 200 }]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('#1653 opens the selected formal rows only and applies presentation in one Undo', async () => {
+  const projectRoot = 'D:/p63-selected-formal.pandastage';
+  const audio = makeAudio(2, '确认录音');
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([audio]), {
+    shotId: IDS.shot,
+    lines: [0, 1, 2].map((index) => ({ text: `台词 ${index}`, audioAssetId: audio.id,
+      characterId: IDS.character, startMs: index * 1000, endMs: index * 1000 + 500 })),
+  }).project;
+  const [a, , c] = project.shots[0]!.dialogues;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, {
+    draft, onSuccess: vi.fn(), initialFormalIds: [a!.id, c!.id],
+  })));
+  expect(draft.getSnapshot().batchRaw).toContain('台词 0');
+  expect(draft.getSnapshot().batchRaw).not.toContain('台词 1');
+  expect(draft.getSnapshot().batchRaw).toContain('台词 2');
+  const caption = container.querySelector<HTMLSelectElement>('select[name="caption"]')!;
+  caption.value = 'hide';
+  const apply = [...container.querySelectorAll('button')].find(({ textContent }) => textContent === '应用行编辑')!;
+  await act(async () => apply.click());
+  const changed = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(changed.dialogues.map(({ subtitleHidden }) => subtitleHidden)).toEqual([true, undefined, true]);
+  expect(changed.audioClips).toEqual(project.shots[0]!.audioClips);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  await act(async () => { editorProjectStore.undo(); });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(project.shots[0]!.dialogues);
+});
+
+it('#1653 keeps both daily lists mounted while selecting and opens the separate Inspector only on demand', async () => {
+  const service = new DialogueService();
+  let project = service.createMany(makeProject([]), {
+    shotId: IDS.shot, pointTimeMs: 0,
+    lines: [{ characterId: IDS.character, text: '待安排' }, { characterId: IDS.character, text: '已安排' }],
+  });
+  const [pending, arranged] = project.shots[0]!.dialogues;
+  project = service.setTiming(project, { shotId: IDS.shot, dialogueId: arranged!.id, startMs: 500, endMs: 1200 });
+  editorProjectStore.open('D:/p63-daily-lists.pandastage', project);
+  shotStore.select(IDS.shot);
+  const openInspector = vi.fn();
+  await act(async () => root.render(createElement<DialogueSheetProps>(DialogueSheet, {
+    presentation: 'right-workspace', unifiedTaskTray: true, onOpenDialogueInspector: openInspector,
+  })));
+  await act(async () => container.querySelector<HTMLButtonElement>('.dialogue-scheduled-row')!.click());
+  expect(dialogueSelectionStore.getSelectedDialogueId()).toBe(arranged!.id);
+  expect(container.querySelector('.dialogue-pending-tray-list')).not.toBeNull();
+  expect(container.querySelector('[data-testid="timeline-subtitle-editor"]')).toBeNull();
+  expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(0);
+  await act(async () => buttonByTestId('dialogue-untimed-select').click());
+  expect(dialogueSelectionStore.getSelectedDialogueId()).toBe(pending!.id);
+  expect(container.querySelector('.dialogue-scheduled-row')).not.toBeNull();
+  const properties = [...container.querySelectorAll('button')].find(button => button.textContent === '对白属性');
+  await act(async () => properties!.click());
+  expect(openInspector).toHaveBeenCalledOnce();
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('#1653 edits assigned playback position and both source boundaries from the mounted Inspector', async () => {
+  const audio = makeAudio(3, '正式录音', 2000);
+  const service = new DialogueService();
+  let project = service.createManyTimedWithAudio(makeProject([audio]), {
+    shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '保持字幕', audioAssetId: audio.id,
+      startMs: 200, endMs: 900, offsetMs: 20 }],
+  }).project;
+  const line = project.shots[0]!.dialogues[0]!;
+  project = service.update(project, { shotId: IDS.shot, dialogueId: line.id,
+    audioDurationMode: 'manual', subtitleWindow: { startMs: 400, endMs: 1200 } });
+  editorProjectStore.open('D:/p63-assigned-voice.pandastage', project);
+  shotStore.select(IDS.shot);
+  dialogueSelectionStore.select(line.id);
+  await act(async () => root.render(createElement(DialogueInspector, { dialogueId: line.id, presentation: 'properties' })));
+  const sourceStart = container.querySelector<HTMLInputElement>('input[name="sourceStart"]')!;
+  const form = sourceStart.closest('form')!;
+  await act(async () => {
+    form.querySelector<HTMLInputElement>('input[name="start"]')!.value = '1.1';
+    sourceStart.value = '0.3';
+    form.querySelector<HTMLInputElement>('input[name="sourceEnd"]')!.value = '0.75';
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.audioClips[0]).toMatchObject({ startMs: 1100, endMs: 1550, offsetMs: 300, assetId: audio.id });
+  expect(shot.dialogues[0]).toMatchObject({ startMs: 200, endMs: 900, subtitleWindow: { startMs: 400, endMs: 1200 } });
   expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });

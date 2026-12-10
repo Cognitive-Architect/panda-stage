@@ -19,7 +19,6 @@ type Draft = DraftAuthority & { segments: MouthPoseDraftSegment[] };
 export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   snapshot: EditorProjectSnapshot; shot: Shot; dialogue: Dialogue;
 }) {
-  const [chosenLayerId, setLayerId] = useState('');
   const [from, setFrom] = useState(String(dialogue.startMs / 1_000));
   const [to, setTo] = useState(String(dialogue.endMs / 1_000));
   const [pending, setPending] = useState<DraftAuthority>();
@@ -29,11 +28,11 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   const request = useRef<string | undefined>(undefined);
   const character = snapshot.project.characters.find((item) => item.id === dialogue.characterId);
   const layers = shot.layers.filter((layer) =>
-    layer.source.kind === 'character' && layer.source.characterId === character?.id && !layer.locked);
+    layer.source.kind === 'character' && layer.source.characterId === character?.id);
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
-  const allowedLayers = dialogue.speakerLayerId === undefined ? layers :
-    layers.filter(({ id }) => id === dialogue.speakerLayerId);
-  const layerId = allowedLayers.length === 1 ? allowedLayers[0]!.id : chosenLayerId;
+  const layerId = dialogue.speakerLayerId === undefined
+    ? layers.length === 1 && !layers[0]!.locked ? layers[0]!.id : ''
+    : layers.find(({ id, locked }) => id === dialogue.speakerLayerId && !locked)?.id ?? '';
   const isLive = (authority: DraftAuthority): boolean =>
     editorProjectStore.getSnapshot() === authority.snapshot &&
     editorProjectStore.getProjectInstanceId() === authority.projectInstanceId &&
@@ -128,16 +127,13 @@ export function MouthPoseDraftControl({ snapshot, shot, dialogue }: {
   return <details className="dialogue-mouth-pose" data-testid="dialogue-mouth-pose">
     <summary>生成口型</summary>
     {dialogue.autoSpeechDisabled ? <p>已关闭自动说话表现。</p> : !character.mouthPoseSet ? <p>请先在角色的「可编辑口型」中配置姿态。</p> : <>
-      <label>镜头实例 <select value={layerId} onChange={(event) => { cancel(); setLayerId(event.currentTarget.value); }}>
-        <option value="">选择实例</option>
-        {allowedLayers.map((layer) => <option key={layer.id} value={layer.id}>{layer.name}（图层 {shot.layers.indexOf(layer) + 1}）</option>)}
-      </select></label>
+      {!layerId && <p>请先在对白属性中绑定具体说话实例。</p>}
       <label>开始（秒） <input aria-label="口型分析开始秒数" type="number" min="0" step="0.001" value={from}
         onChange={(event) => { cancel(); setFrom(event.currentTarget.value); }} /></label>
       <label>结束（秒） <input aria-label="口型分析结束秒数" type="number" min="0" step="0.001" value={to}
         onChange={(event) => { cancel(); setTo(event.currentTarget.value); }} /></label>
       {busy ? <button type="button" onClick={cancel}>取消分析</button>
-        : <button type="button" disabled={!allowedLayers.some(({ id }) => id === layerId) || !dialogue.audioClipId} onClick={() => void generate()}>分析配音</button>}
+        : <button type="button" disabled={!layerId || !dialogue.audioClipId} onClick={() => void generate()}>分析配音</button>}
       {!dialogue.audioClipId ? <p>绑定配音后可生成草稿。时间轴仍可手动添加口型。</p> : null}
       {character.mouthPoseSet.driveMode === 'asset-loop' ? <p>当前为素材循环。切换到口型帧后，自动生成的口型段会生效。</p> : null}
       {currentDraft ? <>

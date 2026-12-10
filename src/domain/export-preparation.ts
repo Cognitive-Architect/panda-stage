@@ -249,7 +249,7 @@ function addShotVisualAssets(
   }
   for (const timeMs of shotVisualSampleTimes(shot)) {
     const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
-    const projected = projectShotMouth(project, shot, evaluatedShot, null);
+    const projected = projectShotMouth(project, shot, evaluatedShot);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
       const poseLayer = projected.layers[layerIndex];
       const evaluatedLayer = poseLayer?.mouthPose ? poseLayer : baseLayer;

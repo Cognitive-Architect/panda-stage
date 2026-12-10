@@ -496,7 +496,7 @@ describe('VOICE-01 first audio bind aligns an untouched one-frame placeholder', 
     expect(shot.dialogues[0]!.audioClipId).toBeUndefined();
   });
 
-  it('rejects the first bind instead of overwriting a following subtitle', () => {
+  it('binds a first recording across a following line without changing that line', () => {
     const mutationService = service();
     const seeded = oneFrameNarration(firstBindProject(), mutationService);
     let project = mutationService.create(seeded.project, {
@@ -512,28 +512,13 @@ describe('VOICE-01 first audio bind aligns an untouched one-frame placeholder', 
       startMs: 1_000,
       endMs: 1_500,
     });
-    const before = project;
-
-    expectDialogueError(
-      () =>
-        mutationService.bindAudio(before, {
-          shotId: IDS.shot,
-          dialogueId: seeded.dialogueId,
-          assetId: NARRATION_AUDIO,
-        }),
-      'AUDIO_DIALOGUE_NO_ROOM',
-    );
-
-    const shot = before.shots[0]!;
-    expect(shot.audioClips).toHaveLength(0);
-    expect(shot.dialogues[0]).toMatchObject({
-      startMs: 0,
-      endMs: integerFrameSpanMs(),
+    const following = project.shots[0]!.dialogues[1]!;
+    const bound = mutationService.bindAudio(project, {
+      shotId: IDS.shot, dialogueId: seeded.dialogueId, assetId: NARRATION_AUDIO,
     });
-    expect(shot.dialogues[1]).toMatchObject({
-      startMs: 1_000,
-      endMs: 1_500,
-    });
+    expect(bound.shots[0]!.dialogues[0]).toMatchObject({ startMs: 0, endMs: RECORDED_AUDIO_MS });
+    expect(bound.shots[0]!.dialogues[1]).toEqual(following);
+    expect(bound.shots[0]!.audioClips).toHaveLength(1);
   });
 
   it('keeps an author-set duration instead of re-growing it', () => {

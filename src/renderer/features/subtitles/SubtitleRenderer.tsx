@@ -81,7 +81,7 @@ export function SubtitleRenderer({
 }
 
 export function SubtitleStack({ captions }: { captions: readonly ActiveSubtitleCaption[] }): React.JSX.Element | null {
-  if (captions.length < 2) {
+  if (captions.length < 2 && captions[0]?.anchorY === undefined) {
     const caption = captions[0];
     return caption ? <SubtitleRenderer text={caption.text} style={caption.style} /> : null;
   }

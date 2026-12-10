@@ -157,6 +157,7 @@ export function RightWorkspace({
             <DialogueSheet
               key={`dialogue-sheet:${projectInstanceId ?? 'none'}`}
               onClose={closeSurface}
+              onOpenDialogueInspector={() => setActiveActivity('properties')}
               auditionEnabled={dialogueAuditionEnabled}
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}

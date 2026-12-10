@@ -145,6 +145,7 @@ import {
   timelineUiStore,
   useTimelineUi,
 } from '../timeline/timelineUiStore';
+import { subtitleStackNeedsRoom } from '../../../shared/preview/subtitle-layout';
 import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../../../shared/preview/subtitle-engine';
 import type { CanvasDropPreview } from './useCanvasDrop';
@@ -3649,6 +3650,9 @@ export function CanvasStage({
       >
         {interactionStatus}
       </output>
+      {subtitleStackNeedsRoom(activeCaptions, PROJECT_HEIGHT) && (
+        <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请调整位置、字号或显示时间。</span>
+      )}
     </section>
   );
 }

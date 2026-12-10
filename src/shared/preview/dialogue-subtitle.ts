@@ -35,6 +35,7 @@ export interface ActiveSubtitleCaption {
   id: string;
   text: string;
   style?: SubtitleStyle;
+  anchorY?: number;
 }
 
 export function resolveDialogueSubtitleStyle(
@@ -65,6 +66,6 @@ export function resolveActiveSubtitleCaptions(
       const line = shot?.dialogues.find((dialogue) => dialogue.id === id);
       const style = shot && line ? resolveDialogueSubtitleStyle(styles, shot, line, characters) :
         styles.find((style) => style.id === styleId);
-      return { id, text, style };
+      return { id, text, style, ...(line?.subtitleAnchorY === undefined ? {} : { anchorY: line.subtitleAnchorY }) };
     });
 }

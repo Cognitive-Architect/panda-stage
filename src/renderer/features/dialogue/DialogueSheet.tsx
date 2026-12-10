@@ -70,6 +70,7 @@ const TASK_TRAY_FOCUS_DELAY_MS = 180;
 
 export interface DialogueSheetProps {
   onClose?: () => void;
+  onOpenDialogueInspector?: () => void;
   pendingTrayInteraction?: PendingTrayInteractionController;
   pendingDragDialogueId?: string | null;
   presentation?: 'timeline' | 'right-workspace';
@@ -261,6 +262,7 @@ export function getDialogueSheetState(input: {
  */
 export function DialogueSheet({
   onClose,
+  onOpenDialogueInspector,
   pendingTrayInteraction,
   pendingDragDialogueId = null,
   presentation = 'timeline',
@@ -286,6 +288,7 @@ export function DialogueSheet({
     dialogueSelectionStore.getSelectedDialogueIds,
   );
   const timelineUi = useTimelineUi();
+  const [formalBatchByScope, setFormalBatchByScope] = useState<Record<string, readonly string[]>>({});
   const [dialogueSearch, setDialogueSearch] = useState('');
   const [inlineEdit, setInlineEdit] = useState<{
     shotId: string; dialogueId: string; instance: number | null; original: string; text: string;
@@ -297,6 +300,13 @@ export function DialogueSheet({
   const shotId = currentShotId ?? null;
   const draftIdentityKey = dialogueDraftIdentityKey({ projectRoot, shotId });
   const draftState = useDialogueAuthoringDraft(draft, draftIdentityKey);
+  const formalBatchIds = formalBatchByScope[draftIdentityKey];
+  const clearFormalBatch = (): void => setFormalBatchByScope((current) => {
+    if (!current[draftIdentityKey]) return current;
+    const next = { ...current };
+    delete next[draftIdentityKey];
+    return next;
+  });
   const authoringModeRef = useRef<DialogueAuthoringMode>(authoringMode);
   authoringModeRef.current = authoringMode;
   const authoringModeByKeyRef = useRef(
@@ -369,11 +379,11 @@ export function DialogueSheet({
       return;
     }
     lastVisibleSelectionRef.current = selectedDialogueId;
-    if (authoringMode !== 'none') draft.clear();
+    if (authoringMode !== 'none' && !rightWorkspace) draft.clear();
     setAuthoringMode('none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
-  }, [authoringMode, draft, selectedDialogueId, suspended]);
+  }, [authoringMode, draft, rightWorkspace, selectedDialogueId, suspended]);
 
   useLayoutEffect(() => {
     if (authoringMode === 'none' || suspended) return undefined;
@@ -493,7 +503,7 @@ export function DialogueSheet({
   };
 
   const handleSelectDialogue = (dialogueId: string): void => {
-    if (authoringMode !== 'none') draft.clear();
+    if (authoringMode !== 'none' && !rightWorkspace) draft.clear();
     setAuthoringMode('none');
     setSingleTouched({ speaker: false, text: false });
     setSingleSubmitError(null);
@@ -504,7 +514,7 @@ export function DialogueSheet({
     mode: Exclude<DialogueAuthoringMode, 'none'>,
   ): void => {
     if (authoringMode === 'none') {
-      draft.clear();
+      if (!rightWorkspace) draft.clear();
       setSingleTouched({ speaker: false, text: false });
       setSingleSubmitError(null);
     }
@@ -522,6 +532,7 @@ export function DialogueSheet({
   };
 
   const handleCloseAuthoring = (): void => {
+    clearFormalBatch();
     draft.clear();
     dialogueSelectionStore.clear();
     setAuthoringMode('none');
@@ -663,6 +674,35 @@ export function DialogueSheet({
     else if (toggle) dialogueSelectionStore.toggleInSelection(dialogueId);
     else dialogueSelectionStore.select(dialogueId);
   };
+
+  const renderInlineText = (dialogue: Dialogue, editing: NonNullable<typeof currentInlineEdit>) => (
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      const text = editing.text.trim();
+      if (text && !suspended && dialogue.text === editing.original &&
+        shotStore.getCurrentShotId() === editing.shotId &&
+        editorProjectStore.getProjectInstanceId() === editing.instance) {
+        try {
+          dialogueStore.update(dialogue.id, { text });
+          setInlineEdit(null);
+        } catch (error) {
+          setQueueError({ dialogueId: dialogue.id,
+            message: error instanceof Error ? error.message : '无法更新这条台词。' });
+        }
+      } else if (text) {
+        setQueueError({ dialogueId: dialogue.id, message: '对白已变化，请退出后重新编辑。' });
+      }
+    }}>
+      <input autoFocus aria-label="编辑台词" maxLength={DIALOGUE_AUTHORING_TEXT_MAX_LENGTH}
+        value={editing.text} onKeyDown={(event) => {
+          if (!event.nativeEvent.isComposing && event.key === 'Escape') {
+            event.stopPropagation();
+            setInlineEdit(null);
+          }
+        }}
+        onChange={({ currentTarget }) => setInlineEdit({ ...editing, text: currentTarget.value })} />
+    </form>
+  );
 
   return (
     <div
@@ -1149,6 +1189,7 @@ export function DialogueSheet({
           ) : (
             <DialogueBatchPaste
               draft={draft}
+              initialFormalIds={formalBatchIds}
               auditionEnabled={auditionEnabled && !suspended}
               onSuccess={handleCloseAuthoring}
               onPartialSuccess={() => {
@@ -1169,7 +1210,17 @@ export function DialogueSheet({
             <input aria-label="搜索对白" placeholder="搜索对白" type="search" value={dialogueSearch}
               onChange={({ currentTarget }) => setDialogueSearch(currentTarget.value)} />
           </label>
-          <button type="button" className="dialogue-secondary-action" onClick={() => handleOpenAuthoring('batch')}>批量制作</button>
+          <button type="button" className="dialogue-secondary-action" onClick={() => {
+            if (!draftState.batchRaw.trim()) clearFormalBatch();
+            handleOpenAuthoring('batch');
+          }}>批量制作</button>
+          {shot && selectedDialogueIds.length > 0 && (
+            <button type="button" className="dialogue-secondary-action" disabled={Boolean(draftState.batchRaw.trim())}
+              title={draftState.batchRaw.trim() ? '先处理保留中的批量草稿' : undefined} onClick={() => {
+              setFormalBatchByScope((current) => ({ ...current, [draftIdentityKey]: [...selectedDialogueIds] }));
+              handleOpenAuthoring('batch');
+            }}>批量编辑所选</button>
+          )}
         </div>
       )}
       {rightWorkspace && authoringMode === 'none' && scheduledDialogues.length > 0 && (
@@ -1177,25 +1228,7 @@ export function DialogueSheet({
           {scheduledDialogues.map((dialogue) => (
             <li key={dialogue.id}>
               {currentInlineEdit?.dialogueId === dialogue.id ? (
-                <form onSubmit={(event) => {
-                  event.preventDefault();
-                  const text = currentInlineEdit.text.trim();
-                  if (text && !suspended && dialogue.text === currentInlineEdit.original &&
-                    shotStore.getCurrentShotId() === currentInlineEdit.shotId &&
-                    editorProjectStore.getProjectInstanceId() === currentInlineEdit.instance) {
-                    dialogueStore.update(dialogue.id, { text });
-                  }
-                  setInlineEdit(null);
-                }}>
-                  <input autoFocus aria-label="编辑台词" maxLength={DIALOGUE_AUTHORING_TEXT_MAX_LENGTH}
-                    value={currentInlineEdit.text} onKeyDown={(event) => {
-                      if (!event.nativeEvent.isComposing && event.key === 'Escape') {
-                        event.stopPropagation();
-                        setInlineEdit(null);
-                      }
-                    }}
-                    onChange={({ currentTarget }) => setInlineEdit({ ...currentInlineEdit, text: currentTarget.value })} />
-                </form>
+                renderInlineText(dialogue, currentInlineEdit)
               ) : (
                 <ContextMenu.Root modal={false}>
                   <ContextMenu.Trigger asChild>
@@ -1215,6 +1248,10 @@ export function DialogueSheet({
                     <ContextMenu.Content aria-label="对白操作" className="workbench-menu">
                       <ContextMenu.Item onSelect={() => locateDialogue(dialogue)}>定位</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => startInlineEdit(dialogue)}>编辑台词</ContextMenu.Item>
+                      {onOpenDialogueInspector && <ContextMenu.Item onSelect={() => {
+                        dialogueSelectionStore.select(dialogue.id);
+                        onOpenDialogueInspector();
+                      }}>对白属性</ContextMenu.Item>}
                       <ContextMenu.Separator />
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: true })}>隐藏字幕</ContextMenu.Item>
                       <ContextMenu.Item onSelect={() => updateListPresentation(dialogue.id, { subtitleHidden: false })}>显示字幕</ContextMenu.Item>
@@ -1314,7 +1351,11 @@ export function DialogueSheet({
                         正在安排…
                       </span>
                     </div>
+                  ) : currentInlineEdit?.dialogueId === dialogue.id ? (
+                    renderInlineText(dialogue, currentInlineEdit)
                   ) : (
+                    <ContextMenu.Root modal={false}>
+                    <ContextMenu.Trigger asChild>
                     <button
                       aria-label={`选择字幕：${speakerName(dialogue)}：${dialogue.text}`}
                       aria-pressed={selected}
@@ -1322,6 +1363,12 @@ export function DialogueSheet({
                       className="dialogue-untimed-select dialogue-pending-card-select"
                       data-pending-card-select="true"
                       data-testid="dialogue-untimed-select"
+                      onKeyDown={(event) => {
+                        if (rightWorkspace && event.key === 'F2' && !event.nativeEvent.isComposing) {
+                          event.preventDefault();
+                          startInlineEdit(dialogue);
+                        }
+                      }}
                       onClick={(event) => {
                         if (rightWorkspace && (event.shiftKey || event.ctrlKey || event.metaKey)) {
                           selectFromList(dialogue.id, event.shiftKey, event.ctrlKey || event.metaKey);
@@ -1358,6 +1405,17 @@ export function DialogueSheet({
                         )}
                       </span>
                     </button>
+                    </ContextMenu.Trigger>
+                    {rightWorkspace && <ContextMenu.Portal>
+                      <ContextMenu.Content aria-label="对白操作" className="workbench-menu">
+                        <ContextMenu.Item onSelect={() => startInlineEdit(dialogue)}>编辑台词</ContextMenu.Item>
+                        {onOpenDialogueInspector && <ContextMenu.Item onSelect={() => {
+                          dialogueSelectionStore.select(dialogue.id);
+                          onOpenDialogueInspector();
+                        }}>对白属性</ContextMenu.Item>}
+                      </ContextMenu.Content>
+                    </ContextMenu.Portal>}
+                    </ContextMenu.Root>
                   )}
                   {dialogue.id === selectedDialogueId && showInlineActions ? (
                     <div
@@ -1415,6 +1473,9 @@ export function DialogueSheet({
                           {queueError.message}
                         </p>
                       ) : null}
+                      {onOpenDialogueInspector && (
+                        <button type="button" className="dialogue-secondary-action" onClick={onOpenDialogueInspector}>对白属性</button>
+                      )}
                     </div>
                   ) : null}
                 </li>

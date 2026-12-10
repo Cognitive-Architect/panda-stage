@@ -462,10 +462,7 @@ export function projectShotMouth(
     const poseSet = layerCharacter?.mouthPoseSet;
     const voiceForLayer = activeByLayer.get(layer.id);
     const poseEvent = poseSet ? resolveMouthPoseEvent(shot, layer.id, timeMs, (generated) => {
-      const line = shot.dialogues.find(({ id }) => id === generated.dialogueId);
-      return Boolean(line && !line.autoSpeechDisabled &&
-        (!voiceForLayer || voiceForLayer.id === line.id) &&
-        (line.speakerLayerId === undefined || resolveDialogueSpeakerLayer(shot, line, isVisible)?.id === layer.id));
+      return Boolean(voiceForLayer && voiceForLayer.id === generated.dialogueId && !voiceForLayer.autoSpeechDisabled);
     }) : undefined;
     const pose = poseEvent && (poseEvent.origin === 'manual' ||
       (poseSet?.driveMode === 'mouth-poses' && cue === 'none'))

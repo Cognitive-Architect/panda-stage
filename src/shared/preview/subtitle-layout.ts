@@ -145,19 +145,36 @@ export function layoutSubtitleStack(
   const bottom = stageHeight - top;
   const gap = 8;
   const occupied: Array<{ y: number; height: number }> = [];
-  return captions.map((caption) => {
+  // Pin manually positioned captions first. Automatic captions avoid those
+  // reservations, without silently moving an author's explicit placement.
+  const ordered = [...captions].sort((a, b) => Number(b.anchorY !== undefined) - Number(a.anchorY !== undefined));
+  return ordered.map((caption) => {
     const style = subtitleStyleOrDefault(caption.style);
     const layout = layoutSubtitleText(caption.text, style);
     const height = Math.min(bottom - top, Math.ceil(layout.lineCount * layout.fontSize * 1.25) + 2 * inset);
-    const preferred = style.position === 'top' ? top :
+    const preferred = caption.anchorY !== undefined ? Math.round(top + (bottom - top - height) * caption.anchorY) :
+      style.position === 'top' ? top :
       style.position === 'center' ? Math.round((stageHeight - height) / 2) : bottom - height;
     const starts = [preferred, top, bottom - height, ...occupied.flatMap((entry) =>
       [entry.y - height - gap, entry.y + entry.height + gap])];
     starts.sort((a, b) => Math.abs(a - preferred) - Math.abs(b - preferred) || a - b);
-    const position = starts.find((y) => y >= top && y + height <= bottom &&
-      occupied.every((entry) => y + height + gap <= entry.y || entry.y + entry.height + gap <= y));
-    const y = position ?? preferred;
+    const available = (y: number) => occupied.every((entry) =>
+      y + height + gap <= entry.y || entry.y + entry.height + gap <= y);
+    const valid = starts.filter((y) => y >= top && y + height <= bottom);
+    const position = caption.anchorY === undefined ? valid.find(available) :
+      available(preferred) ? preferred : undefined;
+    const overlap = (y: number) => occupied.reduce((sum, entry) =>
+      sum + Math.max(0, Math.min(y + height, entry.y + entry.height) - Math.max(y, entry.y)), 0);
+    const y = position ?? (caption.anchorY !== undefined ? preferred :
+      valid.sort((a, b) => overlap(a) - overlap(b))[0] ?? preferred);
     occupied.push({ y, height });
     return { ...caption, y, height, overcrowded: position === undefined };
   });
+}
+
+export function subtitleStackNeedsRoom(
+  captions: readonly import('./dialogue-subtitle').ActiveSubtitleCaption[],
+  stageHeight: number,
+): boolean {
+  return captions.length > 1 && layoutSubtitleStack(captions, stageHeight).some(({ overcrowded }) => overcrowded);
 }

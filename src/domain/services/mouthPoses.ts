@@ -1,5 +1,6 @@
 import type { MouthPoseCategory, MouthPoseEvent, Project, Shot, TimelineEvent } from '../models';
 import { ProjectSchema } from '../models';
+import { resolveDialogueSpeakerLayer } from '../selectors/dialogue-speaker';
 import { exportFrameTimeMs, firstExportFrameTimeAtOrAfter } from '../timeline/frame-grid';
 
 export interface MouthPoseWindow { startMs: number; endMs: number }
@@ -28,8 +29,10 @@ export function selectMouthPoseGeneration(project: Project, selection: MouthPose
     throw new Error('请选择当前对白角色的一个可编辑镜头实例，并配置口型。');
   }
   if (dialogue?.autoSpeechDisabled) throw new Error('请先启用这条对白的自动说话表现。');
-  if (dialogue?.speakerLayerId !== undefined && dialogue.speakerLayerId !== selection.layerId) {
-    throw new Error('请选择该对白绑定的说话实例。');
+  // An authoring request owns a persistent occurrence, not a temporary
+  // visibility winner. With two occurrences, bind explicitly before analysis.
+  if (dialogue && resolveDialogueSpeakerLayer(shot, dialogue, () => true)?.id !== selection.layerId) {
+    throw new Error('请先在对白属性中绑定具体说话实例。');
   }
   if (!dialogue || !clip || clip.role !== 'dialogue' || asset?.kind !== 'audio' ||
       asset.durationMs === undefined || !asset.sha256) {
@@ -184,18 +187,40 @@ export function reconcileDialogueMouthPoses(
   before: Shot,
   after: Shot,
   moved?: DialogueMouthPoseMove,
+  preserveManualDialogueId?: string,
 ): TimelineEvent[] {
   return after.timelineEvents.flatMap((event): TimelineEvent[] => {
     if (event.type !== 'mouth-pose' || !event.dialogueId) return [event];
     const oldDialogue = before.dialogues.find((item) => item.id === event.dialogueId);
     const dialogue = after.dialogues.find((item) => item.id === event.dialogueId);
-    if (!dialogue || (oldDialogue && oldDialogue.characterId !== dialogue.characterId)) return [];
+    if (!dialogue) return [];
+    if (oldDialogue && oldDialogue.characterId !== dialogue.characterId) {
+      if (event.origin !== 'manual') return [];
+      const detached = { ...event };
+      delete detached.dialogueId;
+      return [detached];
+    }
     const delta = resolveMovedDeltaMs(moved, event.dialogueId);
-    const window = intersectMouthPoseWindow(dialogue, { startMs: event.startMs + delta, endMs: event.endMs + delta });
-    if (!window) return [];
-    if (event.origin === 'manual') return [{ ...event, ...window }];
     const oldClip = before.audioClips.find((item) => item.id === oldDialogue?.audioClipId);
     const clip = after.audioClips.find((item) => item.id === dialogue.audioClipId);
+    const voiceChanged = Boolean(oldClip || clip) && !(
+      oldClip?.assetId === clip?.assetId && oldClip?.startMs === clip?.startMs &&
+      oldClip?.endMs === clip?.endMs && oldClip?.offsetMs === clip?.offsetMs
+    );
+    const window = intersectMouthPoseWindow(dialogue, { startMs: event.startMs + delta, endMs: event.endMs + delta });
+    if (event.origin === 'manual' && delta === 0 &&
+      (voiceChanged || preserveManualDialogueId === dialogue.id)) {
+      if (window?.startMs === event.startMs && window.endMs === event.endMs) return [event];
+      // The hand-authored performance stays on the instance. Only the
+      // association no longer fits the automatically adjusted dialogue.
+      const detached = { ...event };
+      delete detached.dialogueId;
+      return [detached];
+    }
+    if (!window) return [];
+    if (event.origin === 'manual') return [{ ...event, ...window }];
+    if (oldDialogue?.speakerLayerId !== dialogue.speakerLayerId &&
+      resolveDialogueSpeakerLayer(after, dialogue, () => true)?.id !== event.layerId) return [];
     if (!oldDialogue) return clip ? [{ ...event, ...window }] : [];
     if (!oldClip || !clip || oldClip.assetId !== clip.assetId) return [];
     const oldSourceClock = oldClip.offsetMs - oldClip.startMs;

@@ -45,3 +45,95 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* P6.3 review: list remains the daily surface; the existing batch editor is a
+   compact worksheet with a narrow-panel single-column fallback. */
+.dialogue-authoring-batch {
+  container-type: inline-size;
+}
+
+.p63-batch-column-labels,
+.dialogue-authoring-batch .dialogue-batch-preview > li {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr);
+  align-items: start;
+  gap: 8px;
+}
+
+.p63-batch-column-labels {
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--ui-color-text-muted);
+}
+
+.dialogue-authoring-batch .dialogue-batch-preview > li {
+  min-height: 0;
+  padding: 5px 8px;
+  border-radius: 0;
+  background: transparent;
+}
+
+.dialogue-batch-row-edit,
+.dialogue-formal-batch-actions form,
+.dialogue-voice-duration-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.dialogue-batch-row-edit input {
+  flex: 1 1 100px;
+  min-width: 0;
+}
+
+.dialogue-batch-row-resolution {
+  grid-column: 2 / -1;
+}
+
+.dialogue-batch-row-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.p63-subtitle-room-warning {
+  position: absolute;
+  z-index: 4;
+  inset: 8px 8px auto auto;
+  max-width: calc(100% - 16px);
+  padding: 4px 8px;
+  color: var(--ui-color-text-primary);
+  background: var(--ui-color-surface-raised, #242424);
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+@container (max-width: 530px) {
+  .p63-batch-column-labels,
+  .p63-batch-no-instance {
+    display: none;
+  }
+
+  .dialogue-authoring-batch .dialogue-batch-preview > li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .dialogue-batch-row-resolution {
+    grid-column: auto;
+  }
+}
+
+.p63-batch-worktable[data-expanded='true'] {
+  overflow-x: auto;
+}
+.p63-batch-worktable[data-expanded='true'] .p63-batch-column-labels,
+.p63-batch-worktable[data-expanded='true'] .dialogue-batch-preview > li {
+  display: grid;
+  min-width: 640px;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr);
+}
+.p63-batch-worktable[data-expanded='true'] .p63-batch-no-instance {
+  display: block;
+}

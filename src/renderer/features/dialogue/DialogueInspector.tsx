@@ -425,6 +425,26 @@ export function DialogueInspector({
     </details>
   ) : null;
 
+  const subtitlePlacement = (
+    <details className="dialogue-subtitle-placement">
+      <summary>字幕独立位置</summary>
+      <label className="dialogue-field">
+        垂直位置（%）
+        <input type="number" min="0" max="100" step="1" placeholder="自动堆叠"
+          key={JSON.stringify([dialogue.id, dialogue.subtitleAnchorY])}
+          defaultValue={dialogue.subtitleAnchorY === undefined ? '' : Math.round(dialogue.subtitleAnchorY * 100)}
+          onBlur={({ currentTarget }) => {
+            const subtitleAnchorY = currentTarget.value === '' ? null : currentTarget.valueAsNumber / 100;
+            if (subtitleAnchorY !== null && !currentTarget.checkValidity()) return;
+            report('style', () => dialogueStore.update(dialogue.id, { subtitleAnchorY }), '字幕位置无效。');
+          }} />
+      </label>
+      {dialogue.subtitleAnchorY !== undefined && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleAnchorY: null }), '无法恢复自动位置。')}>
+        恢复自动
+      </button>}
+    </details>
+  );
   const subtitleStyleScope = (
     <div className="dialogue-subtitle-style-scope">
       <label className="dialogue-field">
@@ -551,6 +571,33 @@ export function DialogueInspector({
         保持对白时长
       </button>}
     </div>
+  ) : null;
+  const voiceWindowControl = audioClip ? (
+    <details key={JSON.stringify([shot.id, dialogue.id, audioClip.id, audioClip.startMs, audioClip.endMs, audioClip.offsetMs])}>
+      <summary>配音位置与裁切</summary>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        const draft = new FormData(event.currentTarget);
+        report('audio', () => dialogueStore.editBoundAudio({
+          dialogueId: dialogue.id,
+          startMs: parseSecondsToMilliseconds(String(draft.get('start') ?? ''), '播放起点'),
+          sourceStartMs: parseSecondsToMilliseconds(String(draft.get('sourceStart') ?? ''), '源起点'),
+          sourceEndMs: parseSecondsToMilliseconds(String(draft.get('sourceEnd') ?? ''), '源终点'),
+        }), '无法调整配音位置与裁切。');
+      }}>
+        <label className="dialogue-field">播放起点（秒）
+          <input name="start" type="number" min="0" step="0.001" required defaultValue={audioClip.startMs / 1000} />
+        </label>
+        <label className="dialogue-field">源起点（秒）
+          <input name="sourceStart" type="number" min="0" step="0.001" required defaultValue={audioClip.offsetMs / 1000} />
+        </label>
+        <label className="dialogue-field">源终点（秒）
+          <input name="sourceEnd" type="number" min="0.001" step="0.001" required
+            defaultValue={(audioClip.offsetMs + audioClip.endMs - audioClip.startMs) / 1000} />
+        </label>
+        <button type="submit" className="dialogue-secondary-action">应用配音范围</button>
+      </form>
+    </details>
   ) : null;
   const audioBindingControl = timed ? (
     <div
@@ -981,6 +1028,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitlePlacement}
         {subtitleStyleScope}
         {subtitleStyleControls}
 
@@ -1177,6 +1225,7 @@ export function DialogueInspector({
             </p>
           ) : null}
           {fitVoiceControl}
+          {voiceWindowControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
@@ -1261,6 +1310,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitlePlacement}
         {subtitleStyleScope}
         {subtitleStyleControls}
 
@@ -1471,6 +1521,7 @@ export function DialogueInspector({
           {preparedVoiceControl}
           {audioBindingControl}
           {fitVoiceControl}
+          {voiceWindowControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
@@ -1562,6 +1613,7 @@ export function DialogueInspector({
 
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitlePlacement}
         {subtitleStyleScope}
         {subtitleStyleControls}
 
@@ -1783,6 +1835,7 @@ export function DialogueInspector({
           {preparedVoiceControl}
           {audioBindingControl}
           {fitVoiceControl}
+          {voiceWindowControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </SecondarySection>
@@ -1900,6 +1953,7 @@ export function DialogueInspector({
         </label>
         {subtitleVisibilityControl}
         {subtitleTimingControl}
+        {subtitlePlacement}
         {subtitleStyleScope}
         {subtitleStyleControls}
         {timed ? (
