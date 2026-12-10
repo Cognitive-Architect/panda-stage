@@ -4,7 +4,7 @@ import {
   CHARACTER_PART_MIN_SCALE,
 } from '../constants';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
-import { AnimationKeySchema, AnimationPropertySchema } from './animationKeys';
+import { AnimationKeySchema, AnimationPropertySchema, TransformAnimationPropertySchema, validatePartAppearanceKey } from './animationKeys';
 import {
   cloneFlaEditableShapeRegion,
   FlaEditableShapeRegionSchema,
@@ -670,7 +670,8 @@ const LayeredCharacterActionV37Schema = z.object({
     const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
     if (addresses.has(address) || keys[0]?.timeMs !== 0 || keys.some((key, keyIndex) =>
       (keyIndex > 0 && key.timeMs <= keys[keyIndex - 1]!.timeMs) ||
-      (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)))) {
+      (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)) ||
+      !validatePartAppearanceKey(property, key))) {
       context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Invalid or duplicate layered action track.' });
     }
     addresses.add(address);
@@ -719,7 +720,7 @@ export const CharacterActionSchema = z.union([BakedCharacterActionSchema, Layere
 const BodyPosePartV39Schema = z.strictObject({
   partId: IdSchema,
   partName: NameSchema.optional(),
-  properties: z.partialRecord(AnimationPropertySchema, FiniteNumberSchema),
+  properties: z.partialRecord(TransformAnimationPropertySchema, FiniteNumberSchema),
 });
 const BodyPosePartSchema = BodyPosePartV39Schema.extend({
   /** Center-local pivot used to encode a pose captured from a layered action. */

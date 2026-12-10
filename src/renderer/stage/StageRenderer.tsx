@@ -405,7 +405,7 @@ export function StagePartImages({
         <Group
           key={part.id}
           listening={false}
-          opacity={1}
+          opacity={render.opacity}
           offsetX={render.offsetX}
           offsetY={render.offsetY}
           rotation={render.rotationDeg}
@@ -440,7 +440,7 @@ export function StagePartImages({
         image={image}
         key={part.id}
         listening={false}
-        opacity={1}
+        opacity={render.opacity}
         offsetX={render.offsetX}
         offsetY={render.offsetY}
         rotation={render.rotationDeg}

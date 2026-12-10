@@ -64,12 +64,16 @@ export function characterPartInstanceBaseVisualSource(
 
 function writeOverride(project: Project, shot: Shot, layer: Layer, partId: string, value: CharacterPartInstanceOverride): Project {
   const current = layer.characterPartOverrides?.[partId];
-  const next: CharacterPartInstanceOverride | undefined = value.visual || value.adjustment ? {
-    ...(value.visual ? { visual: value.visual } : {}),
-    ...(value.adjustment ? { adjustment: value.adjustment } : {}),
-  } : undefined;
+  const nextValue = {
+    ...(value.visual === undefined ? {} : { visual: value.visual }),
+    ...(value.adjustment === undefined ? {} : { adjustment: value.adjustment }),
+    ...(value.opacity === undefined ? {} : { opacity: value.opacity }),
+    ...(value.visible === undefined ? {} : { visible: value.visible }),
+  };
+  const next: CharacterPartInstanceOverride | undefined = Object.keys(nextValue).length ? nextValue : undefined;
   if (JSON.stringify(current?.visual) === JSON.stringify(next?.visual) &&
-      JSON.stringify(current?.adjustment) === JSON.stringify(next?.adjustment)) return project;
+      JSON.stringify(current?.adjustment) === JSON.stringify(next?.adjustment) &&
+      current?.opacity === next?.opacity && current?.visible === next?.visible) return project;
   const overrides = { ...layer.characterPartOverrides };
   if (next) overrides[partId] = next;
   else delete overrides[partId];
@@ -143,8 +147,8 @@ export class CharacterPartInstanceService {
     const { shot, layer, base } = target;
     const current = layer.characterPartOverrides?.[input.partId];
     return writeOverride(project, shot, layer, input.partId, {
-      adjustment: current?.adjustment,
-      ...(JSON.stringify(visual.source) === JSON.stringify(base.source) ? {} : { visual }),
+      ...current,
+      visual: JSON.stringify(visual.source) === JSON.stringify(base.source) ? undefined : visual,
     });
   }
 
@@ -208,7 +212,7 @@ export class CharacterPartInstanceService {
   restore(project: Project, target: CharacterPartInstanceTarget): Project {
     const { shot, layer } = requireTarget(project, target);
     if (layer.locked) throw new Error('角色图层已锁定。');
-    return writeOverride(project, shot, layer, target.partId, { adjustment: layer.characterPartOverrides?.[target.partId]?.adjustment });
+    return writeOverride(project, shot, layer, target.partId, { ...layer.characterPartOverrides?.[target.partId], visual: undefined });
   }
 
   setAdjustment(project: Project, target: CharacterPartInstanceTarget, next: CharacterPartInstanceAdjustment): Project {
@@ -218,13 +222,36 @@ export class CharacterPartInstanceService {
       throw new Error('此部件由角色表情、口型或随头控制。');
     }
     const adjustment = CharacterPartInstanceAdjustmentSchema.parse(next);
-    const visual = layer.characterPartOverrides?.[target.partId]?.visual;
     return writeOverride(project, shot, layer, target.partId, {
-      visual,
-      ...(Object.keys(NEUTRAL_PART_INSTANCE_ADJUSTMENT).some(key => {
+      ...layer.characterPartOverrides?.[target.partId],
+      adjustment: Object.keys(NEUTRAL_PART_INSTANCE_ADJUSTMENT).some(key => {
         const property = key as keyof CharacterPartInstanceAdjustment;
         return adjustment[property] !== NEUTRAL_PART_INSTANCE_ADJUSTMENT[property];
-      }) ? { adjustment } : {}),
+      }) ? adjustment : undefined,
     });
   }
+
+  setAppearance(
+    project: Project,
+    target: CharacterPartInstanceTarget,
+    changes: Pick<CharacterPartInstanceOverride, 'opacity' | 'visible'>,
+  ): Project {
+    const { shot, layer, character, base } = requireTarget(project, target);
+    if (layer.locked) throw new Error('角色图层已锁定。');
+    if (characterBoneProtectedPartIds(character).has(target.partId)) {
+      throw new Error('此部件由角色表情、口型或随头控制。');
+    }
+    const current = layer.characterPartOverrides?.[target.partId];
+    const next = { ...current, ...changes };
+    if (next.opacity !== undefined && (!Number.isFinite(next.opacity) || next.opacity < 0 || next.opacity > 1)) {
+      throw new Error('不透明度应在 0%～100% 之间。');
+    }
+    if (next.visible !== undefined && typeof next.visible !== 'boolean') throw new Error('请选择显示或隐藏。');
+    return writeOverride(project, shot, layer, target.partId, {
+      ...next,
+      opacity: next.opacity === 1 ? undefined : next.opacity,
+      visible: next.visible === base.visible ? undefined : next.visible,
+    });
+  }
+
 }

@@ -13,6 +13,7 @@ import {
   type Shot,
   type TimelineEvent,
 } from '../../../domain';
+import type { CharacterInstanceItemSelection } from '../../stores/selectionStore';
 import type { TimelineTrackFilter } from './timelineUiStore';
 
 export const ANIMATION_PROPERTY_LABELS: Readonly<Record<AnimationProperty, string>> = {
@@ -21,6 +22,8 @@ export const ANIMATION_PROPERTY_LABELS: Readonly<Record<AnimationProperty, strin
   'transform.rotationDeg': '旋转',
   'transform.scaleX': '缩放 X',
   'transform.scaleY': '缩放 Y',
+  'appearance.opacity': '不透明度',
+  'appearance.visible': '显隐',
 };
 
 export const ANIMATION_PROPERTY_UNITS: Readonly<Record<AnimationProperty, string>> = {
@@ -29,6 +32,8 @@ export const ANIMATION_PROPERTY_UNITS: Readonly<Record<AnimationProperty, string
   'transform.rotationDeg': '°',
   'transform.scaleX': '×',
   'transform.scaleY': '×',
+  'appearance.opacity': '',
+  'appearance.visible': '',
 };
 
 export interface TimelinePropertyRowModel {
@@ -80,6 +85,20 @@ export interface TimelineObjectTrackModel {
   readonly hasParentKeys: boolean;
   readonly hasDepthKeys: boolean;
   readonly isCharacter: boolean;
+}
+
+export interface TimelineCharacterScope {
+  readonly layerId: string;
+  readonly selection: CharacterInstanceItemSelection | null;
+}
+
+export function isTimelineTargetInCharacterScope(target: AnimationTargetRef, scope: TimelineCharacterScope): boolean {
+  if (target.layerId !== scope.layerId) return false;
+  if (target.kind === 'character-part') return !scope.selection ||
+    (scope.selection.kind === 'part' && scope.selection.ids.includes(target.partId));
+  if (target.kind === 'character-bone') return !scope.selection ||
+    (scope.selection.kind === 'bone' && scope.selection.ids.includes(target.boneId));
+  return false;
 }
 
 export interface TimelineTrackProjection {
@@ -154,6 +173,8 @@ const PROPERTY_ORDER: readonly AnimationProperty[] = [
   'transform.rotationDeg',
   'transform.scaleX',
   'transform.scaleY',
+  'appearance.opacity',
+  'appearance.visible',
 ];
 
 function buildPropertyGroups(
@@ -208,6 +229,7 @@ export function buildTimelineTrackProjection({
   batchLayerIds = [],
   filter = 'all',
   searchQuery = '',
+  characterScope,
 }: {
   readonly project: Project;
   readonly shot: Shot;
@@ -215,10 +237,12 @@ export function buildTimelineTrackProjection({
   readonly batchLayerIds?: readonly string[];
   readonly filter?: TimelineTrackFilter;
   readonly searchQuery?: string;
+  readonly characterScope?: TimelineCharacterScope;
 }): TimelineTrackProjection {
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const batchSet = new Set(batchLayerIds);
-  const sortedLayers = [...shot.layers].sort((a, b) => b.zIndex - a.zIndex);
+  const sortedLayers = shot.layers.filter((layer) => !characterScope || layer.id === characterScope.layerId)
+    .sort((a, b) => b.zIndex - a.zIndex);
   const layerEvents = new Map<string, TimelineEvent[]>();
   const attachmentPoints = new Map<string, Map<string, CharacterPartAttachmentEvent[]>>();
   for (const event of shot.timelineEvents) {
@@ -249,13 +273,18 @@ export function buildTimelineTrackProjection({
       (event): event is OpacityEvent =>
         event.type === 'opacity' && event.endMs > event.startMs,
     );
-    const attachmentRows = Array.from(attachmentPoints.get(layer.id) ?? [], ([partId, points]) => ({
+    const attachmentRows = Array.from(attachmentPoints.get(layer.id) ?? []).filter(([partId]) =>
+      !characterScope || isTimelineTargetInCharacterScope({ kind: 'character-part', layerId: layer.id, partId }, characterScope),
+    ).map(([partId, points]) => ({
       partId,
       label: targetDisplayName(project, layer, { kind: 'character-part', layerId: layer.id, partId }),
       points: points.sort((a, b) => a.startMs - b.startMs),
     }));
-    const propertyGroups = buildPropertyGroups(project, layer);
-    const summaryKeyTimesMs = collectLayerSummaryKeyTimesFromEvents(layer, events);
+    const propertyGroups = buildPropertyGroups(project, layer).filter((group) => !characterScope ||
+      group.propertyRows.some((row) => isTimelineTargetInCharacterScope(row.target, characterScope)));
+    const summaryKeyTimesMs = characterScope
+      ? [...new Set(propertyGroups.flatMap((group) => group.summaryTimesMs))].sort((a, b) => a - b)
+      : collectLayerSummaryKeyTimesFromEvents(layer, events);
     const hasParentKeys = Boolean(layer.parentKeys?.length);
     const hasDepthKeys = Boolean(layer.depthKeys?.length);
     const hasNonActionEvents = attachmentRows.length > 0 || events.some((event) => event.type !== 'character-action');
@@ -281,7 +310,7 @@ export function buildTimelineTrackProjection({
       attachmentRows,
       propertyGroups,
       opacityRow:
-        opacityEvents.length > 0
+        !characterScope && opacityEvents.length > 0
           ? {
               rowId: `${layer.id}:opacity`,
               layerId: layer.id,
@@ -289,8 +318,8 @@ export function buildTimelineTrackProjection({
               events: opacityEvents,
             }
           : null,
-      hasParentKeys,
-      hasDepthKeys,
+      hasParentKeys: !characterScope && hasParentKeys,
+      hasDepthKeys: !characterScope && hasDepthKeys,
       isCharacter: layer.source.kind === 'character',
     };
   });

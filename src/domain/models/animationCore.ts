@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
 import { CharacterPartTransformV22Schema, CharacterPartVisualSourceSchema } from './character';
-import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationKeySchema, AnimationPropertySchema } from './animationKeys';
+import { AnimationBezierSchema, AnimationCurveSchema, AnimationInterpolationSchema, AnimationKeySchema, AnimationPropertySchema, validatePartAppearanceKey } from './animationKeys';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 
 export { AnimationKeySchema, AnimationPropertySchema, AnimationInterpolationSchema, AnimationCurveSchema, AnimationBezierSchema } from './animationKeys';
@@ -66,6 +66,16 @@ function validateAnimationTrack(
           path: ['keys', index, 'value'],
           message: `Animation scale must be between ${CHARACTER_PART_MIN_SCALE} and ${CHARACTER_PART_MAX_SCALE}.`,
         });
+      }
+    });
+  }
+  if (track.property.startsWith('appearance.')) {
+    if (track.target.kind !== 'character-part') {
+      context.addIssue({ code: 'custom', path: ['property'], message: 'Appearance requires a Character Part target.' });
+    }
+    track.keys.forEach((key, index) => {
+      if (!validatePartAppearanceKey(track.property, key)) {
+        context.addIssue({ code: 'custom', path: ['keys', index], message: 'Part opacity is normalized; visibility uses 0/1 held keys.' });
       }
     });
   }

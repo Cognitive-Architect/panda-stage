@@ -31,7 +31,6 @@ import {
   AnimationInterpolationSchema,
   sameAnimationTarget,
   type AnimationInterpolation,
-  type AnimationProperty,
   type CharacterNodeId,
 } from '../models/animationCore';
 import type { Character } from '../models/character';
@@ -45,13 +44,13 @@ import {
 } from './CharacterMotionService';
 import { CharacterService } from './CharacterService';
 
-const FACE_MOTION_PROPERTIES: readonly AnimationProperty[] = [
+const FACE_MOTION_PROPERTIES = [
   'transform.offsetX',
   'transform.offsetY',
   'transform.rotationDeg',
   'transform.scaleX',
   'transform.scaleY',
-];
+] as const;
 const RELATIVE_SCALE_EPSILON = 1e-9;
 
 export interface CharacterNodeMotionInput {

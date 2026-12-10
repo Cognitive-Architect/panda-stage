@@ -45,7 +45,7 @@ import {
 } from '../character-part-animation';
 import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
 import type { AdaptiveShotMotion } from '../models/animationCore';
-import type { EvaluatedAnimationValue } from '../evaluate-animation-core';
+import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
   evaluateVectorSkinDeformation,
   vectorSkinAnchorWeightsMap,
@@ -196,8 +196,9 @@ export interface LayerVisualPart {
   flipX: boolean;
   /** Optional exact source-pixel-to-Character affine, used by Adaptive Parts. */
   imageTransform?: CharacterPartTransform;
-  /** Persisted visibility for an Adaptive Part; other visual kinds default visible. */
+  /** Evaluated appearance for an Adaptive Part; other visual kinds default visible and opaque. */
   visible?: boolean;
+  opacity?: number;
   drawOrder: number;
   ownerZIndex: number;
 }
@@ -490,7 +491,7 @@ function transformedPartRect(part: LayerVisualPart): VisualLocalRect {
   return transformVisualRectByPart(part.localRect, part);
 }
 
-function visualBounds(
+export function visualPartBounds(
   parts: readonly LayerVisualPart[],
   headGroup: LayerVisualHeadGroup | null,
   includeHidden = false,
@@ -528,7 +529,7 @@ export function withVisualHeadGroupTransform(
   return {
     ...visual,
     headGroup,
-    combinedLocalBounds: visualBounds(visual.parts, headGroup),
+    combinedLocalBounds: visualPartBounds(visual.parts, headGroup),
   };
 }
 
@@ -1328,7 +1329,7 @@ function adaptiveCharacterSourceBounds(
   if (measuredParts.length === 0) {
     return { x: 0, y: 0, width: 0, height: 0 };
   }
-  return visualBounds(measuredParts, null, true);
+  return visualPartBounds(measuredParts, null, true);
 }
 
 /** Returns the source-stage visual center used by a center-anchored Shot Layer. */
@@ -1452,7 +1453,7 @@ function baseResult(
     facePlacement,
     parts,
     headGroup,
-    combinedLocalBounds: visualBounds(parts, headGroup),
+    combinedLocalBounds: visualPartBounds(parts, headGroup),
     activeFace,
     resources,
   };
@@ -1996,6 +1997,44 @@ export function resolveLayerVisualParts(
           ty: part.imageTransform!.ty - sourceCenterY,
         },
       }));
+    }
+    const appearanceByPart = new Map<string, { opacity?: number; visible?: boolean }>();
+    for (const [partId, { opacity, visible }] of Object.entries(partOverrides ?? {})) {
+      if (!protectedParts.has(partId) && (opacity !== undefined || visible !== undefined)) {
+        appearanceByPart.set(partId, { opacity, visible });
+      }
+    }
+    function setEvaluatedAppearance(partId: string, property: EvaluatedAnimationValue['property'], value: number): void {
+      if (protectedParts.has(partId)) return;
+      if (property === 'appearance.opacity' || property === 'appearance.visible') {
+        const appearance = appearanceByPart.get(partId) ?? {};
+        if (property === 'appearance.opacity') appearance.opacity = value;
+        else appearance.visible = value === 1;
+        appearanceByPart.set(partId, appearance);
+      }
+    }
+    for (const { target, property, value } of evaluated.animationValues ?? []) {
+      if (target.kind === 'character-part' && target.layerId === layer.id) setEvaluatedAppearance(target.partId, property, value);
+    }
+    if (layeredAction) {
+      for (const track of layeredAction.action.tracks) {
+        if (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') continue;
+        const sampleTimeMs = track.property === 'appearance.visible'
+          ? layeredAction.visibilityTimeMs ?? layeredAction.localTimeMs : layeredAction.localTimeMs;
+        setEvaluatedAppearance(track.partId, track.property, evaluateAnimationTrackAtTime(track, sampleTimeMs));
+      }
+    }
+    if (appearanceByPart.size) {
+      parts = parts.map(part => {
+        const partId = adaptivePartIdOfSource(part.source);
+        const appearance = partId ? appearanceByPart.get(partId) : undefined;
+        if (!appearance) return part;
+        return {
+          ...part,
+          ...(appearance.opacity === undefined ? {} : { opacity: appearance.opacity }),
+          ...(appearance.visible === undefined ? {} : { visible: appearance.visible }),
+        };
+      });
     }
     const validImageAssetIds = new Set(
       project.assets

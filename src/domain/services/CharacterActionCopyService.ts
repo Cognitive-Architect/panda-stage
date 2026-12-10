@@ -8,6 +8,7 @@ import {
   setTargetKeyEasing,
   targetCompositeKeyEasing,
   type TargetRetimePolicy,
+  type AnimationMotionValues,
 } from '../animation-track-ops';
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
 import {
@@ -441,6 +442,7 @@ function upsertInstanceActionTrack(
   seedValue: number,
   sourceExtentMs: number,
 ): LayeredCharacterAction['tracks'] {
+  const interpolation = property === 'appearance.visible' ? 'step' : 'linear';
   const index = tracks.findIndex(
     (track) => track.partId === partId && track.property === property,
   );
@@ -450,7 +452,7 @@ function upsertInstanceActionTrack(
     const nextKey: AnimationKey = {
       timeMs: sourceTimeMs,
       value,
-      interpolationToNext: existing?.interpolationToNext ?? 'linear',
+      interpolationToNext: existing?.interpolationToNext ?? interpolation,
     };
     const nextTracks = [...tracks];
     nextTracks[index] = {
@@ -469,12 +471,12 @@ function upsertInstanceActionTrack(
   const actionEndMs = Math.max(frameTimeMs(1), sourceExtentMs);
   const keys: AnimationKey[] = sourceTimeMs === 0
     ? [
-        { timeMs: 0, value, interpolationToNext: 'linear' },
-        { timeMs: Math.max(actionEndMs, frameTimeMs(1)), value, interpolationToNext: 'linear' },
+        { timeMs: 0, value, interpolationToNext: interpolation },
+        { timeMs: Math.max(actionEndMs, frameTimeMs(1)), value, interpolationToNext: interpolation },
       ]
     : [
-        { timeMs: 0, value: seedValue, interpolationToNext: 'linear' },
-        { timeMs: sourceTimeMs, value, interpolationToNext: 'linear' },
+        { timeMs: 0, value: seedValue, interpolationToNext: interpolation },
+        { timeMs: sourceTimeMs, value, interpolationToNext: interpolation },
       ];
   return [...tracks, { partId, property, keys }];
 }
@@ -507,7 +509,9 @@ export function writeCharacterActionInstanceValues(
   }
   const part = character.parts.find((candidate) => candidate.partId === partId);
   if (!part) throw new Error('角色默认姿势中已没有此部件。');
-  if (!part.visible) throw new Error('无法编辑此动画部件。');
+  if (!part.visible && Object.keys(changes).some(property => property.startsWith('transform.'))) {
+    throw new Error('无法编辑此动画部件。');
+  }
 
   const sourceFrameIndex = actionSourceFrameIndex(edit.sourceFrameTimeMs);
   if (!isCharacterActionSourceFrameEditable(mapping, sourceFrameIndex)) {
@@ -527,6 +531,7 @@ export function writeCharacterActionInstanceValues(
     Math.max(0, Math.min(shot.durationMs, seedShotTimeMs)),
   );
   const sourceExtentMs = characterActionSourceExtentMs(currentAction);
+  const frozenVisibility = layer.shotMotion?.adaptiveBasis?.parts.find(basis => basis.target.partId === partId)?.visible;
 
   let tracks = currentAction.tracks;
   for (const [property, rawValue] of Object.entries(changes) as [
@@ -549,7 +554,9 @@ export function writeCharacterActionInstanceValues(
       property,
       sourceTimeMs,
       rawValue,
-      seed[property],
+      seed[property] ?? (property === 'appearance.visible'
+        ? Number(layer.characterPartOverrides?.[partId]?.visible ?? frozenVisibility ?? part.visible)
+        : (layer.characterPartOverrides?.[partId]?.opacity ?? 1)),
       sourceExtentMs,
     );
   }
@@ -1302,7 +1309,7 @@ export function pasteCharacterActionInstancePose(
   project: Project,
   edit: ResolvedCharacterActionInstanceEdit,
   partId: string,
-  pose: Record<AnimationProperty, number>,
+  pose: AnimationMotionValues,
 ): Project {
   return writeCharacterActionInstanceValues(project, edit, partId, pose);
 }

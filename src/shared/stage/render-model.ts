@@ -170,7 +170,7 @@ function localPartRender(
     rotationDeg: transform.rotation,
     ...(transform.skewX === undefined ? {} : { skewX: transform.skewX }),
     ...(transform.skewY === undefined ? {} : { skewY: transform.skewY }),
-    opacity: 1,
+    opacity: part.opacity ?? 1,
     visible,
     zIndex: part.ownerZIndex,
     coverScale: null,

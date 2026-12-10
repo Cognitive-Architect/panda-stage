@@ -399,6 +399,12 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => selectionStore.selectCharacterPart(fixture.partIds[2]!));
       const partPanel = () => host.querySelector<HTMLElement>('[data-testid="character-part-transform-panel"]')!;
       expect(partPanel()).not.toBeNull();
+      expect(partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!.disabled).toBe(true);
+      // Instance-off-key edits require the explicit Stage instance scope, not a shared definition write.
+      await act(async () => {
+        selectionStore.enterCharacterInstanceEdit(fixture.layerId);
+        selectionStore.selectCharacterInstanceItem('part', fixture.partIds[2]!);
+      });
       expect([...partPanel().querySelectorAll('button')].some((b) => b.textContent?.includes('应用变换'))).toBe(false);
 
       const partX = () => partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!;

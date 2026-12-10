@@ -136,6 +136,7 @@ export interface SelectableLayerProps {
   /** The visual-only Shake offset that must not be baked into Position. */
   positionAuthoringShakeOffset?: Point | null;
   flaGraphicEditProjection?: FlaGraphicStructureProjectionProps | null;
+  flaGraphicEditPartId?: string;
   /** Warped bitmap rendering + pin handles for a valid pin warp (#1460). */
   pinWarp?: SelectableLayerPinWarp | null;
   pinWarpEditing?: SelectableLayerPinWarpEditing | null;
@@ -238,6 +239,7 @@ export function SelectableLayer({
   positionAuthoringSession = null,
   positionAuthoringShakeOffset = null,
   flaGraphicEditProjection = null,
+  flaGraphicEditPartId,
   pinWarp = null,
   pinWarpEditing = null,
   onPositionAuthoringCommit = () => undefined,
@@ -349,7 +351,7 @@ export function SelectableLayer({
   const cacheCompositeVisual = (visualNode: Konva.Group | null): void => {
     if (!visualNode) return;
     visualNode.clearCache();
-    if (characterMotion) {
+    if (characterMotion || flaGraphicEditPartId) {
       // Refresh per-Part hit targets after all children have committed, including
       // on an unselected Layer. Avoid retaining the previous composite hit map.
       queueMicrotask(() => visualNode.getLayer()?.drawHit());
@@ -377,7 +379,8 @@ export function SelectableLayer({
     event.cancelBubble = true;
     const node = characterNodeForVisualPart(characterView, part);
     if (characterMotion && node?.motion === 'character-clip-v1') {
-      characterMotion.select(node.partId);
+      characterMotion.select(node.partId, event.evt && 'ctrlKey' in event.evt
+        ? { toggle: event.evt.ctrlKey || event.evt.metaKey, extend: event.evt.shiftKey } : undefined);
     } else if (characterMotion && node?.motion === 'character-clip-v3') {
       characterMotion.select(node.id);
     } else if (node) {
@@ -393,11 +396,23 @@ export function SelectableLayer({
   }: (typeof resolvedPartImages)[number], listening = canSelect): React.JSX.Element | null => {
     const select = (event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => selectVisualPart(event, part);
     if (part.flaGraphic) {
+      if (flaGraphicEditProjection && flaGraphicEditPartId &&
+          part.source.kind === 'adaptive-part-fla-graphic' &&
+          part.source.characterPartId === flaGraphicEditPartId) {
+        return (
+          <Group key={part.partId} {...visualPartRenderTransform(part)} opacity={part.opacity ?? 1}>
+            <Group x={part.flaGraphic.canvas.width / 2} y={part.flaGraphic.canvas.height / 2}>
+              <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
+            </Group>
+          </Group>
+        );
+      }
       if (!flaGraphicCanvas) return null;
       return (
         <Group
           key={part.partId}
           listening={listening}
+          opacity={part.opacity ?? 1}
           onClick={select}
           onTap={select}
           {...visualPartRenderTransform(part)}
@@ -437,6 +452,7 @@ export function SelectableLayer({
         image={partImage}
         key={part.partId}
         listening={listening}
+        opacity={part.opacity ?? 1}
         onClick={select}
         onTap={select}
         {...visualPartRenderTransform(part)}
@@ -547,7 +563,7 @@ export function SelectableLayer({
     (left, right) => left.part.drawOrder - right.part.drawOrder,
   );
   const visiblePartImages = orderedPartImages.filter(
-    ({ part }) => part.visible !== false,
+    ({ part }) => part.visible !== false && (part.opacity ?? 1) > 0,
   );
   const renderedParts = completeVisualReady
     ? headGroup
@@ -772,7 +788,7 @@ export function SelectableLayer({
             <Line points={[-36, 0, 36, 0]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
             <Line points={[0, -36, 0, 36]} stroke={selected ? selectionStroke : guideStroke} strokeWidth={4} />
           </Group>
-        ) : flaGraphicEditProjection ? (
+        ) : flaGraphicEditProjection && !flaGraphicEditPartId ? (
           <FlaGraphicStructureProjection {...flaGraphicEditProjection} />
         ) : effects && !pinWarpOwnsEffects && (structuredVisual || completeVisualReady) ? (
           <Group name="selectable-layer-effects" ref={(node) => {
@@ -784,7 +800,7 @@ export function SelectableLayer({
           </Group>
         ) : structuredVisual ?? (compositeVisual ? (
           <Group
-            listening={canSelect && (!compositeNodeSelection || Boolean(characterMotion))}
+            listening={canSelect && (!compositeNodeSelection || Boolean(characterMotion) || Boolean(flaGraphicEditPartId))}
             name="selectable-canvas-visual"
             ref={cacheCompositeVisual}
           >

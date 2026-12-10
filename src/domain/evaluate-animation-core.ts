@@ -262,10 +262,12 @@ export function evaluateAnimationTrackAtTime(track: Pick<AnimationTrack, 'keys'>
   return track.keys.at(-1)!.value;
 }
 
-export function evaluateAnimationClipAtTime(clip: { tracks: readonly AnimationTrack[] }, timeMs: number): EvaluatedAnimationValue[] {
+export function evaluateAnimationClipAtTime(
+  clip: { tracks: readonly AnimationTrack[] }, timeMs: number, visibilityTimeMs = timeMs,
+): EvaluatedAnimationValue[] {
   return clip.tracks.map((track) => ({
     target: { ...track.target },
     property: track.property,
-    value: evaluateAnimationTrackAtTime(track, timeMs),
+    value: evaluateAnimationTrackAtTime(track, track.property === 'appearance.visible' ? visibilityTimeMs : timeMs),
   }));
 }

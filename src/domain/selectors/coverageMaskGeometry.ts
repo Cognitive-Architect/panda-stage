@@ -16,8 +16,7 @@ import type {
 } from '../evaluate-fla-graphic';
 import type { EvaluatedCoverageMask } from '../coverage-mask';
 import type { FlaGraphicStructureNode } from '../models';
-import type { LayerVisualParts } from './visualParts';
-import { visualPartRenderTransform } from './visualParts';
+import { visualPartBounds, visualPartRenderTransform, type LayerVisualPart, type LayerVisualParts } from './visualParts';
 import {
   coverageBoundsDisjoint,
   coverageContourBounds,
@@ -670,6 +669,7 @@ function resolveCollection(collection: CoverageCollection): ResolvedCoverageColl
 function resolveFlaGraphicCoverage(input: {
   readonly maskLayerId: string;
   readonly visual: LayerVisualParts;
+  readonly drawableParts: readonly LayerVisualPart[];
   readonly stageMatrix: AffineMatrix2D;
   readonly imageSizes: ReadonlyMap<string, { readonly width: number; readonly height: number }> | undefined;
 }): CoverageCollection | null {
@@ -693,9 +693,9 @@ function resolveFlaGraphicCoverage(input: {
     );
     return collection;
   }
-  if (!visual.parts.some((part) => part.flaGraphic)) return null;
+  if (!input.drawableParts.some((part) => part.flaGraphic)) return null;
   const collection = graphicCollection(input.maskLayerId);
-  for (const part of visual.parts) {
+  for (const part of input.drawableParts) {
     if (!part.flaGraphic) continue;
     const graphic = part.flaGraphic;
     // A per-part Graphic raster is placed at `-anchor` inside the part pose.
@@ -751,9 +751,16 @@ export function resolveCoverageMaskGeometry(input: {
   }
   const visual = input.layer.visual ?? null;
   if (visual) {
+    // As for vector region fills, nonzero opacity contributes a binary clip;
+    // visibility off and zero-opacity Parts contribute no coverage at all.
+    const drawableParts = visual.parts.filter(part => part.visible !== false && (part.opacity ?? 1) > 0);
+    if (!visual.flaGraphic && visual.parts.length > 0 && drawableParts.length === 0) {
+      return { status: 'empty', paths: [], fillRule: 'nonzero', issues: [] };
+    }
     const flaCollection = resolveFlaGraphicCoverage({
       maskLayerId,
       visual,
+      drawableParts,
       stageMatrix,
       imageSizes: input.imageSizes,
     });
@@ -766,7 +773,8 @@ export function resolveCoverageMaskGeometry(input: {
         issues: resolved.issues,
       };
     }
-    const bounds = visual.combinedLocalBounds;
+    const bounds = drawableParts.length === visual.parts.length
+      ? visual.combinedLocalBounds : visualPartBounds(drawableParts, visual.headGroup);
     if (bounds.width > 0 && bounds.height > 0) {
       return {
         status: 'resolved',

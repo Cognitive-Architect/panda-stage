@@ -2,10 +2,27 @@ import { z } from 'zod';
 import { FiniteNumberSchema } from './common';
 import { isValidFrameTime } from '../timeline/frame-grid';
 
-export const AnimationPropertySchema = z.enum([
+export const TransformAnimationPropertySchema = z.enum([
   'transform.offsetX', 'transform.offsetY', 'transform.rotationDeg',
   'transform.scaleX', 'transform.scaleY',
 ]);
+
+export const PartAppearanceAnimationPropertySchema = z.enum(['appearance.opacity', 'appearance.visible']);
+export const AnimationPropertySchema = z.enum([
+  ...TransformAnimationPropertySchema.options,
+  ...PartAppearanceAnimationPropertySchema.options,
+]);
+
+export function validatePartAppearanceKey(
+  property: string,
+  key: { value: number; interpolationToNext: string; curveToNext?: unknown },
+): boolean {
+  if (property === 'appearance.opacity') return key.value >= 0 && key.value <= 1;
+  if (property === 'appearance.visible') {
+    return (key.value === 0 || key.value === 1) && key.interpolationToNext === 'step' && !key.curveToNext;
+  }
+  return true;
+}
 
 export const AnimationInterpolationSchema = z.enum([
   'linear', 'ease-in', 'ease-out', 'ease-in-out', 'step',

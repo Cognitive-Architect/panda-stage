@@ -34,6 +34,8 @@ const properties = {
   'transform.offsetX': '位置 X', 'transform.offsetY': '位置 Y',
   'transform.scaleX': '缩放 X', 'transform.scaleY': '缩放 Y', 'transform.rotationDeg': '旋转',
   opacity: '透明度',
+  'appearance.opacity': '不透明度',
+  'appearance.visible': '显隐',
 };
 const defaults: AnimationBezier = { x1: 1 / 3, y1: 1 / 3, x2: 2 / 3, y2: 2 / 3 };
 const chart = { left: 20, top: 14, width: 280, height: 100 };

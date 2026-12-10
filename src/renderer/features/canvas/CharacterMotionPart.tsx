@@ -16,16 +16,19 @@ import {
 } from '../../../domain';
 import type { CharacterMotionGesture } from './characterMotionGesture';
 
+type CanvasMotionGesture = Pick<CharacterMotionGesture, 'values' | 'preview' | 'commit'>;
+
 export interface CharacterMotionCanvas {
   selectedPartId: string | null;
   selectedTargetId?: string | null;
+  selectedPartIds?: readonly string[];
   contextKey: string;
   enabled: boolean;
   pivot(partId: string): { x: number; y: number };
   scaleBounds?(targetId: string): { min: number; max: number };
   capabilities?(targetId: string): CharacterNodeTransformCapabilities;
-  select(partId: string): void;
-  begin(partId: string): CharacterMotionGesture;
+  select(partId: string, modifiers?: { toggle?: boolean; extend?: boolean }): void;
+  begin(partId: string): CanvasMotionGesture;
   preview?(partId: string, project: Project | null): void;
   error(message: string): void;
 }
@@ -62,7 +65,8 @@ export function CharacterMotionPart({
   const activeSelectedId =
     motion.selectedTargetId !== undefined ? motion.selectedTargetId : motion.selectedPartId;
   const selected = Boolean(interactionBounds && partId && partId === activeSelectedId);
-  const caps = capabilities ?? motion.capabilities?.(partId) ?? CHARACTER_NODE_MOTION_CAPABILITIES;
+  const secondary = Boolean(interactionBounds && partId && motion.selectedPartIds?.includes(partId) && !selected);
+  const caps = motion.capabilities?.(partId) ?? capabilities ?? CHARACTER_NODE_MOTION_CAPABILITIES;
   const pivot = motion.pivot(partId);
   const [draft, setDraft] = useState({ dx: 0, dy: 0, rotation: 0, factor: 1 });
   const pointerDown = useRef<{ x: number; y: number } | null>(null);
@@ -70,7 +74,7 @@ export function CharacterMotionPart({
     (pointerOwner?.current ? pointerOwner.current : owner.current)?.getRelativePointerPosition() ?? null;
   const capturePointer = (event: Event) => { event.cancelBubble = true; pointerDown.current = relativePointer(); };
   const gesture = useRef<{
-    kind: Kind; session: CharacterMotionGesture; node: Konva.Node; start: { x: number; y: number };
+    kind: Kind; session: CanvasMotionGesture; node: Konva.Node; start: { x: number; y: number };
     pointer: { x: number; y: number }; pivot: { x: number; y: number }; angle: number; rotation: number; radius: number; key: string;
     changes: Partial<CharacterMotionValues>;
   } | null>(null);
@@ -115,7 +119,10 @@ export function CharacterMotionPart({
   const begin = (kind: Kind, event: Event) => {
     event.cancelBubble = true;
     const pointer = pointerDown.current ?? relativePointer();
-    if (!motion.enabled || !pointer) { event.target.stopDrag(); return; }
+    if (!motion.enabled || !pointer || ((event.evt && 'ctrlKey' in event.evt) && (event.evt.ctrlKey || event.evt.metaKey || event.evt.shiftKey))) {
+      event.target.stopDrag();
+      return;
+    }
     try {
       gesture.current = { kind, session: motion.begin(partId), node: event.target, start: event.target.position(), pointer, pivot,
         angle: Math.atan2(pointer.y - pivot.y, pointer.x - pivot.x), rotation: 0,
@@ -174,7 +181,7 @@ export function CharacterMotionPart({
     try { g.session.commit(g.changes); } catch (error) { motion.error(error instanceof Error ? error.message : '部件编辑失败。'); }
   };
   const unit = 1 / Math.max(0.01, Math.abs(owner.current?.getAbsoluteScale?.().x ?? 1));
-  const selectionStroke = selected ? readCanvasControlColor('action-primary') : undefined;
+  const selectionStroke = selected || secondary ? readCanvasControlColor('action-primary') : undefined;
   const bounds = interactionBounds ?? { x: 0, y: 0, width: 0, height: 0 };
   const x = bounds.x + (part.imageTransform ? 0 : part.localRect.x);
   const y = bounds.y + (part.imageTransform ? 0 : part.localRect.y);
@@ -195,18 +202,24 @@ export function CharacterMotionPart({
     onMouseLeave: (event: Event) => cursor(event, 'default'),
   });
   return <Group x={pivot.x + draft.dx} y={pivot.y + draft.dy} offsetX={pivot.x} offsetY={pivot.y} rotation={draft.rotation} scaleX={draft.factor} scaleY={draft.factor}>
-      <Group id={`${part.ownerLayerId}:${partId}:body`} name="character-motion-part" draggable={selected && motion.enabled && caps.position}
+      <Group id={`${part.ownerLayerId}:${partId}:body`} name="character-motion-part" draggable={(selected || secondary) && motion.enabled && caps.position}
         {...(part.source.kind === 'adaptive-part' || part.source.kind === 'adaptive-part-fla-graphic'
           ? { characterInstancePartId: part.source.characterPartId } : {})}
         onMouseDown={capturePointer} onTouchStart={capturePointer}
-        onMouseEnter={e => cursor(e, selected ? (caps.position ? 'move' : 'default') : 'pointer')} onMouseLeave={e => cursor(e, 'default')}
-        onClick={e => { e.cancelBubble = true; motion.select(partId); }} onTap={e => { e.cancelBubble = true; motion.select(partId); }}
+        onMouseEnter={e => cursor(e, selected || secondary ? (caps.position ? 'move' : 'default') : 'pointer')} onMouseLeave={e => cursor(e, 'default')}
+        onClick={e => {
+          e.cancelBubble = true;
+          motion.select(partId, { toggle: e.evt?.ctrlKey || e.evt?.metaKey, extend: e.evt?.shiftKey });
+        }}
+        onTap={e => { e.cancelBubble = true; motion.select(partId); }}
         onDragStart={e => begin('move', e)} onDragMove={move} onDragEnd={finish}>
         {children}
         {interactionBounds && <Group {...visualPartRenderTransform(part)}>
           <Rect name="character-motion-hit" {...interactionBounds} fill="transparent" />
         </Group>}
       </Group>
+    {secondary ? <Line name="character-motion-secondary-selection" points={corners.flatMap(p => [p.x, p.y])}
+      closed stroke={selectionStroke} strokeWidth={unit} dash={[3 * unit, 2 * unit]} listening={false} /> : null}
     {selected ? <>
       <Line name="character-motion-selection" points={corners.flatMap(p => [p.x, p.y])} closed stroke={selectionStroke} strokeWidth={unit} listening={false} />
       {caps.rotation ? (

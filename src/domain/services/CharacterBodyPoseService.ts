@@ -106,7 +106,7 @@ export function planCharacterBodyPose(project: Project, address: BodyPoseAddress
     }
     const writable = resolveBodyPosePartProperties(part, clip);
     for (const track of overlays?.layeredCharacterAction?.action.tracks ?? []) {
-      if (track.partId === partId) delete writable[track.property];
+      if (track.partId === partId && track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') delete writable[track.property];
     }
     if (Object.keys(writable).length !== Object.keys(properties).length) actionPartIds.push(partId);
     next = service.apply(next, { ...address, partId, autoKey: true }, writable);

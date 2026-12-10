@@ -1,5 +1,5 @@
 import { characterFaceAndMouthPartIds } from '../character-part-animation';
-import { AnimationPropertySchema } from '../models/animationKeys';
+import { TransformAnimationPropertySchema } from '../models/animationKeys';
 import {
   CharacterMotionMappingSchema, LayeredCharacterActionSchema,
   type AdaptivePartsCharacter, type CharacterMotionMappingRule, type LayeredCharacterAction,
@@ -33,7 +33,10 @@ export function suggestCharacterMotionMapping(source: AdaptivePartsCharacter, ac
     const targetPartId = candidateId && !selected.has(candidateId) ? candidateId : undefined;
     if (targetPartId) selected.add(targetPartId);
     return { sourcePartId, targetPartId, mirror: false, translationScale: 1, pivotOffset: { x: 0, y: 0 },
-      properties: [...AnimationPropertySchema.options] };
+      properties: [...TransformAnimationPropertySchema.options,
+        ...new Set(action.tracks.filter(track => track.partId === sourcePartId)
+          .map(track => track.property)
+          .filter(property => property === 'appearance.opacity' || property === 'appearance.visible'))] };
   });
 }
 

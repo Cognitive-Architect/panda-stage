@@ -286,6 +286,11 @@ export function useTimelineGroupDrag({
         if (anchor.kind === 'property-key') {
           timelineUiStore.setFocusedTrackLayerId(anchor.layerId);
         } else if (anchor.kind === 'part-attachment') {
+          const scope = selectionStore.getCharacterInstanceEditScope();
+          const selection = selectionStore.getCharacterInstanceSelection();
+          if (scope?.layerId === anchor.layerId && (selection?.kind !== 'part' || !selection.ids.includes(anchor.partId))) {
+            selectionStore.selectCharacterInstanceItem('part', anchor.partId);
+          }
           timelineUiStore.setFocusedTrackLayerId(anchor.layerId);
           timelineUiStore.seek(session.anchorMs, session.shot.durationMs);
         } else if (anchor.kind === 'clip') {

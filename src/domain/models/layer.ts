@@ -323,7 +323,9 @@ export type CharacterPartInstanceVisual = z.infer<typeof CharacterPartInstanceVi
 export const CharacterPartInstanceOverrideSchema = z.strictObject({
   visual: CharacterPartInstanceVisualSchema.optional(),
   adjustment: CharacterPartInstanceAdjustmentSchema.optional(),
-}).refine(({ visual, adjustment }) => !!visual || !!adjustment, 'Empty Character Part override.');
+  opacity: FiniteNumberSchema.min(0).max(1).optional(),
+  visible: z.boolean().optional(),
+}).refine(({ visual, adjustment, opacity, visible }) => !!visual || !!adjustment || opacity !== undefined || visible !== undefined, 'Empty Character Part override.');
 export type CharacterPartInstanceOverride = z.infer<typeof CharacterPartInstanceOverrideSchema>;
 
 export const LayerSchema = z

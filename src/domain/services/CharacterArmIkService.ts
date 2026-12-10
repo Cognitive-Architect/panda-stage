@@ -6,7 +6,6 @@ import {
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 import { solveRigidArm, type ArmPoint } from '../geometry/rigidArmIk';
 import { layerPivotStageVector } from '../layer-animation';
-import type { AnimationProperty } from '../models/animationCore';
 import {
   CharacterArmChainSchema, DEFAULT_ARM_CHAIN_ID, DEFAULT_ARM_CHAIN_NAME, resolveCharacterArmChain,
   resolveCharacterArmChains, type CharacterArmChain, type CharacterArmChainEntry, type CharacterArmChainKind,
@@ -14,7 +13,7 @@ import {
 } from '../models/character';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
-import { CharacterMotionService, characterMotionValues } from './CharacterMotionService';
+import { CHARACTER_MOTION_PROPERTIES, CharacterMotionService, characterMotionValues } from './CharacterMotionService';
 import {
   resolveCharacterActionInstanceEdit,
   type CharacterActionInstanceEdit,
@@ -121,7 +120,7 @@ function calibrate(project: Project, address: CharacterArmIkAddress, instance: R
     const calibratedBasis = resolveCharacterActionPartBasis(basis, actionEdit?.action, protectedIds);
     const values = characterMotionValues(project, motionInput(address, segment.partId, actionEdit));
     const restMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.adaptiveBasis.fixedCharacterCenter, []);
-    const current = (Object.keys(values) as AnimationProperty[]).map(property => ({ target: calibratedBasis.target, property, value: values[property] }));
+    const current = CHARACTER_MOTION_PROPERTIES.map(property => ({ target: calibratedBasis.target, property, value: values[property] }));
     const currentMatrix = composeAnimatedCharacterPartTransform(calibratedBasis, clip.adaptiveBasis.fixedCharacterCenter, current);
     return { segment, basis: calibratedBasis, values, restMatrix, currentMatrix };
   });

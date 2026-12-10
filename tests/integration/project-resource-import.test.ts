@@ -18,10 +18,15 @@ import {
   PROJECT_SCHEMA_VERSION,
   PROJECT_WIDTH,
   ProjectSchema,
+  createCharacterPartAnimationClip,
+  evaluateFlaGraphicInstanceTransform,
+  evaluateShotAtTime,
+  findFlaGraphicStructureNodeAtPath,
   type Character,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
+import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -339,14 +344,33 @@ describe('ProjectResourceImportService integration', () => {
     const partId = character.parts[0]!.partId;
     const draft = structuredClone(second.project);
     const a = draft.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
+    const nestedPath = ['nested-replacement', 'replacement-bitmap'];
+    const editedMatrix = { a: 1, b: 0, c: 0, d: 1, tx: 34, ty: 21 };
+    const transforms = { 0: { [JSON.stringify(nestedPath)]: editedMatrix } };
     const visual = {
-      source: { kind: 'fla-graphic' as const, animationId: replacementId },
+      source: { kind: 'fla-graphic' as const, animationId: replacementId, instanceTransformOverrides: transforms },
       alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
     };
+    const opacityKeys = [
+      { timeMs: 0, value: 0.75, interpolationToNext: 'linear' as const },
+      { timeMs: 1000, value: 0.4, interpolationToNext: 'linear' as const },
+    ];
+    const visibilityKeys = [
+      { timeMs: 0, value: 0, interpolationToNext: 'step' as const },
+      { timeMs: 1000, value: 1, interpolationToNext: 'step' as const },
+    ];
+    const appearanceTracks = (layerId: string, partId: string) => [
+      { target: { kind: 'character-part' as const, layerId, partId },
+        property: 'appearance.opacity' as const, keys: opacityKeys },
+      { target: { kind: 'character-part' as const, layerId, partId },
+        property: 'appearance.visible' as const, keys: visibilityKeys },
+    ];
+    a.shotMotion = createCharacterPartAnimationClip(draft, shotId, a.id);
+    a.shotMotion.tracks.push(...appearanceTracks(a.id, partId));
     const sourceKeyId = randomUUID();
     const inheritKeyId = randomUUID();
     if (owner === 'instance override') {
-      a.characterPartOverrides = { [partId]: { visual } };
+      a.characterPartOverrides = { [partId]: { visual, visible: false, opacity: 0.75 } };
     } else {
       draft.shots[0]!.timelineEvents.push(
         { type: 'character-part-attachment', id: sourceKeyId, layerId: a.id, partId,
@@ -357,6 +381,13 @@ describe('ProjectResourceImportService integration', () => {
     }
     const source = shots.saveShotTemplate(ProjectSchema.parse(draft), shotId, { name: 'Painted Part' });
     const template = source.shotTemplates![0]!;
+    const sameProjectCopy = shots.createShotFromTemplate(source, template.id).shots.at(-1)!;
+    const sameProjectA = sameProjectCopy.layers.find((layer) => !!layer.shotMotion)!;
+    expect(sameProjectA.id).not.toBe(a.id);
+    expect(sameProjectA.shotMotion?.tracks).toEqual(appearanceTracks(sameProjectA.id, partId));
+    expect(sameProjectA.characterPartOverrides).toEqual(a.characterPartOverrides);
+    expect(sameProjectA.shotMotion?.tracks[0]?.keys).not.toBe(a.shotMotion.tracks[0]?.keys);
+
     const sourceDocument = JSON.stringify(source);
     await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
 
@@ -401,12 +432,26 @@ describe('ProjectResourceImportService integration', () => {
       const [partId, override] = Object.entries(pastedA.characterPartOverrides!)[0]!;
       newPartId = partId;
       nestedSource = override.visual?.source;
+      expect(override).toMatchObject({ opacity: 0.75, visible: false });
     }
     expect(newPartId).not.toBe(partId);
+    expect(pastedA.shotMotion?.tracks).toEqual(appearanceTracks(pastedA.id, newPartId));
+    expect(pastedB.shotMotion?.tracks).toBeUndefined();
+    const project = reopened.project;
+    const assetUrls = Object.fromEntries(project.assets.map(({ id }) => [id, 'fixture:' + id]));
+    const partRenderAt = (layerId: string, timeMs: number) =>
+      buildStageRenderModel(project, evaluateShotAtTime(pastedShot, timeMs, project), assetUrls)
+        .layers.find(({ id }) => id === layerId)?.parts?.find(({ id }) => id.endsWith(newPartId))?.render;
+    expect(partRenderAt(pastedA.id, 0)).toMatchObject({ opacity: 0.75, visible: false });
+    expect(partRenderAt(pastedA.id, 1000)).toMatchObject({ opacity: 0.4, visible: true });
+    expect(partRenderAt(pastedB.id, 0)).toMatchObject({ opacity: 1, visible: true });
+    expect(partRenderAt(pastedB.id, 1000)).toMatchObject({ opacity: 1, visible: true });
+
     const pastedCharacter = reopened.project.characters.find(({ id }) => pastedA.source.kind === 'character' && id === pastedA.source.characterId);
     expect(pastedCharacter?.mode === 'adaptive-parts' && pastedCharacter.parts.some(({ partId }) => partId === newPartId)).toBe(true);
     if (nestedSource?.kind !== 'fla-graphic') throw new Error('Missing remapped Graphic instance source');
     expect(nestedSource.animationId).not.toBe(replacementId);
+    expect(nestedSource.instanceTransformOverrides).toEqual(transforms);
     const nestedBitmap = reopened.project.assets.find(({ name }) => name === 'Replacement bitmap')!;
     expect(nestedBitmap.id).not.toBe(leafId);
     expect(await readFile(path.join(targetRoot, nestedBitmap.relativePath))).toEqual(TINY_PNG_B);
@@ -415,6 +460,12 @@ describe('ProjectResourceImportService integration', () => {
       name: 'Replacement',
       structure: { frames: [{ layers: [{ nodes: [{ children: [{ assetId: nestedBitmap.id }] }] }] }] },
     });
+    if (!nestedGraphic || !('kind' in nestedGraphic) || nestedGraphic.kind !== 'fla-graphic' || !nestedGraphic.structure) throw new Error('Missing remapped Graphic structure');
+    const remappedNode = findFlaGraphicStructureNodeAtPath(nestedGraphic.structure, 0, nestedPath);
+    if (remappedNode?.type !== 'bitmap') throw new Error('Sparse transform lost its original occurrence path');
+    expect(remappedNode.localTransform).not.toEqual(editedMatrix);
+    expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
+      .toEqual(editedMatrix);
     expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
   });
 

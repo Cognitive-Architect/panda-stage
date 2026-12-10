@@ -528,6 +528,10 @@ export function setDiscretePropertyKeysEasing(
 
   for (const ref of uniqueKeys) {
     const { track, keyIndex } = resolveTrackAndKey(project, input.shotId, ref);
+    if (track.property === 'appearance.visible') {
+      if (input.interpolation !== 'step' || input.curveToNext) throw new Error('显隐关键帧始终使用保持插值。');
+      continue;
+    }
     if (keyIndex >= track.keys.length - 1) {
       skippedTailCount += 1;
       continue;

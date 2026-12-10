@@ -164,17 +164,108 @@ export interface CharacterInstanceEditScope {
   readonly characterId: string;
 }
 
+export interface CharacterInstanceItemSelection {
+  readonly kind: 'part' | 'bone';
+  readonly ids: readonly string[];
+  readonly primaryId: string;
+  readonly anchorId: string;
+}
+
 interface CharacterInstanceOuterSelection {
   readonly layerIds: readonly string[];
   readonly primaryLayerId: string | null;
   readonly anchorLayerId: string | null;
+  readonly timeItems: readonly TimelineTimeSelectionRef[];
+  readonly timeAnchorId: string | null;
 }
 
 export class LayerSelectionStore {
   private characterInstanceEditScope: CharacterInstanceEditScope | null = null;
+  private characterInstanceSelection: CharacterInstanceItemSelection | null = null;
   private characterInstanceOuterSelection: CharacterInstanceOuterSelection | null = null;
   readonly getCharacterInstanceEditScope = (): CharacterInstanceEditScope | null =>
     this.characterInstanceEditScope;
+
+  readonly getCharacterInstanceSelection = (): CharacterInstanceItemSelection | null =>
+    this.characterInstanceSelection;
+
+  readonly clearCharacterInstanceSelection = (): void => {
+    if (this.characterInstanceEditScope) this.applyCharacterInstanceSelection(null);
+  };
+
+  readonly selectCharacterInstanceItem = (
+    kind: CharacterInstanceItemSelection['kind'],
+    id: string,
+    options: { toggle?: boolean; extend?: boolean; visibleIds?: readonly string[] } = {},
+  ): void => {
+    if (!this.characterInstanceEditScope) return;
+    const eligible = this.characterInstanceItemIds(kind);
+    if (!eligible.includes(id)) return;
+    const existing = this.characterInstanceSelection?.kind === kind ? this.characterInstanceSelection : null;
+    if (options.extend && existing) {
+      const ordered = options.visibleIds ? eligibleSelectionIds(options.visibleIds, new Set(eligible)) : eligible;
+      const at = ordered.indexOf(id);
+      const anchor = ordered.indexOf(existing.anchorId);
+      if (at >= 0 && anchor >= 0) {
+        this.applyCharacterInstanceSelection({
+          kind, primaryId: id, anchorId: existing.anchorId,
+          ids: [...new Set([...(options.toggle ? existing.ids : []), ...ordered.slice(Math.min(at, anchor), Math.max(at, anchor) + 1)])],
+        });
+        return;
+      }
+    }
+    if (options.toggle && existing) {
+      const ids = toggleSelectionId(existing.ids, id);
+      const added = ids.includes(id);
+      const primaryId = added ? id : ids.includes(existing.primaryId) ? existing.primaryId : ids.at(-1);
+      if (!primaryId) this.applyCharacterInstanceSelection(null);
+      else this.applyCharacterInstanceSelection({
+        kind, ids, primaryId, anchorId: added ? id : ids.includes(existing.anchorId) ? existing.anchorId : primaryId,
+      });
+      return;
+    }
+    this.applyCharacterInstanceSelection({ kind, ids: [id], primaryId: id, anchorId: id });
+  };
+
+  private applyCharacterInstanceSelection(next: CharacterInstanceItemSelection | null): void {
+    const previous = this.characterInstanceSelection;
+    if (next && previous && next.kind === previous.kind && next.primaryId === previous.primaryId &&
+        next.anchorId === previous.anchorId && sameSelectionIds(next.ids, previous.ids)) return;
+    if (!next && !previous && !this.selectedCharacterNodeId && !this.selectedBoneId) return;
+    if (this.structuredEditScope?.partOccurrence &&
+        (next?.kind !== 'part' || next.ids.length !== 1 || next.primaryId !== this.structuredEditScope.partOccurrence.partId)) {
+      this.clearNestedCharacterGraphicScope();
+    }
+    this.characterInstanceSelection = next;
+    this.selectedCharacterNodeId = next?.kind === 'part' ? characterPartNodeId(next.primaryId) : null;
+    this.selectedBoneId = next?.kind === 'bone' ? next.primaryId : null;
+    this.selectedRootKeyTimes = [];
+    if (next?.kind !== 'bone') this.selectedCharacterActionId = null;
+    for (const listener of this.listeners) listener();
+  }
+
+  private clearNestedCharacterGraphicScope(): void {
+    if (!this.structuredEditScope?.partOccurrence) return;
+    this.structuredEditScope = null;
+    this.selectedStructuredNodePath = null;
+    this.selectedStructuredRegionRef = null;
+    this.flaShapeVertexEditActive = false;
+    this.flaShapeTweenHintEditActive = false;
+    this.selectedFlaShapeVertex = null;
+  }
+
+  private characterInstanceItemIds(kind: CharacterInstanceItemSelection['kind']): string[] {
+    const project = this.editorStore.getSnapshot()?.project;
+    const scope = this.characterInstanceEditScope;
+    const layer = this.currentShotValue()?.layers.find((entry) => entry.id === scope?.layerId);
+    if (!project || !scope || !layer) return [];
+    if (kind === 'part') return resolveCharacterView(project, layer)?.nodes.flatMap((node) =>
+      node.role === 'part' ? [node.partId] : []) ?? [];
+    const character = project.characters.find(({ id }) => id === scope.characterId);
+    if (character?.mode !== 'adaptive-parts') return [];
+    const tree = resolveCharacterBoneTree(character);
+    return tree.ok ? tree.order.map((id) => id) : [];
+  }
 
   /** Enter only a real adaptive-parts instance, never a shared Definition. */
   readonly enterCharacterInstanceEdit = (layerId: string): boolean => {
@@ -194,6 +285,8 @@ export class LayerSelectionStore {
       layerIds: this.selectedLayerIds,
       primaryLayerId: this.selectedLayerId,
       anchorLayerId: this.selectionAnchorLayerId,
+      timeItems: this.selectedTimeItems,
+      timeAnchorId: this.timeSelectionAnchorId,
     };
     this.applySelection([layerId], layerId, layerId, context);
     this.characterInstanceOuterSelection = outer;
@@ -203,10 +296,12 @@ export class LayerSelectionStore {
       layerId,
       characterId,
     };
+    this.characterInstanceSelection = null;
     this.selectedCharacterNodeId = null;
     this.selectedBoneId = null;
     this.selectedCharacterActionId = null;
     this.selectedRootKeyTimes = [];
+    this.clearTimeSelection();
     for (const listener of this.listeners) listener();
     return true;
   };
@@ -217,6 +312,8 @@ export class LayerSelectionStore {
     if (!scope) return false;
     const outer = this.characterInstanceOuterSelection;
     this.characterInstanceEditScope = null;
+    this.clearNestedCharacterGraphicScope();
+    this.characterInstanceSelection = null;
     this.characterInstanceOuterSelection = null;
     this.selectedCharacterNodeId = null;
     this.selectedBoneId = null;
@@ -232,7 +329,9 @@ export class LayerSelectionStore {
         outer.anchorLayerId !== context.shot.backgroundLayerId
         ? outer.anchorLayerId
         : primary === context.shot.backgroundLayerId ? null : primary;
-      if (this.applySelection(layerIds, primary, anchor, context)) return true;
+      const changed = this.applySelection(layerIds, primary, anchor, context);
+      this.selectTimeItems(outer.timeItems, { anchorId: outer.timeAnchorId });
+      if (changed) return true;
     }
     for (const listener of this.listeners) listener();
     return true;
@@ -248,6 +347,7 @@ export class LayerSelectionStore {
     if (next.length === this.selectedRootKeyTimes.length && next.every((time, i) => time === this.selectedRootKeyTimes[i])) return;
     this.selectedRootKeyTimes = next;
     if (next.length) {
+      this.characterInstanceSelection = null;
       this.selectedCharacterActionId = null;
       this.selectedBoneId = null;
       this.selectedCharacterNodeId = this.characterNodeExists('root') ? 'root' : null;
@@ -264,6 +364,7 @@ export class LayerSelectionStore {
     this.selectedCharacterActionId = next;
     if (next) this.selectedRootKeyTimes = [];
     if (next && this.selectedCharacterNodeId && this.selectedCharacterNodeId !== 'root') {
+      this.characterInstanceSelection = null;
       this.selectedCharacterNodeId = null;
     }
     for (const listener of this.listeners) listener();
@@ -288,6 +389,12 @@ export class LayerSelectionStore {
   };
   readonly selectCharacterNode = (nodeId: CharacterNodeId | null): void => {
     if (nodeId && !this.characterNodeExists(nodeId)) throw new Error('找不到当前角色部件。');
+    if (this.characterInstanceEditScope) {
+      const partId = adaptivePartIdForNodeId(nodeId);
+      if (partId) { this.selectCharacterInstanceItem('part', partId); return; }
+      if (!nodeId) { this.clearCharacterInstanceSelection(); return; }
+      this.characterInstanceSelection = null;
+    }
     if (nodeId === this.selectedCharacterNodeId && this.selectedBoneId === null) return;
     this.selectedCharacterNodeId = nodeId;
     if (nodeId && nodeId !== 'root') this.selectedRootKeyTimes = [];
@@ -297,10 +404,15 @@ export class LayerSelectionStore {
     for (const listener of this.listeners) listener();
   };
   readonly selectBone = (boneId: string | null): void => {
-    if (boneId === this.selectedBoneId) return;
     if (boneId !== null && !this.characterBoneExists(boneId)) {
       throw new Error('找不到当前角色骨骼。');
     }
+    if (this.characterInstanceEditScope && (boneId || this.characterInstanceSelection?.kind === 'bone')) {
+      if (boneId) this.selectCharacterInstanceItem('bone', boneId);
+      else this.clearCharacterInstanceSelection();
+      return;
+    }
+    if (boneId === this.selectedBoneId) return;
     this.selectedBoneId = boneId;
     if (boneId !== null) this.selectedRootKeyTimes = [];
     // A Part/Face is an actual edit target; the character root and a valid
@@ -862,6 +974,15 @@ export class LayerSelectionStore {
       return;
     }
 
+    if (this.characterInstanceSelection) {
+      const current = this.characterInstanceSelection;
+      const eligible = new Set(this.characterInstanceItemIds(current.kind));
+      const ids = current.ids.filter((id) => eligible.has(id));
+      const primaryId = ids.includes(current.primaryId) ? current.primaryId : ids.at(-1);
+      this.applyCharacterInstanceSelection(primaryId ? {
+        kind: current.kind, ids, primaryId, anchorId: ids.includes(current.anchorId) ? current.anchorId : primaryId,
+      } : null);
+    }
     if (
       this.selectedCharacterNodeId &&
       !this.characterNodeExists(this.selectedCharacterNodeId)
@@ -893,7 +1014,9 @@ export class LayerSelectionStore {
 
     if (this.characterInstanceEditScope && (primaryChanged || setChanged)) {
       this.characterInstanceEditScope = null;
+      this.characterInstanceSelection = null;
       this.characterInstanceOuterSelection = null;
+      this.clearTimeSelection();
       this.selectedCharacterNodeId = null;
       this.selectedBoneId = null;
     }

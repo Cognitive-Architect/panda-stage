@@ -1,9 +1,10 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   characterActionInstancePivotTargets,
   characterActionSourceExtentMs,
   isCharacterActionCopySharedByOtherEvents,
   resolveTimelineFrameTime,
+  upsertCharacterActionEvent,
   type CharacterAction,
   type CharacterActionEvent,
   type CharacterActionPivotTarget,
@@ -16,6 +17,9 @@ import { resolveFlaGraphicPreviewTimeline } from '../../../domain/selectors/anim
 import { formatTimecode } from '../timeline/timeGeometry';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { selectionStore } from '../../stores/selectionStore';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
+import { shotStore } from '../../stores/shotStore';
+import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 import { characterActionAuthoringStore } from '../../stores/characterActionAuthoringStore';
 import { ArrowLeft, Clapperboard, Pencil, Trash2 } from 'lucide-react';
 import { Button, DecorativeIcon, IconButton } from '../../ui';
@@ -25,6 +29,8 @@ interface CharacterActionAtTimeControlProps {
   shot: Shot;
   layer: Layer;
   docked?: boolean;
+  enableStageAudition?: boolean;
+  suspended?: boolean;
 }
 
 function defaultActionEnd(startMs: number, shotDuration: number, animation?: ProjectAnimationDefinition, layeredDuration?: number): number {
@@ -41,7 +47,7 @@ export function CharacterActionAtTimeControl({
   project,
   shot,
   layer,
-  docked = false,
+  docked = false, enableStageAudition = false, suspended = false,
 }: CharacterActionAtTimeControlProps): React.JSX.Element | null {
   const { currentTimeMs } = useTimelineUi();
   const characterId = layer.source.kind === 'character' ? layer.source.characterId : null;
@@ -72,6 +78,27 @@ export function CharacterActionAtTimeControl({
   const [error, setError] = useState('');
   const startInput = useRef<HTMLInputElement>(null);
   const section = useRef<HTMLDetailsElement>(null);
+  const setStagePreview = useContext(SetCanvasPropertyPreviewContext);
+  const [actionQuery, setActionQuery] = useState('');
+  const [auditioning, setAuditioning] = useState(false);
+  const previewRef = useRef<CanvasPropertyPreview | null>(null);
+  const animationFrame = useRef<number | null>(null);
+  const clearStagePreview = useCallback(() => {
+    if (animationFrame.current !== null) window.cancelAnimationFrame(animationFrame.current);
+    animationFrame.current = null;
+    const owned = previewRef.current;
+    previewRef.current = null;
+    if (owned) setStagePreview?.(current => current === owned ? null : current);
+  }, [setStagePreview]);
+  const stopAudition = () => {
+    clearStagePreview();
+    setAuditioning(false);
+  };
+  useLayoutEffect(() => {
+    setAuditioning(false);
+    return clearStagePreview;
+  }, [project, currentTimeMs, shot.id, layer.id, suspended, enableStageAudition, clearStagePreview]);
+
   // Selection can arrive while the timeline owns a pointer gesture. Only an
   // explicit "edit this action" intent may pull keyboard focus into the field;
   // passive selection sync must not steal pointer capture mid-drag.
@@ -115,7 +142,12 @@ export function CharacterActionAtTimeControl({
     return displayAction?.name ?? '未知动作';
   };
   const visibleEvents = inspectedEvent ? [inspectedEvent] : events;
-  const selectedAction = actions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ?? actions[0]!;
+  const query = actionQuery.trim().normalize('NFKC').toLocaleLowerCase();
+  const filteredActions = query && enableStageAudition && !editing
+    ? actions.filter(action => action.name.normalize('NFKC').toLocaleLowerCase().includes(query))
+    : actions;
+  const selectedAction = filteredActions.find((action) => action.id === (editing?.actionId ?? selectedActionId)) ??
+    filteredActions[0] ?? actions[0]!;
   const animation = 'animationId' in selectedAction ? project.animations.find((entry) => entry.id === selectedAction.animationId) : undefined;
   const layeredDuration = 'kind' in selectedAction ? Math.max(...selectedAction.tracks.map(({ keys }) => keys.at(-1)!.timeMs)) : undefined;
   const playhead = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
@@ -125,7 +157,50 @@ export function CharacterActionAtTimeControl({
   };
   const validRange = Number.isSafeInteger(startMs) && Number.isSafeInteger(endMs) && startMs >= 0 && startMs < endMs && endMs <= shot.durationMs;
 
+  const startAudition = (): void => {
+    const scope = selectionStore.getCharacterInstanceEditScope();
+    const capturedSelection = selectionStore.getCharacterInstanceSelection();
+    const snapshot = editorProjectStore.getSnapshot();
+    if (suspended || !setStagePreview || !scope || !snapshot || snapshot.project !== project ||
+        layer.locked || !validRange || !filteredActions.length || scope.layerId !== layer.id || scope.shotId !== shot.id) return;
+    try {
+      const candidate = upsertCharacterActionEvent(project, shot.id, layer.id, {
+        actionId: selectedAction.id, startMs, endMs, eventId: editing?.id,
+      });
+      clearStagePreview();
+      setError('');
+      setAuditioning(true);
+      const started = performance.now();
+      const windowMs = Math.max(1, endMs - startMs);
+      const tick = (now: number) => {
+        if (!section.current?.open || !section.current.isConnected ||
+            section.current.closest('[inert], [hidden]') ||
+            editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== scope.projectInstanceId ||
+            shotStore.getCurrentShotId() !== shot.id || selectionStore.getCharacterInstanceEditScope() !== scope ||
+            selectionStore.getCharacterInstanceSelection() !== capturedSelection ||
+            timelineUiStore.getSnapshot().currentTimeMs !== currentTimeMs) {
+          stopAudition();
+          return;
+        }
+        const draft: CanvasPropertyPreview = {
+          project: candidate, instance: scope.projectInstanceId, revision: snapshot.revision,
+          shotId: shot.id, layerId: layer.id, timeMs: currentTimeMs,
+          previewTimeMs: startMs + Math.floor(Math.max(0, now - started) % windowMs),
+          characterActionScope: { instanceEdit: scope, selection: capturedSelection },
+        };
+        previewRef.current = draft;
+        setStagePreview(draft);
+        animationFrame.current = window.requestAnimationFrame(tick);
+      };
+      tick(started);
+    } catch (cause) {
+      stopAudition();
+      setError(cause instanceof Error ? cause.message : '无法预览角色动作。');
+    }
+  };
+
   const resetRange = (): void => {
+    stopAudition();
     if (editing?.id === selectionStore.getSelectedCharacterActionId()) selectionStore.selectCharacterAction(null);
     setEditing(null);
     setManualRange(null);
@@ -133,6 +208,7 @@ export function CharacterActionAtTimeControl({
     setError('');
   };
   const save = (): void => {
+    stopAudition();
     const result = characterActionAuthoringStore.upsert(selectedAction.id, startMs, endMs, editing?.id);
     if (result.ok) resetRange();
     else setError(result.error ?? '无法设置角色动作段。');
@@ -244,7 +320,8 @@ export function CharacterActionAtTimeControl({
   };
 
   return (
-    <details ref={section} className="right-inspector-section" data-testid="character-action-at-time">
+    <details ref={section} className="right-inspector-section" data-testid="character-action-at-time"
+      onToggle={event => { if (!event.currentTarget.open && auditioning) stopAudition(); }}>
       <summary>{inspectedEvent ? '动作片段' : '动作'}</summary>
       <div className="expression-at-time character-action-at-time">
         {inspectedEvent ? (
@@ -268,21 +345,35 @@ export function CharacterActionAtTimeControl({
           <time>{formatTimecode(currentTimeMs)}</time>
         </div>}
         <div className="character-action-range-fields">
-          <select aria-label="角色动作" disabled={layer.locked} value={selectedAction.id}
+          {enableStageAudition && !editing && <input type="search" aria-label="查找角色动作" placeholder="查找动作"
+            value={actionQuery} disabled={suspended} onChange={event => {
+              stopAudition();
+              setActionQuery(event.currentTarget.value);
+              setError('');
+            }} />}
+          <select aria-label="角色动作" disabled={layer.locked || suspended || !filteredActions.length}
+            value={filteredActions.length ? selectedAction.id : ''}
             onChange={(event) => {
+              stopAudition();
               if (editing) setEditing({ ...editing, actionId: event.target.value });
               else setSelectedActionId(event.target.value);
               setError('');
             }}>
-            {actions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
+            {!filteredActions.length && <option value="">没有匹配动作</option>}
+            {filteredActions.map((action) => <option key={action.id} value={action.id}>{action.name}</option>)}
           </select>
           {editing || adjusting ? <>
             <label>开始（毫秒） <input ref={startInput} aria-label="动作开始时间" type="number" min={0} max={shot.durationMs - 1} step={1}
-              disabled={layer.locked} value={startMs} onChange={(event) => setManualRange({ startMs: Number(event.target.value), endMs })} /></label>
+              disabled={layer.locked} value={startMs} onChange={(event) => { stopAudition(); setManualRange({ startMs: Number(event.target.value), endMs }); }} /></label>
             <label>结束（毫秒） <input aria-label="动作结束时间" type="number" min={1} max={shot.durationMs} step={1}
-              disabled={layer.locked} value={endMs} onChange={(event) => setManualRange({ startMs, endMs: Number(event.target.value) })} /></label>
+              disabled={layer.locked} value={endMs} onChange={(event) => { stopAudition(); setManualRange({ startMs, endMs: Number(event.target.value) }); }} /></label>
           </> : null}
-          <Button disabled={layer.locked || !validRange} onClick={save}>
+          {enableStageAudition && <Button type="button" variant="secondary" aria-pressed={auditioning}
+            disabled={suspended || layer.locked || !validRange || !filteredActions.length}
+            data-testid="character-stage-action-preview" onClick={auditioning ? stopAudition : startAudition}>
+            {auditioning ? '停止预览' : '舞台预览'}
+          </Button>}
+          <Button disabled={layer.locked || suspended || !validRange || !filteredActions.length} onClick={save}>
             {editing ? '更新' : '添加动作'}
           </Button>
           {editing || adjusting

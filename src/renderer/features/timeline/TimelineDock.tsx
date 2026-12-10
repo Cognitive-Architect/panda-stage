@@ -70,7 +70,7 @@ import {
   collectShotSnapCandidates,
   snapTimeWithFrameGrid,
 } from './timelineSnapping';
-import { buildTimelineTrackProjection } from './timelineTrackModel';
+import { buildTimelineTrackProjection, type TimelineCharacterScope } from './timelineTrackModel';
 import {
   collectTimelinePropertyKeyRefs,
   normalizeSelectionRect,
@@ -203,6 +203,8 @@ export function TimelineDock({
     selectionStore.getBatchLayerIds,
   );
   const ui = useTimelineUi();
+  const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
   const selectedAudioClipId = useSyncExternalStore(audioClipSelectionStore.subscribe, audioClipSelectionStore.getSelectedAudioClipId);
   const selectedDialogueId = useSyncExternalStore(
@@ -262,6 +264,7 @@ export function TimelineDock({
   const [viewportWidth, setViewportWidth] = useState(0);
   const viewportWidthRef = useRef(0);
   const verticalScroll = useRef(0);
+  const scopedScroll = useRef<{ outerKey: string; left: number; top: number; view: typeof ui.viewMode } | null>(null);
   const labelResizeRef = useRef<{
     pointerId: number;
     element: HTMLDivElement;
@@ -292,7 +295,14 @@ export function TimelineDock({
       ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH
       : TIMELINE_LANE_LABEL_WIDTH;
   const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
-  const trackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
+  const outerTrackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
+  const timelineCharacterScope = desktop && !clipGesturesSuspended && instanceScope?.shotId === currentShotId
+    && instanceScope.projectInstanceId === projectInstance
+    ? ({ layerId: instanceScope.layerId, selection: instanceSelection } satisfies TimelineCharacterScope)
+    : undefined;
+  // Retain scoped/outer view identity while temporarily suspended by playback or the host.
+  const trackScopeKey = instanceScope?.layerId
+    ? `${outerTrackScopeKey}:character:${instanceScope.layerId}` : outerTrackScopeKey;
   const expandedTrackIds = ui.expandedTracksByScope[trackScopeKey] ?? [];
   const trackProjection =
     desktop && shot && snapshot
@@ -301,10 +311,42 @@ export function TimelineDock({
           shot,
           selectedLayerId,
           batchLayerIds,
-          filter: ui.trackFilter,
-          searchQuery: ui.trackSearchQuery,
+          filter: timelineCharacterScope ? 'all' : ui.trackFilter,
+          searchQuery: timelineCharacterScope ? '' : ui.trackSearchQuery,
+          characterScope: timelineCharacterScope,
         })
       : null;
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (instanceScope && !scopedScroll.current) {
+      const liveUi = timelineUiStore.getSnapshot();
+      scopedScroll.current = {
+        outerKey: outerTrackScopeKey, left: liveUi.scrollPx, top: verticalScroll.current, view: liveUi.viewMode,
+      };
+      if (viewport) viewport.scrollTop = 0;
+      verticalScroll.current = 0;
+    } else if (!instanceScope && scopedScroll.current) {
+      const saved = scopedScroll.current;
+      scopedScroll.current = null;
+      if (saved.outerKey === outerTrackScopeKey) {
+        timelineUiStore.setScrollPx(saved.left);
+        timelineUiStore.setViewMode(saved.view);
+        verticalScroll.current = saved.top;
+        if (viewport) viewport.scrollTop = saved.top;
+      }
+    }
+  }, [instanceScope, outerTrackScopeKey]);
+
+  useLayoutEffect(() => {
+    if (!timelineCharacterScope || !trackProjection) return;
+    const now = timelineUiStore.getSnapshot().expandedTracksByScope[trackScopeKey] ?? [];
+    const owner = trackProjection.objects[0];
+    if (!owner) return;
+    const desired = [owner.layer.id, ...(instanceSelection ? owner.propertyGroups.map((group) => group.groupId) : [])];
+    for (const id of desired) if (!now.includes(id)) timelineUiStore.setTrackExpanded(trackScopeKey, id, true);
+  // Expansion is established when the scope/target changes, not while the user toggles a row.
+  }, [trackScopeKey, instanceSelection, Boolean(timelineCharacterScope)]);
+
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
@@ -972,8 +1014,7 @@ export function TimelineDock({
       />
     ) : null}
   </>;
-  const motionTracks = <>
-    {shot && snapshot ? (
+  const characterMotionTrack = shot && snapshot ? (
       <CharacterMotionLane
         project={snapshot.project}
         shot={shot}
@@ -986,7 +1027,9 @@ export function TimelineDock({
         playbackActive={playbackActive}
         authoringSuspended={!panelVisible || !ui.expanded}
       />
-    ) : null}
+    ) : null;
+  const motionTracks = <>
+    {characterMotionTrack}
     {shot && snapshot && selectedLayerId ? <MouthPoseLane
       key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
       project={snapshot.project} shot={shot} layerId={selectedLayerId}
@@ -1605,7 +1648,7 @@ export function TimelineDock({
                   />
                 ) : (
                 <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
-                  {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
+                  {!timelineCharacterScope && (shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
                   ) : null}
@@ -1616,6 +1659,7 @@ export function TimelineDock({
                       snapshot={snapshot}
                       selectedLayerId={selectedLayerId}
                       batchLayerIds={batchLayerIds}
+                      characterScope={timelineCharacterScope}
                       currentTimeMs={ui.currentTimeMs}
                       timeDisplayMode={ui.timeDisplayMode}
                       pixelsPerMs={pixelsPerMs}
@@ -1629,6 +1673,7 @@ export function TimelineDock({
                       snapshot={snapshot}
                       objects={trackProjection.objects}
                       scopeKey={trackScopeKey}
+                      characterScope={timelineCharacterScope}
                       expandedTrackIds={expandedTrackIds}
                       currentTimeMs={ui.currentTimeMs}
                       timeDisplayMode={ui.timeDisplayMode}
@@ -1644,7 +1689,7 @@ export function TimelineDock({
                       openGraph={() => timelineUiStore.setViewMode('graph')}
                     />
                   ) : mainTracks}
-                  <div
+                  {!timelineCharacterScope ? <div
                     className="timeline-media-lanes"
                     onPointerDown={mediaPointerDown}
                     onPointerMove={mediaPointerMove}
@@ -1829,7 +1874,7 @@ export function TimelineDock({
                       trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
                       suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} />
                   )) : null}
-                  </div>
+                  </div> : characterMotionTrack}
                 </div>
                 )}
               </div>

@@ -103,11 +103,14 @@ interface HandleDragState {
 
 type GraphDrag = KeyDragState | HandleDragState;
 
+import { isTimelineTargetInCharacterScope, type TimelineCharacterScope } from './timelineTrackModel';
+
 export interface TimelineGraphEditorProps {
   shot: Shot;
   snapshot: EditorProjectSnapshot;
   selectedLayerId: string | null;
   batchLayerIds: readonly string[];
+  characterScope?: TimelineCharacterScope;
   currentTimeMs: number;
   timeDisplayMode: TimelineTimeDisplayMode;
   pixelsPerMs: number;
@@ -120,6 +123,7 @@ export function TimelineGraphEditor({
   snapshot,
   selectedLayerId,
   batchLayerIds,
+  characterScope,
   currentTimeMs,
   timeDisplayMode,
   pixelsPerMs,
@@ -162,7 +166,8 @@ export function TimelineGraphEditor({
     return source.shots.find((s) => s.id === shot.id) ?? shot;
   }, [draftProject, shot, snapshot.project]);
 
-  const allCurves = useMemo(() => collectShotGraphCurveTracks(liveShot), [liveShot]);
+  const allCurves = useMemo(() => collectShotGraphCurveTracks(liveShot).filter((curve) =>
+    !characterScope || isTimelineTargetInCharacterScope(curve.target, characterScope)), [liveShot, characterScope]);
 
   // Default curves: tracks on selected layer(s) or containing selected keys, plus pinned curves.
   const activeLayerIds = useMemo(() => {

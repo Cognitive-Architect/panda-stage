@@ -83,9 +83,11 @@ import {
 } from './timeGeometry';
 import { collectShotSnapCandidates, snapTimeWithFrameGrid } from './timelineSnapping';
 import { timelineUiStore } from './timelineUiStore';
-import type {
-  TimelineObjectTrackModel,
-  TimelinePropertyRowModel,
+import {
+  isTimelineTargetInCharacterScope,
+  type TimelineCharacterScope,
+  type TimelineObjectTrackModel,
+  type TimelinePropertyRowModel,
 } from './timelineTrackModel';
 
 const INTERPOLATION_ITEMS: readonly [AnimationInterpolation, string][] = [
@@ -141,6 +143,7 @@ export interface TimelineLayerTracksProps {
   snapshot: EditorProjectSnapshot;
   objects: readonly TimelineObjectTrackModel[];
   scopeKey: string;
+  characterScope?: TimelineCharacterScope;
   expandedTrackIds: readonly string[];
   currentTimeMs: number;
   timeDisplayMode: TimelineTimeDisplayMode;
@@ -161,6 +164,7 @@ export function TimelineLayerTracks({
   snapshot,
   objects,
   scopeKey,
+  characterScope,
   expandedTrackIds,
   currentTimeMs,
   timeDisplayMode,
@@ -410,6 +414,17 @@ export function TimelineLayerTracks({
     event.stopPropagation();
     if (!isCurrent() || disabled) return;
     timelineUiStore.setFocusedTrackLayerId(layer.id);
+    if (characterScope) {
+      if (row.target.kind === 'character-part') {
+        if (characterScope.selection?.kind !== 'part' || !characterScope.selection.ids.includes(row.target.partId)) {
+          selectionStore.selectCharacterInstanceItem('part', row.target.partId);
+        }
+      } else if (row.target.kind === 'character-bone') {
+        if (characterScope.selection?.kind !== 'bone' || !characterScope.selection.ids.includes(row.target.boneId)) {
+          selectionStore.selectCharacterInstanceItem('bone', row.target.boneId);
+        }
+      }
+    }
     const ref: Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> = {
       kind: 'property-key',
       layerId: row.layerId,
@@ -453,7 +468,7 @@ export function TimelineLayerTracks({
         }
       } else {
         selectionStore.selectTimeItems(leafRefs);
-        selectionStore.selectRootKeys(
+        if (!characterScope) selectionStore.selectRootKeys(
           isUnambiguousRootKey(layer, shot, timeMs) ? [timeMs] : [],
         );
       }
@@ -679,13 +694,13 @@ export function TimelineLayerTracks({
         } = model;
         const open = expandable && expandedSet.has(layer.id);
         const frame = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-        const canAddKey = isLayerMotionTransformEditableAtTime(
+        const canAddKey = !characterScope && isLayerMotionTransformEditableAtTime(
           snapshot.project,
           shot.id,
           layer.id,
           frame,
         );
-        const positionLane = open ? recognizeSelectedPositionLane(shot, layer.id) : null;
+        const positionLane = open && !characterScope ? recognizeSelectedPositionLane(shot, layer.id) : null;
         const Icon =
           layer.source.kind === 'character'
             ? UserRound
@@ -919,7 +934,8 @@ export function TimelineLayerTracks({
                 style={{ width: trackWidth }}
               >
                 {keys.map((time) => {
-                  const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time);
+                  const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time).filter((ref) =>
+                    !characterScope || isTimelineTargetInCharacterScope(ref.target, characterScope));
                   const summaryState = resolveSummaryKeySelectionState(leafRefs, selectedTimeIds);
                   const rootSelected = selected && selectedRootKeyTimes.includes(time);
                   const isFull = summaryState === 'full' || (leafRefs.length === 0 && rootSelected);
@@ -1339,6 +1355,10 @@ export function TimelineLayerTracks({
                             onClick={(event) => {
                               if (!isCurrent() || disabled || event.ctrlKey || event.metaKey || event.shiftKey) return;
                               selectionStore.selectTimeItems([ref]);
+                              if (characterScope && (characterScope.selection?.kind !== 'part' ||
+                                  !characterScope.selection.ids.includes(partId))) {
+                                selectionStore.selectCharacterInstanceItem('part', partId);
+                              }
                               timelineUiStore.setFocusedTrackLayerId(layer.id);
                               timelineUiStore.seek(point.startMs, shot.durationMs);
                             }}>

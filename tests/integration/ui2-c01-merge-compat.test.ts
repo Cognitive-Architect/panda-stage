@@ -246,12 +246,12 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
     expect(reopenedV52.project).toEqual(openedV52.project);
   });
 
-  it('opens V53 with an existing Part override without inventing keys or writing the original file', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'panda-stage-v53-part-override-'));
+  it.each([53, 54] as const)('opens V%s Part edits without inventing appearance data or writing the original file', async (schemaVersion) => {
+    const dir = await mkdtemp(join(tmpdir(), `panda-stage-v${schemaVersion}-part-override-`));
     tempRoots.push(dir);
-    const projectRoot = join(dir, 'wardrobe-v53.pandastage');
+    const projectRoot = join(dir, `wardrobe-v${schemaVersion}.pandastage`);
     const service = new ProjectService();
-    const created = await service.create(projectRoot, { name: 'Seed V53' });
+    const created = await service.create(projectRoot, { name: `Seed V${schemaVersion}` });
     const { project, layerId, characterId, imagePartId } = characterPartAnimationFixture();
     const definition = project.characters.find(({ id }) => id === characterId)!;
     if (definition.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
@@ -263,11 +263,18 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
       },
     };
     project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides = override;
+    if (schemaVersion === 54) {
+      project.shots[0]!.timelineEvents.push({
+        id: '70000000-0000-4000-8000-000000001640',
+        type: 'character-part-attachment', layerId, partId: imagePartId, startMs: 500, endMs: 500,
+        attachment: { kind: 'source', visual: override[imagePartId]!.visual! },
+      });
+    }
     const projectPath = join(projectRoot, 'project.json');
-    const original = `${JSON.stringify({ ...project, id: created.project.id, schemaVersion: 53 }, null, 2)}\n`;
+    const original = `${JSON.stringify({ ...project, id: created.project.id, schemaVersion }, null, 2)}\n`;
     await writeFile(projectPath, original);
     const opened = await service.open(projectRoot);
-    expect(opened.sourceVersion).toBe(53);
+    expect(opened.sourceVersion).toBe(schemaVersion);
     expect(opened.migrated).toBe(true);
     expect(opened.project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides).toEqual(override);
     expect(opened.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);

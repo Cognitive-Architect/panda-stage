@@ -20,7 +20,11 @@ export function useStructuredGraphicSelection() {
   const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
   const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
+  const parentScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const partId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterPartId);
   const scope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getStructuredEditScope);
+  const shotTimeMs = useSyncExternalStore(timelineUiStore.subscribe,
+    () => scope?.partOccurrence ? timelineUiStore.getSnapshot().currentTimeMs : undefined);
   const path = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredNodePath);
   const regionRef = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedStructuredRegionRef);
   const vertexEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isFlaShapeVertexEditActive);
@@ -34,10 +38,15 @@ export function useStructuredGraphicSelection() {
     () => timelineUiStore.getSnapshot().flaGraphicInternalContext,
   );
   const exposure = flaGraphicExposureSelectionFromContext(internalContext, layerId);
-  const target = resolveFlaGraphicEditTarget({ project: snapshot?.project ?? null,
-    projectRoot: snapshot?.projectRoot ?? null, projectInstanceId: editorProjectStore.getProjectInstanceId(),
+  const projectInstanceId = editorProjectStore.getProjectInstanceId();
+  const nested = scope?.partOccurrence;
+  const partOccurrence = nested && parentScope?.projectInstanceId === projectInstanceId &&
+    parentScope?.shotId === shotId && parentScope?.layerId === layerId &&
+    nested?.partId === partId ? nested : null;
+  const target = !nested || partOccurrence ? resolveFlaGraphicEditTarget({ project: snapshot?.project ?? null,
+    projectRoot: snapshot?.projectRoot ?? null, projectInstanceId,
     shot: snapshot?.project.shots.find(shot => shot.id === shotId) ?? null, layerId,
-    exposure });
+    exposure, partOccurrence, shotTimeMs }) : null;
   return {
     snapshot,
     target,

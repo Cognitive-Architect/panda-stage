@@ -43,6 +43,7 @@ import {
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
+  characterBoneProtectedPartIds,
   characterNodeMotionScaleBounds,
   compareCameraDrawingLayers,
   resolveLayerAttachmentTargets,
@@ -130,6 +131,8 @@ import { CanvasObjectToolbar } from './CanvasObjectToolbar';
 import { useCanvasSelectionGeometry } from './useCanvasSelectionGeometry';
 import type { VisualLocalRect } from '../../../domain';
 import { characterInstancePartIdForHit, InteractiveSelectableLayer } from './SelectableLayer';
+import { applyCharacterInstanceBatchMove, projectCharacterInstanceBatchTargets, type CharacterInstanceBatchAddress } from '../characters/characterInstanceBatchEdit';
+import { commitNestedCharacterPartGraphicTransform } from '../characters/characterPartGraphicEdit';
 import { type SelectableLayerPinWarp, type SelectableLayerPinWarpEditing } from './SelectableLayer';
 import { commitPinWarpEditorSession } from './pinWarpEditSession';
 import { resolvePinWarpMesh } from '../../stage/pinWarpCanvas';
@@ -387,6 +390,38 @@ export interface CanvasStageProps {
   onCharacterPartSelected?: () => void;
 }
 
+/** Batch pointer deltas are in the owner plane. Refuse the entire group if any Part leaves that plane. */
+export function characterPartGroupPointerIssue(
+  project: Project,
+  address: CharacterInstanceBatchAddress,
+  layer: Layer,
+  evaluated: EvaluatedLayer,
+): string | null {
+  if (layer.source.kind !== 'character') return '所选部件不能一起拖动。';
+  const characterId = layer.source.characterId;
+  const character = project.characters.find(({ id }) => id === characterId);
+  if (character?.mode !== 'adaptive-parts') return '所选部件不能一起拖动。';
+  const parts = projectCharacterInstanceBatchTargets(project, address);
+  const genericIssue = '选区含不支持共同拖动的部件；可在属性面板调整适用项。';
+  if (parts.length !== address.selection.ids.length || parts.some(({ values }) =>
+      values['transform.offsetX'] === undefined || values['transform.offsetY'] === undefined)) return genericIssue;
+  const protectedIds = characterBoneProtectedPartIds(character);
+  const boundIds = new Set(character.bones?.flatMap((bone) => bone.partId ? [bone.partId] : []));
+  for (const { partId } of character.vectorSkins ?? []) boundIds.add(partId);
+  const identityAxes = (matrix: AffineMatrix2D): boolean =>
+    Math.abs(matrix.a - 1) < 1e-6 && Math.abs(matrix.d - 1) < 1e-6 &&
+    Math.abs(matrix.b) < 1e-6 && Math.abs(matrix.c) < 1e-6;
+  const attachments = new Map(resolveLayerAttachmentTargets(project, layer, evaluated).flatMap(({ target, transform }) =>
+    target.kind === 'character-part' ? [[target.partId, transform] as const] : []));
+  return evaluated.characterAction || address.selection.ids.some((id) => {
+    const mechanical = attachments.get(id);
+    const base = layer.shotMotion?.adaptiveBasis?.parts.find(({ target }) => target.partId === id)?.baseTransform
+      ?? character.parts.find(({ partId }) => partId === id)?.restTransform;
+    return protectedIds.has(id) || boundIds.has(id) || !mechanical || !base ||
+      !identityAxes(base) || !identityAxes(mechanical);
+  }) ? genericIssue : null;
+}
+
 export function CanvasStage({
   objectToolbarSuspended = false,
   rigToolsSuspended = false,
@@ -472,6 +507,7 @@ export function CanvasStage({
   );
   const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
   const characterInstanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const characterInstanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const konvaStageRef = useRef<Konva.Stage>(null);
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
@@ -595,11 +631,20 @@ export function CanvasStage({
     (!propertyPreview.characterPartScope || (
       !rigToolsSuspended &&
       propertyPreview.characterPartScope.instanceEdit === characterInstanceScope &&
-      propertyPreview.characterPartScope.partId === selectedMotionPartId &&
+      (propertyPreview.characterPartScope.selection
+        ? propertyPreview.characterPartScope.selection === characterInstanceSelection
+        : propertyPreview.characterPartScope.partId === selectedMotionPartId) &&
       propertyPreview.characterPartScope.autoKey === timelineUi.characterMotionAutoKey
+    )) &&
+    (!propertyPreview.characterActionScope || (
+      !rigToolsSuspended &&
+      propertyPreview.characterActionScope.instanceEdit === characterInstanceScope &&
+      propertyPreview.characterActionScope.selection === characterInstanceSelection
     )) ? propertyPreview.project : null;
-  const activeDirectPropertyPreview = propertyPreview?.batchScope || propertyPreview?.characterPartScope
-    ? activePropertyPreview : null;
+  const activeCharacterActionPreview = propertyPreview?.characterActionScope ? activePropertyPreview : null;
+  const actionPreviewTimeMs = activeCharacterActionPreview ? propertyPreview?.previewTimeMs : undefined;
+  const activeDirectPropertyPreview = propertyPreview?.batchScope || propertyPreview?.characterPartScope ||
+    propertyPreview?.characterActionScope ? activePropertyPreview : null;
   const activeLayoutPreview = !playbackActive && !armAssembly && layoutPreview &&
     layoutPreview.projectInstanceId === projectInstanceId &&
     layoutPreview.projectId === snapshot?.project.id &&
@@ -646,7 +691,7 @@ export function CanvasStage({
   const effectiveCameraShot =
     effectiveCameraProject?.shots.find(({ id }) => id === currentShotId) ?? shot;
   const propertyCameraTime = activePropertyPreview && propertyPreview?.layerId === null ? propertyPreview.previewTimeMs : undefined;
-  const effectiveCameraTimeMs = activeDirectPropertyPreview ? timelineUi.currentTimeMs
+  const effectiveCameraTimeMs = activeDirectPropertyPreview ? actionPreviewTimeMs ?? timelineUi.currentTimeMs
     : activeCameraCurveDraft?.timeMs ?? propertyCameraTime ?? timelineUi.currentTimeMs;
   const hasManualCameraTrack = shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid';
   const cameraTool = !playbackActive && !showCameraView && !armAssembly && hasManualCameraTrack && cameraToolShotId === shot.id;
@@ -676,7 +721,7 @@ export function CanvasStage({
   const activeCurveDraft = !playbackActive && !cameraViewActive && !armAssembly && curveDraft?.projectInstanceId === projectInstanceId &&
     curveDraft?.revision === snapshot?.revision && curveDraft?.shotId === currentShotId &&
     curveDraft?.layerId === selectedLayerId ? curveDraft : null;
-  const effectivePreviewTimeMs = activeDirectPropertyPreview ? timelineUi.currentTimeMs
+  const effectivePreviewTimeMs = activeDirectPropertyPreview ? actionPreviewTimeMs ?? timelineUi.currentTimeMs
     : activeScenePreview ? 0
     : activeCurveDraft?.timeMs ??
       activeCameraCurveDraft?.timeMs ??
@@ -737,6 +782,11 @@ export function CanvasStage({
       selectedLayerId,
     ],
   );
+  const nestedPartId = characterInstanceScope?.layerId === selectedLayerId &&
+    characterInstanceSelection?.kind === 'part' && characterInstanceSelection.ids.length === 1
+    ? characterInstanceSelection.primaryId : null;
+  const nestedGraphicShotTime = nestedPartId ? timelineUi.currentTimeMs : undefined;
+  const storedPartOccurrence = storedFlaGraphicEditScope?.partOccurrence;
   const selectedFlaGraphicTarget = useMemo(
     () => resolveFlaGraphicEditTarget({
       project: snapshot?.project ?? null,
@@ -745,9 +795,16 @@ export function CanvasStage({
       shot,
       layerId: selectedLayerId,
       exposure: flaGraphicExposureSelection,
+      partOccurrence: nestedPartId
+        ? (storedPartOccurrence?.partId === nestedPartId ? storedPartOccurrence : { partId: nestedPartId })
+        : null,
+      shotTimeMs: nestedGraphicShotTime,
     }),
     [
       flaGraphicExposureSelection,
+      nestedPartId,
+      storedPartOccurrence,
+      nestedGraphicShotTime,
       projectInstanceId,
       selectedLayerId,
       shot,
@@ -757,7 +814,7 @@ export function CanvasStage({
   );
   const validFlaGraphicTargetKeys = useMemo(() => {
     if (!snapshot || !shot) return new Set<string>();
-    return new Set(shot.layers.flatMap((layer) => {
+    const keys = new Set(shot.layers.flatMap((layer) => {
       const target = resolveFlaGraphicEditTarget({
         project: snapshot.project,
         projectRoot: snapshot.projectRoot,
@@ -767,7 +824,9 @@ export function CanvasStage({
       });
       return target ? [target.key] : [];
     }));
-  }, [projectInstanceId, shot, snapshot]);
+    if (selectedFlaGraphicTarget?.partOccurrence) keys.add(selectedFlaGraphicTarget.key);
+    return keys;
+  }, [projectInstanceId, shot, snapshot, selectedFlaGraphicTarget?.partOccurrence ? selectedFlaGraphicTarget.key : null]);
   /**
    * Live edit scope (#1507 G2). A Definition-content operation (copy frame,
    * blank keyframe, exposure extend/shorten) changes the transient `targetKey`
@@ -804,7 +863,7 @@ export function CanvasStage({
     cameraViewActive,
     cameraTool,
     playbackActive,
-    targetKey: selectedFlaGraphicTarget?.key ?? null,
+    targetKey: rigToolsSuspended && selectedFlaGraphicTarget?.partOccurrence ? null : selectedFlaGraphicTarget?.key ?? null,
     scopeTargetKey: flaGraphicEditScope?.targetKey,
   });
   const flaGraphicEditMode = flaGraphicEditActive
@@ -1146,10 +1205,10 @@ export function CanvasStage({
   const currentFlaGraphicGestureState = useCallback(
     () => ({
       editMode: flaGraphicEditMode,
-      internalTimeMs: sharedInternalTimeMs ?? null,
+      internalTimeMs: selectedFlaGraphicTarget?.partOccurrence?.internalTimeMs ?? sharedInternalTimeMs ?? null,
       snapshotKey: String(editorProjectStore.getSnapshot()?.revision ?? 0),
     }),
-    [flaGraphicEditMode, sharedInternalTimeMs],
+    [flaGraphicEditMode, sharedInternalTimeMs, selectedFlaGraphicTarget?.partOccurrence?.internalTimeMs],
   );
   const beginFlaGraphicChildTransformGesture = useCallback((
     nodePath: readonly string[],
@@ -1321,7 +1380,7 @@ export function CanvasStage({
     // formal shot evaluation owns the frame, and resumes on pause when the
     // target is still the same valid Graphic definition scope.
     timelineUiStore.setFlaGraphicInternalContext(
-      resolveFlaGraphicInternalTimelineContext({
+      selectedFlaGraphicTarget?.partOccurrence ? null : resolveFlaGraphicInternalTimelineContext({
         target: selectedFlaGraphicTarget,
         scope: flaGraphicEditScope,
         cameraViewActive,
@@ -1379,7 +1438,11 @@ export function CanvasStage({
     const gestureMode = gestureSession?.editMode ?? flaGraphicEditMode;
     const gestureInternalTimeMs = gestureSession?.internalTimeMs ?? null;
     try {
-      if (gestureMode === 'definition') {
+      if (commitTarget.partOccurrence) {
+        if (rigToolsSuspended || !commitNestedCharacterPartGraphicTransform(commitTarget, nodePath, matrix)) {
+          setInteractionStatus('元件部件或时间已切换，本次操作未写入。');
+        }
+      } else if (gestureMode === 'definition') {
         if (gestureInternalTimeMs !== null) {
           const internalTime = gestureInternalTimeMs;
           const authoringState = resolveFlaGraphicInternalAuthoringState({
@@ -1440,6 +1503,7 @@ export function CanvasStage({
   }, [
     currentFlaGraphicGestureState,
     flaGraphicEditMode,
+    rigToolsSuspended,
     selectedFlaGraphicTarget,
   ]);
   const exitOrPopFlaGraphicScope = useCallback(() => {
@@ -1448,6 +1512,13 @@ export function CanvasStage({
     setFlaGraphicEditDrafts((current) =>
       clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key),
     );
+    const part = selectedFlaGraphicTarget.partOccurrence;
+    if (part && flaGraphicEditScope.path.length <= part.rootPath.length) {
+      setFlaGraphicEditScope(null);
+      setSelectedFlaGraphicNodePath(null);
+      canvasStageElementRef.current?.focus({ preventScroll: true });
+      return;
+    }
     const transition = resolveFlaGraphicExitScopeTransition(
       selectedFlaGraphicTarget.frame,
       flaGraphicEditScope.path,
@@ -1461,6 +1532,7 @@ export function CanvasStage({
         targetKey: selectedFlaGraphicTarget.key,
         sessionKey: flaGraphicEditScope.sessionKey ?? selectedFlaGraphicTarget.sessionKey,
         editMode: flaGraphicEditScope.editMode,
+        partOccurrence: flaGraphicEditScope.partOccurrence,
         frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
         path: transition.nextScopePath,
       });
@@ -1477,12 +1549,13 @@ export function CanvasStage({
       targetKey: selectedFlaGraphicTarget.key,
       sessionKey: flaGraphicEditScope?.sessionKey ?? selectedFlaGraphicTarget.sessionKey,
       editMode: flaGraphicEditScope?.editMode ?? 'instance',
+      partOccurrence: flaGraphicEditScope?.partOccurrence,
       frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
       path: [...path],
     });
     setSelectedFlaGraphicNodePath(null);
     canvasStageElementRef.current?.focus({ preventScroll: true });
-  }, [flaGraphicEditActive, flaGraphicEditScope?.editMode, flaGraphicEditScope?.sessionKey, selectedFlaGraphicTarget]);
+  }, [flaGraphicEditActive, flaGraphicEditScope?.editMode, flaGraphicEditScope?.partOccurrence, flaGraphicEditScope?.sessionKey, selectedFlaGraphicTarget]);
   const enterSelectedFlaGraphicNode = useCallback(() => {
     if (
       !selectedFlaGraphicNode ||
@@ -1492,18 +1565,21 @@ export function CanvasStage({
   }, [enterFlaGraphicScope, selectedFlaGraphicNode, selectedFlaGraphicNodePath]);
   const enterFlaGraphicMode = useCallback((mode: 'instance' | 'definition') => {
     if (!selectedFlaGraphicTarget || selectedLayerId !== selectedFlaGraphicTarget.layerId) return;
+    const part = selectedFlaGraphicTarget.partOccurrence;
+    if (part && (mode !== 'instance' || rigToolsSuspended || playbackActive)) return;
     if (flaGraphicEditActive) {
       exitOrPopFlaGraphicScope();
       return;
     }
     setSelectedFlaGraphicNodePath(null);
-    selectionStore.selectExplicit(selectedFlaGraphicTarget.layerId);
+    if (!part) selectionStore.selectExplicit(selectedFlaGraphicTarget.layerId);
     setFlaGraphicEditScope({
       targetKey: selectedFlaGraphicTarget.key,
       sessionKey: selectedFlaGraphicTarget.sessionKey,
       editMode: mode,
+      partOccurrence: part ? { partId: part.partId, sourceIdentity: part.sourceIdentity } : undefined,
       frameOrdinal: selectedFlaGraphicTarget.frameOrdinal,
-      path: [],
+      path: part?.rootPath ?? [],
     });
     canvasStageElementRef.current?.focus({ preventScroll: true });
   }, [
@@ -1511,6 +1587,8 @@ export function CanvasStage({
     flaGraphicEditActive,
     selectedFlaGraphicTarget,
     selectedLayerId,
+    playbackActive,
+    rigToolsSuspended,
   ]);
   const toggleFlaGraphicEditScope = useCallback(() => {
     enterFlaGraphicMode('instance');
@@ -1522,6 +1600,14 @@ export function CanvasStage({
     if (event.key !== 'Escape' || !flaGraphicEditActive) return;
     event.preventDefault();
     event.stopPropagation();
+    if (flaGraphicGestureSessionRef.current) {
+      flaGraphicGestureSessionRef.current = null;
+      abortFlaStructureNodeTransformGesture(flaGraphicGestureStateKeyRef.current,
+        () => flaGraphicEditTransformerRef.current?.stopTransform());
+      if (selectedFlaGraphicTarget) setFlaGraphicEditDrafts((current) =>
+        clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key));
+      return;
+    }
     // Cancel the uncommitted hint draft first, then leave hint mode; exiting the
     // definition scope only happens once there is nothing transient left.
     if (flaShapeTweenHintDraftState) {
@@ -1539,6 +1625,7 @@ export function CanvasStage({
     flaGraphicEditActive,
     flaShapeTweenHintDraftState,
     flaShapeTweenHintEditActive,
+    selectedFlaGraphicTarget,
   ]);
   const activeOpacityPreview =
     !playbackActive && !armAssembly && opacityPreview &&
@@ -2117,7 +2204,7 @@ export function CanvasStage({
   const selectedLayerProjection = selectedStageLayer
     ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
     : null;
-  const characterInstanceToolAvailable = !playbackActive && !rigToolsSuspended && !cameraTool && !displayCamera &&
+  const characterInstanceToolAvailable = !activeCharacterActionPreview && !playbackActive && !rigToolsSuspended && !cameraTool && !displayCamera &&
     !armAssembly && !pickingParent && !flaGraphicEditActive && !positionAuthoringSession &&
     !activeScenePreview && !activeLayoutPreview && !activeDepthPreview;
   const activeCharacterInstanceScope = characterInstanceToolAvailable ? characterInstanceScope : null;
@@ -2132,7 +2219,15 @@ export function CanvasStage({
   const canPickParent = shot && selectedStageLayer && !selectedStageLayer.layer.locked &&
     shot.backgroundLayerId !== selectedLayerId && !cameraViewActive && !cameraTool && !armAssembly &&
     !flaGraphicEditActive && !activeCharacterInstanceScope && validLayerParentTargets(shot, selectedStageLayer.layer.id).length > 0;
-  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, Boolean(activeCharacterInstanceScope), timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
+  const motionContextKey = JSON.stringify([projectInstanceId, snapshot?.revision, currentShotId, selectedLayerId, selectedCharacterNodeId, Boolean(activeCharacterInstanceScope), characterInstanceSelection?.ids, timelineUi.currentTimeMs, timelineUi.characterMotionAutoKey]);
+  const groupPartDragSelection = characterInstanceSelection?.kind === 'part' && characterInstanceSelection.ids.length > 1
+    ? characterInstanceSelection : null;
+  const scopedBatchPartCanvasIssue = snapshot && shot && selectedStageLayer && activeCharacterInstanceScope && groupPartDragSelection
+    ? characterPartGroupPointerIssue(snapshot.project, {
+        shotId: shot.id, layerId: activeCharacterInstanceScope.layerId, selection: groupPartDragSelection,
+        timeMs: timelineUi.currentTimeMs, autoKey: timelineUi.characterMotionAutoKey,
+      }, selectedStageLayer.layer, selectedStageLayer.evaluated)
+    : null;
   const motionCanvasForLayer = (
     motionLayer: Layer, view: CharacterView | null, evaluated: EvaluatedLayer,
   ): CharacterMotionCanvas | undefined => {
@@ -2141,6 +2236,7 @@ export function CanvasStage({
     }
     const adaptiveParts = view.nodes.some((node) => node.role === 'part');
     const scopedPartEdit = activeCharacterInstanceScope?.layerId === motionLayer.id;
+    const activeParts = scopedPartEdit && characterInstanceSelection?.kind === 'part' ? characterInstanceSelection : null;
     if (adaptiveParts && !scopedPartEdit && armAssembly?.target.layerId !== motionLayer.id) return undefined;
     const selectedOnLayer = selectedLayerId === motionLayer.id;
     const activeNode = selectedOnLayer
@@ -2163,14 +2259,15 @@ export function CanvasStage({
     return {
       selectedPartId: selectedOnLayer && !armAssembly ? selectedMotionPartId : null,
       selectedTargetId: armAssembly ? null : activeTargetId,
+      selectedPartIds: activeParts?.ids,
       contextKey: motionContextKey,
       enabled: !armAssembly && !motionLayer.locked && isValidFrameTime(timelineUi.currentTimeMs),
-      capabilities: (targetId) =>
-        nodeForTarget(targetId)?.capabilities ?? {
-          position: false,
-          rotation: false,
-          uniformScale: false,
-        },
+      capabilities: (targetId) => {
+        const base = nodeForTarget(targetId)?.capabilities;
+        return base ? activeParts && activeParts.ids.length > 1
+          ? { ...base, position: base.position && !scopedBatchPartCanvasIssue, rotation: false, uniformScale: false } : base
+          : { position: false, rotation: false, uniformScale: false };
+      },
       scaleBounds: (targetId) => {
         const node = nodeForTarget(targetId);
         if (node?.motion === 'character-clip-v3') {
@@ -2202,16 +2299,19 @@ export function CanvasStage({
           y: matrix.b * basis.pivot.x + matrix.d * basis.pivot.y + matrix.ty,
         };
       },
-      select: (targetId) => {
+      select: (targetId, modifiers) => {
         const node = nodeForTarget(targetId);
         if (armAssembly?.target.layerId === motionLayer.id) {
           if (node?.motion === 'character-clip-v1') pickArmPart(motionLayer.id, node.partId);
           return;
         }
-        selectionStore.select(motionLayer.id);
-        if (node?.motion === 'character-clip-v3') {
+        if (scopedPartEdit && node?.motion === 'character-clip-v1') {
+          selectionStore.selectCharacterInstanceItem('part', node.partId, modifiers);
+        } else if (node?.motion === 'character-clip-v3') {
+          selectionStore.select(motionLayer.id);
           selectionStore.selectCharacterNode(node.id);
         } else {
+          selectionStore.select(motionLayer.id);
           selectionStore.selectCharacterPart(targetId);
         }
         timelineUiStore.revealCharacterMotionPart();
@@ -2234,7 +2334,10 @@ export function CanvasStage({
           const candidate: CanvasPropertyPreview = {
             project, instance: projectInstanceId, revision: snapshot.revision,
             shotId: shot.id, layerId: motionLayer.id, timeMs: timelineUi.currentTimeMs,
-            characterPartScope: { instanceEdit: activeCharacterInstanceScope, partId, autoKey: timelineUi.characterMotionAutoKey },
+            characterPartScope: {
+              instanceEdit: activeCharacterInstanceScope, partId, autoKey: timelineUi.characterMotionAutoKey,
+              ...(activeParts && activeParts.ids.length > 1 ? { selection: activeParts } : {}),
+            },
           };
           ownedPartPreview.current = candidate;
           setPropertyPreview(candidate);
@@ -2243,6 +2346,40 @@ export function CanvasStage({
       begin: (targetId) => {
         setMotionError('');
         const node = nodeForTarget(targetId);
+        if (activeParts && activeParts.ids.length > 1 && activeCharacterInstanceScope) {
+          if (scopedBatchPartCanvasIssue) throw new Error(scopedBatchPartCanvasIssue);
+          const selected = activeParts;
+          const scope = activeCharacterInstanceScope;
+          const address = {
+            shotId: shot.id, layerId: motionLayer.id, selection: selected,
+            timeMs: timelineUi.currentTimeMs, autoKey: timelineUi.characterMotionAutoKey,
+          };
+          const primary = new CharacterMotionGesture(editorProjectStore, {
+            ...address, partId: targetId, editScope: 'instance',
+          }, () => true).values;
+          const isCurrent = () => editorProjectStore.getSnapshot() === snapshot &&
+            editorProjectStore.getProjectInstanceId() === projectInstanceId &&
+            selectionStore.getCharacterInstanceEditScope() === scope &&
+            selectionStore.getCharacterInstanceSelection() === selected &&
+            latestInstanceDropSession.current === instanceDropSession &&
+            shotStore.getCurrentShotId() === address.shotId &&
+            timelineUiStore.getSnapshot().currentTimeMs === address.timeMs &&
+            timelineUiStore.getSnapshot().characterMotionAutoKey === address.autoKey;
+          const preview = (changes: Partial<typeof primary>) => {
+            if (!isCurrent()) throw new Error('工程、镜头、部件或时间已变化，操作已取消。');
+            return applyCharacterInstanceBatchMove(snapshot.project, address,
+              (changes['transform.offsetX'] ?? primary['transform.offsetX']) - primary['transform.offsetX'],
+              (changes['transform.offsetY'] ?? primary['transform.offsetY']) - primary['transform.offsetY']);
+          };
+          return {
+            values: primary,
+            preview,
+            commit: (changes) => {
+              const candidate = preview(changes);
+              if (candidate !== snapshot.project) editorProjectStore.updateProject(candidate, '一起移动实例部件');
+            },
+          };
+        }
         if (node?.motion === 'character-clip-v3') {
           const nodeId = node.id;
           return new CharacterMotionGesture(
@@ -2359,7 +2496,7 @@ export function CanvasStage({
   const characterBonePoseVisible = Boolean(
     !playbackActive &&
     !rigToolsSuspended &&
-    !activeCharacterInstanceScope &&
+    (!characterInstanceScope || Boolean(activeCharacterInstanceScope)) &&
     snapshot &&
       shot &&
       selectedLayerId &&
@@ -2411,9 +2548,10 @@ export function CanvasStage({
       setCharacterBonePreview(null);
     }
   }, [characterBonePoseVisible, characterBonePreview]);
-  const selectBoneForPose = (boneId: string): void => {
+  const selectBoneForPose = (boneId: string, modifiers?: { toggle?: boolean; extend?: boolean }): void => {
     try {
-      selectionStore.selectBone(boneId);
+      if (activeCharacterInstanceScope) selectionStore.selectCharacterInstanceItem('bone', boneId, modifiers);
+      else selectionStore.selectBone(boneId);
     } catch (error) {
       setInteractionStatus(
         error instanceof Error ? error.message : '无法选择骨骼。',
@@ -2429,6 +2567,17 @@ export function CanvasStage({
       if (event.key !== 'Escape' || event.defaultPrevented || event.repeat ||
           isImeComposingEvent(event) || hasVisibleModal() || isEditableKeyboardTarget(event.target) ||
           isMenuOrModalKeyboardTarget(event.target)) return;
+      if (flaGraphicEditActive && selectedFlaGraphicTarget?.partOccurrence) {
+        if (flaGraphicGestureSessionRef.current) {
+          flaGraphicGestureSessionRef.current = null;
+          abortFlaStructureNodeTransformGesture(flaGraphicGestureStateKeyRef.current,
+            () => flaGraphicEditTransformerRef.current?.stopTransform());
+          setFlaGraphicEditDrafts((current) => clearFlaGraphicEditTargetDrafts(current, selectedFlaGraphicTarget.key));
+        } else exitOrPopFlaGraphicScope();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (selectionStore.exitCharacterInstanceEdit()) {
         event.preventDefault();
         event.stopPropagation();
@@ -2436,7 +2585,7 @@ export function CanvasStage({
     };
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
-  }, [characterInstanceScope]);
+  }, [characterInstanceScope, exitOrPopFlaGraphicScope, flaGraphicEditActive, selectedFlaGraphicTarget]);
 
   const clearCanvasSelection = () => {
     if (armAssembly) return;
@@ -2526,6 +2675,9 @@ export function CanvasStage({
         </div>
       ) : null}
       {motionError || wardrobeIssue ? <div role="alert">{motionError || wardrobeIssue}</div> : null}
+      {scopedBatchPartCanvasIssue ? <div role="status" data-testid="character-instance-group-drag-unavailable">
+        {scopedBatchPartCanvasIssue}
+      </div> : null}
       {armAssembly && !armVisualUnavailable ? <div className="character-arm-assembly-prompt" role="status" data-testid="character-arm-assembly-prompt">
         {waitingForArmVisual ? '等待角色画面更新…' : characterArmAssemblyPrompt(armAssembly)}
       </div> : null}
@@ -2658,7 +2810,9 @@ export function CanvasStage({
                   ),
               )}
               flaGraphicEditActive={flaGraphicEditActive}
-              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget) && !playbackActive}
+              flaGraphicEditAvailable={Boolean(selectedFlaGraphicTarget) && !playbackActive &&
+                !(rigToolsSuspended && selectedFlaGraphicTarget?.partOccurrence)}
+              flaGraphicSharedEditAvailable={!selectedFlaGraphicTarget?.partOccurrence}
               flaGraphicEditMode={flaGraphicEditMode}
               readOnlySelected={Boolean(
                 flaGraphicEditActive &&
@@ -2896,27 +3050,29 @@ export function CanvasStage({
                             ? {
                                 definition: selectedFlaGraphicTarget.animation,
                                 frame: selectedFlaGraphicTarget.frame,
+                                exposureFrameOrdinal: selectedFlaGraphicTarget.exposureFrameOrdinal,
+                                occurrenceRootPath: selectedFlaGraphicTarget.partOccurrence?.rootPath,
                                 images: currentReadyImages,
                                 svgTexts: imageState.svgTexts,
                                 assets: projectImageDimensions,
                                 scopePath: flaGraphicEditPath,
                                 editMode: flaGraphicEditMode,
                                 timelineAuthoringActive: sharedTimelineAuthoringActive,
-                                internalTimeMs: sharedInternalTimeMs,
+                                internalTimeMs: selectedFlaGraphicTarget.partOccurrence?.internalTimeMs ?? sharedInternalTimeMs,
                                 selectedNodePathKey: selectedFlaGraphicNodePathKey,
                                 selectedRegionRef: selectedFlaGraphicRegionRef,
-                                vertexEditActive: flaShapeVertexEditActive,
+                                vertexEditActive: !selectedFlaGraphicTarget.partOccurrence && flaShapeVertexEditActive,
                                 selectedVertexTarget: selectedFlaShapeVertex,
                                 instanceTransformOverrides:
                                   flaGraphicEditMode === 'definition'
                                     ? undefined
-                                    : layer.flaGraphicInstanceTransformOverrides,
+                                    : selectedFlaGraphicTarget.layer.flaGraphicInstanceTransformOverrides,
                                 instanceShapeOverrides:
                                   flaGraphicEditMode === 'definition'
                                     ? undefined
-                                    : layer.flaGraphicInstanceShapeOverrides,
+                                    : selectedFlaGraphicTarget.layer.flaGraphicInstanceShapeOverrides,
                                 instanceColor: visual?.flaGraphic?.instanceColor,
-                                instanceTextOverrides: layer.flaGraphicInstanceTextOverrides,
+                                instanceTextOverrides: selectedFlaGraphicTarget.layer.flaGraphicInstanceTextOverrides,
                                 draftMatrices: activeFlaGraphicEditDraftMatrices,
                                 layerLocked: layer.locked,
                                 scopeParentNodeRef: flaGraphicEditParentNodeRef,
@@ -2960,6 +3116,7 @@ export function CanvasStage({
                             layer={layer}
                             nodeRef={getLayerNodeRef(layer.id)}
                             flaGraphicEditProjection={editProjection}
+                            flaGraphicEditPartId={editProjection ? selectedFlaGraphicTarget?.partOccurrence?.partId : undefined}
                             onCommitPosition={(layerId, position) => {
                               if (!canCommitCanvasEdit(stageLayer)) {
                                 throw new Error(
@@ -3327,6 +3484,9 @@ export function CanvasStage({
                   layer={selectedStageLayer.layer}
                   scale={transform.scale}
                   selectedBoneId={selectedBoneId}
+                  selectedBoneIds={characterInstanceSelection?.kind === 'bone' ? characterInstanceSelection.ids : undefined}
+                  scopedSelection={Boolean(activeCharacterInstanceScope)}
+                  scopedAutoKey={timelineUi.characterMotionAutoKey}
                   shot={shot}
                   snapshot={snapshot}
                   timeMs={resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs)}
@@ -3336,7 +3496,7 @@ export function CanvasStage({
                   onStatus={setInteractionStatus}
                 />
               ) : null}
-              {snapshot && shot && selectedLayerId && !playbackActive && !rigToolsSuspended && !armAssembly && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
+              {snapshot && shot && selectedLayerId && !playbackActive && !rigToolsSuspended && !armAssembly && !activeCharacterInstanceScope && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle
                 key={JSON.stringify([projectInstanceId, shot.id, selectedLayerId, armChainId, timelineUi.currentTimeMs, snapshot.revision])}
                 snapshot={snapshot}
                 chainId={armChainId}

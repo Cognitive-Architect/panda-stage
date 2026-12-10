@@ -128,7 +128,7 @@ export function resolveLayeredCharacterPartTransforms(
   if (!layerId) return new Map();
   const protectedParts = characterFaceAndMouthPartIds(character);
   const actionValues: EvaluatedAnimationValue[] = layered.action.tracks
-    .filter(({ partId }) => !protectedParts.has(partId))
+    .filter(({ partId, property }) => !protectedParts.has(partId) && property.startsWith('transform.'))
     .map((track) => ({ target: { kind: 'character-part', layerId, partId: track.partId },
       property: track.property, value: evaluateAnimationTrackAtTime(track, layered.localTimeMs) }));
   const values = [...baseValues, ...actionValues];
@@ -167,7 +167,7 @@ export function recalibrateCharacterPartAnimationPivot(
 ): AdaptiveShotMotion {
   resolveCharacterPartAnimationBasis(clip, target);
   const authored = clip.tracks.some(track =>
-    track.target.kind === 'character-part' && sameTarget(track.target, target) && track.keys.some(key =>
+    track.target.kind === 'character-part' && sameTarget(track.target, target) && track.property.startsWith('transform.') && track.keys.some(key =>
     key.value !== (track.property === 'transform.scaleX' || track.property === 'transform.scaleY' ? 1 : 0),
   ));
   if (authored) throw new Error('Animation pivot is fixed after non-neutral animation is authored; clear the target animation before recalibrating.');

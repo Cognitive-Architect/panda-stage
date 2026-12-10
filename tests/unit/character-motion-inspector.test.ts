@@ -245,12 +245,12 @@ it.each((['image', 'graphic'] as const).flatMap(source => [true, false].map(auto
     expect(identity.querySelector('.character-part-identity-copy > span')!.textContent).toBe(data.project.shots[0]!.layers.find(layer => layer.id === data.layerId)!.name);
     expect(identity.classList.contains('right-inspector-selection')).toBe(false);
     expect(identity.querySelector('svg')).not.toBeNull();
-    const selector = element.querySelector('select')!;
+    const selector = element.querySelector<HTMLSelectElement>('.character-motion-controls select')!;
     expect(element.querySelector(`label[for="${selector.id}"]`)!.textContent).toBe('部位');
     expect(selector.title).toBe(name);
     expect(element.querySelector('.character-motion-controls button svg')).not.toBeNull();
     expect(element.querySelector('.character-motion-lane .timeline-lane-label')!.textContent).toBe(name);
-    expect(element.querySelector('select')!.selectedOptions[0]!.textContent).toBe(name);
+    expect(element.querySelector<HTMLSelectElement>('.character-motion-controls select')!.selectedOptions[0]!.textContent).toBe(name);
     expect(element.querySelector('[data-testid="layer-transform-rotation"]')).toBeNull();
     expect(editorProjectStore.getSnapshot()!.revision).toBe(0);
     const input = element.querySelector<HTMLInputElement>('[aria-label="旋转 °"]')!;
@@ -284,7 +284,7 @@ it.each((['image', 'graphic'] as const).flatMap(source => [true, false].map(auto
     expect(editorProjectStore.getSnapshot()!.project).toEqual(data.project);
     await act(async () => editorProjectStore.redo());
     expect(editorProjectStore.getSnapshot()!.project).toEqual(after);
-    const select = element.querySelector('select')!;
+    const select = element.querySelector<HTMLSelectElement>('.character-motion-controls select')!;
     await act(async () => { select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); });
     expect(selectionStore.getSelectedCharacterPartId()).toBeNull();
     expect(element.querySelector('[data-testid="character-part-transform-panel"]')).toBeNull();

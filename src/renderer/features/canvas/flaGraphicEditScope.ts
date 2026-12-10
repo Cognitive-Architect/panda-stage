@@ -17,6 +17,7 @@ import {
   type Project,
   type Shot,
 } from '../../../domain';
+import { resolveCharacterPartGraphicOccurrence } from '../../../domain/character-part-graphic-occurrence';
 import type { AffineMatrix2D } from '../../../shared/affine-matrix';
 
 export type FlaGraphicEditDrafts = Readonly<
@@ -61,6 +62,11 @@ export interface FlaGraphicExposureSelection {
   readonly exposureFrameOrdinal: number;
 }
 
+export interface FlaGraphicPartOccurrenceAddress {
+  readonly partId: string;
+  readonly sourceIdentity: string;
+}
+
 export interface FlaGraphicEditTarget {
   readonly key: string;
   readonly sessionKey: string;
@@ -71,6 +77,11 @@ export interface FlaGraphicEditTarget {
   readonly layerId: string;
   readonly layer: Layer;
   readonly animation: FlaGraphicDefinition;
+  readonly partOccurrence?: FlaGraphicPartOccurrenceAddress & {
+    readonly shotTimeMs: number;
+    readonly internalTimeMs?: number;
+    readonly rootPath: readonly string[];
+  };
   /** Played exposure cell ordinal (the internal timeline selection). */
   readonly exposureFrameOrdinal: number;
   /** Authoritative authored frame ordinal that owns the displayed content. */
@@ -84,6 +95,7 @@ export interface FlaGraphicEditScopeState {
   readonly targetKey: string;
   readonly sessionKey?: string;
   readonly editMode: FlaGraphicEditMode;
+  readonly partOccurrence?: FlaGraphicPartOccurrenceAddress;
   readonly frameOrdinal: number;
   readonly path: readonly string[];
 }
@@ -196,15 +208,23 @@ export function resolveFlaGraphicEditTarget(input: {
   readonly layerId: string | null;
   /** Internal-timeline exposure selection; ignored for another Definition. */
   readonly exposure?: FlaGraphicExposureSelection | null;
+  readonly partOccurrence?: { readonly partId: string; readonly sourceIdentity?: string } | null;
+  readonly shotTimeMs?: number;
 }): FlaGraphicEditTarget | null {
   const { project, projectRoot, projectInstanceId, shot, layerId, exposure } = input;
   if (!project || !projectRoot || projectInstanceId === null || !shot || !layerId) {
     return null;
   }
   const layer = shot.layers.find((candidate) => candidate.id === layerId);
-  if (!layer || layer.source.kind !== 'animation') return null;
-  const animationId = layer.source.animationId;
-  const animation = project.animations.find((candidate) => candidate.id === animationId);
+  if (!layer) return null;
+  const occurrence = input.partOccurrence && input.shotTimeMs !== undefined
+    ? resolveCharacterPartGraphicOccurrence(project, shot, layer, input.partOccurrence.partId, input.shotTimeMs)
+    : null;
+  if (input.partOccurrence && (!occurrence || (input.partOccurrence.sourceIdentity !== undefined &&
+    input.partOccurrence.sourceIdentity !== occurrence.sourceIdentity))) return null;
+  if (!occurrence && layer.source.kind !== 'animation') return null;
+  const animationSource = layer.source.kind === 'animation' ? layer.source : null;
+  const animation = occurrence?.definition ?? project.animations.find((candidate) => candidate.id === animationSource?.animationId);
   if (
     !animation ||
     !('kind' in animation) ||
@@ -228,22 +248,24 @@ export function resolveFlaGraphicEditTarget(input: {
     projectRoot,
     shot.id,
     layer.id,
-    layer.source.flaOccurrence?.occurrenceId ?? null,
-    layer.source.flaOccurrence?.sourceAddress ?? null,
-    layer.source.flaOccurrence?.adapterIdentity ?? null,
+    animationSource?.flaOccurrence?.occurrenceId ?? null,
+    animationSource?.flaOccurrence?.sourceAddress ?? null,
+    animationSource?.flaOccurrence?.adapterIdentity ?? null,
     animation.id,
     animation.source.origin ?? null,
     animation.source.sha256,
     animation.source.targetName,
     animation.source.anchor,
     animation.source.canvas,
+    ...(occurrence ? [occurrence.partId, occurrence.sourceIdentity] : []),
   ];
   const sessionKey = JSON.stringify(sessionParts);
   const requestedExposureOrdinal =
-    exposure && exposure.animationId === animation.id &&
-      (exposure.sessionKey === undefined || exposure.sessionKey === sessionKey)
-      ? exposure.exposureFrameOrdinal
-      : 0;
+    occurrence?.exposureFrameOrdinal ??
+      (exposure && exposure.animationId === animation.id &&
+        (exposure.sessionKey === undefined || exposure.sessionKey === sessionKey)
+        ? exposure.exposureFrameOrdinal
+        : 0);
   const exposureFrameOrdinal = resolveFlaGraphicExposureFrameOrdinal(
     animation.structure,
     requestedExposureOrdinal,
@@ -267,7 +289,16 @@ export function resolveFlaGraphicEditTarget(input: {
     projectInstanceId,
     shotId: shot.id,
     layerId: layer.id,
-    layer,
+    layer: occurrence ? {
+      ...layer,
+      flaGraphicInstanceTransformOverrides: occurrence.source.instanceTransformOverrides,
+      flaGraphicInstanceShapeOverrides: undefined,
+      flaGraphicInstanceTextOverrides: undefined,
+    } : layer,
+    ...(occurrence ? { partOccurrence: {
+      partId: occurrence.partId, sourceIdentity: occurrence.sourceIdentity, rootPath: occurrence.rootPath,
+      internalTimeMs: occurrence.internalTimeMs, shotTimeMs: occurrence.shotTimeMs,
+    } } : {}),
     animation,
     exposureFrameOrdinal,
     frameOrdinal,
@@ -430,16 +461,20 @@ export function recoverFlaGraphicEditScope(input: {
           target!.frame,
           scope.path,
           structure,
-        ).path ?? []);
+        ).path ?? target!.partOccurrence?.rootPath ?? []);
+  const root = target!.partOccurrence?.rootPath ?? [];
+  const ownsPath = (path: readonly string[] | null) => Boolean(path &&
+    root.every((segment, index) => path[index] === segment));
+  const selectedPath = selectedPathFor(target!.frame, structure);
   return {
     scope: {
       ...scope,
       targetKey: target!.key,
       frameOrdinal: target!.frameOrdinal,
-      path: scopePath,
+      path: ownsPath(scopePath) ? scopePath : root,
     },
     ended: false,
-    selectedPath: selectedPathFor(target!.frame, structure),
+    selectedPath: ownsPath(selectedPath) ? selectedPath : null,
   };
 }
 

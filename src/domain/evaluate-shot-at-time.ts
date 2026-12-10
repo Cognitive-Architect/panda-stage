@@ -131,6 +131,8 @@ export interface EvaluatedLayer {
    * #1492 source-time resolver.
    */
   layeredCharacterAction?: {
+    /** Export can floor the continuous sample below the authored on-frame visibility switch. */
+    visibilityTimeMs?: number;
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -986,6 +988,11 @@ export function evaluateShotAtTime(
             return {
               action: characterAction,
               localTimeMs: sample.continuousSourceTimeMs,
+              ...(options?.graphicFrameTimeMs !== undefined && options.graphicFrameTimeMs !== timeMs &&
+                characterAction.tracks.some(track => track.property === 'appearance.visible') ? {
+                visibilityTimeMs: resolveCharacterActionSourceSample(actionEvent, characterAction, options.graphicFrameTimeMs)
+                  ?.continuousSourceTimeMs ?? sample.continuousSourceTimeMs,
+              } : {}),
               sourceFrameTimeMs: sample.sourceFrameTimeMs,
               loopIndex: sample.loopIndex,
               holding: sample.holding,
@@ -1035,7 +1042,7 @@ export function evaluateShotAtTime(
           ? options.graphicFrameTimeMs
           : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs) : undefined;
+      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
       const animationValues = clip?.graphicBasis ? shotMotionValues
         : clip?.adaptiveBasis || clip?.nodeBases
           ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')

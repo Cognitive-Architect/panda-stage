@@ -30,7 +30,7 @@ export function characterPartInstanceBase(
 ) {
   if (hasAdaptiveBasis(layer.shotMotion)) {
     const basis = layer.shotMotion.adaptiveBasis.parts.find(part => part.target.partId === partId);
-    return basis ? { source: basis.visualSource, transform: basis.baseTransform, pivot: basis.pivot } : undefined;
+    return basis ? { source: basis.visualSource, transform: basis.baseTransform, pivot: basis.pivot, visible: basis.visible } : undefined;
   }
   const part = character.parts.find(entry => entry.partId === partId);
   if (!part) return undefined;
@@ -40,6 +40,7 @@ export function characterPartInstanceBase(
   const bounds = characterPartSourceBounds({ partId, visualSource: source }, project.animations, project.assets);
   return {
     source,
+    visible: part.visible,
     transform: multiplyAffineMatrices(character.sourceRootTransform, part.restTransform),
     pivot: bounds ? centerOf(bounds) : { x: 0, y: 0 },
   };

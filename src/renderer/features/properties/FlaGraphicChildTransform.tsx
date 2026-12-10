@@ -17,6 +17,8 @@ import {
   type FlaShapeTweenEasing,
   type FlaShapeTweenHintLocation,
 } from '../../../domain';
+import { commitNestedCharacterPartGraphicTransform } from '../characters/characterPartGraphicEdit';
+import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { useTimelineUi } from '../timeline/timelineUiStore';
@@ -61,7 +63,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     },
   );
   if (!node) return null;
-  const editableText = scope.editMode === 'instance' && node.type === 'opaque' && node.opaqueKind === 'text'
+  const editableText = !target.partOccurrence && scope.editMode === 'instance' && node.type === 'opaque' && node.opaqueKind === 'text'
     ? node.editableText
     : undefined;
   const textValue = editableText
@@ -69,10 +71,11 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
       editableText.runs[0].characters
     : undefined;
   const internal = scope.editMode === 'definition' && Boolean(time.flaGraphicInternalContext?.timelineAuthoringActive);
-  const internalTimeMs = internal ? time.flaGraphicInternalContext?.internalTimeMs ?? 0 : undefined;
+  const internalTimeMs = internal ? time.flaGraphicInternalContext?.internalTimeMs ?? 0 : target.partOccurrence?.internalTimeMs;
   const visual = evaluateFlaGraphicProjectionVisual({
     definition: target.animation,
-    frameOrdinal: target.frameOrdinal,
+    frameOrdinal: target.partOccurrence ? target.exposureFrameOrdinal : target.frameOrdinal,
+    authoredFrameOrdinal: target.frameOrdinal,
     editMode: scope.editMode,
     internalTimeMs,
     timelineAuthoringActive: internal,
@@ -112,7 +115,7 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
   const svgText = fallbackAssetId
     ? getCachedFlaSvgAssetText(fallbackAssetId, fallbackAsset?.sha256)
     : undefined;
-  const shapeEditInfo = resolveFlaGraphicNodeShapeInfo({
+  const shapeEditInfo = target.partOccurrence ? null : resolveFlaGraphicNodeShapeInfo({
     target,
     editMode: scope.editMode,
     path,
@@ -284,7 +287,11 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
     }
     if (Object.keys(next).every(key => Math.abs(next[key as keyof typeof next] - matrix[key as keyof typeof matrix]) < 1e-9)) return;
     try {
-      if (scope.editMode === 'instance') layerStore.updateFlaGraphicInstanceTransform(target.layerId, target.frameOrdinal, path, next);
+      if (target.partOccurrence) {
+        if (editorProjectStore.getSnapshot() !== snapshot || selectionStore.getStructuredEditScope() !== scope ||
+          selectionStore.getSelectedStructuredNodePath() !== path) return;
+        commitNestedCharacterPartGraphicTransform(target, path, next);
+      } else if (scope.editMode === 'instance') layerStore.updateFlaGraphicInstanceTransform(target.layerId, target.frameOrdinal, path, next);
       else if (internal) layerStore.updateFlaGraphicTimelineKeyframeTransform(target.layerId, target.frameOrdinal, path, internalTimeMs ?? 0, next);
       else layerStore.updateFlaGraphicSharedDefinitionTransform(target.layerId, target.frameOrdinal, path, next);
       setError('');
@@ -567,8 +574,9 @@ export function FlaGraphicChildTransform(): React.JSX.Element | null {
         if (event.key !== 'Escape') return;
         event.preventDefault(); event.stopPropagation();
         const transition = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
-        selectionStore.setStructuredEditScope(transition.nextScopePath ? { ...scope, path: transition.nextScopePath } : null);
-        selectionStore.setSelectedStructuredNodePath(transition.nextSelectedNodePath);
+        const canPop = Boolean(transition.nextScopePath && scope.path.length > (target.partOccurrence?.rootPath.length ?? 0));
+        selectionStore.setStructuredEditScope(canPop ? { ...scope, path: transition.nextScopePath! } : null);
+        selectionStore.setSelectedStructuredNodePath(canPop ? transition.nextSelectedNodePath : null);
       }}
       onSubmit={event => { event.preventDefault(); commit(event.currentTarget); }}
       onBlur={event => { if (event.target instanceof HTMLInputElement) commit(event.currentTarget); }}>
