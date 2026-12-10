@@ -23,6 +23,14 @@ interface CharacterVectorSkinControlProps {
   embedded?: boolean;
 }
 
+interface CharacterVectorSkinDefinitionProps {
+  snapshot: EditorProjectSnapshot;
+  characterId: string;
+  suspended?: boolean;
+}
+
+type CharacterVectorSkinTarget = CharacterVectorSkinControlProps | CharacterVectorSkinDefinitionProps;
+
 const vectorSkinService = new CharacterVectorSkinService();
 
 function boneLabel(character: AdaptivePartsCharacter, boneId: string): string {
@@ -46,15 +54,15 @@ function statusText(row: CharacterVectorSkinStatusRow): string {
   return `锚点 ${status.anchorCount}${status.deformed ? ' · 已变形' : ' · 静止'}`;
 }
 
-function CharacterVectorSkinForm({
-  snapshot,
-  shot,
-  layer,
-  character,
-  embedded = false,
-}: CharacterVectorSkinControlProps & { character: AdaptivePartsCharacter }): React.JSX.Element | null {
+function CharacterVectorSkinForm(
+  props: CharacterVectorSkinTarget & { character: AdaptivePartsCharacter },
+): React.JSX.Element | null {
+  const { snapshot, character } = props;
+  const placed = 'layer' in props ? props : undefined;
+  const shotId = placed?.shot.id;
+  const layerId = placed?.layer.id;
   const { currentTimeMs } = useTimelineUi();
-  const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
+  const timeMs = placed ? resolveTimelineFrameTime(currentTimeMs, placed.shot.durationMs) : -1;
   const revision = snapshot.revision;
   const tree = resolveCharacterBoneTree(character);
   const bones = tree.ok
@@ -76,7 +84,7 @@ function CharacterVectorSkinForm({
   const [secondBoneId, setSecondBoneId] = useState<string>(bones[1]?.id ?? '');
   const [error, setError] = useState('');
   const [rows, setRows] = useState<readonly CharacterVectorSkinStatusRow[]>([]);
-  const editable = !layer.locked;
+  const editable = 'layer' in props ? !props.layer.locked : !props.suspended;
   const activePartId = eligibleParts.some((part) => part.partId === partId)
     ? partId
     : (eligibleParts[0]?.partId ?? '');
@@ -86,16 +94,17 @@ function CharacterVectorSkinForm({
     : (bones.find((bone) => bone.id !== activeFirstBoneId)?.id ?? '');
 
   useEffect(() => {
+    if (!shotId || !layerId) return;
     try {
       setRows(vectorSkinService.describe(snapshot.project, {
-        shotId: shot.id, layerId: layer.id, timeMs,
+        shotId, layerId, timeMs,
       }));
       setError('');
     } catch (cause) {
       setRows([]);
       setError(cause instanceof Error ? cause.message : '无法读取蒙皮状态。');
     }
-  }, [revision, shot.id, layer.id, timeMs]);
+  }, [revision, shotId, layerId, timeMs]);
 
   function mutate(project: Project, label: string): void {
     if (project !== editorProjectStore.getSnapshot()?.project) {
@@ -106,7 +115,8 @@ function CharacterVectorSkinForm({
   function createSkin(): void {
     try {
       const state = editorProjectStore.getSnapshot();
-      if (!state || !activePartId || !activeFirstBoneId || !activeSecondBoneId) return;
+      if (!editable || !state || (!placed && state !== snapshot) ||
+          !activePartId || !activeFirstBoneId || !activeSecondBoneId) return;
       const next = vectorSkinService.create(state.project, character.id, {
         partId: activePartId,
         boneIds: [activeFirstBoneId, activeSecondBoneId],
@@ -121,7 +131,7 @@ function CharacterVectorSkinForm({
   function deleteSkin(skin: CharacterVectorSkin): void {
     try {
       const state = editorProjectStore.getSnapshot();
-      if (!state) return;
+      if (!editable || !state || (!placed && state !== snapshot)) return;
       mutate(vectorSkinService.delete(state.project, character.id, skin.id), '删除矢量蒙皮');
       setError('');
     } catch (cause) {
@@ -162,7 +172,7 @@ function CharacterVectorSkinForm({
           return <li key={skin.id}>
             <strong>{row?.partName ?? partLabel(character, skin.partId)}</strong>
             <span>{` · ${row?.boneNames[0] ?? boneLabel(character, skin.boneIds[0])} + ${row?.boneNames[1] ?? boneLabel(character, skin.boneIds[1])}`}</span>
-            <span>{` · ${row ? statusText(row) : '等待求值'}`}</span>
+            {placed ? <span>{` · ${row ? statusText(row) : '等待求值'}`}</span> : null}
             <div className="animation-curve-fields">
               <Button variant="secondary" disabled={!editable} onClick={() => deleteSkin(skin)}>删除蒙皮</Button>
             </div>
@@ -172,7 +182,7 @@ function CharacterVectorSkinForm({
       : <p>选择矢量部件与两根骨骼后创建。</p>}
     {error ? <p role="alert">{error}</p> : null}
   </>;
-  if (embedded) {
+  if (placed?.embedded) {
     return <div className="animation-key-selection" data-testid="character-vector-skin">{content}</div>;
   }
   return <details className="animation-key-selection" data-testid="character-vector-skin">
@@ -181,14 +191,14 @@ function CharacterVectorSkinForm({
   </details>;
 }
 
-export function CharacterVectorSkinControl(props: CharacterVectorSkinControlProps): React.JSX.Element | null {
-  const characterId = props.layer.source.kind === 'character'
-    ? props.layer.source.characterId
-    : undefined;
+export function CharacterVectorSkinControl(props: CharacterVectorSkinTarget): React.JSX.Element | null {
+  const characterId = 'characterId' in props
+    ? props.characterId
+    : props.layer.source.kind === 'character' ? props.layer.source.characterId : undefined;
   const character = props.snapshot.project.characters.find(({ id }) => id === characterId);
   if (character?.mode !== 'adaptive-parts') return null;
   if (!character.parts.some((part) => part.visualSource?.kind === 'fla-graphic')) return null;
   return <CharacterVectorSkinForm
-    key={String(editorProjectStore.getProjectInstanceId()) + character.id + props.layer.id}
+    key={JSON.stringify([editorProjectStore.getProjectInstanceId(), character.id, 'layer' in props ? props.layer.id : null])}
     {...props} character={character} />;
 }

@@ -2,7 +2,7 @@
 import { act, createElement, useContext } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
-import { CharacterMotionService, LayerService } from '../../src/domain';
+import { CharacterMotionService, LayerService, characterBonePoseValues } from '../../src/domain';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
 import { shotStore } from '../../src/renderer/stores/shotStore';
@@ -11,7 +11,9 @@ import { RightInspector, type RightInspectorProps } from '../../src/renderer/she
 import {
   CanvasPropertyPreviewContext, CanvasPropertyPreviewProvider, type CanvasPropertyPreview,
 } from '../../src/renderer/features/properties/CanvasPropertyPreview';
-import { buildBoneFixture } from '../helpers/boneTreeFixtures';
+import { buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+import { applyCharacterInstanceBatchEdit, projectCharacterInstanceBatchFields } from
+  '../../src/renderer/features/characters/characterInstanceBatchEdit';
 
 afterEach(() => {
   selectionStore.clear();
@@ -82,6 +84,65 @@ it('shows a true mixed Part selection and previews and commits relative changes 
     expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
     act(() => editorProjectStore.undo());
     expect(values(editorProjectStore.getSnapshot()!.project)).toEqual(raw);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
+it('keeps staged Bone tools at hand during multi-selection and respects base-relative key limits', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { readThumbnail: vi.fn(async () => ({ ok: true, status: 'missing' })) } });
+  const fixture = buildBoneFixture();
+  const first = 'f3ff8cc4-c98b-4c92-b779-7607bdcc70c1';
+  const second = 'f3ff8cc4-c98b-4c92-b779-7607bdcc70c2';
+  const original = withBones(fixture.project, fixture.characterId, [
+    { id: first, name: 'Root', parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } },
+    { id: second, name: 'Child', parentBoneId: first, restLocal: { x: 15, y: 0, rotationDeg: 0 } },
+  ]);
+  const sibling = new LayerService().createFromAdaptiveCharacter(
+    original, fixture.shotId, fixture.characterId, { x: 900, y: 450 },
+  );
+  editorProjectStore.open('D:/s04-batch', sibling.project);
+  shotStore.select(fixture.shotId);
+  timelineUiStore.resetForShot();
+  selectionStore.select(fixture.layerId);
+  selectionStore.enterCharacterInstanceEdit(fixture.layerId);
+  selectionStore.setCharacterInstanceTool('bones');
+  selectionStore.selectCharacterInstanceItem('bone', first);
+  selectionStore.selectCharacterInstanceItem('bone', second, { toggle: true });
+  const selection = selectionStore.getCharacterInstanceSelection()!;
+  const off = { shotId: fixture.shotId, layerId: fixture.layerId, timeMs: 500, autoKey: false, selection };
+  const on = { ...off, autoKey: true };
+  const property = 'transform.rotationDeg';
+  const staticCandidate = applyCharacterInstanceBatchEdit(sibling.project, off, property, 'absolute', 30);
+  expect(staticCandidate.characters).toEqual(sibling.project.characters);
+  const getLayer = (project: typeof staticCandidate, layerId: string) =>
+    project.shots.find(shot => shot.id === fixture.shotId)!.layers.find(layer => layer.id === layerId)!;
+  expect(getLayer(staticCandidate, fixture.layerId).shotMotion).toBeUndefined();
+  expect(getLayer(staticCandidate, sibling.layer.id).characterBoneBasePose).toBeUndefined();
+  expect(getLayer(staticCandidate, fixture.layerId).characterBoneBasePose?.[second]?.rotationDeg).toBe(30);
+  const field = projectCharacterInstanceBatchFields(staticCandidate, on).find(field => field.property === property)!;
+  expect([field.min, field.max]).toEqual([-210, 150]);
+  const keyed = applyCharacterInstanceBatchEdit(staticCandidate, on, property, 'absolute', 120);
+  expect(getLayer(keyed, fixture.layerId).characterBoneBasePose).toEqual(getLayer(staticCandidate, fixture.layerId).characterBoneBasePose);
+  expect(characterBonePoseValues(keyed, { ...on, boneId: second })[property]).toBe(120);
+
+  const host = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(host);
+  const snapshot = editorProjectStore.getSnapshot();
+  try {
+    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {
+      embedded: true, layerListDocked: true, shellMode: 'landscape',
+    })));
+    expect(host.querySelector('[data-testid="character-instance-property-transform.rotationDeg"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="character-professional-assembly-entry"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="character-tool-open-templates"]')).not.toBeNull();
+    const bodyPose = host.querySelector<HTMLButtonElement>('[data-testid="character-tool-open-body-pose"]')!;
+    await act(async () => bodyPose.click());
+    expect(host.querySelector('[data-task-id="body-pose"]')).not.toBeNull();
+    expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
   } finally {
     await act(async () => root.unmount());
     host.remove();

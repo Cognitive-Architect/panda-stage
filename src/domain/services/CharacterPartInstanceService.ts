@@ -6,14 +6,10 @@ import {
   characterPartSourcePointFromCharacter, characterPartVisibleBoundsInSource,
   isCharacterPartInstanceSourceAvailable, NEUTRAL_PART_INSTANCE_ADJUSTMENT,
 } from '../character-part-instance';
-import { evaluateVectorSkinDeformation } from '../character-vector-skin';
-import type { EvaluatedFlaGraphicNode, EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
-import { hasFlaGraphicTemporalPlayback } from '../evaluate-shot-at-time';
 import type { CharacterPartSourceBounds } from '../geometry/characterPartLayout';
-import { isFlaGraphicDefinition } from '../models/animation';
 import {
   CharacterPartVisualSourceSchema,
-  type AdaptivePartsCharacter, type CharacterPartVisualSource,
+  type CharacterPartVisualSource,
 } from '../models/character';
 import {
   CharacterPartInstanceAdjustmentSchema, CharacterPartInstanceVisualSchema,
@@ -21,7 +17,7 @@ import {
 } from '../models/layer';
 import type { Project } from '../models/project';
 import type { Shot } from '../models/shot';
-import { characterPartSkinSourceVisual } from './CharacterVectorSkinService';
+import { replacementKeepsSkin } from '../character-part-instance-deformation';
 
 export interface CharacterPartInstanceTarget {
   shotId: string;
@@ -86,58 +82,6 @@ function writeOverride(project: Project, shot: Shot, layer: Layer, partId: strin
       ? { ...entry, layers: entry.layers.map(candidate => candidate.id === layer.id ? nextLayer : candidate) }
       : entry),
   };
-}
-
-function anchorGeometry(visual: EvaluatedFlaGraphicVisual) {
-  const visit = (nodes: readonly EvaluatedFlaGraphicNode[]): unknown[] => nodes.flatMap(node => {
-    if (!node.renderable) return [];
-    if (node.children.length) return visit(node.children);
-    const vectors = node.vectorVisual;
-    return vectors ? [{
-      path: node.path,
-      sourceAddress: node.source.sourceAddress,
-      regions: vectors.regions.map(region => ({
-        ref: region.regionRef, source: region.sourceShapeRef, contours: region.contours,
-        strokes: region.strokes.map(stroke => ({ closed: stroke.closed, commands: stroke.commands })),
-      })),
-      residue: vectors.residueStrokes?.map(stroke => ({ closed: stroke.closed, commands: stroke.commands })),
-    }] : [];
-  });
-  return JSON.stringify(visual.layers?.flatMap(layer => visit(layer.nodes)) ?? []);
-}
-
-function replacementKeepsSkin(
-  project: Project, character: AdaptivePartsCharacter, partId: string,
-  original: CharacterPartVisualSource, replacement: CharacterPartVisualSource,
-): boolean {
-  if (original.kind !== 'fla-graphic' || replacement.kind !== 'fla-graphic') return false;
-  const skin = character.vectorSkins?.find(entry => entry.partId === partId);
-  if (!skin) return false;
-  const tree = resolveCharacterBoneTree(character);
-  if (!tree.ok || skin.boneIds.some(id => !tree.byId.has(id))) return false;
-  // Affinity of anchors is not implied by equal width or path count. For
-  // temporally changing whole Graphics we require the same Definition; a
-  // different single-frame or pinned Graphic can prove a stable mapping.
-  if (original.animationId !== replacement.animationId) {
-    for (const source of [original, replacement]) {
-      const definition = project.animations.find(item => item.id === source.animationId);
-      if (!definition || !isFlaGraphicDefinition(definition) ||
-          (!source.nodePath && hasFlaGraphicTemporalPlayback(definition))) return false;
-    }
-  }
-  const oldVisual = characterPartSkinSourceVisual(project, original);
-  const newVisual = characterPartSkinSourceVisual(project, replacement);
-  if (!oldVisual || !newVisual || anchorGeometry(oldVisual) !== anchorGeometry(newVisual)) return false;
-  const identity = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
-  const probe = evaluateVectorSkinDeformation({
-    visual: newVisual,
-    posedClipTransform: identity,
-    restCharacterTransform: identity,
-    clipDeltas: new Map(),
-    skin,
-    boneSegments: new Map(skin.boneIds.map(id => [id, { boneId: id, head: { x: 0, y: 0 }, tail: { x: 0, y: 0 } }])),
-  });
-  return probe.ok && probe.anchorCount > 0;
 }
 
 export class CharacterPartInstanceService {

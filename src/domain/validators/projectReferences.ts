@@ -704,7 +704,22 @@ export function validateProjectReferences(
     };
 
     shot.layers.forEach((layer, layerIndex) => {
-      if (!layer.characterPartOverrides || layer.source.kind !== 'character') return;
+      if (layer.source.kind !== 'character') return;
+      if (layer.characterBoneBasePose) {
+        const character = characters.get(layer.source.characterId);
+        const path = [...pathPrefix, 'layers', layerIndex, 'characterBoneBasePose'];
+        if (character?.mode !== 'adaptive-parts') {
+          addIssue(context, path, 'Bone base poses require an Adaptive Parts Character.');
+        } else {
+          const boneIds = new Set(character.bones?.map(({ id }) => id));
+          for (const boneId of Object.keys(layer.characterBoneBasePose)) {
+            if (!boneIds.has(boneId)) {
+              addIssue(context, [...path, boneId], `Bone base pose refers to an unknown Bone: ${boneId}`);
+            }
+          }
+        }
+      }
+      if (!layer.characterPartOverrides) return;
       const path = [...pathPrefix, 'layers', layerIndex, 'characterPartOverrides'];
       const partIds = adaptivePartIds(layer);
       if (!partIds) {

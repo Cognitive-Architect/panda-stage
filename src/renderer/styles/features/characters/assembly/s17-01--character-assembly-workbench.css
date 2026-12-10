@@ -3065,3 +3065,28 @@
   padding-top: var(--ui-space-2);
   border-top: 1px solid var(--ui-color-separator);
 }
+
+/* Professional assembly uses the existing fitted preview and two contextual rails. */
+.adaptive-parts-assembly-header:has(.adaptive-parts-workspace-switch) {
+  grid-template-columns: minmax(44px, 1fr) minmax(0, 1fr) max-content;
+}
+
+.adaptive-parts-assembly-header .adaptive-parts-workspace-switch {
+  white-space: nowrap;
+}
+
+.adaptive-parts-rig-properties:not([hidden]) {
+  display: grid;
+  min-width: 0;
+  gap: var(--ui-space-2);
+}
+
+.adaptive-parts-rig-properties select {
+  max-width: 100%;
+}
+
+.adaptive-parts-rig-properties fieldset {
+  min-width: 0;
+  padding-inline: 0;
+  border: 0;
+}

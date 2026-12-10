@@ -24,6 +24,17 @@ const centerOf = ({ x, y, width, height }: CharacterPartSourceBounds): Point => 
   y: y + height / 2,
 });
 
+/** The stable frozen/live source without measuring Graphic geometry. */
+export function resolveCharacterPartInstanceBaseSource(
+  layer: Layer, character: AdaptivePartsCharacter, partId: string,
+): CharacterPartVisualSource | undefined {
+  if (hasAdaptiveBasis(layer.shotMotion)) {
+    return layer.shotMotion.adaptiveBasis.parts.find(part => part.target.partId === partId)?.visualSource;
+  }
+  const part = character.parts.find(entry => entry.partId === partId);
+  return part ? resolveCharacterPartVisualSource(part) : undefined;
+}
+
 /** The reference Part, never the current replacement or already-posed output. */
 export function characterPartInstanceBase(
   project: Project, layer: Layer, character: AdaptivePartsCharacter, partId: string,

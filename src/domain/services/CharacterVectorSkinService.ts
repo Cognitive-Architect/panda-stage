@@ -1,3 +1,4 @@
+import { characterPartSkinDefinition, characterPartSkinSourceVisual } from '../character-part-instance-deformation';
 import {
   characterBoneProtectedPartIds,
   resolveCharacterBoneTree,
@@ -7,8 +8,6 @@ import {
   type CharacterVectorSkinFallbackCode,
 } from '../character-vector-skin';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicVisual } from '../evaluate-fla-graphic';
-import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import {
   AdaptivePartsCharacterSchema,
   CHARACTER_VECTOR_SKIN_MAX_COUNT,
@@ -17,9 +16,7 @@ import {
   type AdaptivePartsCharacter,
   type CharacterPart,
   type CharacterVectorSkin,
-  type CharacterPartVisualSource,
 } from '../models/character';
-import { isFlaGraphicDefinition, type FlaGraphicDefinition } from '../models/animation';
 import { ProjectSchema, type Project } from '../models/project';
 import { resolveLayerVisualParts, type LayerVisualPartVectorSkinStatus } from '../selectors/visualParts';
 import { isValidFrameTime } from '../timeline/frame-grid';
@@ -42,7 +39,7 @@ export interface CharacterVectorSkinStatusRow {
   readonly partName: string;
   readonly boneNames: readonly [string, string];
   readonly status?: LayerVisualPartVectorSkinStatus;
-  /** True when the Layer has no Character Animation Clip yet, so no Bone pose can deform it. */
+  /** True when no keyed or static instance pose can deform this Layer yet. */
   readonly requiresAnimationClip: boolean;
 }
 
@@ -105,41 +102,6 @@ function boneDisplayName(character: AdaptivePartsCharacter, boneId: string): str
   return bone?.name?.trim() || `骨骼 ${Math.max(0, index) + 1}`;
 }
 
-function definitionOf(project: Project, source: CharacterPartVisualSource): FlaGraphicDefinition | undefined {
-  if (source.kind !== 'fla-graphic') return undefined;
-  return project.animations.find((candidate): candidate is FlaGraphicDefinition =>
-    isFlaGraphicDefinition(candidate) && candidate.id === source.animationId && !!candidate.structure);
-}
-
-/**
- * Evaluates the authored frame and isolates its exact subtree/region, shared by
- * weight authoring and instance replacement compatibility checks.
- */
-export function characterPartSkinSourceVisual(
-  project: Project,
-  visualSource: CharacterPartVisualSource,
-): EvaluatedFlaGraphicVisual | null {
-  if (visualSource.kind !== 'fla-graphic') return null;
-  const definition = definitionOf(project, visualSource);
-  if (!definition) return null;
-  const { nodePath, regionRef, regionVector } = visualSource;
-  if (!nodePath && (regionRef || regionVector)) return null;
-  const evaluated = evaluateFlaGraphicVisual({
-    definition,
-    frameOrdinal: visualSource.poseFrameOrdinal ?? definition.frames[0]?.ordinal ?? 0,
-    mode: 'instance',
-    instanceTransformOverrides: visualSource.instanceTransformOverrides,
-  });
-  if (!evaluated) return null;
-  return nodePath
-    ? selectFlaGraphicSubtreeVisual(
-        evaluated,
-        nodePath,
-        regionRef || regionVector ? { ...(regionRef ? { regionRef } : {}), ...(regionVector ? { regionVector } : {}) } : undefined,
-      )
-    : evaluated;
-}
-
 function partVectorVisual(
   project: Project,
   part: CharacterPart,
@@ -197,7 +159,7 @@ export class CharacterVectorSkinService {
     if (skins.some((skin) => skin.partId === input.partId)) {
       throw new Error('该部件已有蒙皮，请先删除。');
     }
-    if (!definitionOf(project, resolveCharacterPartVisualSource(part))) {
+    if (!characterPartSkinDefinition(project, resolveCharacterPartVisualSource(part))) {
       throw new Error('请选择矢量元件部件。');
     }
     const skin = CharacterVectorSkinSchema.parse({
@@ -243,7 +205,7 @@ export class CharacterVectorSkinService {
     const character = adaptiveCharacter(project, layer.source.characterId);
     const skins = character.vectorSkins ?? [];
     if (skins.length === 0) return [];
-    const requiresAnimationClip = !layer.shotMotion?.adaptiveBasis;
+    const requiresAnimationClip = !layer.shotMotion?.adaptiveBasis && !layer.characterBoneBasePose;
     const evaluated = evaluateShotAtTime(shot, input.timeMs, project)
       .layers.find((candidate) => candidate.id === layer.id);
     let statusByPartId = new Map<string, LayerVisualPartVectorSkinStatus>();

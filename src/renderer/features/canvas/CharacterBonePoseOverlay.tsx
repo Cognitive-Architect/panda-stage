@@ -73,6 +73,7 @@ export interface CharacterBonePoseOverlayProps {
   readonly selectedBoneIds?: readonly string[];
   readonly scopedSelection?: boolean;
   readonly scopedAutoKey?: boolean;
+  readonly showGuides?: boolean;
   /** Timeline frame time this overlay is bound to. */
   readonly timeMs: number;
   readonly disabled?: boolean;
@@ -94,6 +95,7 @@ interface ActiveBoneDrag {
   readonly startAngleDeg: number | null;
   readonly gesture: Pick<CharacterBonePoseGesture, 'preview' | 'cancel' | 'commit' | 'isStale' | 'values'>;
   readonly grouped: boolean;
+  readonly rotationBase: number;
 }
 
 const STALE_MESSAGE = '工程、镜头、骨骼或时间已变化，操作已取消。';
@@ -134,6 +136,7 @@ export function CharacterBonePoseOverlay({
   selectedBoneIds,
   scopedSelection,
   scopedAutoKey,
+  showGuides = true,
   timeMs,
   disabled = false,
   onSelectBone,
@@ -226,7 +229,7 @@ export function CharacterBonePoseOverlay({
   // Direct Canvas foot pinning: only a solvable non-protected leaf Bone can hold
   // an end-effector lock (the domain short-chain rule is reused, never re-derived).
   const lockableLeafIds = useMemo(() => {
-    if (!tree.ok || !clip) return new Set<string>();
+    if (!tree.ok || (!clip && !layer.characterBoneBasePose)) return new Set<string>();
     const protectedIds = characterBoneProtectedPartIds(character);
     const parentIds = new Set((character.bones ?? []).flatMap((bone) =>
       bone.parentBoneId === null ? [] : [bone.parentBoneId]));
@@ -237,7 +240,7 @@ export function CharacterBonePoseOverlay({
         ? [bone.id]
         : [];
     }));
-  }, [character, clip, tree]);
+  }, [character, clip, layer.characterBoneBasePose, tree]);
   const contextKey = `${snapshot.revision}:${shot.id}:${layer.id}:${timeMs}`;
   const contextKeyRef = useRef(contextKey);
 
@@ -347,10 +350,6 @@ export function CharacterBonePoseOverlay({
     const selected = scope ? selectionStore.getCharacterInstanceSelection() : null;
     const group = selected?.kind === 'bone' && selected.ids.includes(bone.id) && selected.ids.length > 1
       ? selected : null;
-    if (scope && !scopedAutoKey) {
-      onStatus('骨骼姿势需要开启自动关键帧。');
-      return;
-    }
     try {
       const ownsSelection = () => (!scope || (
         selectionStore.getCharacterInstanceEditScope() === scope &&
@@ -366,18 +365,19 @@ export function CharacterBonePoseOverlay({
           layerId: layer.id,
           boneId: bone.id,
           timeMs,
+          ...(scope ? { autoKey: scopedAutoKey === true } : {}),
         },
         ownsSelection,
       );
       if (group) {
-        const address = { shotId: shot.id, layerId: layer.id, timeMs, autoKey: true, selection: group };
+        const address = { shotId: shot.id, layerId: layer.id, timeMs, autoKey: scopedAutoKey === true, selection: group };
         const boneTargets = projectCharacterInstanceBatchTargets(snapshot.project, address);
         const property = mode === 'rotate' ? 'transform.rotationDeg' : 'transform.offsetX';
         if (boneTargets.length !== group.ids.length || boneTargets.some(({ values }) => values[property] === undefined)) {
           onStatus('选中的骨骼不能一起进行这项调整。');
           return;
         }
-        if (layer.endEffectorLocks?.length) {
+        if (address.autoKey && layer.endEffectorLocks?.length) {
           onStatus('含末端锁定的角色暂不支持舞台批量骨骼手势。');
           return;
         }
@@ -430,6 +430,7 @@ export function CharacterBonePoseOverlay({
       startAngleDeg,
       gesture,
       grouped: Boolean(group),
+      rotationBase: scope && !scopedAutoKey ? 0 : layer.characterBoneBasePose?.[bone.id]?.rotationDeg ?? 0,
     };
     setActiveDrag({ boneId: bone.id, mode });
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -446,8 +447,8 @@ export function CharacterBonePoseOverlay({
       return {
         'transform.rotationDeg': drag.grouped
           ? drag.startValues['transform.rotationDeg'] + characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle)
-          : clampCharacterBonePoseRotation(drag.bone, drag.startValues['transform.rotationDeg'] +
-              characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle)),
+          : clampCharacterBonePoseRotation(drag.bone, drag.rotationBase + drag.startValues['transform.rotationDeg'] +
+              characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle)) - drag.rotationBase,
       };
     }
     const delta = characterBoneOffsetDelta(drag.space, drag.startStage, point);
@@ -499,7 +500,7 @@ export function CharacterBonePoseOverlay({
       // reported as a plain success; the formal residual stays visible.
       const problems = endEffectorMarksRef.current.filter((mark) => mark.residual);
       if (problems.length === 0) {
-        onStatus('骨骼姿态已记录。');
+        onStatus(scopedSelection && !scopedAutoKey ? '角色实例基础骨骼姿势已更新。' : '骨骼姿态已记录。');
         return;
       }
       const degraded = problems.filter((mark) => mark.residual!.reason !== 'unreachable');
@@ -531,7 +532,7 @@ export function CharacterBonePoseOverlay({
         height={PROJECT_HEIGHT}
         width={PROJECT_WIDTH}
       >
-        {joints.map((joint) => {
+        {showGuides ? joints.map((joint) => {
           const segments = joint.tail
             ? [joint.tail]
             : joint.childHeads;
@@ -546,7 +547,7 @@ export function CharacterBonePoseOverlay({
               y2={end.y}
             />
           ));
-        })}
+        }) : null}
         {endEffectorMarks.map((mark) => (
           <g
             key={mark.lockId}

@@ -1,0 +1,169 @@
+import { randomUUID } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import {
+  CharacterBoneService, CharacterMotionService, LayerService, ProjectSchema,
+  characterBonePoseValues, characterMotionValues, evaluateShotAtTime, planCharacterBodyPose,
+  resolveLayerVisualParts, saveCharacterBodyPose, upsertCharacterActionEvent, type Project,
+} from '../../src/domain';
+import { adaptiveCharacterOf, buildBoneFixture, withBones } from '../helpers/boneTreeFixtures';
+
+const motion = new CharacterMotionService();
+const P = {
+  x: 'transform.offsetX', y: 'transform.offsetY', angle: 'transform.rotationDeg',
+  sx: 'transform.scaleX', sy: 'transform.scaleY',
+} as const;
+
+function fixture() {
+  const base = buildBoneFixture(2);
+  const b = new LayerService().createFromAdaptiveCharacter(base.project, base.shotId, base.characterId, { x: 850, y: 450 });
+  return { ...base, project: b.project, layerB: b.layer.id, partId: base.partIds[0]! };
+}
+
+function layerOf(project: Project, layerId: string, timeMs = 500) {
+  const shot = project.shots[0]!;
+  const layer = evaluateShotAtTime(shot, timeMs, project).layers.find(({ id }) => id === layerId)!;
+  return { layer, shot };
+}
+
+function matrix(project: Project, layerId: string, partId: string, timeMs = 500) {
+  const { layer, shot } = layerOf(project, layerId, timeMs);
+  const visual = resolveLayerVisualParts(project, shot, layer, timeMs).parts.find(part => part.partId === `${layerId}:${partId}`);
+  return visual!.imageTransform!;
+}
+
+function equalMatrix(actual: ReturnType<typeof matrix>, expected: ReturnType<typeof matrix>) {
+  expect(Object.values(actual)).toHaveLength(6);
+  for (const field of Object.keys(actual) as Array<keyof typeof actual>) {
+    expect(actual[field]).toBeCloseTo(expected[field], 9);
+  }
+}
+
+describe('#1642 Body Pose effective Part and Bone application', () => {
+  it('captures the displayed Part pose and does not double it or write on a same-frame reapply', () => {
+    const f = fixture();
+    const address = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };
+    const a = motion.apply(f.project, { ...address, autoKey: false }, {
+      [P.x]: 30, [P.y]: -10, [P.angle]: 26, [P.sx]: 1.5, [P.sy]: 0.75,
+    });
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(a, address, 'Effective Part', [f.partId], () => poseId);
+    expect(adaptiveCharacterOf(saved, f.characterId).bodyPoses?.[0]?.parts[0]?.referencePivot).toBeDefined();
+    expect(planCharacterBodyPose(saved, { ...address, autoKey: true }, poseId).project).toBe(saved);
+    expect(planCharacterBodyPose(saved, { ...address, autoKey: false }, poseId).project).toBe(saved);
+  });
+
+  it('destinations with a different base or existing keys reach the same pose without changing the other owner', () => {
+    const f = fixture();
+    const a = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };
+    const b = { ...a, layerId: f.layerB };
+    const editedA = motion.apply(f.project, { ...a, autoKey: false }, {
+      [P.x]: 34, [P.y]: 12, [P.angle]: 26, [P.sx]: 1.6, [P.sy]: 0.7,
+    });
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(editedA, a, 'Transfer', [f.partId], () => poseId);
+    const expected = matrix(saved, f.layerId, f.partId);
+    const bWithBase = motion.apply(saved, { ...b, autoKey: false }, { [P.x]: -18, [P.y]: 8, [P.sx]: 1.25, [P.sy]: 1.25 });
+    const keyed = planCharacterBodyPose(bWithBase, { ...b, autoKey: true }, poseId);
+    expect(keyed.unrepresentablePartIds).toEqual([]);
+    equalMatrix(matrix(keyed.project, f.layerB, f.partId), expected);
+    expect(characterMotionValues(keyed.project, { ...b, autoKey: false })).toEqual(characterMotionValues(bWithBase, { ...b, autoKey: false }));
+    expect(characterMotionValues(keyed.project, { ...b, autoKey: true })[P.x]).toBeCloseTo(52);
+    equalMatrix(matrix(keyed.project, f.layerId, f.partId), expected);
+    expect(keyed.project.characters).toEqual(saved.characters);
+
+    const keyedB = motion.apply(saved, { ...b, timeMs: 0, autoKey: true }, {
+      [P.x]: 11, [P.y]: 8, [P.angle]: -14, [P.sx]: 0.8, [P.sy]: 0.8,
+    });
+    const before = keyedB.shots[0]!.layers.find(({ id }) => id === b.layerId)!.shotMotion;
+    const rebased = planCharacterBodyPose(keyedB, { ...b, autoKey: false }, poseId);
+    expect(rebased.unrepresentablePartIds).toEqual([]);
+    equalMatrix(matrix(rebased.project, f.layerB, f.partId), expected);
+    expect(rebased.project.shots[0]!.layers.find(({ id }) => id === b.layerId)!.shotMotion).toEqual(before);
+    equalMatrix(matrix(rebased.project, f.layerId, f.partId), expected);
+    expect(rebased.project.characters).toEqual(saved.characters);
+  });
+
+  it('skips an unrepresentable rotated nonuniform destination without writing an approximation', () => {
+    const f = fixture();
+    const a = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };
+    const b = { ...a, layerId: f.layerB };
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(f.project, a, 'Neutral', [f.partId], () => poseId);
+    const changes = { [P.angle]: 31, [P.sx]: 2, [P.sy]: 1 };
+    const bWithBase = motion.apply(saved, { ...b, autoKey: false }, changes);
+    const keyed = planCharacterBodyPose(bWithBase, { ...b, autoKey: true }, poseId);
+    expect(keyed.unrepresentablePartIds).toEqual([f.partId]);
+    expect(keyed.project).toBe(bWithBase);
+    const bWithKeys = motion.apply(saved, { ...b, autoKey: true }, changes);
+    const rebased = planCharacterBodyPose(bWithKeys, { ...b, autoKey: false }, poseId);
+    expect(rebased.unrepresentablePartIds).toEqual([f.partId]);
+    expect(rebased.project).toBe(bWithKeys);
+  });
+
+  it('solves a base beneath an active action’s calibrated pivot without editing its source', () => {
+    const f = fixture();
+    const a = { shotId: f.shotId, layerId: f.layerId, partId: f.partId, timeMs: 500, editScope: 'instance' as const };
+    const b = { ...a, layerId: f.layerB };
+    const actionId = randomUUID();
+    const character = adaptiveCharacterOf(f.project, f.characterId);
+    character.actions = [{
+      id: actionId, name: 'Calibrated reach', kind: 'layered',
+      partPivotOffsets: [{ partId: f.partId, offset: { x: 31, y: -14 } }],
+      tracks: [{ partId: f.partId, property: P.angle, keys: [
+        { timeMs: 0, value: -15, interpolationToNext: 'linear' },
+        { timeMs: 1000, value: -15, interpolationToNext: 'linear' },
+      ] }],
+    }];
+    const source = motion.apply(ProjectSchema.parse(f.project), { ...a, autoKey: false }, {
+      [P.x]: 38, [P.y]: -10, [P.angle]: 30, [P.sx]: 1.7, [P.sy]: 0.65,
+    });
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(source, a, 'Calibrated transfer', [f.partId], () => poseId);
+    const playing = upsertCharacterActionEvent(saved, f.shotId, f.layerB, { actionId, startMs: 0, endMs: 1000 });
+    const applied = planCharacterBodyPose(playing, { ...b, autoKey: false }, poseId);
+    expect(applied.unrepresentablePartIds).toEqual([]);
+    equalMatrix(matrix(applied.project, f.layerB, f.partId), matrix(saved, f.layerId, f.partId));
+    expect(applied.project.characters).toEqual(playing.characters);
+    expect(applied.project.shots[0]!.timelineEvents).toEqual(playing.shots[0]!.timelineEvents);
+    expect(applied.project.shots[0]!.layers.find(({ id }) => id === f.layerB)?.shotMotion).toBeUndefined();
+  });
+
+  it('retains the relative meaning of old presets without a reference pivot', () => {
+    const f = fixture();
+    const b = { shotId: f.shotId, layerId: f.layerB, partId: f.partId, timeMs: 500, editScope: 'instance' as const };
+    const poseId = randomUUID();
+    adaptiveCharacterOf(f.project, f.characterId).bodyPoses = [{
+      id: poseId, name: 'Legacy relative', parts: [{ partId: f.partId, properties: { [P.x]: 12 } }],
+    }];
+    const base = motion.apply(ProjectSchema.parse(f.project), { ...b, autoKey: false }, { [P.x]: 25 });
+    const planned = planCharacterBodyPose(base, { ...b, autoKey: true }, poseId);
+    const moved = matrix(planned.project, f.layerB, f.partId);
+    const still = matrix(base, f.layerB, f.partId);
+    expect(characterMotionValues(planned.project, { ...b, autoKey: true })[P.x]).toBe(12);
+    expect(moved.tx - still.tx).toBeCloseTo(12);
+    expect(adaptiveCharacterOf(planned.project, f.characterId).bodyPoses?.[0]?.parts[0]?.referencePivot).toBeUndefined();
+  });
+
+  it('subtracts the existing Bone keys when applying a saved effective Bone pose base-only', () => {
+    const f = fixture();
+    const boneId = randomUUID();
+    const bones = new CharacterBoneService();
+    const a = { shotId: f.shotId, layerId: f.layerId, timeMs: 500, boneId };
+    const b = { ...a, layerId: f.layerB };
+    const rigged = withBones(f.project, f.characterId, [{ id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 } }]);
+    const authored = bones.applyBonePose(rigged, { ...a, autoKey: false }, {
+      [P.x]: 24, [P.y]: 10, [P.angle]: 31, [P.sx]: 1.5, [P.sy]: 0.8,
+    });
+    const poseId = randomUUID();
+    const saved = saveCharacterBodyPose(authored, { ...a, boneIds: [boneId] }, 'Effective Bone', [], () => poseId);
+    const keyedB = bones.applyBonePose(saved, b, {
+      [P.x]: 8, [P.y]: -2, [P.angle]: 11, [P.sx]: 2, [P.sy]: 0.5,
+    });
+    const planned = planCharacterBodyPose(keyedB, { ...b, autoKey: false }, poseId).project;
+    expect(characterBonePoseValues(planned, { ...b, autoKey: false })).toMatchObject({
+      [P.x]: 16, [P.y]: 12, [P.angle]: 20, [P.sx]: 0.75, [P.sy]: 1.6,
+    });
+    expect(characterBonePoseValues(planned, b)).toEqual(characterBonePoseValues(keyedB, b));
+    expect(layerOf(planned, f.layerB).layer.characterBonePose).toEqual(layerOf(authored, f.layerId).layer.characterBonePose);
+  });
+});

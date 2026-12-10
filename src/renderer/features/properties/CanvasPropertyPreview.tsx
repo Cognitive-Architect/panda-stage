@@ -13,7 +13,7 @@ export interface CanvasPropertyPreview {
   characterActionScope?: { instanceEdit: CharacterInstanceEditScope; selection: CharacterInstanceItemSelection | null };
   characterPartScope?: {
     instanceEdit: CharacterInstanceEditScope; partId?: string; autoKey: boolean;
-    selection?: CharacterInstanceItemSelection;
+    selection?: CharacterInstanceItemSelection | null;
   };
   timeMs: number;
 }

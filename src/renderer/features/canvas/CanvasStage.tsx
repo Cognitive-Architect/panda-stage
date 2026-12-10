@@ -43,6 +43,7 @@ import {
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
+  characterArmTipOnStage,
   characterBoneProtectedPartIds,
   characterNodeMotionScaleBounds,
   compareCameraDrawingLayers,
@@ -508,6 +509,9 @@ export function CanvasStage({
   const selectedLayerIds = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerIds);
   const characterInstanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
   const characterInstanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
+  const characterInstanceTool = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceTool);
+  const [boneGuideHiddenScope, setBoneGuideHiddenScope] = useState<typeof characterInstanceScope>(null);
+  const showScopedBoneGuides = !characterInstanceScope || boneGuideHiddenScope !== characterInstanceScope;
   const konvaStageRef = useRef<Konva.Stage>(null);
   const selectedCharacterNodeId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedCharacterNodeId);
   const selectedBoneId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedBoneId);
@@ -631,7 +635,7 @@ export function CanvasStage({
     (!propertyPreview.characterPartScope || (
       !rigToolsSuspended &&
       propertyPreview.characterPartScope.instanceEdit === characterInstanceScope &&
-      (propertyPreview.characterPartScope.selection
+      (propertyPreview.characterPartScope.selection !== undefined
         ? propertyPreview.characterPartScope.selection === characterInstanceSelection
         : propertyPreview.characterPartScope.partId === selectedMotionPartId) &&
       propertyPreview.characterPartScope.autoKey === timelineUi.characterMotionAutoKey
@@ -1600,7 +1604,9 @@ export function CanvasStage({
     if (event.key !== 'Escape' || !flaGraphicEditActive) return;
     event.preventDefault();
     event.stopPropagation();
-    if (flaGraphicGestureSessionRef.current) {
+    // Only nested Character-Part editing stays in scope after the first
+    // Escape. Ordinary Graphics keep their established exit/pop-and-cancel.
+    if (selectedFlaGraphicTarget?.partOccurrence && flaGraphicGestureSessionRef.current) {
       flaGraphicGestureSessionRef.current = null;
       abortFlaStructureNodeTransformGesture(flaGraphicGestureStateKeyRef.current,
         () => flaGraphicEditTransformerRef.current?.stopTransform());
@@ -2194,13 +2200,16 @@ export function CanvasStage({
     selectedBoneCharacter?.mode === 'adaptive-parts'
       ? selectedBoneCharacter
       : undefined;
-  let selectedArmChain: CharacterArmChainEntry | undefined;
+  let availableArmChains: readonly CharacterArmChainEntry[] = [];
   if (snapshot && selectedArmLayerSource?.kind === 'character') {
     const character = snapshot.project.characters.find(({ id }) => id === selectedArmLayerSource.characterId);
-    if (character?.mode === 'adaptive-parts') {
-      selectedArmChain = resolveCharacterArmChains(character).find(({ id }) => id === armChainId);
-    }
+    if (character?.mode === 'adaptive-parts') availableArmChains = resolveCharacterArmChains(character);
   }
+  const selectedArmChain = availableArmChains.find(({ id }) => id === armChainId);
+  const scopedArmChain = selectedArmChain ?? availableArmChains[0];
+  const scopedArmTool = useCharacterArmTool({
+    projectInstanceId, shotId: currentShotId ?? '', layerId: selectedLayerId ?? '', chainId: scopedArmChain?.id,
+  });
   const selectedLayerProjection = selectedStageLayer
     ? resolveLayerCameraTransform(selectedStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
     : null;
@@ -2236,6 +2245,7 @@ export function CanvasStage({
     }
     const adaptiveParts = view.nodes.some((node) => node.role === 'part');
     const scopedPartEdit = activeCharacterInstanceScope?.layerId === motionLayer.id;
+    if (scopedPartEdit && characterInstanceTool === 'bones') return undefined;
     const activeParts = scopedPartEdit && characterInstanceSelection?.kind === 'part' ? characterInstanceSelection : null;
     if (adaptiveParts && !scopedPartEdit && armAssembly?.target.layerId !== motionLayer.id) return undefined;
     const selectedOnLayer = selectedLayerId === motionLayer.id;
@@ -2493,6 +2503,23 @@ export function CanvasStage({
     selectionGeometryTarget ? getLayerNodeRef(selectionGeometryTarget) : null, toolbarTransform, gestureContext);
   // #1490: direct Bone posing is an editor-only overlay; it never enters the
   // Stage render model, Preview/Export, effects caches or the output path.
+  const scopedArmAdjustment = scopedArmChain?.chain.segments.some(({ partId }) =>
+    Boolean(selectedStageLayer?.layer.characterPartOverrides?.[partId]?.adjustment));
+  const scopedArmUnavailable = !timelineUi.characterMotionAutoKey ? '骨链 IK 需要开启自动关键帧'
+    : selectedStageLayer?.evaluated.parentSpace ? '具有图层父级的角色暂不支持此骨链 IK'
+    : scopedArmAdjustment ? '骨链部件已有实例基础偏移，请用部件或骨骼工具调整当前位置'
+    : '';
+  const toggleScopedArm = () => {
+    if (!snapshot || !shot || !selectedLayerId || !scopedArmChain || scopedArmUnavailable) return;
+    try {
+      if (!scopedArmTool.active) characterArmTipOnStage(snapshot.project, {
+        shotId: shot.id, layerId: selectedLayerId, timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs),
+      }, scopedArmChain.id);
+      scopedArmTool.toggle();
+    } catch (error) {
+      setInteractionStatus(error instanceof Error ? error.message : '当前角色无法启用骨链 IK。');
+    }
+  };
   const characterBonePoseVisible = Boolean(
     !playbackActive &&
     !rigToolsSuspended &&
@@ -2500,7 +2527,7 @@ export function CanvasStage({
     snapshot &&
       shot &&
       selectedLayerId &&
-      selectedBoneId &&
+      (selectedBoneId || (activeCharacterInstanceScope && characterInstanceTool === 'bones')) &&
       editableBoneCharacter &&
       selectedStageLayer &&
       selectedStageLayer.layer.source.kind === 'character' &&
@@ -2778,7 +2805,30 @@ export function CanvasStage({
             ) : null}
             {showToolbar || shot || selectedFlaGraphicTarget ? (
             <CanvasToolbar
-              parentControl={canPickParent && shot && selectedLayerId ? (
+              parentControl={activeCharacterInstanceScope ? (
+                <div role="group" aria-label="角色实例舞台工具" data-testid="character-instance-stage-tools"
+                  data-canvas-interactive-chrome="true" className="canvas-viewport-navigation">
+                  <button type="button" data-ui-button data-ui-variant="secondary" aria-pressed={characterInstanceTool === 'parts'}
+                    onClick={() => selectionStore.setCharacterInstanceTool('parts')}>部件</button>
+                  <button type="button" data-ui-button data-ui-variant="secondary" aria-pressed={characterInstanceTool === 'bones'}
+                    disabled={!editableBoneCharacter?.bones?.length && !scopedArmChain}
+                    onClick={() => selectionStore.setCharacterInstanceTool('bones')}>骨骼</button>
+                  {characterInstanceTool === 'bones' && editableBoneCharacter?.bones?.length ? (
+                    <button type="button" data-ui-button data-ui-variant="secondary" aria-pressed={showScopedBoneGuides}
+                      onClick={() => setBoneGuideHiddenScope(showScopedBoneGuides ? activeCharacterInstanceScope : null)}>骨骼辅助线</button>
+                  ) : null}
+                  {characterInstanceTool === 'bones' && scopedArmChain ? <>
+                    {availableArmChains.length > 1 ? <select aria-label="舞台骨链" value={scopedArmChain.id}
+                      onChange={(event) => scopedArmTool.selectChain?.(event.target.value)}>
+                      {availableArmChains.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+                    </select> : null}
+                    <button type="button" data-ui-button data-ui-variant="secondary" aria-pressed={scopedArmTool.active && timelineUi.characterMotionAutoKey}
+                      disabled={Boolean(scopedArmUnavailable)}
+                      title={scopedArmUnavailable || '拖动已装配的适用骨链'}
+                      onClick={toggleScopedArm}>骨链 IK</button>
+                  </> : null}
+                </div>
+              ) : canPickParent && shot && selectedLayerId ? (
                 <button type="button" data-ui-button data-ui-variant="secondary" data-canvas-interactive-chrome="true"
                   style={{ pointerEvents: 'auto' }} aria-pressed={!!pickingParent}
                   onKeyDown={(event) => { if (event.key === 'Escape') setParentPick(null); }}
@@ -3474,7 +3524,7 @@ export function CanvasStage({
               </Stage>
               {armAssembly && !waitingForArmVisual && !armVisualUnavailable ? <CharacterArmAssemblyOverlay assembly={armAssembly} scale={transform.scale}
                 update={next => setAssembly?.(current => current === armAssembly ? next : current)} /> : null}
-              {characterBonePoseVisible && snapshot && shot && selectedStageLayer && editableBoneCharacter && selectedBoneId ? (
+              {characterBonePoseVisible && snapshot && shot && selectedStageLayer && editableBoneCharacter ? (
                 <CharacterBonePoseOverlay
                   key={JSON.stringify([projectInstanceId, shot.id, selectedStageLayer.layer.id])}
                   camera={displayCamera}
@@ -3487,6 +3537,7 @@ export function CanvasStage({
                   selectedBoneIds={characterInstanceSelection?.kind === 'bone' ? characterInstanceSelection.ids : undefined}
                   scopedSelection={Boolean(activeCharacterInstanceScope)}
                   scopedAutoKey={timelineUi.characterMotionAutoKey}
+                  showGuides={showScopedBoneGuides}
                   shot={shot}
                   snapshot={snapshot}
                   timeMs={resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs)}
@@ -3494,6 +3545,23 @@ export function CanvasStage({
                   onPreviewProject={setCharacterBonePreviewProject}
                   onSelectBone={selectBoneForPose}
                   onStatus={setInteractionStatus}
+                />
+              ) : null}
+              {snapshot && shot && selectedLayerId && activeCharacterInstanceScope && characterInstanceTool === 'bones' &&
+                  scopedArmChain && scopedArmTool.active && !scopedArmUnavailable && !selectedStageLayer?.evaluated.parentSpace ? (
+                <CharacterArmHandle
+                  key={JSON.stringify(['instance', projectInstanceId, shot.id, selectedLayerId, scopedArmChain.id, timelineUi.currentTimeMs, snapshot.revision])}
+                  snapshot={snapshot} chainId={scopedArmChain.id} tipLabel={characterArmChainLabels(scopedArmChain.kind).handle}
+                  address={{ shotId: shot.id, layerId: selectedLayerId,
+                    timeMs: resolveTimelineFrameTime(timelineUi.currentTimeMs, shot.durationMs) }}
+                  isCurrent={() => editorProjectStore.getSnapshot() === snapshot &&
+                    shotStore.getCurrentShotId() === shot.id &&
+                    latestInstanceDropSession.current === instanceDropSession &&
+                    selectionStore.getCharacterInstanceEditScope() === activeCharacterInstanceScope &&
+                    selectionStore.getCharacterInstanceTool() === 'bones' &&
+                    scopedArmTool.isActiveCurrent() && scopedArmTool.getLiveChainId?.() === armChainId &&
+                    timelineUiStore.getSnapshot().characterMotionAutoKey &&
+                    timelineUiStore.getSnapshot().currentTimeMs === timelineUi.currentTimeMs}
                 />
               ) : null}
               {snapshot && shot && selectedLayerId && !playbackActive && !rigToolsSuspended && !armAssembly && !activeCharacterInstanceScope && !selectedBoneId && !displayCamera && !cameraTool && !selectedStageLayer?.evaluated.parentSpace ? <CharacterArmHandle

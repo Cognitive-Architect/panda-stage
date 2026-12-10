@@ -55,9 +55,10 @@ import {
 } from '../character-vector-skin';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
-  characterPartInstanceBase, isCharacterPartInstanceSourceAvailable, withCharacterPartInstanceAdjustment,
+  characterPartInstanceBase, resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
   withCharacterPartInstanceBasisAdjustments,
 } from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import type { CharacterPartInstanceVisual } from '../models/layer';
 import {
   evaluateCompositeFacePoseAtTime,
@@ -65,7 +66,7 @@ import {
 } from '../character-node-animation';
 import { layerPivotStageVector } from '../layer-animation';
 import type { LayerDisplayTransformPatch } from '../services/LayerMotionService';
-import { sameAnimationTarget } from '../models/animationCore';
+import { animationTargetIdentity } from '../models/animationCore';
 import {
   resolveCharacterFaceSource,
   resolveCharacterFaceSourceOrNull,
@@ -74,6 +75,30 @@ import {
   listTalkingAnimationImageIds,
   resolveCharacterTalkingFace,
 } from './characterFaceSource';
+
+// Live definition geometry is stable for an immutable Project snapshot. Static
+// instance poses need it for FK, but must neither recapture it every frame nor
+// persist it as the character's frozen animation basis.
+const liveCharacterPoseBasis = new WeakMap<Project, Map<string, AdaptiveShotMotion | null>>();
+
+function resolveLiveCharacterPoseBasis(
+  project: Project, character: Extract<Project['characters'][number], { mode: 'adaptive-parts' }>,
+  layerId: string, requireBasis: boolean,
+): AdaptiveShotMotion | undefined {
+  let byLayer = liveCharacterPoseBasis.get(project);
+  if (!byLayer) liveCharacterPoseBasis.set(project, byLayer = new Map());
+  const cached = byLayer.get(layerId);
+  if (cached || (cached === null && !requireBasis)) return cached ?? undefined;
+  try {
+    const basis = captureCharacterPartAnimationBasis(project, character, layerId);
+    byLayer.set(layerId, basis);
+    return basis;
+  } catch (cause) {
+    if (requireBasis) throw cause;
+    byLayer.set(layerId, null);
+    return undefined;
+  }
+}
 
 export type LayerVisualKind =
   | 'ordinary-image'
@@ -1829,34 +1854,29 @@ export function resolveLayerVisualParts(
   if (character.mode === 'adaptive-parts') {
     const authoredClip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
     const layeredAction = evaluated.layeredCharacterAction;
-    const clip = authoredClip ?? (layeredAction ? captureCharacterPartAnimationBasis(project, character, layer.id) : undefined);
+    const clip = authoredClip ?? (layeredAction || layer.characterBoneBasePose
+      ? resolveLiveCharacterPoseBasis(project, character, layer.id, Boolean(layeredAction)) : undefined);
     const protectedParts = characterBoneProtectedPartIds(character);
     const partOverrides = layer.characterPartOverrides;
     const replacements = new Map<string, CharacterPartInstanceVisual>();
     const rigidPartIds = new Set<string>();
     const originalBitmapFallbackIds = new Set<string>();
     if (partOverrides || evaluated.characterPartAttachments?.length) {
-      const active = new Map(evaluated.characterPartAttachments?.map(event => [event.partId, event.attachment]));
+      const active = new Map(evaluated.characterPartAttachments?.map(event => [event.partId, event]));
       const partIds = new Set([...Object.keys(partOverrides ?? {}), ...active.keys()]);
       for (const partId of partIds) {
         if (protectedParts.has(partId)) continue;
-        const attachment = active.get(partId);
         const authoredBase = partOverrides?.[partId]?.visual;
-        const requested = attachment?.kind === 'source' ? attachment.visual : authoredBase;
-        // If an authored source file is temporarily lost, fall back locally to
-        // the instance base, then the original Part. Keep the key intact.
-        const visual = requested &&
-            isCharacterPartInstanceSourceAvailable(project, requested.source, isImageUnavailable)
-          ? requested
-          : authoredBase && isCharacterPartInstanceSourceAvailable(project, authoredBase.source, isImageUnavailable)
-            ? authoredBase : undefined;
+        const { visual } = resolveCharacterPartInstanceVisualSelection(
+          project, layer, character, partId, active.get(partId), isImageUnavailable,
+        );
         if (!visual) continue;
         replacements.set(partId, visual);
         if (visual.deformation === 'rigid') rigidPartIds.add(partId);
         if (authoredBase && authoredBase !== visual && authoredBase.source.kind === 'image') {
           originalBitmapFallbackIds.add(authoredBase.source.assetId);
         }
-        const original = characterPartInstanceBase(project, layer, character, partId)?.source;
+        const original = resolveCharacterPartInstanceBaseSource(layer, character, partId);
         if (original?.kind === 'image') originalBitmapFallbackIds.add(original.assetId);
       }
     }
@@ -1867,19 +1887,28 @@ export function resolveLayerVisualParts(
       // The lock post-pass can synthesize Bone values without authoring Bone
       // tracks. Require every authored slot exactly once, while admitting only
       // the formal instance's evaluated Bone pose slots beyond the Clip.
-      const matches = (a: EvaluatedAnimationValue, b: { target: EvaluatedAnimationValue['target']; property: EvaluatedAnimationValue['property'] }) =>
-        sameAnimationTarget(a.target, b.target) && a.property === b.property;
-      const authoredPoseTracks = clip.tracks.filter(({ target }) => target.kind !== 'layer');
-      if (authoredPoseTracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
-        values.some(value => {
-          if (values.filter(other => matches(other, value)).length !== 1) return true;
-          if (authoredPoseTracks.some(track => matches(value, track))) return false;
-          return !(layer.endEffectorLocks?.length &&
-            value.target.kind === 'character-bone' && value.target.layerId === layer.id &&
-            evaluated.characterBonePose?.some(pose => value.target.kind === 'character-bone' && pose.boneId === value.target.boneId) &&
-            values.filter(other => sameAnimationTarget(other.target, value.target)).length === 5 &&
-            ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(value.property));
-        })) throw new Error('Animation Clip requires complete Shot-time evaluation.');
+      const poseSlot = ({ target, property }: Pick<EvaluatedAnimationValue, 'target' | 'property'>) =>
+        `${animationTargetIdentity(target)}:${property}`;
+      const remaining = new Set(clip.tracks.filter(({ target }) => target.kind !== 'layer').map(poseSlot));
+      const seen = new Set<string>();
+      const boneSlots = new Map<string, number>();
+      const syntheticBones = new Set<string>();
+      const posedBones = new Set(evaluated.characterBonePose?.map(pose => pose.boneId));
+      const invalid = values.some(value => {
+        const slot = poseSlot(value);
+        if (seen.has(slot)) return true;
+        seen.add(slot);
+        const { target, property } = value;
+        if (target.kind === 'character-bone') boneSlots.set(target.boneId, 1 + (boneSlots.get(target.boneId) ?? 0));
+        if (remaining.delete(slot)) return false;
+        if (target.kind !== 'character-bone' || target.layerId !== layer.id ||
+            !(layer.endEffectorLocks?.length || layer.characterBoneBasePose?.[target.boneId]) ||
+            !posedBones.has(target.boneId) || !property.startsWith('transform.')) return true;
+        syntheticBones.add(target.boneId);
+        return false;
+      });
+      if (invalid || remaining.size > 0 || [...syntheticBones].some(boneId => boneSlots.get(boneId) !== 5))
+        throw new Error('Animation Clip requires complete Shot-time evaluation.');
       const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, protectedParts);
       const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(poseClip, character, values, layeredAction) : undefined;
       // One authored Bone delta on top of one authored Part pose. Parts without

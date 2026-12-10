@@ -139,9 +139,11 @@ describe('CanvasViewport chrome pointer routing', () => {
     expect(viewport).toContain('logicalStage.contains(candidate)');
     expect(viewport).toContain('onPointerDown={handlePointerDown}');
     expect(viewport).not.toContain('document.addEventListener');
-    expect(stage).toMatch(
-      /onViewportChromePointerDown=\{\(\) => \{ if \(!armAssembly\) selectionStore\.clear\(\); \}\}/u,
-    );
+    expect(stage).toContain('onViewportChromePointerDown={clearCanvasSelection}');
+    const clearSelection = stage.slice(stage.indexOf('const clearCanvasSelection ='), stage.indexOf('const enterCharacterInstance ='));
+    expect(clearSelection).toContain('if (armAssembly) return');
+    expect(clearSelection).toContain('if (activeCharacterInstanceScope) selectionStore.selectCharacterPart(null)');
+    expect(clearSelection).toContain('else selectionStore.clear()');
   });
 
   it('rejects animation drops when their captured project, revision, or Shot context expired', () => {
@@ -547,7 +549,10 @@ describe('SelectableLayer interaction adapter', () => {
     expect(temporalModel).toContain('projectShotDialogueVisual(');
     expect(stage).toContain('data-temporal-inspection');
     expect(stage).toContain('dropDisabled={!snapshot || !shot}');
-    expect(stage).toContain('dropInteractionDisabled={temporalInspection || assemblingArm || Boolean(displayCamera) || cameraTool || Boolean(pickingParent)}');
+    const dropGuard = stage.split('dropInteractionDisabled={')[1]?.split('}')[0];
+    expect(dropGuard).toContain('temporalInspection && !activeCharacterInstanceScope');
+    for (const exclusion of ['playbackActive', 'assemblingArm', 'Boolean(displayCamera)', 'cameraTool', 'Boolean(pickingParent)'])
+      expect(dropGuard).toContain(exclusion);
     expect(stage).toContain("if (event.key !== 'Escape' || !flaGraphicEditActive) return;");
     expect(stage).toContain('resolveFlaGraphicEditTarget');
     expect(stage).toContain('resolveFlaGraphicExitScopeTransition');

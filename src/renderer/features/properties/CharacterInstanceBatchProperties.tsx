@@ -111,7 +111,7 @@ export function CharacterInstanceBatchProperties({
         </Button>
       </div>}
       {!visibleRows.length && !fields.error ? <p className="batch-property-note">
-        {selection.kind === 'bone' && !autoKey ? '开启自动关键帧，编辑选中骨骼的姿态。' : '当前选择没有可共同编辑的属性。'}
+        当前选择没有可共同编辑的属性。
       </p> : null}
       <InspectorNumericFields.Provider value={true}>
         {visibleRows.map(row => {

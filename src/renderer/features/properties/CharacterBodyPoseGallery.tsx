@@ -132,4 +132,5 @@ const BodyPoseImage = memo(function BodyPoseImage({ scene, pose, images }: {
     </CanvasLayer>
   </Stage>;
 }, (previous, next) => previous.scene.appearanceKey === next.scene.appearanceKey && previous.images === next.images &&
-  previous.pose.id === next.pose.id && JSON.stringify(previous.pose.parts) === JSON.stringify(next.pose.parts));
+  previous.pose.id === next.pose.id && JSON.stringify(previous.pose.parts) === JSON.stringify(next.pose.parts) &&
+  JSON.stringify(previous.pose.bones) === JSON.stringify(next.pose.bones));

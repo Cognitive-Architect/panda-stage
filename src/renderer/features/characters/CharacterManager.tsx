@@ -433,6 +433,7 @@ export function CharacterManager({
   const editAssemblySnapshot =
     assemblySnapshot &&
     !isCharacterCreationSnapshot(assemblySnapshot) &&
+    !(isAdaptivePartsAssemblySnapshot(assemblySnapshot) && assemblySnapshot.workspace === 'professional') &&
     assemblySnapshot.characterId === selectedDisplayCharacter?.id
       ? assemblySnapshot
       : null;
@@ -933,7 +934,8 @@ export function CharacterManager({
   useEffect(() => {
     if (
       !assemblySnapshot ||
-      isCharacterCreationSnapshot(assemblySnapshot)
+      isCharacterCreationSnapshot(assemblySnapshot) ||
+      (isAdaptivePartsAssemblySnapshot(assemblySnapshot) && assemblySnapshot.workspace === 'professional')
     ) {
       return;
     }

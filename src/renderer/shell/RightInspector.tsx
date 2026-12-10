@@ -20,6 +20,7 @@ import {
   isFlaGraphicDefinition,
   isLegacyCharacterImageLayer,
   resolveCharacterPartVisualSource,
+  resolveCharacterPartInstanceVisualSelection,
   resolveCharacterPartAttachmentAtTime,
   resolveTimelineFrameTime,
   type Asset,
@@ -50,6 +51,7 @@ import { LayerParentControl } from '../features/properties/LayerParentControl';
 import { LayerTransformPanel } from '../features/properties/LayerTransformPanel';
 import { ImageTransformKeyControl } from '../features/properties/ImageTransformKeyControl';
 import { CharacterInstanceBatchProperties } from '../features/properties/CharacterInstanceBatchProperties';
+import { CharacterProfessionalAssemblyEntry } from '../features/characters/CharacterProfessionalAssemblyEntry';
 import { CharacterPartGraphicEntry } from '../features/characters/CharacterPartGraphicEntry';
 import { CharacterPartInstanceSourceControl } from '../features/properties/CharacterPartInstanceSourceControl';
 import { CharacterPartTransformPanel } from '../features/properties/CharacterPartTransformPanel';
@@ -504,12 +506,19 @@ export function RightInspector({
     : undefined;
   const protectedInstancePart = Boolean(selectedPartId && instanceCharacter?.mode === 'adaptive-parts' &&
     characterBoneProtectedPartIds(instanceCharacter).has(selectedPartId));
-  const instanceBaseSource = protectedInstancePart ? instancePartBaseSource : instancePartOverride?.source ?? instancePartBaseSource;
+
   const attachment = selectedPartId && editingCharacterInstance && currentShot && selection.layer && !protectedInstancePart
     ? resolveCharacterPartAttachmentAtTime(currentShot.timelineEvents, selection.layer.id, selectedPartId, motionUi.currentTimeMs)
     : undefined;
-  const instancePartSource = attachment?.attachment.kind === 'source'
-    ? attachment.attachment.visual.source : instanceBaseSource;
+  const selectPartVisual = (active?: typeof attachment) =>
+    !protectedInstancePart && snapshot && selection.layer && selectedPartId && instanceCharacter?.mode === 'adaptive-parts'
+      ? resolveCharacterPartInstanceVisualSelection(snapshot.project, selection.layer, instanceCharacter, selectedPartId, active)
+      : undefined;
+  const effectivePartVisual = selectPartVisual(attachment);
+  const instanceBaseSource = (attachment?.attachment.kind === 'source'
+    ? selectPartVisual()?.visual : effectivePartVisual?.visual)?.source ?? instancePartBaseSource;
+  const instancePartSource = effectivePartVisual?.visual?.source ?? instancePartBaseSource;
+  const deformationIssue = effectivePartVisual?.deformationIssue;
   const snappedAttachmentTime = currentShot && motionUi.currentTimeMs < currentShot.durationMs
     ? resolveTimelineFrameTime(motionUi.currentTimeMs, currentShot.durationMs) : undefined;
   const legalAttachmentKeyFrame = currentShot !== undefined && snappedAttachmentTime !== undefined &&
@@ -524,7 +533,7 @@ export function RightInspector({
     selection.layer,
     selectedPartId,
     selectedNodeId,
-    attachment?.attachment.kind === 'source' || protectedInstancePart ? instancePartSource : undefined,
+    editingCharacterInstance ? instancePartSource : undefined,
   );
   const structuredSelection = useStructuredGraphicSelection();
   const nestedPartGraphicActive = Boolean(structuredSelection.scope && structuredSelection.target?.partOccurrence);
@@ -1073,7 +1082,8 @@ export function RightInspector({
 
   const boneControl = snapshot && currentShot && characterSelected && selection.layer ? (
     <CharacterBoneControl key={JSON.stringify(['bone', projectInstance, currentShot.id, selection.layer.id])}
-      snapshot={snapshot} shot={currentShot} layer={selection.layer} revealSelectedBone={dockedCharacter} suspended={editingSuspended} />
+      snapshot={snapshot} shot={currentShot} layer={selection.layer} revealSelectedBone={dockedCharacter} suspended={editingSuspended}
+      hideDefinitionControls={editingCharacterInstance} />
   ) : null;
   const layerToolControls = !showMotionInspector && !selectedBone && currentShot && selection.layer ? (
     <>
@@ -1140,6 +1150,23 @@ export function RightInspector({
     </>
   ) : null;
 
+  const professionalAssemblyEntry = !nestedPartGraphicActive && selection.layer?.source.kind === 'character'
+    ? <CharacterProfessionalAssemblyEntry characterId={selection.layer.source.characterId} suspended={editingSuspended} />
+    : null;
+  const characterPerformanceTools = snapshot && currentShot && selection.layer?.source.kind === 'character' ? (
+    <>
+      <CharacterActionAtTimeControl
+        key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
+        project={snapshot.project} shot={currentShot} layer={selection.layer} docked={dockedCharacter}
+        enableStageAudition={editingCharacterInstance && !nestedPartGraphicActive} suspended={editingSuspended} />
+      {!editingCharacterInstance && !dockedCharacter && boneControl}
+      {((editingCharacterInstance && !nestedPartGraphicActive) || (!selectedBone && !dockedPart)) &&
+        <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
+          snapshot={snapshot} shot={currentShot} layer={selection.layer}
+          docked={dockedCharacter || editingCharacterInstance} scopedInstance={editingCharacterInstance} suspended={editingSuspended} />}
+    </>
+  ) : null;
+
   const inspectorBody = (
     <>
       {layerInspectorActive && inspectorHeading}
@@ -1155,6 +1182,7 @@ export function RightInspector({
           <span title={selection.layer.name}>{selection.layer.name} / 实例编辑</span>
         </div>
       )}
+      {layerInspectorActive && professionalAssemblyEntry}
       {layerInspectorActive && (selectedBone ? (
         <section className="character-part-identity" data-testid="right-inspector-bone-context">
           <div className="character-part-identity-thumbnail" aria-hidden="true">
@@ -1337,6 +1365,11 @@ export function RightInspector({
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && protectedInstancePart && (
         <p role="status">此部件由角色表情、口型或随头控制。</p>
       )}
+      {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && deformationIssue && (
+        <p role="status">{deformationIssue === 'missing-rigid-binding'
+          ? '当前换件的刚性绑定已失效，暂时显示可用来源。请到专业装配恢复绑定，或重新选取素材。'
+          : '当前换件无法沿用现有蒙皮，暂时显示可用来源。请重新选取素材，或到专业装配处理。'}</p>
+      )}
       {layerInspectorActive && editingCharacterInstance && !nestedPartGraphicActive && !protectedInstancePart && instancePartSource && instanceBaseSource && snapshot && selectedPartId && selectedNode && (
         <CharacterPartInstanceSourceControl
           key={JSON.stringify([projectInstance, currentShotId, selectedLayerId, selectedPartId])}
@@ -1370,24 +1403,8 @@ export function RightInspector({
           layer={selection.layer}
         />
       ) : null}
-      {snapshot &&
-      currentShot &&
-      selection.layer?.source.kind === 'character' && (!selectedBone || selectedActionId) ? (
-        <>
-        <CharacterActionAtTimeControl
-          key={`action:${projectInstance}:${currentShot.id}:${selection.layer.id}`}
-          project={snapshot.project}
-          shot={currentShot}
-          layer={selection.layer}
-          docked={dockedCharacter}
-          enableStageAudition={editingCharacterInstance && !nestedPartGraphicActive}
-          suspended={editingSuspended}
-        />
-        {!dockedCharacter && boneControl}
-        {!selectedBone && !dockedPart && <CharacterProfessionalTools key={JSON.stringify([projectInstance, currentShot.id, selection.layer.id])}
-          snapshot={snapshot} shot={currentShot} layer={selection.layer} docked={dockedCharacter} suspended={editingSuspended} />}
-        </>
-      ) : null}
+      {((editingCharacterInstance && !nestedPartGraphicActive) ||
+        (!editingCharacterInstance && (!selectedBone || selectedActionId))) && characterPerformanceTools}
       {characterSelected && !selectedBone && !dockedPart && batchLayerControls}
       </>}
     </>
@@ -1429,6 +1446,8 @@ export function RightInspector({
       {inspectorHeading}
       <CharacterInstanceBatchProperties snapshot={snapshot} instanceEdit={instanceEditScope} selection={instanceSelection}
         timeMs={motionUi.currentTimeMs} autoKey={motionUi.characterMotionAutoKey} suspended={editingSuspended} />
+      {professionalAssemblyEntry}
+      {!nestedPartGraphicActive && characterPerformanceTools}
     </>
   ) : batchMode && snapshot && currentShot ? (
     <>

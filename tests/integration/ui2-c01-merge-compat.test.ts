@@ -246,7 +246,7 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
     expect(reopenedV52.project).toEqual(openedV52.project);
   });
 
-  it.each([53, 54] as const)('opens V%s Part edits without inventing appearance data or writing the original file', async (schemaVersion) => {
+  it.each([53, 54, 55] as const)('opens V%s Part edits without inventing Bone poses or writing the original file', async (schemaVersion) => {
     const dir = await mkdtemp(join(tmpdir(), `panda-stage-v${schemaVersion}-part-override-`));
     tempRoots.push(dir);
     const projectRoot = join(dir, `wardrobe-v${schemaVersion}.pandastage`);
@@ -263,20 +263,23 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
       },
     };
     project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides = override;
-    if (schemaVersion === 54) {
+    if (schemaVersion >= 54) {
       project.shots[0]!.timelineEvents.push({
         id: '70000000-0000-4000-8000-000000001640',
         type: 'character-part-attachment', layerId, partId: imagePartId, startMs: 500, endMs: 500,
         attachment: { kind: 'source', visual: override[imagePartId]!.visual! },
       });
     }
+    if (schemaVersion >= 55) override[imagePartId]!.opacity = 0.7;
     const projectPath = join(projectRoot, 'project.json');
     const original = `${JSON.stringify({ ...project, id: created.project.id, schemaVersion }, null, 2)}\n`;
     await writeFile(projectPath, original);
     const opened = await service.open(projectRoot);
     expect(opened.sourceVersion).toBe(schemaVersion);
     expect(opened.migrated).toBe(true);
-    expect(opened.project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides).toEqual(override);
+    const openedLayer = opened.project.shots[0]!.layers.find(({ id }) => id === layerId)!;
+    expect(openedLayer.characterPartOverrides).toEqual(override);
+    expect(openedLayer.characterBoneBasePose).toBeUndefined();
     expect(opened.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
     expect(await readFile(projectPath, 'utf8')).toBe(original);
     await service.save(projectRoot, opened.project);

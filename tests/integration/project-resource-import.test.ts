@@ -18,14 +18,18 @@ import {
   PROJECT_SCHEMA_VERSION,
   PROJECT_WIDTH,
   ProjectSchema,
+  analyzeProjectResourceReuse,
+  collectProjectResourceClosure,
   createCharacterPartAnimationClip,
   evaluateFlaGraphicInstanceTransform,
   evaluateShotAtTime,
   findFlaGraphicStructureNodeAtPath,
+  resolveLayerVisualParts,
   type Character,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
@@ -284,6 +288,106 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
+  it('keeps each instance Bone base and saved Bone pose through layer/Shot copy and real template import', async () => {
+    const dir = await makeTempDir('panda-p62-bone-pose-import-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const character = sourceProject.characters.find(({ id }) => id === characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const boneId = randomUUID();
+    const poseId = randomUUID();
+    const pose = { offsetX: 12, offsetY: -4, rotationDeg: 26, scaleX: 1.2, scaleY: 0.8 };
+    character.bones = [
+      { id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 }, partId: character.parts[0]!.partId },
+    ];
+    character.bodyPoses = [{ id: poseId, name: 'Root only', parts: [], bones: [{ boneId, pose }] }];
+    const shots = new ShotService();
+    const layers = new LayerService();
+    const initial = shots.create(ProjectSchema.parse(sourceProject), { name: 'Bone base', durationMs: 2000 });
+    const shotId = initial.shots[0]!.id;
+    const first = layers.createFromAdaptiveCharacter(initial, shotId, characterId, { x: 300, y: 300 });
+    const second = layers.createFromAdaptiveCharacter(first.project, shotId, characterId, { x: 600, y: 300 });
+    const firstLayer = second.project.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
+    firstLayer.characterBoneBasePose = { [boneId]: pose };
+    const source = shots.saveShotTemplate(ProjectSchema.parse(second.project), shotId, { name: 'Bone base' });
+    const template = source.shotTemplates![0]!;
+    const sourceBase = source.shots[0]!.layers.find(({ id }) => id === firstLayer.id)!.characterBoneBasePose!;
+    const copiedLayer = layers.duplicateLayer(source, shotId, firstLayer.id).layer;
+    expect(copiedLayer.id).not.toBe(firstLayer.id);
+    expect(copiedLayer.characterBoneBasePose).toEqual(sourceBase);
+    expect(copiedLayer.characterBoneBasePose![boneId]).not.toBe(sourceBase[boneId]);
+    const copiedShot = shots.duplicate(source, shotId).shots[1]!;
+    const copiedA = copiedShot.layers.find(({ characterBoneBasePose }) => characterBoneBasePose)!;
+    expect(copiedA.characterBoneBasePose).toEqual(sourceBase);
+    expect(copiedShot.layers.filter(({ characterBoneBasePose }) => characterBoneBasePose)).toHaveLength(1);
+
+    const document = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), document);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Bone import target' });
+    const snapshot = { project, revision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: () => snapshot });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('Could not select template source');
+    await importer.importResources({
+      ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }],
+    });
+    const { project: reopened } = await projectService.openReadOnly(targetRoot);
+    expect(reopened.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+    const imported = reopened.characters[0]!;
+    if (imported.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts import');
+    expect(imported.id).not.toBe(characterId);
+    expect(imported.bones).toMatchObject([{ id: boneId, partId: imported.parts[0]!.partId }]);
+    expect(imported.parts[0]!.partId).not.toBe(character.parts[0]!.partId);
+    expect(imported.bodyPoses).toEqual([{ id: expect.any(String), name: 'Root only', parts: [], bones: [{ boneId, pose }] }]);
+    expect(imported.bodyPoses![0]!.id).not.toBe(poseId);
+    const importedLayers = reopened.shots[0]!.layers.filter(({ source }) => source.kind === 'character');
+    expect(importedLayers).toHaveLength(2);
+    expect(importedLayers.map(({ source }) => source)).toEqual([
+      { kind: 'character', characterId: imported.id }, { kind: 'character', characterId: imported.id },
+    ]);
+    const importedA = importedLayers.find(({ characterBoneBasePose }) => characterBoneBasePose)!;
+    const importedB = importedLayers.find(({ id }) => id !== importedA.id)!;
+    expect(importedA.id).not.toBe(firstLayer.id);
+    expect(importedA.characterBoneBasePose).toEqual(sourceBase);
+    expect(importedB.characterBoneBasePose).toBeUndefined();
+    const sourceShot = source.shots[0]!;
+    const sourceEval = evaluateShotAtTime(sourceShot, 1000, source).layers.find(({ id }) => id === firstLayer.id)!;
+    const sourcePose = sourceEval.characterBonePose?.find((entry) => entry.boneId === boneId);
+    expect(sourcePose?.delta).toMatchObject({ tx: pose.offsetX, ty: pose.offsetY });
+    const importedShot = reopened.shots[0]!;
+    const evalImported = evaluateShotAtTime(importedShot, 1000, reopened);
+    const evalA = evalImported.layers.find(({ id }) => id === importedA.id)!;
+    const evalB = evalImported.layers.find(({ id }) => id === importedB.id)!;
+    expect(evalA.characterBonePose?.find((entry) => entry.boneId === boneId)).toEqual(sourcePose);
+    expect(evalB.characterBonePose).toBeUndefined();
+    const sourceVisual = resolveLayerVisualParts(source, sourceShot, sourceEval, 1000).parts[0]!;
+    const visualA = resolveLayerVisualParts(reopened, importedShot, evalA, 1000).parts[0]!;
+    const visualB = resolveLayerVisualParts(reopened, importedShot, evalB, 1000).parts[0]!;
+    expect(visualA.imageTransform).toMatchObject({ a: sourcePose!.delta.a, b: sourcePose!.delta.b });
+    expect(visualA.imageTransform).toEqual(sourceVisual.imageTransform);
+    expect(visualB.imageTransform).not.toEqual(visualA.imageTransform);
+    const assetUrls = Object.fromEntries(reopened.assets.map(({ id }) => [id, `fixture:${id}`]));
+    const renderedA = (frame: ReturnType<typeof evaluateShotAtTime>) =>
+      buildStageRenderModel(reopened, frame, assetUrls).layers.find(({ id }) => id === importedA.id)?.parts?.[0]?.render;
+    expect(renderedA(evalImported)).toBeDefined();
+    expect(renderedA(evaluateFormalExportFrame(reopened, importedShot, 1000, []).evaluatedShot))
+      .toEqual(renderedA(evalImported));
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+
+    // A changed Bone-only preset must prevent reuse of an otherwise identical definition.
+    const changed = structuredClone(reopened);
+    const changedCharacter = changed.characters[0]!;
+    if (changedCharacter.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts import');
+    changedCharacter.bodyPoses![0]!.bones![0]!.pose = { ...pose, rotationDeg: 47 };
+    const closure = collectProjectResourceClosure(source, [{ kind: 'character', id: characterId }]);
+    expect(analyzeProjectResourceReuse({ sourceProject: source, targetProject: reopened, closure }).reusableDefinitions)
+      .toContainEqual(expect.objectContaining({ kind: 'character', sourceId: characterId, targetId: imported.id }));
+    expect(analyzeProjectResourceReuse({ sourceProject: source, targetProject: changed, closure }).diagnostics)
+      .toContainEqual(expect.objectContaining({ kind: 'character', sourceId: characterId, targetId: imported.id, code: 'TARGET_MODIFIED' }));
+  });
+
   it.each(['instance override', 'attachment key'] as const)('copies a Graphic used only by an %s and its nested pixels from a Shot template onto disk', async (owner) => {
     const dir = await makeTempDir('panda-p62-part-override-import-');
     const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);

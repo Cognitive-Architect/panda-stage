@@ -18,12 +18,16 @@ import {
   type TargetRetimePolicy,
 } from '../animation-track-ops';
 import {
+  characterBonePoseTrackValues,
   characterBoneProtectedPartIds,
+  NEUTRAL_CHARACTER_BONE_POSE,
+  isNeutralBonePose,
   characterBoneTargetRef,
   characterBoneWorldRestTransforms,
   clampCharacterBonePoseRotation,
   resolveCharacterBoneTree,
 } from '../character-bone-pose';
+import { resolveCharacterEndEffectorLockChain } from '../character-end-effector-lock';
 import { pruneCharacterVectorSkins } from '../character-vector-skin';
 import { characterPartSourceBounds } from '../geometry/characterPartLayout';
 import {
@@ -41,6 +45,7 @@ import {
   type CharacterBone,
   type CharacterBoneRestLocal,
 } from '../models/character';
+import { CharacterBonePoseValuesSchema, type CharacterBonePoseValues } from '../models/characterBonePose';
 import { ProjectSchema, type Project } from '../models/project';
 import { isValidFrameTime } from '../timeline/frame-grid';
 
@@ -72,6 +77,8 @@ export interface CharacterBonePoseInput {
   readonly layerId: string;
   readonly boneId: string;
   readonly timeMs: number;
+  /** Existing callers default to animation keys; explicit false edits only the Layer base. */
+  readonly autoKey?: boolean;
 }
 
 export interface CharacterBoneKeyRetimeInput {
@@ -280,6 +287,9 @@ export function characterBonePoseValues(
   if (!shot || !layer || layer.source.kind !== 'character') throw new Error('请选择角色图层。');
   const character = adaptiveCharacter(project, layer.source.characterId);
   requireBone(character, input.boneId);
+  if (input.autoKey === false) return characterBonePoseTrackValues(
+    layer.characterBoneBasePose?.[input.boneId] ?? NEUTRAL_CHARACTER_BONE_POSE,
+  );
   if (!layer.shotMotion) return { ...NEUTRAL_ANIMATION_MOTION };
   return evaluateTargetMotionValues(
     layer.shotMotion.tracks,
@@ -315,6 +325,27 @@ function requireEditableBonePoseContext(project: Project, input: CharacterBonePo
     throw new Error('请选择镜头内的有效帧。');
   }
   return { shot, layer, character };
+}
+
+function writeBoneBasePose(
+  project: Project,
+  { shot, layer }: ReturnType<typeof requireEditableBonePoseContext>,
+  boneId: string,
+  pose?: CharacterBonePoseValues,
+): Project {
+  if (!pose && !layer.characterBoneBasePose?.[boneId]) return project;
+  const bases = { ...layer.characterBoneBasePose };
+  if (pose) bases[boneId] = pose;
+  else delete bases[boneId];
+  const nextLayer = { ...layer };
+  if (Object.keys(bases).length) nextLayer.characterBoneBasePose = bases;
+  else delete nextLayer.characterBoneBasePose;
+  return ProjectSchema.parse({
+    ...project, updatedAt: new Date().toISOString(),
+    shots: project.shots.map(entry => entry.id === shot.id ? {
+      ...entry, layers: entry.layers.map(candidate => candidate.id === layer.id ? nextLayer : candidate),
+    } : entry),
+  });
 }
 
 /**
@@ -407,6 +438,65 @@ export class CharacterBoneService {
     return replaceAdaptiveCharacter(project, character, { ...character, bones });
   }
 
+  /** Reparents an existing Bone without changing its Character-space rest pose. */
+  reparentBone(project: Project, characterId: string, boneId: string, parentBoneId: string | null): Project {
+    const character = adaptiveCharacter(project, characterId);
+    const tree = resolveCharacterBoneTree(character);
+    if (!tree.ok) throw new Error(`骨骼树无效：${tree.message}`);
+    const bone = tree.byId.get(boneId);
+    if (!bone) throw new Error('未找到要调整的骨骼。');
+    if (bone.parentBoneId === parentBoneId) return project;
+    if (bone.parentBoneId === null || parentBoneId === null) {
+      throw new Error('根骨骼不能更改父级，其他骨骼也不能成为第二个根骨骼。');
+    }
+    if (!tree.byId.has(parentBoneId)) throw new Error('父骨骼不属于此角色。');
+    let cursor: string | null = parentBoneId;
+    while (cursor !== null) {
+      if (cursor === boneId) throw new Error('不能选择自身或下级骨骼作为父级。');
+      cursor = tree.byId.get(cursor)?.parentBoneId ?? null;
+    }
+
+    const world = characterBoneWorldRestTransforms(character);
+    const boneRest = world?.get(boneId);
+    const parentRest = world?.get(parentBoneId);
+    if (!boneRest || !parentRest) throw new Error('无法读取当前骨骼的基础坐标。');
+    const effectiveParent = bone.inheritRotation === false
+      ? { a: 1, b: 0, c: 0, d: 1, tx: parentRest.tx, ty: parentRest.ty }
+      : parentRest;
+    const inverse = invertAffineMatrix(effectiveParent);
+    if (!inverse) throw new Error('目标父骨骼的基础坐标不可用。');
+    const local = multiplyAffineMatrices(inverse, boneRest);
+    const next = CharacterBoneSchema.safeParse({
+      ...bone, parentBoneId,
+      restLocal: { x: local.tx, y: local.ty, rotationDeg: Math.atan2(local.b, local.a) * 180 / Math.PI },
+    });
+    if (!next.success) throw new Error('更换父级后超出骨骼基础坐标范围。');
+    const candidate = { ...character, bones: tree.bones.map(item => item.id === boneId ? next.data : item) };
+
+    // Existing instance lock targets are calibrated to a particular solving
+    // chain. Reject rather than retarget or delete rig data behind the user's
+    // back. Stable Bone IDs, Part bindings, and rest matrices keep existing
+    // keys, poses, weights and Part-based IK calibration addressable.
+    const checkedLeaves = new Set<string>();
+    const contents = [...project.shots, ...(project.shotTemplates ?? []).map(template => template.snapshot)];
+    for (const content of contents) {
+      for (const layer of content.layers) {
+        if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) continue;
+        for (const lock of layer.endEffectorLocks ?? []) {
+          if (checkedLeaves.has(lock.boneId)) continue;
+          checkedLeaves.add(lock.boneId);
+          const before = resolveCharacterEndEffectorLockChain(character, lock);
+          const after = resolveCharacterEndEffectorLockChain(candidate, lock);
+          if (before.ok && (!after.ok ||
+            before.chain.movableBoneIds.join(',') !== after.chain.movableBoneIds.join(','))) {
+            throw new Error('更换父级将改变已校准的末端锁定骨链。请先解除该锁定。');
+          }
+        }
+      }
+    }
+    return replaceAdaptiveCharacter(project, character, candidate);
+  }
+
   /** Deletes the Bone together with its whole descendant subtree. */
   deleteBone(project: Project, characterId: string, boneId: string): Project {
     const character = adaptiveCharacter(project, characterId);
@@ -431,21 +521,46 @@ export class CharacterBoneService {
       partIds: new Set(character.parts.map((part) => part.partId)),
       boneIds: remainingBoneIds,
     });
+    const bodyPoses = character.bodyPoses?.flatMap(pose => {
+      if (!pose.bones?.some(entry => descendants.has(entry.boneId))) return [pose];
+      const remaining = pose.bones.filter(entry => !descendants.has(entry.boneId));
+      if (!remaining.length && !pose.parts.length) return [];
+      return [{ ...pose, bones: remaining.length ? remaining : undefined }];
+    });
     const nextCharacter = AdaptivePartsCharacterSchema.parse({
       ...character,
       ...(bones.length === 0 ? { bones: undefined } : { bones }),
+      ...(character.bodyPoses ? { bodyPoses } : {}),
       ...(prunedSkins.changed
         ? { vectorSkins: prunedSkins.skins.length > 0 ? prunedSkins.skins : undefined }
         : {}),
     });
-    // #1456: a deleted Bone must not leave an unsolvable end-effector lock behind.
-    const cleaned = mapProjectShotLayers(project, (layer) => {
-      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId ||
-          !layer.endEffectorLocks?.some((lock) => descendants.has(lock.boneId))) {
-        return layer;
+    // A deleted Bone cannot leave stale refs in a live Layer or saved template.
+    const cleaned = mapProjectShotLayers(project, layer => {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== characterId) return layer;
+      const locks = layer.endEffectorLocks;
+      const base = layer.characterBoneBasePose;
+      const motion = layer.shotMotion;
+      const hasRemovedLock = locks?.some(lock => descendants.has(lock.boneId));
+      const hasRemovedBase = base && Object.keys(base).some(id => descendants.has(id));
+      const hasRemovedTrack = motion?.tracks.some(track => track.target.kind === 'character-bone' && descendants.has(track.target.boneId));
+      if (!hasRemovedLock && !hasRemovedBase && !hasRemovedTrack) return layer;
+      const next = { ...layer };
+      if (hasRemovedLock) {
+        const remaining = locks!.filter(lock => !descendants.has(lock.boneId));
+        if (remaining.length) next.endEffectorLocks = remaining;
+        else delete next.endEffectorLocks;
       }
-      const remaining = layer.endEffectorLocks.filter((lock) => !descendants.has(lock.boneId));
-      return { ...layer, endEffectorLocks: remaining.length > 0 ? remaining : undefined };
+      if (hasRemovedBase) {
+        const remaining = Object.fromEntries(Object.entries(base!).filter(([id]) => !descendants.has(id)));
+        if (Object.keys(remaining).length) next.characterBoneBasePose = remaining;
+        else delete next.characterBoneBasePose;
+      }
+      if (hasRemovedTrack && motion) {
+        next.shotMotion = { ...motion, tracks: motion.tracks.filter(track =>
+          track.target.kind !== 'character-bone' || !descendants.has(track.target.boneId)) };
+      }
+      return next;
     });
     return ProjectSchema.parse({
       ...cleaned,
@@ -489,6 +604,7 @@ export class CharacterBoneService {
     const { shot, layer, character } = requireEditableBonePoseContext(project, input);
     // Canvas handles, paste and the Inspector share one FK limit rule.
     const rotations = changes['transform.rotationDeg'];
+    const baseRotation = input.autoKey === false ? 0 : layer.characterBoneBasePose?.[input.boneId]?.rotationDeg ?? 0;
     const boundedChanges: Partial<AnimationMotionValues> =
       rotations === undefined
         ? changes
@@ -496,14 +612,23 @@ export class CharacterBoneService {
             ...changes,
             'transform.rotationDeg': clampCharacterBonePoseRotation(
               requireBone(character, input.boneId),
-              rotations,
-            ),
+              rotations + baseRotation,
+            ) - baseRotation,
           };
     const current = characterBonePoseValues(project, input);
     const properties = (Object.keys(boundedChanges) as AnimationProperty[])
       .filter((property) =>
         boundedChanges[property] !== undefined && boundedChanges[property] !== current[property]);
     if (properties.length === 0) return project;
+    if (input.autoKey === false) {
+      const values = { ...current, ...boundedChanges };
+      const pose = CharacterBonePoseValuesSchema.parse({
+        offsetX: values['transform.offsetX'], offsetY: values['transform.offsetY'],
+        rotationDeg: values['transform.rotationDeg'],
+        scaleX: values['transform.scaleX'], scaleY: values['transform.scaleY'],
+      });
+      return writeBoneBasePose(project, { shot, layer, character }, input.boneId, isNeutralBonePose(pose) ? undefined : pose);
+    }
     const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
     const target = characterBoneTargetRef(layer.id, input.boneId);
     const nextTracks = upsertTargetKeyValues(clip.tracks, target, input.timeMs, boundedChanges);
@@ -629,8 +754,11 @@ export class CharacterBoneService {
     });
   }
 
-  /** Resets one Bone pose to neutral at the playhead (one key, one undo). */
+  /** Clears the instance base, or writes the neutral keyed pose at the playhead. */
   resetBonePose(project: Project, input: CharacterBonePoseInput): Project {
+    if (input.autoKey === false) {
+      return writeBoneBasePose(project, requireEditableBonePoseContext(project, input), input.boneId);
+    }
     return this.applyBonePose(project, input, { ...NEUTRAL_ANIMATION_MOTION });
   }
 }

@@ -40,6 +40,7 @@ import {
 } from './character-node-animation';
 import {
   characterBonePoseMap,
+  composeCharacterBoneBasePoseValues,
   characterBoneProtectedPartIds,
   evaluateCharacterBonePose,
   evaluatedCharacterBonePoseList,
@@ -1043,17 +1044,20 @@ export function evaluateShotAtTime(
           : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
       const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
-      const animationValues = clip?.graphicBasis ? shotMotionValues
+      const authoredAnimationValues = clip?.graphicBasis ? shotMotionValues
         : clip?.adaptiveBasis || clip?.nodeBases
           ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
           : undefined;
+      const animationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
+        ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
+        : authoredAnimationValues;
       const faceTransform =
         clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
       const characterBonePose =
-        clip?.adaptiveBasis &&
+        (clip?.adaptiveBasis || layer.characterBoneBasePose) &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(

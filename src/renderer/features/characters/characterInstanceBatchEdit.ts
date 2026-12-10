@@ -1,5 +1,5 @@
 import {
-  CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE, CharacterBoneService, CharacterMotionService,
+  CHARACTER_PART_MAX_SCALE, CHARACTER_PART_MIN_SCALE, CharacterBoneService, CharacterEndEffectorLockService, CharacterMotionService,
   characterBoneAllowsPoseTranslation, characterBonePoseValues, characterBoneProtectedPartIds,
   characterBoneRotationLimits, characterMotionValues, characterPartAppearanceValues,
   isValidFrameTime, resolveCharacterActionInstanceEdit, type Project,
@@ -57,17 +57,17 @@ export function projectCharacterInstanceBatchTargets(project: Project, address: 
   const character = project.characters.find(entry => entry.id === characterId);
   if (character?.mode !== 'adaptive-parts') return [];
   if (selection.kind === 'bone') {
-    if (!autoKey) return []; // Base Bone pose is not authorable before S04.
     return selection.ids.flatMap(id => {
       const bone = character.bones?.find(entry => entry.id === id);
       if (!bone) return [];
       const { 'transform.rotationDeg': rotation, 'transform.offsetX': x, 'transform.offsetY': y } =
-        characterBonePoseValues(project, { shotId, layerId, boneId: id, timeMs });
+        characterBonePoseValues(project, { shotId, layerId, boneId: id, timeMs, autoKey });
       const limits = characterBoneRotationLimits(bone);
+      const baseRotation = autoKey ? layer.characterBoneBasePose?.[id]?.rotationDeg ?? 0 : 0;
       return [{ id, values: {
         'transform.rotationDeg': rotation,
         ...(characterBoneAllowsPoseTranslation(bone) ? { 'transform.offsetX': x, 'transform.offsetY': y } : {}),
-      }, minRotation: limits?.minDeg, maxRotation: limits?.maxDeg }];
+      }, minRotation: (limits?.minDeg ?? -180) - baseRotation, maxRotation: (limits?.maxDeg ?? 180) - baseRotation }];
     });
   }
   const protectedParts = characterBoneProtectedPartIds(character);
@@ -130,7 +130,9 @@ function applyCharacterInstanceBatchChanges(
     }
     if (selection.kind === 'bone') {
       if (Object.keys(transform).length) {
-        candidate = new CharacterBoneService().applyBonePose(candidate, { shotId, layerId, boneId: target.id, timeMs }, transform);
+        candidate = new CharacterBoneService().applyBonePose(
+          candidate, { shotId, layerId, boneId: target.id, timeMs, autoKey }, transform,
+        );
       }
     } else {
       const input = { shotId, layerId, partId: target.id, timeMs, autoKey, editScope: 'instance' as const };
@@ -138,6 +140,11 @@ function applyCharacterInstanceBatchChanges(
       if (Object.keys(transform).length) candidate = service.apply(candidate, input, transform);
       if (Object.keys(appearance).length) candidate = service.editPartAppearance(candidate, { ...input, appearance });
     }
+  }
+  if (candidate !== project && selection.kind === 'bone' && autoKey &&
+      candidate.shots.find(shot => shot.id === shotId)
+        ?.layers.find(layer => layer.id === layerId)?.endEffectorLocks?.length) {
+    candidate = new CharacterEndEffectorLockService().solveAtFrame(candidate, { shotId, layerId, timeMs });
   }
   // All target commands only work on the candidate. Callers publish it once;
   // if a formal service refuses a write none of the earlier targets are committed.

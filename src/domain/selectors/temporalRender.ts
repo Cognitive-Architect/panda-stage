@@ -1,3 +1,4 @@
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { applyLayerParenting, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type {
   EvaluatedHeadGroupTransform,
@@ -12,7 +13,7 @@ import { isFlaGraphicDefinition } from '../models/animation';
 import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
 import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import { characterBoneProtectedPartIds } from '../character-bone-pose';
-import { resolveCharacterPartAttachmentsAtTime } from '../character-part-instance';
+import { resolveCharacterPartAttachmentsAtTime, resolveCharacterPartInstanceBaseSource } from '../character-part-instance';
 import type { CharacterPartAttachmentEvent } from '../models/timeline-event';
 import { parseFlaVideoFrameAssetKey } from '../../shared/fla-video-clock';
 import {
@@ -152,9 +153,11 @@ function* characterPartReplacementSources(
   const active = resolveCharacterPartAttachmentsAtTime(events, layer.id, timeMs);
   for (const partId of new Set([...Object.keys(bases), ...active.keys()])) {
     if (protectedParts.has(partId)) continue;
-    const attachment = active.get(partId)?.attachment;
-    const visual = attachment?.kind === 'source' ? attachment.visual : bases[partId]?.visual;
-    if (visual) yield visual.source;
+    const event = active.get(partId);
+    if (!bases[partId]?.visual && event?.attachment.kind !== 'source') continue;
+    const { visual } = resolveCharacterPartInstanceVisualSelection(project, layer, character, partId, event);
+    const source = visual?.source ?? resolveCharacterPartInstanceBaseSource(layer, character, partId);
+    if (source) yield source;
   }
 }
 

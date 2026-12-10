@@ -12,6 +12,8 @@ import {
 import { createPortal } from 'react-dom';
 import { ArrowLeft, Eye, EyeOff, Minus, MoreHorizontal, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, X } from 'lucide-react';
 import { DecorativeIcon } from '../../ui';
+import { CharacterBoneControl } from '../properties/CharacterBoneControl';
+import { CharacterVectorSkinControl } from '../properties/CharacterVectorSkinControl';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
@@ -996,6 +998,7 @@ function AdaptivePartsAssemblyWorkbench({
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
 }): React.JSX.Element {
   const { project, projectRoot } = projectSnapshot;
+  const professionalOrigin = session.workspace === 'professional';
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
     shotStore.getCurrentShotId,
@@ -1026,9 +1029,11 @@ function AdaptivePartsAssemblyWorkbench({
   );
   const [imageState, setImageState] = useState(EMPTY_CANVAS_IMAGE_STATE);
   const [operationsOpen, setOperationsOpen] = useState(true);
+  const [professionalView, setProfessionalView] = useState(professionalOrigin);
+  const [professionalVisited, setProfessionalVisited] = useState(professionalOrigin);
   const [leftTab, setLeftTab] = useState<'parts' | 'expressions' | 'mouth' | 'actions'>('parts');
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorContext, setInspectorContext] = useState<'part' | 'character' | 'face'>('part');
+  const [inspectorContext, setInspectorContext] = useState<'part' | 'character' | 'face' | 'rig'>('part');
   const [renamingPartId, setRenamingPartId] = useState<string | null>(null);
   const [numericDrafts, setNumericDrafts] = useState<AdaptiveAdjustmentDrafts>({});
   const numericInitialValuesRef = useRef<
@@ -1402,7 +1407,7 @@ function AdaptivePartsAssemblyWorkbench({
     const width = viewportRef.current?.clientWidth ?? 0;
     return width > 0 && width < 720;
   };
-  const openInspector = (context: 'part' | 'character' | 'face', focus = true): void => {
+  const openInspector = (context: 'part' | 'character' | 'face' | 'rig', focus = true): void => {
     if (isNarrow()) setOperationsOpen(false);
     setInspectorContext(context);
     setInspectorOpen(true);
@@ -2403,6 +2408,14 @@ function AdaptivePartsAssemblyWorkbench({
     activeHandle()?.cancel();
   };
   const returnToCharacterList = (): void => {
+    if (professionalOrigin) {
+      if (
+        isCharacterAssemblyPending(project, session) &&
+        !window.confirm('组装更改尚未应用，返回将放弃这些更改。继续吗？')
+      ) return;
+      activeHandle()?.cancel();
+      return;
+    }
     const result = adaptivePartsActionsRef?.current?.backToCharacterList();
     if (result !== undefined) return;
     if (adaptivePartsActionsRef) {
@@ -2548,7 +2561,7 @@ function AdaptivePartsAssemblyWorkbench({
         <span className="floating-panel-grip" aria-hidden="true" />
       </button>
       <div className="adaptive-parts-assembly-list" id={panelId + '-operations'} inert={!operationsOpen}>
-        <nav aria-label="角色操作" className="character-float-left-nav adaptive-parts-left-nav">
+        {!professionalView ? <nav aria-label="角色操作" className="character-float-left-nav adaptive-parts-left-nav">
           <button
             aria-pressed={leftTab === 'parts'}
             data-testid="adaptive-parts-tab-parts"
@@ -2598,13 +2611,25 @@ function AdaptivePartsAssemblyWorkbench({
           >
             动作
           </button>
-        </nav>
+        </nav> : null}
         {leftTab === 'actions' ? (
           <CharacterActionLibrary snapshot={projectSnapshot} characterId={session.characterId} />
         ) : leftTab === 'parts' ? (
           <>
             <div className="adaptive-parts-list-heading">
-              <h2 data-testid="adaptive-parts-assembly-count">部件 · {rows.length}</h2>
+              <h2 data-testid="adaptive-parts-assembly-count">{professionalView ? '部件结构' : '部件'} · {rows.length}</h2>
+              {professionalView ? (
+                <button
+                  aria-controls={panelId + '-properties'}
+                  aria-expanded={inspectorOpen && inspectorContext === 'rig'}
+                  className="adaptive-parts-row-menu-button"
+                  data-testid="adaptive-parts-rig-context"
+                  onClick={() => openInspector('rig')}
+                  type="button"
+                >
+                  骨架与绑定
+                </button>
+              ) : null}
               <AdaptivePartsContextMenu
                 canRemove={rows.length > 1}
                 canReplace={projectImageAssets.length > 0 || structuredGraphics.length > 0}
@@ -3131,7 +3156,8 @@ function AdaptivePartsAssemblyWorkbench({
 
   return (
     <section
-      aria-label="Adaptive Parts 角色组装工作区"
+      aria-label={professionalView ? '角色专业装配' : 'Adaptive Parts 角色组装工作区'}
+      data-workspace-mode={professionalView ? 'professional' : 'character'}
       className="character-assembly-workbench adaptive-parts-assembly-workbench"
       data-character-id={session.characterId}
       data-project-revision={projectSnapshot.revision}
@@ -3140,11 +3166,11 @@ function AdaptivePartsAssemblyWorkbench({
     >
       <header className="adaptive-parts-assembly-header" data-testid="adaptive-parts-assembly-header">
         <button
-          aria-label={'\u8fd4\u56de\u89d2\u8272\u5217\u8868'}
+          aria-label={professionalOrigin ? '返回舞台' : '\u8fd4\u56de\u89d2\u8272\u5217\u8868'}
           className="adaptive-parts-assembly-back"
           data-testid="adaptive-parts-back-to-list"
           onClick={returnToCharacterList}
-          title={'\u8fd4\u56de\u89d2\u8272\u5217\u8868'}
+          title={professionalOrigin ? '返回舞台' : '\u8fd4\u56de\u89d2\u8272\u5217\u8868'}
           type="button"
         >
           <ArrowLeft aria-hidden="true" size={18} />
@@ -3168,6 +3194,27 @@ function AdaptivePartsAssemblyWorkbench({
         </div>
         <div className="adaptive-parts-assembly-header-actions">
           <button
+            className="adaptive-parts-assembly-join-shot adaptive-parts-workspace-switch"
+            data-testid="adaptive-parts-workspace-switch"
+            onClick={() => {
+              const next = !professionalView;
+              setProfessionalView(next);
+              if (next) {
+                setProfessionalVisited(true);
+                setLeftTab('parts');
+                setPreviewMouthOpen(false);
+                setMouthPosePreviewId(undefined);
+                setTalkingPreviewPlaying(false);
+                setHeadMotionPreviewPlaying(false);
+              } else if (inspectorContext === 'rig') {
+                setInspectorContext('part');
+              }
+            }}
+            type="button"
+          >
+            {professionalView ? '角色工作台' : '专业装配'}
+          </button>
+          {!professionalOrigin ? <button
             className="adaptive-parts-assembly-join-shot"
             data-testid="adaptive-parts-join-current-shot"
             disabled={!hasCurrentShot}
@@ -3177,7 +3224,7 @@ function AdaptivePartsAssemblyWorkbench({
           >
             <Plus aria-hidden="true" size={16} />
             <span>{'\u52a0\u5165\u955c\u5934'}</span>
-          </button>
+          </button> : null}
           <button
             aria-label="关闭角色工作台"
             className="adaptive-parts-assembly-close"
@@ -3411,6 +3458,23 @@ function AdaptivePartsAssemblyWorkbench({
           <span className="floating-panel-grip" aria-hidden="true" />
         </button>
         <div className="adaptive-parts-properties-body" id={panelId + '-properties'} inert={!inspectorOpen}>
+          {professionalVisited ? (
+            <div className="adaptive-parts-rig-properties" hidden={inspectorContext !== 'rig'}>
+              {hasPendingChanges || hasInvalidAdjustmentDraft ? (
+                <p role="status">应用或取消部件更改后可编辑骨架。</p>
+              ) : null}
+              <CharacterBoneControl
+                characterId={session.characterId}
+                snapshot={projectSnapshot}
+                suspended={hasPendingChanges || hasInvalidAdjustmentDraft}
+              />
+              <CharacterVectorSkinControl
+                characterId={session.characterId}
+                snapshot={projectSnapshot}
+                suspended={hasPendingChanges || hasInvalidAdjustmentDraft}
+              />
+            </div>
+          ) : null}
           {assemblyCharacter?.mode === 'adaptive-parts' ? (
             <div hidden={inspectorContext !== 'character'}>
               {adaptivePartsActionsRef ? (
@@ -3418,7 +3482,7 @@ function AdaptivePartsAssemblyWorkbench({
                   key={JSON.stringify([assemblyCharacter.id, assemblyCharacter.name, assemblyCharacter.defaultScale, assemblyCharacter.defaultFlipX])}
                   character={assemblyCharacter}
                   onManage={(action) => {
-                    if (adaptivePartsActionsRef.current) {
+                    if (!professionalOrigin && adaptivePartsActionsRef.current) {
                       return adaptivePartsActionsRef.current.manage(action);
                     }
                     if (isCharacterAssemblyPending(project, session)) {

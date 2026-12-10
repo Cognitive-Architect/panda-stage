@@ -45,10 +45,12 @@ interface CharacterProfessionalToolsProps {
   layer: Layer;
   docked: boolean;
   suspended: boolean;
+  /** Definition authoring has a separate, explicit professional assembly entry. */
+  scopedInstance?: boolean;
 }
 
 export function CharacterProfessionalTools({
-  snapshot, shot, layer, docked, suspended,
+  snapshot, shot, layer, docked, suspended, scopedInstance = false,
 }: CharacterProfessionalToolsProps): React.JSX.Element | null {
   const [activeTask, setActiveTask] = useState<CharacterToolTaskId | null>(null);
   const [visitedTasks, setVisitedTasks] = useState<readonly CharacterToolTaskId[]>([]);
@@ -93,7 +95,7 @@ export function CharacterProfessionalTools({
       const chainableParts = character.parts.filter(
         (part) => part.visible && !protectedIds.has(part.partId),
       );
-      if (chains.length > 0 || chainableParts.length >= 2) {
+      if (!scopedInstance && (chains.length > 0 || chainableParts.length >= 2)) {
         entries.push({
           id: 'arm-chain',
           label: '骨链装配',
@@ -106,7 +108,7 @@ export function CharacterProfessionalTools({
       const boneTree = resolveCharacterBoneTree(character);
       const boneCount = boneTree.ok ? boneTree.order.length : 0;
       const skinCount = character.vectorSkins?.length ?? 0;
-      if (hasFlaPart && (boneCount >= 2 || skinCount > 0)) {
+      if (!scopedInstance && hasFlaPart && (boneCount >= 2 || skinCount > 0)) {
         entries.push({
           id: 'vector-skin',
           label: '矢量蒙皮',
@@ -143,8 +145,10 @@ export function CharacterProfessionalTools({
     return <>
       <CharacterMotionTemplateControl {...target} taskActive={taskActive} />
       <CharacterBodyPoseControl {...target} taskActive={taskActive} />
-      <CharacterArmChainControl {...target} taskActive={taskActive} />
-      <CharacterVectorSkinControl {...target} />
+      {!scopedInstance && <>
+        <CharacterArmChainControl {...target} taskActive={taskActive} />
+        <CharacterVectorSkinControl {...target} />
+      </>}
       <CharacterMotionMappingControl {...target} taskActive={taskActive} />
     </>;
   }
@@ -213,7 +217,7 @@ export function CharacterProfessionalTools({
         </div>
       ) : (
         <div className="character-professional-launcher" data-testid="character-professional-launcher">
-          <div className="character-professional-launcher-heading">专业工具</div>
+          <div className="character-professional-launcher-heading">{scopedInstance ? '姿势与动作' : '专业工具'}</div>
           <div className="character-professional-launcher-list" role="list">
             {entries.map((entry) => (
               <button
@@ -236,7 +240,7 @@ export function CharacterProfessionalTools({
           </div>
         </div>
       )}
-      {visitedTasks.map((taskId) => {
+      {visitedTasks.filter(taskId => entries.some(entry => entry.id === taskId)).map((taskId) => {
         const isCurrent = resolvedActiveTask === taskId;
         return (
           <div

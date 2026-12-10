@@ -5553,6 +5553,9 @@ export class LayerService {
       ...(layer.characterPartOverrides
         ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
         : {}),
+      ...(layer.characterBoneBasePose
+        ? { characterBoneBasePose: structuredClone(layer.characterBoneBasePose) }
+        : {}),
       ...(layer.flaGraphicInstanceTextOverrides
         ? { flaGraphicInstanceTextOverrides: structuredClone(layer.flaGraphicInstanceTextOverrides) } : {}),
       id: duplicateId,

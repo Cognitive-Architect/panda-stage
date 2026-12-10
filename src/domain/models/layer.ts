@@ -1,3 +1,4 @@
+import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
 import { LayerCoverageMaskTargetsSchema } from './layerCoverageMask';
@@ -379,6 +380,8 @@ export const LayerSchema = z
     maskTargets: LayerCoverageMaskTargetsSchema.optional(),
     /** Per-instance end-effector locks (#1456). Optional so old projects stay byte-identical. */
     endEffectorLocks: CharacterEndEffectorLocksSchema.optional(),
+    /** Sparse instance-only Bone base pose; rest topology belongs to the Character definition. */
+    characterBoneBasePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
     /**
      * Optional bitmap pin-warp mesh (#1460, R-D / R06 prototype). Additive
      * per-Layer authoring data in layer-local image pixels; schema stays
@@ -394,6 +397,12 @@ export const LayerSchema = z
       context.addIssue({
         code: 'custom', path: ['characterPartOverrides'],
         message: 'Character Part overrides require a Character layer.',
+      });
+    }
+    if (layer.characterBoneBasePose && layer.source.kind !== 'character') {
+      context.addIssue({
+        code: 'custom', path: ['characterBoneBasePose'],
+        message: 'Bone base poses require a Character layer.',
       });
     }
     if (layer.animationSourceRange && layer.source.kind !== 'animation') {

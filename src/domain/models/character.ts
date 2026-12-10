@@ -1,3 +1,4 @@
+import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
 import {
   CHARACTER_PART_MAX_SCALE,
@@ -723,26 +724,41 @@ const BodyPosePartV39Schema = z.strictObject({
   properties: z.partialRecord(TransformAnimationPropertySchema, FiniteNumberSchema),
 });
 const BodyPosePartSchema = BodyPosePartV39Schema.extend({
-  /** Center-local pivot used to encode a pose captured from a layered action. */
+  /** Center-local pivot for effective poses; legacy poses without it store relative motion values. */
   referencePivot: ArmPointSchema.optional(),
 });
 
-function bodyPoseSchema<Part extends typeof BodyPosePartV39Schema>(part: Part) {
-  return z.strictObject({ id: IdSchema, name: NameSchema, parts: z.array(part).min(1) }).superRefine(({ parts }, context) => {
-    const ids = new Set<string>();
-    parts.forEach(({ partId, properties }, index) => {
-      const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
-      if (ids.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
-        scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
-        context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
-      }
-      ids.add(partId);
-    });
+function validateBodyPoseParts(
+  { parts }: { parts: readonly z.infer<typeof BodyPosePartV39Schema>[] },
+  context: z.RefinementCtx,
+): void {
+  const ids = new Set<string>();
+  parts.forEach(({ partId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (ids.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
+    }
+    ids.add(partId);
   });
 }
 
-const CharacterBodyPoseV39Schema = bodyPoseSchema(BodyPosePartV39Schema);
-export const CharacterBodyPoseSchema = bodyPoseSchema(BodyPosePartSchema);
+const CharacterBodyPoseV39Schema = z.strictObject({
+  id: IdSchema, name: NameSchema, parts: z.array(BodyPosePartV39Schema).min(1),
+}).superRefine(validateBodyPoseParts);
+
+export const CharacterBodyPoseSchema = z.strictObject({
+  id: IdSchema, name: NameSchema,
+  parts: z.array(BodyPosePartSchema),
+  bones: z.array(z.strictObject({ boneId: IdSchema, pose: CharacterBonePoseValuesSchema })).min(1).optional(),
+}).superRefine(validateBodyPoseParts).superRefine(({ parts, bones }, context) => {
+  if (!parts.length && !bones?.length) {
+    context.addIssue({ code: 'custom', path: ['parts'], message: 'Body poses need at least one Part or Bone.' });
+  }
+  if (bones && new Set(bones.map(({ boneId }) => boneId)).size !== bones.length) {
+    context.addIssue({ code: 'custom', path: ['bones'], message: 'Body poses cannot repeat a Bone.' });
+  }
+});
 
 export const CharacterArmChainSchema = z.object({
   segments: z.array(z.object({
@@ -1106,7 +1122,19 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   vectorSkins: CharacterVectorSkinsSchema,
 })
   .superRefine(validateCharacterBoneTree)
-  .superRefine(validateCharacterVectorSkins);
+  .superRefine(validateCharacterVectorSkins)
+  .superRefine(({ bones, bodyPoses }, context) => {
+    if (!bodyPoses?.some(pose => pose.bones?.length)) return;
+    const boneIds = new Set(bones?.map(bone => bone.id));
+    for (const [poseIndex, pose] of bodyPoses.entries()) {
+      pose.bones?.forEach(({ boneId }, boneIndex) => {
+        if (!boneIds.has(boneId)) context.addIssue({
+          code: 'custom', path: ['bodyPoses', poseIndex, 'bones', boneIndex, 'boneId'],
+          message: 'Body pose references an unknown Bone.',
+        });
+      });
+    }
+  });
 
 function validateExpressionTalkingSources(character: {
   expressionTalkingSources?: Record<string, ExpressionTalkingSource>;

@@ -94,6 +94,8 @@ export interface CharacterCreationSnapshot {
 export interface AdaptivePartsAssemblySnapshot {
   readonly status: 'active';
   readonly kind: 'adaptive-parts';
+  /** Non-persisted entry path; the existing adaptive draft is shared by both views. */
+  readonly workspace?: 'professional';
   readonly sessionId: number;
   readonly generation: number;
   readonly projectId: string;
@@ -347,6 +349,8 @@ interface ActiveCreationSession {
 
 interface ActiveAdaptivePartsSession {
   readonly kind: 'adaptive-parts';
+  /** Non-persisted entry path; the existing adaptive draft is shared by both views. */
+  readonly workspace?: 'professional';
   readonly sessionId: number;
   generation: number;
   baselineSnapshot: EditorProjectSnapshot;
@@ -754,6 +758,23 @@ export class CharacterAssemblySessionStore {
   }
 
   beginAdaptiveParts(characterId: string): AdaptivePartsAssemblyBeginResult {
+    return this.beginAdaptivePartsSession(characterId);
+  }
+
+  beginProfessionalAdaptiveParts(characterId: string): AdaptivePartsAssemblyBeginResult {
+    if (this.active) {
+      return {
+        ok: false,
+        error: new CharacterAssemblyError('stale-session', '请先结束当前角色工作台的编辑。'),
+      };
+    }
+    return this.beginAdaptivePartsSession(characterId, 'professional');
+  }
+
+  private beginAdaptivePartsSession(
+    characterId: string,
+    workspace?: 'professional',
+  ): AdaptivePartsAssemblyBeginResult {
     const hadActiveSession = this.active !== null;
     this.continuityOwner = null;
     this.clearActive();
@@ -779,6 +800,7 @@ export class CharacterAssemblySessionStore {
 
     const session: ActiveAdaptivePartsSession = {
       kind: 'adaptive-parts',
+      ...(workspace ? { workspace } : {}),
       sessionId: ++this.nextSessionId,
       generation: 0,
       baselineSnapshot: snapshot,
@@ -927,7 +949,8 @@ export class CharacterAssemblySessionStore {
     previous: ActiveSession,
   ): previous is ActiveAssemblySession | ActiveAdaptivePartsSession {
     if (previous.kind === 'create') return false;
-    if (this.continuityOwner !== previous.characterId) return false;
+    const professional = previous.kind === 'adaptive-parts' && previous.workspace === 'professional';
+    if (!professional && this.continuityOwner !== previous.characterId) return false;
     // Never trade a genuinely pending draft for workspace continuity.
     if (
       previous.kind === 'edit'
@@ -974,6 +997,7 @@ export class CharacterAssemblySessionStore {
       }
       this.active = {
         kind: 'adaptive-parts',
+        ...(previous.workspace ? { workspace: previous.workspace } : {}),
         sessionId: ++this.nextSessionId,
         generation: 0,
         baselineSnapshot: current,
@@ -1613,6 +1637,7 @@ export class CharacterAssemblySessionStore {
       return {
         status: 'active',
         kind: 'adaptive-parts',
+        ...(active.workspace ? { workspace: active.workspace } : {}),
         sessionId: active.sessionId,
         generation: active.generation,
         projectId: active.projectId,

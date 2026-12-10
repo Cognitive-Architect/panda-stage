@@ -1,5 +1,6 @@
 import { characterBoneProtectedPartIds } from './character-bone-pose';
-import { characterPartInstanceBase, isCharacterPartInstanceSourceAvailable, resolveCharacterPartAttachmentAtTime } from './character-part-instance';
+import { resolveCharacterPartInstanceBaseSource, resolveCharacterPartAttachmentAtTime } from './character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from './character-part-instance-deformation';
 import { evaluateShotAtTime, hasFlaGraphicTemporalPlayback, normalizeShotTimeMs, resolveAnimationPlaybackFrameState, type EvaluatedShot } from './evaluate-shot-at-time';
 import { evaluateFlaGraphicVisual, type EvaluatedFlaGraphicNode } from './evaluate-fla-graphic';
 import { findFlaExtractedShapeRegionByPath } from './fla-shape-vector';
@@ -51,17 +52,14 @@ export function resolveCharacterPartGraphicOccurrence(
   const characterId = layer.source.characterId;
   const character = project.characters.find(entry => entry.id === characterId);
   if (character?.mode !== 'adaptive-parts' || characterBoneProtectedPartIds(character).has(partId)) return null;
-  const reference = characterPartInstanceBase(project, layer, character, partId);
+  const reference = resolveCharacterPartInstanceBaseSource(layer, character, partId);
   if (!reference) return null;
   const shotTimeMs = normalizeShotTimeMs(requestedTimeMs, shot.durationMs);
   const active = resolveCharacterPartAttachmentAtTime(shot.timelineEvents, layer.id, partId, shotTimeMs);
-  const baseVisual = layer.characterPartOverrides?.[partId]?.visual;
-  const event = active?.attachment.kind === 'source' && isCharacterPartInstanceSourceAvailable(project, active.attachment.visual.source)
-    ? active : undefined;
-  const base = baseVisual && isCharacterPartInstanceSourceAvailable(project, baseVisual.source) ? baseVisual : undefined;
-  const visual = event?.attachment.kind === 'source' ? event.attachment.visual : base;
+  const { origin, visual } = resolveCharacterPartInstanceVisualSelection(project, layer, character, partId, active ?? undefined);
+  const event = origin === 'event' ? active : undefined;
   const inherited = !visual;
-  const source = visual?.source ?? reference.source;
+  const source = visual?.source ?? reference;
   // A peeled vector region does not own the surrounding Graphic's occurrence.
   // An actively skinned Part is not a rigid matrix projection.
   if (source?.kind !== 'fla-graphic' || source.regionRef || source.regionVector ||

@@ -1779,6 +1779,9 @@ export function buildImportedProjectCandidate(options: {
               ? { referencePivot: { ...entry.referencePivot } }
               : {}),
           })),
+          // Bone IDs are scoped to the source Character and remain stable in
+          // the imported Character, just like skin and template Bone targets.
+          ...(pose.bones ? { bones: structuredClone(pose.bones) } : {}),
         }),
       );
       const armChain = character.armChain

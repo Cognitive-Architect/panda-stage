@@ -195,6 +195,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const restXInput = boneDetails.querySelector<HTMLInputElement>('input[aria-label="静止位置 X"]')!;
       expect(restXInput).not.toBeNull();
@@ -308,6 +310,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const minDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最小角 °"]')!;
       const maxDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最大角 °"]')!;
@@ -541,6 +545,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const poseX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="位移 X"]')!;
       const restX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="静止位置 X"]')!;
