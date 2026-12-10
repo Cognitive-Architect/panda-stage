@@ -20,8 +20,8 @@ describe('Issue #447 subtitle authoring and AudioClip UX correction', () => {
     expect(batch).not.toContain('解析统计');
     expect(batch).not.toContain('dialogue-batch-stats');
     expect(batch).not.toContain('dialogue-authoring-cancel');
-    expect(batch).toContain('`添加 ${resolution.readyCount} 条字幕`');
-    expect(batch).toContain('`还有 ${pendingCount} 条待确认`');
+    expect(batch).toContain('`添加 ${plainRows.length} 条待安排对白`');
+    expect(batch).toContain('`${pendingCount} 条待确认`');
   });
 
   it('keeps deterministic parsing and resolves only problem rows inline with human copy', () => {

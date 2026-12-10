@@ -166,13 +166,20 @@ describe('Issue #495 Character visual identity parity', () => {
     expect(batch).toContain(
       'draft.setBatchMapping(line.lineNumber, characterId)',
     );
-    expect(batch).not.toContain('<select');
+    // The native select controls only arrangement mode; role resolution
+    // still goes through CharacterIdentityPicker with thumbnails.
+    expect(batch.match(/<select\b/gu)).toHaveLength(1);
+    expect(batch).toContain('<select value={scheduleMode}');
 
     // VOICE-01: every Inspector speaker field now routes through the single
     // DialogueSpeakerControl owner, which itself renders the existing
     // CharacterIdentityPicker. The Character identity owner did not change.
     expect(inspector.match(/<DialogueSpeakerControl/gu)).toHaveLength(4);
-    expect(inspector).not.toContain('<select');
+    // The new selects are for stage-instance binding and style-edit scope,
+    // not parallel Character identity selectors.
+    expect(inspector.match(/<select\b/gu)).toHaveLength(2);
+    expect(inspector).toContain("value={dialogue.speakerLayerId === null");
+    expect(inspector).toContain("value={subtitleEditScope === 'character'");
     expect(speakerControl.match(/<CharacterIdentityPicker/gu)).toHaveLength(1);
     expect(inspector).toContain('useCharacterAvatarThumbnails');
     expect(inspector).toContain('characterId,');

@@ -38,7 +38,7 @@ describe('Issue #443 Subtitle UI Correction 01 — pending list inline selection
     // # 01-B. Selecting a card must NOT enter a visible subpage. The list
     // stays visible; the selected card gets an inline action row.
     expect(sheet).toContain(
-      'const displayedUntimedDialogues = untimedDialogues;',
+      'const displayedUntimedDialogues = untimedDialogues.filter(matchesSearch);',
     );
     expect(sheet).not.toContain(
       'unifiedTaskTray && !rightWorkspace && selectedUntimedDialogue',
@@ -113,7 +113,7 @@ describe('Issue #443 Subtitle UI Correction 01 — pending list inline selection
     expect(sheet).toContain('data-pending-card-select="true"');
     // The selected card is still the touch entry point — selecting a card
     // does not initiate drag.
-    expect(sheet).toContain('onClick={() => handleSelectDialogue(dialogue.id)}');
+    expect(sheet).toContain('else handleSelectDialogue(dialogue.id);');
   });
 
   it('selection alone causes no Project/History mutation and introduces no second owner', () => {

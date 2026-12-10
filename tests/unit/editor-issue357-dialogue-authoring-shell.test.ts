@@ -154,7 +154,7 @@ describe('Issue #357 State D/E unified subtitle authoring shell', () => {
     expect(batch).not.toContain('没找到这个角色');
     expect(batch).not.toContain('data-testid="dialogue-batch-stats"');
     expect(batch).not.toContain('解析统计');
-    expect(batch).toContain('disabled={!resolution.allResolved}');
+    expect(batch).toContain('disabled={plainRows.length === 0}');
     expect(batch).toContain('onSuccess();');
     expect(batch).not.toContain('CharacterStore');
     expect(batch).not.toContain('updateProject');

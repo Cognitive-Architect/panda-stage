@@ -358,3 +358,24 @@ describe('WF-01 DialogueBatchPaste R1 & R2 UI regressions', () => {
     expect(selectByTestId('dialogue-batch-audio-2').value).toBe(audio3.id);
   });
 });
+
+it('commits only valid new untimed rows and leaves unresolved source intact', async () => {
+  const projectRoot = 'D:/p63-plain-partial.pandastage';
+  editorProjectStore.open(projectRoot, makeProject([]));
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  draft.setBatchRaw('熊猫：先写这一句\n未知角色：我稍后确认');
+  const onSuccess = vi.fn();
+  const onPartialSuccess = vi.fn();
+  await act(async () => root.render(createElement(DialogueBatchPaste, { draft, onSuccess, onPartialSuccess })));
+  expect(buttonByTestId('dialogue-batch-commit').disabled).toBe(false);
+  await act(async () => buttonByTestId('dialogue-batch-commit').click());
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues)
+    .toMatchObject([{ text: '先写这一句', startMs: 0, endMs: 0 }]);
+  expect(draft.getSnapshot().batchRaw).toBe('未知角色：我稍后确认');
+  expect(onSuccess).not.toHaveBeenCalled();
+  expect(onPartialSuccess).toHaveBeenCalledOnce();
+  await act(async () => { editorProjectStore.undo(); });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toHaveLength(0);
+});

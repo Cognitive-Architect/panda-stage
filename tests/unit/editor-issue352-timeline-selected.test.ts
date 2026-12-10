@@ -54,7 +54,7 @@ describe('Issue #352 Timeline State B selected untimed subtitle', () => {
     expect(sheet).toContain("const showInlineActions = timelineState === 'timeline-untimed-selected'");
     expect(sheet).toContain('aria-pressed={selected}');
     expect(sheet).toContain('dialogue-untimed-affordance');
-    expect(sheet).toContain('selected && showInlineActions');
+    expect(sheet).toContain('dialogue.id === selectedDialogueId && showInlineActions');
     expect(sheet).toContain('data-testid="dialogue-untimed-action-strip"');
     expect(sheet).toContain('data-testid="dialogue-untimed-arrange"');
     // Issue #443 Correction 01: the selected action row uses the approved
@@ -66,7 +66,7 @@ describe('Issue #352 Timeline State B selected untimed subtitle', () => {
     expect(sheet).not.toContain('data-testid="dialogue-untimed-cancel"');
     expect(sheet).toContain('dialogueSelectionStore.clear()');
     expect(row.indexOf('data-testid="dialogue-untimed-arrange"')).toBeGreaterThan(
-      row.indexOf('selected && showInlineActions'),
+      row.indexOf('dialogue.id === selectedDialogueId && showInlineActions'),
     );
   });
 

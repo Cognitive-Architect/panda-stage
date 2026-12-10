@@ -481,7 +481,7 @@ describe('Product Preview mouth projection - Phase 3 B', () => {
     )?.assetId).toBe(IDS.assetChar);
   });
 
-  it('keeps Character-based Mouth ownership across two occurrences', () => {
+  it('keeps duplicate occurrences neutral unless the Dialogue binds one instance', () => {
     const base = buildMouthProject();
     const shot = base.shots[0]!;
     const secondId = '60000000-0000-4000-8000-000000000305';
@@ -496,12 +496,16 @@ describe('Product Preview mouth projection - Phase 3 B', () => {
         ],
       }],
     });
+    const ambiguous = layerAsset(project, 320, DIALOGUE_A_ID).layers;
+    expect(ambiguous.find(({ id }) => id === IDS.layerChar)?.assetId).toBe(IDS.assetChar);
+    expect(ambiguous.find(({ id }) => id === secondId)?.assetId).toBe(IDS.assetChar);
+    project.shots[0]!.dialogues[0]!.speakerLayerId = IDS.layerChar;
     for (const [timeMs, assetId] of [
       [320, MOUTH_A_ID], [480, IDS.assetChar],
     ] as const) {
       const layers = layerAsset(project, timeMs, DIALOGUE_A_ID).layers;
       expect(layers.find((layer) => layer.id === IDS.layerChar)?.assetId).toBe(assetId);
-      expect(layers.find((layer) => layer.id === secondId)?.assetId).toBe(assetId);
+      expect(layers.find((layer) => layer.id === secondId)?.assetId).toBe(IDS.assetChar);
     }
   });
 });
@@ -540,7 +544,9 @@ describe('Product Preview mouth integration - Phase 3 C', () => {
     expect(overlay).toContain('evaluateShotAtTime(');
     expect(overlay).toContain('evaluateSubtitleAtTime(cues, evaluatedShot.timeMs)');
     expect(overlay).toContain('projectProductPreviewDialogue(');
-    expect(overlay).toContain('activeCue?.id ?? null');
+    expect(overlay).not.toContain('activeCue?.id ?? null');
+    expect(overlay).toContain('resolveActiveSubtitleCaptions(');
+    expect(overlay).toMatch(/projectProductPreviewDialogue\(\s*project,\s*shot,\s*evaluatedShot,\s*undefined,/u);
     expect(overlay).toContain('evaluatedShot={renderedShot}');
     expect(overlay).not.toContain('mouthTime');
     expect(overlay).not.toContain('mouthStore');
