@@ -101,6 +101,33 @@ describe('#1655 explicit native action transactions', () => {
     expect(project.shots[0]!.timelineEvents).toEqual([originalMove, opacity]);
   });
 
+  it('restores the original expression at the exact end of a partial replacement', () => {
+    const project = buildProject();
+    const original: TimelineEvent = { id: crypto.randomUUID(), layerId: IDS.layerChar, type: 'expression',
+      startMs: 250, endMs: 1500, expressionId: IDS.expressionAngry };
+    project.shots[0]!.timelineEvents = [original];
+    const input = request({
+      presetId: 'expression-switch', layerIds: [IDS.layerChar],
+      params: { startMs: 625, durationMs: 500, expressionId: IDS.expressionNormal },
+    });
+    expect(transformActionPresetBatchApplication(project, input)).toMatchObject({
+      ok: false, skipped: [{ layerId: IDS.layerChar, code: 'conflict' }],
+    });
+    const moved = transformActionPresetBatchApplication(project, {
+      ...input, params: { ...input.params, startMs: 1750 },
+    });
+    expect(moved).toMatchObject({ ok: true, skipped: [] });
+    if (!moved.ok) throw new Error(moved.errors.join(' '));
+    expect(moved.project.shots[0]!.timelineEvents).toContainEqual(original);
+    const replaced = transformActionPresetBatchApplication(project, { ...input, conflict: 'replace' });
+    if (!replaced.ok) throw new Error(replaced.errors.join(' '));
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(replaced.project)));
+    expect([624, 625, 1124, 1125, 1500, 1550].map((time) => at(reopened, time, IDS.layerChar).currentExpressionId))
+      .toEqual([IDS.expressionAngry, IDS.expressionNormal, IDS.expressionNormal,
+        IDS.expressionAngry, IDS.expressionAngry, IDS.expressionAngry]);
+    expect(project.shots[0]!.timelineEvents).toEqual([original]);
+  });
+
   it('restores the previous held value after replacing an entirely contained legacy opacity event', () => {
     const project = buildProject();
     const original: TimelineEvent = { id: crypto.randomUUID(), layerId: IDS.layerAsset, type: 'opacity',

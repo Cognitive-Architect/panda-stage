@@ -260,9 +260,20 @@ describe('#1656 action reuse', () => {
     const handle = container.querySelector<HTMLButtonElement>('button[draggable="true"]')!;
     const to = container.querySelectorAll('li')[1]!;
     const transfer = new DataTransfer();
+    // Happy DOM aliases DragEvent to Event and ignores dataTransfer in its
+    // constructor. Attach the one drag store shared across the browser events.
+    const dispatchDrag = (target: HTMLElement, type: 'dragstart' | 'dragover' | 'drop') => {
+      const event = Object.assign(new Event(type, { bubbles: true, cancelable: true }), { dataTransfer: transfer });
+      target.dispatchEvent(event);
+      return event;
+    };
     await act(async () => {
-      handle.dispatchEvent(new DragEvent('dragstart', { dataTransfer: transfer, bubbles: true }));
-      to.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
+      dispatchDrag(handle, 'dragstart');
+      expect(transfer.effectAllowed).toBe('move');
+      expect(transfer.getData('application/x-panda-recipe-step')).toBe(first.id);
+      expect(dispatchDrag(to, 'dragover').defaultPrevented).toBe(true);
+      expect(transfer.dropEffect).toBe('move');
+      expect(dispatchDrag(to, 'drop').defaultPrevented).toBe(true);
     });
     await click('保存配方');
     expect(projectNow().actionRecipes?.[0]).toEqual({ ...recipe, steps: [second, first] });

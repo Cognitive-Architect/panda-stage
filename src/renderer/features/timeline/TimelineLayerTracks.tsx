@@ -947,7 +947,9 @@ export function TimelineLayerTracks({
                     event.stopPropagation();
                     const presetId = readActionPresetDrag(event.dataTransfer);
                     const offset = event.clientX - event.currentTarget.getBoundingClientRect().left;
-                    const dropTime = resolveTimelineFrameTime(pxToTime(offset, pixelsPerMs), shot.durationMs, snapshot.project.fps);
+                    const dropTime = resolveTimelineFrameTime(
+                      pxToTime(offset, pixelsPerMs), shot.durationMs - 1, snapshot.project.fps,
+                    );
                     if (!presetId || !actionWorkbench.openPreset(presetId, layer.id, dropTime)) {
                       setError('动作拖放已过期，或目标不适用。');
                     }

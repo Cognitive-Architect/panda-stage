@@ -138,6 +138,37 @@ describe('#1657 ordinary image space tools', () => {
     expect(hiddenShot.layers.find(({ id }) => id === original.id)?.shotMotion).toEqual(original.shotMotion);
   });
 
+  it('tiles a translated and scaled image without reusing its motion and locally rejects a rotated template', () => {
+    const layers = new LayerService();
+    const project = withImageMotion(40);
+    const shot = project.shots[0]!;
+    const template = shot.layers.find(({ id }) => id === IDS.layerAsset)!;
+    // A 640×640 image now fills a 480×540 tile; its world position
+    // and native motion remain properties of the source only.
+    template.x = 700;
+    template.y = 300;
+    template.scaleX = 0.75;
+    template.scaleY = 0.84375;
+    const staticResult = layers.generateBackgroundTiles(project, shot.id, template.id, { mode: 'static', startTimeMs: 500 });
+    expect(staticResult.layers.map(({ x, y }) => [x, y]))
+      .toEqual([270, 810].flatMap((y) => [240, 720, 1200, 1680].map((x) => [x, y])));
+    const loop = layers.generateBackgroundTiles(project, shot.id, template.id, {
+      mode: 'loop', direction: 'right', startTimeMs: 500, periodFrames: 24,
+    });
+    for (const result of [staticResult, loop]) {
+      const generatedShot = result.project.shots[0]!;
+      const evaluated = evaluateShotAtTime(generatedShot, 500, result.project);
+      expect(evaluated.layers.find(({ id }) => id === template.id)).toMatchObject({ x: 740, y: 300 });
+      expect(generatedShot.layers.find(({ id }) => id === template.id)).toMatchObject({
+        x: 700, y: 300, shotMotion: template.shotMotion,
+      });
+      expect(result.layers.every(({ scaleX, scaleY }) => scaleX === 0.75 && scaleY === 0.84375)).toBe(true);
+    }
+    template.rotationDeg = 15;
+    expect(() => layers.generateBackgroundTiles(project, shot.id, template.id, { mode: 'static' })).toThrow('旋转为 0°');
+    expect(project.shots[0]!.layers.find(({ id }) => id === template.id)).toBe(template);
+  });
+
   it('shows live real geometry for a fixed template and commits the same image layout once, with Undo/Redo', async () => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
     const project = imageProject();

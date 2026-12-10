@@ -5,8 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../../src/domain';
 import { BuiltinActionWorkspace } from '../../src/renderer/features/actions/BuiltinActionWorkspace';
 import {
-  currentActionScope, hasActionPresetDrag, readActionPresetDrag, writeActionPresetDrag,
+  ActionWorkbenchContext, currentActionScope, hasActionPresetDrag, readActionPresetDrag, writeActionPresetDrag,
 } from '../../src/renderer/features/actions/actionWorkbench';
+import { TimelineLayerTracks } from '../../src/renderer/features/timeline/TimelineLayerTracks';
+import { buildTimelineTrackProjection } from '../../src/renderer/features/timeline/timelineTrackModel';
 import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -87,6 +89,42 @@ describe('#1655 action workbench', () => {
       await act(async () => root.unmount());
       mount.remove();
       context.mockRestore();
+    }
+  });
+
+  it('lands a timeline action on the last playable frame rather than the shot-end boundary', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    editorProjectStore.open('/tmp/action-workbench-timeline', buildProject());
+    shotStore.select(IDS.shot);
+    selectionStore.select(IDS.layerChar);
+    const snapshot = editorProjectStore.getSnapshot()!;
+    const shot = snapshot.project.shots[0]!;
+    const { objects } = buildTimelineTrackProjection({ project: snapshot.project, shot, selectedLayerId: IDS.layerChar });
+    const openPreset = vi.fn(() => true);
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    const root = createRoot(mount);
+    try {
+      await act(async () => root.render(createElement(ActionWorkbenchContext.Provider, {
+        value: { openPreset, openLibrary: vi.fn(), quickApply: vi.fn(), previewPreset: vi.fn(), stagePick: null },
+      }, createElement(TimelineLayerTracks, {
+        objects, shot, snapshot, scopeKey: 'timeline', expandedTrackIds: [], currentTimeMs: 750,
+        timeDisplayMode: 'frames', pixelsPerMs: 0.1, trackWidth: 300, disabled: false,
+      }))));
+      const target = mount.querySelector(`[data-track-content="layer-summary"][data-layer-id="${IDS.layerAsset}"]`)!;
+      const dataTransfer = new DataTransfer();
+      writeActionPresetDrag(dataTransfer, 'fade-in');
+      const drop = new MouseEvent('drop', { bubbles: true, cancelable: true, clientX: 299 });
+      Object.assign(drop, { dataTransfer });
+      await act(async () => { target.dispatchEvent(drop); });
+      expect(drop.defaultPrevented).toBe(true);
+      expect(openPreset).toHaveBeenCalledExactlyOnceWith('fade-in', IDS.layerAsset, 2958);
+      expect(editorProjectStore.getSnapshot()).toBe(snapshot);
+      expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+      expect(selectionStore.getSelectedLayerId()).toBe(IDS.layerChar);
+    } finally {
+      await act(async () => root.unmount());
+      mount.remove();
     }
   });
 
