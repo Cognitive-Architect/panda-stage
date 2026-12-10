@@ -1,3 +1,4 @@
+import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageOverlay';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import type { DialogueSilence } from '../../shared/dialogue-silence';
@@ -12,6 +13,7 @@ export interface CanvasWorkspaceProps {
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   staticArrayDraft?: StaticArrayStageDraft | null;
+  dynamicToolGuide?: DynamicToolGuide;
   dialogueSilence?: DialogueSilence;
   showHeading?: boolean;
   showToolbar?: boolean;
@@ -29,6 +31,7 @@ export function CanvasWorkspace({
   curveDraft,
   curveMotionDraft,
   staticArrayDraft,
+  dynamicToolGuide,
   dialogueSilence,
   showHeading = true,
   objectToolbarSuspended,
@@ -48,6 +51,7 @@ export function CanvasWorkspace({
         curveDraft={curveDraft}
         curveMotionDraft={curveMotionDraft}
         staticArrayDraft={staticArrayDraft}
+        dynamicToolGuide={dynamicToolGuide}
         dialogueSilence={dialogueSilence}
         showHeading={showHeading}
         objectToolbarSuspended={objectToolbarSuspended}

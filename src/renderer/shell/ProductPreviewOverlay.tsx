@@ -129,6 +129,7 @@ export function ProductPreviewOverlay({
     [project, shotId],
   );
   const [range, setRange] = useState<ProductPreviewRange>(initialRange);
+  const rangeShotRef = useRef(currentShot?.id);
   // Playback position and transport flag: the ONLY temporal state in the app
   // that belongs to the preview. Both die with the overlay.
   const [timeMs, setTimeMs] = useState(() => clampProductPreviewTime(initialTimeMs,
@@ -395,9 +396,12 @@ export function ProductPreviewOverlay({
   }, [commitTransportState, project.id]);
 
   useLayoutEffect(() => {
-    if (range !== 'shot') return;
-    // Current Shot is a Preview-local range. A change in editor selection
-    // starts that range over without mutating the selection itself.
+    const nextShotId = currentShot?.id;
+    const previousShotId = rangeShotRef.current;
+    rangeShotRef.current = nextShotId;
+    if (range !== 'shot' || previousShotId === nextShotId) return;
+    // Switching the shot restarts its transport; mounting a draft retains
+    // the authorized tool start. Explicit range switches already reset it.
     commitTransportState(
       { timeMs: 0, playing: false, repositionAudio: true },
       window.performance.now(),

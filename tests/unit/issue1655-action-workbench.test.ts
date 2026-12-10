@@ -7,6 +7,7 @@ import { BuiltinActionWorkspace } from '../../src/renderer/features/actions/Buil
 import {
   currentActionScope, hasActionPresetDrag, readActionPresetDrag, writeActionPresetDrag,
 } from '../../src/renderer/features/actions/actionWorkbench';
+import { ProductPreviewOverlay } from '../../src/renderer/shell/ProductPreviewOverlay';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -56,6 +57,36 @@ describe('#1655 action workbench', () => {
     } finally {
       await act(async () => root.unmount());
       mount.remove();
+    }
+  });
+
+  it('opens at the draft start and restarts the transport when the preview shot changes', async () => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const context = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation((() => new Proxy({
+      measureText: () => ({ width: 0 }),
+      getImageData: () => ({ data: new Uint8ClampedArray(4) }),
+    }, { get: (target, prop) => Reflect.get(target, prop) ?? (() => undefined) })) as typeof HTMLCanvasElement.prototype.getContext);
+    const raw = buildProject();
+    const first = { ...raw.shots[0]!, layers: [], backgroundLayerId: null };
+    const second = { ...first, id: crypto.randomUUID() };
+    const project = { ...raw, assets: [], animations: [], characters: [], voiceProfiles: [], shots: [first, second] };
+    const mount = document.createElement('div');
+    document.body.append(mount);
+    const root = createRoot(mount);
+    const props = {
+      projectRoot: '/tmp/action-preview-fixture', project, draftProject: project,
+      initialRange: 'shot' as const, initialTimeMs: 750, autoCameraEnabled: false, surfaceActive: false,
+      onAutoCameraChange: vi.fn(), onHandoffReady: vi.fn(), onClose: vi.fn(),
+    };
+    try {
+      await act(async () => root.render(createElement(ProductPreviewOverlay, { ...props, shotId: first.id })));
+      expect(mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time')).toBe('750');
+      await act(async () => root.render(createElement(ProductPreviewOverlay, { ...props, shotId: second.id })));
+      expect(mount.querySelector('[data-preview-time]')?.getAttribute('data-preview-time')).toBe('0');
+    } finally {
+      await act(async () => root.unmount());
+      mount.remove();
+      context.mockRestore();
     }
   });
 

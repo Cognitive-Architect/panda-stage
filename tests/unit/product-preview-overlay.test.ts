@@ -459,7 +459,7 @@ describe('product preview overlay contract', () => {
     expect(overlay).toContain(
       'if (projectIdRef.current === project.id) return;',
     );
-    expect(overlay).toContain("if (range !== 'shot') return;");
+    expect(overlay).toContain("if (range !== 'shot' || previousShotId === nextShotId) return;");
     expect(overlay).toContain(
       '{ timeMs: 0, playing: false, repositionAudio: true }',
     );
@@ -521,7 +521,8 @@ describe('product preview overlay contract', () => {
   it('owns only its local playback state and no second project tree', () => {
     const overlay = readSource(OVERLAY_PATH);
 
-    expect(overlay).toContain('const [timeMs, setTimeMs] = useState(0)');
+    expect(overlay).toContain('const [timeMs, setTimeMs] = useState(() => clampProductPreviewTime(initialTimeMs,');
+    expect(overlay).toContain('initialTimeMs = 0,');
     expect(overlay).toContain(
       'const [range, setRange] = useState<ProductPreviewRange>(initialRange)',
     );

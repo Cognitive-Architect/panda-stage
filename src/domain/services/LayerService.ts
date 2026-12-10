@@ -338,6 +338,26 @@ export type LayerServiceErrorCode =
   | 'NATIVE_GRAPHIC_GROUP_UNSUPPORTED'
   | 'NATIVE_GRAPHIC_UNGROUP_UNSUPPORTED';
 
+/** Graphics retain their frozen basis; independent images and raster animations use live root motion. */
+export function resolveDynamicToolTemplate(
+  project: Project,
+  layer: Layer,
+): { readonly graphic?: FlaGraphicDefinition } | undefined {
+  const source = layer.source;
+  const definition = source.kind === 'animation' && layer.animationPlayback
+    ? project.animations.find(({ id }) => id === source.animationId)
+    : undefined;
+  if (definition && isFlaGraphicDefinition(definition)) return { graphic: definition };
+  // A world-space generated trajectory cannot share a parent's live local
+  // transform or be represented as an independently reusable coverage mask.
+  if (layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset ||
+      layer.cameraSpace === 'screen' || layer.depth !== undefined || layer.depthKeys?.length ||
+      layer.maskTargets || layer.pinWarp || layer.animationTimeLink) return undefined;
+  if (definition || (source.kind === 'asset' &&
+      project.assets.some(({ id, kind }) => id === source.assetId && kind === 'image'))) return {};
+  return undefined;
+}
+
 export class LayerServiceError extends Error {
   constructor(
     readonly code: LayerServiceErrorCode,
@@ -4393,7 +4413,7 @@ export class LayerService {
   }
 
   generateOrbitFlight(project: Project, shotId: string, layerId: string, input: OrbitFlightInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '环绕飞行');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '环绕飞行');
     const { count, referenceLayerIds, startFrame, durationFrames } = input;
     if (!Number.isInteger(count) || count < 1 || count > 8 ||
       !Number.isFinite(input.radiusX) || input.radiusX <= 0 ||
@@ -4404,7 +4424,7 @@ export class LayerService {
       throw new Error('请检查飞行数量、椭圆半径、起始角和朝向。');
     }
     const lastFrame = validateBakeFrames(shot, startFrame, durationFrames, 0, count, 4);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     const referenceIds = new Set(referenceLayerIds);
     const referenceLayers = shot.layers.filter((entry) => referenceIds.has(entry.id)).sort((a, b) => a.zIndex - b.zIndex);
     if (referenceIds.size < 1 || referenceIds.size > 2 || referenceIds.size !== referenceLayerIds.length ||
@@ -4451,7 +4471,7 @@ export class LayerService {
   }
 
   generateConvergingFlight(project: Project, shotId: string, layerId: string, input: ConvergingFlightInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '万剑归宗');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '万剑归宗');
     const { count, startFrame, durationFrames, staggerFrames, radius, startAngleDeg, seed } = input;
     if (!Number.isInteger(count) || count < 1 || count > 32 ||
       !Number.isFinite(radius) || radius <= 0 || !Number.isFinite(startAngleDeg) ||
@@ -4461,7 +4481,7 @@ export class LayerService {
       throw new Error('请检查数量、半径、起始角、弯曲幅度、种子及朝向。');
     }
     const lastFrame = validateBakeFrames(shot, startFrame, durationFrames, staggerFrames, count);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     const target = validateLayerPosition(input.target ?? { x: context.pose.x, y: context.pose.y });
     const distribution = sampleRadialBurstInstances({
       count, center: target, radius, startAngleDeg, seed, maxRotationDeg: 0,
@@ -4488,7 +4508,7 @@ export class LayerService {
   }
 
   generateDiffusionGhosts(project: Project, shotId: string, layerId: string, input: DiffusionGhostInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '扩散虚影');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '扩散虚影');
     const { count, startFrame, durationFrames, staggerFrames, maxScale, decay } = input;
     if (!Number.isInteger(count) || count < 3 || count > 8 ||
       !Number.isFinite(maxScale) || maxScale <= 1 ||
@@ -4496,7 +4516,7 @@ export class LayerService {
       throw new Error('请使用 3–8 个虚影、大于 1 的放大倍数及 0 到 1 之间的非零衰减系数。');
     }
     validateBakeFrames(shot, startFrame, durationFrames, staggerFrames, count);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     validateLayerScale(context.pose.scaleX * maxScale);
     validateLayerScale(context.pose.scaleY * maxScale);
     const position = { x: context.pose.x, y: context.pose.y };
@@ -4540,11 +4560,26 @@ export class LayerService {
     return this.commitGraphicBake(project, shot, layers, created, events);
   }
 
-  private prepareGraphicBake(project: Project, shot: Shot, source: Layer, startFrame: number) {
+  private assertDynamicToolSource(project: Project, shotId: string, layerId: string, featureLabel: string) {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    const template = resolveDynamicToolTemplate(project, layer);
+    if (!template) {
+      throw new LayerServiceError(
+        layer.source.kind === 'animation' ? 'FLA_GRAPHIC_REQUIRED' : 'ANIMATION_LAYER_REQUIRED',
+        `${featureLabel}需要可独立生成的图片或动画图层。`,
+      );
+    }
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    return { shot, layer, ...template };
+  }
+
+  private prepareGraphicBake(project: Project, shot: Shot, source: Layer, startFrame: number, graphic?: FlaGraphicDefinition) {
     const evaluated = evaluateShotAtTime(shot, frameTimeMs(startFrame), project);
     const pose = evaluated.layers.find((entry) => entry.id === source.id);
     if (!pose?.visible || pose.opacity <= 0) throw new Error('模板在起帧不可见，请选择可见的模板或调整起帧。');
-    const basis = createLayerAnimationClip(project, shot.id, source.id).graphicBasis!;
+    const basis = graphic ? createLayerAnimationClip(project, shot.id, source.id).graphicBasis : undefined;
     const baseTransform: LayerBasePose = {
       ...clampLayerPosition({ x: pose.x, y: pose.y }),
       rotationDeg: normalizeLayerRotation(pose.rotationDeg),
@@ -4568,7 +4603,7 @@ export class LayerService {
     const { source, usedIds, basis, baseTransform, pose } = context;
     const duplicate = this.buildDuplicatedAnimationLayer(source, context.internalEvents, usedIds, baseTransform, 0, name);
     const target = { kind: 'layer' as const, layerId: duplicate.layer.id };
-    const pivot = layerPivotLocalOffset(basis.pivot, basis.sourceCanvas);
+    const pivot = basis ? layerPivotLocalOffset(basis.pivot, basis.sourceCanvas) : { x: 0, y: 0 };
     const first = samples[0]!;
     const trackSamples = first.frame === 0 ? samples : [{ ...first, frame: 0 }, ...samples];
     const offsetX: AnimationKey[] = [];
@@ -4606,7 +4641,7 @@ export class LayerService {
     }
     const layer: Layer = {
       ...duplicate.layer, ...baseTransform, flipX: pose.flipX, opacity: pose.opacity, visible: false,
-      shotMotion: { graphicBasis: { ...basis, target, baseTransform }, tracks },
+      shotMotion: { ...(basis ? { graphicBasis: { ...basis, target, baseTransform } } : {}), tracks },
     };
     const addedEvents = events.map((event): TimelineEvent => {
       const id = this.nextUniqueId(usedIds);
@@ -4727,26 +4762,7 @@ export class LayerService {
     layerId: string,
     input: AfterimageInput,
   ): GenerateAfterimagesResult {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-      throw new LayerServiceError(
-        'ANIMATION_LAYER_REQUIRED',
-        '只能对 FLA 图形动画图层生成残影。',
-      );
-    }
-    const animationId = layer.source.animationId;
-    const definition = project.animations.find(
-      (candidate) => candidate.id === animationId,
-    );
-    if (!definition || !isFlaGraphicDefinition(definition)) {
-      throw new LayerServiceError(
-        'FLA_GRAPHIC_REQUIRED',
-        '位置残影仅支持 FLA 图形（Graphic）动画图层。',
-      );
-    }
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '位置残影');
 
     const { count, delayFrames, decay, startFrame, endFrame } = input;
     if (
@@ -4853,19 +4869,15 @@ export class LayerService {
         event.type !== 'visibility',
     );
     const baseClipTemplate: ShotMotion =
-      layer.shotMotion?.graphicBasis
-        ? structuredClone(layer.shotMotion)
-        : createLayerAnimationClip(project, shot.id, layer.id);
+      graphic && !layer.shotMotion?.graphicBasis ? createLayerAnimationClip(project, shot.id, layer.id)
+        : layer.shotMotion ? structuredClone(layer.shotMotion) : { tracks: [] };
     const nonPositionTracks = baseClipTemplate.tracks.filter(
       (track) =>
         track.property !== 'transform.offsetX' &&
         track.property !== 'transform.offsetY',
     );
-    const basisTemplate = baseClipTemplate.graphicBasis!;
-    const localPivot = layerPivotLocalOffset(
-      basisTemplate.pivot,
-      basisTemplate.sourceCanvas,
-    );
+    const basisTemplate = baseClipTemplate.graphicBasis;
+    const localPivot = basisTemplate ? layerPivotLocalOffset(basisTemplate.pivot, basisTemplate.sourceCanvas) : { x: 0, y: 0 };
 
     const nextFrameAfterEndMs = frameTimeMs(endFrame + 1);
     const hideAfterEndMs =
@@ -5130,26 +5142,7 @@ export class LayerService {
     layerId: string,
     input: RadialBurstInput,
   ): GenerateRadialBurstResult {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-      throw new LayerServiceError(
-        'ANIMATION_LAYER_REQUIRED',
-        '只能对 FLA 图形动画图层生成径向爆炸。',
-      );
-    }
-    const animationId = layer.source.animationId;
-    const definition = project.animations.find(
-      (candidate) => candidate.id === animationId,
-    );
-    if (!definition || !isFlaGraphicDefinition(definition)) {
-      throw new LayerServiceError(
-        'FLA_GRAPHIC_REQUIRED',
-        '径向爆炸仅支持 FLA 图形（Graphic）动画图层。',
-      );
-    }
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '径向爆炸');
 
     const {
       count,
@@ -5257,22 +5250,9 @@ export class LayerService {
     const initFlipX = evaluatedAtStart.flipX;
     const initOpacity = clampAlpha01(evaluatedAtStart.opacity);
 
-    const sourceCanvas =
-      layer.shotMotion?.graphicBasis
-        ? { ...layer.shotMotion.graphicBasis!.sourceCanvas }
-        : {
-            width: definition.source.canvas.width,
-            height: definition.source.canvas.height,
-          };
-    const pivot =
-      layer.shotMotion?.graphicBasis
-        ? { ...layer.shotMotion.graphicBasis!.pivot }
-        : {
-            space: 'target-local' as const,
-            x: sourceCanvas.width / 2,
-            y: sourceCanvas.height / 2,
-          };
-    const localPivot = layerPivotLocalOffset(pivot, sourceCanvas);
+    const graphicBasis = graphic ? createLayerAnimationClip(project, shotId, layerId).graphicBasis : undefined;
+    const localPivot = graphicBasis
+      ? layerPivotLocalOffset(graphicBasis.pivot, graphicBasis.sourceCanvas) : { x: 0, y: 0 };
     const basePose: LayerBasePose = {
       x: safeCenter.x,
       y: safeCenter.y,
@@ -5400,13 +5380,7 @@ export class LayerService {
           : []),
       ];
       const clip: ShotMotion = {
-        graphicBasis: {
-          target,
-          animationId,
-          baseTransform: { ...basePose },
-          sourceCanvas: { ...sourceCanvas },
-          pivot: { ...pivot },
-        },
+        ...(graphicBasis ? { graphicBasis: { ...graphicBasis, target, baseTransform: { ...basePose } } } : {}),
         tracks,
       };
 

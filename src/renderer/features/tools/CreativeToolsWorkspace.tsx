@@ -1,4 +1,6 @@
 import type { Layer, Project, Shot } from '../../../domain';
+import type { DynamicToolGuide } from '../canvas/DynamicToolStageGuide';
+import type { RequestStagePick } from '../actions/actionWorkbench';
 import type { CurveMotionStageDraft } from '../canvas/CurveMotionStageOverlay';
 import type { StaticArrayStageDraft } from '../canvas/StaticArrayStageOverlay';
 import { AudioMotionControls } from '../actions/AudioMotionControls';
@@ -21,7 +23,7 @@ export interface CreativeToolSession {
 }
 
 export function CreativeToolsWorkspace({ session, shot, layer, suspended, onClose, onPreview,
-  onCurveDraft, onArrayDraft, onApplied }: {
+  onCurveDraft, onArrayDraft, onApplied, onPickStage, onDynamicGuideChange }: {
   session: CreativeToolSession;
   shot: Shot;
   layer: Layer;
@@ -31,8 +33,11 @@ export function CreativeToolsWorkspace({ session, shot, layer, suspended, onClos
   onCurveDraft: (draft: CurveMotionStageDraft | null) => void;
   onArrayDraft: (draft: StaticArrayStageDraft | null) => void;
   onApplied: (layers: readonly Layer[]) => void;
+  onPickStage: RequestStagePick;
+  onDynamicGuideChange: (guide: DynamicToolGuide | undefined) => void;
 }) {
   const shared = { onCancel: onClose, suspended, targetLayerId: layer.id, initialTimeMs: session.startMs, onPreview, onApplied };
+  const dynamic = { ...shared, onPickStage, onDynamicGuideChange };
   const tool = session.tool;
   return <section className="workbench-scroll creative-tools-workspace" data-testid="creative-tools-workspace"
     data-active-tool={tool} inert={suspended || undefined}>
@@ -43,8 +48,8 @@ export function CreativeToolsWorkspace({ session, shot, layer, suspended, onClos
       : tool === 'curve-motion' ? <CurveMotionPanel {...shared} onStageDraft={onCurveDraft} />
       : tool === 'audio-motion' ? <AudioMotionControls shot={shot} layer={layer} embedded suspended={suspended}
         onPreview={(project, startMs) => onPreview(project, startMs ?? session.startMs)} onApplied={onClose} />
-      : tool === 'afterimage' ? <AfterimagePanel onCancel={onClose} />
-      : tool === 'radial-burst' ? <RadialBurstPanel onCancel={onClose} />
-      : <GraphicBakePanel mode={tool} onCancel={onClose} />}
+      : tool === 'afterimage' ? <AfterimagePanel {...dynamic} />
+      : tool === 'radial-burst' ? <RadialBurstPanel {...dynamic} />
+      : <GraphicBakePanel mode={tool} {...dynamic} />}
   </section>;
 }

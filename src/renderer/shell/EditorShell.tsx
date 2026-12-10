@@ -1,3 +1,4 @@
+import type { DynamicToolGuide } from '../features/canvas/DynamicToolStageGuide';
 import { CreativeToolsWorkspace, type CreativeToolSession } from '../features/tools/CreativeToolsWorkspace';
 import type { CreativeToolId } from '../features/tools/creativeToolCatalog';
 import type { StaticArrayStageDraft } from '../features/canvas/StaticArrayStageOverlay';
@@ -991,6 +992,7 @@ export function EditorShell({
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
   const draftPreviewTime = useRef(0);
   const actionDraftSerial = useRef(0);
+  const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
   const [creativeTool, setCreativeTool] = useState<CreativeToolSession | null>(null);
   const [staticArrayDraft, setStaticArrayDraft] = useState<StaticArrayStageDraft | null>(null);
   const [builtinActionDraft, setBuiltinActionDraft] = useState<BuiltinActionDraft | null>(null);
@@ -2438,6 +2440,7 @@ export function EditorShell({
     setBuiltinActionDraft(null);
     setCreativeTool(null);
     setStaticArrayDraft(null);
+    setDynamicToolGuide(undefined);
     setCurveMotionStageDraft(null);
   };
   const requestStagePick: RequestStagePick = (kind, apply) => {
@@ -2499,6 +2502,7 @@ export function EditorShell({
     pickSerial.current++;
     setCreativeStagePick(null);
     setStaticArrayDraft(null);
+    setDynamicToolGuide(undefined);
     setCurveMotionStageDraft(null);
     setCreativeTool(null);
   }, [creativeTool, creativeToolLayer]);
@@ -2544,6 +2548,7 @@ export function EditorShell({
         setBuiltinActionDraft(null);
         setCreativeTool(null);
         setStaticArrayDraft(null);
+        setDynamicToolGuide(undefined);
         setCurveMotionStageDraft(null);
       }
     };
@@ -3823,7 +3828,8 @@ export function EditorShell({
                           onCharacterPartSelected={() => workbench.current?.show('props')}
                           curveDraft={editorPlaybackActive ? null : animationCurveDraft ?? (panelVisibility.curve ? dockedCurveDraft : null)}
                           curveMotionDraft={!creativeToolSuspended ? curveMotionStageDraft : null}
-                          staticArrayDraft={!creativeToolSuspended ? staticArrayDraft : null} />
+                          staticArrayDraft={!creativeToolSuspended ? staticArrayDraft : null}
+                          dynamicToolGuide={!creativeToolSuspended && !creativeStagePick ? dynamicToolGuide : undefined} />
                       </div>
                       <div className="character-float-host" ref={setCharacterFloatTarget} />
                       {activeAssemblySession && characterFloatMode !== 'composite' ? (
@@ -3850,6 +3856,7 @@ export function EditorShell({
                                 shot={creativeToolShot} layer={creativeToolLayer} suspended={creativeToolSuspended}
                                 onClose={closeCreativeDraft} onPreview={openDraftPreview}
                                 onCurveDraft={setCurveMotionStageDraft} onArrayDraft={setStaticArrayDraft}
+                                onPickStage={requestStagePick} onDynamicGuideChange={setDynamicToolGuide}
                                 onApplied={(layers) => {
                                   const ids = layers.map(({ id }) => id);
                                   if (ids.length) selectionStore.setSelectedLayerIds(ids, ids[0]);

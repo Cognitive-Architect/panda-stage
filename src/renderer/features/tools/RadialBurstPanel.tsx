@@ -1,5 +1,6 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import {
+  clampLayerPosition,
   PROJECT_HEIGHT,
   PROJECT_WIDTH,
   RADIAL_BURST_DEFAULT_COUNT,
@@ -15,8 +16,9 @@ import {
   TIMELINE_FPS,
   evaluateShotAtTime,
   frameTimeMs,
-  isFlaGraphicDefinition,
+  resolveDynamicToolTemplate,
   lastValidFrameTime,
+  LayerService,
   resolveTimelineFrameTime,
   type Layer,
   type Project,
@@ -29,10 +31,11 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button, SegmentedTabs } from '../../ui';
+import { isDynamicToolPreviewSubmission, type DynamicToolDraftProps } from './dynamicToolDraft';
 
-export interface RadialBurstPanelProps {
-  onCancel(): void;
-}
+export type RadialBurstPanelProps = DynamicToolDraftProps;
+
+const previewService = new LayerService();
 
 interface RadialBurstTarget {
   readonly key: string;
@@ -72,33 +75,26 @@ function frameIndexFromMs(timeMs: number): number {
   return Math.max(0, Math.round((timeMs * TIMELINE_FPS) / 1_000));
 }
 
-function resolveRadialBurstTarget(): RadialBurstTargetState {
+function resolveRadialBurstTarget(targetLayerId?: string): RadialBurstTargetState {
   const snapshot = editorProjectStore.getSnapshot();
   const shotId = shotStore.getCurrentShotId();
-  const selectedLayerId = selectionStore.getSelectedLayerId();
+  const selectedLayerId = targetLayerId ?? selectionStore.getSelectedLayerId();
   if (!snapshot || !shotId) {
     return { ok: false, message: '请先打开项目并选择镜头。' };
   }
   const shot = snapshot.project.shots.find((candidate) => candidate.id === shotId);
   if (!shot || !selectedLayerId) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请先选中图片或动画图层。' };
   }
   const layer = shot.layers.find((candidate) => candidate.id === selectedLayerId);
   if (!layer) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请先选中图片或动画图层。' };
   }
   if (shot.backgroundLayerId === layer.id) {
     return { ok: false, message: '背景图层不能生成径向爆炸。' };
   }
-  if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-    return { ok: false, message: '径向爆炸仅支持 FLA 图形动画图层。' };
-  }
-  const animationId = layer.source.animationId;
-  const definition = snapshot.project.animations.find(
-    (candidate) => candidate.id === animationId,
-  );
-  if (!definition || !isFlaGraphicDefinition(definition)) {
-    return { ok: false, message: '径向爆炸仅支持 FLA 图形动画图层。' };
+  if (!resolveDynamicToolTemplate(snapshot.project, layer)) {
+    return { ok: false, message: '径向爆炸需要可独立生成的图片或动画图层。' };
   }
   if (layer.locked) {
     return { ok: false, message: `图层“${layer.name}”已锁定，请先解锁。` };
@@ -292,7 +288,7 @@ function parseRadialBurstDraft(
 }
 
 export function RadialBurstPanel({
-  onCancel,
+  onCancel, targetLayerId, initialTimeMs, suspended, onPreview, onInvalidatePreview, onApplied, onPickStage, onDynamicGuideChange,
 }: RadialBurstPanelProps): React.JSX.Element {
   useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -304,34 +300,56 @@ export function RadialBurstPanel({
     selectionStore.getSelectedLayerId,
   );
   const { currentTimeMs } = useTimelineUi();
+  const draftTimeMs = initialTimeMs ?? currentTimeMs;
 
-  const targetState = resolveRadialBurstTarget();
+  const targetState = resolveRadialBurstTarget(targetLayerId);
   const activeTarget = targetState.ok ? targetState.target : null;
   const activeTargetKey = activeTarget?.key ?? '';
 
   const [draft, setDraft] = useState<RadialBurstDraft>(() =>
-    buildInitialDraft(activeTarget, currentTimeMs),
+    buildInitialDraft(activeTarget, draftTimeMs),
   );
   const [status, setStatus] = useState('');
 
   const effectiveDraft =
     activeTarget && draft.targetKey !== activeTargetKey
-      ? buildInitialDraft(activeTarget, currentTimeMs)
+      ? buildInitialDraft(activeTarget, draftTimeMs)
       : draft;
 
-  const updateDraft = (patch: Partial<RadialBurstDraft>): void => {
-    setDraft({
-      ...effectiveDraft,
+  const updateDraft = useCallback((patch: Partial<RadialBurstDraft>): void => {
+    setDraft((previous) => ({
+      ...(previous.targetKey === activeTargetKey ? previous : effectiveDraft),
       targetKey: activeTargetKey,
       ...patch,
-    });
+    }));
     setStatus('');
-  };
+    onInvalidatePreview?.();
+  }, [activeTargetKey, effectiveDraft, onInvalidatePreview]);
+
+  const guideX = parseFinite(effectiveDraft.centerX);
+  const guideY = parseFinite(effectiveDraft.centerY);
+  const guideRadius = parseFinite(effectiveDraft.radius);
+  useEffect(() => {
+    if (!onDynamicGuideChange || !activeTargetKey || suspended ||
+      guideX === null || guideY === null || guideRadius === null || guideRadius <= 0) return;
+    onDynamicGuideChange({
+      shape: 'circle', center: { x: guideX, y: guideY }, radiusX: guideRadius, radiusY: guideRadius,
+      move: (handle, point) => {
+        if (handle === 'center') {
+          const center = clampLayerPosition(point);
+          updateDraft({ centerX: String(center.x), centerY: String(center.y), centerManuallyEdited: true });
+        } else {
+          updateDraft({ radius: String(Math.max(1, Math.hypot(point.x - guideX, point.y - guideY))) });
+        }
+      },
+    });
+    return () => onDynamicGuideChange(undefined);
+  }, [activeTargetKey, guideRadius, guideX, guideY, onDynamicGuideChange, suspended, updateDraft]);
 
   const parsed = activeTarget
     ? parseRadialBurstDraft(effectiveDraft, activeTarget)
     : null;
-  const canSubmit = Boolean(activeTarget && parsed?.ok);
+  const canSubmit = Boolean(!suspended && activeTarget && parsed?.ok);
   const feedbackMessage = !targetState.ok
     ? targetState.message
     : parsed && !parsed.ok
@@ -340,13 +358,14 @@ export function RadialBurstPanel({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    const live = resolveRadialBurstTarget();
+    if (suspended) return;
+    const live = resolveRadialBurstTarget(targetLayerId);
     if (!live.ok) {
       setStatus(live.message);
       return;
     }
     if (!activeTarget || live.target.key !== activeTarget.key) {
-      setDraft(buildInitialDraft(live.target, currentTimeMs));
+      setDraft(buildInitialDraft(live.target, draftTimeMs));
       setStatus('选区、镜头或工程会话已变化，请确认参数后再生成。');
       return;
     }
@@ -356,7 +375,15 @@ export function RadialBurstPanel({
       return;
     }
     try {
-      layerStore.generateRadialBurst(live.target.layer.id, validated.input);
+      if (onPreview && isDynamicToolPreviewSubmission(event)) {
+        const { project, shot, layer } = live.target;
+        const candidate = previewService.generateRadialBurst(project, shot.id, layer.id, validated.input);
+        onPreview(candidate.project, frameTimeMs(validated.input.startFrame));
+      } else {
+        const layers = layerStore.generateRadialBurst(live.target.layer.id, validated.input);
+        onInvalidatePreview?.();
+        onApplied?.(layers);
+      }
       setStatus('');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '径向爆炸生成失败。');
@@ -371,6 +398,18 @@ export function RadialBurstPanel({
       noValidate
       onSubmit={handleSubmit}
     >
+      {onPickStage && <div className="grid-array-actions">
+        <Button disabled={suspended || !targetState.ok} type="button" variant="secondary"
+          onClick={() => onPickStage('point', ({ point }) => updateDraft({
+            centerX: String(point.x), centerY: String(point.y), centerManuallyEdited: true,
+          }))}>拾取中心</Button>
+        <Button disabled={suspended || !targetState.ok} type="button" variant="secondary"
+          onClick={() => onPickStage('point', ({ point }) => {
+            const x = parseFinite(effectiveDraft.centerX);
+            const y = parseFinite(effectiveDraft.centerY);
+            if (x !== null && y !== null) updateDraft({ radius: String(Math.max(1, Math.hypot(point.x - x, point.y - y))) });
+          })}>拾取半径</Button>
+      </div>}
       <div className="grid-array-fields">
         <label className="grid-array-field">
           <span>数量</span>
@@ -495,6 +534,10 @@ export function RadialBurstPanel({
             value={effectiveDraft.staggerFrames}
           />
         </label>
+      </div>
+      <details>
+        <summary>分布与旋转</summary>
+        <div className="grid-array-fields">
         <label className="grid-array-field">
           <span>随机种子</span>
           <input
@@ -535,7 +578,10 @@ export function RadialBurstPanel({
             value={effectiveDraft.maxRotationDeg}
           />
         </label>
-      </div>
+          <Button disabled={suspended || !targetState.ok} type="button" variant="secondary"
+            onClick={() => updateDraft({ seed: String(crypto.getRandomValues(new Uint32Array(1))[0]!) })}>重新随机</Button>
+        </div>
+      </details>
 
       <div className="curve-motion-speed" data-testid="radial-burst-fade">
         <span>结束渐隐</span>
@@ -569,9 +615,10 @@ export function RadialBurstPanel({
         >
           生成爆炸
         </Button>
+        {onPreview && <Button disabled={!canSubmit} data-tool-intent="preview" type="submit" variant="secondary">预览</Button>}
         <Button
           data-testid="radial-burst-cancel"
-          onClick={onCancel}
+          onClick={() => { onInvalidatePreview?.(); onCancel(); }}
           type="button"
           variant="secondary"
         >

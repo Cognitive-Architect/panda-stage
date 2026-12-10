@@ -1,3 +1,4 @@
+import { DynamicToolStageGuide, type DynamicToolGuide } from './DynamicToolStageGuide';
 import { useActionWorkbench } from '../actions/actionWorkbench';
 import {
   CanvasPropertyPreviewContext,
@@ -389,6 +390,7 @@ export interface CanvasStageProps {
   curveDraft?: AnimationCurveDraft | null;
   curveMotionDraft?: CurveMotionStageDraft | null;
   staticArrayDraft?: StaticArrayStageDraft | null;
+  dynamicToolGuide?: DynamicToolGuide;
   dialogueSilence?: DialogueSilence;
   showHeading?: boolean;
   showToolbar?: boolean;
@@ -435,6 +437,7 @@ export function CanvasStage({
   curveDraft,
   curveMotionDraft,
   staticArrayDraft,
+  dynamicToolGuide,
   dialogueSilence,
   showHeading = true,
   showToolbar = true,
@@ -561,9 +564,6 @@ export function CanvasStage({
   const activeEffects = !playbackActive && !armAssembly && effectsPreview?.projectInstanceId === projectInstanceId &&
     effectsPreview?.revision === snapshot?.revision && effectsPreview?.shotId === currentShotId &&
     effectsPreview?.layerId === selectedLayerId ? effectsPreview : null;
-  const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
-    curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
-    shot?.layers.some(({ id }) => id === curveMotionDraft?.layerId) ? curveMotionDraft : null;
   const pinWarpEditActive = useSyncExternalStore(selectionStore.subscribe, selectionStore.isPinWarpEditActive);
   const selectedMotionPartId = adaptivePartIdForNodeId(selectedCharacterNodeId);
   const [motionError, setMotionError] = useState('');
@@ -2220,6 +2220,9 @@ export function CanvasStage({
   const arrayProjection = arrayStageLayer
     ? resolveLayerCameraTransform(arrayStageLayer.evaluated, displayCamera, PROJECT_WIDTH, PROJECT_HEIGHT)
     : null;
+  const activeCurveMotion = !playbackActive && !armAssembly && curveMotionDraft?.projectInstanceId === projectInstanceId &&
+    curveMotionDraft?.revision === snapshot?.revision && curveMotionDraft?.shotId === currentShotId &&
+    shot?.layers.some(({ id }) => id === curveMotionDraft?.layerId) ? curveMotionDraft : null;
   const curveStageLayer = activeCurveMotion
     ? stageModel?.layers.find(({ layer }) => layer.id === activeCurveMotion.layerId) : undefined;
   const curveMotionProjection = curveStageLayer
@@ -3484,6 +3487,8 @@ export function CanvasStage({
                   name="transformer-overlay-layer"
                   ref={configureEditorLayer}
                 >
+                  {dynamicToolGuide && !playbackActive && !displayCamera && !cameraTool && !creativePick &&
+                    <DynamicToolStageGuide guide={dynamicToolGuide} scale={transform.scale} />}
                   {activeStaticArray && !cameraTool && (!displayCamera || arrayProjection) && (
                     <StageLayerSpace projection={displayCamera ? arrayProjection ?? undefined : undefined}>
                       <StaticArrayStageOverlay draft={activeStaticArray} scale={transform.scale *
