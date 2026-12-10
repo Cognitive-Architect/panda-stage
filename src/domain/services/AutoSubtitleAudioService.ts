@@ -199,6 +199,7 @@ export interface DialogueAudioScheduleRowInput {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
+  readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
   readonly audioAssetId: string;
   /** Explicit source start offset in ms (defaults to 0). */
@@ -221,6 +222,7 @@ export interface PlannedDialogueAudioRow {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
+  readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
   readonly audioAssetId: string;
   readonly sourceStartMs: number;
@@ -1064,6 +1066,7 @@ export class AutoSubtitleAudioService {
         text: trimmedText,
         speakerType: row.speakerType,
         ...(row.characterId ? { characterId: row.characterId } : {}),
+        ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
@@ -1147,6 +1150,7 @@ export class AutoSubtitleAudioService {
             : {}),
           speakerType: row.speakerType,
           ...(row.characterId ? { characterId: row.characterId } : {}),
+          ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
           text: row.text,
           startMs: row.startMs,
           endMs: row.endMs,

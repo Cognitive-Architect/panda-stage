@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { DecorativeIcon } from '../../ui';
-import type { Character, Dialogue } from '../../../domain';
+import { isAudioAssetReady, type AudioAsset, type Character, type Dialogue } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
@@ -32,6 +32,7 @@ import {
   useDialogueAuthoringDraft,
   validateSingleDialogueDraft,
 } from './dialogueAuthoringDraft';
+import { DialoguePreparedAudioPicker } from './DialoguePreparedAudioPicker';
 import { DialogueBatchPaste } from './DialogueBatchPaste';
 import { DialogueInspector } from './DialogueInspector';
 import {
@@ -422,16 +423,22 @@ export function DialogueSheet({
     draftState,
     characters.map((character) => character.id),
   );
+  const preparedAudioAssets = snapshot?.project.assets.filter(
+    (asset): asset is AudioAsset => asset.kind === 'audio' && isAudioAssetReady(asset),
+  ) ?? [];
   const canAdd = singleErrors.speaker === null && singleErrors.text === null;
 
   const handleAdd = (): void => {
     setSingleTouched({ speaker: true, text: true });
     if (!canAdd) return;
     try {
+      const prepareAudio = draftState.singleAudioAssetId ? { assetId: draftState.singleAudioAssetId } : undefined;
       if (draftState.singleSpeakerType === 'narrator') {
-        dialogueStore.createNarrator(draftState.singleText.trim());
+        if (prepareAudio) dialogueStore.createNarrator(draftState.singleText.trim(), prepareAudio);
+        else dialogueStore.createNarrator(draftState.singleText.trim());
       } else {
-        dialogueStore.create(
+        if (prepareAudio) dialogueStore.create(draftState.singleCharacterId, draftState.singleText.trim(), prepareAudio);
+        else dialogueStore.create(
           draftState.singleCharacterId,
           draftState.singleText.trim(),
         );
@@ -975,6 +982,10 @@ export function DialogueSheet({
                   ) : null}
                 </div>
 
+                {rightWorkspace && preparedAudioAssets.length > 0 && (
+                  <DialoguePreparedAudioPicker assets={preparedAudioAssets} assetId={draftState.singleAudioAssetId}
+                    onSelect={(assetId) => draft.setSingleAudioAssetId(assetId)} />
+                )}
                 <div className="dialogue-authoring-field dialogue-authoring-copy-field">
                   <label htmlFor="dialogue-add-text">
                     {rightWorkspace ? '字幕内容' : '台词内容'}{' '}

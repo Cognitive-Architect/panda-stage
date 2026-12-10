@@ -41,7 +41,7 @@ import {
   resolveDialoguePaste,
   type ParsedDialogueLine,
 } from './parseDialoguePaste';
-import { NARRATOR_SPEAKER_NAME } from './dialogueSpeaker';
+import { dialogueSpeakerName, NARRATOR_SPEAKER_NAME } from './dialogueSpeaker';
 import {
   dialogueDraftIdentityKey,
   useDialogueAuthoringDraft,
@@ -50,6 +50,8 @@ import {
 import { DecorativeIcon, IconButton } from '../../ui';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { ASSET_DRAG_MIME, isCurrentAssetBrowserDrop, parseAssetDropPayload } from '../assets/AssetDropPayload';
+import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
+import { BatchSpeakerInstancePicker } from './DialoguePreparedAudioPicker';
 import { editBatchSourceLines, type BatchLineEdit } from './dialogueBatchLineEdits';
 import { DialogueBatchAudioRow } from './DialogueBatchAudioRow';
 
@@ -91,6 +93,7 @@ interface BatchDraftSession {
   readonly lineKeyByDraftRowId: ReadonlyArray<readonly [string, string]>;
   readonly manifestLineBreak: string | null;
   readonly manualAudioEntries: Record<string, ManualAudioOverride>;
+  readonly speakerLayers?: Record<string, string>;
 }
 
 const autoSubtitleAudioService = new AutoSubtitleAudioService();
@@ -226,6 +229,15 @@ function DialogueBatchTask({
   const importedAudioByLineKeyRef = useRef(new Map(restored?.importedAudio));
   const lineKeyByDraftRowIdRef = useRef(new Map(restored?.lineKeyByDraftRowId));
   const manifestLineBreakRef = useRef(restored?.manifestLineBreak ?? null);
+  const [speakerLayers, setSpeakerLayers] = useState<Record<string, string>>(
+    () => restored?.speakerLayers ?? {},
+  );
+  const currentShot = snapshot?.project.shots.find(({ id }) => id === currentShotId);
+  const chosenLayer = (rowId: string, characterId: string | undefined): string | undefined => {
+    const requested = speakerLayers[rowId];
+    return requested && currentShot && dialogueSpeakerCandidates(currentShot, characterId).some(({ id }) => id === requested)
+      ? requested : undefined;
+  };
   const [manualAudioByRowId, setManualAudioByRowId] = useState<Record<string, ManualAudioOverride>>(
     () => restored?.manualAudioEntries ?? {},
   );
@@ -500,6 +512,7 @@ function DialogueBatchTask({
       lineKeyByDraftRowId: [...lineKeyByDraftRowIdRef.current],
       manifestLineBreak: manifestLineBreakRef.current,
       manualAudioEntries: manualAudioByRowId,
+      speakerLayers,
     } satisfies BatchDraftSession);
   });
 
@@ -522,6 +535,9 @@ function DialogueBatchTask({
         text: row.text,
         speakerType: row.speakerType,
         ...(row.characterId ? { characterId: row.characterId } : {}),
+        ...(currentShot && dialogueSpeakerCandidates(currentShot, row.characterId)
+          .some(({ id }) => id === speakerLayers[row.draftRowId])
+          ? { speakerLayerId: speakerLayers[row.draftRowId] } : {}),
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
@@ -529,7 +545,7 @@ function DialogueBatchTask({
         sourceStartMs: row.sourceStartMs ?? 0,
         sourceEndMs: row.sourceEndMs ?? row.durationMs!,
       })),
-    [matchReport],
+    [currentShot, matchReport, speakerLayers],
   );
 
   const schedulePlan = useMemo(() => {
@@ -597,16 +613,21 @@ function DialogueBatchTask({
     const stable = stableDraftRows.find(({ sourceLineNumber }) => sourceLineNumber === source.lineNumber);
     const match = matchRowByLineNumber.get(source.lineNumber);
     // Existing dialogue identities must never be recreated by the plain path.
-    // Keep rows carrying a recording in the workbench unless explicitly unbound.
-    return resolved && !stable?.existingDialogueId && !match?.audioAssetId
-      ? [{ source, resolved }]
+    // Valid recordings can be retained as source-only links; an unresolved
+    // recording stays in the workbench instead of silently losing its assignment.
+    return resolved && !stable?.existingDialogueId && (!match?.audioAssetId || match.ready)
+      ? [{ source, resolved, speakerLayerId: stable && chosenLayer(stable.draftRowId, stable.characterId),
+        prepareAudio: match?.ready && match.audioAssetId ? {
+        assetId: match.audioAssetId, sourceStartMs: match.sourceStartMs ?? undefined,
+        sourceEndMs: match.sourceEndMs ?? undefined,
+      } : undefined }]
       : [];
   });
   const handleCommit = (): void => {
     if (plainRows.length === 0) return;
     try {
-      dialogueStore.createMany(plainRows.map(({ resolved }) => ({
-        ...resolved,
+      dialogueStore.createMany(plainRows.map(({ resolved, prepareAudio, speakerLayerId }) => ({
+        ...resolved, prepareAudio, speakerLayerId,
         text: restoreDialogueAudioManifestLineBreaks(resolved.text, manifestLineBreakRef.current),
       })));
       setCommitError(null);
@@ -720,6 +741,44 @@ function DialogueBatchTask({
           : '生成字幕与配音失败。',
       );
     }
+  };
+
+  const loadFormalDialogues = (): void => {
+    if (!currentShot || !snapshot || hasContent || editorProjectStore.getSnapshot() !== snapshot ||
+      editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
+      shotStore.getCurrentShotId() !== currentShot.id) return;
+    const lines = [...currentShot.dialogues].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    const marker = pickDialogueAudioManifestLineBreak(lines.map(({ text }) => text));
+    const pending = new Map<number, PendingManifestLine>();
+    const imported = new Map<string, ImportedAudioBinding>();
+    const assignments: Record<number, string> = {};
+    const raw = lines.map((line, index) => {
+      const lineKey = createManifestLineKey();
+      const speaker = dialogueSpeakerName(line, characters);
+      if (line.characterId) assignments[index + 1] = line.characterId;
+      pending.set(index + 1, { lineKey, dialogueId: line.id, speaker, text: line.text });
+      const clip = currentShot.audioClips.find(({ id }) => id === line.audioClipId);
+      if (clip || line.preparedAudio) {
+        imported.set(lineKey, clip ? {
+          assetId: clip.assetId, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + clip.endMs - clip.startMs,
+        } : line.preparedAudio!);
+      }
+      return `${speaker}：${line.text.replaceAll(/\r\n?|\n/gu, marker)}`;
+    });
+    manifestRequestRef.current += 1;
+    manifestLineBreakRef.current = marker;
+    pendingManifestByLineNumberRef.current = pending;
+    importedAudioByLineKeyRef.current = imported;
+    lineKeyByDraftRowIdRef.current = new Map();
+    previousStableRowsRef.current = [];
+    setSpeakerLayers({});
+    confirmedAudioByRowIdRef.current = {};
+    preservedLineOrdinalsRef.current = null;
+    committedMaxOrdinalRef.current = 0;
+    setManualAudioByRowId({});
+    setCommitError(null);
+    setConfirmedExtensionToMs(null);
+    draft.setBatchRaw(raw.join('\n'), assignments);
   };
 
   const handleExportManifest = (): void => {
@@ -897,6 +956,7 @@ function DialogueBatchTask({
       importedAudioByLineKeyRef.current = bindings;
       lineKeyByDraftRowIdRef.current = new Map();
       previousStableRowsRef.current = [];
+      setSpeakerLayers({});
       confirmedAudioByRowIdRef.current = {};
       preservedLineOrdinalsRef.current = null;
       committedMaxOrdinalRef.current = 0;
@@ -1019,6 +1079,11 @@ function DialogueBatchTask({
         ) : null}
       </section>
 
+      {!hasContent && currentShot && currentShot.dialogues.length > 0 && (
+        <button className="dialogue-secondary-action" type="button" onClick={loadFormalDialogues}>
+          载入当前镜头对白
+        </button>
+      )}
       <button className="dialogue-secondary-action" type="button" onClick={() => applySourceEdit({
         kind: 'insert', after: draftState.batchRaw ? draftState.batchRaw.split(/\r?\n/u).length : 0, text: '旁白：',
       })}>添加一行</button>
@@ -1074,6 +1139,10 @@ function DialogueBatchTask({
                   ? { character: resolvedCharacter, line: resolved }
                   : null;
               const matchRow = matchRowByLineNumber.get(line.lineNumber);
+              const draftRow = stableDraftRows.find(({ sourceLineNumber }) => sourceLineNumber === line.lineNumber);
+              const speakerInstances = currentShot
+                ? dialogueSpeakerCandidates(currentShot, resolved?.characterId)
+                : [];
               const plannedRow = matchRow
                 ? plannedRowByDraftId.get(matchRow.draftRowId)
                 : undefined;
@@ -1204,6 +1273,14 @@ function DialogueBatchTask({
                     </div>
                   )}
 
+                  {draftRow && speakerInstances.length > 1 && (
+                    <BatchSpeakerInstancePicker layers={speakerInstances}
+                      selectedId={chosenLayer(draftRow.draftRowId, draftRow.characterId)}
+                      onSelect={(id) => {
+                        setSpeakerLayers((previous) => ({ ...previous, [draftRow.draftRowId]: id }));
+                        setConfirmedExtensionToMs(null);
+                      }} />
+                  )}
                   {hasAudioMode && matchRow ? (
                     <DialogueBatchAudioRow
                       audioAssets={audioAssets}

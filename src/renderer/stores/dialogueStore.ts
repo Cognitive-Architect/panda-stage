@@ -12,6 +12,7 @@ import {
   type MoveDialogueInput,
   type MoveManyDialoguesInput,
   type Project,
+  type PrepareDialogueAudioInput,
   type ResizeBoundAudioEndInput,
   type ResizeDialogueInput,
   type SetDialogueTimingInput,
@@ -72,17 +73,17 @@ export class DialogueStore {
     this.dialogueSelection.select(createdId);
   }
 
-  create(characterId: string, text: string): string {
-    return this.createOne({ characterId, text }, 'Add dialogue');
+  create(characterId: string, text: string, prepareAudio?: PrepareDialogueAudioInput): string {
+    return this.createOne({ characterId, text, prepareAudio }, 'Add dialogue');
   }
 
   /** Creates one narration line: a formless speaker with real audio support. */
-  createNarrator(text: string): string {
-    return this.createOne({ speakerType: 'narrator', text }, 'Add narration');
+  createNarrator(text: string, prepareAudio?: PrepareDialogueAudioInput): string {
+    return this.createOne({ speakerType: 'narrator', text, prepareAudio }, 'Add narration');
   }
 
   private createOne(
-    speaker: { characterId: string; text: string } | { speakerType: 'narrator'; text: string },
+    speaker: ({ characterId: string } | { speakerType: 'narrator' }) & { text: string; prepareAudio?: PrepareDialogueAudioInput },
     label: string,
   ): string {
     const { value: createdId } = this.editShotWithResult((project, shotId) => {
@@ -104,6 +105,8 @@ export class DialogueStore {
       characterId?: string;
       speakerType?: 'character' | 'narrator';
       text: string;
+      prepareAudio?: PrepareDialogueAudioInput;
+      speakerLayerId?: string;
     }>,
   ): void {
     if (lines.length === 0) return;
@@ -168,6 +171,7 @@ export class DialogueStore {
       subtitleStyleInherits?: boolean;
       subtitleLocalStyle?: import('../../domain/models/subtitle').SubtitleStyleOverride | null;
       autoSpeechDisabled?: boolean;
+      audioDurationMode?: 'auto' | 'manual';
       subtitleWindow?: { startMs: number; endMs: number } | null;
       text?: string;
     },
@@ -199,6 +203,14 @@ export class DialogueStore {
         ),
       '替换台词',
     );
+  }
+
+  prepareVoice(dialogueId: string, source: PrepareDialogueAudioInput | null): void {
+    this.editShot((project, shotId) => this.service.prepareDialogueAudio(project, shotId, dialogueId, source), '准备对白配音');
+  }
+
+  fitVoice(dialogueId: string): void {
+    this.editShot((project, shotId) => this.service.fitDialogueToVoice(project, shotId, dialogueId), '按配音重新适配对白时长');
   }
 
   bindAudio(dialogueId: string, assetId: string): void {

@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DialogueService,
   ProjectSchema,
   ShotService,
   type AudioAsset,
@@ -378,4 +379,30 @@ it('commits only valid new untimed rows and leaves unresolved source intact', as
   expect(onPartialSuccess).toHaveBeenCalledOnce();
   await act(async () => { editorProjectStore.undo(); });
   expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toHaveLength(0);
+});
+
+it('loads a formal line with its stable identity and current binding, not the numbered auto-match', async () => {
+  const suggested = makeAudio(1, '1_熊猫');
+  const confirmed = makeAudio(2, '导演确认');
+  const projectRoot = 'D:/p63-formal-line.pandastage';
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([suggested, confirmed]), {
+    shotId: IDS.shot,
+    lines: [{ text: '沿用我的录音', audioAssetId: confirmed.id, characterId: IDS.character,
+      startMs: 2500, endMs: 3200, offsetMs: 200 }],
+  }).project;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, { draft, onSuccess: vi.fn() })));
+  const load = [...container.querySelectorAll('button')].find((button) => button.textContent === '载入当前镜头对白');
+  await act(async () => load!.click());
+  expect(selectByTestId('dialogue-batch-audio-1').value).toBe(confirmed.id);
+  expect(buttonByTestId('dialogue-batch-commit').disabled).toBe(true);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  await act(async () => buttonByTestId('dialogue-batch-audio-commit').click());
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.dialogues.map(({ id }) => id)).toEqual(project.shots[0]!.dialogues.map(({ id }) => id));
+  expect(shot.audioClips).toMatchObject([{ assetId: confirmed.id, offsetMs: 200 }]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
 });

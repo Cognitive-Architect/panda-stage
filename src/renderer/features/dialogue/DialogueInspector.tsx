@@ -3,12 +3,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
 import {
   getBoundAudioEndRange,
+  isAudioAssetReady,
   SubtitleStyleService,
   type AudioAsset,
   type Character,
   type SubtitleStylePatch,
 } from '../../../domain';
 import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
+import { DialoguePreparedAudioPicker } from './DialoguePreparedAudioPicker';
 import { resolveDialogueSubtitleStyle } from '../../../shared/preview/dialogue-subtitle';
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -533,6 +535,23 @@ export function DialogueInspector({
 
   const mouthPoseDraftControl = snapshot && shot && timed ? <MouthPoseDraftControl
     key={`${shot.id}:${dialogue.id}:${dialogue.startMs}:${dialogue.endMs}`} snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
+  const preparedVoiceControl = !timed && audioAssets.some(isAudioAssetReady) ? (
+    <DialoguePreparedAudioPicker assets={audioAssets.filter(isAudioAssetReady)} assetId={dialogue.preparedAudio?.assetId}
+      onSelect={(assetId) => report('audio', () => dialogueStore.prepareVoice(dialogue.id, assetId ? { assetId } : null),
+        '待安排配音设置失败。')} />
+  ) : null;
+  const fitVoiceControl = audioClip ? (
+    <div className="dialogue-voice-duration-tools">
+      <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('audio', () => dialogueStore.fitVoice(dialogue.id), '无法按配音重新适配。')}>
+        {dialogue.audioDurationMode === 'auto' ? '重新适配配音时长' : '按配音适配时长'}
+      </button>
+      {dialogue.audioDurationMode === 'auto' && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('audio', () => dialogueStore.update(dialogue.id, { audioDurationMode: 'manual' }), '无法保留手动时长。')}>
+        保持对白时长
+      </button>}
+    </div>
+  ) : null;
   const audioBindingControl = timed ? (
     <div
       className={`dialogue-audio-state${audioClip ? ' is-bound' : ' is-empty'}`}
@@ -1157,6 +1176,7 @@ export function DialogueInspector({
               {audioSummary}
             </p>
           ) : null}
+          {fitVoiceControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
@@ -1448,7 +1468,9 @@ export function DialogueInspector({
             <DecorativeIcon icon={Volume2} size={18} />
             <h3>配音</h3>
           </div>
+          {preparedVoiceControl}
           {audioBindingControl}
+          {fitVoiceControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
@@ -1758,7 +1780,9 @@ export function DialogueInspector({
             <DecorativeIcon icon={Volume2} size={18} />
             {docked ? <strong>配音</strong> : <h3>配音</h3>}
           </SecondaryHeading>
+          {preparedVoiceControl}
           {audioBindingControl}
+          {fitVoiceControl}
           {autoSpeechControl}
           {mouthPoseDraftControl}
         </SecondarySection>

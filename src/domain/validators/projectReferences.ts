@@ -864,6 +864,14 @@ export function validateProjectReferences(
           );
         }
       }
+      if (dialogue.preparedAudio) {
+        const source = assets.get(dialogue.preparedAudio.assetId);
+        if (source?.kind !== 'audio' || source.durationMs === undefined ||
+          dialogue.preparedAudio.sourceEndMs > source.durationMs) {
+          addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'preparedAudio'],
+            'Prepared dialogue voice requires a valid available source range.');
+        }
+      }
       const boundClip = dialogue.audioClipId === undefined
         ? undefined : audioClips.get(dialogue.audioClipId);
       if (boundClip && boundClip.role !== 'dialogue') {

@@ -282,6 +282,14 @@ export function scanAssetReferences(
       });
     });
 
+    shot.dialogues.forEach((dialogue, dialogueIndex) => {
+      if (dialogue.preparedAudio?.assetId !== assetId) return;
+      references.push({
+        kind: 'dialogue-audio',
+        path: `shots[${shotIndex}].dialogues[${dialogueIndex}].preparedAudio.assetId`,
+        label: `镜头“${shot.name}”的待安排对白“${dialoguePreview(dialogue.text)}”`,
+      });
+    });
     shot.audioClips.forEach((clip, clipIndex) => {
       if (clip.assetId !== assetId) return;
       references.push({

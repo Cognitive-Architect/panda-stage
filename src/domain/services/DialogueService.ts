@@ -1,3 +1,4 @@
+import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
 import { SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
 import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
 import {
@@ -63,6 +64,7 @@ export interface CreateDialogueInput {
   speakerType?: DialogueSpeakerType;
   text: string;
   pointTimeMs: number;
+  prepareAudio?: PrepareDialogueAudioInput;
 }
 
 export interface CreateManyDialogueInput {
@@ -72,10 +74,13 @@ export interface CreateManyDialogueInput {
     characterId?: string;
     speakerType?: DialogueSpeakerType;
     text: string;
+    prepareAudio?: PrepareDialogueAudioInput;
+    speakerLayerId?: string;
   }>;
 }
 
 export interface CreateTimedAudioDialogueLine {
+  speakerLayerId?: string;
   /** Optional existing formal Dialogue.id in this shot to update in place. */
   existingDialogueId?: string;
   characterId?: string;
@@ -116,6 +121,7 @@ export interface UpdateDialogueInput {
   subtitleStyleInherits?: boolean;
   subtitleLocalStyle?: SubtitleStyleOverride | null;
   autoSpeechDisabled?: boolean;
+  audioDurationMode?: Dialogue['audioDurationMode'];
   subtitleWindow?: { startMs: number; endMs: number } | null;
 }
 
@@ -313,6 +319,7 @@ export class DialogueService {
       startMs: timeMs,
       endMs: timeMs,
       text: this.validText(input.text),
+      ...(input.prepareAudio ? { preparedAudio: this.prepareSource(project, input.prepareAudio) } : {}),
     };
     return this.replaceShot(project, shot.id, {
       ...shot,
@@ -335,11 +342,13 @@ export class DialogueService {
       return {
         id: this.nextId(usedIds),
         ...speaker,
+        ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
         subtitleStyleId: shot.defaultSubtitleStyleId,
         subtitleStyleInherits: true,
         startMs: timeMs,
         endMs: timeMs,
         text: this.validText(line.text),
+        ...(line.prepareAudio ? { preparedAudio: this.prepareSource(project, line.prepareAudio) } : {}),
       };
     });
     return this.replaceShot(project, shot.id, {
@@ -455,8 +464,10 @@ export class DialogueService {
                 clip.id === existingClip.id ? nextClip : clip,
               )
             : [...nextAudioClips, nextClip];
+        delete updatedDialogue.preparedAudio;
         nextDialogues[existingIndex] = {
           ...updatedDialogue,
+          ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
           audioClipId: clipId,
         };
         dialogueIds.push(existing.id);
@@ -478,7 +489,10 @@ export class DialogueService {
         const nextDialogue: Dialogue = {
           id: dialogueId,
           ...speaker,
+          ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
           subtitleStyleId: shot.defaultSubtitleStyleId,
+          subtitleStyleInherits: true,
+          audioDurationMode: 'auto',
           startMs,
           endMs,
           text,
@@ -581,6 +595,9 @@ export class DialogueService {
       if (input.autoSpeechDisabled) next.autoSpeechDisabled = true;
       else delete next.autoSpeechDisabled;
     }
+    if (input.audioDurationMode !== undefined && input.audioDurationMode !== next.audioDurationMode) {
+      next = { ...next, audioDurationMode: input.audioDurationMode };
+    }
     if (input.subtitleWindow !== undefined) {
       if (input.subtitleWindow === null) {
         if (next.subtitleWindow) {
@@ -634,12 +651,57 @@ export class DialogueService {
     return changed ? this.finish(project, { ...project, shots }) : project;
   }
 
+  prepareDialogueAudio(project: Project, shotId: string, dialogueId: string, source: PrepareDialogueAudioInput | null): Project {
+    const shot = this.shot(project, shotId);
+    const dialogue = this.dialogue(shot, dialogueId);
+    if (dialogue.startMs !== dialogue.endMs || dialogue.audioClipId) {
+      throw new DialogueServiceError('INVALID_DIALOGUE_DURATION', '已排轴对白请使用配音绑定。');
+    }
+    const preparedAudio = source ? this.prepareSource(project, source) : undefined;
+    if (JSON.stringify(preparedAudio) === JSON.stringify(dialogue.preparedAudio)) return project;
+    return this.replaceShot(project, shotId, {
+      ...shot, dialogues: shot.dialogues.map((line) => line.id === dialogueId ? { ...line, preparedAudio } : line),
+    });
+  }
+
+  fitDialogueToVoice(project: Project, shotId: string, dialogueId: string): Project {
+    const shot = this.shot(project, shotId);
+    const line = this.dialogue(shot, dialogueId);
+    if (!line.audioClipId) return project;
+    const clip = this.audioClip(shot, line.audioClipId);
+    const timing = this.validTimedWindow(shot, clip.startMs, clip.endMs);
+    if (line.audioDurationMode === 'auto' && line.startMs === timing.startMs && line.endMs === timing.endMs) return project;
+    return this.replaceShot(project, shotId, {
+      ...shot, dialogues: shot.dialogues.map((item) => item.id === line.id
+        ? { ...item, ...timing, audioDurationMode: 'auto' } : item),
+    });
+  }
+
+  private explicitSpeakerTarget(shot: Shot, characterId: string | undefined, speakerLayerId?: string) {
+    if (!speakerLayerId) return {};
+    if (!dialogueSpeakerCandidates(shot, characterId).some(({ id }) => id === speakerLayerId)) {
+      throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '请选择该角色在当前镜头里的说话实例。');
+    }
+    return { speakerLayerId };
+  }
+
+  private prepareSource(project: Project, input: PrepareDialogueAudioInput): PreparedDialogueAudio {
+    const asset = this.audioAsset(project, input.assetId);
+    const sourceStartMs = this.validInteger(input.sourceStartMs ?? 0, '配音源起点');
+    const sourceEndMs = this.validInteger(input.sourceEndMs ?? asset.durationMs!, '配音源终点');
+    if (sourceStartMs < 0 || sourceEndMs <= sourceStartMs) {
+      throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '请选择录音内有效且大于零的裁切区间。');
+    }
+    this.assertAudioRange(asset, sourceStartMs, sourceEndMs - sourceStartMs);
+    return { assetId: asset.id, sourceStartMs, sourceEndMs };
+  }
+
   /** Explicitly commits a positive Timed interval. */
   setTiming(project: Project, input: SetDialogueTimingInput): Project {
     const shot = this.shot(project, input.shotId);
     const dialogue = this.dialogue(shot, input.dialogueId);
     const timing = this.validTimedWindow(shot, input.startMs, input.endMs);
-    return this.replaceDialogueTiming(project, shot, dialogue.id, timing);
+    return this.replaceDialogueTiming(project, shot, dialogue.id, timing, 'manual');
   }
 
   /**
@@ -673,12 +735,12 @@ export class DialogueService {
     const offsetMs = sameAsset ? existingClip.offsetMs : 0;
     const volume = sameAsset ? existingClip.volume : 1;
     const name = sameAsset ? existingClip.name : asset.name;
-    const firstBindTiming = this.firstBindDialogueTiming(
-      shot,
-      dialogue,
-      asset,
-      existingClip,
-    );
+    if (dialogue.audioDurationMode === 'auto' && dialogue.startMs + asset.durationMs! > shot.durationMs) {
+      throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '镜头放不下新配音的完整时长。请延长镜头或保留手动对白时长。');
+    }
+    const firstBindTiming = dialogue.audioDurationMode === 'auto'
+      ? this.validTimedWindow(shot, dialogue.startMs, dialogue.startMs + asset.durationMs!)
+      : dialogue.audioDurationMode === 'manual' ? null : this.firstBindDialogueTiming(shot, dialogue, asset, existingClip);
     const timing = firstBindTiming
       ? firstBindTiming
       : this.initialAudioTiming(dialogue, asset, offsetMs);
@@ -724,7 +786,7 @@ export class DialogueService {
   arrange(project: Project, input: ArrangeDialogueInput): Project {
     const timing = this.getArrangementTiming(project, input);
     const shot = this.shot(project, input.shotId);
-    return this.replaceDialogueTiming(project, shot, input.dialogueId, timing);
+    return this.replaceDialogueTiming(project, shot, input.dialogueId, timing, 'auto');
   }
 
   /** Resolve an arrangement without changing Project, History, or revision. */
@@ -741,7 +803,12 @@ export class DialogueService {
       );
     }
     this.validPositiveInteger(input.frameSpanMs, '默认帧时长');
-    const spanMs = Math.min(input.frameSpanMs, shot.durationMs);
+    const prepared = dialogue.preparedAudio && this.prepareSource(project, dialogue.preparedAudio);
+    const spanMs = prepared ? prepared.sourceEndMs - prepared.sourceStartMs : Math.min(input.frameSpanMs, shot.durationMs);
+    if (prepared && (spanMs > shot.durationMs ||
+      (input.startMs !== undefined && this.clampTime(shot, input.startMs) + spanMs > shot.durationMs))) {
+      throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '镜头放不下完整配音。请往前安排或延长镜头。');
+    }
     if (spanMs < MIN_TIMED_DIALOGUE_DURATION_MS) {
       throw new DialogueServiceError(
         'INVALID_DIALOGUE_DURATION',
@@ -1057,7 +1124,7 @@ export class DialogueService {
       input.edge === 'start'
         ? this.validTimedWindow(shot, input.timeMs, dialogue.endMs)
         : this.validTimedWindow(shot, dialogue.startMs, input.timeMs);
-    return this.replaceDialogueTiming(project, shot, dialogue.id, timing);
+    return this.replaceDialogueTiming(project, shot, dialogue.id, timing, 'manual');
   }
 
   remove(project: Project, shotId: string, dialogueId: string): Project {
@@ -1213,6 +1280,7 @@ export class DialogueService {
     shot: Shot,
     dialogueId: string,
     timing: { startMs: number; endMs: number },
+    audioDurationMode?: Dialogue['audioDurationMode'],
   ): Project {
     const current = this.dialogue(shot, dialogueId);
     if (
@@ -1221,9 +1289,27 @@ export class DialogueService {
     ) {
       return project;
     }
-    const nextDialogue = { ...current, ...timing };
+    const nextDialogue: Dialogue = { ...current, ...timing };
+    if (audioDurationMode === 'manual' || current.preparedAudio) nextDialogue.audioDurationMode = audioDurationMode;
+    let audioClips = shot.audioClips;
+    if (current.preparedAudio) {
+      const source = this.prepareSource(project, current.preparedAudio);
+      const endMs = timing.startMs + source.sourceEndMs - source.sourceStartMs;
+      if (endMs > timing.endMs) {
+        throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '时间范围放不下完整配音，请增加时长或调整源裁切。');
+      }
+      const asset = this.audioAsset(project, source.assetId);
+      const clipId = this.nextId(this.collectIds(project));
+      audioClips = [...audioClips, {
+        id: clipId, assetId: source.assetId, role: 'dialogue', name: asset.name, volume: 1,
+        startMs: timing.startMs, endMs, offsetMs: source.sourceStartMs,
+      }];
+      nextDialogue.audioClipId = clipId;
+      delete nextDialogue.preparedAudio;
+    }
     return this.replaceShot(project, shot.id, {
       ...shot,
+      audioClips,
       dialogues: shot.dialogues.map((candidate) =>
         candidate.id === dialogueId ? nextDialogue : candidate,
       ),
