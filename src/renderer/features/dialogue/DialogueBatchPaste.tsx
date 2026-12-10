@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   AutoSubtitleAudioService,
   attachDialogueManifestIdentities,
@@ -35,7 +35,7 @@ import {
   getCharacterAvatarAssetId,
   useCharacterAvatarThumbnails,
 } from '../characters/CharacterIdentity';
-import { CirclePlus, Download, Mic, Upload, Volume2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, CirclePlus, Download, Mic, Trash2, Upload, Volume2 } from 'lucide-react';
 import {
   parseDialoguePaste,
   resolveDialoguePaste,
@@ -47,6 +47,10 @@ import {
   useDialogueAuthoringDraft,
   type DialogueAuthoringDraft,
 } from './dialogueAuthoringDraft';
+import { DecorativeIcon, IconButton } from '../../ui';
+import { AssetAudioPreview } from '../assets/AssetAudioPreview';
+import { ASSET_DRAG_MIME, isCurrentAssetBrowserDrop, parseAssetDropPayload } from '../assets/AssetDropPayload';
+import { editBatchSourceLines, type BatchLineEdit } from './dialogueBatchLineEdits';
 import { DialogueBatchAudioRow } from './DialogueBatchAudioRow';
 
 interface ManualAudioOverride {
@@ -152,6 +156,7 @@ interface DialogueBatchPasteProps {
   onSuccess: () => void;
   onPartialSuccess?: () => void;
   showDefaultExpression?: boolean;
+  auditionEnabled?: boolean;
 }
 
 export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.Element {
@@ -179,7 +184,7 @@ export function DialogueBatchPaste(props: DialogueBatchPasteProps): React.JSX.El
 }
 
 function DialogueBatchTask({
-  draft, onSuccess, onPartialSuccess, showDefaultExpression = true,
+  draft, onSuccess, onPartialSuccess, showDefaultExpression = true, auditionEnabled = true,
   snapshot, currentShotId, projectInstanceId, sessionKey, draftState, generation,
 }: DialogueBatchPasteProps & {
   snapshot: ReturnType<typeof editorProjectStore.getSnapshot>;
@@ -206,6 +211,12 @@ function DialogueBatchTask({
     const saved = draft.getBatchSession<BatchDraftSession>(sessionKey);
     return saved?.projectInstanceId === projectInstanceId ? saved : undefined;
   });
+  const explicitlyEditedRowsRef = useRef(new Map<number, string>());
+  const [audition, setAudition] = useState<{ assetId: string; startMs: number; endMs?: number } | null>(null);
+  const stopAudition = useCallback(() => setAudition(null), []);
+  useEffect(() => {
+    if (!auditionEnabled) stopAudition();
+  }, [auditionEnabled, stopAudition]);
   const [commitError, setCommitError] = useState<string | null>(null);
   const [manifestError, setManifestError] = useState<string | null>(null);
   const [manifestNotice, setManifestNotice] = useState<string | null>(null);
@@ -312,6 +323,9 @@ function DialogueBatchTask({
         speakerType: isNarrator ? 'narrator' : 'character',
         ...(character ? { characterId: character.id } : {}),
         speakerName: isNarrator ? NARRATOR_SPEAKER_NAME : character!.name,
+        ...(explicitlyEditedRowsRef.current.has(line.lineNumber)
+          ? { lineKey: explicitlyEditedRowsRef.current.get(line.lineNumber)! }
+          : {}),
       });
     });
     const reconciled = reconcileDialogueDraftRows(
@@ -328,6 +342,7 @@ function DialogueBatchTask({
       pendingManifestByLineNumberRef.current,
     );
 
+    explicitlyEditedRowsRef.current.clear();
     previousStableRowsRef.current = attached;
     for (const row of attached) {
       if (row.lineKey) {
@@ -546,28 +561,58 @@ function DialogueBatchTask({
     }
   }, [confirmedExtensionToMs, schedulePlan?.extensionToMs]);
 
+  const applySourceEdit = (edit: BatchLineEdit): void => {
+    const next = editBatchSourceLines(draftState.batchRaw, edit);
+    if (!next) return;
+    const remap = <T,>(byPosition: ReadonlyMap<number, T>) => {
+      const result = new Map<number, T>();
+      for (const [position, value] of byPosition) {
+        const remapped = next.newPosition.get(position);
+        if (remapped !== undefined) result.set(remapped, value);
+      }
+      return result;
+    };
+    const keyedRows = previousStableRowsRef.current.flatMap((row) => {
+      const position = next.newPosition.get(row.sourceLineNumber);
+      if (position === undefined) return [];
+      const lineKey = row.lineKey ?? lineKeyByDraftRowIdRef.current.get(row.draftRowId) ?? createManifestLineKey();
+      explicitlyEditedRowsRef.current.set(position, lineKey);
+      return [{ ...row, sourceLineNumber: position, lineKey }];
+    });
+    previousStableRowsRef.current = keyedRows;
+    pendingManifestByLineNumberRef.current = remap(pendingManifestByLineNumberRef.current);
+    manifestRequestRef.current += 1;
+    const assignments = new Map(Object.entries(draftState.batchMapping).map(([position, value]) => [Number(position), value]));
+    setCommitError(null);
+    setConfirmedExtensionToMs(null);
+    draft.setBatchRaw(next.raw, Object.fromEntries(remap(assignments)));
+  };
+
+  const plainRows = parsed.lines.flatMap((source, index) => {
+    const resolved = resolution.resolvedLines[index];
+    const stable = stableDraftRows.find(({ sourceLineNumber }) => sourceLineNumber === source.lineNumber);
+    const match = matchRowByLineNumber.get(source.lineNumber);
+    // Existing dialogue identities must never be recreated by the plain path.
+    // Keep rows carrying a recording in the workbench unless explicitly unbound.
+    return resolved && !stable?.existingDialogueId && !match?.audioAssetId
+      ? [{ source, resolved }]
+      : [];
+  });
   const handleCommit = (): void => {
-    if (!resolution.allResolved) return;
+    if (plainRows.length === 0) return;
     try {
-      // The plain-subtitle path must restore real line breaks exactly like the
-      // audio path; the batch textarea packs multi-line cells behind a marker.
-      dialogueStore.createMany(
-        resolution.resolvedLines
-          .filter((line): line is NonNullable<typeof line> => line !== null)
-          .map((line) => ({
-            ...line,
-            text: restoreDialogueAudioManifestLineBreaks(
-              line.text,
-              manifestLineBreakRef.current,
-            ),
-          })),
-      );
+      dialogueStore.createMany(plainRows.map(({ resolved }) => ({
+        ...resolved,
+        text: restoreDialogueAudioManifestLineBreaks(resolved.text, manifestLineBreakRef.current),
+      })));
       setCommitError(null);
-      onSuccess();
+      if (plainRows.length === parsed.lines.length) onSuccess();
+      else {
+        onPartialSuccess?.();
+        applySourceEdit({ kind: 'remove-many', positions: new Set(plainRows.map(({ source }) => source.lineNumber)) });
+      }
     } catch (nextError) {
-      setCommitError(
-        nextError instanceof Error ? nextError.message : '批量添加失败。',
-      );
+      setCommitError(nextError instanceof Error ? nextError.message : '批量添加失败。');
     }
   };
 
@@ -885,6 +930,9 @@ function DialogueBatchTask({
     readyScheduleRows.length > 0 &&
     extensionConfirmed;
   const hasAudioMode = audioAssets.length > 0;
+  const auditionSource = auditionEnabled && audition
+    ? audioAssets.find(({ id }) => id === audition.assetId)
+    : undefined;
 
   return (
     <div
@@ -894,6 +942,12 @@ function DialogueBatchTask({
       id="dialogue-authoring-panel-batch"
       role="tabpanel"
     >
+      {audition && auditionSource?.sha256 && snapshot && (
+        <AssetAudioPreview key={JSON.stringify(audition)}
+          projectRoot={snapshot.projectRoot} assetId={auditionSource.id}
+          sha256={auditionSource.sha256} name={auditionSource.name}
+          startMs={audition.startMs} endMs={audition.endMs} onClose={stopAudition} />
+      )}
       <section className="dialogue-batch-input-section">
         <label id="dialogue-batch-format-hint" htmlFor="dialogue-batch-input">
           每行一条，格式：角色：台词 或 旁白：台词
@@ -959,6 +1013,9 @@ function DialogueBatchTask({
         ) : null}
       </section>
 
+      <button className="dialogue-secondary-action" type="button" onClick={() => applySourceEdit({
+        kind: 'insert', after: draftState.batchRaw ? draftState.batchRaw.split(/\r?\n/u).length : 0, text: '旁白：',
+      })}>添加一行</button>
       {hasContent ? (
         <>
           <div
@@ -1032,7 +1089,57 @@ function DialogueBatchTask({
                   }
                   data-testid="dialogue-batch-line"
                   key={matchRow?.draftRowId ?? `line-${line.lineNumber}`}
+                  onDragOver={(event) => {
+                    if (matchRow && event.dataTransfer.types.includes(ASSET_DRAG_MIME)) event.preventDefault();
+                  }}
+                  onDrop={(event) => {
+                    if (!matchRow || !event.dataTransfer.types.includes(ASSET_DRAG_MIME)) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    try {
+                      const target = snapshot && projectInstanceId !== null && currentShotId &&
+                        editorProjectStore.getSnapshot() === snapshot &&
+                        shotStore.getCurrentShotId() === currentShotId &&
+                        editorProjectStore.getProjectInstanceId() === projectInstanceId
+                        ? { projectId: snapshot.project.id, projectInstanceId, projectRevision: snapshot.revision, shotId: currentShotId }
+                        : null;
+                      if (!target || !isCurrentAssetBrowserDrop(event.dataTransfer, target)) throw new Error('素材拖放已过期。');
+                      const payload = parseAssetDropPayload(event.dataTransfer.getData(ASSET_DRAG_MIME));
+                      if (payload.type !== 'audio') throw new Error('请拖入音频素材。');
+                      const { assetId } = payload;
+                      if (!audioAssets.some((asset) => asset.id === assetId)) throw new Error('请选择本工程的音频素材。');
+                      setCommitError(null);
+                      setManualAudioByRowId((prev) => ({
+                        ...prev, [matchRow.draftRowId]: { assetId, speakerKey: rowSpeakerKey },
+                      }));
+                    } catch (error) {
+                      setCommitError(error instanceof Error ? error.message : '无法绑定此素材。');
+                    }
+                  }}
                 >
+                  <div className="dialogue-batch-row-edit">
+                    <span>{logicalOrdinalsByLineNumber.get(line.lineNumber) ?? index + 1}</span>
+                    <input key={line.raw} aria-label={`第 ${index + 1} 行对白`} defaultValue={line.raw}
+                      onBlur={({ currentTarget }) => {
+                        if (currentTarget.value.trim()) applySourceEdit({ kind: 'replace', line: line.lineNumber, text: currentTarget.value });
+                        else currentTarget.value = line.raw;
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return;
+                        if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); }
+                        if (event.key === 'Escape') {
+                          event.stopPropagation();
+                          event.currentTarget.value = line.raw;
+                          event.currentTarget.blur();
+                        }
+                      }} />
+                    <IconButton variant="secondary" aria-label="上移对白" disabled={index === 0}
+                      icon={<DecorativeIcon icon={ArrowUp} size={14} />} onClick={() => applySourceEdit({ kind: 'move', line: line.lineNumber, direction: -1 })} />
+                    <IconButton variant="secondary" aria-label="下移对白" disabled={index === parsed.lines.length - 1}
+                      icon={<DecorativeIcon icon={ArrowDown} size={14} />} onClick={() => applySourceEdit({ kind: 'move', line: line.lineNumber, direction: 1 })} />
+                    <IconButton variant="secondary" aria-label="移除草稿行"
+                      icon={<DecorativeIcon icon={Trash2} size={14} />} onClick={() => applySourceEdit({ kind: 'remove', line: line.lineNumber })} />
+                  </div>
                   {resolvedRow ? (
                     <div className="dialogue-batch-row-result dialogue-batch-row-result-resolved">
                       <span
@@ -1097,6 +1204,19 @@ function DialogueBatchTask({
                       lineNumber={line.lineNumber}
                       matchRow={matchRow}
                       plannedRow={plannedRow}
+                      onAudition={() => {
+                        if (auditionEnabled && matchRow.audioAssetId) setAudition({
+                          assetId: matchRow.audioAssetId, startMs: matchRow.sourceStartMs ?? 0,
+                          endMs: matchRow.sourceEndMs ?? undefined,
+                        });
+                      }}
+                      onSetSource={(sourceStartMs, sourceEndMs) => {
+                        setManualAudioByRowId((prev) => ({
+                          ...prev, [matchRow.draftRowId]: {
+                            assetId: matchRow.audioAssetId, speakerKey: rowSpeakerKey, sourceStartMs, sourceEndMs,
+                          },
+                        }));
+                      }}
                       onSelectAudio={(assetId) => {
                         setCommitError(null);
                         setManualAudioByRowId((prev) => ({
@@ -1229,11 +1349,11 @@ function DialogueBatchTask({
                 hasAudioMode ? ' dialogue-batch-plain-submit' : ''
               }`}
               data-testid="dialogue-batch-commit"
-              disabled={!resolution.allResolved}
+              disabled={plainRows.length === 0}
               type="button"
               onClick={handleCommit}
             >
-              {resolution.allResolved ? (
+              {plainRows.length > 0 ? (
                 <>
                   <CirclePlus
                     aria-hidden="true"
@@ -1241,10 +1361,10 @@ function DialogueBatchTask({
                     focusable="false"
                     size={18}
                   />
-                  <span>{`添加 ${resolution.readyCount} 条字幕`}</span>
+                  <span>{`添加 ${plainRows.length} 条待安排对白`}</span>
                 </>
               ) : (
-                <span>{`还有 ${pendingCount} 条待确认`}</span>
+                <span>{`没有可直接添加的对白`}</span>
               )}
             </button>
           </footer>

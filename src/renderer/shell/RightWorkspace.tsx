@@ -53,6 +53,7 @@ export interface RightWorkspaceProps {
   autoCameraEnabled: boolean;
   docked?: boolean;
   panelVisible?: boolean;
+  dialogueAuditionEnabled?: boolean;
   /** Clears the suspended subtitle draft when the open project instance changes. */
   projectInstanceId?: number | null;
   onAutoCameraChange(enabled: boolean): void;
@@ -66,6 +67,7 @@ export function RightWorkspace({
   autoCameraEnabled,
   docked = false,
   panelVisible = true,
+  dialogueAuditionEnabled = true,
   projectInstanceId = null,
   onAutoCameraChange,
   onPreviewDraft,
@@ -155,6 +157,7 @@ export function RightWorkspace({
             <DialogueSheet
               key={`dialogue-sheet:${projectInstanceId ?? 'none'}`}
               onClose={closeSurface}
+              auditionEnabled={dialogueAuditionEnabled}
               pendingDragDialogueId={pendingPlacement.drag?.dialogueId ?? null}
               pendingTrayInteraction={pendingPlacement.interaction}
               presentation="right-workspace"

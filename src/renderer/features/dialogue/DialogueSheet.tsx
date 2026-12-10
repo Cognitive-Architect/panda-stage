@@ -79,6 +79,7 @@ export interface DialogueSheetProps {
    * suspended sheet must not react to global keys or steal focus.
    */
   suspended?: boolean;
+  auditionEnabled?: boolean;
 }
 
 /**
@@ -264,6 +265,7 @@ export function DialogueSheet({
   presentation = 'timeline',
   unifiedTaskTray = false,
   suspended = false,
+  auditionEnabled = true,
 }: DialogueSheetProps = {}): React.JSX.Element {
   const rightWorkspace = presentation === 'right-workspace';
   const snapshot = useSyncExternalStore(
@@ -1123,6 +1125,7 @@ export function DialogueSheet({
           ) : (
             <DialogueBatchPaste
               draft={draft}
+              auditionEnabled={auditionEnabled && !suspended}
               onSuccess={handleCloseAuthoring}
               onPartialSuccess={() => {
                 // The batch commit selects its first result. Keep the remaining task open.

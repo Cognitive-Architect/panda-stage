@@ -3690,6 +3690,7 @@ export function EditorShell({
                         key={projectSnapshot.projectRoot}
                         projectInstanceId={editorProjectStore.getProjectInstanceId()}
                         panelVisible={panelVisibility.props !== false}
+                        dialogueAuditionEnabled={!editorPlaybackActive && !productPreviewOpen && !assemblyActive && !characterFloatMode}
                         onAutoCameraChange={setAutoCameraEnabled} onPreviewDraft={openDraftPreview}
                         onCurveMotionDraft={setCurveMotionStageDraft}>
                         <RightInspector drawerOpen embedded layerListDocked shellMode="landscape"
