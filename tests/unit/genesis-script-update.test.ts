@@ -34,7 +34,7 @@ function fresh(project: Project, script: string, spans: Readonly<Record<string, 
       spans[String(line.ordinal)] === undefined ? [] : [[line.draftRowId, spans[String(line.ordinal)]!]])) } });
 }
 
-function seed(script = two, spans = { 1: 600, 2: 700, 3: 700 }) {
+function seed(script = two, spans: Readonly<Record<string, number>> = { 1: 600, 2: 700, 3: 700 }) {
   const empty = buildProject();
   const plan = fresh(empty, script, spans);
   if (!plan.candidateProject || plan.hasIssues) throw new Error('Invalid fixture: ' + JSON.stringify(plan.performances));
@@ -75,6 +75,50 @@ describe('Genesis incremental script generation', () => {
     expect(() => applyGenesisScriptUpdate(dialogue.update(current, {
       shotId: first!.shotId, dialogueId: older!.dialogueId, text: '过期测试。',
     }), plan)).toThrow(/重新预览/);
+  });
+
+  it('does not reinterpret existing manually arranged time, recording crop or anchors as new script edits', () => {
+    const { project, source } = seed(one, { 1: 800, 2: 700 });
+    const [old] = source.shots;
+    const before = project.shots.find(shot => shot.id === old!.shotId)!;
+    const [left, right] = before.dialogues;
+    const asset = { id: crypto.randomUUID(), name: '已裁切录音', kind: 'audio' as const,
+      relativePath: 'assets/voice.wav', mimeType: 'audio/wav', durationMs: 1000, sha256: 'a'.repeat(64) };
+    const voiced = dialogue.bindAudio(ProjectSchema.parse({ ...project, assets: [...project.assets, asset] }), {
+      shotId: before.id, dialogueId: left!.id, assetId: asset.id, sourceStartMs: 80, sourceEndMs: 450,
+    });
+    const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(voiced)));
+    const live = reopened.shots.find(shot => shot.id === before.id)!;
+    const desired = fresh(reopened, one.replace('请进。', '请进门，谢谢。'));
+    const req = { sourceId: source.id, blocks: { 1: before.id }, dialogues: { 1: left!.id, 2: right!.id },
+      performances: { [desired.performances[0]!.directiveId]: old!.performances[0]!.id } };
+    const next = applyGenesisScriptUpdate(reopened, planGenesisScriptUpdate(reopened, desired, req));
+    const after = next.shots.find(shot => shot.id === before.id)!;
+    expect(after.dialogues).toEqual([live.dialogues[0], { ...live.dialogues[1], text: '请进门，谢谢。' }]);
+    expect(after.dialogues[0]).toMatchObject({ endMs: 800, audioDurationMode: 'manual' });
+    expect(after.audioClips).toEqual(live.audioClips);
+    expect(after.audioClips[0]).toMatchObject({ assetId: asset.id, offsetMs: 80, startMs: 0, endMs: 370 });
+    expect(after.timelineEvents).toEqual(live.timelineEvents);
+    expect(after.dialogueAnchors).toEqual(live.dialogueAnchors);
+    expect(planGenesisScriptUpdate(next, fresh(next, desired.rawInput), req).project).toBe(next);
+  });
+
+  it('only reestimates eligible silent lines on explicit request and keeps their timing mode', () => {
+    const { project, source } = seed(one, { 1: 800 });
+    const [base] = source.shots;
+    const shot = project.shots.find(item => item.id === base!.shotId)!;
+    const [manual, automatic] = shot.dialogues;
+    const desired = fresh(project, one.replace('请进。', '请进门慢慢说，等一会儿再把话说完。'));
+    const req = { sourceId: source.id, blocks: { 1: shot.id }, dialogues: { 1: manual!.id, 2: automatic!.id },
+      performances: { [desired.performances[0]!.directiveId]: base!.performances[0]!.id } };
+    const kept = planGenesisScriptUpdate(project, desired, req).project.shots.find(item => item.id === shot.id)!;
+    const accepted = planGenesisScriptUpdate(project, desired, { ...req, reestimateDialogueTiming: true }).project
+      .shots.find(item => item.id === shot.id)!;
+    expect(kept.dialogues[1]!.endMs).toBe(automatic!.endMs);
+    expect(accepted.dialogues[1]!.startMs).toBe(automatic!.startMs);
+    expect(accepted.dialogues[1]!.endMs).toBeGreaterThan(automatic!.endMs);
+    expect(accepted.dialogues[1]!.audioDurationMode).toBe(automatic!.audioDurationMode);
+    expect(accepted.dialogues[0]).toEqual(manual);
   });
 
   it('reports ambiguity instead of matching by row or text, and does not duplicate a confirmed new line', () => {

@@ -112,3 +112,5 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 ### 增量更新剧本（Genesis）
 先在 `state.data.scriptSources` 选择一个已经生成的作品。用 `script.plan` 传入新剧本及 `update.sourceId`；`update.rows` 给出实际差异、冲突和可选对象。发生歧义时用 `update.blocks`（本次镜头索引）、`update.dialogues`（本次对白序号或预览草稿 ID）、`update.performances`（本次表演指令 ID）明确对应已持久化的正式 ID，或传 `null` 明确新增。序号只定位本次输入，不替代正式对象身份。可用 `removals` 明确纳入删除、`selected` 限制差异项，再预览获得新令牌。`script.apply` 传入同一剧本、来源和 `planToken` 确认；存在冲突时须显式 `allowPartialConfirm: true` 才能提交合法子集。无差异不会重复保存或产生撤销记录。
+
+已有对白默认保留正式时间、时长模式和已裁切的录音。要调整已有对白时间，明确传入 `dialogueDurationByOrdinal`，或用 `update.reestimateDialogueTiming: true` 重估未配音、非手动时长的对白；冲突行仍会保留原结果。`update.rows` 中的 `timing` 是实际差异候选的时间，不是草稿估时。生成表演的 `anchorCoverage` 区分已随动项和仍原位保留的基础帧或共享关键帧。

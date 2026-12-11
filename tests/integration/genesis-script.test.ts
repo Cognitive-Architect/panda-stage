@@ -262,7 +262,7 @@ it('uses the real CLI script token to commit the same Main candidate through one
     const session = { sessionId, projectId: editor.getSnapshot()!.project.id, instanceId: editor.getProjectInstanceId()! };
     const requestBase = { requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000 };
     const planned = await executeGenesisScriptCommand({ ...requestBase,
-      command: { name: 'script.plan', session, script: TWO_SHOTS, dialogueDurationByOrdinal: { '1': 800, '2': 800 } },
+      command: { name: 'script.plan', session, script: TWO_SHOTS, speechPace: 0.7, dialogueDurationByOrdinal: { '1': 800, '2': 800 } },
     }, actions);
     if (!planned.ok) throw new Error(planned.message);
     expect(planned.data).toMatchObject({ changed: false, applicableBlockCount: 2, scheduledDialogueCount: 2 });
@@ -274,6 +274,7 @@ it('uses the real CLI script token to commit the same Main candidate through one
     expect(result.data).toMatchObject({ changed: true, revision: 1, createdShotIds: planned.data.createdShotIds });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
     const sourceId = editor.getSnapshot()!.project.genesisScriptSources![0]!.id;
+    expect(editor.getSnapshot()!.project.genesisScriptSources![0]!.speechPace).toBe(0.7);
     const replayPlan = await executeGenesisScriptCommand({ ...requestBase,
       command: { name: 'script.plan', session, script: TWO_SHOTS, dialogueDurationByOrdinal: { '1': 800, '2': 800 }, update: { sourceId } },
     }, actions);
@@ -285,6 +286,27 @@ it('uses the real CLI script token to commit the same Main candidate through one
     if (!replay.ok) throw new Error(replay.message);
     expect(replay.data).toMatchObject({ changed: false, revision: 1 });
     expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const [left, right] = editor.getSnapshot()!.project.shots;
+    const modified = TWO_SHOTS.replace('再见。', '下次再见。');
+    const update = { sourceId, blocks: { '1': left!.id, '2': right!.id },
+      dialogues: { '1': left!.dialogues[0]!.id, '2': right!.dialogues[0]!.id } };
+    const preview = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.plan', session, script: modified, update },
+    }, actions);
+    if (!preview.ok) throw new Error(preview.message);
+    expect(preview.data.update).toMatchObject({ changed: true, rows: expect.arrayContaining([
+      expect.objectContaining({ targetId: left!.dialogues[0]!.id, status: 'noop', timing: { startMs: 0, endMs: 800 } }),
+      expect.objectContaining({ targetId: right!.dialogues[0]!.id, status: 'update', timing: { startMs: 0, endMs: 800 } }),
+    ]) });
+    const updated = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.apply', session, script: modified, planToken: String(preview.data.planToken),
+        allowPartialConfirm: true, update },
+    }, actions);
+    if (!updated.ok) throw new Error(updated.message);
+    expect(editor.getSnapshot()!.project.shots[0]).toEqual(left);
+    expect(editor.getSnapshot()!.project.shots[1]!.dialogues[0]).toMatchObject({
+      id: right!.dialogues[0]!.id, text: '下次再见。', endMs: 800, audioDurationMode: 'manual',
+    });
   } finally {
     editor.clear();
   }

@@ -118,6 +118,10 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, 
       <button type="button" className="auto-scene-primary-btn" onClick={() => void commit()}
         disabled={disabled || busy || stale || !result?.update?.changed}>确认选中的更新</button>
     </div>
+    {source && <label><input type="checkbox" disabled={busy || disabled}
+      checked={request.reestimateDialogueTiming ?? false}
+      onChange={event => { setRequest({ ...request, reestimateDialogueTiming: event.target.checked }); scenePreviewStore.clear(); }}
+    />重估未配音的自动对白时长</label>}
     {error && <p role="alert">{error}</p>}
     {result?.update && <ul className="auto-scene-issues">
       {rows.map(row => {
@@ -129,6 +133,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, 
         return <li key={row.key}>
           <span>{STATUS[row.status]} · {row.label}</span>
           {row.details?.length ? <span>：{row.details.join('；')}</span> : null}
+          {row.anchorCoverage && row.anchorCoverage.linked < row.anchorCoverage.total ? (
+            <span>：随对白移动 {row.anchorCoverage.linked}/{row.anchorCoverage.total} 项，其余保留原位。</span>
+          ) : null}
           {key && options && (row.status === 'ambiguous' || request[key.type]?.[key.key] !== undefined) && <select
             aria-label={`${row.label} 对应项`} disabled={busy}
             value={request[key.type]?.[key.key] === null ? 'new' : request[key.type]?.[key.key] ?? ''}

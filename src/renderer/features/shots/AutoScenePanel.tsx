@@ -1060,6 +1060,13 @@ export function AutoScenePanel({
                                     : '需处理'}
                               </span>
                             </div>
+                            {perfRow.anchorCoverage && perfRow.anchorCoverage.linked < perfRow.anchorCoverage.total ? (
+                              <span className="auto-scene-row-issue">
+                                已生成，随对白移动 {perfRow.anchorCoverage.linked}/{perfRow.anchorCoverage.total} 项；
+                                {perfRow.anchorCoverage.total - perfRow.anchorCoverage.linked === perfRow.anchorCoverage.protectedBase
+                                  ? '基础关键帧保留原位。' : '基础帧或与已有关键帧共用的位置保留原位。'}
+                              </span>
+                            ) : null}
                             {perfRow.issueMessage ? (
                               <span className="auto-scene-row-issue">
                                 {perfRow.issueMessage}

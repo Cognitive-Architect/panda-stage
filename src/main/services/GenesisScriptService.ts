@@ -118,10 +118,11 @@ export class GenesisScriptService {
           addImage(need.name, art, need.kind);
         }
       }
+      const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
       const baseOptions = {
         previousDialogueRows: request.previousDialogueRows,
         defaultDurationMs: request.defaultDurationMs,
-        speechPace: request.speechPace,
+        speechPace: request.speechPace ?? scriptSource?.speechPace,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: randomUUID,
@@ -227,6 +228,7 @@ export class GenesisScriptService {
             row.status === 'ready' && row.shotId && row.dialogueId ? [{
               status: 'ready' as const, shotId: row.shotId, dialogueId: row.dialogueId, layerId: row.layerId,
               eventIds: [...row.eventIds], ...(row.motionKeyTimes ? { motionKeyTimes: [...row.motionKeyTimes] } : {}),
+              ...(row.anchorCoverage ? { anchorCoverage: row.anchorCoverage } : {}),
               ...(row.motionKeys ? { motionKeys: row.motionKeys.map(key =>
                 ({ timeMs: key.timeMs, properties: [...key.properties] })) } : {}),
             }] : []),

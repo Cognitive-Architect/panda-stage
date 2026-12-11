@@ -14,6 +14,7 @@ export const GenesisScriptUpdateRequestSchema = z.strictObject({
   performances: z.record(RowId, Id.nullable()).optional(),
   removals: z.array(Id).max(1024).optional(),
   selected: z.array(RowId).max(4000).optional(),
+  reestimateDialogueTiming: z.boolean().optional(),
 });
 export type GenesisScriptUpdateSelection = z.infer<typeof GenesisScriptUpdateRequestSchema>;
 const Name = z.string().max(160);
@@ -104,6 +105,9 @@ const PerformanceLink = z.object({
   eventIds: z.array(Id),
   motionKeyTimes: z.array(Ms).optional(),
   motionKeys: z.array(z.object({ timeMs: Ms, properties: z.array(z.string()) }).strict()).optional(),
+  anchorCoverage: z.object({
+    linked: z.number().int().nonnegative(), total: z.number().int().positive(), protectedBase: z.number().int().nonnegative(),
+  }).strict().optional(),
 }).strict();
 
 export const GenesisScriptCommitResponseSchema = z.discriminatedUnion('ok', [

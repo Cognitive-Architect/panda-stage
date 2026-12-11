@@ -175,6 +175,7 @@ export interface SetDialogueTimingInput {
   dialogueId: string;
   startMs: number;
   endMs: number;
+  preserveDurationMode?: boolean;
 }
 
 export interface ArrangeDialogueInput {
@@ -794,7 +795,7 @@ export class DialogueService {
     const shot = this.shot(project, input.shotId);
     const dialogue = this.dialogue(shot, input.dialogueId);
     const timing = this.validTimedWindow(shot, input.startMs, input.endMs);
-    return this.replaceDialogueTiming(project, shot, dialogue.id, timing, 'manual');
+    return this.replaceDialogueTiming(project, shot, dialogue.id, timing, input.preserveDurationMode ? dialogue.audioDurationMode : 'manual');
   }
 
   /**

@@ -1,4 +1,4 @@
-import { captureScriptDialogueAnchors } from '../services/DialogueAnchorService';
+import { captureScriptDialogueAnchors, type ScriptAnchorCoverage } from '../services/DialogueAnchorService';
 import {
   actionRecipeBindingOptions,
   applyActionRecipe,
@@ -182,6 +182,7 @@ export interface PlannedPerformanceRow {
   /** Real camera key times written by a camera-motion directive (not TimelineEvents). */
   readonly cameraKeyTimes?: readonly number[];
   readonly cameraPreset?: string;
+  readonly recipeId?: string;
   /** Real root-motion key times written by a recipe motion step. */
   readonly motionKeyTimes?: readonly number[];
   /** Per-property identities actually created at those times. */
@@ -189,6 +190,7 @@ export interface PlannedPerformanceRow {
     readonly timeMs: number;
     readonly properties: readonly string[];
   }[];
+  readonly anchorCoverage?: ScriptAnchorCoverage;
   readonly issueCode: PlannedPerformanceIssueCode | null;
   readonly issueMessage: string | null;
 }
@@ -344,7 +346,7 @@ function motionPresetSnapshot(project: Project, id: string): string {
   return preset ? JSON.stringify([preset.durationFrames, preset.tracks]) : '';
 }
 
-function resolveRecipeBindings(
+export function resolveRecipeBindings(
   project: Project,
   shotId: string,
   layerId: string,
@@ -1431,6 +1433,7 @@ export function planScriptPerformance(
           speakerName: character.name,
           action: directive.action,
           actionLabel: `${PERFORMANCE_ACTION_LABELS[directive.action]}：${matchedRecipe.name}`,
+          recipeId: matchedRecipe.id,
           property: 'action-recipe',
           startMs: rangeStartMs,
           endMs,
@@ -1613,12 +1616,17 @@ export function planScriptPerformance(
   }
 
   const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
+  const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
   const finalCandidate =
     candidate && scenePlan.applicableCount > 0
       ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
         ...row, anchor: anchors.get(row.directiveId) ?? 'start',
-      })), createId))
+      })), createId, (row, coverage) => anchorCoverage.set(row.directiveId, coverage)))
       : null;
+  for (const [index, row] of plannedPerformances.entries()) {
+    const coverage = anchorCoverage.get(row.directiveId);
+    if (coverage) plannedPerformances[index] = { ...row, anchorCoverage: coverage };
+  }
 
   const blockSummaries: ScriptPerformanceBlockSummary[] = scenePlan.blocks.map(
     (sceneBlock) => {

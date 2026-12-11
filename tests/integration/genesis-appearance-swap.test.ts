@@ -32,12 +32,19 @@ import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore
 const folders: string[] = [];
 afterEach(async () => { await Promise.all(folders.splice(0).map(p => rm(p, { recursive: true, force: true }))); });
 
+// Reuse immutable pixels but keep real, separately written assets in each project.
+const fixtureActorArt = new Map<'rig' | 'image', ReturnType<typeof renderGenesisActorImages>>();
+
 async function scene() {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-appearance-'));
   folders.push(folder);
   const root = path.join(folder, 'scene.pandastage');
   const service = new ProjectService();
   let project = (await service.create(root, { name: '测试换源' })).project;
+  const pendingAssets: ImageAsset[] = [];
+  const registerArt = () => {
+    project = ProjectSchema.parse({ ...project, assets: [...project.assets, ...pendingAssets.splice(0)] });
+  };
   const writeArt = async (name: string, width: number, height: number, bytes: Uint8Array) => {
     const id = randomUUID();
     const relativePath = `assets/${id}.png`;
@@ -45,17 +52,23 @@ async function scene() {
       mimeType: 'image/png', usage: 'uncategorized', keywords: [],
       sha256: createHash('sha256').update(bytes).digest('hex') };
     await writeFile(path.join(root, relativePath), bytes);
-    project = ProjectSchema.parse({ ...project, assets: [...project.assets, asset] });
+    pendingAssets.push(asset);
     return asset;
   };
   const rigs = new Map<string, ImageAsset>(), images = new Map<string, ImageAsset>();
   const load = async (template: 'rig' | 'image', collection: typeof rigs) => {
     const actor = { name: template === 'rig' ? '骨骼替身' : '整图替身', template,
       placeholder: true, color: 'jade' as const };
-    for (const [key, bytes] of renderGenesisActorImages(actor)) {
+    let art = fixtureActorArt.get(template);
+    if (!art) {
+      art = renderGenesisActorImages(actor);
+      fixtureActorArt.set(template, art);
+    }
+    for (const [key, bytes] of art) {
       const buffer = Buffer.from(bytes);
       collection.set(key, await writeArt(`${template}-${key}`, buffer.readUInt32BE(16), buffer.readUInt32BE(20), bytes));
     }
+    registerArt();
     const result = createGenesisActor(project, actor, collection);
     project = result.project;
     return result.character;
@@ -74,6 +87,7 @@ async function scene() {
   const newHead = await createSolid('真实头部', rigHead.imageMapping.crop.width, rigHead.imageMapping.crop.height, [216, 143, 121, 255]);
   const realSmile = await createSolid('正式微笑', 228, 508, [131, 178, 230, 255]);
   const ownTorso = await createSolid('实例私有躯干', 72, 69, [200, 150, 40, 255]);
+  registerArt();
   const torso = rig.parts.find(p => p.displayName === '躯干')!;
   const torsoBone = rig.bones!.find(b => b.partId === torso.partId)!;
   expect(torsoBone).toBeDefined();

@@ -22,6 +22,8 @@ const ScriptPerformanceBaselineSchema = z.object({
   layerId: IdSchema.nullable(),
   events: z.array(z.object({ id: IdSchema, snapshot: z.string() }).strict()),
   keyframeDriven: z.boolean(),
+  incompleteAnchors: z.boolean().optional(),
+  recipeSignature: z.string().optional(),
   anchors: z.array(z.object({ id: IdSchema, snapshot: z.string() }).strict()).optional(),
   creationReceipt: z.string().optional(),
   confirmationReceipt: z.string().optional(),
@@ -32,6 +34,7 @@ const ScriptShotBaselineSchema = z.object({
   scriptName: z.string(),
   name: z.string(),
   durationMs: TimeSchema,
+  scriptDurationMs: TimeSchema.nullable().optional(),
   stagingIntent: z.string(),
   background: z.object({ layerId: IdSchema, snapshot: z.string() }).strict().optional(),
   layerIds: z.array(IdSchema),
@@ -47,6 +50,7 @@ export const GenesisScriptSourceSchema = z.object({
   id: IdSchema,
   name: z.string(),
   lastOperationId: IdSchema.optional(),
+  speechPace: z.number().min(0.5).max(2).optional(),
   shots: z.array(ScriptShotBaselineSchema),
 }).strict();
 

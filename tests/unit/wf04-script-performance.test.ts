@@ -1,3 +1,7 @@
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { captureGenesisScriptSource, planGenesisScriptUpdate } from '../../src/domain/scene/genesisScriptUpdate';
+import { TimelineEventBatchService } from '../../src/domain/services/TimelineEventBatchService';
 import { describe, expect, it } from 'vitest';
 import {
   DialogueService, LayerMotionService,
@@ -200,6 +204,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
     expect(shot).toEqual(plan.candidateProject!.shots.at(-1));
     expect(shot.durationMs).toBe(2_000);
     expect(shot.layers[0]!.shotMotion?.tracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 2_000]);
+    expect(plan.performances[0]!.anchorCoverage).toEqual({ linked: 1, total: 2, protectedBase: 1 });
   });
 
   it('reports actual offset and restore frames in motion-only and mixed recipes', () => {
@@ -233,6 +238,96 @@ describe('WF-04 shared script & performance planner and applier', () => {
     expect(late.performances[0]).toMatchObject({ status: 'ready', startMs: 1667, endMs: 3667 });
     expect(shot.durationMs).toBe(3667);
     expect(shot.layers[0]!.shotMotion?.tracks?.[0]?.keys.map((key) => key.timeMs)).toEqual([0, 1667, 3667]);
+  });
+
+  it('moves a complete anchored motion group when only one of its keys is selected with its dialogue', () => {
+    const source = buildMotionRecipeProject();
+    const plan = planScriptPerformance(source, MOTION_RECIPE_SCRIPT.replace('1500ms', '3500ms') + '｜偏移=+167ms');
+    const project = plan.candidateProject!;
+    const shot = project.shots.at(-1)!;
+    const layer = shot.layers[0]!;
+    const input = { shotId: shot.id, dialogueIds: [shot.dialogues[0]!.id], deltaMs: 42 };
+    const batch = new TimelineEventBatchService();
+    const single = batch.applyCrossTypeShift(project, { ...input, deltaMs: 41 });
+    const keys = layer.shotMotion!.tracks[0]!.keys;
+    expect(keys.map(key => key.timeMs)).toEqual([0, 167, 2167, 2208]);
+    for (const selected of [[167], [167, 2167, 2208]]) {
+      const mixed = batch.applyCrossTypeShift(project, { ...input, layerMotionSpans: [{
+        id: 'chosen', layerId: layer.id, startMs: selected[0]!, endMs: selected.at(-1)!, keyTimesMs: selected,
+      }] });
+      const after = ProjectSchema.parse(JSON.parse(JSON.stringify(mixed))).shots.at(-1)!;
+      expect(after.layers[0]!.shotMotion!.tracks[0]!.keys.map(key => key.timeMs)).toEqual([0, 208, 2208, 2250]);
+      expect(after.layers).toEqual(single.shots.at(-1)!.layers);
+      expect(after.dialogueAnchors).toEqual(single.shots.at(-1)!.dialogueAnchors);
+    }
+    const spacer = batch.applyInsertGap(project, { shotId: shot.id, atMs: 0, durationMs: 42 });
+    expect(spacer.shots.at(-1)!.layers).toEqual(single.shots.at(-1)!.layers);
+    const editor = new EditorProjectStore();
+    editor.open('/anchor-example.pandastage', project);
+    editor.editProject(before => batch.applyCrossTypeShift(before, { ...input, layerMotionSpans: [{
+      id: 'one', layerId: layer.id, startMs: 167, endMs: 167, keyTimesMs: [167],
+    }] }), '混合整体移动');
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    expect(editor.undo()).toBe(true);
+    expect(editor.getSnapshot()!.project).toEqual(project);
+    expect(editor.redo()).toBe(true);
+    expect(editor.getSnapshot()!.project.shots.at(-1)!.layers).toEqual(single.shots.at(-1)!.layers);
+    editor.clear();
+
+    const withManual = ProjectSchema.parse({ ...project, shots: project.shots.map(item => item.id !== shot.id ? item : {
+      ...shot, layers: shot.layers.map(item => item.id !== layer.id ? item : { ...item, shotMotion: {
+        ...layer.shotMotion!, tracks: [...layer.shotMotion!.tracks, {
+          target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
+          keys: [{ timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: 2167, value: 60, interpolationToNext: 'step' }],
+        }],
+      } }),
+    }) });
+    expect(() => batch.applyCrossTypeShift(withManual, { ...input, layerMotionSpans: [{
+      id: 'one', layerId: layer.id, startMs: 167, endMs: 167, keyTimesMs: [167],
+    }] })).toThrow('未选手工属性');
+    expect(withManual.shots.at(-1)!.layers[0]!.shotMotion!.tracks[1]!.keys[1]!.timeMs).toBe(2167);
+  });
+
+  it.each([false, true])('updates clean owned motion in place (mixed recipe: %s)', (mixed) => {
+    const base = buildMotionRecipeProject();
+    const recipe = base.actionRecipes!.at(-1)!;
+    const empty = saveActionRecipe({ ...base, shots: [] }, {
+      name: recipe.name,
+      steps: [...recipe.steps, ...(mixed ? [{
+        id: crypto.randomUUID(), kind: 'preset' as const, presetId: 'fade-in' as const, offsetMs: 300, durationMs: 400,
+      }] : [])],
+    }, recipe.id);
+    const input = MOTION_RECIPE_SCRIPT.replace('1500ms', '4000ms') + '｜偏移=+167ms';
+    const initial = planScriptPerformance(empty, input, { bindSpeakerInstances: true });
+    const live = ProjectSchema.parse(JSON.parse(JSON.stringify(captureGenesisScriptSource(initial))));
+    const source = live.genesisScriptSources![0]!;
+    const before = live.shots[0]!;
+    const revised = input.replace('+167ms', '+500ms');
+    const fresh = planScriptPerformance({ ...live, shots: [] }, revised, { bindSpeakerInstances: true });
+    const request = { sourceId: source.id, revisionKey: 'g4-motion-update',
+      blocks: { 1: before.id }, dialogues: { 1: before.dialogues[0]!.id },
+      performances: { [fresh.performances[0]!.directiveId]: source.shots[0]!.performances[0]!.id } };
+    const planned = planGenesisScriptUpdate(live, fresh, request);
+    expect(planned.rows.find(row => row.kind === 'performance')).toMatchObject({ status: 'update' });
+    const after = ProjectSchema.parse(JSON.parse(JSON.stringify(planned.project))).shots[0]!;
+    expect(after.layers[0]!.shotMotion!.tracks[0]!.keys.map(key => key.timeMs)).toEqual([0, 500, 2500, 2542]);
+    expect(after.layers[0]!.id).toBe(before.layers[0]!.id);
+    expect(after.timelineEvents.map(event => event.id)).toEqual(before.timelineEvents.map(event => event.id));
+    expect(after.dialogueAnchors?.map(anchor => anchor.id).sort()).toEqual(before.dialogueAnchors?.map(anchor => anchor.id).sort());
+    expect(planGenesisScriptUpdate(planned.project, fresh, request).changed).toBe(false);
+    const sample = (project: Project) => evaluateExportShotAtTime(project, project.shots[0]!, 417).layers
+      .find(item => item.id === before.layers[0]!.id);
+    expect(sample(planned.project)).not.toEqual(sample(live));
+    const layer = before.layers[0]!;
+    const manual = ProjectSchema.parse({ ...live, shots: [{ ...before, layers: before.layers.map(item => item.id !== layer.id ? item : {
+      ...item, shotMotion: { ...layer.shotMotion!, tracks: [...layer.shotMotion!.tracks, {
+        target: { kind: 'layer', layerId: layer.id }, property: 'transform.offsetY',
+        keys: [{ timeMs: 0, value: 0, interpolationToNext: 'step' }, { timeMs: 500, value: 80, interpolationToNext: 'step' }],
+      }] },
+    }) }] });
+    const protectedPlan = planGenesisScriptUpdate(manual, fresh, request);
+    expect(protectedPlan.rows.find(row => row.kind === 'performance')?.status).toBe('conflict');
+    expect(protectedPlan.project).toBe(manual);
   });
 
   it('skips bound-out motion, rejects missing or overlapping steps atomically, and catches preset changes', () => {
@@ -827,6 +922,16 @@ describe('WF-04 shared script & performance planner and applier', () => {
       cameraPreset: 'push-in',
     });
     expect(plan.performances[0]!.cameraKeyTimes).toEqual([0, 583]);
+
+    expect(plan.performances[0]!.anchorCoverage).toEqual({
+      linked: 1, total: 2, protectedBase: 1,
+    });
+    const original = ProjectSchema.parse(JSON.parse(JSON.stringify(plan.candidateProject)));
+    const shotId = original.shots.at(-1)!.id;
+    const moved = new DialogueService().move(original, {
+      shotId, dialogueId: original.shots.at(-1)!.dialogues[0]!.id, deltaMs: 42,
+    });
+    expect(moved.shots.at(-1)!.camera!.keys.map(key => key.timeMs)).toEqual([0, 625]);
 
     const applied = applyScriptPerformancePlan(project, plan, {
       allowPartialConfirm: false,

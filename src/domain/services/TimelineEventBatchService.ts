@@ -1142,7 +1142,7 @@ export class TimelineEventBatchService {
   ): CrossTypeBatchShiftPlan {
     const dialogueIds = [...new Set(input.dialogueIds ?? [])];
     const eventIds = [...new Set(input.eventIds ?? [])];
-    const layerMotionSpans = input.layerMotionSpans ?? [];
+    let layerMotionSpans = input.layerMotionSpans ?? [];
     const boundaryMode: BatchBoundaryMode = input.boundaryMode ?? 'reject';
 
     if (
@@ -1161,6 +1161,7 @@ export class TimelineEventBatchService {
     let minDeltaMs = Number.NEGATIVE_INFINITY;
     let maxDeltaMs = Number.POSITIVE_INFINITY;
 
+    const movingDialogues = new Set<string>();
     if (dialogueIds.length > 0) {
       const probe = this.dialogueService.planMoveMany(project, {
         shotId: input.shotId,
@@ -1169,6 +1170,7 @@ export class TimelineEventBatchService {
         sharedClipPolicy: input.sharedClipPolicy,
         boundaryMode: 'reject',
       });
+      for (const entry of probe.entries) movingDialogues.add(entry.dialogueId);
       minDeltaMs = Math.max(minDeltaMs, probe.allowedDeltaRange.minDeltaMs);
       maxDeltaMs = Math.min(maxDeltaMs, probe.allowedDeltaRange.maxDeltaMs);
     }
@@ -1216,6 +1218,36 @@ export class TimelineEventBatchService {
         } else {
           throw error;
         }
+      }
+    }
+
+    // A composite selection may contain only part of a linked group. Plan
+    // its missing keys in the same frame-grid operation, before applying any
+    // selected move, so every key shares the actual from/to mapping.
+    if (input.deltaMs !== 0 && actionProbe?.motionSpanEntries.length && dialogueIds.length) {
+      const shot = this.shot(project, input.shotId);
+      const additions: BatchLayerMotionSpanRef[] = [];
+      for (const anchor of shot.dialogueAnchors ?? []) {
+        const target = anchor.target;
+        if (target.kind !== 'motion' || !movingDialogues.has(anchor.dialogueId)) continue;
+        const selectedTimes = new Set(actionProbe.motionSpanEntries
+          .filter(entry => entry.layerId === target.layerId).flatMap(entry => entry.keyTimesMs));
+        const times = [...new Set(dialogueAnchorTargetTimes(shot, anchor))];
+        if (!times.some(time => selectedTimes.has(time)) || times.every(time => selectedTimes.has(time))) continue;
+        const layer = shot.layers.find(item => item.id === target.layerId);
+        const expandedTimes = new Set(times.filter(time => !selectedTimes.has(time)));
+        if (layer?.shotMotion?.tracks.some(track => track.target.kind === 'layer' && track.keys.some(key =>
+          expandedTimes.has(key.timeMs) && key.dialogueAnchorId !== anchor.id))) {
+          throw new TimelineEventBatchError('LAYER_MOTION_RETIME_FAILED', '关联关键帧与未选手工属性共享同一帧，未移动表演。');
+        }
+        additions.push({ id: anchor.id, layerId: target.layerId, startMs: times[0]!, endMs: times.at(-1)!, keyTimesMs: times });
+      }
+      if (additions.length) {
+        layerMotionSpans = [...layerMotionSpans, ...additions];
+        actionProbe = this.plan(project, {
+          shotId: shot.id, eventIds, layerMotionSpans, edit: { action: 'shift', deltaMs: 0 },
+          boundaryMode: 'reject',
+        });
       }
     }
 
@@ -1328,8 +1360,13 @@ export class TimelineEventBatchService {
       const target = anchor.target;
       const action = plan.actionPlan;
       const moved = target.kind === 'event' ? action?.entries.some(entry => entry.eventId === target.eventId)
-        : target.kind === 'motion' && action?.motionSpanEntries.some(entry => entry.layerId === target.layerId &&
-          dialogueAnchorTargetTimes(shot, anchor).some(time => entry.keyTimesMs.includes(time)));
+        : target.kind === 'motion' && (() => {
+          const times = dialogueAnchorTargetTimes(shot, anchor);
+          const movedTimes = new Set(action?.motionSpanEntries
+            .filter(entry => entry.layerId === target.layerId).flatMap(entry =>
+              entry.keyMoves.filter(move => move.fromTimeMs !== move.toTimeMs).map(move => move.fromTimeMs)));
+          return times.length > 0 && times.every(time => movedTimes.has(time));
+        })();
       return moved ? [anchor.id] : [];
     }));
     let candidate = plan.actionPlan ? this.applyActionPlan(project, plan.actionPlan) : project;

@@ -38,6 +38,7 @@ function moveGroup(project: Project, shotId: string, anchor: DialogueAnchor, del
   if (!frames) return project;
   if (target.kind === 'motion') {
     const layer = shot.layers.find(row => row.id === target.layerId)!;
+    if (layer.locked) throw new Error('关联表演图层已锁定。');
     const uniqueTimes = [...new Set(times)];
     for (const track of layer.shotMotion?.tracks ?? []) {
       if (track.target.kind === 'layer' && track.keys.some(key => uniqueTimes.includes(key.timeMs) && key.dialogueAnchorId !== anchor.id)) {
@@ -119,7 +120,14 @@ export function removeDialogueAnchor(project: Project, shotId: string, anchorId:
 
 type ScriptAnchorRow = Pick<PlannedPerformanceRow, 'status' | 'shotId' | 'dialogueId' | 'layerId' | 'eventIds' | 'motionKeys' | 'cameraKeyTimes'> &
   { anchor: DialogueAnchor['edge'] };
-export function captureScriptDialogueAnchors(project: Project, rows: readonly ScriptAnchorRow[], id: () => string): Project {
+export interface ScriptAnchorCoverage {
+  readonly linked: number;
+  readonly total: number;
+  readonly protectedBase: number;
+}
+
+export function captureScriptDialogueAnchors<T extends ScriptAnchorRow>(project: Project, rows: readonly T[],
+  id: () => string, report?: (row: T, coverage: ScriptAnchorCoverage) => void): Project {
   let candidate = project;
   for (const row of rows) {
     if (row.status !== 'ready' || !row.shotId || !row.dialogueId) continue;
@@ -128,22 +136,37 @@ export function captureScriptDialogueAnchors(project: Project, rows: readonly Sc
     const dialogueId = row.dialogueId;
     const qualifiedShot = shot;
     const anchors = [...(shot.dialogueAnchors ?? [])];
+    let linked = 0;
+    const total = row.eventIds.length + (row.cameraKeyTimes?.length ?? 0) +
+      (row.motionKeys?.reduce((sum, key) => sum + key.properties.length, 0) ?? 0);
+    const protectedBase = (row.cameraKeyTimes?.includes(0) ? 1 : 0) +
+      (row.motionKeys?.find(key => key.timeMs === 0)?.properties.length ?? 0);
     const append = (target: DialogueAnchor['target'], anchorId = id()) => {
       anchors.push({ id: anchorId, dialogueId, edge: row.anchor, target, offsetMs: 0 });
     };
     for (const eventId of row.eventIds) {
       const event = qualifiedShot.timelineEvents.find(item => item.id === eventId);
-      if (event && isBatchShiftableEvent(event)) append({ kind: 'event', eventId });
+      if (event && isBatchShiftableEvent(event) && !anchors.some(anchor =>
+        anchor.target.kind === 'event' && anchor.target.eventId === eventId)) {
+        append({ kind: 'event', eventId });
+        linked++;
+      }
     }
-    if (row.motionKeys?.length && row.layerId && row.motionKeys.every(key => key.timeMs > 0)) {
+    if (row.motionKeys?.length && row.layerId) {
       const layer = shot.layers.find(item => item.id === row.layerId);
       if (layer?.shotMotion) {
         const anchorId = id();
         let keyCount = 0;
+        const propertiesAt = new Map(row.motionKeys.map(key => [key.timeMs, new Set(key.properties)]));
+        // Composite retiming moves all root properties at a time. Do not
+        // claim a frame that would drag an existing or separately owned key.
+        const sharedTimes = new Set(layer.shotMotion.tracks.flatMap(track =>
+          track.target.kind !== 'layer' ? [] : track.keys.filter(key => propertiesAt.has(key.timeMs) &&
+            (key.dialogueAnchorId || !propertiesAt.get(key.timeMs)!.has(track.property))).map(key => key.timeMs)));
         const tracks = layer.shotMotion.tracks.map(track => track.target.kind !== 'layer' ? track : {
           ...track, keys: track.keys.map(key => {
-            if (key.timeMs === 0 || key.dialogueAnchorId ||
-              !row.motionKeys!.some(ref => ref.timeMs === key.timeMs && ref.properties.includes(track.property))) return key;
+            if (!key.timeMs || sharedTimes.has(key.timeMs) ||
+              !propertiesAt.get(key.timeMs)?.has(track.property)) return key;
             keyCount++;
             return { ...key, dialogueAnchorId: anchorId };
           }),
@@ -152,10 +175,11 @@ export function captureScriptDialogueAnchors(project: Project, rows: readonly Sc
           const motion = { ...layer.shotMotion, tracks };
           shot = { ...shot, layers: shot.layers.map(item => item.id === layer.id ? { ...item, shotMotion: motion } : item) };
           append({ kind: 'motion', layerId: layer.id, keyCount }, anchorId);
+          linked += keyCount;
         }
       }
     }
-    if (row.cameraKeyTimes?.length && shot.camera && row.cameraKeyTimes.every(time => time > 0)) {
+    if (row.cameraKeyTimes?.length && shot.camera) {
       const anchorId = id();
       let keyCount = 0;
       const keys = shot.camera.keys.map(key => {
@@ -166,8 +190,10 @@ export function captureScriptDialogueAnchors(project: Project, rows: readonly Sc
       if (keyCount) {
         shot = { ...shot, camera: { ...shot.camera, keys } };
         append({ kind: 'camera', keyCount }, anchorId);
+        linked += keyCount;
       }
     }
+    if (total) report?.(row, { linked, total, protectedBase });
     if (anchors.length) candidate = putShot(candidate, { ...shot, dialogueAnchors: anchors });
   }
   return candidate;

@@ -200,6 +200,7 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     expect(planResult).toMatchObject({
       data: {
         performances: [{
+          anchorCoverage: { linked: 2, total: 3, protectedBase: 1 },
           motionKeyTimes: expect.arrayContaining([0]),
           motionKeys: expect.arrayContaining([
             { timeMs: 0, properties: ['transform.offsetX'] },
@@ -213,6 +214,7 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     expect(applyResult).toMatchObject({
       data: {
         performances: [{
+          anchorCoverage: { linked: 2, total: 3, protectedBase: 1 },
           motionKeyTimes: expect.arrayContaining([0]),
           motionKeys: expect.arrayContaining([
             { timeMs: 0, properties: ['transform.offsetX'] },
@@ -224,7 +226,13 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     const shot = committed.shots.at(-1)!;
     const layer = shot.layers[0]!;
     const keys = layer.shotMotion?.tracks?.[0]?.keys;
-    expect(keys).toEqual(preview.candidateProject!.shots.at(-1)!.layers[0]!.shotMotion?.tracks?.[0]?.keys);
+    const previewShot = preview.candidateProject!.shots.at(-1)!;
+    const authoredKeys = (value: typeof keys) => value?.map(key => {
+      const { dialogueAnchorId, ...authored } = key;
+      return { ...authored, linked: dialogueAnchorId !== undefined };
+    });
+    expect(authoredKeys(keys)).toEqual(authoredKeys(previewShot.layers[0]!.shotMotion?.tracks?.[0]?.keys));
+    expect(keys?.map(key => key.dialogueAnchorId)).toEqual([undefined, shot.dialogueAnchors![0]!.id, shot.dialogueAnchors![0]!.id]);
     expect(keys?.map((key) => key.timeMs)).toEqual([0, 2000, 2042]);
     expect(evaluateShotAtTime(shot, 2000, committed).layers[0]!.x).toBe(layer.x + 100);
     expect(evaluateShotAtTime(shot, 2042, committed).layers[0]!.x).toBe(layer.x);
