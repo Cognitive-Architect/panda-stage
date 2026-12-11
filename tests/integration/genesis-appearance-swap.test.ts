@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { ProjectSchema, type ImageAsset, type Project } from '../../src/domain';
+import { CharacterService } from '../../src/domain/services/CharacterService';
+import { upsertExpressionEventAtTime } from '../../src/domain/services/ExpressionEventService';
+import { setManualMouthPose } from '../../src/domain/services/mouthPoses';
 import { CharacterBoneService } from '../../src/domain/services/CharacterBoneService';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 import { DialogueService } from '../../src/domain/services/DialogueService';
@@ -340,7 +343,66 @@ it('uses explicit corresponding art or default on formal mouth and expression tr
 });
 
 
-it('identifies only the shipped alternate artwork across every built-in palette', () => {
+it.each(['corresponding image', 'new default'] as const)('replaces the original neutral face using %s after changing the default', async (choice) => {
+  const { root, service, project: base, whole, newWhole, realSmile, w1 } = await scene();
+  const neutral = whole.expressions.find(entry => entry.name === '默认')!;
+  const happy = whole.expressions.find(entry => entry.name === '高兴')!;
+  const restPoseId = whole.mouthPoseSet!.restPoseId;
+  const shotId = base.shots[0]!.id;
+  let project = new CharacterService().setDefaultExpression(base, whole.id, happy.id);
+  project = upsertExpressionEventAtTime(project, shotId, w1, happy.id, 0);
+  project = upsertExpressionEventAtTime(project, shotId, w1, neutral.id, 250);
+  project = setManualMouthPose(project, shotId, w1, randomUUID(), { poseId: restPoseId, startMs: 1125, endMs: 1250 });
+  await service.save(root, project);
+  const draw = (p: Project, timeMs: number) => {
+    const shot = p.shots[0]!;
+    const layer = resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, timeMs))
+      .find(value => value.ownerLayerId === w1)!;
+    return { assetId: layer.parts[0]?.assetId, source: layer.activeFace?.source };
+  };
+  expect(draw(project, 42)).toEqual({ assetId: happy.assetId, source: 'expression' });
+  expect(draw(project, 292)).toEqual({ assetId: neutral.assetId, source: 'expression' });
+  expect(draw(project, 1167)).toEqual({ assetId: neutral.assetId, source: 'mouth' });
+
+  const input = { characterId: whole.id, choices: [{ slot: { kind: 'whole' as const }, assetId: newWhole.id }], promote: true };
+  const preview = planCharacterAppearance(project, input);
+  expect(preview.legacyFaces).toHaveLength(2);
+  expect(preview.legacyFaces).toContainEqual({
+    sourceAssetId: neutral.assetId, labels: ['表情「默认」', '口型「闭嘴」'], selection: null,
+  });
+  expect(preview.legacyFaces.map(row => row.sourceAssetId)).not.toContain(happy.assetId);
+  expect(() => assertCharacterAppearanceConfirmed(preview)).toThrow('旧替身表情和口型');
+  expect(draw(preview.project, 292).assetId).toBe(newWhole.id);
+  const keepNeutral = planCharacterAppearance(project, { ...input,
+    choices: [{ slot: { kind: 'whole' }, assetId: neutral.assetId! }] });
+  expect(keepNeutral.legacyFaces.map(row => row.sourceAssetId)).toEqual([whole.mouthOpenAssetId]);
+  expect((await service.openReadOnly(root)).project).toEqual(project);
+
+  const confirmed = planCharacterAppearance(project, { ...input, legacyFaceChoices: {
+    [neutral.assetId!]: choice === 'new default' ? 'default' : realSmile.id,
+    [whole.mouthOpenAssetId!]: 'default',
+  } });
+  assertCharacterAppearanceConfirmed(confirmed);
+  const expectedNeutral = choice === 'new default' ? newWhole.id : realSmile.id;
+  const assertFaces = (p: Project) => {
+    expect(draw(p, 42)).toEqual({ assetId: newWhole.id, source: 'expression' });
+    expect(draw(p, 292)).toEqual({ assetId: expectedNeutral, source: 'expression' });
+    expect(draw(p, 1042)).toEqual({ assetId: newWhole.id, source: 'mouth' });
+    expect(draw(p, 1167)).toEqual({ assetId: expectedNeutral, source: 'mouth' });
+    expect(p.shots).toEqual(project.shots);
+    expect(p.assets).toEqual(project.assets);
+    expect(p.characters.find(c => c.id === whole.id)).toMatchObject({
+      id: whole.id, defaultExpressionId: happy.id,
+      expressions: [{ ...neutral, assetId: expectedNeutral }, { ...happy, assetId: newWhole.id }],
+      mouthPoseSet: { restPoseId },
+    });
+  };
+  assertFaces(confirmed.project);
+  await service.save(root, confirmed.project);
+  assertFaces((await service.openReadOnly(root)).project);
+});
+
+it('identifies only the shipped face artwork across every built-in palette', () => {
   for (const template of GENESIS_ACTOR_TEMPLATES) for (const color of GENESIS_ACTOR_COLORS) {
     const images = renderGenesisActorImages({ name: '校验来源', template, color, placeholder: true });
     for (const [kind, pixels] of images) {
@@ -348,7 +410,7 @@ it('identifies only the shipped alternate artwork across every built-in palette'
       const supplied = { id: randomUUID(), kind: 'image' as const, name: '改名后的素材',
         relativePath: 'assets/test.png', mimeType: 'image/png', sha256,
         width: 1, height: 1, usage: 'uncategorized' as const, keywords: [] };
-      expect(isBundledGenesisFace(supplied, template)).toBe(kind === 'open' || kind === 'happy');
+      expect(isBundledGenesisFace(supplied, template)).toBe(kind === 'open' || kind === 'happy' || kind === 'neutral');
     }
   }
 });

@@ -125,7 +125,7 @@ function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>
   const template = character.mode === 'adaptive-parts' ? 'rig' : 'image';
   const sources = new Map<string, Set<string>>();
   const register = (assetId: string | undefined, label: string) => {
-    if (!assetId || !isBundledGenesisFace(image(project, assetId), template)) return;
+    if (!assetId || assetId === defaultAssetId || !isBundledGenesisFace(image(project, assetId), template)) return;
     const labels = sources.get(assetId) ?? new Set<string>();
     labels.add(label);
     sources.set(assetId, labels);
