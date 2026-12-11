@@ -527,7 +527,7 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
     }
   });
 
-  it('R3: keeps UI planner and desktop CLI semantically equivalent for manual audio swap, explicit source range, and explicit unlink', () => {
+  it('keeps UI planner and desktop CLI equivalent for a real crop followed by a manual-duration silent line', () => {
     const project = buildIntegrationProject();
     const audio1Id = '14141000-0000-4000-8000-000000000201';
     const audio4Id = '14141000-0000-4000-8000-000000000204';
@@ -538,14 +538,16 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
       '站位：双人对话',
       '对白：',
       '师兄：第一句换音并裁区间。',
-      '小师妹：第二句显式留草稿。',
+      '小师妹：第二句暂不配音。',
     ].join('\n');
 
     // Direct UI/domain path
     const initialUi = planScriptPerformance(project, singleShotScript);
     const uiPlan = planScriptPerformance(project, singleShotScript, {
       previousDialogueRows: initialUi.dialogueDraftRows,
+      speechPace: 1.25,
       overrides: {
+        dialogueDurationByDraftRowId: { [initialUi.dialogues[1]!.draftRowId]: 2400 },
         audioByDraftRowId: {
           [initialUi.dialogues[0]!.draftRowId]: {
             audioAssetId: audio4Id,
@@ -582,7 +584,9 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
           name: 'script.apply',
           session,
           script: singleShotScript,
-          allowPartialConfirm: true,
+          allowPartialConfirm: false,
+          speechPace: 1.25,
+          dialogueDurationByOrdinal: { '2': 2400 },
           audioByOrdinal: {
             '1': {
               audioAssetId: audio4Id,
@@ -603,7 +607,10 @@ describe('WF-04 integration: UI single-commit + post-apply editing + Undo/Redo +
       extractSemanticSignature(uiApplied.project),
     );
     const createdShot = cliProject.shots.find((s) => s.name === '手选源区间验证')!;
-    expect(createdShot.dialogues).toHaveLength(1);
+    expect(createdShot.dialogues).toHaveLength(2);
+    expect(createdShot.dialogues[1]).toMatchObject({ startMs: 900, endMs: 3300, audioDurationMode: 'manual' });
+    expect(createdShot.dialogues[1]!.audioClipId).toBeUndefined();
+    expect(createdShot.audioClips).toHaveLength(1);
     expect(createdShot.audioClips[0]).toMatchObject({
       assetId: audio4Id,
       offsetMs: 250,

@@ -393,8 +393,8 @@ function resolveFrameDialoguePerformance(
 
 /**
  * Applies the transient Mouth projection used by Editor Live Scrub and Product
- * Preview. The bound AudioClip starts an open-first 320ms cycle: 160ms Mouth,
- * then 160ms of the current formal Expression. All other temporal values stay
+ * Preview. The real voice start (or silent Dialogue start) anchors an open-first
+ * 320ms cycle: 160ms Mouth, then 160ms of the current formal Expression. All other temporal values stay
  * owned by the formal evaluator.
  */
 export function projectShotMouth(
@@ -422,10 +422,12 @@ function projectResolvedMouth(
   );
   const fallbackOpenLayers = new Set<string>();
   for (const [layerId, { line, voice }] of activeByLayer) {
-    if (line.autoSpeechDisabled || !voice) continue;
-    const { clip } = voice;
+    // Explicitly timed silent dialogue can rehearse with the existing
+    // open/closed art. Do not reinterpret older legacy/no-source projections.
+    if (line.autoSpeechDisabled || (!voice && (line.audioClipId || !line.audioDurationMode))) continue;
+    const startMs = voice?.clip.startMs ?? line.startMs;
     const character = project.characters.find(({ id }) => id === line.characterId);
-    if ((timeMs - clip.startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
+    if ((timeMs - startMs) % MOUTH_FLAP_PERIOD_MS >= MOUTH_OPEN_MS ||
       !character || (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (!character.mouthOpenAssetId && !character.mouthOpenVisualSource)) continue;
     fallbackOpenLayers.add(layerId);

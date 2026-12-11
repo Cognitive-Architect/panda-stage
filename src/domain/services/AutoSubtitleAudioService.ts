@@ -7,6 +7,7 @@ import {
 } from '../models';
 import { DialogueService } from './DialogueService';
 import { ShotService } from './ShotService';
+import { integerFrameSpanMs, snapToFrame } from '../timeline/frame-grid';
 
 /**
  * Shared WF-01 / WF-04 audio-matching & real-duration sequential timing planner.
@@ -15,9 +16,9 @@ import { ShotService } from './ShotService';
  * - Pure functions & services: planning/matching never mutates Project or stores.
  * - Stable draft-row identity across inserts/deletes/reorders within an editing session.
  * - Match priority: existing Dialogue.id > confirmed audioAssetId > unique `<ordinal>_<speakerName>` > manual selection (explicit manual selection overrides prior binding).
- * - Duplicates / ambiguity / role mismatch never silently guess; unready or missing audio stays draft while valid ready subset can be committed.
- * - Real source range (`[sourceStartMs, sourceEndMs)`) sequential timing: never estimates duration, never clips tails, never rounds away tail milliseconds.
- * - Commit delegates to official `ShotService.setDuration` (only on explicit confirmation) and `DialogueService.createManyTimedWithAudio`.
+ * - Duplicates / ambiguity / role mismatch never silently guess; invalid selected audio stays unresolved; unselected audio can be timed as silence.
+ * - Use exact real source ranges when recorded; estimate only silent rows without a manual duration.
+ * - Commit delegates to official `ShotService.setDuration` (only on explicit confirmation) and `DialogueService.createManyTimed`.
  */
 
 export interface NumberedAudioAsset {
@@ -201,17 +202,20 @@ export interface DialogueAudioScheduleRowInput {
   readonly characterId?: string;
   readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
-  readonly audioAssetId: string;
+  readonly audioAssetId?: string | null;
+  /** Explicit duration of an unvoiced line. Real audio uses its source range. */
+  readonly durationMs?: number;
   /** Explicit source start offset in ms (defaults to 0). */
-  readonly sourceStartMs?: number;
+  readonly sourceStartMs?: number | null;
   /** Explicit source end in ms (defaults to asset.durationMs). */
-  readonly sourceEndMs?: number;
+  readonly sourceEndMs?: number | null;
 }
 
 export interface PlanDialogueAudioScheduleInput {
   readonly shotId: string;
   readonly startMs: number;
   readonly gapMs?: number;
+  readonly speechPace?: number;
   readonly overlap?: boolean;
   readonly rows: readonly DialogueAudioScheduleRowInput[];
 }
@@ -224,9 +228,11 @@ export interface PlannedDialogueAudioRow {
   readonly characterId?: string;
   readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
-  readonly audioAssetId: string;
-  readonly sourceStartMs: number;
-  readonly sourceEndMs: number;
+  readonly audioAssetId: string | null;
+  readonly sourceStartMs: number | null;
+  readonly sourceEndMs: number | null;
+  readonly durationMode: 'auto' | 'manual';
+  readonly audioEndMs: number | null;
   readonly durationMs: number;
   readonly startMs: number;
   readonly endMs: number;
@@ -239,6 +245,7 @@ export type DialogueAudioScheduleBlockerCode =
   | 'CHARACTER_NOT_FOUND'
   | 'DIALOGUE_NOT_FOUND'
   | 'INVALID_TEXT'
+  | 'INVALID_DURATION'
   | 'AUDIO_ASSET_NOT_FOUND'
   | 'AUDIO_ASSET_NOT_READY'
   | 'SOURCE_RANGE_INVALID'
@@ -296,9 +303,31 @@ export interface ApplyDialogueAudioScheduleResult {
   readonly project: Project;
   readonly plan: DialogueAudioSchedulePlan;
   readonly dialogueIds: readonly string[];
-  readonly audioClipIds: readonly string[];
+  readonly audioClipIds: readonly (string | null)[];
   readonly previousShotDurationMs: number;
   readonly nextShotDurationMs: number;
+}
+
+/**
+ * Offline estimate for subtitle rehearsal, not a guarantee about recorded
+ * speech. Han/kana/hangul units speak faster than whitespace-delimited words;
+ * punctuation contributes deterministic phrase/sentence pauses.
+ */
+export function estimateUnvoicedDialogueDurationMs(text: string, speechPace = 1): number {
+  const normalized = text.normalize('NFKC');
+  const syllabicPattern = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+  const syllabicCount = normalized.match(syllabicPattern)?.length ?? 0;
+  const wordCount = normalized.replace(syllabicPattern, ' ').match(/[\p{L}\p{N}\p{M}]+(?:['’-][\p{L}\p{N}\p{M}]+)*/gu)?.length ?? 0;
+  const phraseCount = normalized.match(/[,;:、،；：]+/gu)?.length ?? 0;
+  const stopCount = normalized.match(/[.!?。！？؟]+|\n+/gu)?.length ?? 0;
+  return Math.max(integerFrameSpanMs(), snapToFrame(
+    Math.max(650, syllabicCount * 170 + wordCount * 320 + phraseCount * 140 + stopCount * 270) / speechPace,
+  ));
+}
+
+/** A genuine absence or explicit opt-out, not failed/ambiguous real media. */
+export function canScheduleUnvoicedDialogue(match: DialogueAudioMatchRow | null): boolean {
+  return match === null || match.issue === 'AUDIO_NOT_FOUND' || match.issue === 'AUDIO_UNSELECTED';
 }
 
 export function dialogueDraftSpeakerKey(input: {
@@ -852,7 +881,7 @@ export function matchDialogueAudioRows(
 /**
  * Shared formal timing planner and atomic applier for WF-01 & WF-04.
  * Never mutates input Project; delegates formal commit to ShotService +
- * DialogueService.createManyTimedWithAudio.
+ * DialogueService.createManyTimed.
  */
 export class AutoSubtitleAudioService {
   constructor(
@@ -898,13 +927,17 @@ export class AutoSubtitleAudioService {
       });
     }
     const gapMs = input.gapMs ?? 0;
+    const speechPace = input.speechPace ?? 1;
+    if (!Number.isFinite(speechPace) || speechPace < 0.5 || speechPace > 2) {
+      blockers.push({ code: 'INVALID_DURATION', message: '对白语速必须在 0.5–2 倍之间。' });
+    }
     if (!Number.isSafeInteger(gapMs) || gapMs < 0) {
       blockers.push({ code: 'INVALID_START_TIME', message: '对白间隔须为非负整数毫秒。' });
     }
     if (input.rows.length === 0) {
       blockers.push({
         code: 'EMPTY_BATCH',
-        message: '没有可排轴的就绪配音台词。',
+        message: '没有可排轴的对白。',
       });
     }
 
@@ -988,50 +1021,62 @@ export class AutoSubtitleAudioService {
         }
       }
 
-      const asset = project.assets.find(
-        (candidate) => candidate.id === row.audioAssetId,
-      );
-      if (!asset || asset.kind !== 'audio') {
-        blockers.push({
-          code: 'AUDIO_ASSET_NOT_FOUND',
-          message: `第 ${row.sourceLineNumber} 行所选配音不存在。`,
-          draftRowId: row.draftRowId,
-          sourceLineNumber: row.sourceLineNumber,
-        });
-        valid = false;
-      } else if (!isAudioAssetReady(asset)) {
-        blockers.push({
-          code: 'AUDIO_ASSET_NOT_READY',
-          message: `第 ${row.sourceLineNumber} 行配音尚未就绪。`,
-          draftRowId: row.draftRowId,
-          sourceLineNumber: row.sourceLineNumber,
-        });
-        valid = false;
+      const existing = row.existingDialogueId === undefined ? undefined :
+        shot.dialogues.find(({ id }) => id === row.existingDialogueId);
+      if (!valid) continue;
+      let sourceStartMs: number | null = null;
+      let sourceEndMs: number | null = null;
+      let durationMs: number;
+      if (row.audioAssetId == null) {
+        if (existing?.audioClipId || existing?.preparedAudio) {
+          blockers.push({
+            code: 'AUDIO_ASSET_NOT_READY',
+            message: `第 ${row.sourceLineNumber} 行已有配音来源，请先解除绑定或重新指定配音。`,
+            draftRowId: row.draftRowId,
+            sourceLineNumber: row.sourceLineNumber,
+          });
+          continue;
+        }
+        if (row.durationMs !== undefined && (!Number.isSafeInteger(row.durationMs) || row.durationMs < 1)) {
+          blockers.push({
+            code: 'INVALID_DURATION',
+            message: `第 ${row.sourceLineNumber} 行的对白时长必须是正整数毫秒。`,
+            draftRowId: row.draftRowId,
+            sourceLineNumber: row.sourceLineNumber,
+          });
+          continue;
+        }
+        durationMs = row.durationMs ?? estimateUnvoicedDialogueDurationMs(trimmedText, speechPace);
+      } else {
+        const asset = project.assets.find(({ id }) => id === row.audioAssetId);
+        if (!asset || asset.kind !== 'audio' || !isAudioAssetReady(asset)) {
+          blockers.push({
+            code: !asset || asset.kind !== 'audio' ? 'AUDIO_ASSET_NOT_FOUND' : 'AUDIO_ASSET_NOT_READY',
+            message: `第 ${row.sourceLineNumber} 行所选配音不存在或尚未就绪。`,
+            draftRowId: row.draftRowId,
+            sourceLineNumber: row.sourceLineNumber,
+          });
+          continue;
+        }
+        sourceStartMs = row.sourceStartMs ?? 0;
+        sourceEndMs = row.sourceEndMs ?? asset.durationMs!;
+        if (!Number.isSafeInteger(sourceStartMs) || !Number.isSafeInteger(sourceEndMs) ||
+          sourceStartMs < 0 || sourceEndMs <= sourceStartMs || sourceEndMs > asset.durationMs!) {
+          blockers.push({
+            code: 'SOURCE_RANGE_INVALID',
+            message: `第 ${row.sourceLineNumber} 行音频源区间 ${sourceStartMs}–${sourceEndMs}ms 无效。`,
+            draftRowId: row.draftRowId,
+            sourceLineNumber: row.sourceLineNumber,
+          });
+          continue;
+        }
+        durationMs = sourceEndMs - sourceStartMs;
       }
-
-      if (!valid || !asset || asset.kind !== 'audio') continue;
-
-      const sourceStartMs = row.sourceStartMs ?? 0;
-      const sourceEndMs = row.sourceEndMs ?? asset.durationMs!;
-      if (
-        !Number.isSafeInteger(sourceStartMs) ||
-        !Number.isSafeInteger(sourceEndMs) ||
-        sourceStartMs < 0 ||
-        sourceEndMs <= sourceStartMs ||
-        sourceEndMs > asset.durationMs!
-      ) {
-        blockers.push({
-          code: 'SOURCE_RANGE_INVALID',
-          message: `第 ${row.sourceLineNumber} 行音频源区间 ${sourceStartMs}–${sourceEndMs}ms 无效。`,
-          draftRowId: row.draftRowId,
-          sourceLineNumber: row.sourceLineNumber,
-        });
-        continue;
-      }
-
-      const durationMs = sourceEndMs - sourceStartMs;
-      const endMs = cursor + durationMs;
-      if (!Number.isSafeInteger(endMs) || endMs <= cursor) {
+      const preserveManualSubtitle = row.audioAssetId != null && existing?.audioDurationMode === 'manual' && existing.endMs > existing.startMs;
+      const endMs = cursor + (preserveManualSubtitle ? existing.endMs - existing.startMs : durationMs);
+      const audioEndMs = row.audioAssetId == null ? null : cursor + durationMs;
+      const occupiedEndMs = Math.max(endMs, audioEndMs ?? endMs);
+      if (!Number.isSafeInteger(occupiedEndMs) || endMs <= cursor) {
         blockers.push({
           code: 'TIME_OVERFLOW',
           message: `第 ${row.sourceLineNumber} 行排轴时间超出范围。`,
@@ -1070,19 +1115,21 @@ export class AutoSubtitleAudioService {
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
-        audioAssetId: asset.id,
+        audioAssetId: row.audioAssetId ?? null,
         sourceStartMs,
         sourceEndMs,
+        durationMode: preserveManualSubtitle || (row.audioAssetId == null && row.durationMs !== undefined) ? 'manual' : 'auto',
+        audioEndMs,
         durationMs,
         startMs: cursor,
         endMs,
       });
-      cursor = input.overlap ? input.startMs : endMs + gapMs;
+      cursor = input.overlap ? input.startMs : occupiedEndMs + gapMs;
     }
 
     const ready =
       blockers.length === 0 && plannedRows.length === input.rows.length;
-    const endMs = ready ? plannedRows.reduce((end, row) => Math.max(end, row.endMs), input.startMs) : input.startMs;
+    const endMs = ready ? plannedRows.reduce((end, row) => Math.max(end, row.endMs, row.audioEndMs ?? 0), input.startMs) : input.startMs;
     const totalDurationMs = ready ? endMs - input.startMs : 0;
     const needsShotExtension = ready && endMs > shot.durationMs;
 
@@ -1109,7 +1156,7 @@ export class AutoSubtitleAudioService {
     if (plan.blockers.length > 0 || !plan.ready) {
       const blocker = plan.blockers[0] ?? {
         code: 'EMPTY_BATCH' as const,
-        message: '没有可排轴的就绪配音台词。',
+        message: '没有可排轴的对白。',
       };
       throw new AutoSubtitleAudioError(
         blocker.code,
@@ -1140,7 +1187,7 @@ export class AutoSubtitleAudioService {
       ? this.shots.setDuration(project, plan.shotId, plan.extensionToMs!)
       : project;
 
-    const batchResult = this.dialogues.createManyTimedWithAudio(
+    const batchResult = this.dialogues.createManyTimed(
       preparedProject,
       {
         shotId: plan.shotId,
@@ -1154,8 +1201,8 @@ export class AutoSubtitleAudioService {
           text: row.text,
           startMs: row.startMs,
           endMs: row.endMs,
-          audioAssetId: row.audioAssetId,
-          offsetMs: row.sourceStartMs,
+          durationMode: row.durationMode,
+          ...(row.audioAssetId !== null ? { audioAssetId: row.audioAssetId, audioEndMs: row.audioEndMs!, offsetMs: row.sourceStartMs! } : {}),
         })),
       },
     );
@@ -1175,15 +1222,14 @@ export class AutoSubtitleAudioService {
       const clip = resultShot.audioClips.find(
         (candidate) => candidate.id === dialogue?.audioClipId,
       );
+      if (!dialogue || dialogue.startMs !== row.startMs || dialogue.endMs !== row.endMs) return true;
+      if (row.audioAssetId === null) return dialogue.audioClipId !== undefined;
       return (
-        !dialogue ||
-        dialogue.startMs !== row.startMs ||
-        dialogue.endMs !== row.endMs ||
         !clip ||
         clip.role !== 'dialogue' ||
         clip.assetId !== row.audioAssetId ||
         clip.startMs !== row.startMs ||
-        clip.endMs !== row.endMs ||
+        clip.endMs !== row.audioEndMs ||
         clip.offsetMs !== row.sourceStartMs
       );
     });
@@ -1196,7 +1242,7 @@ export class AutoSubtitleAudioService {
     }
 
     return {
-      project: validatedProject,
+      project: batchResult.project === project ? project : validatedProject,
       plan,
       dialogueIds: batchResult.dialogueIds,
       audioClipIds: batchResult.audioClipIds,

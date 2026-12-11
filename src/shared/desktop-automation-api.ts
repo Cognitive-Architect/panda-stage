@@ -30,6 +30,8 @@ const ScriptAudioOverrideSchema = z.object({
 const ScriptCommandShape = {
   script: z.string().trim().min(1).max(32_000),
   extendShotForPerformance: z.boolean().optional(),
+  speechPace: z.number().min(0.5).max(2).optional(),
+  dialogueDurationByOrdinal: z.record(z.string().regex(/^[1-9]\d*$/u), TimeMsSchema.min(1)).optional(),
   excludedDirectiveIds: z.array(z.string().min(1).max(128)).max(128).optional(),
   audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
   defaultDurationMs: z.number().int().positive().optional(),

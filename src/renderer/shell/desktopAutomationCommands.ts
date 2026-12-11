@@ -105,9 +105,10 @@ function buildScriptPlanFromCommand(
 ): ScriptPerformancePlan {
   const baseOptions = {
     ...(command.defaultDurationMs !== undefined ? { defaultDurationMs: command.defaultDurationMs } : {}),
+    ...(command.speechPace !== undefined ? { speechPace: command.speechPace } : {}),
     ...(command.extendShotForPerformance !== undefined ? { extendShotForPerformance: command.extendShotForPerformance } : {}),
   };
-  if (!command.audioByOrdinal || Object.keys(command.audioByOrdinal).length === 0) {
+  if (!Object.keys(command.audioByOrdinal ?? {}).length && !Object.keys(command.dialogueDurationByOrdinal ?? {}).length) {
     return planScriptPerformance(project, command.script, {
       ...baseOptions,
       ...(command.excludedDirectiveIds
@@ -118,8 +119,12 @@ function buildScriptPlanFromCommand(
   // Map 1-based ordinal overrides to stable draftRowIds via the same shared planner.
   const initial = planScriptPerformance(project, command.script, baseOptions);
   const audioByDraftRowId: Record<string, ScriptDialogueAudioOverride> = {};
+  const dialogueDurationByDraftRowId: Record<string, number> = {};
   for (const row of initial.dialogues) {
-    const override = command.audioByOrdinal[String(row.ordinal)];
+    const ordinal = String(row.ordinal);
+    const duration = command.dialogueDurationByOrdinal?.[ordinal];
+    if (duration !== undefined) dialogueDurationByDraftRowId[row.draftRowId] = duration;
+    const override = command.audioByOrdinal?.[ordinal];
     if (override) {
       audioByDraftRowId[row.draftRowId] = {
         ...(override.audioAssetId !== undefined ? { audioAssetId: override.audioAssetId } : {}),
@@ -133,6 +138,7 @@ function buildScriptPlanFromCommand(
     previousDialogueRows: initial.dialogueDraftRows,
     overrides: {
       audioByDraftRowId,
+      dialogueDurationByDraftRowId,
       ...(command.excludedDirectiveIds ? { excludedDirectiveIds: command.excludedDirectiveIds } : {}),
     },
   });

@@ -321,6 +321,36 @@ describe('WF-04 shared script & performance planner and applier', () => {
     expect(shot.timelineEvents.find((event) => event.type === 'opacity')).toMatchObject({ startMs: 0, endMs: 2_000 });
   });
 
+  it('commits four unvoiced lines to formal timed dialogue without creating audio media', () => {
+    const seed = buildWf04Project();
+    const project = ProjectSchema.parse({
+      ...seed, assets: seed.assets.filter((asset) => asset.kind !== 'audio'),
+    });
+    const script = [
+      '镜头：先排字幕', '背景：背景', '出场：师兄、小师妹', '对白：',
+      '师兄：等等。', '小师妹：我明白了，今天就出发！',
+      '旁白：天亮了。', '师兄：好。', '表演：', '1｜抖动',
+    ].join('\n');
+    const plan = planScriptPerformance(project, script);
+    expect(plan.scheduledDialogueCount).toBe(4);
+    expect(plan.unreadyDialogueCount).toBe(0);
+    expect(plan.performances[0]).toMatchObject({ status: 'ready', startMs: 0 });
+    expect(plan.dialogues.every((row) => row.dialogueId && row.audioClipId === null)).toBe(true);
+    const result = applyScriptPerformancePlan(project, plan);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('Could not apply unvoiced script');
+    const shot = result.project.shots.at(-1)!;
+    expect(shot.audioClips).toEqual([]);
+    expect(shot.dialogues.map((line) => line.text)).toEqual([
+      '等等。', '我明白了，今天就出发！', '天亮了。', '好。',
+    ]);
+    expect(shot.dialogues[0]!.startMs).toBe(0);
+    expect(shot.dialogues[1]!.startMs).toBe(shot.dialogues[0]!.endMs);
+    expect(shot.dialogues[1]!.endMs - shot.dialogues[1]!.startMs).toBeGreaterThan(shot.dialogues[0]!.endMs);
+    expect(shot.dialogues[2]).toMatchObject({ speakerType: 'narrator' });
+    expect(ProjectSchema.parse(JSON.parse(JSON.stringify(result.project)))).toEqual(result.project);
+  });
+
   it('plans and applies 2 shots with 4 real-audio lines, auto-extending shot without clipping, and >=3 editable actions in one commit', () => {
     const project = buildWf04Project();
     const script = [
@@ -702,7 +732,7 @@ describe('WF-04 shared script & performance planner and applier', () => {
       sourceStartMs: 0,
       sourceEndMs: 1_400,
     });
-    expect(plan3.dialogues[1]!.status).toBe('draft-unready');
+    expect(plan3.dialogues[1]).toMatchObject({ status: 'scheduled', audioClipId: null });
     expect(plan3.dialogueDraftRows[1]!.confirmedAudioAssetId).toBeUndefined();
 
     // Changing speaker on an existing line must NOT inherit old character's audio or manual override

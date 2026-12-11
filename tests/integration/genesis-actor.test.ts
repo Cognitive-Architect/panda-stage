@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { DialogueService } from '../../src/domain/services/DialogueService';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -164,4 +166,27 @@ it('puts a real editable layered wave on the selected shot occurrence, not on it
   });
   expect(gait.shots[1]!.timelineEvents).toHaveLength(1);
   expect(animated.characters[0]).toEqual(character);
+});
+
+it('exports the speaking state of the bound stand-in occurrence only, without a fake clip', async () => {
+  const { request, commit } = await harness();
+  const actor = await commit(request('张三'));
+  if (!actor.ok) throw new Error(actor.message);
+  const stage = new ShotService().create(actor.project, { name: '试演', durationMs: 3000 });
+  const shotId = stage.shots[0]!.id;
+  const placement = new LayerService();
+  const left = placement.createFromAdaptiveCharacter(stage, shotId, actor.characterId, { x: 440, y: 540 });
+  const right = placement.createFromAdaptiveCharacter(left.project, shotId, actor.characterId, { x: 1400, y: 540 });
+  const scheduled = new DialogueService().createManyTimed(right.project, { shotId, lines: [{
+    characterId: actor.characterId, speakerLayerId: right.layer.id, text: '只有右边的替身在说话。',
+    startMs: 1000, endMs: 2000, durationMode: 'manual',
+  }] });
+  const shot = scheduled.project.shots[0]!;
+  expect(shot.audioClips).toEqual([]);
+  const visuals = (timeMs: number) => resolveShotVisualParts(scheduled.project, shot,
+    evaluateExportShotAtTime(scheduled.project, shot, timeMs));
+  const open = visuals(1042);
+  expect(open.find(layer => layer.ownerLayerId === left.layer.id)?.activeFace?.source).toBe('expression');
+  expect(open.find(layer => layer.ownerLayerId === right.layer.id)?.activeFace?.source).toBe('mouth');
+  expect(visuals(1208).find(layer => layer.ownerLayerId === right.layer.id)?.activeFace?.source).toBe('expression');
 });

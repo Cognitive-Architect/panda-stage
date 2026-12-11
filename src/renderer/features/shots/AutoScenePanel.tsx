@@ -172,6 +172,11 @@ export function AutoScenePanel({
   }>({ sessionKey: '', entries: {} });
   const [excludedDirectiveIds, setExcludedDirectiveIds] = useState<readonly string[]>([]);
   const [extendShotForPerformance, setExtendShotForPerformance] = useState(false);
+  const [speechOptions, setSpeechOptions] = useState<{
+    sessionKey: string;
+    pace: number;
+    durations: Readonly<Record<string, number>>;
+  } | null>(null);
   const [selectedPreviewIndex, setSelectedPreviewIndex] = useState<number | null>(
     null,
   );
@@ -210,10 +215,12 @@ export function AutoScenePanel({
     setErrorMessage('');
   }, [projectSessionKey]);
 
+  const activeSpeechOptions = speechOptions?.sessionKey === projectSessionKey ? speechOptions : null;
   const inputKey = useMemo(
     () =>
-      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}`,
+      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}`,
     [
+      activeSpeechOptions,
       audioOverrides,
       excludedDirectiveIds,
       extendShotForPerformance,
@@ -239,11 +246,14 @@ export function AutoScenePanel({
       overrides: {
         scene: sceneOverrides,
         audioByDraftRowId: audioOverrides,
+        dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         excludedDirectiveIds,
       },
       extendShotForPerformance,
+      speechPace: activeSpeechOptions?.pace,
     });
   }, [
+    activeSpeechOptions,
     audioOverrides,
     excludedDirectiveIds,
     extendShotForPerformance,
@@ -628,6 +638,17 @@ export function AutoScenePanel({
         </label>
       ) : null}
 
+      {activePlan?.dialogues.some((line) => line.status === 'scheduled' && !line.audioClipId) && (
+        <label className="auto-scene-option-row">对白估时语速
+          <select value={activeSpeechOptions?.pace ?? 1}
+            onChange={({ currentTarget }) => setSpeechOptions({
+              sessionKey: projectSessionKey, pace: Number(currentTarget.value),
+              durations: activeSpeechOptions?.durations ?? {},
+            })}>
+            <option value={0.75}>慢</option><option value={1}>正常</option><option value={1.25}>快</option>
+          </select>
+        </label>
+      )}
       {activePlan && activePlan.blocks.length > 0 ? (
         <div className="auto-scene-blocks" data-testid="auto-scene-blocks">
           {activePlan.blocks.map((blockSummary) => {
@@ -670,7 +691,7 @@ export function AutoScenePanel({
                     <strong>{block.shotName || `镜头 ${block.blockIndex}`}</strong>
                     <span>
                       {(blockSummary.finalDurationMs / 1000).toFixed(1)}s
-                      {blockSummary.extendedForAudio ? ' · 配音延长' : ''}
+                      {blockSummary.extendedForAudio ? ' · 对白排轴延长' : ''}
                       {blockSummary.extendedForPerformance ? ' · 动作延长' : ''}
                     </span>
                   </button>
@@ -867,7 +888,7 @@ export function AutoScenePanel({
                                     onChange={(event) =>
                                       updateAudioOverride(
                                         dialogueRow.draftRowId,
-                                        event.target.value === 'none'
+                                        ['none', 'silent'].includes(event.target.value)
                                           ? null
                                           : event.target.value,
                                         rowSpeakerKey,
@@ -877,7 +898,10 @@ export function AutoScenePanel({
                                       dialogueRow.audioMatch?.audioAssetId ?? 'none'
                                     }
                                   >
-                                    <option value="none">留作草稿</option>
+                                    <option value="none">暂不配音</option>
+                                    {dialogueRow.issueMessage && dialogueRow.audioMatch?.audioAssetId == null && (
+                                      <option value="silent">忽略匹配，暂不配音</option>
+                                    )}
                                     {readyAudioAssets.map((asset) => (
                                       <option key={asset.id} value={asset.id}>
                                         {asset.name}
@@ -889,10 +913,27 @@ export function AutoScenePanel({
                                   {dialogueRow.status === 'scheduled' &&
                                   dialogueRow.startMs !== null &&
                                   dialogueRow.endMs !== null
-                                    ? `${(dialogueRow.startMs / 1000).toFixed(2)}–${(dialogueRow.endMs / 1000).toFixed(2)}s`
+                                    ? `${(dialogueRow.startMs / 1000).toFixed(2)}–${(dialogueRow.endMs / 1000).toFixed(2)}s${dialogueRow.audioClipId ? '' : ' · 待配音'}`
                                     : '未就绪'}
                                 </span>
                               </div>
+                              {dialogueRow.status === 'scheduled' && !dialogueRow.audioClipId &&
+                                dialogueRow.startMs !== null && dialogueRow.endMs !== null && (
+                                  <label className="auto-scene-option-row">对白时长（ms）
+                                    <input type="number" min={1} step={1}
+                                      aria-label={`第 ${dialogueRow.ordinal} 句对白时长（毫秒）`}
+                                      placeholder={String(dialogueRow.endMs - dialogueRow.startMs)}
+                                      value={activeSpeechOptions?.durations[dialogueRow.draftRowId] ?? ''}
+                                      onChange={({ currentTarget }) => {
+                                        const durations = { ...activeSpeechOptions?.durations };
+                                        const value = currentTarget.valueAsNumber;
+                                        if (Number.isSafeInteger(value) && value > 0) durations[dialogueRow.draftRowId] = value;
+                                        else delete durations[dialogueRow.draftRowId];
+                                        setSpeechOptions({ sessionKey: projectSessionKey,
+                                          pace: activeSpeechOptions?.pace ?? 1, durations });
+                                      }} />
+                                  </label>
+                              )}
                               {dialogueRow.issueMessage ? (
                                 <span className="auto-scene-row-issue">
                                   {dialogueRow.issueMessage}

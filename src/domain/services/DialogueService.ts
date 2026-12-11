@@ -79,7 +79,7 @@ export interface CreateManyDialogueInput {
   }>;
 }
 
-export interface CreateTimedAudioDialogueLine {
+export interface CreateTimedDialogueLine {
   speakerLayerId?: string;
   /** Optional existing formal Dialogue.id in this shot to update in place. */
   existingDialogueId?: string;
@@ -88,20 +88,36 @@ export interface CreateTimedAudioDialogueLine {
   text: string;
   startMs: number;
   endMs: number;
-  audioAssetId: string;
+  audioAssetId?: string;
+  /** Voice end may differ from a manual subtitle window. */
+  audioEndMs?: number;
+  /** For unvoiced lines, distinguish explicit duration from an estimate. */
+  durationMode?: Dialogue['audioDurationMode'];
   /** Explicit source start offset in milliseconds (defaults to 0). */
   offsetMs?: number;
 }
 
+export interface CreateManyTimedDialogueInput {
+  shotId: string;
+  lines: ReadonlyArray<CreateTimedDialogueLine>;
+}
+
 export interface CreateManyTimedWithAudioInput {
   shotId: string;
-  lines: ReadonlyArray<CreateTimedAudioDialogueLine>;
+  lines: ReadonlyArray<CreateTimedDialogueLine & { audioAssetId: string }>;
 }
 
 export interface CreateManyTimedWithAudioResult {
   project: Project;
   dialogueIds: string[];
   audioClipIds: string[];
+}
+
+export interface CreateManyTimedDialogueResult {
+  project: Project;
+  dialogueIds: string[];
+  /** One entry per line; unvoiced dialogue has no clip identity. */
+  audioClipIds: (string | null)[];
 }
 
 export interface UpdateDialogueInput {
@@ -249,6 +265,8 @@ export interface BindDialogueAudioInput {
   assetId: string;
   sourceStartMs?: number;
   sourceEndMs?: number;
+  /** Keep the requested recording independent of manual subtitles. */
+  preserveRecordingLength?: boolean;
 }
 
 export interface EditBoundDialogueAudioInput {
@@ -370,7 +388,7 @@ export class DialogueService {
   }
 
   /**
-   * Thin official batch path for WF-01 / WF-04 timed dialogue + real audio
+   * Official batch path for timed dialogue with optional real audio
    * scheduling. Preserves exact integer timing and source offset without
    * triggering one-frame placeholder extension or silent tail clamping, while
    * reusing official ID generation, speaker/audio validation, clip ownership,
@@ -380,6 +398,14 @@ export class DialogueService {
     project: Project,
     input: CreateManyTimedWithAudioInput,
   ): CreateManyTimedWithAudioResult {
+    const output = this.createManyTimed(project, input);
+    return { ...output, audioClipIds: output.audioClipIds.map((id) => id!) };
+  }
+
+  createManyTimed(
+    project: Project,
+    input: CreateManyTimedDialogueInput,
+  ): CreateManyTimedDialogueResult {
     if (input.lines.length === 0) {
       return { project, dialogueIds: [], audioClipIds: [] };
     }
@@ -388,11 +414,11 @@ export class DialogueService {
     const nextDialogues = [...shot.dialogues];
     let nextAudioClips = [...shot.audioClips];
     const dialogueIds: string[] = [];
-    const audioClipIds: string[] = [];
+    const audioClipIds: (string | null)[] = [];
     const updatedExistingIds = new Set<string>();
     for (const line of input.lines) {
       const text = this.validText(line.text);
-      const asset = this.audioAsset(project, line.audioAssetId);
+      const asset = line.audioAssetId === undefined ? null : this.audioAsset(project, line.audioAssetId);
       const startMs = this.validInteger(line.startMs, '对白开始时间');
       const endMs = this.validInteger(line.endMs, '对白结束时间');
       if (startMs < 0 || endMs > shot.durationMs) {
@@ -409,14 +435,17 @@ export class DialogueService {
         );
       }
       const offsetMs = line.offsetMs ?? 0;
-      this.validInteger(offsetMs, '音频源起点');
-      if (offsetMs < 0) {
-        throw new DialogueServiceError(
-          'INVALID_DIALOGUE_TIME',
-          `音频源起点不能为负数：${offsetMs}`,
-        );
+      const audioEndMs = line.audioEndMs ?? line.endMs;
+      if (asset) {
+        if (!Number.isSafeInteger(audioEndMs) || audioEndMs <= startMs || audioEndMs > shot.durationMs) {
+          throw new DialogueServiceError('AUDIO_CLIP_OUT_OF_RANGE', '配音区间超出镜头范围。');
+        }
+        this.validInteger(offsetMs, '音频源起点');
+        if (offsetMs < 0) {
+          throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '音频源起点不能为负数。');
+        }
+        this.assertAudioRange(asset, offsetMs, audioEndMs - startMs);
       }
-      this.assertAudioRange(asset, offsetMs, durationMs);
 
       if (line.existingDialogueId !== undefined) {
         if (updatedExistingIds.has(line.existingDialogueId)) {
@@ -447,6 +476,20 @@ export class DialogueService {
           );
         }
 
+        if (!asset) {
+          if (existing.audioClipId || existing.preparedAudio) {
+            throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '已有配音来源，请先解除配音或明确选择录音。');
+          }
+          nextDialogues[existingIndex] = {
+            ...updatedDialogue,
+            ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
+            audioDurationMode: line.durationMode ?? 'auto',
+          };
+          dialogueIds.push(existing.id);
+          audioClipIds.push(null);
+          continue;
+        }
+
         const existingClip = existing.audioClipId
           ? nextAudioClips.find((clip) => clip.id === existing.audioClipId) ?? null
           : null;
@@ -466,7 +509,7 @@ export class DialogueService {
           name: sameAsset ? existingClip.name : asset.name,
           assetId: asset.id,
           startMs,
-          endMs,
+          endMs: audioEndMs,
           offsetMs,
           volume: sameAsset ? existingClip.volume : 1,
         };
@@ -487,6 +530,22 @@ export class DialogueService {
       } else {
         const speaker = this.resolveNewSpeaker(project, line);
         const dialogueId = this.nextId(usedIds);
+        if (!asset) {
+          nextDialogues.push({
+            id: dialogueId,
+            ...speaker,
+            ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
+            subtitleStyleId: shot.defaultSubtitleStyleId,
+            subtitleStyleInherits: true,
+            audioDurationMode: line.durationMode ?? 'auto',
+            startMs,
+            endMs,
+            text,
+          });
+          dialogueIds.push(dialogueId);
+          audioClipIds.push(null);
+          continue;
+        }
         const clipId = this.nextId(usedIds);
         const nextClip: AudioClip = {
           id: clipId,
@@ -494,7 +553,7 @@ export class DialogueService {
           name: asset.name,
           assetId: asset.id,
           startMs,
-          endMs,
+          endMs: audioEndMs,
           offsetMs,
           volume: 1,
         };
@@ -515,6 +574,11 @@ export class DialogueService {
         dialogueIds.push(dialogueId);
         audioClipIds.push(clipId);
       }
+    }
+
+    if (JSON.stringify(nextDialogues) === JSON.stringify(shot.dialogues) &&
+        JSON.stringify(nextAudioClips) === JSON.stringify(shot.audioClips)) {
+      return { project, dialogueIds, audioClipIds };
     }
 
     const nextProject = this.replaceShot(
@@ -775,6 +839,9 @@ export class DialogueService {
       : dialogue.audioDurationMode === 'manual' ? null : this.firstBindDialogueTiming(shot, dialogue, { ...asset, durationMs: sourceLength }, existingClip);
     const timing = firstBindTiming
       ? firstBindTiming
+      // A range chosen by the author stays independent of their manual
+      // subtitle duration. Do not silently trim it to the subtitle window.
+      : crop || input.preserveRecordingLength ? { startMs, endMs: startMs + sourceLength }
       : this.initialAudioTiming({ ...dialogue, startMs, endMs: startMs + dialogue.endMs - dialogue.startMs },
         { ...asset, durationMs: assetEnd }, offsetMs);
     if (timing.endMs > shot.durationMs) {
@@ -1059,6 +1126,33 @@ export class DialogueService {
       latestEndMs: Math.max(...entries.map((entry) => entry.endMs)),
       audioClipCount: clipsById.size,
     };
+  }
+
+  /** Sequentially repack only the selected timed lines, without recutting
+   * recordings or reshaping authored subtitle/voice offsets. */
+  reflowTimed(project: Project, input: { shotId: string; dialogueIds: readonly string[]; startMs: number }): Project {
+    const shot = this.shot(project, input.shotId);
+    this.validInteger(input.startMs, '重排起点');
+    if (input.startMs < 0 || input.startMs > shot.durationMs) {
+      throw new DialogueServiceError('INVALID_DIALOGUE_TIME', '重排起点不在当前镜头内。');
+    }
+    const selected = [...new Set(input.dialogueIds)].map((id) => this.dialogue(shot, id))
+      .sort((left, right) => left.startMs - right.startMs);
+    let cursor = input.startMs;
+    const steps = selected.map((line) => {
+      this.timedDuration(line);
+      const clip = line.audioClipId ? this.audioClip(shot, line.audioClipId) : null;
+      const start = Math.min(line.startMs, clip?.startMs ?? line.startMs);
+      const end = Math.max(line.endMs, clip?.endMs ?? line.endMs);
+      const deltaMs = cursor - start;
+      cursor += end - start;
+      return { shotId: shot.id, dialogueIds: [line.id], deltaMs };
+    });
+    if (!Number.isSafeInteger(cursor) || cursor > shot.durationMs) {
+      throw new DialogueServiceError('DIALOGUE_BATCH_OUT_OF_RANGE',
+        '选中对白及录音超出镜头容量，请往前安排、裁切或先延长镜头。');
+    }
+    return steps.reduce((candidate, step) => step.deltaMs ? this.moveMany(candidate, step) : candidate, project);
   }
 
   /**

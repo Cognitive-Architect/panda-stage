@@ -19,6 +19,7 @@ import {
 import type { ActionRecipe } from '../models/actionRecipe';
 import {
   AutoSubtitleAudioService,
+  canScheduleUnvoicedDialogue,
   dialogueDraftSpeakerKey,
   matchDialogueAudioRows,
   reconcileDialogueDraftRows,
@@ -82,6 +83,8 @@ export interface ScriptDialogueAudioOverride {
 
 export interface ScriptPerformanceOverrides {
   readonly scene?: ScenePlanOverrides;
+  /** Explicit subtitle duration in ms, only for rows without audio. */
+  readonly dialogueDurationByDraftRowId?: Readonly<Record<string, number>>;
   /** Per stable `draftRowId` manual audio pick / source range. */
   readonly audioByDraftRowId?: Readonly<Record<string, ScriptDialogueAudioOverride>>;
   /** Explicit directive IDs excluded by the user/CLI to confirm a valid subset. */
@@ -100,6 +103,7 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
    * surface as explicit row-level feedback until confirmed.
    */
   readonly extendShotForPerformance?: boolean;
+  readonly speechPace?: number;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
 }
@@ -233,6 +237,7 @@ export interface ScriptPerformancePlan {
   readonly hasIssues: boolean;
   readonly overrides: ScriptPerformanceOverrides;
   readonly extendShotForPerformance: boolean;
+  readonly speechPace: number;
   readonly staleToken: ScriptPerformanceStaleCheckToken;
 }
 
@@ -458,6 +463,7 @@ export function planScriptPerformance(
 ): ScriptPerformancePlan {
   const overrides = options.overrides ?? {};
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
+  const speechPace = options.speechPace ?? 1;
   const createId = options.createId ?? (() => crypto.randomUUID());
 
   const parsed = parseScriptPerformanceInput(rawInput, project.characters, {
@@ -667,7 +673,7 @@ export function planScriptPerformance(
     const readyLinesForShot: {
       line: ScriptDialogueDraftLine;
       draftRowId: string;
-      match: DialogueAudioMatchRow;
+      match: DialogueAudioMatchRow | null;
     }[] = [];
 
     for (const line of parsedBlock.dialogues) {
@@ -698,7 +704,7 @@ export function planScriptPerformance(
       }
 
       const match = audioMatchByDraftRowId.get(draftRowId) ?? null;
-      if (!match || !match.ready || !match.audioAssetId) {
+      if (!match?.ready && !canScheduleUnvoicedDialogue(match)) {
         const row: PlannedScriptDialogueRow = {
           draftRowId,
           ordinal: line.ordinal,
@@ -725,7 +731,7 @@ export function planScriptPerformance(
         continue;
       }
 
-      referencedAudioIds.add(match.audioAssetId);
+      if (match?.audioAssetId) referencedAudioIds.add(match.audioAssetId);
       readyLinesForShot.push({ line, draftRowId, match });
     }
 
@@ -736,14 +742,19 @@ export function planScriptPerformance(
         text: line.text,
         speakerType: line.speakerType,
         ...(line.characterId ? { characterId: line.characterId } : {}),
-        audioAssetId: match.audioAssetId!,
-        ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
-        ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
+        ...(match?.ready && match.audioAssetId ? {
+          audioAssetId: match.audioAssetId,
+          ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
+          ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
+        } : {
+          durationMs: overrides.dialogueDurationByDraftRowId?.[draftRowId],
+        }),
       }));
 
       const schedulePlan = autoSubtitleAudio.plan(candidate, {
         shotId,
         startMs: 0,
+        speechPace,
         rows: scheduleRows,
       });
 
@@ -751,6 +762,7 @@ export function planScriptPerformance(
         const applied = autoSubtitleAudio.apply(candidate, {
           shotId,
           startMs: 0,
+          speechPace,
           rows: scheduleRows,
           ...(schedulePlan.needsShotExtension && schedulePlan.extensionToMs !== null
             ? { extendShotToMs: schedulePlan.extensionToMs }
@@ -763,7 +775,7 @@ export function planScriptPerformance(
 
         readyLinesForShot.forEach(({ line, draftRowId, match }, idx) => {
           const formalDialogueId = applied.dialogueIds[idx]!;
-          const formalAudioClipId = applied.audioClipIds[idx]!;
+          const formalAudioClipId = applied.audioClipIds[idx] ?? null;
           const plannedRow = applied.plan.rows[idx]!;
           dialogueIdByDraftRowId[draftRowId] = formalDialogueId;
           const row: PlannedScriptDialogueRow = {
@@ -1676,6 +1688,7 @@ export function planScriptPerformance(
     hasIssues,
     overrides,
     extendShotForPerformance,
+    speechPace,
     staleToken,
   };
 }
@@ -1751,6 +1764,7 @@ export function applyScriptPerformancePlan(
     previousDialogueRows: plan.dialogueDraftRows,
     overrides: plan.overrides,
     extendShotForPerformance: plan.extendShotForPerformance,
+    speechPace: plan.speechPace,
   });
 
   if (

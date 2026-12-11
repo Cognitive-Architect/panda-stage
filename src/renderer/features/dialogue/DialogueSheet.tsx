@@ -1241,7 +1241,9 @@ export function DialogueSheet({
                       }}>
                       <span className="dialogue-scheduled-speaker">{speakerName(dialogue)}</span>
                       <span className="dialogue-scheduled-copy" title={dialogue.text}>{dialogue.text}</span>
-                      <span>{formatTimecode(dialogue.startMs)}</span>
+                      <span className="dialogue-scheduled-clock">
+                        {formatTimecode(dialogue.startMs)}{!dialogue.audioClipId && <small>待配音</small>}
+                      </span>
                     </button>
                   </ContextMenu.Trigger>
                   <ContextMenu.Portal>
