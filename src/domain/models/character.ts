@@ -1155,6 +1155,7 @@ export const SingleImageFramingSchema = z.object({
   width: z.number().positive().finite(), height: z.number().positive().finite(),
   scale: z.number().min(0.05).max(8),
   offsetX: z.number().finite(), offsetY: z.number().finite(),
+  fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
 }).strict();
 
 const CharacterCurrentSchema = z.discriminatedUnion('mode', [

@@ -29,7 +29,7 @@ export async function executeCharacterAppearanceAutomation(
   try {
     editorProjectStore.assertProjectOperationIdle();
     const effect = planCharacterAppearance(snapshot.project, command);
-    const summary = { command: command.name, characterId: command.characterId, shotIds: effect.shotIds,
+    const summary = { command: command.name, characterId: command.characterId, shotIds: effect.shotIds, layerIds: effect.layerIds, scope: command.scope?.kind ?? 'project',
       affectedLayers: effect.affectedLayers, templateCount: effect.templateCount,
       overriddenLayers: effect.overriddenLayers, retainedFrozenLayers: effect.retainedFrozenLayers,
       legacyFaces: effect.legacyFaces, hasChanges: effect.project !== snapshot.project };

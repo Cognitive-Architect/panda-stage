@@ -1,3 +1,4 @@
+import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
 import { applyLayerParenting, resolveLayerParentBindingAtTime } from '../layer-parent-space';
 import type {
@@ -463,10 +464,7 @@ function projectResolvedMouth(
     if (!shotLayer || shotLayer.source.kind !== 'character') return layer;
 
     const cue = resolveEffectiveMouthCue(shot, layer.id, evaluatedShot.timeMs);
-    const layerCharacterId = shotLayer.source.characterId;
-    const layerCharacter = project.characters.find(
-      (candidate) => candidate.id === layerCharacterId,
-    );
+    const layerCharacter = resolveLayerCharacter(project, shotLayer);
     const poseSet = layerCharacter?.mouthPoseSet;
     const performance = activeByLayer.get(layer.id);
     const voiceForLayer = performance?.line;
@@ -529,7 +527,7 @@ function projectResolvedMouth(
       changed = true;
       return { ...layer, talkingAnimationElapsedMs: timeMs - voiceForLayer.startMs };
     }
-    if (cue === 'none' && (talking || talkingTargets?.get(layerCharacterId) === layer.id)) {
+    if (cue === 'none' && (talking || talkingTargets?.get(layerCharacter.id) === layer.id)) {
       if (talking && !talking.silent && hasTalkingSource) {
         changed = true;
         return { ...layer, talkingAnimationElapsedMs: evaluatedShot.timeMs - talking.clip.startMs };

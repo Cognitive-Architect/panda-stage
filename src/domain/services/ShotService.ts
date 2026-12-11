@@ -583,9 +583,23 @@ export function buildShotFromTemplateSnapshot(
             ];
           }))
         : undefined;
+      const scoped = layer.characterAppearance;
+      const assetId = (id: string) => remap.assetId?.(id) ?? id;
+      const characterAppearance = scoped && characterSourceId ? {
+        ...scoped,
+        ...(scoped.whole ? { whole: { ...scoped.whole, assetId: assetId(scoped.whole.assetId) } } : {}),
+        ...(scoped.mouthOpenAssetId ? { mouthOpenAssetId: assetId(scoped.mouthOpenAssetId) } : {}),
+        ...(scoped.expressionImages ? { expressionImages: Object.fromEntries(Object.entries(scoped.expressionImages)
+          .map(([id, image]) => [remap.expressionId?.(characterSourceId, id) ?? id, assetId(image)])) } : {}),
+        ...(scoped.poseImages ? { poseImages: Object.fromEntries(Object.entries(scoped.poseImages)
+          .map(([id, image]) => [remap.poseId?.(characterSourceId, id) ?? id, assetId(image)])) } : {}),
+        ...(scoped.partImages ? { partImages: Object.fromEntries(Object.entries(scoped.partImages)
+          .map(([id, visual]) => [remap.partId?.(characterSourceId, id) ?? id, { ...visual, assetId: assetId(visual.assetId) }])) } : {}),
+      } : undefined;
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(characterAppearance ? { characterAppearance } : {}),
         ...(characterPartOverrides ? { characterPartOverrides } : {}),
         ...(parentAttachment ? { parentAttachment } : {}),
         ...(parentKeys ? { parentKeys } : {}),

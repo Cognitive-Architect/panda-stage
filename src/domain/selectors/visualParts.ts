@@ -1,3 +1,4 @@
+import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
@@ -1845,9 +1846,7 @@ export function resolveLayerVisualParts(
     };
   }
 
-  const character = project.characters.find(
-    (candidate) => candidate.id === source.characterId,
-  );
+  const character = resolveLayerCharacter(project, layer);
   if (!character) {
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }
@@ -2237,9 +2236,11 @@ export function resolveLayerVisualParts(
     const defaultArt = resolved.visualSource.kind === 'image' && resolved.visualSource.assetId === character.baseAssetId;
     // Fitting is specific to the new default Art. Deliberate whole-character
     // adjustments stay active through expressions, mouth poses and speaking.
-    const fit = framing && defaultArt
-      ? Math.min(framing.width / resolved.asset.width, framing.height / resolved.asset.height)
-      : 1;
+    const widthFit = framing ? framing.width / resolved.asset.width : 1;
+    const heightFit = framing ? framing.height / resolved.asset.height : 1;
+    const fit = !framing || !defaultArt || framing.fit === 'native' ? 1
+      : framing.fit === 'height' ? heightFit
+        : framing.fit === 'width' ? widthFit : Math.min(widthFit, heightFit);
     const factor = fit * (framing?.scale ?? 1);
     const part = faceVisualPart(project, resolved, evaluated, 'single', {
       offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,

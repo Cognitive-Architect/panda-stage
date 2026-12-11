@@ -1,3 +1,4 @@
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import type { Project } from '../models/project';
 import type { ProjectAnimationDefinition } from '../models/animation';
@@ -219,6 +220,10 @@ export function scanAssetReferences(
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
+    if ([...layerAppearanceAssetIds(layer.characterAppearance)].includes(assetId)) {
+      references.push({ kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
+        label: `${label}的角色实例“${layer.name}”外观` });
+    }
     for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
       if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
         references.push({

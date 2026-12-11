@@ -42,6 +42,11 @@ const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), insta
 const Scene = { session: SessionSchema };
 const CharacterAppearanceShape = {
   characterId: z.uuid(),
+  scope: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('project') }),
+    z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
+    z.strictObject({ kind: z.literal('instance'), shotId: z.uuid(), layerId: z.uuid() }),
+  ]).optional(),
   choices: z.array(z.object({
     slot: z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('whole') }).strict(),
@@ -53,6 +58,7 @@ const CharacterAppearanceShape = {
     scale: z.number().min(0.05).max(8),
     offsetX: z.number().finite(),
     offsetY: z.number().finite(),
+    fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
   }).strict().optional(),
   promote: z.boolean().optional(),
   legacyFaceChoices: z.record(z.uuid(), z.union([z.literal('default'), z.uuid()])).optional(),

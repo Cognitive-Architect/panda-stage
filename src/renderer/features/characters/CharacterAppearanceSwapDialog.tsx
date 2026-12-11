@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
-import { evaluateShotAtTime, prepareShotCamera, type Character, type ImageAsset, type Project, type Shot } from '../../../domain';
+import { evaluateShotAtTime, prepareShotCamera, projectShotDialogueVisual, type Character, type ImageAsset, type Project, type Shot } from '../../../domain';
 import {
   characterAppearanceCandidateProblem, characterAppearanceSlots, DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT,
   planCharacterAppearance, type CharacterAppearanceAdjustment, type CharacterAppearanceChoice,
-  type CharacterAppearanceInput,
+  type CharacterAppearanceInput, type CharacterAppearanceScope,
 } from '../../../domain/services/CharacterAppearanceService';
+import { resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
 import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art';
 import { resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
@@ -26,7 +27,8 @@ function slotKey({ slot }: Slot): string {
 function CharacterAppearanceFrame({
   project, shot, timeMs, root,
 }: { project: Project; shot: Shot; timeMs: number; root: string }): React.JSX.Element {
-  const evaluated = useMemo(() => evaluateShotAtTime(shot, timeMs, project), [project, shot, timeMs]);
+  const evaluated = useMemo(() => projectShotDialogueVisual(project, shot, evaluateShotAtTime(shot, timeMs, project)),
+    [project, shot, timeMs]);
   const plan = useMemo(() => buildProductPreviewImagePlan(project, shot, evaluated), [evaluated, project, shot]);
   const images = useProductPreviewImages(root, project, { requiredAssetIds: plan.requiredAssetIds });
   const camera = useMemo(() => prepareShotCamera(project, shot, 'static'), [project, shot]);
@@ -107,7 +109,18 @@ export function CharacterAppearanceSwapDialog({
   onApply: (input: CharacterAppearanceInput) => Promise<void>;
 }): React.JSX.Element | null {
   const project = snapshot.project;
-  const slots = useMemo(() => characterAppearanceSlots(character), [character]);
+  const [scopeKind, setScopeKind] = useState<CharacterAppearanceScope['kind']>('project');
+  const originShot = project.shots.find(shot => shot.id === initialShotId);
+  const occurrences = useMemo(() => originShot?.layers.filter(layer => layer.source.kind === 'character' &&
+    layer.source.characterId === character.id) ?? [], [character.id, originShot]);
+  const [instanceId, setInstanceId] = useState(() => occurrences.find(layer => !layer.locked)?.id ?? '');
+  const occurrence = occurrences.find(layer => layer.id === instanceId);
+  const currentAppearance = scopeKind === 'instance' && occurrence ? resolveLayerCharacter(project, occurrence) ?? character : character;
+  const scope = useMemo<CharacterAppearanceScope>(() => scopeKind === 'instance' && originShot && occurrence
+    ? { kind: 'instance', shotId: originShot.id, layerId: occurrence.id }
+    : scopeKind === 'shot' && originShot ? { kind: 'shot', shotId: originShot.id } : { kind: 'project' },
+  [scopeKind, originShot, occurrence]);
+  const slots = useMemo(() => characterAppearanceSlots(currentAppearance), [currentAppearance]);
   const [selectedSlot, selectSlot] = useState(() => slots[0] ? slotKey(slots[0]) : '');
   const [choices, setChoices] = useState<Readonly<Record<string, CharacterAppearanceChoice>>>({});
   const [adjustment, setAdjustment] = useState<CharacterAppearanceAdjustment | undefined>(() =>
@@ -124,8 +137,9 @@ export function CharacterAppearanceSwapDialog({
   }, []);
 
   const input: CharacterAppearanceInput = useMemo(() => ({
-    characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment, promote, legacyFaceChoices,
-  }), [adjustment, character.id, choices, legacyFaceChoices, promote]);
+    characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment,
+    promote: scope.kind === 'project' && promote, legacyFaceChoices, scope,
+  }), [adjustment, character.id, choices, legacyFaceChoices, promote, scope]);
   const plan = useMemo(() => {
     if (!input.choices.length) return null;
     try { return planCharacterAppearance(project, input); }
@@ -160,7 +174,7 @@ export function CharacterAppearanceSwapDialog({
       title={`兼容换源 · ${character.name}`}
       currentValue={{ kind: 'image', assetId: choices[selectedSlot]?.assetId ?? target.assetId }}
       imageAssets={assets}
-      getDisabledReason={asset => characterAppearanceCandidateProblem(project, character, target.slot, asset.id)}
+      getDisabledReason={asset => characterAppearanceCandidateProblem(project, currentAppearance, target.slot, asset.id)}
       thumbnails={thumbnails}
       onThumbnailError={onThumbnailError}
       allowSameValueConfirm
@@ -187,9 +201,25 @@ export function CharacterAppearanceSwapDialog({
       }}
       context={(
         <div className="character-appearance-context">
-          <small>{after
-            ? `更新此角色定义 · ${after.shotIds.length} 个镜头、${after.affectedLayers} 个出场、${after.templateCount} 个模板`
-            : '只更新此角色定义；已有镜头中的身份和表演不变。'}</small>
+          {occurrences.length ? <div className="character-appearance-controls">
+            <label>替换范围 <select disabled={busy} value={scopeKind} onChange={event => {
+              const next = event.currentTarget.value as CharacterAppearanceScope['kind'];
+              setScopeKind(next); setLegacyFaceChoices({}); setAdjustment(undefined);
+            }}>
+              <option value="project">整个工程</option>
+              <option value="shot">当前镜头：{originShot?.name}</option>
+              <option value="instance" disabled={!occurrences.some(layer => !layer.locked)}>单个出场</option>
+            </select></label>
+            {scopeKind === 'instance' ? <label>出场 <select disabled={busy} value={instanceId} onChange={event => {
+              setInstanceId(event.currentTarget.value); setLegacyFaceChoices({}); setAdjustment(undefined);
+            }}>
+              {occurrences.map((layer, index) => <option key={layer.id} value={layer.id} disabled={layer.locked}>
+                {index + 1}. {layer.name}
+              </option>)}
+            </select></label> : null}
+          </div> : null}
+          {after ? <small>{after.shotIds.length} 个镜头、{after.affectedLayers} 个出场{scope.kind === 'project' ?
+            `、${after.templateCount} 个模板` : ''}</small> : null}
           {slots.length > 1 ? (
             <label>换源部件 <select aria-label="换源部件" disabled={busy} value={selectedSlot}
               onChange={event => selectSlot(event.currentTarget.value)}>
@@ -225,6 +255,17 @@ export function CharacterAppearanceSwapDialog({
             <details>
               <summary>构图微调</summary>
               <div className="character-appearance-controls">
+                <label>尺寸 <select disabled={busy}
+                  value={adjustment?.fit ?? (currentAppearance.mode === 'single-image' ? currentAppearance.singleImageFraming?.fit : undefined) ?? 'contain'}
+                  onChange={event => setAdjustment(old => ({
+                    ...(old ?? (currentAppearance.mode === 'single-image' ? currentAppearance.singleImageFraming : undefined) ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT),
+                    fit: event.currentTarget.value as NonNullable<CharacterAppearanceAdjustment['fit']>,
+                  }))}>
+                  <option value="contain">等比放入原框</option>
+                  <option value="native">原尺寸</option>
+                  <option value="height">按高适配</option>
+                  <option value="width">按宽适配</option>
+                </select></label>
                 {([
                   ['scale', '大小', 0.05, 8, 0.05],
                   ['offsetX', '横移', -8192, 8192, 1],
@@ -232,15 +273,15 @@ export function CharacterAppearanceSwapDialog({
                 ] as const).map(([key, label, min, max, step]) => (
                   <div key={key}><span>{label}</span><NumericField disabled={busy} step={step} min={min} max={max}
                     label={label} scrubLabel={`拖动调整${label}`} scope={`appearance-${key}`}
-                    value={String((adjustment ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT)[key])}
+                    value={String((adjustment ?? (currentAppearance.mode === 'single-image' ? currentAppearance.singleImageFraming : undefined) ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT)[key])}
                     onCommit={value => setAdjustment(old => ({
-                      ...(old ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT), [key]: value,
+                      ...(old ?? (currentAppearance.mode === 'single-image' ? currentAppearance.singleImageFraming : undefined) ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT), [key]: value,
                     }))} /></div>
                 ))}
               </div>
             </details>
           ) : null}
-          {after?.shotIds.length ? <CharacterAppearanceComparison before={project} after={after.project} root={snapshot.projectRoot}
+          {after?.shotIds.length ? <CharacterAppearanceComparison key={after.shotIds.join(',')} before={project} after={after.project} root={snapshot.projectRoot}
             shotIds={after.shotIds} initialShotId={initialShotId} /> : oldAsset && chosenAsset ? (
             <div className="character-appearance-source-compare">
               <figure><figcaption>原素材</figcaption>
@@ -251,7 +292,7 @@ export function CharacterAppearanceSwapDialog({
                   label={chosenAsset.name} thumbnail={thumbnails[chosenAsset.id]} /></figure>
             </div>
           ) : null}
-          {character.appearanceStatus === 'placeholder' ? <label><input checked={promote} disabled={busy} type="checkbox"
+          {scope.kind === 'project' && character.appearanceStatus === 'placeholder' ? <label><input checked={promote} disabled={busy} type="checkbox"
             onChange={event => setPromote(event.currentTarget.checked)} /> 同时转为正式角色</label> : null}
           {(error || typeof plan === 'string') ? <p role="alert">{error || plan as string}</p> : null}
         </div>

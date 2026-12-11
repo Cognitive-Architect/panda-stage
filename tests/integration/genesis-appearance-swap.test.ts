@@ -17,7 +17,7 @@ import { applyPresetEvents } from '../../src/domain/actions/applyPresetEvents';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
-import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
+import { assertCharacterAppearanceConfirmed, planCharacterAppearance, type CharacterAppearanceInput } from '../../src/domain/services/CharacterAppearanceService';
 import { resolveShotVisualParts } from '../../src/domain/selectors/visualParts';
 import { scanAssetReferences } from '../../src/domain/validators/referenceScanner';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
@@ -225,7 +225,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   await service.save(root, store.getSnapshot()!.project);
   const moved = path.join(folder, 'moved.pandastage');
   await rename(root, moved);
-  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(57);
+  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(58);
   const reopened = (await service.openReadOnly(moved)).project;
   expect(pickWhole(reopened)?.assetId).toBe(newWhole.id);
   expect(torsoVisual(reopened, 0, r1)?.assetId).toBe(newTorso.id);
@@ -413,4 +413,101 @@ it('identifies only the shipped face artwork across every built-in palette', () 
       expect(isBundledGenesisFace(supplied, template)).toBe(kind === 'open' || kind === 'happy' || kind === 'neutral');
     }
   }
+});
+it('persists scoped swaps, does not rebind Art or Dialogue, and protects a private appearance from subsequent shared swaps', async () => {
+  const { folder, root, service, project: base, whole, newWhole, realSmile, w1, w2 } = await scene();
+  const first = base.shots[0]!, second = base.shots[1]!;
+  const placement = new LayerService().createFromAsset(base, first.id, { version: 2, type: 'character-expression',
+    characterId: whole.id, expressionId: whole.defaultExpressionId, assetId: whole.baseAssetId!,
+    position: { x: 115, y: 380 } });
+  const thirdLayer = placement.layer.id;
+  const project = placement.project;
+  const draw = (p: Project, shotIndex: number, layerId: string, time = 42) => {
+    const shot = p.shots[shotIndex]!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, time))
+      .find(visual => visual.ownerLayerId === layerId)?.parts[0];
+  };
+  const makePlan = (p: Project, scope: NonNullable<CharacterAppearanceInput['scope']>, id: string, fit?: 'height') => {
+    const input = { characterId: whole.id, scope, choices: [{ slot: { kind: 'whole' as const }, assetId: id }],
+      ...(fit ? { wholeAdjustment: { fit, scale: 1, offsetX: 7, offsetY: 0 } } : {}) };
+    const preview = planCharacterAppearance(p, input);
+    const confirmed = planCharacterAppearance(p, { ...input,
+      legacyFaceChoices: Object.fromEntries(preview.legacyFaces.map(row => [row.sourceAssetId, 'default'])) });
+    assertCharacterAppearanceConfirmed(confirmed);
+    return confirmed;
+  };
+  const stageOnly = makePlan(project, { kind: 'instance', shotId: first.id, layerId: w1 }, newWhole.id, 'height');
+  expect(stageOnly.layerIds).toEqual([w1]);
+  expect(stageOnly.project.characters).toEqual(project.characters);
+  expect(draw(stageOnly.project, 0, w1)?.assetId).toBe(newWhole.id);
+  expect(draw(stageOnly.project, 0, w1)?.localRect.width).toBe(114);
+  expect(draw(stageOnly.project, 0, w1, 1042)?.assetId).toBe(newWhole.id);
+  expect(draw(stageOnly.project, 0, thirdLayer)?.assetId).toBe(whole.baseAssetId);
+  expect(draw(stageOnly.project, 1, w2)?.assetId).toBe(whole.baseAssetId);
+  expect(stageOnly.project.shots[0]?.dialogues).toEqual(project.shots[0]?.dialogues);
+  expect(stageOnly.project.shots[0]?.timelineEvents).toEqual(project.shots[0]?.timelineEvents);
+  expect(scanAssetReferences(stageOnly.project, newWhole.id).some(ref => ref.path.includes('characterAppearance'))).toBe(true);
+
+  const shotOnly = makePlan(project, { kind: 'shot', shotId: first.id }, realSmile.id);
+  expect(new Set(shotOnly.layerIds)).toEqual(new Set([w1, thirdLayer]));
+  expect(draw(shotOnly.project, 0, w1)?.assetId).toBe(realSmile.id);
+  expect(draw(shotOnly.project, 0, thirdLayer)?.assetId).toBe(realSmile.id);
+  expect(draw(shotOnly.project, 1, w2)?.assetId).toBe(whole.baseAssetId);
+  expect(shotOnly.project.characters).toEqual(project.characters);
+  expect(() => makePlan(project, { kind: 'instance', shotId: second.id, layerId: w1 }, newWhole.id)).toThrow('出场');
+
+  const shared = makePlan(stageOnly.project, { kind: 'project' }, realSmile.id);
+  expect(shared.overriddenLayers).toBe(1);
+  expect(draw(shared.project, 0, w1)?.assetId).toBe(newWhole.id);
+  expect(draw(shared.project, 1, w2)?.assetId).toBe(realSmile.id);
+  const store = new EditorProjectStore();
+  store.open(root, project);
+  store.editProject(() => stageOnly.project, '单个出场换源');
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true);
+  expect(draw(store.getSnapshot()!.project, 0, w1)?.assetId).toBe(whole.baseAssetId);
+  expect(store.redo()).toBe(true);
+  await service.save(root, store.getSnapshot()!.project);
+  const reopened = (await service.openReadOnly(root)).project;
+  expect(draw(reopened, 0, w1)?.assetId).toBe(newWhole.id);
+  expect(draw(reopened, 0, w1, 1042)?.assetId).toBe(newWhole.id);
+  expect(draw(reopened, 0, thirdLayer)?.assetId).toBe(whole.baseAssetId);
+
+  const savedTemplate = new ShotService().saveShotTemplate(reopened, first.id, { name: '局部换源模板' });
+  await service.save(root, savedTemplate);
+  const destination = path.join(folder, 'scoped-copy.pandastage');
+  const opening = await service.create(destination, { name: '换源复制' });
+  const context = { projectRoot: destination, project: opening.project, baseRevision: 0, openInstanceId: 2 };
+  const transfer = new ProjectResourceImportService({ projectService: service, getCurrentProjectSnapshot: () =>
+    ({ project: opening.project, revision: 0, openInstanceId: 2 }) });
+  const selection = await transfer.selectSourceProject(context, root);
+  if (!selection.ok || selection.status !== 'selected') throw new Error('Expected cross-project source selection');
+  const template = savedTemplate.shotTemplates!.find(entry => entry.name === '局部换源模板')!;
+  const result = await transfer.importResources({ ...context, sourceToken: selection.sourceToken, resources: [{ kind: 'shot-template', id: template.id }] });
+  const copied = (await service.openReadOnly(destination)).project;
+  const copiedShotIndex = copied.shots.findIndex(shot => shot.id === result.createdShotIds[0]);
+  const copiedLayer = copied.shots[copiedShotIndex]?.layers.find(layer => layer.characterAppearance);
+  const copiedAsset = copied.assets.find(asset => asset.sha256 === newWhole.sha256);
+  expect(copiedAsset?.id).not.toBe(newWhole.id);
+  expect(draw(copied, copiedShotIndex, copiedLayer!.id)?.assetId).toBe(copiedAsset!.id);
+});
+
+it('swaps compatible fitted rig Art only in the selected instance without touching the private source on another', async () => {
+  const { project, rig, torso, ownTorso, newTorso, r1, r2 } = await scene();
+  const input = { characterId: rig.id, choices: [{ slot: { kind: 'part' as const, partId: torso.partId }, assetId: newTorso.id }] };
+  const plan = planCharacterAppearance(project, { ...input, scope: { kind: 'instance', shotId: project.shots[0]!.id, layerId: r1 } });
+  expect(plan.layerIds).toEqual([r1]);
+  expect(plan.project.characters).toEqual(project.characters);
+  expect(plan.project.shots[1]).toEqual(project.shots[1]);
+  const drawTorso = (p: Project, shotIndex: number, layerId: string) => {
+    const shot = p.shots[shotIndex]!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, 250))
+      .find(visual => visual.ownerLayerId === layerId)?.parts.find(part =>
+        part.source.kind === 'adaptive-part' && part.source.characterPartId === torso.partId);
+  };
+  expect(drawTorso(plan.project, 0, r1)?.assetId).toBe(newTorso.id);
+  expect(drawTorso(plan.project, 1, r2)?.assetId).toBe(ownTorso.id);
+  const retained = planCharacterAppearance(project, { ...input, scope: { kind: 'shot', shotId: project.shots[1]!.id } });
+  expect(retained.overriddenLayers).toBe(1);
+  expect(retained.project).toBe(project);
 });

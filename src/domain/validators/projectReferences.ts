@@ -1,3 +1,4 @@
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import type { z } from 'zod';
 import {
   resolveFlaGraphicStructureFrame,
@@ -718,6 +719,19 @@ export function validateProjectReferences(
               addIssue(context, [...path, boneId], `Bone base pose refers to an unknown Bone: ${boneId}`);
             }
           }
+        }
+      }
+      const appearance = layer.characterAppearance;
+      if (appearance) {
+        const path = [...pathPrefix, 'layers', layerIndex, 'characterAppearance'];
+        const character = characters.get(layer.source.characterId);
+        if (appearance.whole && character?.mode !== 'single-image') addIssue(context, [...path, 'whole'], 'Whole appearance requires a Single Image Character.');
+        for (const assetId of layerAppearanceAssetIds(appearance)) {
+          if (assets.get(assetId)?.kind !== 'image') addIssue(context, path, `Appearance references unknown or non-image asset: ${assetId}`);
+        }
+        for (const [partId, source] of Object.entries(appearance.partImages ?? {})) {
+          if (!adaptivePartIds(layer)?.has(partId)) addIssue(context, [...path, 'partImages', partId], 'Appearance requires a known Part.');
+          validatePartVisualSource(source, [...path, 'partImages', partId], 'Appearance Part');
         }
       }
       if (!layer.characterPartOverrides) return;

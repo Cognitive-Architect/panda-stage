@@ -4,7 +4,8 @@ import {
 } from '../models/character';
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
-import type { Layer } from '../models/layer';
+import type { Layer, LayerCharacterAppearance } from '../models/layer';
+import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { isBundledGenesisFace } from './genesis-face-art';
 
 export type CharacterAppearanceSlot = { kind: 'whole' } | { kind: 'part'; partId: string };
@@ -18,9 +19,16 @@ export interface CharacterAppearanceAdjustment {
   scale: number;
   offsetX: number;
   offsetY: number;
+  fit?: 'contain' | 'native' | 'height' | 'width';
 }
 
+export type CharacterAppearanceScope =
+  | { kind: 'project' }
+  | { kind: 'shot'; shotId: string }
+  | { kind: 'instance'; shotId: string; layerId: string };
+
 export interface CharacterAppearanceInput {
+  scope?: CharacterAppearanceScope;
   characterId: string;
   choices: readonly CharacterAppearanceChoice[];
   wholeAdjustment?: CharacterAppearanceAdjustment;
@@ -130,11 +138,11 @@ function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>
     labels.add(label);
     sources.set(assetId, labels);
   };
-  for (const entry of character.expressions ?? []) register(entry.assetId, `表情「${entry.name}」`);
+  for (const entry of character.expressions ?? []) if (!entry.visualSource) register(entry.assetId, `表情「${entry.name}」`);
   for (const pose of character.mouthPoseSet?.poses ?? []) {
     if (pose.target.kind === 'face' && pose.source.kind === 'image') register(pose.source.assetId, `口型「${pose.name}」`);
   }
-  if (character.mouthOpenAssetId && !sources.has(character.mouthOpenAssetId)) {
+  if (!character.mouthOpenVisualSource && character.mouthOpenAssetId && !sources.has(character.mouthOpenAssetId)) {
     register(character.mouthOpenAssetId, '张嘴口型');
   }
   const affected = [...sources].map(([sourceAssetId, labels]): LegacyFaceReplacement => {
@@ -149,9 +157,9 @@ function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>
   });
   const replace = new Map(affected.map(({ sourceAssetId, selection }) =>
     [sourceAssetId, !selection || selection === 'default' ? defaultAssetId : selection] as const));
-  const expressions = character.expressions?.map(entry => entry.assetId && replace.has(entry.assetId)
+  const expressions = character.expressions?.map(entry => !entry.visualSource && entry.assetId && replace.has(entry.assetId)
     ? { ...entry, assetId: replace.get(entry.assetId)! } : entry);
-  const mouth = character.mouthOpenAssetId && replace.get(character.mouthOpenAssetId);
+  const mouth = !character.mouthOpenVisualSource && character.mouthOpenAssetId && replace.get(character.mouthOpenAssetId);
   const mouthPoseSet = character.mouthPoseSet && {
     ...character.mouthPoseSet,
     poses: character.mouthPoseSet.poses.map(pose => pose.target.kind === 'face' &&
@@ -166,17 +174,16 @@ export interface CharacterAppearancePlan {
   project: Project;
   shotIds: readonly string[];
   affectedLayers: number;
+  layerIds: readonly string[];
   overriddenLayers: number;
   retainedFrozenLayers: number;
   templateCount: number;
   legacyFaces: readonly LegacyFaceReplacement[];
 }
 
-export function planCharacterAppearance(
-  project: Project, input: CharacterAppearanceInput, now = () => new Date(),
-): CharacterAppearancePlan {
-  const previous = project.characters.find(({ id }) => id === input.characterId);
-  if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
+type CompatibleCharacter = Exclude<Character, { mode: 'composite' }>;
+
+function planAppearanceDefinition(project: Project, previous: CompatibleCharacter, input: CharacterAppearanceInput) {
   const slots = new Set<string>();
   let next = previous;
   let newDefaultFaceAssetId: string | undefined;
@@ -197,10 +204,11 @@ export function planCharacterAppearance(
     if (slot.kind === 'whole' && next.mode === 'single-image' && next.baseAssetId) {
       const prior = image(project, next.baseAssetId)!;
       const currentAdjustment = next.singleImageFraming ?? DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT;
-      const adjustment = input.wholeAdjustment ?? currentAdjustment;
+      const adjustment = { ...currentAdjustment, ...input.wholeAdjustment };
       if (next.baseAssetId === assetId &&
         adjustment.scale === currentAdjustment.scale && adjustment.offsetX === currentAdjustment.offsetX &&
-        adjustment.offsetY === currentAdjustment.offsetY) continue;
+        adjustment.offsetY === currentAdjustment.offsetY &&
+        (adjustment.fit ?? 'contain') === (currentAdjustment.fit ?? 'contain')) continue;
       if (next.baseAssetId !== assetId) newDefaultFaceAssetId = assetId;
       next = {
         ...replaceDefaultAndRest(next, next.baseAssetId, assetId),
@@ -209,6 +217,7 @@ export function planCharacterAppearance(
           width: next.singleImageFraming?.width ?? prior.width,
           height: next.singleImageFraming?.height ?? prior.height,
           scale: adjustment.scale, offsetX: adjustment.offsetX, offsetY: adjustment.offsetY,
+          ...(adjustment.fit ? { fit: adjustment.fit } : {}),
         },
       };
     } else if (slot.kind === 'part' && next.mode === 'adaptive-parts') {
@@ -235,47 +244,137 @@ export function planCharacterAppearance(
     next = resolved.character;
     legacyFaces = resolved.affected;
   }
-  if (Object.keys(input.legacyFaceChoices ?? {}).some(key => !legacyFaces.some(row => row.sourceAssetId === key))) {
-    throw new Error('旧表情或口型已变化，请重新预览换源。');
-  }
   if (input.promote && next.appearanceStatus === 'placeholder') {
     next = { ...next };
     delete next.appearanceStatus;
   }
 
-  const shotIds: string[] = [];
+  return { next, swappedParts, legacyFaces };
+}
+
+function replaceFrozenArt(layer: Layer, swappedParts: ReturnType<typeof planAppearanceDefinition>['swappedParts']) {
+  const motion = layer.shotMotion;
+  const basis = motion?.adaptiveBasis;
+  if (!motion || !basis || !swappedParts.size) return { layer, retained: false };
+  let changed = false;
+  let retained = [...swappedParts.keys()].some(id => !basis.parts.some(({ target }) => target.partId === id));
+  const parts = basis.parts.map(part => {
+    const pair = swappedParts.get(part.target.partId);
+    if (!pair) return part;
+    const old = part.visualSource;
+    if (old.kind !== 'image' || old.assetId !== pair.old.assetId ||
+        JSON.stringify(old.imageMapping) !== JSON.stringify(pair.old.imageMapping)) {
+      retained = true;
+      return part;
+    }
+    changed = true;
+    return { ...part, visualSource: pair.next };
+  });
+  return { layer: changed ? { ...layer, shotMotion: { ...motion, adaptiveBasis: { ...basis, parts } } } : layer, retained };
+}
+
+function verifyLegacyChoices(input: CharacterAppearanceInput, faces: readonly LegacyFaceReplacement[]) {
+  if (Object.keys(input.legacyFaceChoices ?? {}).some(key => !faces.some(row => row.sourceAssetId === key))) {
+    throw new Error('旧表情或口型已变化，请重新预览换源。');
+  }
+}
+
+function layerAppearancePatch(
+  layer: Layer, previous: CompatibleCharacter, effect: ReturnType<typeof planAppearanceDefinition>,
+): LayerCharacterAppearance {
+  const next = effect.next;
+  const p = layer.characterAppearance ?? {};
+  const expressionImages = { ...p.expressionImages };
+  for (const expression of next.expressions ?? []) {
+    if (expression.assetId && !expression.visualSource &&
+      expression.assetId !== previous.expressions?.find(entry => entry.id === expression.id)?.assetId) {
+      expressionImages[expression.id] = expression.assetId;
+    }
+  }
+  const poseImages = { ...p.poseImages };
+  for (const pose of next.mouthPoseSet?.poses ?? []) {
+    if (pose.target.kind !== 'face' || pose.source.kind !== 'image') continue;
+    const old = previous.mouthPoseSet?.poses.find(entry => entry.id === pose.id)?.source;
+    if (old?.kind === 'image' && old.assetId !== pose.source.assetId) poseImages[pose.id] = pose.source.assetId;
+  }
+  const partImages = { ...p.partImages, ...Object.fromEntries([...effect.swappedParts].map(([id, pair]) => [id, pair.next])) };
+  return {
+    ...p,
+    ...(next.mode === 'single-image' && next.baseAssetId && next.singleImageFraming
+      ? { whole: { assetId: next.baseAssetId, framing: next.singleImageFraming } } : {}),
+    ...(Object.keys(expressionImages).length ? { expressionImages } : {}),
+    ...(Object.keys(poseImages).length ? { poseImages } : {}),
+    ...(Object.keys(partImages).length ? { partImages } : {}),
+    ...(next.mouthOpenAssetId && previous.mouthOpenAssetId !== next.mouthOpenAssetId
+      ? { mouthOpenAssetId: next.mouthOpenAssetId } : {}),
+  };
+}
+
+function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
+  scope: Exclude<CharacterAppearanceScope, { kind: 'project' }>, now: () => Date,
+): CharacterAppearancePlan {
+  if (input.promote) throw new Error('角色转正仅适用于整个工程。');
+  const shot = project.shots.find(entry => entry.id === scope.shotId);
+  const owners = shot?.layers.filter(layer => layer.source.kind === 'character' &&
+    layer.source.characterId === input.characterId &&
+    (scope.kind !== 'instance' || layer.id === scope.layerId));
+  if (!shot || !owners?.length) throw new Error('找不到所选镜头中的角色出场。');
+  const faces = new Map<string, LegacyFaceReplacement>();
+  const layerIds: string[] = [];
+  let overriddenLayers = 0, retainedFrozenLayers = 0;
+  const layers = shot.layers.map(layer => {
+    if (!owners.includes(layer)) return layer;
+    const previous = resolveLayerCharacter(project, layer);
+    if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
+    const choices = layer.locked ? [] : input.choices.filter(({ slot }) =>
+      slot.kind === 'whole' || !layer.characterPartOverrides?.[slot.partId]?.visual);
+    if (choices.length !== input.choices.length) overriddenLayers++;
+    if (!choices.length) return layer;
+    const effect = planAppearanceDefinition(project, previous, { ...input, choices });
+    for (const face of effect.legacyFaces) {
+      const existing = faces.get(face.sourceAssetId);
+      faces.set(face.sourceAssetId, existing ? { ...face, labels: [...new Set([...existing.labels, ...face.labels])] } : face);
+    }
+    if (effect.next === previous) return layer;
+    const frozen = replaceFrozenArt(layer, effect.swappedParts);
+    if (frozen.retained) retainedFrozenLayers++;
+    layerIds.push(layer.id);
+    return { ...frozen.layer, characterAppearance: layerAppearancePatch(layer, previous, effect) };
+  });
+  const legacyFaces = [...faces.values()];
+  verifyLegacyChoices(input, legacyFaces);
+  const candidate = layerIds.length ? ProjectSchema.parse({
+    ...project, shots: project.shots.map(entry => entry === shot ? { ...shot, layers } : entry), updatedAt: now().toISOString(),
+  }) : project;
+  return { project: candidate, shotIds: layerIds.length ? [shot.id] : [], layerIds, affectedLayers: layerIds.length,
+    overriddenLayers, retainedFrozenLayers, templateCount: 0, legacyFaces };
+}
+
+export function planCharacterAppearance(
+  project: Project, input: CharacterAppearanceInput, now = () => new Date(),
+): CharacterAppearancePlan {
+  if (input.scope && input.scope.kind !== 'project') return planScopedAppearance(project, input, input.scope, now);
+  const previous = project.characters.find(({ id }) => id === input.characterId);
+  if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
+  const { next, swappedParts, legacyFaces } = planAppearanceDefinition(project, previous, input);
+  verifyLegacyChoices(input, legacyFaces);
+  const shotIds: string[] = [], layerIds: string[] = [];
   let affectedLayers = 0, overriddenLayers = 0, retainedFrozenLayers = 0, templateCount = 0;
   const referencesTarget = (layer: Layer) =>
     layer.source.kind === 'character' && layer.source.characterId === previous.id;
   const replaceLayer = (layer: Layer, count: boolean, hasTimedOverride = false): Layer => {
-    if (!referencesTarget(layer) || swappedParts.size === 0) return layer;
-    const basis = layer.shotMotion?.adaptiveBasis;
-    if (count && (hasTimedOverride || [...swappedParts.keys()].some((id) => layer.characterPartOverrides?.[id]?.visual))) {
+    if (!referencesTarget(layer)) return layer;
+    const privateAppearance = layer.characterAppearance;
+    const hasPrivatePart = [...swappedParts.keys()].some(id =>
+      layer.characterPartOverrides?.[id]?.visual || privateAppearance?.partImages?.[id]);
+    if (count && (hasTimedOverride || hasPrivatePart || privateAppearance?.whole ||
+                  privateAppearance?.expressionImages || privateAppearance?.poseImages || privateAppearance?.mouthOpenAssetId)) {
       overriddenLayers++;
     }
-    if (!basis) return layer;
-    // A frozen basis owns its geometry. Substitute only when it used exactly
-    // the same registered visual as the shared definition. Retain meaningful
-    // private visuals and every rest, track, order, pose and binding property.
-    let changed = false;
-    let retained = false;
-    const parts = basis.parts.map((part) => {
-      const pair = swappedParts.get(part.target.partId);
-      if (!pair) return part;
-      const oldSource = part.visualSource;
-      if (oldSource.kind !== 'image' || oldSource.assetId !== pair.old.assetId ||
-        JSON.stringify(oldSource.imageMapping) !== JSON.stringify(pair.old.imageMapping)) {
-        retained = true;
-        return part;
-      }
-      changed = true;
-      return { ...part, visualSource: pair.next };
-    });
-    if (count && (retained || [...swappedParts.keys()].some(id => !basis.parts.some(({ target }) => target.partId === id)))) {
-      retainedFrozenLayers++;
-    }
-    if (!changed || !layer.shotMotion) return layer;
-    return { ...layer, shotMotion: { ...layer.shotMotion, adaptiveBasis: { ...basis, parts } } };
+    const applicable = new Map([...swappedParts].filter(([id]) => !privateAppearance?.partImages?.[id]));
+    const result = replaceFrozenArt(layer, applicable);
+    if (count && result.retained) retainedFrozenLayers++;
+    return result.layer;
   };
 
   const shots = project.shots.map((shot) => {
@@ -283,6 +382,7 @@ export function planCharacterAppearance(
     if (!count) return shot;
     shotIds.push(shot.id);
     affectedLayers += count;
+    layerIds.push(...shot.layers.filter(referencesTarget).map(layer => layer.id));
     const timed = new Set(shot.timelineEvents.flatMap(event =>
       event.type === 'character-part-attachment' && swappedParts.has(event.partId) ? [event.layerId] : []));
     const layers = shot.layers.map((layer) => replaceLayer(layer, true, timed.has(layer.id)));
@@ -299,7 +399,7 @@ export function planCharacterAppearance(
     ...project, characters: project.characters.map(c => c === previous ? next : c),
     shots, ...(shotTemplates ? { shotTemplates } : {}), updatedAt: now().toISOString(),
   });
-  return { project: candidate, shotIds, affectedLayers, overriddenLayers, retainedFrozenLayers, templateCount, legacyFaces };
+  return { project: candidate, shotIds, layerIds, affectedLayers, overriddenLayers, retainedFrozenLayers, templateCount, legacyFaces };
 }
 
 

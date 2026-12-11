@@ -13,7 +13,7 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
-import { CharacterPartTransformSchema, CharacterPartVisualSourceCurrentSchema } from './character';
+import { CharacterPartTransformSchema, CharacterPartImageMappingSchema, CharacterPartVisualSourceCurrentSchema, SingleImageFramingSchema } from './character';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 
 export const AssetLayerSourceSchema = z
@@ -329,6 +329,19 @@ export const CharacterPartInstanceOverrideSchema = z.strictObject({
 }).refine(({ visual, adjustment, opacity, visible }) => !!visual || !!adjustment || opacity !== undefined || visible !== undefined, 'Empty Character Part override.');
 export type CharacterPartInstanceOverride = z.infer<typeof CharacterPartInstanceOverrideSchema>;
 
+/** Appearance only: the Layer still targets its existing logical Character. */
+const LayerCharacterAppearanceSchema = z.strictObject({
+  whole: z.strictObject({ assetId: IdSchema, framing: SingleImageFramingSchema }).optional(),
+  partImages: z.record(IdSchema, z.strictObject({
+    kind: z.literal('image'), assetId: IdSchema, imageMapping: CharacterPartImageMappingSchema,
+  })).optional(),
+  expressionImages: z.record(IdSchema, IdSchema).optional(),
+  poseImages: z.record(IdSchema, IdSchema).optional(),
+  mouthOpenAssetId: IdSchema.optional(),
+});
+
+export type LayerCharacterAppearance = z.infer<typeof LayerCharacterAppearanceSchema>;
+
 export const LayerSchema = z
   .strictObject({
     id: IdSchema,
@@ -359,6 +372,7 @@ export const LayerSchema = z
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
+    characterAppearance: LayerCharacterAppearanceSchema.optional(),
     characterPartOverrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
     parentLayerId: IdSchema.optional(),
     /** Maps authored local animation into the current parent's space (or world when detached). */
@@ -393,6 +407,9 @@ export const LayerSchema = z
   .superRefine((layer, context) => {
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
+    if (layer.characterAppearance && layer.source.kind !== 'character') {
+      context.addIssue({ code: 'custom', path: ['characterAppearance'], message: 'Appearance requires a Character layer.' });
+    }
     if (layer.characterPartOverrides && layer.source.kind !== 'character') {
       context.addIssue({
         code: 'custom', path: ['characterPartOverrides'],

@@ -1,3 +1,4 @@
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
   isFlaGraphicDefinition,
   ProjectSchema,
@@ -559,6 +560,7 @@ export function collectProjectResourceClosure(
         if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
         else collectAnimation(visual.animationId, templateLabel);
       }
+      for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) collectAsset(assetId, 'image', templateLabel);
       if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
     }
     for (const event of snapshot.timelineEvents) {
@@ -838,6 +840,7 @@ function collectTemplateDirectDependencyIds(
       } else if (source.kind === 'animation') {
         animationIds.add(source.animationId);
       }
+      for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
       for (const visual of layerPartVisualSources(layer)) {
         if (visual.kind === 'image') assetIds.add(visual.assetId);
         else animationIds.add(visual.animationId);
