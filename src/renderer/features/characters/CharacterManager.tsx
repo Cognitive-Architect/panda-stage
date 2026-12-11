@@ -1,8 +1,10 @@
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
-import { promoteGenesisActor, type GenesisActorInput } from '../../../domain/services/GenesisActorService';
+import { promoteGenesisActor } from '../../../domain/services/GenesisActorService';
+import type { CreateGenesisActor } from './createGenesisActor';
 import {
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -147,7 +149,7 @@ export interface CharacterManagerProps {
   floatEnabled?: boolean;
   flaCharacterImportAttempt?: FlaCharacterImportAttempt | null;
   onCloseFlaCharacterImport?: () => void;
-  onCreateGenesisActor?: (input: GenesisActorInput) => Promise<string>;
+  onCreateGenesisActor?: CreateGenesisActor;
   onCreateFlaCharacter?: CreateFlaCharacter;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onQueryFlaCharacterCreateStatus?: QueryFlaCharacterCreateStatus;
@@ -717,11 +719,11 @@ export function CharacterManager({
     return true;
   };
 
-  const canShowGenesisResult = useRef(false);
-  useEffect(() => {
-    canShowGenesisResult.current = view === 'create';
-    return () => { canShowGenesisResult.current = false; };
-  }, [view]);
+  const genesisPresentation = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    genesisPresentation.current = view === 'create' && floatEnabled !== false ? Symbol('genesis-create-view') : null;
+    return () => { genesisPresentation.current = null; };
+  }, [view, floatEnabled]);
 
   const pendingImportedNoticeRef = useRef<string | undefined>(undefined);
 
@@ -1047,10 +1049,13 @@ export function CharacterManager({
             mode="create"
             onCreateGenesisActor={onCreateGenesisActor ? async (input) => {
               const projectInstance = editorProjectStore.getProjectInstanceId();
-              const characterId = await onCreateGenesisActor(input);
-              if (canShowGenesisResult.current && editorProjectStore.getProjectInstanceId() === projectInstance) {
+              const opener = genesisPresentation.current;
+              await onCreateGenesisActor(input, (characterId) => {
+                if (opener === null || genesisPresentation.current !== opener ||
+                  editorProjectStore.getProjectInstanceId() !== projectInstance) return false;
                 openImportedCharacter(characterId);
-              }
+                return true; // The character workspace owns any assembly fallback notice.
+              });
             } : undefined}
             compositeDraft={createAssemblySnapshot?.draft ?? null}
             modeSwitchTarget={modeSwitchTarget}

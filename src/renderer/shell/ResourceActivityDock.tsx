@@ -1,5 +1,5 @@
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import type { GenesisActorInput } from '../../domain/services/GenesisActorService';
+import type { CreateGenesisActor } from '../features/characters/createGenesisActor';
 import {
   useEffect,
   useImperativeHandle,
@@ -96,7 +96,7 @@ export interface ResourceActivityDockProps {
   playbackActive?: boolean;
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   onCreateFlaCharacter?: CreateFlaCharacter;
-  onCreateGenesisActor?: (input: GenesisActorInput) => Promise<string>;
+  onCreateGenesisActor?: CreateGenesisActor;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onQueryFlaCharacterCreateStatus?: QueryFlaCharacterCreateStatus;

@@ -114,8 +114,8 @@ import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { LeftWorkspace } from './LeftWorkspace';
 import { NewProjectDialog } from './NewProjectDialog';
-import { createGenesisActorInEditor } from '../features/characters/createGenesisActor';
-import type { GenesisActorInput } from '../../domain/services/GenesisActorService';
+import { GenesisActorCreationController, type CreateGenesisActor } from '../features/characters/createGenesisActor';
+import { GenesisActorCreationFeedback } from '../features/characters/GenesisActorCreationFeedback';
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
@@ -888,14 +888,17 @@ export function EditorShell({
     shotStore.getCurrentShotId,
   );
   const [session] = useState(createBrowserSession);
-  const createGenesisActor = useCallback(async (input: GenesisActorInput) => {
+  const [genesisCreate] = useState(() => new GenesisActorCreationController());
+  const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
     session.assertNoControllerTransition();
-    return createGenesisActorInEditor(input, async snapshot => {
+    return genesisCreate.start(input, async snapshot => {
       const response = await session.syncAutosave(snapshot);
       if (response && !response.ok) throw new Error(response.error.message);
       session.assertNoControllerTransition();
-    });
-  }, [session]);
+    }, request => window.pandaStage.assets.createGenesisActor(request),
+    characterId => !productPreviewOpenRef.current && present(characterId));
+  }, [genesisCreate, session]);
+  const genesisTaskFeedback = <GenesisActorCreationFeedback controller={genesisCreate} openInstanceId={openInstanceId} />;
   const createFlaCharacter = useCallback<CreateFlaCharacter>(
     async (preview, name, operationId) => {
       session.assertNoControllerTransition();
@@ -3675,6 +3678,7 @@ export function EditorShell({
                   onRestore={() => restoreRecovery(false)}
                 />
               ) : null}
+              {genesisTaskFeedback}
               {flaCharacterRecoveryRecord.kind === 'valid' ? (
                 <FlaCharacterCreateRecoveryPanel
                   credential={flaCharacterRecoveryRecord.credential}
@@ -3730,6 +3734,7 @@ export function EditorShell({
                 onRestore={() => restoreRecovery(false)}
               />
             ) : null}
+            {genesisTaskFeedback}
             <ExportTaskSurface
               onCancel={() => void cancelExportTask()}
               onRetryCurrentContent={retryCurrentExportContent}

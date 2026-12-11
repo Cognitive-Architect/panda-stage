@@ -483,7 +483,7 @@ export class DialogueService {
           nextDialogues[existingIndex] = {
             ...updatedDialogue,
             ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
-            audioDurationMode: line.durationMode ?? 'auto',
+            audioDurationMode: line.durationMode ?? existing.audioDurationMode ?? 'auto',
           };
           dialogueIds.push(existing.id);
           audioClipIds.push(null);
@@ -524,6 +524,7 @@ export class DialogueService {
           ...updatedDialogue,
           ...this.explicitSpeakerTarget(shot, updatedDialogue.characterId, line.speakerLayerId),
           audioClipId: clipId,
+          ...(line.durationMode === undefined ? {} : { audioDurationMode: line.durationMode }),
         };
         dialogueIds.push(existing.id);
         audioClipIds.push(clipId);
@@ -563,7 +564,7 @@ export class DialogueService {
           ...this.explicitSpeakerTarget(shot, speaker.characterId, line.speakerLayerId),
           subtitleStyleId: shot.defaultSubtitleStyleId,
           subtitleStyleInherits: true,
-          audioDurationMode: 'auto',
+          audioDurationMode: line.durationMode ?? 'auto',
           startMs,
           endMs,
           text,

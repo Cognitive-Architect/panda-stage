@@ -420,6 +420,12 @@ export class AutosaveService {
     };
   }
 
+  /** The last authoritative disk baseline, never the unsaved edit buffer. */
+  getSavedProjectForRoot(rawProjectRoot: string): Project | null {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    return session ? structuredClone(session.savedProject) : null;
+  }
+
   markFormalSaved(
     rawProjectRoot: string,
     rawProject: Project,

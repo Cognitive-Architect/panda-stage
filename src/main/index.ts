@@ -607,7 +607,8 @@ async function initialize(): Promise<void> {
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
-      assetProjectService, (root) => autosaveService?.getProjectSnapshot(root) ?? null),
+      assetProjectService, (root) => autosaveService?.getProjectSnapshot(root) ?? null,
+      (root) => autosaveService?.getSavedProjectForRoot(root) ?? null),
     selectAssetCandidates: async (window) => {
       const selection = await dialog.showOpenDialog(window, {
         title: '导入素材到 Panda Stage 项目',

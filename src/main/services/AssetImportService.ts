@@ -108,6 +108,17 @@ export class AssetImportServiceError extends Error {
   }
 }
 
+/** Returned only to the trusted Main-side composite operation. The caller
+ * must reconcile against a fresh Project document under its transaction lock. */
+export class AssetImportSaveUncertain extends Error {
+  constructor(
+    readonly reconcile: (saved: Project) => Promise<'committed' | 'not-committed' | 'unknown'>,
+    cause: unknown,
+  ) {
+    super('无法确认替身是否保存，已保留本次操作以供核对。', { cause });
+  }
+}
+
 interface PendingFile extends RegisteredAssetFile {
   asset: Asset | null;
   resultIndex: number | null;
@@ -160,9 +171,27 @@ export class AssetImportService {
         request.projectRoot,
         async (transaction) => {
           const pendingFiles: PendingFile[] = [];
+          const diskProject = transaction.existingDocument.project;
+          const deferRecovery = (error: unknown, committedProject?: Project): AssetImportSaveUncertain => {
+            const unsettledFiles = pendingFiles.splice(0);
+            return new AssetImportSaveUncertain(async (saved) => {
+              if (committedProject && projectsEqual(saved, committedProject)) return 'committed';
+              if (!projectsEqual(saved, diskProject)) return 'unknown';
+              const stillOwned: PendingFile[] = [];
+              for (const file of unsettledFiles) {
+                try {
+                  if ((await this.hashService.hashFile(file.filePath)).hex !== file.sha256) return 'unknown';
+                  stillOwned.push(file);
+                } catch (readError) {
+                  if ((readError as NodeJS.ErrnoException).code !== 'ENOENT') throw readError;
+                }
+              }
+              await this.rollbackPendingFiles(transaction.projectRoot, stillOwned, error);
+              return 'not-committed';
+            }, error);
+          };
           try {
             const requestProject = ProjectSchema.parse(request.project);
-            const diskProject = transaction.existingDocument.project;
             if (diskProject.id !== requestProject.id) {
               throw new AssetImportServiceError(
                 'ASSET_IMPORT_PROJECT_MISMATCH',
@@ -413,9 +442,8 @@ export class AssetImportService {
                   pendingFiles.length = 0;
                   return { project: onDisk.project, baseRevision: request.baseRevision, savedRevision, projectChanged: true, results };
                 }
-                if (!onDisk || !projectsEqual(onDisk.project, transaction.existingDocument.project)) {
-                  pendingFiles.length = 0;
-                  throw new Error('无法确认保存结果；请重新打开项目核对，未移除可能正在使用的图片。', { cause: error });
+                if (!onDisk || !projectsEqual(onDisk.project, diskProject)) {
+                  throw deferRecovery(error, nextProject);
                 }
               }
               await this.rollbackPendingFiles(
@@ -450,21 +478,26 @@ export class AssetImportService {
               error instanceof AssetImportServiceError &&
               error.code === 'ASSET_IMPORT_ROLLBACK_FAILED'
             ) {
+              if (completion && error.residualPaths.length > 0 &&
+                error.residualPaths.every(path => pendingFiles.some(file => file.filePath === path))) {
+                throw deferRecovery(error);
+              }
               throw error;
             }
             if (pendingFiles.length > 0) {
-              await this.rollbackPendingFiles(
-                transaction.projectRoot,
-                pendingFiles,
-                error,
-              );
+              try {
+                await this.rollbackPendingFiles(transaction.projectRoot, pendingFiles, error);
+              } catch (cleanupError) {
+                if (completion) throw deferRecovery(cleanupError);
+                throw cleanupError;
+              }
             }
             throw error;
           }
         },
       );
     } catch (error) {
-      if (error instanceof AssetImportServiceError) throw error;
+      if (error instanceof AssetImportServiceError || error instanceof AssetImportSaveUncertain) throw error;
       throw new AssetImportServiceError(
         'ASSET_IMPORT_OPERATION_FAILED',
         request.projectRoot,

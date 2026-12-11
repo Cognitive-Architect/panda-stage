@@ -203,7 +203,7 @@ export interface DialogueAudioScheduleRowInput {
   readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
   readonly audioAssetId?: string | null;
-  /** Explicit duration of an unvoiced line. Real audio uses its source range. */
+  /** Explicit subtitle duration; the recording retains its own source range. */
   readonly durationMs?: number;
   /** Explicit source start offset in ms (defaults to 0). */
   readonly sourceStartMs?: number | null;
@@ -1026,7 +1026,19 @@ export class AutoSubtitleAudioService {
       if (!valid) continue;
       let sourceStartMs: number | null = null;
       let sourceEndMs: number | null = null;
+      const existingDuration = existing ? existing.endMs - existing.startMs : 0;
+      const existingManualDuration = existing?.audioDurationMode === 'manual' &&
+        Number.isSafeInteger(existingDuration) && existingDuration > 0 ? existingDuration : undefined;
       let durationMs: number;
+      if (row.durationMs !== undefined && (!Number.isSafeInteger(row.durationMs) || row.durationMs < 1)) {
+        blockers.push({
+          code: 'INVALID_DURATION',
+          message: `第 ${row.sourceLineNumber} 行的对白时长必须是正整数毫秒。`,
+          draftRowId: row.draftRowId,
+          sourceLineNumber: row.sourceLineNumber,
+        });
+        continue;
+      }
       if (row.audioAssetId == null) {
         if (existing?.audioClipId || existing?.preparedAudio) {
           blockers.push({
@@ -1037,16 +1049,7 @@ export class AutoSubtitleAudioService {
           });
           continue;
         }
-        if (row.durationMs !== undefined && (!Number.isSafeInteger(row.durationMs) || row.durationMs < 1)) {
-          blockers.push({
-            code: 'INVALID_DURATION',
-            message: `第 ${row.sourceLineNumber} 行的对白时长必须是正整数毫秒。`,
-            draftRowId: row.draftRowId,
-            sourceLineNumber: row.sourceLineNumber,
-          });
-          continue;
-        }
-        durationMs = row.durationMs ?? estimateUnvoicedDialogueDurationMs(trimmedText, speechPace);
+        durationMs = row.durationMs ?? existingManualDuration ?? estimateUnvoicedDialogueDurationMs(trimmedText, speechPace);
       } else {
         const asset = project.assets.find(({ id }) => id === row.audioAssetId);
         if (!asset || asset.kind !== 'audio' || !isAudioAssetReady(asset)) {
@@ -1072,8 +1075,8 @@ export class AutoSubtitleAudioService {
         }
         durationMs = sourceEndMs - sourceStartMs;
       }
-      const preserveManualSubtitle = row.audioAssetId != null && existing?.audioDurationMode === 'manual' && existing.endMs > existing.startMs;
-      const endMs = cursor + (preserveManualSubtitle ? existing.endMs - existing.startMs : durationMs);
+      const manualDuration = row.durationMs ?? existingManualDuration;
+      const endMs = cursor + (manualDuration ?? durationMs);
       const audioEndMs = row.audioAssetId == null ? null : cursor + durationMs;
       const occupiedEndMs = Math.max(endMs, audioEndMs ?? endMs);
       if (!Number.isSafeInteger(occupiedEndMs) || endMs <= cursor) {
@@ -1118,7 +1121,7 @@ export class AutoSubtitleAudioService {
         audioAssetId: row.audioAssetId ?? null,
         sourceStartMs,
         sourceEndMs,
-        durationMode: preserveManualSubtitle || (row.audioAssetId == null && row.durationMs !== undefined) ? 'manual' : 'auto',
+        durationMode: manualDuration !== undefined ? 'manual' : 'auto',
         audioEndMs,
         durationMs,
         startMs: cursor,
@@ -1222,7 +1225,8 @@ export class AutoSubtitleAudioService {
       const clip = resultShot.audioClips.find(
         (candidate) => candidate.id === dialogue?.audioClipId,
       );
-      if (!dialogue || dialogue.startMs !== row.startMs || dialogue.endMs !== row.endMs) return true;
+      if (!dialogue || dialogue.startMs !== row.startMs || dialogue.endMs !== row.endMs ||
+          dialogue.audioDurationMode !== row.durationMode) return true;
       if (row.audioAssetId === null) return dialogue.audioClipId !== undefined;
       return (
         !clip ||

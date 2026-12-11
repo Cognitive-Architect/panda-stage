@@ -9,6 +9,7 @@ import { ProjectResourceImportService } from '../../src/main/services/ProjectRes
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { AssetImportService, type AssetImportRevisionSnapshot } from '../../src/main/services/AssetImportService';
 import { ProjectService } from '../../src/main/services/ProjectService';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation';
 import type { GenesisActorRequest } from '../../src/shared/genesis-actor-api';
 import { promoteGenesisActor } from '../../src/domain/services/GenesisActorService';
@@ -25,12 +26,17 @@ afterEach(async () => {
   await Promise.all(folders.splice(0).map(folder => rm(folder, { recursive: true, force: true })));
 });
 
-async function harness(options: { changeSessionDuringWrite?: boolean } = {}) {
+async function harness(options: {
+  changeSessionDuringWrite?: boolean;
+  prepare?: () => Promise<void>;
+  fileSystem?: ProjectFileSystemService;
+} = {}) {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-test-genesis-'));
   folders.push(folder);
   const root = path.join(folder, '创世纪.pandastage');
   let current: AssetImportRevisionSnapshot;
   const projects = new ProjectService({
+    fileSystem: options.fileSystem,
     onProjectSaved: (_p, project, revision) => {
       if (revision !== undefined) current = { ...current, project, revision };
     },
@@ -39,7 +45,8 @@ async function harness(options: { changeSessionDuringWrite?: boolean } = {}) {
   current = { project: initial.project, revision: 0, openInstanceId: 12 };
   const snapshot = () => current;
   const importer = new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: snapshot,
-    faults: { beforeProjectBuild: () => {
+    faults: { beforeProjectBuild: async () => {
+      await options.prepare?.();
       if (options.changeSessionDuringWrite) current = { ...current, openInstanceId: 99 };
     } },
   });
@@ -189,4 +196,65 @@ it('exports the speaking state of the bound stand-in occurrence only, without a 
   expect(open.find(layer => layer.ownerLayerId === left.layer.id)?.activeFace?.source).toBe('expression');
   expect(open.find(layer => layer.ownerLayerId === right.layer.id)?.activeFace?.source).toBe('mouth');
   expect(visuals(1208).find(layer => layer.ownerLayerId === right.layer.id)?.activeFace?.source).toBe('expression');
+});
+
+
+it('uses a read-only status request while Main is still saving, even before the lock settles', async () => {
+  let finish!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const preparing = new Promise<void>(resolve => { started = resolve; });
+  const { request, commit } = await harness({ prepare: () => { started(); return gate; } });
+  const input = request('正在保存的角色');
+  const writing = commit(input);
+  await preparing;
+  try {
+    expect(await commit({ ...input, checkOnly: true })).toMatchObject({ ok: false, uncertain: true });
+  } finally {
+    finish();
+  }
+  const saved = await writing;
+  expect(saved).toMatchObject({ ok: true, characterId: input.operationId });
+  expect(await commit({ ...input, checkOnly: true })).toEqual(saved);
+});
+
+it.each([true, false])('reconciles uncertain disk writes without replaying creation (written: %s)', async (written) => {
+  class LostDiskAck extends ProjectFileSystemService {
+    loseNextWrite = false;
+    failNextRead = false;
+
+    override async writeProjectFileAtomically(root: string, serialized: string, guard?: () => void): Promise<void> {
+      if (!this.loseNextWrite) return super.writeProjectFileAtomically(root, serialized, guard);
+      this.loseNextWrite = false;
+      if (written) await super.writeProjectFileAtomically(root, serialized, guard);
+      this.failNextRead = true;
+      throw new Error('atomic write acknowledgement lost');
+    }
+
+    override async readProjectFile(root: string): Promise<string> {
+      if (this.failNextRead) {
+        this.failNextRead = false;
+        throw new Error('temporary read failure after write');
+      }
+      return super.readProjectFile(root);
+    }
+  }
+  const fileSystem = new LostDiskAck();
+  const { root, projects, request, commit } = await harness({ fileSystem });
+  const input = request('待确认角色');
+  fileSystem.loseNextWrite = true;
+  expect(await commit(input)).toMatchObject({ ok: false, uncertain: true });
+  expect((await readdir(path.join(root, 'assets'))).length).toBeGreaterThan(0);
+  const result = await commit({ ...input, checkOnly: true });
+  if (written) {
+    expect(result).toMatchObject({ ok: true, operationId: input.operationId, savedRevision: 1 });
+    const project = (await projects.openReadOnly(root)).project;
+    expect(project.characters.map(c => c.id)).toEqual([input.operationId]);
+    expect(await readdir(path.join(root, 'assets'))).toHaveLength(project.assets.length);
+  } else {
+    expect(result).toEqual({ ok: false, message: '确认未保存替身，可以重试创建。' });
+    expect((await projects.openReadOnly(root)).project.characters).toEqual([]);
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  }
+  expect(await commit({ ...input, checkOnly: true })).toEqual(result);
 });

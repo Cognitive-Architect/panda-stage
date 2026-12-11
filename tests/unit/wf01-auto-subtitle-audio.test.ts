@@ -852,3 +852,37 @@ describe('WF-01 shared audio matching & real-duration timing planner', () => {
     expect(next[1]!.draftRowId).toBe(stable[0]!.draftRowId);
   });
 });
+
+it('keeps authored silent duration when rescheduling and places full cropped audio independently', () => {
+  const media = makeAudioAsset(4, '完整录音', 8_000);
+  const project = buildTwoSpeakerProject([media]);
+  const original = new DialogueService().createManyTimed(project, {
+    shotId: IDS.shot, lines: [{
+      characterId: IDS.character, speakerLayerId: PANDA_LAYER_ID, text: '原对白',
+      startMs: 1000, endMs: 7000, durationMode: 'manual',
+    }],
+  });
+  const id = original.dialogueIds[0]!;
+  const row = { draftRowId: 'existing', sourceLineNumber: 1, text: '短句。',
+    speakerType: 'character' as const, characterId: IDS.character, existingDialogueId: id };
+  const service = new AutoSubtitleAudioService();
+  const input = { shotId: IDS.shot, startMs: 750, speechPace: 1.5, rows: [row] };
+  const silent = service.apply(original.project, input);
+  expect(silent.project.shots[0]!.dialogues.find(d => d.id === id)).toMatchObject({
+    startMs: 750, endMs: 6750, audioDurationMode: 'manual', speakerLayerId: PANDA_LAYER_ID,
+  });
+  expect(silent.project.shots[0]!.audioClips).toEqual([]);
+  const shorter = service.apply(original.project, { ...input, rows: [{ ...row, durationMs: 1900 }] });
+  expect(shorter.project.shots[0]!.dialogues.find(d => d.id === id)).toMatchObject({
+    startMs: 750, endMs: 2650, audioDurationMode: 'manual',
+  });
+  const voiced = service.apply(original.project, {
+    ...input, rows: [{ ...row, audioAssetId: media.id, sourceStartMs: 200, sourceEndMs: 7200 }],
+  });
+  expect(voiced.project.shots[0]!.dialogues.find(d => d.id === id)).toMatchObject({
+    startMs: 750, endMs: 6750, audioDurationMode: 'manual',
+  });
+  expect(voiced.project.shots[0]!.audioClips).toContainEqual(expect.objectContaining({
+    assetId: media.id, offsetMs: 200, startMs: 750, endMs: 7750,
+  }));
+});

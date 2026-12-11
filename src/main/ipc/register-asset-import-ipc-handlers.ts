@@ -89,10 +89,9 @@ export function registerAssetImportIpcHandlers(
       if (!parsed.success) return { ok: false, message: '替身创建请求无效。' };
       try {
         return contract.response.parse(await createGenesisActor(parsed.data));
-      } catch (error) {
-        const cause = error instanceof Error ? error.cause : undefined;
-        const message = cause instanceof Error ? cause.message : error instanceof Error ? error.message : '无法创建替身。';
-        return contract.response.parse({ ok: false, message });
+      } catch {
+        // If a handler/response failed, do not infer that its write did not run.
+        return contract.response.parse({ ok: false, uncertain: true, message: '无法确认替身是否保存，请查询结果。' });
       }
     });
   }
