@@ -2,7 +2,7 @@ import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
-import { GenesisSceneOverridesSchema } from './genesis-script-api';
+import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { z } from 'zod';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
@@ -52,6 +52,7 @@ const ScriptCommandShape = {
   audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
   defaultDurationMs: z.number().int().positive().optional(),
   scene: GenesisSceneOverridesSchema.optional(),
+  update: GenesisScriptUpdateRequestSchema.optional(),
 };
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };

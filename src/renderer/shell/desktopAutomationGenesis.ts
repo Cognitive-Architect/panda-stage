@@ -31,7 +31,7 @@ export async function executeGenesisScriptCommand(
       ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
       speechPace: command.speechPace, extendShotForPerformance: command.extendShotForPerformance,
       audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
-      excludedDirectiveIds: command.excludedDirectiveIds,
+      excludedDirectiveIds: command.excludedDirectiveIds, update: command.update,
     });
     if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
     if (editorProjectStore.getSnapshot() !== before || editorProjectStore.getProjectInstanceId() !== instanceId) {
@@ -40,20 +40,21 @@ export async function executeGenesisScriptCommand(
     if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
     if (command.name === 'script.plan' && planned?.ok) {
       return { ok: true, data: { command: command.name, planToken: planned.token,
-        ...summarizeScriptPlan(planned.plan), changed: false, revision: before.revision, dirty: before.dirty } };
+        ...summarizeScriptPlan(planned.plan), ...(planned.update ? { update: planned.update } : {}), changed: false, revision: before.revision, dirty: before.dirty } };
     }
     if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
     if (!canCommit()) return fail('COMMAND_FAILED', 'Editor became busy while planning. Apply again when idle.');
     const result = await actions.commit({
       ...capture, token: existing ?? (planned?.ok ? planned.token : ''),
-      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false,
-    }, '剧本布景生成', firstShotId => {
+      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false, updateSourceId: command.update?.sourceId,
+    }, command.update ? '增量更新剧本' : '剧本布景生成', firstShotId => {
       shotStore.select(firstShotId);
       return true;
     });
     if (!result.ok) return fail('COMMAND_FAILED', result.message);
     return { ok: true, data: { command: command.name, ...(planned?.ok ? summarizeScriptPlan(planned.plan) : {}),
-      firstShotId: result.firstShotId, createdShotIds: result.createdShotIds, changed: true, revision: result.savedRevision, dirty: false } };
+      firstShotId: result.firstShotId, createdShotIds: result.createdShotIds,
+      ...(result.changedShotIds ? { changedShotIds: result.changedShotIds } : {}), changed: result.changed !== false, revision: result.savedRevision, dirty: result.changed === false ? before.dirty : false } };
   } catch (error) {
     return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
   }

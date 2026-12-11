@@ -1,0 +1,806 @@
+import { propertyOfType } from '../actions/createPresetEvents';
+import { applyCameraMotionPreset, planCameraMotionPreset } from '../camera-motion-presets';
+import type { DialogueAnchor } from '../models/dialogueAnchor';
+import { captureScriptDialogueAnchors } from '../services/DialogueAnchorService';
+import { ProjectSchema, type Dialogue, type Project, type Shot, type TimelineEvent } from '../models';
+import type {
+  GenesisScriptDialogueBaseline,
+  GenesisScriptPerformanceBaseline,
+  GenesisScriptShotBaseline,
+  GenesisScriptSource,
+} from '../models/genesisScriptSource';
+import { DialogueService } from '../services/DialogueService';
+import { ShotService } from '../services/ShotService';
+import { validatePresetApplication } from '../validators';
+import { scanAssetReferences } from '../validators/referenceScanner';
+import type { PlannedPerformanceRow, ScriptPerformanceBlockSummary, ScriptPerformancePlan } from './scriptPerformancePlanner';
+
+export interface GenesisScriptUpdateRequest {
+  readonly sourceId: string;
+  /** Explicit incoming block index -> formal Shot ID; null explicitly creates a new Shot. */
+  readonly blocks?: Readonly<Record<string, string | null>>;
+  /** Explicit incoming draftRowId (or ordinal) -> formal Dialogue ID; null explicitly creates. */
+  readonly dialogues?: Readonly<Record<string, string | null>>;
+  /** Explicit incoming directive ID -> persistent performance provenance ID; null explicitly creates. */
+  readonly performances?: Readonly<Record<string, string | null>>;
+  /** Explicitly selected deletion candidates, identified by formal/provenance ID. */
+  readonly removals?: readonly string[];
+  /** Omit to apply the legal subset of all explicitly mapped rows. */
+  readonly selected?: readonly string[];
+  /** Main supplies the digest of the exact input for replay-safe explicit adds. */
+  readonly revisionKey?: string;
+}
+
+export type GenesisScriptUpdateStatus = 'noop' | 'retained' | 'add' | 'update' | 'remove' | 'remove-candidate' | 'conflict' | 'ambiguous';
+export interface GenesisScriptUpdateRow {
+  readonly key: string;
+  readonly kind: 'shot' | 'dialogue' | 'performance';
+  readonly label: string;
+  readonly status: GenesisScriptUpdateStatus;
+  readonly shotId: string | null;
+  readonly targetId: string | null;
+  readonly details?: readonly string[];
+  readonly candidates?: readonly { readonly id: string; readonly label: string }[];
+}
+
+export interface GenesisScriptUpdatePlan {
+  readonly baseProject: Project;
+  readonly project: Project;
+  readonly sourceId: string;
+  readonly rows: readonly GenesisScriptUpdateRow[];
+  readonly createdShotIds: readonly string[];
+  readonly changedShotIds: readonly string[];
+  readonly changed: boolean;
+  readonly hasIssues: boolean;
+}
+
+const dialogues = new DialogueService();
+const shots = new ShotService();
+
+function snapshot(value: unknown): string {
+  return JSON.stringify(value, (_key, entry: unknown) => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    return Object.fromEntries(Object.entries(entry).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0));
+  });
+}
+
+function shotAt(project: Project, shotId: string): Shot | undefined {
+  return project.shots.find(shot => shot.id === shotId);
+}
+
+function dialogueSnapshot(shot: Shot, dialogue: Dialogue): string {
+  return snapshot({
+    dialogue,
+    clip: shot.audioClips.find(clip => clip.id === dialogue.audioClipId),
+    poses: shot.timelineEvents.filter(event => event.type === 'mouth-pose' && event.dialogueId === dialogue.id),
+  });
+}
+
+function speaker(dialogue: Dialogue): Pick<GenesisScriptDialogueBaseline, 'characterId' | 'speakerType' | 'speakerLayerId'> {
+  return { characterId: dialogue.characterId ?? null, speakerType: dialogue.speakerType, speakerLayerId: dialogue.speakerLayerId };
+}
+
+function timing(dialogue: Pick<Dialogue, 'startMs' | 'endMs'>) {
+  return { startMs: dialogue.startMs, endMs: dialogue.endMs };
+}
+
+function dialogueBaseline(shot: Shot, dialogue: Dialogue, creationReceipt?: string): GenesisScriptDialogueBaseline {
+  return { dialogueId: dialogue.id, text: dialogue.text, ...timing(dialogue), ...speaker(dialogue),
+    snapshot: dialogueSnapshot(shot, dialogue), ...(creationReceipt ? { creationReceipt } : {}) };
+}
+
+function stagingIntent(block: ScriptPerformanceBlockSummary) {
+  const { backgroundName, cast, props, stance } = block.scene.draft;
+  return [backgroundName, cast.map(({ name, genesisTemplate, expressionName, explicitPosition }) =>
+    [name, genesisTemplate, expressionName, explicitPosition]), props.map(({ name, explicitPosition }) =>
+    [name, explicitPosition]), stance] as const;
+}
+
+function backgroundBaseline(shot: Shot) {
+  const background = shot.layers.find(layer => layer.id === shot.backgroundLayerId);
+  return background?.source.kind === 'asset' ? { layerId: background.id, snapshot: snapshot(background) } : undefined;
+}
+
+function replaceStagedBackground(project: Project, scratch: Project, target: Shot, desired: Shot,
+  baseline: GenesisScriptShotBaseline): { project: Project; background: NonNullable<GenesisScriptShotBaseline['background']> } {
+  const previous = target.layers.find(layer => layer.id === target.backgroundLayerId);
+  const incoming = desired.layers.find(layer => layer.id === desired.backgroundLayerId);
+  if (previous?.source.kind !== 'asset' || incoming?.source.kind !== 'asset' || !baseline.background ||
+    previous.id !== baseline.background.layerId || snapshot(previous) !== baseline.background.snapshot ||
+    previous.pinWarp || previous.parentLayerId || previous.parentAttachment || previous.parentKeys?.length ||
+    previous.shotMotion) {
+    throw new Error('原背景已手改、结构不兼容或归属不足，保留当前镜头背景。');
+  }
+  const desiredAssetId = incoming.source.assetId;
+  const asset = scratch.assets.find(item => item.id === desiredAssetId);
+  if (asset?.kind !== 'image' || project.characters.some(role => role.mode !== 'adaptive-parts' &&
+    role.expressions.some(expression => expression.assetId === asset.id))) {
+    throw new Error('目标来源不是可用于普通背景的图片，保留当前背景。');
+  }
+  const current = { ...previous, source: incoming.source };
+  const shot = { ...target, layers: target.layers.map(layer => layer.id === previous.id ? current : layer) };
+  const expanded = project.assets.some(item => item.id === asset.id)
+    ? project : { ...project, assets: [...project.assets, asset] };
+  return { project: patchShot(expanded, shot), background: { layerId: current.id, snapshot: snapshot(current) } };
+}
+
+function performanceIntent(plan: ScriptPerformancePlan, row: PlannedPerformanceRow, dialogueId: string): string {
+  const parsed = plan.parsed.performances.find(item => item.directiveId === row.directiveId);
+  return snapshot([dialogueId, parsed?.action, parsed?.anchor, parsed?.offsetMs, parsed?.durationMs,
+    parsed?.targetX, parsed?.targetY, parsed?.scaleFactor, parsed?.amplitudeX, parsed?.amplitudeY,
+    parsed?.frequencyHz, parsed?.expressionName, parsed?.characterActionName, parsed?.recipeName,
+    parsed?.cameraPreset, parsed?.cameraAmplitude, plan.overrides.recipeBindingsByDirectiveId?.[row.directiveId]]);
+}
+
+function anchorSnapshot(shot: Shot, anchor: DialogueAnchor): string {
+  const keys = anchor.target.kind === 'camera'
+    ? shot.camera?.keys.filter(key => key.dialogueAnchorId === anchor.id)
+    : anchor.target.kind === 'motion' ? shot.layers.find(layer => layer.id ===
+      (anchor.target.kind === 'motion' ? anchor.target.layerId : null))?.shotMotion?.tracks.flatMap(track =>
+      track.keys.filter(key => key.dialogueAnchorId === anchor.id).map(key => ({ property: track.property, key }))) : undefined;
+  return snapshot({ anchor, keys });
+}
+
+function performanceBaseline(plan: ScriptPerformancePlan, shot: Shot, row: PlannedPerformanceRow,
+  id: string, creationReceipt?: string): GenesisScriptPerformanceBaseline {
+  const owned = new Set(row.eventIds);
+  const anchorRefs = (shot.dialogueAnchors ?? []).filter(({ id: anchorId, target }) => {
+    if (target.kind === 'event') return owned.has(target.eventId);
+    if (target.kind === 'camera') return row.cameraKeyTimes?.some(time =>
+      shot.camera?.keys.some(key => key.timeMs === time && key.dialogueAnchorId === anchorId));
+    if (target.layerId !== row.layerId || !row.motionKeys?.length) return false;
+    return shot.layers.find(layer => layer.id === target.layerId)?.shotMotion?.tracks.some(track =>
+      track.target.kind === 'layer' && track.keys.some(key => key.dialogueAnchorId === anchorId &&
+        row.motionKeys!.some(ref => key.timeMs === ref.timeMs && ref.properties.includes(track.property))));
+  });
+  return {
+    id, intent: performanceIntent(plan, row, row.dialogueId!), dialogueId: row.dialogueId!, layerId: row.layerId,
+    events: shot.timelineEvents.filter(event => owned.has(event.id)).map(event => ({ id: event.id, snapshot: snapshot(event) })),
+    keyframeDriven: Boolean(row.cameraKeyTimes?.length || row.motionKeys?.length || row.motionKeyTimes?.length),
+    anchors: anchorRefs.map(anchor => ({ id: anchor.id, snapshot: anchorSnapshot(shot, anchor) })),
+    ...(creationReceipt ? { creationReceipt } : {}),
+  };
+}
+
+function shotBaseline(plan: ScriptPerformancePlan, block: ScriptPerformanceBlockSummary, shot: Shot,
+  creationReceipt?: string, revisionKey?: string): GenesisScriptShotBaseline {
+  return {
+    shotId: shot.id, scriptName: plan.overrides.scene?.[block.scene.blockIndex]?.shotName ?? block.scene.draft.shotName,
+    name: shot.name, durationMs: shot.durationMs, stagingIntent: snapshot(stagingIntent(block)), snapshot: snapshot(shot),
+    background: backgroundBaseline(shot),
+    layerIds: shot.layers.map(layer => layer.id),
+    dialogues: shot.dialogues.map(dialogue => {
+      const row = block.dialogues.find(item => item.dialogueId === dialogue.id);
+      return { ...dialogueBaseline(shot, dialogue), ...(revisionKey && row
+        ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'dialogue', row.ordinal]) } : {}) };
+    }),
+    performances: block.performances.filter(row => row.status === 'ready' && row.dialogueId)
+      .map(row => ({ ...performanceBaseline(plan, shot, row, crypto.randomUUID()), ...(revisionKey
+        ? { confirmationReceipt: snapshot([revisionKey, shot.id, 'performance:' + row.directiveId]) } : {}) })),
+    ...(creationReceipt ? { creationReceipt } : {}),
+    ...(revisionKey ? { confirmationReceipt: snapshot([revisionKey, 'block:' + block.scene.blockIndex]) } : {}),
+  };
+}
+
+/** Only a successful creation candidate can establish script ownership. */
+export function captureGenesisScriptSource(plan: ScriptPerformancePlan, sourceId: string = crypto.randomUUID(),
+  revisionKey?: string): Project | null {
+  const project = plan.candidateProject;
+  if (!project) return null;
+  const captured = plan.blocks.flatMap(block => {
+    const shot = block.scene.createdShotId ? shotAt(project, block.scene.createdShotId) : undefined;
+    return shot ? [shotBaseline(plan, block, shot, undefined, revisionKey)] : [];
+  });
+  if (!captured.length) return project;
+  const source: GenesisScriptSource = { id: sourceId, name: captured[0]!.scriptName, shots: captured };
+  return { ...project, genesisScriptSources: [...project.genesisScriptSources ?? [], source] };
+}
+
+function classify<T>(base: T, current: T, desired: T): 'noop' | 'retained' | 'update' | 'conflict' {
+  const old = snapshot(base), now = snapshot(current), next = snapshot(desired);
+  if (old === next) return old === now ? 'noop' : 'retained';
+  return old === now || now === next ? 'update' : 'conflict';
+}
+
+function patchShot(project: Project, shot: Shot): Project {
+  return ProjectSchema.parse({ ...project, shots: project.shots.map(item => item.id === shot.id ? shot : item) });
+}
+
+function resolveMappedLayer(temporary: Shot, target: Shot, base: GenesisScriptShotBaseline, from: string | null | undefined) {
+  if (from === null || from === undefined) return from;
+  const candidate = temporary.layers.find(layer => layer.id === from);
+  if (candidate?.source.kind !== 'character') return undefined;
+  const { characterId } = candidate.source;
+  const generated = target.layers.filter(layer => base.layerIds.includes(layer.id) &&
+    layer.source.kind === 'character' && layer.source.characterId === characterId);
+  return generated.length === 1 ? generated[0]!.id : undefined;
+}
+
+function sourceSpeaker(temporary: Shot, target: Shot, base: GenesisScriptShotBaseline, desired: Dialogue) {
+  const resolved = resolveMappedLayer(temporary, target, base, desired.speakerLayerId);
+  if (desired.speakerLayerId && !resolved) throw new Error('没有唯一匹配的已生成说话图层；请保留原对白或先在时间轴处理。');
+  return { ...speaker(desired), speakerLayerId: resolved };
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : '无法应用这一项，不改动现有作品。';
+}
+
+function sameWindow(a: TimelineEvent, b: TimelineEvent): boolean {
+  if (a.startMs === a.endMs && b.startMs === b.endMs) return a.startMs === b.startMs;
+  if (a.startMs === a.endMs) return a.startMs >= b.startMs && a.startMs < b.endMs;
+  if (b.startMs === b.endMs) return b.startMs >= a.startMs && b.startMs < a.endMs;
+  return a.startMs < b.endMs && b.startMs < a.endMs;
+}
+
+function cleanPerformance(shot: Shot, base: GenesisScriptPerformanceBaseline): boolean {
+  const anchors = base.anchors ?? [];
+  return (base.events.length > 0 || anchors.length > 0) &&
+    base.events.every(event => {
+      const live = shot.timelineEvents.find(entry => entry.id === event.id);
+      return live !== undefined && snapshot(live) === event.snapshot;
+    }) && anchors.every(saved => {
+      const live = shot.dialogueAnchors?.find(anchor => anchor.id === saved.id);
+      return live !== undefined && anchorSnapshot(shot, live) === saved.snapshot;
+    }) && !shot.dialogueAnchors?.some(anchor => anchor.target.kind === 'event' &&
+      base.events.some(event => event.id === (anchor.target.kind === 'event' ? anchor.target.eventId : null)) &&
+      !anchors.some(saved => saved.id === anchor.id));
+}
+
+function applyScriptCamera(project: Project, shot: Shot, original: Shot,
+  row: PlannedPerformanceRow, base: GenesisScriptPerformanceBaseline | undefined,
+  startMs: number, anchor: 'start' | 'end', dialogueId: string, amplitude?: number) {
+  const owned = new Set(base?.anchors?.map(item => item.id) ?? []);
+  const cameraOwner = shot.dialogueAnchors?.find(item => owned.has(item.id) && item.target.kind === 'camera');
+  if (base && (!cameraOwner || base.events.length || !cleanPerformance(original, base))) {
+    throw new Error('旧运镜关键帧已手改、解绑或归属不完整，保留原构图。');
+  }
+  if (!row.cameraPreset || row.startMs === null || row.endMs === null) throw new Error('缺少有效的运镜时段。');
+  if (shot.camera && shot.camera.mode !== 'manual' && shot.camera.mode !== 'hybrid') {
+    throw new Error('保留当前相机模式；请先在时间轴选择手工运镜。');
+  }
+  const stripped = patchShot(project, {
+    ...shot,
+    dialogueAnchors: shot.dialogueAnchors?.filter(item => item.id !== cameraOwner?.id),
+    camera: { ...shot.camera, mode: shot.camera?.mode ?? 'manual',
+      keys: (shot.camera?.keys ?? []).filter(key => !cameraOwner || key.dialogueAnchorId !== cameraOwner.id) },
+  });
+  const input = {
+    preset: row.cameraPreset as Parameters<typeof planCameraMotionPreset>[2]['preset'],
+    startTimeMs: startMs,
+    durationMs: row.endMs - row.startMs,
+    ...(amplitude === undefined ? {} : { amplitude }),
+  };
+  const plan = planCameraMotionPreset(stripped, shot.id, input);
+  if (!plan.startTimeMs) throw new Error('0 ms 为镜头基准关键帧；本次增量不覆盖它。');
+  if (plan.conflictingKeyTimes.length) throw new Error('该时段包含手工或其他运镜关键帧，保留原构图。');
+  const applied = applyCameraMotionPreset(stripped, shot.id, input);
+  const written = { ...row, anchor, dialogueId, shotId: shot.id, cameraKeyTimes: plan.keysToWrite.map(key => key.timeMs),
+    startMs: plan.startTimeMs, endMs: plan.rangeEndMs };
+  const linked = captureScriptDialogueAnchors(applied, [written], () => cameraOwner?.id ?? crypto.randomUUID());
+  return { project: ProjectSchema.parse(linked), row: written };
+}
+
+/** The candidate can carry in-memory materials; only selected legal generated content may enter the Project. */
+export function planGenesisScriptUpdate(project: Project, fresh: ScriptPerformancePlan,
+  request: GenesisScriptUpdateRequest): GenesisScriptUpdatePlan {
+  const source = project.genesisScriptSources?.find(item => item.id === request.sourceId);
+  const rows: GenesisScriptUpdateRow[] = [];
+  const createdShotIds: string[] = [];
+  const changedShotIds = new Set<string>();
+  const result = (next: Project): GenesisScriptUpdatePlan => ({
+    baseProject: project, project: next, sourceId: request.sourceId, rows, createdShotIds,
+    changedShotIds: [...changedShotIds], changed: next !== project,
+    hasIssues: rows.some(row => row.status === 'conflict' || row.status === 'ambiguous' ||
+      ((row.status === 'update' || row.status === 'add') && !!row.details?.length)),
+  });
+  if (!source || fresh.baseProject.id !== project.id) {
+    rows.push({ key: 'source', kind: 'shot', status: 'conflict', label: '剧本来源', shotId: null, targetId: null,
+      details: ['找不到本工程的已生成来源；不会自动接管已有作品。'] });
+    return result(project);
+  }
+  if (!fresh.blocks.length && fresh.parsed.sceneParseIssues.length) {
+    rows.push({ key: 'script', kind: 'shot', status: 'conflict', label: '解析剧本', shotId: null, targetId: null,
+      details: fresh.parsed.sceneParseIssues.map(issue => issue.message) });
+    return result(project);
+  }
+  const candidate = fresh.candidateProject;
+  const selected = request.selected ? new Set(request.selected) : null;
+  const removals = new Set(request.removals ?? []);
+  const revision = request.revisionKey ?? fresh.rawInput;
+  const nextSource: GenesisScriptSource = { ...source,
+    shots: source.shots.map(shot => ({ ...shot, dialogues: shot.dialogues.map(line => ({ ...line })),
+      performances: shot.performances.map(row => ({ ...row })) })) };
+  let next = project;
+  const claimed = new Set<string>();
+  function duplicates(map?: Readonly<Record<string, string | null>>) {
+    const seen = new Set<string>();
+    const conflict = new Set<string>();
+    for (const value of Object.values(map ?? {})) {
+      if (value === null) continue;
+      if (seen.has(value)) conflict.add(value);
+      seen.add(value);
+    }
+    return conflict;
+  }
+  const duplicateShots = duplicates(request.blocks);
+  const duplicateDialogues = duplicates(request.dialogues);
+  const duplicatePerformances = duplicates(request.performances);
+  const deferredShrinks = new Map<string, { durationMs: number; rowIndex: number }>();
+
+  for (const block of fresh.blocks) {
+    if (!block.scene.included) continue;
+    const blockRef = String(block.scene.blockIndex);
+    const key = 'block:' + blockRef;
+    const label = block.scene.draft.shotName;
+    const possible = nextSource.shots.filter(item => shotAt(next, item.shotId));
+    const receipt = snapshot([revision, key]);
+    const requested = request.blocks?.[blockRef];
+    const replay = requested === null ? possible.find(item => item.creationReceipt === receipt) : undefined;
+    const remembered = requested === undefined ? possible.find(item =>
+      item.confirmationReceipt === receipt || item.creationReceipt === receipt) : undefined;
+    const found = replay?.shotId ?? remembered?.shotId ?? requested;
+    const temporary = candidate && block.scene.createdShotId ? shotAt(candidate, block.scene.createdShotId) : undefined;
+    if (!temporary || !candidate) {
+      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found ?? null, targetId: found ?? null,
+        details: block.scene.issues.length ? block.scene.issues.map(issue => issue.message) : ['没有此镜头的有效剧本计划。'] });
+      continue;
+    }
+    if (found === undefined) {
+      rows.push({ key, kind: 'shot', label, status: 'ambiguous', shotId: null, targetId: null,
+        candidates: possible.map(item => ({ id: item.shotId, label: shotAt(next, item.shotId)!.name })),
+        details: ['明确选择已生成的镜头、生成新镜头或跳过。'] });
+      continue;
+    }
+    if (found === null) {
+      if (selected && !selected.has(key)) {
+        rows.push({ key, kind: 'shot', label, status: 'retained', shotId: null, targetId: null });
+        continue;
+      }
+      try {
+        if (next.shots.some(item => item.name.toLocaleLowerCase() === temporary.name.toLocaleLowerCase())) {
+          throw new Error('已存在同名镜头；请选择已有对应镜头，或给新镜头不同的名字。');
+        }
+        // The existing creation planner owns the entire new Shot. Keep only new
+        // Actors referenced by this selected Shot; Main checks/materializes its media.
+        const actorIds = new Set(temporary.layers.flatMap(layer => layer.source.kind === 'character' ? [layer.source.characterId] : [])
+          .concat(temporary.dialogues.flatMap(line => line.characterId ? [line.characterId] : [])));
+        const actors = candidate.characters.filter(actor => actorIds.has(actor.id) && !next.characters.some(item => item.id === actor.id));
+        const voiceIds = new Set(actors.map(actor => actor.defaultVoiceProfileId));
+        const additions = { ...candidate, shots: [temporary], characters: actors, shotTemplates: [] };
+        const assets = candidate.assets.filter(asset => !next.assets.some(item => item.id === asset.id) &&
+          scanAssetReferences(additions, asset.id).length > 0);
+        const expanded = ProjectSchema.parse({ ...next, shots: [...next.shots, temporary], characters: [...next.characters, ...actors],
+          voiceProfiles: [...next.voiceProfiles, ...candidate.voiceProfiles.filter(voice => voiceIds.has(voice.id) &&
+            !next.voiceProfiles.some(item => item.id === voice.id))], assets: [...next.assets, ...assets] });
+        nextSource.shots.push(shotBaseline(fresh, block, temporary, receipt, request.revisionKey));
+        next = expanded;
+        createdShotIds.push(temporary.id);
+        changedShotIds.add(temporary.id);
+        claimed.add(temporary.id);
+        rows.push({ key, kind: 'shot', label, status: 'add', shotId: temporary.id, targetId: temporary.id,
+          ...(block.scene.issues.length ? { details: block.scene.issues.map(issue => issue.message) } : {}) });
+      } catch (error) {
+        rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: null, targetId: null, details: [errorText(error)] });
+      }
+      continue;
+    }
+    const shotSource = possible.find(item => item.shotId === found);
+    if (!shotSource || claimed.has(found) || duplicateShots.has(found)) {
+      rows.push({ key, kind: 'shot', label, status: 'conflict', shotId: found, targetId: found,
+        details: ['该镜头不属于此剧本来源，或已被另一个修改块认领。'] });
+      continue;
+    }
+    claimed.add(found);
+    if (replay) {
+      rows.push({ key, kind: 'shot', label, status: 'noop', shotId: found, targetId: found });
+      continue;
+    }
+    const live = shotAt(next, found)!;
+    const cleanShot = shotSource.snapshot === snapshot(live);
+    const shotIssues: string[] = [];
+    let shotStatus: GenesisScriptUpdateStatus = 'noop';
+    const applyShot = !selected || selected.has(key);
+    const desiredName = fresh.overrides.scene?.[block.scene.blockIndex]?.shotName ?? label;
+    if (desiredName !== shotSource.scriptName) {
+      const nameStatus = classify(shotSource.name, live.name, desiredName);
+      if (nameStatus === 'conflict') shotIssues.push('镜头名称也被手动修改，保留现名。');
+      else if (applyShot) {
+        try {
+          next = shots.rename(next, found, desiredName);
+          shotSource.scriptName = desiredName;
+          shotSource.name = shotAt(next, found)!.name;
+          shotStatus = 'update';
+        } catch (error) { shotIssues.push(errorText(error)); }
+      } else shotStatus = 'retained';
+    } else if (live.name !== shotSource.name) shotStatus = 'retained';
+    const durationStatus = classify(shotSource.durationMs, live.durationMs, temporary.durationMs);
+    const desiredStaging = stagingIntent(block);
+    if (snapshot(desiredStaging) !== shotSource.stagingIntent) {
+      try {
+        const baseline: unknown = JSON.parse(shotSource.stagingIntent);
+        if (!Array.isArray(baseline) || baseline.length !== desiredStaging.length) throw new Error('缺少可靠的上次布景基准。');
+        if (snapshot(baseline.slice(1)) !== snapshot(desiredStaging.slice(1))) {
+          shotIssues.push('演员、道具或站位指令有变化；保留当前构图，请在镜头内调整。');
+        }
+        if (snapshot(baseline[0]) !== snapshot(desiredStaging[0])) {
+          if (applyShot) {
+            const updatedBackground = replaceStagedBackground(next, candidate, shotAt(next, found)!, temporary, shotSource);
+            next = updatedBackground.project;
+            shotSource.background = updatedBackground.background;
+            shotSource.stagingIntent = snapshot([desiredStaging[0], ...baseline.slice(1)]);
+            shotStatus = 'update';
+          } else shotStatus = 'retained';
+        }
+      } catch (error) { shotIssues.push(errorText(error)); }
+    }
+    if (durationStatus === 'conflict') shotIssues.push('镜头时长也被手动修改，保留现有时长。');
+    else if (durationStatus === 'update') {
+      if (!applyShot) shotStatus = 'retained';
+      else if (temporary.durationMs >= live.durationMs) {
+        try {
+          next = shots.setDuration(next, found, temporary.durationMs);
+          shotSource.durationMs = temporary.durationMs;
+          shotStatus = 'update';
+        } catch (error) { shotIssues.push(errorText(error)); }
+      } else deferredShrinks.set(found, { durationMs: temporary.durationMs, rowIndex: rows.length });
+    } else if (durationStatus === 'retained' && shotStatus === 'noop') shotStatus = 'retained';
+    rows.push({ key, kind: 'shot', label, status: shotIssues.length && shotStatus !== 'update' ? 'conflict' : shotStatus,
+      shotId: found, targetId: found, ...(shotIssues.length ? { details: shotIssues } : {}) });
+
+    const mappedDialogues = new Map<string, string>();
+    const claimedDialogues = new Set<string>();
+    for (const draft of block.dialogues) {
+      const rowKey = 'dialogue:' + draft.draftRowId;
+      const lineLabel = draft.text || draft.speakerName;
+      const receiptKey = snapshot([revision, found, 'dialogue', draft.ordinal]);
+      const baselineOptions = shotSource.dialogues
+        .filter(item => shotAt(next, found)!.dialogues.some(line => line.id === item.dialogueId));
+      const requestedLine = request.dialogues && Object.hasOwn(request.dialogues, draft.draftRowId)
+        ? request.dialogues[draft.draftRowId] : request.dialogues?.[String(draft.ordinal)];
+      const replayed = requestedLine === null ? baselineOptions.find(item => item.creationReceipt === receiptKey) : undefined;
+      const remembered = requestedLine === undefined ? baselineOptions.find(item =>
+        item.confirmationReceipt === receiptKey || item.creationReceipt === receiptKey) : undefined;
+      const lineId = replayed?.dialogueId ?? remembered?.dialogueId ?? requestedLine;
+      const desired = draft.dialogueId ? temporary.dialogues.find(item => item.id === draft.dialogueId) : undefined;
+      if (!desired) {
+        rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'conflict', shotId: found, targetId: lineId ?? null,
+          details: [draft.issueMessage ?? '此行没有有效对白计划。'] });
+        continue;
+      }
+      if (lineId === undefined) {
+        rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'ambiguous', shotId: found, targetId: null,
+          candidates: baselineOptions.map(item => ({ id: item.dialogueId, label: shotAt(next, found)!.dialogues.find(line => line.id === item.dialogueId)!.text })),
+          details: ['请明确对应哪条已有对白，或选择新增。'] });
+        continue;
+      }
+      const currentShot = shotAt(next, found)!;
+      if (lineId === null) {
+        if (selected && !selected.has(rowKey)) {
+          rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'retained', shotId: found, targetId: null });
+          continue;
+        }
+        try {
+          const desiredSpeaker = sourceSpeaker(temporary, currentShot, shotSource, desired);
+          const audio = temporary.audioClips.find(item => item.id === desired.audioClipId);
+          const added = dialogues.createManyTimed(next, { shotId: found, lines: [{
+            ...timing(desired), text: desired.text, characterId: desiredSpeaker.characterId ?? undefined,
+            speakerType: desiredSpeaker.speakerType, speakerLayerId: desiredSpeaker.speakerLayerId,
+            durationMode: desired.audioDurationMode,
+            ...(audio ? { audioAssetId: audio.assetId, audioEndMs: audio.endMs, offsetMs: audio.offsetMs } : {}),
+          }] });
+          const inserted = shotAt(added.project, found)!;
+          const id = added.dialogueIds[0]!;
+          shotSource.dialogues.push(dialogueBaseline(inserted, inserted.dialogues.find(item => item.id === id)!, receiptKey));
+          next = added.project;
+          mappedDialogues.set(desired.id, id);
+          claimedDialogues.add(id);
+          rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'add', shotId: found, targetId: id });
+        } catch (error) {
+          rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'conflict', shotId: found, targetId: null,
+            details: [errorText(error)] });
+        }
+        continue;
+      }
+      const baseline = shotSource.dialogues.find(item => item.dialogueId === lineId);
+      const actual = currentShot.dialogues.find(item => item.id === lineId);
+      if (!baseline || !actual || claimedDialogues.has(lineId) || duplicateDialogues.has(lineId)) {
+        rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, status: 'conflict', shotId: found, targetId: lineId,
+          details: ['该对白未归属此已生成镜头，或已被另一行认领。'] });
+        continue;
+      }
+      claimedDialogues.add(lineId);
+      mappedDialogues.set(desired.id, lineId);
+      const guard = baseline.snapshot === dialogueSnapshot(currentShot, actual);
+      const statuses = [classify(baseline.text, actual.text, desired.text),
+        classify({ startMs: baseline.startMs, endMs: baseline.endMs }, timing(actual), timing(desired))];
+      const issues: string[] = [];
+      const allowed = !selected || selected.has(rowKey);
+      if (statuses[0] === 'conflict') issues.push('对白文字也被手改，保留原文。');
+      if (statuses[1] === 'conflict') issues.push('对白时间也被手改，保留当前时间。');
+      let speakerUpdate: ReturnType<typeof sourceSpeaker> | undefined;
+      try {
+        const target = sourceSpeaker(temporary, currentShot, shotSource, desired);
+        const status = classify({ characterId: baseline.characterId, speakerType: baseline.speakerType,
+          speakerLayerId: baseline.speakerLayerId }, speaker(actual), target);
+        statuses.push(status);
+        if (status === 'update') {
+          if (actual.audioClipId || actual.preparedAudio) issues.push('更换说话人会影响已选配音，保留当前说话人和配音。');
+          else speakerUpdate = target;
+        } else if (status === 'conflict') issues.push('说话对象也被手动修改，保留当前绑定。');
+      } catch (error) { issues.push(errorText(error)); }
+      let applied = false;
+      if (allowed && (statuses[0] === 'update' || speakerUpdate)) {
+        try {
+          const mapped = speakerUpdate;
+          next = dialogues.update(next, {
+            shotId: found, dialogueId: lineId, ...(statuses[0] === 'update' ? { text: desired.text } : {}),
+            ...(mapped ? { characterId: mapped.characterId ?? undefined, speakerType: mapped.speakerType,
+              speakerLayerId: mapped.speakerLayerId ?? undefined, useAutomaticSpeaker: mapped.speakerLayerId === undefined } : {}),
+          });
+          if (mapped?.speakerLayerId === null) {
+            const current = shotAt(next, found)!;
+            next = patchShot(next, { ...current, dialogues: current.dialogues.map(line => line.id === lineId ? { ...line, speakerLayerId: null } : line) });
+          }
+          if (statuses[0] === 'update') baseline.text = desired.text;
+          if (mapped) Object.assign(baseline, mapped);
+          applied = true;
+        } catch (error) { issues.push(errorText(error)); }
+      }
+      if (allowed && statuses[1] === 'update') {
+        try {
+          next = dialogues.setTiming(next, { shotId: found, dialogueId: lineId, ...timing(desired) });
+          Object.assign(baseline, timing(desired));
+          applied = true;
+        } catch (error) { issues.push(errorText(error)); }
+      }
+      if (applied && request.revisionKey) baseline.confirmationReceipt = receiptKey;
+      if (applied && guard) {
+        const updatedShot = shotAt(next, found)!;
+        baseline.snapshot = dialogueSnapshot(updatedShot, updatedShot.dialogues.find(entry => entry.id === lineId)!);
+      }
+      rows.push({ key: rowKey, kind: 'dialogue', label: lineLabel, shotId: found, targetId: lineId,
+        status: applied ? 'update' : issues.length ? 'conflict' : statuses.some(status => status === 'update' || status === 'retained') ? 'retained' : 'noop',
+        ...(issues.length ? { details: issues } : {}) });
+    }
+
+    const claimedPerformances = new Set<string>();
+    for (const row of block.performances) {
+      const rowKey = 'performance:' + row.directiveId;
+      if (row.status === 'skipped') continue;
+      const rowLabel = row.raw || row.actionLabel;
+      const receiptKey = snapshot([revision, found, rowKey]);
+      const requested = request.performances?.[row.directiveId];
+      const replayed = requested === null ? shotSource.performances.find(item => item.creationReceipt === receiptKey) : undefined;
+      const remembered = requested === undefined ? shotSource.performances.find(item =>
+        item.confirmationReceipt === receiptKey || item.creationReceipt === receiptKey) : undefined;
+      const oldId = replayed?.id ?? remembered?.id ?? requested;
+      const lineId = row.dialogueId ? mappedDialogues.get(row.dialogueId) : undefined;
+      const baseRow = oldId ? shotSource.performances.find(item => item.id === oldId) : undefined;
+      const addRow = (status: GenesisScriptUpdateStatus, details?: string[], targetId = oldId ?? null) => rows.push({
+        key: rowKey, label: rowLabel, kind: 'performance', status, shotId: found, targetId,
+        ...(details?.length ? { details } : {}),
+        ...(status === 'ambiguous' ? { candidates: shotSource.performances.map(item => ({
+          id: item.id, label: item.events.map(event => shotAt(next, found)!.timelineEvents.find(entry => entry.id === event.id)?.type).filter(Boolean).join(' / ') || '运镜／关键帧',
+        })) } : {}),
+      });
+      if (row.status !== 'ready' || !lineId) {
+        addRow('conflict', [row.issueMessage ?? '先明确关联的对白，本行表演不变。']);
+        continue;
+      }
+      if (oldId === undefined) { addRow('ambiguous', ['请明确对应哪项已生成表演，或选择新增。']); continue; }
+      if (oldId && (!baseRow || claimedPerformances.has(oldId) || duplicatePerformances.has(oldId))) {
+        addRow('conflict', ['表演不属于此剧本镜头，或已被另一指令认领。']);
+        continue;
+      }
+      if (oldId) claimedPerformances.add(oldId);
+      if (baseRow?.intent === performanceIntent(fresh, row, lineId)) { addRow('noop'); continue; }
+      if (selected && !selected.has(rowKey)) { addRow('retained'); continue; }
+      try {
+        const current = shotAt(next, found)!;
+        const original = shotAt(project, found)!;
+        const currentLine = current.dialogues.find(line => line.id === lineId)!;
+        const temporaryLine = temporary.dialogues.find(line => line.id === row.dialogueId)!;
+        const directive = fresh.parsed.performances.find(item => item.directiveId === row.directiveId);
+        const edge = directive?.anchor ?? 'start';
+        const delta = edge === 'end' ? currentLine.endMs - temporaryLine.endMs : currentLine.startMs - temporaryLine.startMs;
+        if (row.cameraKeyTimes?.length) {
+          const changed = applyScriptCamera(next, current, original, row, baseRow, row.startMs! + delta,
+            edge, lineId, directive?.cameraAmplitude);
+          next = changed.project;
+          const entry = performanceBaseline(fresh, shotAt(next, found)!, changed.row, baseRow?.id ?? crypto.randomUUID(),
+            baseRow?.creationReceipt ?? receiptKey);
+          if (request.revisionKey) entry.confirmationReceipt = receiptKey;
+          if (baseRow) Object.assign(baseRow, entry);
+          else shotSource.performances.push(entry);
+          addRow(baseRow ? 'update' : 'add', undefined, entry.id);
+          continue;
+        }
+        const targetLayer = resolveMappedLayer(temporary, current, shotSource, row.layerId);
+        if (!targetLayer || current.layers.find(layer => layer.id === targetLayer)?.locked) throw new Error('没有唯一可编辑的原表演图层。');
+        if (row.motionKeyTimes?.length || row.motionKeys?.length ||
+          (baseRow && (baseRow.keyframeDriven || !cleanPerformance(original, baseRow)))) {
+          throw new Error('表演关键帧归属不足，或原动作已手改；保留当前表演，请在时间轴调整。');
+        }
+        const incomingIds = new Set(row.eventIds);
+        const incoming = temporary.timelineEvents.filter(event => incomingIds.has(event.id));
+        const replacing = baseRow ? current.timelineEvents.filter(event => baseRow.events.some(item => item.id === event.id)) : [];
+        if (!incoming.length || (baseRow && (incoming.length !== replacing.length || incoming.some((event, index) =>
+          event.type !== replacing[index]?.type) || baseRow.layerId !== targetLayer || baseRow.dialogueId !== lineId))) {
+          throw new Error('动作结构、目标或对白关联已改变；保留原表演。');
+        }
+        // Preserve the original Layer/TimelineEvent identity. A freshly planned
+        // action on a scratch Stage must not reset manually edited stage geometry.
+        const originalLayer = original.layers.find(layer => layer.id === targetLayer)!;
+        const freshLayer = temporary.layers.find(layer => layer.id === row.layerId)!;
+        if (incoming.some(event => event.type === 'move' || event.type === 'scale') &&
+          [originalLayer.x, originalLayer.y, originalLayer.scaleX, originalLayer.scaleY].some((value, index) =>
+            value !== [freshLayer.x, freshLayer.y, freshLayer.scaleX, freshLayer.scaleY][index])) {
+          throw new Error('此表演依赖站位或缩放基准，保留当前构图与表演。');
+        }
+        const newEvents = incoming.map((event, index): TimelineEvent => ({
+          ...event, id: replacing[index]?.id ?? event.id, layerId: targetLayer,
+          startMs: event.startMs + delta, endMs: event.endMs + delta,
+        }));
+        const other = current.timelineEvents.filter(event => !replacing.some(item => item.id === event.id));
+        if (newEvents.some(event => other.some(item => item.layerId === event.layerId &&
+          propertyOfType(item.type) === propertyOfType(event.type) && sameWindow(item, event)))) {
+          throw new Error('动作区间与已有手工事件冲突，保留当前表演。');
+        }
+        const stripped = { ...next, shots: next.shots.map(shot => shot.id === found ? { ...current, timelineEvents: other } : shot) };
+        const guard = validatePresetApplication(stripped, found, targetLayer, newEvents);
+        if (!guard.ok) throw new Error(guard.errors.join(' '));
+        const eventIds = newEvents.map(event => event.id);
+        const edited = { ...current, timelineEvents: [...other, ...newEvents],
+          dialogueAnchors: current.dialogueAnchors?.map(anchor => anchor.target.kind === 'event' && eventIds.includes(anchor.target.eventId)
+            ? { ...anchor, edge } : anchor) };
+        const real = { ...row, dialogueId: lineId, shotId: found, layerId: targetLayer, eventIds, anchor: edge };
+        const linked = baseRow ? patchShot(next, edited) : ProjectSchema.parse(captureScriptDialogueAnchors(
+          patchShot(next, edited), [real], () => crypto.randomUUID()));
+        const entry = performanceBaseline(fresh, shotAt(linked, found)!, real, baseRow?.id ?? crypto.randomUUID(),
+          baseRow?.creationReceipt ?? receiptKey);
+        next = linked;
+        if (request.revisionKey) entry.confirmationReceipt = receiptKey;
+        if (baseRow) Object.assign(baseRow, entry);
+        else shotSource.performances.push(entry);
+        addRow(baseRow ? 'update' : 'add', undefined, entry.id);
+      } catch (error) { addRow('conflict', [errorText(error)]); }
+    }
+
+    const shrink = deferredShrinks.get(found);
+    if (shrink) {
+      const row = rows[shrink.rowIndex]!;
+      try {
+        next = shots.setDuration(next, found, shrink.durationMs);
+        shotSource.durationMs = shrink.durationMs;
+        rows[shrink.rowIndex] = { ...row, status: 'update' };
+      } catch (error) {
+        rows[shrink.rowIndex] = { ...row, status: row.status === 'update' ? 'update' : 'conflict',
+          details: [...row.details ?? [], errorText(error)] };
+      }
+    }
+
+    // Only unchanged baseline events may follow an accepted dialogue timing
+    // edit into a new baseline. Hand-edited/missing actions stay protected.
+    const current = shotAt(next, found)!;
+    for (const perf of shotSource.performances) {
+      if (claimedPerformances.has(perf.id) && perf.intent && rows.some(row => row.targetId === perf.id && row.status === 'update')) continue;
+      const original = shotAt(project, found)!;
+      if (cleanPerformance(original, perf)) {
+        perf.events = perf.events.map(event => {
+          const actual = current.timelineEvents.find(entry => entry.id === event.id);
+          return actual ? { id: event.id, snapshot: snapshot(actual) } : event;
+        });
+        perf.anchors = perf.anchors?.map(saved => {
+          const actual = current.dialogueAnchors?.find(anchor => anchor.id === saved.id);
+          return actual ? { id: saved.id, snapshot: anchorSnapshot(current, actual) } : saved;
+        });
+      }
+    }
+    if (snapshot(live) !== snapshot(current)) changedShotIds.add(found);
+
+    for (const baseline of [...shotSource.dialogues]) {
+      if (claimedDialogues.has(baseline.dialogueId)) continue;
+      const actual = shotAt(next, found)!.dialogues.find(item => item.id === baseline.dialogueId);
+      if (!actual) continue;
+      const removeRow: GenesisScriptUpdateRow = { key: 'remove:' + actual.id, kind: 'dialogue', label: actual.text, status: 'remove-candidate',
+        shotId: found, targetId: actual.id, details: ['新剧本未认领这条生成对白；默认保留。'] };
+      if (!removals.has(actual.id) || (selected && !selected.has(removeRow.key))) { rows.push(removeRow); continue; }
+      if (block.dialogues.some(draft => {
+        const key = 'dialogue:' + draft.draftRowId;
+        return rows.some(row => row.key === key && (row.status === 'conflict' || row.status === 'ambiguous'));
+      }) || baseline.snapshot !== dialogueSnapshot(shotAt(next, found)!, actual)) {
+        rows.push({ ...removeRow, status: 'conflict', details: ['存在未解决的对应项或此对白含手工改动，保留原对白。'] }); continue;
+      }
+      try {
+        next = dialogues.remove(next, found, actual.id);
+        shotSource.dialogues = shotSource.dialogues.filter(item => item.dialogueId !== actual.id);
+        changedShotIds.add(found);
+        rows.push({ ...removeRow, status: 'remove', details: undefined });
+      } catch (error) { rows.push({ ...removeRow, status: 'conflict', details: [errorText(error)] }); }
+    }
+
+    for (const baseline of [...shotSource.performances]) {
+      if (claimedPerformances.has(baseline.id) || !baseline.events.length && !baseline.keyframeDriven ||
+        rows.some(row => row.targetId === baseline.id && row.status === 'add')) continue;
+      const key = 'remove:' + baseline.id;
+      const removeRow: GenesisScriptUpdateRow = { key, kind: 'performance', label: '未认领的已生成表演', status: 'remove-candidate',
+        shotId: found, targetId: baseline.id, details: ['新剧本未认领该表演；默认保留。'] };
+      if (!removals.has(baseline.id) || (selected && !selected.has(key))) { rows.push(removeRow); continue; }
+      const currentShot = shotAt(next, found)!;
+      const cameraAnchor = currentShot.dialogueAnchors?.find(item => item.target.kind === 'camera' &&
+        baseline.anchors?.some(saved => saved.id === item.id));
+      if (!cleanPerformance(currentShot, baseline) || (baseline.keyframeDriven && !cameraAnchor) ||
+        rows.some(row => row.kind === 'performance' && row.shotId === found &&
+        (row.status === 'ambiguous' || row.status === 'conflict')) ||
+        currentShot.layers.find(layer => layer.id === baseline.layerId)?.locked) {
+        rows.push({ ...removeRow, status: 'conflict', details: ['表演含非独占关键帧、手工改动或目标已锁定，保留原表演。'] }); continue;
+      }
+      try {
+        next = patchShot(next, { ...currentShot, timelineEvents: currentShot.timelineEvents.filter(event =>
+          !baseline.events.some(item => item.id === event.id)),
+          ...(cameraAnchor && currentShot.camera ? { camera: { ...currentShot.camera,
+            keys: currentShot.camera.keys.filter(key => key.dialogueAnchorId !== cameraAnchor.id) } } : {}),
+          dialogueAnchors: currentShot.dialogueAnchors?.filter(anchor => !baseline.anchors?.some(saved => saved.id === anchor.id)) });
+        shotSource.performances = shotSource.performances.filter(item => item.id !== baseline.id);
+        changedShotIds.add(found);
+        rows.push({ ...removeRow, status: 'remove', details: undefined });
+      } catch (error) { rows.push({ ...removeRow, status: 'conflict', details: [errorText(error)] }); }
+    }
+    if (cleanShot) shotSource.snapshot = snapshot(shotAt(next, found)!);
+    if (request.revisionKey && changedShotIds.has(found)) shotSource.confirmationReceipt = receipt;
+  }
+
+  for (const baseline of [...nextSource.shots]) {
+    if (claimed.has(baseline.shotId)) continue;
+    const live = shotAt(next, baseline.shotId);
+    if (!live) continue;
+    const row: GenesisScriptUpdateRow = { key: 'remove:' + live.id, kind: 'shot', label: live.name, status: 'remove-candidate',
+      shotId: live.id, targetId: live.id, details: ['新剧本未认领此镜头；默认保留。'] };
+    if (!removals.has(live.id) || (selected && !selected.has(row.key))) { rows.push(row); continue; }
+    if (baseline.snapshot !== snapshot(live) || rows.some(item => item.kind === 'shot' && item.status === 'ambiguous')) {
+      rows.push({ ...row, status: 'conflict', details: ['镜头含人工改动或存在未解决的镜头对应，保留作品。'] });
+      continue;
+    }
+    try {
+      next = shots.remove(next, live.id);
+      nextSource.shots = nextSource.shots.filter(item => item.shotId !== live.id);
+      changedShotIds.add(live.id);
+      rows.push({ ...row, status: 'remove', details: undefined });
+    } catch (error) { rows.push({ ...row, status: 'conflict', details: [errorText(error)] }); }
+  }
+
+  const changedProvenance = snapshot(source) !== snapshot(nextSource);
+  if (changedProvenance || next !== project) {
+    next = ProjectSchema.parse({ ...next, updatedAt: new Date().toISOString(),
+      genesisScriptSources: project.genesisScriptSources!.map(item => item.id === source.id ? nextSource : item) });
+  }
+  return result(next);
+}
+
+export function applyGenesisScriptUpdate(current: Project, plan: GenesisScriptUpdatePlan): Project {
+  if (current !== plan.baseProject && snapshot(current) !== snapshot(plan.baseProject)) throw new Error('工程已变更，请重新预览剧本差异。');
+  return plan.changed ? plan.project : current;
+}
+
+/** Re-freeze only freshly adopted Shots after Main commits real artwork IDs. */
+export function settleGenesisScriptMaterialization(project: Project, sourceId: string,
+  createdShotIds: readonly string[], planned?: Project): Project {
+  if (!createdShotIds.length && !planned) return project;
+  const adopted = new Set(createdShotIds);
+  return { ...project, genesisScriptSources: project.genesisScriptSources?.map(source => source.id !== sourceId
+    ? source : { ...source, shots: source.shots.map(entry => {
+      const actual = shotAt(project, entry.shotId);
+      if (!actual) return entry;
+      if (adopted.has(entry.shotId)) return { ...entry, snapshot: snapshot(actual), background: backgroundBaseline(actual) };
+      const before = planned && shotAt(planned, entry.shotId);
+      if (!before) return entry;
+      const beforeBackground = backgroundBaseline(before);
+      return {
+        ...entry,
+        ...(entry.snapshot === snapshot(before) ? { snapshot: snapshot(actual) } : {}),
+        ...(entry.background && beforeBackground?.layerId === entry.background.layerId &&
+          beforeBackground.snapshot === entry.background.snapshot ? { background: backgroundBaseline(actual) } : {}),
+      };
+    }) }) };
+}

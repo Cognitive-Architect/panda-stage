@@ -20,6 +20,7 @@ import { ShotTemplateSchema } from './shotTemplate';
 import { UserMotionPresetSchema } from './userMotionPreset';
 import { ReusableAnimationSegmentSchema } from './reusableAnimationSegment';
 import { ActionRecipeSchema } from './actionRecipe';
+import { GenesisScriptSourceSchema } from './genesisScriptSource';
 
 const uniqueIds = (entries: readonly { id: string }[]): boolean =>
   new Set(entries.map(({ id }) => id)).size === entries.length;
@@ -52,6 +53,7 @@ const ProjectDataSchema = z
       uniqueIds,
       'Action recipe IDs must be unique.',
     ).optional(),
+    genesisScriptSources: z.array(GenesisScriptSourceSchema).refine(uniqueIds, 'Script source IDs must be unique.').optional(),
     exportPreferences: ExportPreferencesSchema.optional(),
     shotTemplates: z.array(ShotTemplateSchema).refine(
       uniqueIds,

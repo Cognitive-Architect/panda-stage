@@ -50,6 +50,12 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
+    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name,
+      shots: source.shots.map(shot => ({ id: shot.shotId, name: shot.name,
+        dialogues: shot.dialogues.map(line => ({ id: line.dialogueId, text: line.text })),
+        performances: shot.performances.map(row => ({ id: row.id, dialogueId: row.dialogueId, layerId: row.layerId })),
+      })),
+    })) ?? [],
     audioAssets: project.assets.flatMap(asset => asset.kind === 'audio' ? [{ id: asset.id, name: asset.name, durationMs: asset.durationMs }] : []),
     imageAssets: project.assets.filter(asset => asset.kind === 'image').map(({ id, name, width, height }) => ({ id, name, width, height })),
     characters: project.characters.map(character => ({

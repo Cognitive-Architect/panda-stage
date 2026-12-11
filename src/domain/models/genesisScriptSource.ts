@@ -1,0 +1,56 @@
+import { z } from 'zod';
+import { IdSchema } from './common';
+
+const TimeSchema = z.number().int().nonnegative();
+const ScriptDialogueBaselineSchema = z.object({
+  dialogueId: IdSchema,
+  text: z.string(),
+  startMs: TimeSchema,
+  endMs: TimeSchema,
+  characterId: IdSchema.nullable(),
+  speakerType: z.enum(['character', 'narrator']).optional(),
+  speakerLayerId: IdSchema.nullable().optional(),
+  snapshot: z.string(),
+  creationReceipt: z.string().optional(),
+  confirmationReceipt: z.string().optional(),
+}).strict();
+
+const ScriptPerformanceBaselineSchema = z.object({
+  id: IdSchema,
+  intent: z.string(),
+  dialogueId: IdSchema,
+  layerId: IdSchema.nullable(),
+  events: z.array(z.object({ id: IdSchema, snapshot: z.string() }).strict()),
+  keyframeDriven: z.boolean(),
+  anchors: z.array(z.object({ id: IdSchema, snapshot: z.string() }).strict()).optional(),
+  creationReceipt: z.string().optional(),
+  confirmationReceipt: z.string().optional(),
+}).strict();
+
+const ScriptShotBaselineSchema = z.object({
+  shotId: IdSchema,
+  scriptName: z.string(),
+  name: z.string(),
+  durationMs: TimeSchema,
+  stagingIntent: z.string(),
+  background: z.object({ layerId: IdSchema, snapshot: z.string() }).strict().optional(),
+  layerIds: z.array(IdSchema),
+  dialogues: z.array(ScriptDialogueBaselineSchema),
+  performances: z.array(ScriptPerformanceBaselineSchema),
+  /** Equality guard for an explicitly requested whole-Shot removal. */
+  snapshot: z.string().optional(),
+  creationReceipt: z.string().optional(),
+  confirmationReceipt: z.string().optional(),
+}).strict();
+
+export const GenesisScriptSourceSchema = z.object({
+  id: IdSchema,
+  name: z.string(),
+  lastOperationId: IdSchema.optional(),
+  shots: z.array(ScriptShotBaselineSchema),
+}).strict();
+
+export type GenesisScriptSource = z.infer<typeof GenesisScriptSourceSchema>;
+export type GenesisScriptShotBaseline = z.infer<typeof ScriptShotBaselineSchema>;
+export type GenesisScriptDialogueBaseline = z.infer<typeof ScriptDialogueBaselineSchema>;
+export type GenesisScriptPerformanceBaseline = z.infer<typeof ScriptPerformanceBaselineSchema>;

@@ -83,11 +83,12 @@ export class GenesisActorCreationController {
       return { ok: false, message: '工程已变化，请重新解析。' };
     }
     const reply = await this.startOperation({
-      request, operationId: request.token, label, createdMessage: '已生成作品，可在镜头列表查看。',
+      request, operationId: request.token, label, createdMessage: request.updateSourceId ? '剧本更新已保存。' : '已生成作品，可在镜头列表查看。',
       invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
-      verify: result => 'firstShotId' in result && result.createdShotIds.includes(result.firstShotId) &&
+      verify: result => 'firstShotId' in result && (request.updateSourceId
+        ? result.updateSourceId === request.updateSourceId : result.createdShotIds.includes(result.firstShotId)) &&
         result.createdShotIds.every(id => result.project.shots.some(shot => shot.id === id)),
-      present: result => 'firstShotId' in result && present(result.firstShotId, result.project),
+      present: result => 'firstShotId' in result && result.project.shots.some(shot => shot.id === result.firstShotId) && present(result.firstShotId, result.project),
       accepted: result => { if ('firstShotId' in result) accepted?.(result); },
     }, snapshot, sync, '正在生成作品…');
     if (!reply.ok || 'firstShotId' in reply) return reply;
@@ -193,6 +194,15 @@ export class GenesisActorCreationController {
       return true;
     }
     const request = pending.request;
+    if ('firstShotId' in response && response.changed === false) {
+      if (response.operationId !== pending.operationId || response.savedRevision !== request.baseRevision ||
+        response.project.id !== request.project.id || this.store.getProjectInstanceId() !== request.openInstanceId ||
+        !pending.verify(response)) return false;
+      this.store.releaseProjectOperationLease(pending.lease);
+      this.pending = null;
+      this.publish({ kind: 'idle' });
+      return true;
+    }
     if (response.operationId !== pending.operationId ||
       response.savedRevision !== request.baseRevision + 1 || response.project.id !== request.project.id ||
       this.store.getProjectInstanceId() !== request.openInstanceId || !pending.verify(response)) return false;

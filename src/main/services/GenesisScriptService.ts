@@ -7,6 +7,8 @@ import { collectExportPreparationMedia } from '../../domain/export-preparation';
 import { resolveProjectAssetPath } from './project-asset-path';
 import type { ImageAsset } from '../../domain/models/asset';
 import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
+import { captureGenesisScriptSource, planGenesisScriptUpdate, settleGenesisScriptMaterialization,
+  type GenesisScriptUpdatePlan } from '../../domain/scene/genesisScriptUpdate';
 import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
 import { createGenesisActor } from '../../domain/services/GenesisActorService';
 import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -21,6 +23,7 @@ type Prepared = {
   request: GenesisScriptPlanRequest;
   plan: ScriptPerformancePlan;
   arts: ReadonlyMap<string, Art>;
+  update?: GenesisScriptUpdatePlan;
 };
 type Options = {
   projects: ProjectService;
@@ -72,7 +75,9 @@ export class GenesisScriptService {
     try {
       const arts = new Map<string, Art>();
       const sharedActorArt = new Map<string, ImageAsset>();
-      let candidateBase = request.project;
+      // Updating matches authoritative formal IDs later; the creation planner must
+      // not mistake a matching Shot name for a duplicate new Shot.
+      let candidateBase = request.update ? { ...request.project, shots: [] } : request.project;
       const addImage = (name: string, bytes: Uint8Array, usage: ImageAsset['usage']): ImageAsset => {
         const sha256 = createHash('sha256').update(bytes).digest('hex');
         const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -84,7 +89,7 @@ export class GenesisScriptService {
         candidateBase = { ...candidateBase, assets: [...candidateBase.assets, asset] };
         return asset;
       };
-      const needs = collectGenesisSceneNeeds(request.project, request.script, request.scene, request.defaultDurationMs);
+      const needs = collectGenesisSceneNeeds(candidateBase, request.script, request.scene, request.defaultDurationMs);
       for (const need of needs) {
         if (need.kind === 'actor') {
           const key = `${need.actor.template}:${need.actor.color}`;
@@ -141,14 +146,20 @@ export class GenesisScriptService {
         });
       }
       const token = randomUUID();
-      this.plans.set(token, { request, plan, arts });
+      const update = request.update ? planGenesisScriptUpdate(request.project, plan, {
+        ...request.update, revisionKey: createHash('sha256').update(request.script).digest('hex'),
+      }) : undefined;
+      this.plans.set(token, { request, plan, arts, update });
       // Bound the ephemeral in-memory candidates; never evict a save being
       // reconciled. Each plan is valid only for the original formal revision.
       for (const old of this.plans.keys()) {
         if (this.plans.size <= 4) break;
         if (old !== this.settlingToken) this.plans.delete(old);
       }
-      return { ok: true, token, plan };
+      if (!update) return { ok: true, token, plan };
+      const { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } = update;
+      return { ok: true, token, plan: { ...plan, candidateProject: update.project },
+        update: { rows, createdShotIds, changedShotIds, sourceId, changed, hasIssues } };
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : '无法解析剧本。' };
     }
@@ -173,16 +184,29 @@ export class GenesisScriptService {
     const prepared = this.plans.get(request.token);
     if (!prepared) return { ok: false, message: '候选已过期，请重新解析。', ...(request.checkOnly ? { uncertain: true } : {}) };
     const source = prepared.request;
-    if ((request.script !== undefined && request.script !== source.script) ||
+    if (request.updateSourceId !== source.update?.sourceId ||
+      (request.script !== undefined && request.script !== source.script) ||
       source.projectRoot !== request.projectRoot || source.baseRevision !== request.baseRevision ||
       source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
       return { ok: false, message: '当前工程与候选不符，请重新解析。' };
     }
-    const candidate = prepared.plan.candidateProject;
-    const createdShotIds = [...prepared.plan.createdShotIds];
-    const firstShotId = createdShotIds[0];
+    const update = prepared.update;
+    const candidate = update?.project ?? prepared.plan.candidateProject;
+    const createdShotIds = [...(update?.createdShotIds ?? prepared.plan.createdShotIds)];
+    const firstShotId = createdShotIds[0] ?? (update
+      ? update.changedShotIds.find(id => candidate?.shots.some(shot => shot.id === id))
+        ?? candidate?.shots[0]?.id ?? update.sourceId
+      : undefined);
     if (!candidate || !firstShotId) return { ok: false, message: '没有可生成的有效镜头。' };
-    if (!request.checkOnly && prepared.plan.hasIssues && !request.allowPartialConfirm) {
+    if (update && !update.changed) {
+      const active = this.options.getSnapshot(request.projectRoot);
+      if (!active || active.openInstanceId !== request.openInstanceId || active.revision !== request.baseRevision ||
+        !snapshotsEqual(active.project, request.project)) return { ok: false, message: '工程已变化，请重新预览。' };
+      if (update.hasIssues && !request.allowPartialConfirm) return { ok: false, message: '没有可确认的差异，请先选择要更新或保留的内容。' };
+      return { ok: true, operationId: request.token, updateSourceId: update.sourceId, changed: false,
+        firstShotId, createdShotIds, changedShotIds: [], savedRevision: request.baseRevision, project: request.project, performanceLinks: [] };
+    }
+    if (!request.checkOnly && (update?.hasIssues ?? prepared.plan.hasIssues) && !request.allowPartialConfirm) {
       return { ok: false, message: '请修正行级问题，或明确确认仅生成合法内容。' };
     }
     if (this.settlingToken && this.settlingToken !== request.token) {
@@ -193,10 +217,13 @@ export class GenesisScriptService {
     const response = await commitTrackedGenesisProject({ ...request, operationId: request.token },
       projects, getSnapshot, getSavedProject, settleRecoveredSave, {
         identity: 'genesis-script',
-        hasCommit: project => createdShotIds.every(id => project.shots.some(shot => shot.id === id)),
+        hasCommit: project => update
+          ? project.genesisScriptSources?.some(item => item.id === update.sourceId && item.lastOperationId === request.token) === true
+          : createdShotIds.every(id => project.shots.some(shot => shot.id === id)),
         success: project => ({ ok: true as const, operationId: request.token, firstShotId, createdShotIds,
+          ...(update ? { updateSourceId: update.sourceId, changedShotIds: [...update.changedShotIds] } : {}),
           savedRevision: request.baseRevision + 1, project,
-          performanceLinks: prepared.plan.performances.flatMap(row =>
+          performanceLinks: (update ? [] : prepared.plan.performances).flatMap(row =>
             row.status === 'ready' && row.shotId && row.dialogueId ? [{
               status: 'ready' as const, shotId: row.shotId, dialogueId: row.dialogueId, layerId: row.layerId,
               eventIds: [...row.eventIds], ...(row.motionKeyTimes ? { motionKeyTimes: [...row.motionKeyTimes] } : {}),
@@ -212,9 +239,10 @@ export class GenesisScriptService {
 
   private async save(prepared: Prepared, candidate: Project, token: string,
     settle: (project: Project) => boolean): Promise<Project | { ok: false; message: string }> {
-    const { request, plan } = prepared;
-    const shotIds = new Set(plan.createdShotIds);
-    const createdShots = candidate.shots.filter(shot => shotIds.has(shot.id));
+    const { request, plan, update } = prepared;
+    const shotIds = new Set(update ? [...update.createdShotIds, ...update.changedShotIds] : plan.createdShotIds);
+    const authored = candidate;
+    const createdShots = authored.shots.filter(shot => shotIds.has(shot.id));
     const actors = new Set(createdShots.flatMap(shot => [
       ...shot.layers.flatMap(layer => layer.source.kind === 'character' ? [layer.source.characterId] : []),
       ...shot.dialogues.flatMap(line => line.characterId ? [line.characterId] : []),
@@ -237,7 +265,9 @@ export class GenesisScriptService {
         projectRoot: request.projectRoot, project: request.project, baseRevision: request.baseRevision, candidates,
       }, {
         openInstanceId: request.openInstanceId, operationId: token,
-        hasCommitted: project => createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
+        hasCommitted: project => update
+          ? project.genesisScriptSources?.some(item => item.id === update.sourceId && item.lastOperationId === token) === true
+          : createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
         imageHashes: new Set(art.map(item => item.asset.sha256!)), settleRecoveredSave: settle,
         async apply(project, imports) {
           const assetIds = new Map<string, string>();
@@ -249,14 +279,29 @@ export class GenesisScriptService {
             assetIds.set(asset.id, row.asset.id);
             if (row.status === 'imported') newAssets.set(row.asset.id, { ...row.asset, name: asset.name, usage: asset.usage });
           });
-          const next = ProjectSchema.parse({ ...project,
+          const materialized = new Map(createdShots.map(shot => [shot.id, remapStagedImageReferences(shot, assetIds)]));
+          const savedShots = update ? authored.shots.map(shot => materialized.get(shot.id) ?? shot)
+            : [...project.shots, ...materialized.values()];
+          let next = ProjectSchema.parse({ ...project,
             assets: project.assets.map(asset => newAssets.get(asset.id) ?? asset),
             characters: [...project.characters, ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
-            shots: [...project.shots, ...createdShots.map(shot => remapStagedImageReferences(shot, assetIds))],
+            shots: savedShots,
             voiceProfiles: [...project.voiceProfiles, ...additions.voiceProfiles],
+            ...(update ? { genesisScriptSources: authored.genesisScriptSources?.map(item =>
+              item.id === update.sourceId ? { ...item, lastOperationId: token } : item) } : {}),
           });
+          next = update ? settleGenesisScriptMaterialization(next, update.sourceId, update.createdShotIds, authored)
+            : captureGenesisScriptSource({ ...plan, candidateProject: next }, token,
+              createHash('sha256').update(request.script).digest('hex')) ?? next;
           const media = collectExportPreparationMedia({ ...next, shots: next.shots.filter(shot => shotIds.has(shot.id)) });
+          const newShotMedia = update ? new Set(collectExportPreparationMedia({
+            ...next, shots: next.shots.filter(shot => update.createdShotIds.includes(shot.id)),
+          }).map(row => row.asset.id)) : undefined;
+          const oldMedia = update ? new Set(collectExportPreparationMedia({
+            ...request.project, shots: request.project.shots.filter(shot => shotIds.has(shot.id)),
+          }).map(row => row.asset.id)) : undefined;
           for (const { asset, optionalExpression } of media) {
+            if (oldMedia?.has(asset.id) && !newShotMedia?.has(asset.id)) continue;
             if (newAssets.has(asset.id) || optionalExpression) continue;
             const source = await resolveProjectAssetPath(request.projectRoot, asset.relativePath);
             const details = source ? await stat(source).catch(() => null) : null;

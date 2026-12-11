@@ -109,3 +109,6 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 
 ### 持久对白锚点（Genesis）
 `state.data.shot.dialogueAnchors` 列出当前镜头的关联，`timelineEvents` 提供已有表演的正式 ID。用 `dialogue.anchor` 的 `edit` 选择 `bind`（`eventId`）、`adjust`（`anchorId`）或 `remove`（`anchorId`）。关联与调整接受 `edge: "start" | "end"` 及可选整数 `offsetMs`；未指定偏移则保留动作当前时间。解绑不会删除表演。`dialogue.timing` 接受 `shotId`、`dialogueId`、`startMs`、`endMs`，与时间轴共享联动和冲突保护。两条命令均使用当前 `session`，也能放进已支持的原子 `batch`。
+
+### 增量更新剧本（Genesis）
+先在 `state.data.scriptSources` 选择一个已经生成的作品。用 `script.plan` 传入新剧本及 `update.sourceId`；`update.rows` 给出实际差异、冲突和可选对象。发生歧义时用 `update.blocks`（本次镜头索引）、`update.dialogues`（本次对白序号或预览草稿 ID）、`update.performances`（本次表演指令 ID）明确对应已持久化的正式 ID，或传 `null` 明确新增。序号只定位本次输入，不替代正式对象身份。可用 `removals` 明确纳入删除、`selected` 限制差异项，再预览获得新令牌。`script.apply` 传入同一剧本、来源和 `planToken` 确认；存在冲突时须显式 `allowPartialConfirm: true` 才能提交合法子集。无差异不会重复保存或产生撤销记录。

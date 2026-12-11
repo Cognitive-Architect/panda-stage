@@ -1,3 +1,4 @@
+import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
 import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/features/shots/wf03-auto-scene.css';
 import {
@@ -175,6 +176,7 @@ export function AutoScenePanel({
   const project = snapshot?.project ?? null;
   const genesis = useContext(GenesisScriptContext);
   const [submitting, setSubmitting] = useState(false);
+  const [updateMode, setUpdateMode] = useState(false);
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
@@ -248,7 +250,7 @@ export function AutoScenePanel({
   // Plan once per inputKey, pinning the plan to the project snapshot that
   // generated it so external project/reference mutations trigger stale-plan guard.
   const activePlan: ScriptPerformancePlan | null = useMemo(() => {
-    if (!project || !rawInput.trim()) {
+    if (updateMode || !project || !rawInput.trim()) {
       return null;
     }
     if (pinnedEntry && pinnedEntry.key === inputKey) {
@@ -277,7 +279,7 @@ export function AutoScenePanel({
     pinnedEntry,
     project,
     rawInput,
-    sceneOverrides,
+    sceneOverrides, updateMode,
   ]);
 
   useEffect(() => {
@@ -327,7 +329,7 @@ export function AutoScenePanel({
   ]);
 
   useEffect(() => {
-    if (!genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || pinnedEntry?.key === inputKey) return;
+    if (updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || pinnedEntry?.key === inputKey) return;
     let live = true;
     const timer = window.setTimeout(() => {
       void genesis.plan({
@@ -348,7 +350,7 @@ export function AutoScenePanel({
     }, 120);
     return () => { live = false; window.clearTimeout(timer); };
   }, [activeSpeechOptions, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
-    pinnedEntry?.key, projectInstanceId, rawInput, sceneOverrides, snapshot]);
+    pinnedEntry?.key, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode]);
 
   const staleCheck = useMemo(() => {
     if (!project || !activePlan) return { stale: false };
@@ -614,6 +616,10 @@ export function AutoScenePanel({
       !workspaceSuspended && !submitting,
   );
 
+  if (updateMode && snapshot && genesis) return <GenesisScriptUpdatePanel key={projectSessionKey} snapshot={snapshot}
+    actions={genesis} script={rawInput} setScript={setRawInput} disabled={workspaceSuspended}
+    back={() => setUpdateMode(false)} done={onBack} />;
+
   return (
     <section
       aria-label="自动布景与剧本表演"
@@ -622,6 +628,8 @@ export function AutoScenePanel({
     >
       <div className="auto-scene-toolbar">
         <div className="auto-scene-toolbar-actions">
+          {genesis && Boolean(project?.genesisScriptSources?.length) && <button className="auto-scene-secondary-btn" type="button"
+            disabled={workspaceSuspended || submitting} onClick={() => setUpdateMode(true)}>更新已有剧本</button>}
           <button
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-example"
