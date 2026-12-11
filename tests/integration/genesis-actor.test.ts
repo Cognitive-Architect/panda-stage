@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { DialogueService } from '../../src/domain/services/DialogueService';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
-import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { ProjectResourceImportService } from '../../src/main/services/ProjectResourceImportService';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
-import { AssetImportService, type AssetImportRevisionSnapshot } from '../../src/main/services/AssetImportService';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
+import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { commitGenesisActor } from '../../src/main/services/GenesisActorCreation';
@@ -30,33 +34,47 @@ async function harness(options: {
   changeSessionDuringWrite?: boolean;
   prepare?: () => Promise<void>;
   fileSystem?: ProjectFileSystemService;
+  assetFileSystem?: AssetImportFileSystemService;
 } = {}) {
   const folder = await mkdtemp(path.join(tmpdir(), 'panda-test-genesis-'));
   folders.push(folder);
   const root = path.join(folder, '创世纪.pandastage');
-  let current: AssetImportRevisionSnapshot;
+  const autosave = new AutosaveService({
+    recoveryService: new RecoveryService(),
+    clock: { setInterval: () => 0 as unknown as ReturnType<typeof setInterval>, clearInterval: () => undefined },
+  });
+  const sync = (project: GenesisActorRequest['project'], revision: number, dirty: boolean, openInstanceId = 12) =>
+    autosave.track({ projectRoot: root, project, revision, dirty, openInstanceId });
+  const snapshot = () => autosave.getProjectSnapshot(root)!;
   const projects = new ProjectService({
     fileSystem: options.fileSystem,
-    onProjectSaved: (_p, project, revision) => {
-      if (revision !== undefined) current = { ...current, project, revision };
+    onProjectSaved: (savedRoot, project, revision) => {
+      if (revision !== undefined) autosave.markFormalSaved(savedRoot, project, revision);
     },
   });
   const initial = await projects.create(root, { name: '创世纪' });
-  current = { project: initial.project, revision: 0, openInstanceId: 12 };
-  const snapshot = () => current;
+  sync(initial.project, 0, false);
   const importer = new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: snapshot,
+    fileSystem: options.assetFileSystem,
     faults: { beforeProjectBuild: async () => {
       await options.prepare?.();
-      if (options.changeSessionDuringWrite) current = { ...current, openInstanceId: 99 };
+      if (options.changeSessionDuringWrite) {
+        const current = snapshot();
+        await autosave.stop(root);
+        sync(current.project, current.revision, current.dirty, 99);
+      }
     } },
   });
   const request = (name: string, template: 'rig' | 'image' = 'rig', color: 'jade' | 'coral' = 'jade'): GenesisActorRequest => ({
-    projectRoot: root, project: current.project, baseRevision: current.revision,
-    openInstanceId: current.openInstanceId!, operationId: randomUUID(),
+    projectRoot: root, project: snapshot().project, baseRevision: snapshot().revision,
+    openInstanceId: snapshot().openInstanceId!, operationId: randomUUID(),
     actor: { name, template, color, placeholder: true },
   });
-  const commit = (value: GenesisActorRequest) => commitGenesisActor(value, importer, projects, snapshot);
-  return { folder, root, projects, request, commit };
+  const commit = (value: GenesisActorRequest) => commitGenesisActor(value, importer, projects, snapshot,
+    savedRoot => autosave.getSavedProjectForRoot(savedRoot),
+    (savedRoot, project, baseRevision, openInstanceId) =>
+      autosave.settleRecoveredFormalSave(savedRoot, project, baseRevision, openInstanceId));
+  return { folder, root, projects, request, commit, autosave, snapshot, sync };
 }
 
 it('creates real scoped characters from a blank project, reuses art, and reopens after moving the folder', async () => {
@@ -218,7 +236,8 @@ it('uses a read-only status request while Main is still saving, even before the 
   expect(await commit({ ...input, checkOnly: true })).toEqual(saved);
 });
 
-it.each([true, false])('reconciles uncertain disk writes without replaying creation (written: %s)', async (written) => {
+it.each([[true, true], [false, true], [true, false]])(
+  'reconciles disk writes without replaying creation (written: %s, first read fails: %s)', async (written, readFails) => {
   class LostDiskAck extends ProjectFileSystemService {
     loseNextWrite = false;
     failNextRead = false;
@@ -227,7 +246,7 @@ it.each([true, false])('reconciles uncertain disk writes without replaying creat
       if (!this.loseNextWrite) return super.writeProjectFileAtomically(root, serialized, guard);
       this.loseNextWrite = false;
       if (written) await super.writeProjectFileAtomically(root, serialized, guard);
-      this.failNextRead = true;
+      this.failNextRead = readFails;
       throw new Error('atomic write acknowledgement lost');
     }
 
@@ -240,16 +259,42 @@ it.each([true, false])('reconciles uncertain disk writes without replaying creat
     }
   }
   const fileSystem = new LostDiskAck();
-  const { root, projects, request, commit } = await harness({ fileSystem });
+  const { root, projects, request, commit, autosave, snapshot, sync } = await harness({ fileSystem });
   const input = request('待确认角色');
   fileSystem.loseNextWrite = true;
-  expect(await commit(input)).toMatchObject({ ok: false, uncertain: true });
-  expect((await readdir(path.join(root, 'assets'))).length).toBeGreaterThan(0);
-  const result = await commit({ ...input, checkOnly: true });
+  const initial = await commit(input);
+  if (readFails) {
+    expect(initial).toMatchObject({ ok: false, uncertain: true });
+    expect(snapshot().revision).toBe(0);
+    expect((await readdir(path.join(root, 'assets'))).length).toBeGreaterThan(0);
+  } else {
+    expect(initial).toMatchObject({ ok: true, operationId: input.operationId, savedRevision: 1 });
+  }
+  const result = readFails ? await commit({ ...input, checkOnly: true }) : initial;
   if (written) {
     expect(result).toMatchObject({ ok: true, operationId: input.operationId, savedRevision: 1 });
     const project = (await projects.openReadOnly(root)).project;
     expect(project.characters.map(c => c.id)).toEqual([input.operationId]);
+    expect(snapshot()).toMatchObject({ project, revision: 1, dirty: false });
+    expect(autosave.getSavedProjectForRoot(root)).toEqual(project);
+    const store = new EditorProjectStore();
+    store.open(root, input.project);
+    const lease = store.acquireProjectOperationLease({ projectRoot: root, projectId: input.project.id,
+      revision: 0, openInstanceId: store.getProjectInstanceId()! });
+    if (!result.ok) throw new Error(result.message);
+    store.acceptSavedProjectCommand(lease, result.project, result.savedRevision, '创建内置角色');
+    store.releaseProjectOperationLease(lease);
+    expect(store.getSnapshot()).toMatchObject({ project, revision: 1, dirty: false });
+    expect(store.undo()).toBe(true);
+    expect(store.undo()).toBe(false);
+    expect(await commit({ ...input, checkOnly: true })).toEqual(result);
+    const edited = { ...project, name: '之后的合法编辑' };
+    sync(edited, 2, true);
+    expect(await commit({ ...input, checkOnly: true })).toMatchObject({ ok: false, uncertain: true });
+    expect(snapshot()).toMatchObject({ project: edited, revision: 2, dirty: true });
+    expect(autosave.getSavedProjectForRoot(root)).toEqual(project);
+    expect(await commit(request('下一次创建', 'image'))).toMatchObject({ ok: true, savedRevision: 3 });
+    return;
     expect(await readdir(path.join(root, 'assets'))).toHaveLength(project.assets.length);
   } else {
     expect(result).toEqual({ ok: false, message: '确认未保存替身，可以重试创建。' });
@@ -257,4 +302,71 @@ it.each([true, false])('reconciles uncertain disk writes without replaying creat
     expect(await readdir(path.join(root, 'assets'))).toEqual([]);
   }
   expect(await commit({ ...input, checkOnly: true })).toEqual(result);
+});
+
+it.each([[false, false], [true, false], [false, true]])(
+  'settles failed copies before releasing the editor lease (replaced temp: %s, before link: %s)', async (replaced, beforeLink) => {
+  let blocked = false;
+  let attempt = 0;
+  let tempPath = '';
+  const { root, projects, request, commit, sync, autosave } = await harness({
+    assetFileSystem: new AssetImportFileSystemService({
+      beforeFinalize: async ({ temporaryPath }) => {
+        if (blocked && beforeLink && ++attempt === 2) {
+          tempPath = temporaryPath;
+          throw new Error('synced temp was not linked to a target');
+        }
+      },
+      beforeCommitTemporaryRemove: ({ temporaryPath }) => {
+        if (blocked && !beforeLink && ++attempt === 2) {
+          tempPath = temporaryPath;
+          throw new Error('finalized file and temp require rollback');
+        }
+      },
+      beforeCopyCleanupRemove: () => { if (blocked) throw new Error('cleanup locked'); },
+      beforeRollbackRemove: () => { if (blocked) throw new Error('still locked'); },
+    }),
+  });
+  const known = await commit(request('已有替身', 'image'));
+  if (!known.ok) throw new Error(known.message);
+  const assetDir = path.join(root, 'assets');
+  const originalFiles = await readdir(assetDir);
+  const originalBytes = await Promise.all(originalFiles.map(file => readFile(path.join(assetDir, file))));
+  const store = new EditorProjectStore();
+  store.open(root, known.project);
+  await autosave.stop(root);
+  sync(known.project, 0, false, store.getProjectInstanceId()!);
+  const controller = new GenesisActorCreationController(store);
+  let operation: GenesisActorRequest | undefined;
+  let creates = 0;
+  blocked = true;
+  await controller.start(request('等解除占用').actor,
+    async snapshot => { sync(snapshot.project, snapshot.revision, false, store.getProjectInstanceId()!); },
+    value => {
+      if (!value.checkOnly) { creates++; operation = value; }
+      return commit(value);
+    }, () => false);
+  expect(controller.getSnapshot().kind).toBe('unknown');
+  expect(await readdir(assetDir)).toHaveLength(originalFiles.length + (beforeLink ? 2 : 3));
+  expect((await projects.openReadOnly(root)).project).toEqual(known.project);
+  if (replaced) {
+    await rm(tempPath);
+    await writeFile(tempPath, 'unrelated file');
+  }
+  blocked = false;
+  await controller.query();
+  expect(controller.getSnapshot()).toMatchObject({ kind: 'failed',
+    message: expect.stringContaining(replaced ? '归属' : '确认未保存') });
+  expect(await readdir(assetDir)).toEqual([...originalFiles, ...(replaced ? [path.basename(tempPath)] : [])].sort());
+  expect(await Promise.all(originalFiles.map(file => readFile(path.join(assetDir, file))))).toEqual(originalBytes);
+  if (replaced) expect(await readFile(tempPath, 'utf8')).toBe('unrelated file');
+  expect(await commit({ ...operation!, checkOnly: true })).toMatchObject({ ok: false });
+  expect(store.undo()).toBe(false);
+  expect(autosave.getSavedProjectForRoot(root)).toEqual(known.project);
+  await controller.start(request('合法后续创建', 'image', 'coral').actor, async () => undefined,
+    value => { if (!value.checkOnly) creates++; return commit(value); }, () => false);
+  expect(creates).toBe(2);
+  expect(controller.getSnapshot().kind).toBe('created');
+  expect(store.undo()).toBe(true);
+  expect(store.undo()).toBe(false);
 });

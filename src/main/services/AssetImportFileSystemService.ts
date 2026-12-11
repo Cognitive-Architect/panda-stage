@@ -1,19 +1,25 @@
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createReadStream } from 'node:fs';
 import {
   link,
+  lstat,
   mkdir,
   open,
   rm,
   stat,
 } from 'node:fs/promises';
 import path from 'node:path';
-import { pipeline } from 'node:stream/promises';
 import { randomUUID } from 'node:crypto';
 
 export interface AssetCopyContext {
   sourcePath: string;
   temporaryPath: string;
   targetPath: string;
+}
+
+export interface AssetCopyFileIdentity {
+  dev: bigint;
+  ino: bigint;
+  birthtimeNs: bigint;
 }
 
 export type AssetCopyCleanupKind = 'target' | 'temporary';
@@ -102,6 +108,7 @@ export class AssetImportFileSystemService {
     projectRoot: string,
     sourcePath: string,
     targetFileName: string,
+    onOwnedFile?: (filePath: string, identity: AssetCopyFileIdentity) => void,
   ): Promise<string> {
     const directory = this.assetsDirectory(projectRoot);
     await mkdir(directory, { recursive: true });
@@ -113,24 +120,33 @@ export class AssetImportFileSystemService {
     const context = { sourcePath, temporaryPath, targetPath };
     let temporaryFileExists = false;
     let targetFileExists = false;
+    let identity: AssetCopyFileIdentity | undefined;
     try {
       await this.faults.beforeCopy?.(context);
+      const handle = await open(temporaryPath, 'wx', 0o600);
       temporaryFileExists = true;
-      await pipeline(
-        createReadStream(sourcePath),
-        createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 }),
-      );
-      const handle = await open(temporaryPath, 'r+');
       try {
+        identity = await handle.stat({ bigint: true });
+        onOwnedFile?.(temporaryPath, identity);
+        for await (const chunk of createReadStream(sourcePath)) {
+          await handle.writeFile(chunk);
+        }
         await handle.sync();
       } finally {
         await handle.close();
       }
       await this.faults.afterTemporarySync?.(context);
       await this.faults.beforeFinalize?.(context);
+      if (onOwnedFile && identity.ino !== 0n && await this.inspectImportFileOwnership(temporaryPath, identity) !== 'owned') {
+        throw new Error('Asset copy temporary file changed before finalization.');
+      }
       await link(temporaryPath, targetPath);
       targetFileExists = true;
+      onOwnedFile?.(targetPath, identity);
       await this.faults.beforeCommitTemporaryRemove?.(context);
+      if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) === 'unverified') {
+        throw new Error('Asset copy temporary file changed before cleanup.');
+      }
       await rm(temporaryPath, { force: true });
       temporaryFileExists = false;
       return targetPath;
@@ -143,6 +159,9 @@ export class AssetImportFileSystemService {
             'target',
             context,
           );
+          if (onOwnedFile && await this.inspectImportFileOwnership(targetPath, identity) === 'unverified') {
+            throw new Error('Asset copy residue no longer matches the file created by this import.', { cause: error });
+          }
           await rm(targetPath, { force: true });
           targetFileExists = false;
         } catch {
@@ -156,6 +175,9 @@ export class AssetImportFileSystemService {
             'temporary',
             context,
           );
+          if (onOwnedFile && await this.inspectImportFileOwnership(temporaryPath, identity) === 'unverified') {
+            throw new Error('Asset copy residue no longer matches the file created by this import.', { cause: error });
+          }
           await rm(temporaryPath, { force: true });
           temporaryFileExists = false;
         } catch {
@@ -171,9 +193,25 @@ export class AssetImportFileSystemService {
     }
   }
 
-  async rollbackImportedFile(filePath: string): Promise<void> {
+  async inspectImportFileOwnership(
+    filePath: string,
+    expected: AssetCopyFileIdentity | undefined,
+  ): Promise<'owned' | 'missing' | 'unverified'> {
+    try {
+      const actual = await lstat(filePath, { bigint: true });
+      return expected && expected.ino !== 0n && actual.isFile() && actual.ino === expected.ino &&
+        actual.dev === expected.dev && actual.birthtimeNs === expected.birthtimeNs ? 'owned' : 'unverified';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+      throw error;
+    }
+  }
+
+  async rollbackImportedFile(filePath: string, stillOwned?: () => Promise<boolean>): Promise<boolean> {
     await this.faults.beforeRollbackRemove?.(filePath);
+    if (stillOwned && !await stillOwned()) return false;
     await rm(filePath, { force: true });
+    return true;
   }
 
   /**

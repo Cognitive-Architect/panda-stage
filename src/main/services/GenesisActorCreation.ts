@@ -6,7 +6,7 @@ import { createGenesisActor } from '../../domain/services/GenesisActorService';
 import type { ImageAsset } from '../../domain/models/asset';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../shared/genesis-actor-api';
 import {
-  AssetImportSaveUncertain, AssetImportServiceError, type AssetImportService, type AssetImportRevisionSnapshot,
+  AssetImportSaveUncertain, type AssetImportService, type AssetImportRevisionSnapshot,
 } from './AssetImportService';
 import type { ProjectService } from './ProjectService';
 import { renderGenesisActorImages } from './genesis-actor-art';
@@ -39,6 +39,9 @@ function sameProject(left: GenesisActorRequest['project'], right: GenesisActorRe
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+type SettleRecoveredSave = (root: string, project: GenesisActorRequest['project'],
+  baseRevision: number, openInstanceId: number) => boolean;
+
 function committed(request: GenesisActorRequest, project: GenesisActorRequest['project']): GenesisActorResponse {
   return { ok: true, project, characterId: request.operationId,
     savedRevision: request.baseRevision + 1, operationId: request.operationId };
@@ -51,12 +54,19 @@ export async function commitGenesisActor(
   importer: AssetImportService,
   projects: ProjectService,
   getSnapshot: (root: string) => AssetImportRevisionSnapshot | null,
-  getSavedProject?: (root: string) => GenesisActorRequest['project'] | null,
+  getSavedProject: (root: string) => GenesisActorRequest['project'] | null,
+  settleRecoveredSave: SettleRecoveredSave,
 ): Promise<GenesisActorResponse> {
   if (!matchesSession(request, getSnapshot(request.projectRoot))) {
     return request.checkOnly ? unknownOutcome('打开的项目会话已变化，不能结算原操作。') :
       { ok: false, message: '打开的项目会话已变化，请重试。' };
   }
+  const settleSave = (project: GenesisActorRequest['project']) => {
+    const active = getSnapshot(request.projectRoot);
+    if (!active || !matchesSession(request, active) ||
+      (active.revision === request.baseRevision && !sameProject(active.project, request.project))) return false;
+    return settleRecoveredSave(request.projectRoot, project, request.baseRevision, request.openInstanceId);
+  };
   const key = createKey(request);
   const previous = currentCreates.get(projects);
   if (request.checkOnly) {
@@ -67,13 +77,16 @@ export async function commitGenesisActor(
       const record = currentCreates.get(projects);
       if (record?.state.kind === 'working') return unknownOutcome('替身仍在保存，请稍后查询。');
       if (record?.key === key && record.state.kind === 'unsettled') {
-        if (active.revision !== request.baseRevision && active.revision !== request.baseRevision + 1) {
+        if ((active.revision !== request.baseRevision || !sameProject(active.project, request.project)) &&
+          (active.revision !== request.baseRevision + 1 || !sameProject(active.project, disk))) {
           return unknownOutcome('工程已有其他修改，不能结算原操作。');
         }
         const outcome = await record.state.recovery.reconcile(disk);
-        if (outcome === 'unknown') return unknownOutcome();
+        if (outcome === 'unknown' || (outcome === 'committed' && !settleSave(disk))) return unknownOutcome();
         const response = outcome === 'committed' ? committed(request, disk) :
-          { ok: false as const, message: '确认未保存替身，可以重试创建。' };
+          { ok: false as const, message: outcome === 'not-committed-preserved'
+            ? '确认未保存替身，归属不明的文件已保留。可打开项目文件夹检查，或重试创建。'
+            : '确认未保存替身，可以重试创建。' };
         record.state = { kind: 'known', response };
       }
       if (record?.key === key && record.state.kind === 'known') {
@@ -89,9 +102,8 @@ export async function commitGenesisActor(
         actor?.name === request.actor.name &&
         actor.mode === (request.actor.template === 'rig' ? 'adaptive-parts' : 'single-image') &&
         (actor.appearanceStatus === 'placeholder') === request.actor.placeholder) return committed(request, disk);
-      const previousSettled = record?.state.kind === 'known' &&
-        (record.state.response.ok || !record.state.response.uncertain);
-      const saved = getSavedProject?.(request.projectRoot) ?? request.project;
+      const previousSettled = record?.state.kind === 'known';
+      const saved = getSavedProject(request.projectRoot) ?? request.project;
       if ((!record || (record.key !== key && previousSettled)) &&
         active.revision === request.baseRevision && sameProject(active.project, request.project) &&
         sameProject(saved, disk) && !actor) {
@@ -103,24 +115,17 @@ export async function commitGenesisActor(
   if (previous?.key === key) {
     return previous.state.kind === 'known' ? previous.state.response : unknownOutcome();
   }
-  if (previous?.state.kind === 'working' || previous?.state.kind === 'unsettled' ||
-    (previous?.state.kind === 'known' && !previous.state.response.ok && previous.state.response.uncertain)) return unknownOutcome();
+  if (previous?.state.kind === 'working' || previous?.state.kind === 'unsettled') return unknownOutcome();
   const record: GenesisCreateRecord = { key, state: { kind: 'working' } };
   currentCreates.set(projects, record);
   try {
-    const response = await create(request, importer);
+    const response = await create(request, importer, settleSave);
     record.state = { kind: 'known', response };
     return response;
   } catch (error) {
     if (error instanceof AssetImportSaveUncertain) {
       record.state = { kind: 'unsettled', recovery: error };
       return unknownOutcome();
-    }
-    if (error instanceof AssetImportServiceError && error.code === 'ASSET_IMPORT_ROLLBACK_FAILED') {
-      // A cleanup problem is not permission to submit a second creation.
-      const response = unknownOutcome('替身保存未结算，图片清理失败，请保留此窗口核对。');
-      record.state = { kind: 'known', response };
-      return response;
     }
     const cause = error instanceof Error ? error.cause : undefined;
     const message = cause instanceof Error ? cause.message : error instanceof Error ? error.message : '无法创建替身。';
@@ -130,7 +135,8 @@ export async function commitGenesisActor(
   }
 }
 
-async function create(request: GenesisActorRequest, importer: AssetImportService): Promise<GenesisActorResponse> {
+async function create(request: GenesisActorRequest, importer: AssetImportService,
+  settleRecoveredSave: (project: GenesisActorRequest['project']) => boolean): Promise<GenesisActorResponse> {
   const temp = await mkdtemp(path.join(tmpdir(), 'panda-genesis-'));
   try {
     if (request.project.characters.some(c => c.id === request.operationId)) {
@@ -148,7 +154,7 @@ async function create(request: GenesisActorRequest, importer: AssetImportService
     const result = await importer.importCandidates({
       projectRoot: request.projectRoot, project: request.project, baseRevision: request.baseRevision, candidates,
     }, {
-      openInstanceId: request.openInstanceId, operationId: request.operationId, imageHashes,
+      openInstanceId: request.openInstanceId, operationId: request.operationId, imageHashes, settleRecoveredSave,
       apply(project, results) {
         const assets = new Map<string, ImageAsset>();
         images.forEach(([key], index) => {
