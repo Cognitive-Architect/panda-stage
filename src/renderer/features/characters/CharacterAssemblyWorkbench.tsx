@@ -129,10 +129,10 @@ import {
 } from './characterLayoutReuse';
 import { AdaptiveCharacterManagement } from './AdaptiveCharacterManagement';
 import { CharacterActionLibrary } from './CharacterActionLibrary';
-import {
-  placeCharacterInCurrentShot,
-  type AdaptivePartsAssemblyActionResult,
-  type AdaptivePartsAssemblyActionsRef,
+import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
+import type {
+  AdaptivePartsAssemblyActionResult,
+  AdaptivePartsAssemblyActionsRef,
 } from './CharacterManager';
 import { characterStore } from '../../stores/characterStore';
 import { shotStore } from '../../stores/shotStore';

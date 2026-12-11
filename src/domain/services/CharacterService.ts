@@ -212,6 +212,7 @@ export interface ResolvedCharacterAppearance {
 }
 
 export interface CharacterServiceOptions {
+  createCharacterId?: () => string;
   createId?: () => string;
   now?: () => Date;
 }
@@ -402,10 +403,12 @@ export function removeAdaptivePartFromDefinition(
 
 export class CharacterService {
   private readonly createId: () => string;
+  private readonly createCharacterId: () => string;
   private readonly now: () => Date;
 
   constructor(options: CharacterServiceOptions = {}) {
     this.createId = options.createId ?? (() => crypto.randomUUID());
+    this.createCharacterId = options.createCharacterId ?? this.createId;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -441,7 +444,7 @@ export class CharacterService {
         '默认表情必须指向角色中的有效表情。',
       );
     }
-    const characterId = this.createId();
+    const characterId = this.createCharacterId();
     const voiceProfileId = this.createId();
     const mouthOpenAssetId = input.mouthOpenAssetId
       ? this.imageAsset(project, input.mouthOpenAssetId).id
@@ -519,7 +522,7 @@ export class CharacterService {
         `Character name already exists: ${name}`,
       );
     }
-    const characterId = this.createId();
+    const characterId = this.createCharacterId();
     const voiceProfileId = this.createId();
     const character = this.validAdaptivePartsCharacter(project, {
       id: characterId,

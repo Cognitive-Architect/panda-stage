@@ -29,6 +29,7 @@ import {
 import { ProjectService } from './ProjectService';
 
 export interface AssetImportRevisionSnapshot {
+  openInstanceId?: number | null;
   project: Project;
   revision: number;
 }
@@ -59,6 +60,14 @@ export interface AssetImportServiceOptions {
   faults?: AssetImportFaultInjector;
   createId?: () => string;
   now?: () => Date;
+}
+
+/** Internal composition only. IPC cannot supply a function or file path. */
+export interface AssetImportCompletion {
+  openInstanceId: number;
+  operationId: string;
+  imageHashes: ReadonlySet<string>;
+  apply(project: Project, results: readonly AssetImportResult[]): Project;
 }
 
 export interface AssetImportOperation {
@@ -132,6 +141,7 @@ export class AssetImportService {
 
   async importCandidates(
     rawRequest: AssetImportDroppedRequest,
+    completion?: AssetImportCompletion,
   ): Promise<AssetImportOperation> {
     let request: AssetImportDroppedRequest;
     try {
@@ -168,9 +178,24 @@ export class AssetImportService {
             );
 
             const baseProject = current.project;
+            const assertActive = () => {
+              const active = this.assertCurrentRevision(transaction.projectRoot, baseProject, request.baseRevision);
+              if (completion && active.openInstanceId !== completion.openInstanceId) {
+                throw new Error('打开的项目会话已变化，请重试。');
+              }
+            };
+            if (completion) {
+              assertActive();
+              if (diskProject.characters.some(character => character.id === completion.operationId)) {
+                throw new Error('该创建操作已写入项目，请重新打开项目核对。');
+              }
+            }
             const hashToAsset = await this.hashExistingAssets(
               transaction.projectRoot,
-              baseProject.assets,
+              completion
+                ? baseProject.assets.filter(asset => asset.kind === 'image' &&
+                    (!asset.sha256 || completion.imageHashes.has(asset.sha256)))
+                : baseProject.assets,
             );
             const occupiedNames = new Set(
               baseProject.assets.map((asset) =>
@@ -331,7 +356,7 @@ export class AssetImportService {
               baseProject,
               request.baseRevision,
             );
-            if (pendingFiles.length === 0) {
+            if (pendingFiles.length === 0 && !completion) {
               return {
                 project: baseProject,
                 baseRevision: request.baseRevision,
@@ -350,11 +375,14 @@ export class AssetImportService {
               }
               return asset;
             });
-            const nextProject = ProjectSchema.parse({
+            const withAssets = ProjectSchema.parse({
               ...baseProject,
               assets: [...baseProject.assets, ...importedAssets],
               updatedAt: this.now().toISOString(),
             });
+            const nextProject = completion
+              ? ProjectSchema.parse(completion.apply(withAssets, results))
+              : withAssets;
             const savedRevision = request.baseRevision + 1;
             this.assertCurrentRevision(
               transaction.projectRoot,
@@ -365,6 +393,7 @@ export class AssetImportService {
               const savedDocument = await transaction.save(
                 nextProject,
                 savedRevision,
+                completion ? assertActive : undefined,
               );
               pendingFiles.length = 0;
               return {
@@ -375,6 +404,20 @@ export class AssetImportService {
                 results,
               };
             } catch (error) {
+              // The owning Project service may have saved successfully before
+              // throwing (e.g. during an after-save notification). Never unlink
+              // a confirmed commit's media in the composite path.
+              if (completion) {
+                const onDisk = await this.projectService.openReadOnly(transaction.projectRoot).catch(() => null);
+                if (onDisk && projectsEqual(onDisk.project, nextProject)) {
+                  pendingFiles.length = 0;
+                  return { project: onDisk.project, baseRevision: request.baseRevision, savedRevision, projectChanged: true, results };
+                }
+                if (!onDisk || !projectsEqual(onDisk.project, transaction.existingDocument.project)) {
+                  pendingFiles.length = 0;
+                  throw new Error('无法确认保存结果；请重新打开项目核对，未移除可能正在使用的图片。', { cause: error });
+                }
+              }
               await this.rollbackPendingFiles(
                 transaction.projectRoot,
                 pendingFiles,
@@ -450,7 +493,7 @@ export class AssetImportService {
         `Main has an invalid project revision for ${projectRoot}.`,
       );
     }
-    return { project, revision: snapshot.revision };
+    return { project, revision: snapshot.revision, openInstanceId: snapshot.openInstanceId };
   }
 
   private assertCurrentRevision(

@@ -8,6 +8,7 @@ import {
   type AssetImportResponse,
 } from '../../shared/asset-import-api';
 import { assetsInvoke } from '../../shared/ipc/invoke/assets';
+import type { GenesisActorRequest, GenesisActorResponse } from '../../shared/genesis-actor-api';
 import {
   AssetImportService,
   AssetImportServiceError,
@@ -18,6 +19,7 @@ import { createIpcRegistrar } from './registration';
 export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetImportService: AssetImportService;
+  createGenesisActor?: (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
@@ -78,6 +80,22 @@ export function registerAssetImportIpcHandlers(
   dependencies: AssetImportIpcHandlerDependencies,
 ): () => void {
   const ipc = createIpcRegistrar();
+  const createGenesisActor = dependencies.createGenesisActor;
+  if (createGenesisActor) {
+    const contract = assetsInvoke.createGenesisActor;
+    ipc.handle(contract, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), contract.channel);
+      const parsed = contract.request.safeParse(raw);
+      if (!parsed.success) return { ok: false, message: '替身创建请求无效。' };
+      try {
+        return contract.response.parse(await createGenesisActor(parsed.data));
+      } catch (error) {
+        const cause = error instanceof Error ? error.cause : undefined;
+        const message = cause instanceof Error ? cause.message : error instanceof Error ? error.message : '无法创建替身。';
+        return contract.response.parse({ ok: false, message });
+      }
+    });
+  }
 
   ipc.handle(
     assetsInvoke.choose,

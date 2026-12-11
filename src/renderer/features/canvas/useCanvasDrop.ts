@@ -13,6 +13,8 @@ import {
 } from '../../../domain';
 import {
   ASSET_DRAG_MIME,
+  CHARACTER_DRAG_MIME,
+  readCharacterDrop,
   isCurrentAnimationDropContext,
   isCurrentAssetBrowserDrop,
   parseAssetDropPayload,
@@ -46,6 +48,7 @@ export interface CanvasDropOptions {
     point: Point,
   ) => void;
   onError: (message: string) => void;
+  onCharacterDrop?: (characterId: string, point: Point) => void;
   onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
 }
 
@@ -100,6 +103,7 @@ export function useCanvasDrop({
   onPreview,
   onDropAsset,
   onActionDrop,
+  onCharacterDrop,
   onError,
 }: CanvasDropOptions): CanvasDropHandlers {
   const [dragOver, setDragOver] = useState(false);
@@ -131,12 +135,14 @@ export function useCanvasDrop({
     onPreview({ payload, point });
   };
 
+  const characterDrag = (event: DragEvent<HTMLDivElement>) =>
+    Boolean(onCharacterDrop && event.dataTransfer.types.includes(CHARACTER_DRAG_MIME));
   return {
     dragOver,
     onDragEnter: (event) => {
       if (disabled) return;
       if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) { event.preventDefault(); return; }
-      if (!hasAssetType(event)) return;
+      if (!hasAssetType(event) && !(characterDrag(event) && !interactionDisabled)) return;
       event.preventDefault();
       setDragOver(true);
       preview(event);
@@ -158,7 +164,7 @@ export function useCanvasDrop({
         event.dataTransfer.dropEffect = 'copy';
         return;
       }
-      if (!hasAssetType(event)) return;
+      if (!hasAssetType(event) && !(characterDrag(event) && !interactionDisabled)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = 'copy';
       setDragOver(true);
@@ -173,6 +179,20 @@ export function useCanvasDrop({
         const point = pointFor(event);
         if (!id || !point) { onError('动作拖放已过期或不在舞台内。'); return; }
         onActionDrop(id, point);
+        return;
+      }
+      if (onCharacterDrop && characterDrag(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        setDragOver(false);
+        onPreview(null);
+        const id = readCharacterDrop(event.dataTransfer, animationDropTarget);
+        const point = pointFor(event);
+        if (interactionDisabled || !id || !point) {
+          onError('角色拖放已过期或不可用，请回到当前镜头的起始帧重试。');
+          return;
+        }
+        onCharacterDrop(id, point);
         return;
       }
       if (!hasAssetType(event)) return;

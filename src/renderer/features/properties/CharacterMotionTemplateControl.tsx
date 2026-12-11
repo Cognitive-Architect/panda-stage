@@ -54,7 +54,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
   const [appearanceActionId, setAppearanceActionId] = useState('');
   const [backdropAssetId, setBackdropAssetId] = useState('');
   const [fade, setFade] = useState(false);
-  const [legs, setLegs] = useState<GaitParts>({ left: emptyLeg, right: emptyLeg });
+  const [legDraft, setLegDraft] = useState<{ characterId: string; parts: GaitParts }>();
   const [direction, setDirection] = useState<1 | -1>(1);
   const [travel, setTravel] = useState(false);
   const [preview, setPreview] = useState<Preview>();
@@ -75,6 +75,17 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
   const gait = kind === 'walk' || kind === 'run';
   const gaitParts = character?.mode === 'adaptive-parts'
     ? gaitPartOptions(character, hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined) : [];
+
+  const genesisLeg = (side: 'left' | 'right') => {
+    const find = (part: string) => character?.mode === 'adaptive-parts'
+      ? character.parts.find(p => p.source.sourceId === `genesis:v1:${side}-${part}` &&
+        gaitParts.some(option => option.id === p.partId))?.partId ?? ''
+      : '';
+    return { thigh: find('thigh'), shin: find('shin'), foot: find('foot') };
+  };
+  const legs: GaitParts = legDraft && legDraft.characterId === characterId ? legDraft.parts
+    : character?.mode === 'adaptive-parts' ? { left: genesisLeg('left'), right: genesisLeg('right') }
+      : { left: emptyLeg, right: emptyLeg };
   const completeLegs = [legs.left, legs.right].every(({ thigh, shin, foot }) =>
     [thigh, shin, foot].every((id) => gaitParts.some((part) => part.id === id)));
   const backdrop = kind === 'backdrop';
@@ -191,7 +202,7 @@ export function CharacterMotionTemplateControl({ snapshot, shot, layer, taskActi
               value={legs[side][segment] ?? ''} onChange={(event) => {
                 const partId = event.target.value;
                 clear();
-                setLegs((current) => ({ ...current, [side]: { ...current[side], [segment]: partId } }));
+                setLegDraft({ characterId: character.id, parts: { ...legs, [side]: { ...legs[side], [segment]: partId } } });
               }}>
               <option value="">{segment === 'footFollower' ? '无' : '选择部件'}</option>
               {gaitParts.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}

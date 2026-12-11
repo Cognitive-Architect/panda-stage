@@ -114,6 +114,8 @@ import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { LeftWorkspace } from './LeftWorkspace';
 import { NewProjectDialog } from './NewProjectDialog';
+import { createGenesisActorInEditor } from '../features/characters/createGenesisActor';
+import type { GenesisActorInput } from '../../domain/services/GenesisActorService';
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
@@ -886,6 +888,14 @@ export function EditorShell({
     shotStore.getCurrentShotId,
   );
   const [session] = useState(createBrowserSession);
+  const createGenesisActor = useCallback(async (input: GenesisActorInput) => {
+    session.assertNoControllerTransition();
+    return createGenesisActorInEditor(input, async snapshot => {
+      const response = await session.syncAutosave(snapshot);
+      if (response && !response.ok) throw new Error(response.error.message);
+      session.assertNoControllerTransition();
+    });
+  }, [session]);
   const createFlaCharacter = useCallback<CreateFlaCharacter>(
     async (preview, name, operationId) => {
       session.assertNoControllerTransition();
@@ -3787,6 +3797,7 @@ export function EditorShell({
                           adaptivePartsActionsRef={adaptivePartsActionsRef}
                           onCreateFlaCharacter={createFlaCharacter}
                           onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
+                          onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
                           onImportGraphicInstance={importFlaGraphicInstance}
                           onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                           flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}

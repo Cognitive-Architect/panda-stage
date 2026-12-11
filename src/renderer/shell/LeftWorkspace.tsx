@@ -1,4 +1,5 @@
 import type { EditorProjectSnapshot } from '../stores/EditorProjectStore';
+import type { GenesisActorInput } from '../../domain/services/GenesisActorService';
 import { ResourceActivityDock } from './ResourceActivityDock';
 import type { Ref } from 'react';
 import type { ResourceActivity, ResourceCommands } from './ResourceActivityDock';
@@ -36,6 +37,7 @@ export interface LeftWorkspaceProps {
   onActiveActivityChange?(activity: ResourceActivity): void;
   adaptivePartsActionsRef?: AdaptivePartsAssemblyActionsRef;
   onCreateFlaCharacter?: CreateFlaCharacter;
+  onCreateGenesisActor?: (input: GenesisActorInput) => Promise<string>;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onImportGraphicInstance?: ImportFlaGraphicInstance;
   onQueryFlaCharacterCreateStatus: QueryFlaCharacterCreateStatus;
@@ -75,6 +77,7 @@ export function LeftWorkspace({
   onActiveActivityChange,
   adaptivePartsActionsRef,
   onCreateFlaCharacter,
+  onCreateGenesisActor,
   onCreateCharacterFromGraphic,
   onImportGraphicInstance,
   onQueryFlaCharacterCreateStatus,
@@ -112,6 +115,7 @@ export function LeftWorkspace({
         panelVisible={panelVisible}
         playbackActive={playbackActive}
         onCreateFlaCharacter={onCreateFlaCharacter}
+        onCreateGenesisActor={onCreateGenesisActor}
         onCreateCharacterFromGraphic={onCreateCharacterFromGraphic}
         onImportGraphicInstance={onImportGraphicInstance}
         onQueryFlaCharacterCreateStatus={onQueryFlaCharacterCreateStatus}

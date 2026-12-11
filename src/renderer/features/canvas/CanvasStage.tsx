@@ -1,4 +1,5 @@
 import './creativeStagePick.css';
+import { placeCharacterInCurrentShot } from '../characters/placeCharacterInCurrentShot';
 import { DynamicToolStageGuide, type DynamicToolGuide } from './DynamicToolStageGuide';
 import { useActionWorkbench } from '../actions/actionWorkbench';
 import {
@@ -75,6 +76,7 @@ import {
   Layer as KonvaLayer,
   Rect,
   Stage,
+  Text,
 } from 'react-konva';
 import {
   PROJECT_HEIGHT,
@@ -2755,6 +2757,10 @@ export function CanvasStage({
         }
         mode={viewport.mode}
         navigation={viewport.navigation}
+        onCharacterDrop={!playbackActive && !activeCharacterInstanceScope ? (characterId, dropPoint) => {
+          placeCharacterInCurrentShot({ characterId, dropPoint, getCurrentCharacterId: () => characterId,
+            defaultTransformPending: false, leaveAssembly: () => true, reportStatus: setInteractionStatus });
+        } : undefined}
         onAssetDrop={(payload, point) => {
           if (playbackActive) return;
           if (activeCharacterInstanceScope) {
@@ -3483,6 +3489,20 @@ export function CanvasStage({
                       })
                     : null}
                   </Group>
+                  {!playbackActive && !displayCamera && !activeScenePreview && snapshot
+                    ? stageModel?.layers.map(({ layer, render, visual }) => {
+                      const source = layer.source;
+                      const actor = source.kind === 'character'
+                        ? snapshot.project.characters.find(c => c.id === source.characterId && c.appearanceStatus === 'placeholder')
+                        : undefined;
+                      if (!actor || !visual || render.opacity <= 0) return null;
+                      const bounds = visual.combinedLocalBounds;
+                      return <Text key={layer.id} name="editor-placeholder-name" listening={false} text={actor.name}
+                        x={render.x - 100} y={render.y + (bounds.y + bounds.height) * Math.abs(render.scaleY) + 8}
+                        width={200} ellipsis wrap="none" align="center" fontSize={18} fill="#efe9df"
+                        shadowColor="#080a10" shadowBlur={3} />;
+                    })
+                    : null}
                   <SubtitleStack captions={activeCaptions} />
                 </KonvaLayer>
                 <KonvaLayer

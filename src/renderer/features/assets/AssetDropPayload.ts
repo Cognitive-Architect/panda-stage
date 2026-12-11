@@ -4,6 +4,8 @@ import {
   type AssetDropPayload,
 } from '../../../domain';
 
+export const CHARACTER_DRAG_MIME = 'application/x-panda-stage-character';
+
 export const ASSET_DRAG_MIME =
   'application/x-panda-stage-asset' as const;
 export const ANIMATION_DRAG_CONTEXT_MIME =
@@ -41,6 +43,18 @@ export function isCurrentAssetBrowserDrop(dataTransfer: Pick<DataTransfer, 'type
   } catch {
     return false;
   }
+}
+
+export function writeCharacterDrop(dataTransfer: DataTransfer, id: string, target: AnimationDropTarget): void {
+  dataTransfer.effectAllowed = 'copy';
+  dataTransfer.setData(CHARACTER_DRAG_MIME, z.uuid().parse(id));
+  writeAssetBrowserDropTarget(dataTransfer, target);
+}
+
+export function readCharacterDrop(dataTransfer: DataTransfer, target: AnimationDropTarget | null): string | null {
+  if (!dataTransfer.types.includes(ASSET_BROWSER_DRAG_CONTEXT_MIME) ||
+    !isCurrentAssetBrowserDrop(dataTransfer, target)) return null;
+  return z.uuid().safeParse(dataTransfer.getData(CHARACTER_DRAG_MIME)).data ?? null;
 }
 
 export { AssetDropPayloadSchema };

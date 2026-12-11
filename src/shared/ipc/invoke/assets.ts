@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   AssetImportDroppedRequestSchema,
@@ -42,6 +43,11 @@ import type { InvokeContract } from '../invoke-contract';
  * Main answers `null` for an unusable request instead of failing the invoke.
  */
 export const assetsInvoke = {
+  createGenesisActor: {
+    channel: IPC_CHANNELS.GENESIS_CREATE_ACTOR,
+    request: GenesisActorRequestSchema,
+    response: GenesisActorResponseSchema,
+  },
   choose: {
     channel: IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
     request: AssetImportProjectRequestSchema,

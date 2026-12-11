@@ -1097,7 +1097,7 @@ const ExpressionTalkingShape = {
 const CurrentCharacterActionsShape = {
   actions: z.array(CharacterActionV37Schema).max(64).optional(),
 };
-const CurrentCharacterFields = { ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
+const CurrentCharacterFields = { appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);
 function bodyPoseLibrary<Schema extends typeof CharacterBodyPoseV39Schema>(schema: Schema) {
   return z.array(schema).max(64).refine((poses) =>

@@ -40,6 +40,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { commitGenesisActor } from './services/GenesisActorCreation';
 import { declaredMimeTypeForPath } from './services/MediaInspectionService';
 import { registerAssetImportIpcHandlers } from './ipc/register-asset-import-ipc-handlers';
 import { ProjectResourceImportService } from './services/ProjectResourceImportService';
@@ -583,6 +584,7 @@ async function initialize(): Promise<void> {
     selectProjectDirectory: (window) =>
       selectProjectDirectory(window, '重新定位 Panda Stage 项目'),
   });
+  const assetProjectService = projectService;
   const assetImportService = new AssetImportService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
@@ -604,6 +606,8 @@ async function initialize(): Promise<void> {
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
     getMainWindow: () => mainWindow,
     assetImportService,
+    createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
+      assetProjectService, (root) => autosaveService?.getProjectSnapshot(root) ?? null),
     selectAssetCandidates: async (window) => {
       const selection = await dialog.showOpenDialog(window, {
         title: '导入素材到 Panda Stage 项目',
