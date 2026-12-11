@@ -42,10 +42,32 @@ const ScriptCommandShape = {
 };
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
+const IntentTime = { name: z.string().trim().min(1).max(200), startMs: TimeMsSchema, endMs: TimeMsSchema };
+const IntentCreateSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...IntentTime, kind: z.enum(['bgm', 'sfx']) }),
+  z.strictObject({ ...IntentTime, kind: z.literal('action'), layerId: z.uuid() }),
+]);
+const IntentEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('create'), intent: IntentCreateSchema }),
+  z.strictObject({ kind: z.literal('update'), intentId: z.uuid(), ...IntentTime }),
+  z.strictObject({ kind: z.literal('duplicate'), intentId: z.uuid() }),
+  z.strictObject({ kind: z.literal('remove'), intentId: z.uuid() }),
+]);
+const IntentBindingShape = {
+  shotId: z.uuid(), intentId: z.uuid(),
+  source: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('audio'), assetId: z.uuid(), offsetMs: TimeMsSchema.optional(), shorten: z.boolean().optional() }),
+    z.strictObject({ kind: z.literal('action'), actionId: z.uuid() }),
+  ]),
+};
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
   DialogueEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
+  z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
+  z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),
+  z.strictObject({ name: z.literal('arrangement.apply'), ...Scene, ...IntentBindingShape, expectedRevision: TimeMsSchema }),
   z.strictObject({ name: z.literal('character.appearance.source'), ...Scene }),
   z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),

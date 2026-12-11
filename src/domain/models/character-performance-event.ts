@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { CHARACTER_ACTION_SOURCE_MAX_RATE, CHARACTER_ACTION_SOURCE_MIN_RATE } from '../constants';
 import { CharacterPartInstanceVisualSchema } from './character';
-import { FiniteNumberSchema, IdSchema, MillisecondsSchema } from './common';
+import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './common';
 
 const TimelineEventBaseShape = {
   id: IdSchema,
@@ -14,6 +14,8 @@ export const CharacterActionEventSchema = z.object({
   ...TimelineEventBaseShape,
   type: z.literal('character-action'),
   actionId: IdSchema,
+  /** Optional editorial label retained when an action arrangement is bound. */
+  name: NameSchema.optional(),
   /**
    * #1492 additive, optional source-time window inside the referenced layered
    * action. Absent fields keep the historical behaviour where the Shot-relative

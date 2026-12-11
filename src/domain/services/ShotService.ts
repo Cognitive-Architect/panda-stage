@@ -88,6 +88,7 @@ interface ShotContent {
   layers: Shot['layers'];
   backgroundLayerId: string | null;
   audioClips: Shot['audioClips'];
+  creativeIntents?: Shot['creativeIntents'];
   dialogues: Shot['dialogues'];
   timelineEvents: Shot['timelineEvents'];
   camera?: Shot['camera'];
@@ -100,12 +101,13 @@ function normalizedName(name: string): string {
 function maximumContentEndMs(
   content: Pick<
     Shot,
-    'audioClips' | 'dialogues' | 'timelineEvents' | 'layers' | 'camera'
+    'audioClips' | 'creativeIntents' | 'dialogues' | 'timelineEvents' | 'layers' | 'camera'
   >,
 ): number {
   return Math.max(
     0,
     ...content.audioClips.map((clip) => clip.endMs),
+    ...(content.creativeIntents?.map(intent => intent.endMs) ?? []),
     ...content.dialogues.map((dialogue) => Math.max(dialogue.endMs, dialogue.subtitleWindow?.endMs ?? 0)),
     ...content.timelineEvents.map((event) =>
       event.type === 'character-part-attachment' ? event.startMs + 1 : event.endMs),
@@ -161,12 +163,14 @@ function retainShotContent(
       )
     : source.timelineEvents;
 
+  const retainedIntents = source.creativeIntents?.filter(intent => !structureOnly || includeNonDialogueAudio || intent.kind === 'action');
   return {
     durationMs: source.durationMs,
     defaultSubtitleStyleId: source.defaultSubtitleStyleId,
     layers: source.layers,
     backgroundLayerId: source.backgroundLayerId,
     audioClips: retainedAudioClips,
+    ...(retainedIntents?.length ? { creativeIntents: retainedIntents } : {}),
     dialogues: retainedDialogues,
     timelineEvents: retainedTimelineEvents,
     ...(source.camera !== undefined ? { camera: source.camera } : {}),
@@ -319,6 +323,9 @@ function cloneShotContent(
       ...structuredClone(clip),
       id: audioClipIds.get(clip.id)!,
     })),
+    ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
+      ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
+    })) } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
       id: dialogueIds.get(dialogue.id)!,
@@ -668,6 +675,7 @@ export function buildShotFromTemplateSnapshot(
       };
     }),
     backgroundLayerId: snapshot.backgroundLayerId,
+    ...(snapshot.creativeIntents?.length ? { creativeIntents: snapshot.creativeIntents } : {}),
     audioClips: snapshot.audioClips.map((clip) =>
       remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip,
     ),
@@ -809,6 +817,7 @@ export class ShotService {
         layers: content.layers,
         backgroundLayerId: content.backgroundLayerId,
         audioClips: content.audioClips,
+        ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents } : {}),
         timelineEvents: content.timelineEvents,
         ...(content.camera !== undefined ? { camera: content.camera } : {}),
       },
@@ -1101,6 +1110,7 @@ export class ShotService {
       ids.add(shot.id);
       shot.layers.forEach((layer) => ids.add(layer.id));
       shot.audioClips.forEach((clip) => ids.add(clip.id));
+      shot.creativeIntents?.forEach(intent => ids.add(intent.id));
       shot.dialogues.forEach((dialogue) => ids.add(dialogue.id));
       shot.timelineEvents.forEach((event) => ids.add(event.id));
       shot.camera?.overrides?.forEach((override) => ids.add(override.id));
@@ -1109,6 +1119,7 @@ export class ShotService {
       ids.add(template.id);
       template.snapshot.layers.forEach((layer) => ids.add(layer.id));
       template.snapshot.audioClips.forEach((clip) => ids.add(clip.id));
+      template.snapshot.creativeIntents?.forEach(intent => ids.add(intent.id));
       template.snapshot.timelineEvents.forEach((event) => ids.add(event.id));
       template.snapshot.camera?.overrides?.forEach((override) =>
         ids.add(override.id),

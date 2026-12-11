@@ -71,3 +71,8 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 `replace`（`shotId`、`layerId`、`assetId`）或 `finish`（`shotId`、`layerId`）。
 `art` 由 `style` 和可选的十六进制颜色 `color`、像素 `size` 组成。确认时调用 `visual.apply`，
 提交同一 `session`、`planToken` 与 `expectedRevision`。这些调用与素材库生成和图层属性换源使用同一事务。
+## 安排待绑定声音和动作
+
+`state.data.shot.arrangements` 展示已有的 BGM、音效、动作安排，`state.data.audioAssets` 提供已导入音频的 ID。`arrangement.edit` 接收 `session`、`expectedRevision`、`shotId`、`edit`。例如 `edit: { kind: "create", intent: { kind: "sfx", name: "脚步", startMs: 300, endMs: 700 } }`；`action` 还需目标角色图层的 `layerId`。用 `{kind:"update",intentId,name,startMs,endMs}` 编辑起点和长度，也可用 `duplicate` 或 `remove` 配合 `intentId`。尚未绑定的声音静音，动作不自动执行。
+
+`arrangement.plan` 接收 `session`、`shotId`、`intentId` 及 `source`。声音来源为 `{kind:"audio",assetId}`，可选 `offsetMs` 裁入；素材过短时需明确 `shorten: true`，只缩短该条安排。预演计划不创建文件或片段。动作来源为同一出场可兼容的 `{kind:"action",actionId}`。`arrangement.apply` 提交同样参数和计划返回的 `expectedRevision`（即计划中的 `revision`）。音频原件检查通过后，正式片段保留同一安排 ID，写入一次撤销历史。

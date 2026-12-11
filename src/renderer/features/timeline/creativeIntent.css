@@ -1,0 +1,37 @@
+.creative-intent-marker {
+  position: absolute;
+  z-index: 2;
+  inset-block-end: 1px;
+  height: 13px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-inline: 3px;
+  overflow: hidden;
+  border: 1px dashed var(--ui-color-text-secondary);
+  border-radius: 2px;
+  background: var(--ui-color-surface-panel);
+  color: var(--ui-color-text-muted);
+  font-size: 10px;
+  text-align: start;
+}
+.creative-intent-marker svg { flex-shrink: 0; }
+.creative-intent-marker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.timeline-lane-label .creative-intent-add { margin-inline-start: auto; min-width: 20px; width: 20px; height: 20px; }
+.creative-intent-editor {
+  display: grid;
+  gap: 4px;
+  padding: 4px 8px;
+  max-height: min(150px, 40vh);
+  overflow: auto;
+  border-bottom: 1px solid var(--ui-color-border);
+  background: var(--ui-color-surface-panel);
+}
+.creative-intent-editor[hidden] { display: none; }
+.creative-intent-editor-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+.creative-intent-editor-row:first-child { justify-content: space-between; }
+.creative-intent-editor label { display: inline-flex; align-items: center; gap: 4px; }
+.creative-intent-editor input[type='number'] { width: 7ch; }
+.creative-intent-editor input:not([type]), .creative-intent-editor select { width: 14ch; }
+
+.creative-intent-lane { min-height: 18px; }

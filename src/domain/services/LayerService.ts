@@ -3898,6 +3898,9 @@ export class LayerService {
     });
     const remainingShot = {
       ...shot,
+      ...(shot.creativeIntents?.some(intent => intent.kind === 'action' && intent.layerId === layerId) ? {
+        creativeIntents: shot.creativeIntents.filter(intent => intent.kind !== 'action' || intent.layerId !== layerId),
+      } : {}),
       layers: remaining,
       dialogues: shot.dialogues.map((dialogue) => dialogue.speakerLayerId === layerId
         ? { ...dialogue, speakerLayerId: null }
@@ -3991,8 +3994,12 @@ export class LayerService {
       copySource, sourceEvents, usedIds, position, Math.max(-1, ...destination.layers.map(({ zIndex }) => zIndex)) + 1,
       suffixedLayerName(layer.name, ' 副本'),
     );
+    const intentCopies = shot.creativeIntents?.flatMap(intent =>
+      intent.kind === 'action' && intent.layerId === layer.id && intent.endMs <= destination.durationMs
+        ? [{ ...intent, id: this.nextUniqueId(usedIds), layerId: duplicate.id }] : []);
     const nextShot = {
       ...destination,
+      ...(intentCopies?.length ? { creativeIntents: [...(destination.creativeIntents ?? []), ...intentCopies] } : {}),
       layers: [...destination.layers, duplicate],
       timelineEvents: [
         ...destination.timelineEvents,
@@ -5797,6 +5804,7 @@ export class LayerService {
         shot.id,
         ...shot.layers.map((layer) => layer.id),
         ...shot.audioClips.map((clip) => clip.id),
+        ...(shot.creativeIntents?.map(intent => intent.id) ?? []),
         ...shot.dialogues.map((dialogue) => dialogue.id),
         ...shot.timelineEvents.map((event) => event.id),
       ]),

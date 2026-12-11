@@ -1,3 +1,4 @@
+import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { AudioClipSchema } from './audio';
@@ -104,6 +105,7 @@ export const ShotSchema = z
     defaultSubtitleStyleId: IdSchema,
     dialogues: z.array(DialogueSchema),
     audioClips: z.array(AudioClipSchema),
+    creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema).default([]),
     layers: z.array(LayerSchema),
     /** The only layer rendered with the background cover contract. */
@@ -114,6 +116,7 @@ export const ShotSchema = z
   .superRefine(validateShotCameraKeyTimes)
   .superRefine(validateShotDepthKeys)
   .superRefine(validateShotCameraOverrides)
-  .superRefine(validateShotParentKeys);
+  .superRefine(validateShotParentKeys)
+  .superRefine(validateCreativeIntents);
 
 export type Shot = z.infer<typeof ShotSchema>;

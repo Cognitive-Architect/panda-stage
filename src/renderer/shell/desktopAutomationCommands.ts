@@ -1,5 +1,6 @@
 import {
   ACTION_PRESETS, DialogueService, applyActionRecipe,
+  applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
@@ -35,6 +36,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs })),
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
+      ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),
       dialogues: shot.dialogues.map(({ id, text, startMs, endMs }) => ({ id, text, startMs, endMs })),
       layers: shot.layers.map(({ id, name, locked, source }) => ({ id, name, locked,
         ...(source.kind === 'character' ? { characterId: source.characterId } : {}),
@@ -44,6 +46,7 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
+    audioAssets: project.assets.flatMap(asset => asset.kind === 'audio' ? [{ id: asset.id, name: asset.name, durationMs: asset.durationMs }] : []),
     imageAssets: project.assets.filter(asset => asset.kind === 'image').map(({ id, name, width, height }) => ({ id, name, width, height })),
     characters: project.characters.map(character => ({
       id: character.id, name: character.name, appearanceSlots: characterAppearanceSlots(character),
@@ -209,7 +212,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentAudio?: string): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -226,6 +229,30 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'arrangement.edit') {
+      if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');
+      const { value: intentId } = editorProjectStore.editProjectWithResult(project => {
+        const edit = editCreativeIntent(project, command.shotId, command.edit);
+        return { project: edit.project, value: edit.intentId };
+      }, '编辑待绑定安排');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, intentId });
+    }
+    if (command.name === 'arrangement.plan' || command.name === 'arrangement.apply') {
+      if (command.name === 'arrangement.apply' && command.expectedRevision !== current.revision) {
+        return fail('COMMAND_FAILED', '工程已变化，请重新预览绑定。');
+      }
+      const plan = planCreativeIntentBinding(current.project, command.shotId, command.intentId, command.source);
+      if (command.name === 'arrangement.apply') {
+        if (command.source.kind === 'audio') {
+          if (command.source.assetId !== verifiedIntentAudio) return fail('UNAVAILABLE', '该音频需要通过桌面原件检查。');
+          editorProjectStore.assertAssetNotDeleting(command.source.assetId);
+        }
+        editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan), '原位绑定安排');
+      }
+      return outcome(current.revision, { command: command.name, shotId: plan.shotId, intentId: plan.intent.id,
+        name: plan.intent.name, kind: plan.intent.kind, startMs: plan.intent.startMs, endMs: plan.endMs,
+        shortened: plan.endMs !== plan.intent.endMs });
+    }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
       return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });

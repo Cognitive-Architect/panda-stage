@@ -1,4 +1,5 @@
 import { executeGenesisVisualCommand } from './desktopAutomationVisual';
+import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -46,7 +47,9 @@ export function useDesktopAutomation(state: EditorState): void {
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
             : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
-              ? executeGenesisVisualCommand(request, genesisScript, canCommit) : undefined;
+              ? executeGenesisVisualCommand(request, genesisScript, canCommit)
+            : request.command.name === 'arrangement.apply' && request.command.source.kind === 'audio'
+              ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft) : undefined;
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {

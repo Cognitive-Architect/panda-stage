@@ -68,7 +68,7 @@ export function upsertCharacterActionEvent(
   project: Project,
   shotId: string,
   layerId: string,
-  values: { actionId: string; startMs: number; endMs: number; eventId?: string },
+  values: { actionId: string; startMs: number; endMs: number; eventId?: string; name?: string },
   createId: () => string = () => crypto.randomUUID(),
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
@@ -103,8 +103,10 @@ export function upsertCharacterActionEvent(
   );
   if (conflict) throw new Error('同一角色图层的动作时间段不能重叠。');
   if (existing && existing.actionId === values.actionId &&
-      existing.startMs === values.startMs && existing.endMs === values.endMs) return project;
+      existing.startMs === values.startMs && existing.endMs === values.endMs &&
+      (values.name === undefined || values.name === existing.name)) return project;
 
+  const name = values.name ?? existing?.name;
   const event = TimelineEventSchema.parse({
     id: existing?.id ?? createId(),
     type: 'character-action',
@@ -112,6 +114,7 @@ export function upsertCharacterActionEvent(
     startMs: values.startMs,
     endMs: values.endMs,
     actionId: values.actionId,
+    ...(name !== undefined ? { name } : {}),
     // Whole-segment moves must not silently drop the optional #1492 source
     // window / rate / loop fields.
     ...(existing?.sourceStartMs !== undefined ? { sourceStartMs: existing.sourceStartMs } : {}),

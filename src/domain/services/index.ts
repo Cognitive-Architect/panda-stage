@@ -33,3 +33,5 @@ export * from './ProjectResourceImportPlanner';
 export * from './NativeGraphicDefinitionService';
 export * from './CharacterEndEffectorLockService';
 export * from './ProjectResourceImportReuse';
+
+export * from './CreativeIntentService';

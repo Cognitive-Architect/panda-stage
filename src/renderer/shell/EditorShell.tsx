@@ -3982,6 +3982,7 @@ export function EditorShell({
                         panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
                         playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
                         onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
+                        onPreviewCreativeIntent={openDraftPreview}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,
