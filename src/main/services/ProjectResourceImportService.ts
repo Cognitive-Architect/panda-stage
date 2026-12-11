@@ -1,3 +1,5 @@
+import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
+import type { BorrowedRig } from '../../domain/models/character';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
   ExternalAppearancePlanRequest, ExternalAppearancePlanResponse } from '../../shared/character-appearance-api';
 import type { AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
@@ -125,6 +127,7 @@ interface SelectionSession {
   sourceProjectName: string;
   options: ProjectResourceImportOption[];
   appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
+  appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
 }
 
 interface PreflightSourceAsset {
@@ -260,6 +263,18 @@ export class ProjectResourceImportService {
       appearanceImages.set(id, { original, preview: { ...original, id,
         relativePath: `assets/appearance-${id}.${original.mimeType === 'image/png' ? 'png' : 'jpg'}` } });
     }
+    const appearanceRigs = new Map<string, BorrowedRig>();
+    if (request.forAppearance) for (const original of sourceProject.characters) {
+      if (original.mode !== 'adaptive-parts') continue;
+      const donor = resolveEffectiveRig(original, {});
+      if (donor.vectorSkins?.length || donor.parts.some(part => {
+        const visual = resolveCharacterPartVisualSource(part);
+        return visual.kind !== 'image' || !byOriginal.has(visual.assetId);
+      })) continue;
+      appearanceRigs.set(original.id, remapBorrowedRigAssets({
+        parts: donor.parts, bones: donor.bones, sourceRootTransform: donor.sourceRootTransform,
+      }, id => byOriginal.get(id)!));
+    }
     const session: SelectionSession = {
       sourceToken,
       createdAt: this.now().getTime(),
@@ -271,7 +286,7 @@ export class ProjectResourceImportService {
       sourceProject,
       sourceProjectName: sourceProject.name,
       options,
-      ...(request.forAppearance ? { appearanceImages } : {}),
+      ...(request.forAppearance ? { appearanceImages, appearanceRigs } : {}),
     };
     this.selections.set(sourceToken, session);
 
@@ -291,7 +306,9 @@ export class ProjectResourceImportService {
             const id = visual.kind === 'image' ? byOriginal.get(visual.assetId) : undefined;
             return id ? [{ semanticId: part.source.sourceId, imageId: id }] : [];
           }) : [];
-          return whole || parts.length ? [{ id: character.id, name: character.name, ...(whole ? { whole } : {}), parts }] : [];
+          const rig = appearanceRigs.get(character.id);
+          return whole || parts.length || rig ? [{ id: character.id, name: character.name, ...(whole ? { whole } : {}),
+            ...(rig ? { rig } : {}), parts }] : [];
         }),
       } : {}),
     });
@@ -324,10 +341,16 @@ export class ProjectResourceImportService {
       ...request.input.choices.map(({ assetId }) => assetId),
       ...Object.values(request.input.legacyFaceChoices ?? {}).filter(id => id !== 'default'),
     ]);
+    const rig = request.input.rigDonorId ? session.appearanceRigs?.get(request.input.rigDonorId) : undefined;
+    if (request.input.rigDonorId && !rig) throw new Error('此来源没有可借用的完整图片骨骼。');
+    for (const part of rig?.parts ?? []) {
+      const visual = resolveCharacterPartVisualSource(part);
+      if (visual.kind === 'image') rowIds.add(visual.assetId);
+    }
     const rows = [...(session.appearanceImages?.values() ?? [])].filter(row => rowIds.has(row.preview.id));
     if (!rows.length) throw new Error('没有选择来源工程的图片。');
     const project = { ...request.project, assets: [...request.project.assets, ...rows.map(row => row.preview)] };
-    return { rows, project, plan: planCharacterAppearance(project, request.input) };
+    return { rows, rig, project, plan: planCharacterAppearance(project, request.input, undefined, rig) };
   }
 
   planExternalAppearance(request: ExternalAppearancePlanRequest): ExternalAppearancePlanResponse {
@@ -335,9 +358,10 @@ export class ProjectResourceImportService {
       const session = this.appearanceSession(request.projectRoot, request.sourceToken);
       this.assertTargetSnapshot(session.targetRoot, request.project, request.baseRevision, request.openInstanceId);
       const { project: candidateBase, plan } = this.appearanceCandidate(session, request);
-      const { project, ...summary } = plan;
+      const { project, skippedLayers, ...summary } = plan;
       return { ok: true, ...summary, legacyFaces: summary.legacyFaces.map(face => ({ ...face, labels: [...face.labels] })),
-        shotIds: [...summary.shotIds], layerIds: [...summary.layerIds], hasChanges: project !== candidateBase };
+        shotIds: [...summary.shotIds], layerIds: [...summary.layerIds],
+        ...(skippedLayers ? { skippedLayers: [...skippedLayers] } : {}), hasChanges: project !== candidateBase };
     } catch (error) { return { ok: false, message: error instanceof Error ? error.message : '无法预演跨项目换源。' }; }
   }
 
@@ -353,7 +377,7 @@ export class ProjectResourceImportService {
       if (!this.pathService.same(session.targetRoot, this.pathService.resolve(request.projectRoot))) {
         throw new Error('换源工程会话不匹配。');
       }
-      const { plan, project: candidateBase, rows } = this.appearanceCandidate(session, request);
+      const { plan, project: candidateBase, rows, rig } = this.appearanceCandidate(session, request);
       assertCharacterAppearanceConfirmed(plan);
       const current = (root: string) => {
         const snapshot = this.getCurrentProjectSnapshot(root);
@@ -410,7 +434,7 @@ export class ProjectResourceImportService {
                 const input = request.input;
                 const converted = { ...input, choices: input.choices.map(choice => ({ ...choice, assetId: remap.get(choice.assetId) ?? choice.assetId })),
                   legacyFaceChoices: Object.fromEntries(Object.entries(input.legacyFaceChoices ?? {}).map(([id, asset]) => [id, remap.get(asset) ?? asset])) };
-                const final = planCharacterAppearance(project, converted);
+                const final = planCharacterAppearance(project, converted, undefined, rig && remapBorrowedRigAssets(rig, id => remap.get(id) ?? id));
                 assertCharacterAppearanceConfirmed(final);
                 expected = final.project;
                 return final.project;

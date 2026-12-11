@@ -4,6 +4,7 @@ import { ProjectSchema } from '../domain/models/project';
 export const CharacterAppearanceShape = {
   characterId: z.uuid(),
   rigAppearance: z.enum(['whole', 'restore']).optional(),
+  rigDonorId: z.uuid().optional(),
   recoveryMapping: z.strictObject({ parts: z.record(z.uuid(), z.uuid()).optional(),
     bones: z.record(z.uuid(), z.uuid()).optional() }).optional(),
   scope: z.discriminatedUnion('kind', [
@@ -51,6 +52,7 @@ export const ExternalAppearancePlanResponseSchema = z.union([failure, z.strictOb
   affectedLayers: z.number(), overriddenLayers: z.number(), retainedFrozenLayers: z.number(), templateCount: z.number(),
   legacyFaces: z.array(z.strictObject({ sourceAssetId: z.uuid(), labels: z.array(z.string()), selection: z.string().nullable() })),
   hasChanges: z.boolean(),
+  skippedLayers: z.array(z.strictObject({ layerId: z.uuid(), name: z.string(), reason: z.string() })).optional(),
   performance: z.strictObject({ pausedTracks: z.number(), pausedActions: z.number(), restoredTracks: z.number(),
     restoredActions: z.number(), pausedAttachments: z.number(), retainedAttachments: z.number(),
     mappedParts: z.number(), mappedBones: z.number(), conflicts: z.array(z.string()) }).optional(),

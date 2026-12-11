@@ -1140,8 +1140,18 @@ export const RiglessCharacterAppearanceSchema = z.strictObject({
 });
 export type RiglessCharacterAppearance = z.infer<typeof RiglessCharacterAppearanceSchema>;
 
+/** Raster rig structure used by appearance replacement, without the donor's
+ * logical identity, voice, expressions, or performance library. */
+export const BorrowedRigSchema = z.strictObject({
+  parts: z.array(CharacterPartCurrentSchema).min(1),
+  bones: CharacterBonesSchema,
+  sourceRootTransform: CharacterPartTransformV22Schema,
+}).superRefine(validateCharacterBoneTree);
+export type BorrowedRig = z.infer<typeof BorrowedRigSchema>;
+
 const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safeExtend({
   riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
+  borrowedRig: BorrowedRigSchema.optional(),
   bodyPoses: bodyPoseLibrary(CharacterBodyPoseSchema),
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),

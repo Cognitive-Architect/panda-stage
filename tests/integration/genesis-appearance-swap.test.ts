@@ -129,7 +129,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   const { folder, root, service, project, rig, whole, torso, newWhole, newTorso, ownTorso, r1, w1, r2, w2 } = await scene();
   const files = await readdir(path.join(root, 'assets'));
   const projectFile = path.join(root, 'project.json');
-  for (const schemaVersion of [56, 57, 58]) {
+  for (const schemaVersion of [56, 57, 58, 59]) {
     await writeFile(projectFile, JSON.stringify({ ...project, schemaVersion }));
     expect((await service.openReadOnly(root)).project).toEqual(project);
     expect(JSON.parse(await readFile(projectFile, 'utf8')).schemaVersion).toBe(schemaVersion);
@@ -227,7 +227,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   await service.save(root, store.getSnapshot()!.project);
   const moved = path.join(folder, 'moved.pandastage');
   await rename(root, moved);
-  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(59);
+  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(60);
   const reopened = (await service.openReadOnly(moved)).project;
   expect(pickWhole(reopened)?.assetId).toBe(newWhole.id);
   expect(torsoVisual(reopened, 0, r1)?.assetId).toBe(newTorso.id);
@@ -720,4 +720,178 @@ it('rebinds parked Part and Bone tracks to changed IDs only when semantic regist
   expect(partial?.parkedRigPerformance?.motion?.tracks.some(item => item.target.kind === 'character-bone' &&
     item.target.boneId === oldBone.id)).toBe(true);
   expect(partial?.shotMotion?.tracks.some(item => item.target.kind === 'character-bone' && item.target.boneId === freeBone.id)).toBe(true);
+});
+
+it('replaces an already flattened appearance without changing the other rig in a mixed shot', async () => {
+  const { root, service, project, rig, r1, newWhole, realSmile, newTorso, torso } = await scene();
+  const shotId = project.shots[0]!.id;
+  const placement = new LayerService().createFromAdaptiveCharacter(project, shotId, rig.id, { x: 420, y: 490 });
+  const scope = { kind: 'instance' as const, shotId, layerId: r1 };
+  const whole = (assetId: string) => [{ slot: { kind: 'whole' as const }, assetId }];
+  const first = planCharacterAppearance(placement.project, { characterId: rig.id, scope, rigAppearance: 'whole', choices: whole(newWhole.id) });
+  await service.save(root, first.project);
+  const reopened = (await service.openReadOnly(root)).project;
+  const second = planCharacterAppearance(reopened, { characterId: rig.id, scope, choices: whole(realSmile.id) });
+  expect(second.layerIds).toEqual([r1]);
+  const flat = second.project.shots[0]!.layers.find(layer => layer.id === r1)!;
+  expect(flat.characterAppearance?.rigless).toMatchObject({ assetId: realSmile.id });
+  expect(flat.characterAppearance?.whole).toBeUndefined();
+  expect(flat.parkedRigPerformance).toEqual(reopened.shots[0]!.layers.find(layer => layer.id === r1)?.parkedRigPerformance);
+  const mixed = planCharacterAppearance(second.project, { characterId: rig.id, scope: { kind: 'shot', shotId },
+    choices: [{ slot: { kind: 'part', partId: torso.partId }, assetId: newTorso.id }] });
+  expect(mixed.layerIds).toEqual([placement.layer.id]);
+  expect(mixed.overriddenLayers).toBe(1);
+  const shot = mixed.project.shots[0]!;
+  const view = resolveShotVisualParts(mixed.project, shot, evaluateExportShotAtTime(mixed.project, shot, 100));
+  expect(view.find(layer => layer.ownerLayerId === r1)?.parts.map(part => part.assetId)).toEqual([realSmile.id]);
+  expect(view.find(layer => layer.ownerLayerId === placement.layer.id)?.parts.some(part => part.assetId === newTorso.id)).toBe(true);
+  expect(shot.dialogues).toEqual(project.shots[0]!.dialogues);
+  expect(mixed.project.shots[1]).toEqual(project.shots[1]);
+  const locked = new LayerService().setLocked(second.project, shotId, placement.layer.id, true);
+  const shared = planCharacterAppearance(locked, { characterId: rig.id,
+    choices: [{ slot: { kind: 'part', partId: torso.partId }, assetId: newTorso.id }] });
+  expect(shared.layerIds).not.toContain(placement.layer.id);
+  expect(shared.layerIds).not.toContain(r1);
+  const lockedShot = shared.project.shots[0]!;
+  const current = resolveShotVisualParts(shared.project, lockedShot, evaluateExportShotAtTime(shared.project, lockedShot, 100));
+  expect(current.find(layer => layer.ownerLayerId === placement.layer.id)?.parts.some(part => part.assetId === torso.assetId)).toBe(true);
+  expect(current.find(layer => layer.ownerLayerId === r1)?.parts.map(part => part.assetId)).toEqual([realSmile.id]);
+});
+
+it('archives a fresh edit without consuming a prior unresolved track across another downgrade and reopen', async () => {
+  const { root, service, project, rig, r1, newWhole, torso } = await scene();
+  const shotId = project.shots[0]!.id;
+  const scope = { kind: 'instance' as const, shotId, layerId: r1 };
+  const down = { characterId: rig.id, scope, rigAppearance: 'whole' as const,
+    choices: [{ slot: { kind: 'whole' as const }, assetId: newWhole.id }] };
+  const up = { characterId: rig.id, scope, rigAppearance: 'restore' as const, choices: [] };
+  const pause = planCharacterAppearance(project, down).project;
+  const changed = ProjectSchema.parse({ ...pause, characters: pause.characters.map(character => character.id === rig.id
+    ? { ...rig, parts: rig.parts.map(part => part.partId === torso.partId ? { ...part, restTransform: { ...part.restTransform, tx: 20 } } : part) }
+    : character) });
+  const partial = planCharacterAppearance(changed, up);
+  const owner = (p: Project) => p.shots[0]!.layers.find(item => item.id === r1)!;
+  expect(owner(partial.project).parkedRigPerformance?.motion?.tracks.length).toBeGreaterThan(0);
+  const fresh = rig.bones!.find(bone => bone.partId && bone.partId !== torso.partId)!;
+  const edited = new CharacterBoneService().applyBonePose(partial.project, { shotId, layerId: r1, boneId: fresh.id, timeMs: 500 },
+    { 'transform.rotationDeg': 11 });
+  const again = planCharacterAppearance(edited, down);
+  expect(owner(again.project).characterAppearance?.rigless).toBeTruthy();
+  expect(owner(again.project).parkedRigBacklog).toHaveLength(1);
+  expect(owner(again.project).shotMotion?.adaptiveBasis).toBeUndefined();
+  await service.save(root, again.project);
+  const reopened = (await service.openReadOnly(root)).project;
+  const restored = planCharacterAppearance(reopened, up);
+  expect(owner(restored.project).shotMotion?.tracks.some(track => track.target.kind === 'character-bone' &&
+    track.target.boneId === fresh.id && track.keys.some(key => key.value === 11))).toBe(true);
+  expect(owner(restored.project).parkedRigPerformance?.motion?.tracks.length).toBeGreaterThan(0);
+  expect(restored.project.shots[0]!.dialogues).toEqual(project.shots[0]!.dialogues);
+});
+
+it('uses captured compatibility on parent links even when the owner has no parked tracks', async () => {
+  const { root, service, project, rig, torso, newWhole, w2 } = await scene();
+  const shotId = project.shots[1]!.id;
+  const placement = new LayerService().createFromAdaptiveCharacter(project, shotId, rig.id, { x: 411, y: 490 });
+  const child = new LayerService().createFromAsset(placement.project, shotId, { version: 2, type: 'asset-image',
+    assetId: newWhole.id, position: { x: 580, y: 470 } });
+  const otherPart = rig.parts.find(item => item.partId !== torso.partId)!;
+  const serviceLayer = new LayerService();
+  const linked = serviceLayer.setParent(
+    serviceLayer.setParent(child.project, shotId, w2, placement.layer.id, 0, { kind: 'character-part', partId: torso.partId }),
+    shotId, child.layer.id, placement.layer.id, 0, { kind: 'character-part', partId: otherPart.partId });
+  const original = serviceLayer.setParentKey(linked, shotId, child.layer.id, 250, placement.layer.id,
+    { target: { kind: 'character-part', partId: torso.partId } });
+  const scope = { kind: 'instance' as const, shotId, layerId: placement.layer.id };
+  const paused = planCharacterAppearance(original, { characterId: rig.id, scope, rigAppearance: 'whole',
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] });
+  expect(paused.project.shots[1]!.layers.find(item => item.id === placement.layer.id)?.parkedRigPerformance).toBeUndefined();
+  const adjusted = ProjectSchema.parse({ ...paused.project, characters: paused.project.characters.map(character => character.id === rig.id
+    ? { ...rig, parts: rig.parts.map(part => part.partId === torso.partId ? { ...part, restTransform: { ...part.restTransform, tx: 30 } } : part) }
+    : character) });
+  await service.save(root, adjusted);
+  const restored = planCharacterAppearance((await service.openReadOnly(root)).project, { characterId: rig.id, scope, rigAppearance: 'restore', choices: [] });
+  const view = restored.project.shots[1]!;
+  expect(view.layers.find(item => item.id === w2)?.parkedRigParents).toHaveLength(1);
+  expect(view.layers.find(item => item.id === w2)?.parentAttachment).toBeUndefined();
+  const childResult = view.layers.find(item => item.id === child.layer.id);
+  expect(childResult?.parentAttachment?.target).toEqual({ kind: 'character-part', partId: otherPart.partId });
+  expect(childResult?.parentKeys?.[0]?.parentAttachment).toBeUndefined();
+  expect(childResult?.parkedRigParents?.[0]?.timeMs).toBe(250);
+  expect(evaluateExportShotAtTime(restored.project, view, 0).layers.find(item => item.id === w2)?.parentSpace).toBeDefined();
+});
+
+it('borrows a different project rig through the formal source transaction and retains only compatible motion', async () => {
+  const target = await scene();
+  const donor = await scene();
+  const donorRig = { ...donor.rig, parts: donor.rig.parts.map(part => part.partId === donor.torso.partId ? {
+    ...part, assetId: donor.newTorso.id, imageMapping: { ...part.imageMapping!, exportScale: 2 },
+    restTransform: { ...part.restTransform, tx: 72 },
+  } : part) };
+  const source = ProjectSchema.parse({ ...donor.project,
+    characters: donor.project.characters.map(character => character.id === donorRig.id ? donorRig : character) });
+  await donor.service.save(donor.root, source);
+  const shotId = target.project.shots[0]!.id;
+  const compatibleBone = target.rig.bones!.find(bone => bone.partId && bone.partId !== target.torso.partId)!;
+  const oldBone = target.rig.bones!.find(bone => bone.partId === target.torso.partId)!;
+  const editable = ProjectSchema.parse({ ...target.project, assets: target.project.assets.filter(asset => asset.id !== target.newTorso.id) });
+  const project = new CharacterBoneService().applyBonePose(editable, { shotId, layerId: target.r1, boneId: compatibleBone.id, timeMs: 250 },
+    { 'transform.rotationDeg': 9 });
+  await target.service.save(target.root, project);
+  const context = { projectRoot: target.root, project, baseRevision: 0, openInstanceId: 15 };
+  const snapshot = () => ({ project, revision: 0, openInstanceId: 15 });
+  const { AssetImportService } = await import('../../src/main/services/AssetImportService');
+  const importer = new AssetImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot });
+  const transfer = new ProjectResourceImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot,
+    appearanceTransactions: { importer, getSavedProject: () => project, settleRecoveredSave: () => true } });
+  const chosen = await transfer.selectSourceProject({ ...context, forAppearance: true }, donor.root);
+  if (!chosen.ok || chosen.status !== 'selected') throw new Error('Expected actual donor source');
+  expect(chosen.appearanceRoles?.find(role => role.id === donorRig.id)?.rig?.parts).toHaveLength(donorRig.parts.length);
+  const input = { characterId: target.rig.id, rigDonorId: donorRig.id, choices: [],
+    scope: { kind: 'instance' as const, shotId, layerId: target.r1 } };
+  const request = { ...context, input, sourceToken: chosen.sourceToken };
+  const plan = transfer.planExternalAppearance(request);
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.performance?.restoredTracks).toBeGreaterThan(0);
+  expect(plan.performance?.conflicts.length).toBeGreaterThan(0);
+  expect((await target.service.openReadOnly(target.root)).project).toEqual(project);
+  const result = await transfer.applyExternalAppearance({ ...request, operationId: randomUUID() });
+  if (!result.ok) throw new Error(result.message);
+  const saved = (await target.service.openReadOnly(target.root)).project;
+  const shot = saved.shots[0]!, layer = shot.layers.find(item => item.id === target.r1)!;
+  const imported = saved.assets.find(item => item.sha256 === donor.newTorso.sha256);
+  expect(imported).toBeDefined();
+  expect(layer.source).toEqual(project.shots[0]!.layers.find(item => item.id === target.r1)?.source);
+  expect(layer.characterAppearance?.rig).toBeTruthy();
+  expect(layer.shotMotion?.tracks.some(track => track.target.kind === 'character-bone' && track.target.boneId === compatibleBone.id)).toBe(true);
+  expect(layer.parkedRigPerformance?.motion?.tracks.some(track => track.target.kind === 'character-bone' && track.target.boneId === oldBone.id)).toBe(true);
+  const view = resolveShotVisualParts(saved, shot, evaluateExportShotAtTime(saved, shot, 250));
+  expect(view.find(visual => visual.ownerLayerId === layer.id)?.parts.some(part => part.assetId === imported!.id)).toBe(true);
+  expect(shot.dialogues).toEqual(project.shots[0]!.dialogues);
+  expect(saved.shots[1]).toEqual(project.shots[1]);
+  expect((await donor.service.openReadOnly(donor.root)).project).toEqual(source);
+  const exportBase = process.env.PANDA_G1671_OUTPUT;
+  if (exportBase) {
+    await cp(target.root, path.join(exportBase, 'borrowed'), { recursive: true });
+    await target.service.save(target.root, project);
+    await cp(target.root, path.join(exportBase, 'before'), { recursive: true });
+  }
+});
+
+it('selects a real in-project donor as a shared appearance and restores the canonical rig without editing the donor', async () => {
+  const { project, rig, r1, r2 } = await scene();
+  const images = new Map(project.assets.flatMap(asset => asset.kind === 'image' && asset.name.startsWith('rig-')
+    ? [[asset.name.slice(4), asset] as const] : []));
+  const created = createGenesisActor(project, { name: '备选演员', template: 'rig', placeholder: false, color: 'jade' }, images);
+  const borrowed = planCharacterAppearance(created.project, { characterId: rig.id, rigDonorId: created.character.id, choices: [] });
+  expect(borrowed.layerIds).toEqual(expect.arrayContaining([r1, r2]));
+  expect(borrowed.project.characters.find(character => character.id === created.character.id)).toEqual(created.character);
+  const owner = borrowed.project.characters.find(character => character.id === rig.id);
+  expect(owner?.mode === 'adaptive-parts' && owner.borrowedRig?.parts).toHaveLength(rig.parts.length);
+  for (const shot of borrowed.project.shots) {
+    expect(shot.dialogues).toEqual(created.project.shots.find(item => item.id === shot.id)?.dialogues);
+    expect(resolveShotVisualParts(borrowed.project, shot, evaluateExportShotAtTime(borrowed.project, shot, 250)).length).toBeGreaterThan(0);
+  }
+  const restored = planCharacterAppearance(borrowed.project, { characterId: rig.id, rigAppearance: 'restore', choices: [] });
+  expect(restored.project.characters.find(character => character.id === rig.id)).toEqual(rig);
+  expect(restored.project.characters.find(character => character.id === created.character.id)).toEqual(created.character);
 });

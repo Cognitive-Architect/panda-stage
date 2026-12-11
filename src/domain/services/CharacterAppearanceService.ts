@@ -1,3 +1,4 @@
+import type { BorrowedRig } from '../models/character';
 import {
   CharacterPartImageMappingSchema, resolveCharacterPartVisualSource,
   type Character, type CharacterPart, type CharacterPartVisualSource,
@@ -5,7 +6,7 @@ import {
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
-import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { activeRiglessAppearance, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { planRigAppearance } from './CharacterPerformanceSwapService';
 import { isBundledGenesisFace } from './genesis-face-art';
 
@@ -31,6 +32,7 @@ export type CharacterAppearanceScope =
 export interface CharacterAppearanceInput {
   scope?: CharacterAppearanceScope;
   rigAppearance?: 'whole' | 'restore';
+  rigDonorId?: string;
   recoveryMapping?: { parts?: Readonly<Record<string, string>>; bones?: Readonly<Record<string, string>> };
   characterId: string;
   choices: readonly CharacterAppearanceChoice[];
@@ -178,6 +180,7 @@ export interface CharacterAppearancePlan {
   shotIds: readonly string[];
   affectedLayers: number;
   layerIds: readonly string[];
+  skippedLayers?: readonly { layerId: string; name: string; reason: string }[];
   overriddenLayers: number;
   retainedFrozenLayers: number;
   templateCount: number;
@@ -327,15 +330,34 @@ function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
   if (!shot || !owners?.length) throw new Error('找不到所选镜头中的角色出场。');
   const faces = new Map<string, LegacyFaceReplacement>();
   const layerIds: string[] = [];
+  const skippedLayers: NonNullable<CharacterAppearancePlan['skippedLayers']>[number][] = [];
+  const keys = input.choices.map(choice => choice.slot.kind === 'whole' ? 'whole' : choice.slot.partId);
+  if (new Set(keys).size !== keys.length) throw new Error('同一个外观部件不能重复替换。');
   let overriddenLayers = 0, retainedFrozenLayers = 0;
   const layers = shot.layers.map(layer => {
     if (!owners.includes(layer)) return layer;
     const previous = resolveLayerCharacter(project, layer);
     if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
-    const choices = layer.locked ? [] : input.choices.filter(({ slot }) =>
-      slot.kind === 'whole' || !layer.characterPartOverrides?.[slot.partId]?.visual);
-    if (choices.length !== input.choices.length) overriddenLayers++;
+    const definition = project.characters.find(item => item.id === input.characterId);
+    const currentWhole = activeRiglessAppearance(definition, layer);
+    const choices = layer.locked ? [] : input.choices.filter(({ slot, assetId }) => {
+      if (slot.kind === 'whole' ? previous.mode !== 'single-image' :
+        previous.mode !== 'adaptive-parts' || layer.characterPartOverrides?.[slot.partId]?.visual) return false;
+      return !characterAppearanceCandidateProblem(project, previous, slot, assetId);
+    });
+    if (choices.length !== input.choices.length) {
+      overriddenLayers++;
+      skippedLayers.push({ layerId: layer.id, name: layer.name, reason: layer.locked ? '已锁定' :
+        currentWhole ? '当前为整图，不能替换骨骼部件' : '保留私有或不兼容部件' });
+    }
     if (!choices.length) return layer;
+    if (currentWhole && choices.some(choice => choice.slot.kind === 'whole')) {
+      const rigless = { ...currentWhole, assetId: choices[0]!.assetId,
+        framing: { ...currentWhole.framing, ...input.wholeAdjustment } };
+      if (JSON.stringify(rigless) === JSON.stringify(currentWhole)) return layer;
+      layerIds.push(layer.id);
+      return { ...layer, characterAppearance: { ...layer.characterAppearance, rigless } };
+    }
     const effect = planAppearanceDefinition(project, previous, { ...input, choices });
     for (const face of effect.legacyFaces) {
       const existing = faces.get(face.sourceAssetId);
@@ -353,11 +375,11 @@ function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
     ...project, shots: project.shots.map(entry => entry === shot ? { ...shot, layers } : entry), updatedAt: now().toISOString(),
   }) : project;
   return { project: candidate, shotIds: layerIds.length ? [shot.id] : [], layerIds, affectedLayers: layerIds.length,
-    overriddenLayers, retainedFrozenLayers, templateCount: 0, legacyFaces };
+    overriddenLayers, retainedFrozenLayers, templateCount: 0, legacyFaces, skippedLayers };
 }
 
 export function planCharacterAppearance(
-  project: Project, input: CharacterAppearanceInput, now = () => new Date(),
+  project: Project, input: CharacterAppearanceInput, now = () => new Date(), donorGeometry?: BorrowedRig,
 ): CharacterAppearancePlan {
   if (input.rigAppearance === 'restore' && input.choices.length) {
     const restored = planRigAppearance(project, { ...input, choices: [], legacyFaceChoices: undefined }, now);
@@ -367,10 +389,13 @@ export function planCharacterAppearance(
       layerIds: [...new Set([...restored.layerIds, ...art.layerIds])],
       affectedLayers: new Set([...restored.layerIds, ...art.layerIds]).size };
   }
-  if (input.rigAppearance) return planRigAppearance(project, input, now);
+  if (input.rigAppearance || input.rigDonorId) return planRigAppearance(project, input, now, donorGeometry);
   if (input.scope && input.scope.kind !== 'project') return planScopedAppearance(project, input, input.scope, now);
   const previous = project.characters.find(({ id }) => id === input.characterId);
   if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
+  if (previous.mode === 'adaptive-parts' && previous.riglessAppearance && input.choices.some(choice => choice.slot.kind === 'whole')) {
+    return planRigAppearance(project, { ...input, rigAppearance: 'whole' }, now);
+  }
   const { next, swappedParts, legacyFaces } = planAppearanceDefinition(project, previous, input);
   verifyLegacyChoices(input, legacyFaces);
   const shotIds: string[] = [], layerIds: string[] = [];
@@ -378,8 +403,26 @@ export function planCharacterAppearance(
   const referencesTarget = (layer: Layer) =>
     layer.source.kind === 'character' && layer.source.characterId === previous.id;
   const replaceLayer = (layer: Layer, count: boolean, hasTimedOverride = false): Layer => {
-    if (!referencesTarget(layer)) return layer;
+    if (!referencesTarget(layer) || next === previous) return layer;
     const privateAppearance = layer.characterAppearance;
+    if (activeRiglessAppearance(previous, layer)) {
+      if (count) overriddenLayers++;
+      return layer;
+    }
+    if (layer.locked) {
+      if (count) overriddenLayers++;
+      const base = previous.mode === 'single-image' && previous.baseAssetId ? image(project, previous.baseAssetId) : undefined;
+      const pinned = previous.mode === 'single-image' && !previous.singleImageFraming && base ? {
+        ...previous, singleImageFraming: { width: base.width, height: base.height, ...DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT },
+      } : previous;
+      const appearance = layerAppearancePatch(layer, next, { next: pinned, legacyFaces: [],
+        swappedParts: new Map([...swappedParts].map(([id, pair]) => [id, { old: pair.next, next: pair.old }])) });
+      return { ...layer, characterAppearance: { ...appearance, ...privateAppearance,
+        partImages: privateAppearance?.partImages ? { ...appearance.partImages, ...privateAppearance.partImages } : appearance.partImages,
+        expressionImages: privateAppearance?.expressionImages ? { ...appearance.expressionImages, ...privateAppearance.expressionImages } : appearance.expressionImages,
+        poseImages: privateAppearance?.poseImages ? { ...appearance.poseImages, ...privateAppearance.poseImages } : appearance.poseImages,
+      } };
+    }
     const hasPrivatePart = [...swappedParts.keys()].some(id =>
       layer.characterPartOverrides?.[id]?.visual || privateAppearance?.partImages?.[id]);
     if (count && (hasTimedOverride || hasPrivatePart || privateAppearance?.whole ||
@@ -395,9 +438,11 @@ export function planCharacterAppearance(
   const shots = project.shots.map((shot) => {
     const count = shot.layers.filter(referencesTarget).length;
     if (!count) return shot;
-    shotIds.push(shot.id);
-    affectedLayers += count;
-    layerIds.push(...shot.layers.filter(referencesTarget).map(layer => layer.id));
+    const applied = next === previous ? [] : shot.layers.filter(layer =>
+      referencesTarget(layer) && !layer.locked && !activeRiglessAppearance(previous, layer));
+    if (applied.length) shotIds.push(shot.id);
+    affectedLayers += applied.length;
+    layerIds.push(...applied.map(layer => layer.id));
     const timed = new Set(shot.timelineEvents.flatMap(event =>
       event.type === 'character-part-attachment' && swappedParts.has(event.partId) ? [event.layerId] : []));
     const layers = shot.layers.map((layer) => replaceLayer(layer, true, timed.has(layer.id)));

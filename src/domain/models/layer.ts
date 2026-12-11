@@ -13,7 +13,7 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
-import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema } from './character';
+import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema, BorrowedRigSchema } from './character';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
 import { CharacterActionEventSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
 export { CharacterPartInstanceVisualSchema };
@@ -324,16 +324,18 @@ export const CharacterPartInstanceOverrideSchema = z.strictObject({
 export type CharacterPartInstanceOverride = z.infer<typeof CharacterPartInstanceOverrideSchema>;
 
 /** Appearance only: the Layer still targets its existing logical Character. */
+const AppearancePartImagesSchema = z.record(IdSchema, z.strictObject({
+  kind: z.literal('image'), assetId: IdSchema, imageMapping: CharacterPartImageMappingSchema,
+}));
 const LayerCharacterAppearanceSchema = z.strictObject({
   whole: z.strictObject({ assetId: IdSchema, framing: SingleImageFramingSchema }).optional(),
-  partImages: z.record(IdSchema, z.strictObject({
-    kind: z.literal('image'), assetId: IdSchema, imageMapping: CharacterPartImageMappingSchema,
-  })).optional(),
+  partImages: AppearancePartImagesSchema.optional(),
   expressionImages: z.record(IdSchema, IdSchema).optional(),
   poseImages: z.record(IdSchema, IdSchema).optional(),
   mouthOpenAssetId: IdSchema.optional(),
   /** false explicitly returns this occurrence to its rig while the shared role is rigless. */
   rigless: z.union([RiglessCharacterAppearanceSchema, z.literal(false)]).optional(),
+  rig: z.union([BorrowedRigSchema, z.literal(false)]).optional(),
 });
 
 export type LayerCharacterAppearance = z.infer<typeof LayerCharacterAppearanceSchema>;
@@ -341,12 +343,14 @@ export type LayerCharacterAppearance = z.infer<typeof LayerCharacterAppearanceSc
 const ParkedRigPerformanceSchema = z.strictObject({
   motion: ShotMotionSchema.optional(),
   overrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
+  appearancePartImages: AppearancePartImagesSchema.optional(),
   bonePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
   locks: CharacterEndEffectorLocksSchema.optional(),
   events: z.array(z.union([CharacterActionEventSchema, CharacterPartAttachmentEventSchema])),
   /** Basis identity by meaningful target, not by a display label. */
   partSemantics: z.record(IdSchema, z.string()),
   partRest: z.record(IdSchema, z.string()),
+  registeredPartImages: z.record(IdSchema, IdSchema).optional(),
   boneRest: z.record(IdSchema, z.string()),
   boneParts: z.record(IdSchema, IdSchema),
   boneParents: z.record(IdSchema, IdSchema.nullable()),
@@ -385,8 +389,10 @@ export const LayerSchema = z
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
     parkedRigPerformance: ParkedRigPerformanceSchema.optional(),
+    parkedRigBacklog: z.array(ParkedRigPerformanceSchema).optional(),
     parkedRigParents: z.array(z.strictObject({
       parentId: IdSchema, timeMs: MillisecondsSchema.optional(),
+      targetSemantic: z.string().optional(), targetRest: z.string().optional(),
       attachment: LayerParentAttachmentSchema, originalOffset: LayerSpaceMatrixSchema.optional(),
       fallbackOffset: LayerSpaceMatrixSchema,
     })).optional(),
@@ -425,11 +431,12 @@ export const LayerSchema = z
   .superRefine((layer, context) => {
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
-    if (layer.parkedRigPerformance) {
+    for (const parked of [layer.parkedRigPerformance, ...(layer.parkedRigBacklog ?? [])]) {
+      if (!parked) continue;
       if (layer.source.kind !== 'character' ||
-          layer.parkedRigPerformance.events.some(event => event.layerId !== layer.id) ||
-          layer.parkedRigPerformance.motion?.tracks.some(track => track.target.kind === 'layer' || track.target.layerId !== layer.id) ||
-          layer.parkedRigPerformance.motion?.adaptiveBasis?.parts.some(part => part.target.layerId !== layer.id)) {
+          parked.events.some(event => event.layerId !== layer.id) ||
+          parked.motion?.tracks.some(track => track.target.kind === 'layer' || track.target.layerId !== layer.id) ||
+          parked.motion?.adaptiveBasis?.parts.some(part => part.target.layerId !== layer.id)) {
         context.addIssue({ code: 'custom', path: ['parkedRigPerformance'], message: 'Parked performance must belong to this Character layer.' });
       }
     }

@@ -1,3 +1,4 @@
+import { BorrowedRigSchema } from '../domain/models/character';
 import { ImageAssetSchema } from '../domain/models/asset';
 import { z } from 'zod';
 import {
@@ -168,7 +169,7 @@ export const ProjectResourceImportChooseResponseSchema = z.union([
       items: z.array(ProjectResourceImportOptionSchema).max(2_000),
       appearanceImages: z.array(ImageAssetSchema).optional(),
       appearanceRoles: z.array(z.strictObject({
-        id: IdSchema, name: z.string(), whole: IdSchema.optional(),
+        id: IdSchema, name: z.string(), whole: IdSchema.optional(), rig: BorrowedRigSchema.optional(),
         parts: z.array(z.strictObject({ semanticId: z.string(), imageId: IdSchema })),
       })).optional(),
     })

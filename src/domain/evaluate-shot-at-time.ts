@@ -1,4 +1,4 @@
-import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
+import { resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
@@ -921,9 +921,8 @@ export function evaluateShotAtTime(
       const characterId = layer.source.kind === 'character'
         ? layer.source.characterId
         : undefined;
-      const character = characterId
-        ? project.characters.find((candidate) => candidate.id === characterId)
-        : undefined;
+      const rawCharacter = characterId ? project.characters.find(candidate => candidate.id === characterId) : undefined;
+      const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
       // #1449: an instance-scoped action copy is only playable by the Layer
       // that owns it. A foreign reference degrades to the shared origin action
       // and never silently shares the private copy.
@@ -1199,8 +1198,9 @@ function applyEndEffectorLocks(
     if (source.kind !== 'character') continue;
     const adaptiveBasis = layer.shotMotion?.adaptiveBasis;
     if (!adaptiveBasis) continue;
-    const character = project.characters.find(({ id }) => id === source.characterId);
-    if (character?.mode !== 'adaptive-parts' || !character.bones?.length) continue;
+    const raw = project.characters.find(({ id }) => id === source.characterId);
+    const character = raw?.mode === 'adaptive-parts' ? resolveEffectiveRig(raw, layer) : undefined;
+    if (!character?.bones?.length) continue;
     candidates.set(layer.id, {
       character,
       locks: activeLocks,

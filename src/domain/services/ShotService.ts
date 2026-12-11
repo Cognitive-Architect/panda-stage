@@ -1,3 +1,6 @@
+import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
+import { parkedRigRecords } from '../selectors/parkedRigResources';
+import type { ParkedRigPerformance } from '../models/layer';
 import type { CharacterNodeId } from '../models/animationCore';
 import {
   ProjectSchema,
@@ -190,7 +193,7 @@ function cloneShotContent(
     content.dialogues.map((dialogue) => [dialogue.id, allocateId()]),
   );
   const eventIds = new Map(
-    [...content.timelineEvents, ...content.layers.flatMap(layer => layer.parkedRigPerformance?.events ?? [])]
+    [...content.timelineEvents, ...content.layers.flatMap(layer => parkedRigRecords(layer).flatMap(record => record.events))]
       .map(event => [event.id, allocateId()]),
   );
   const cameraOverrideIds = new Map(
@@ -299,11 +302,13 @@ function cloneShotContent(
         ...cloned,
         id: layerId,
         ...remapLayerMotionOwner(cloned, layerId),
-        ...(cloned.parkedRigPerformance ? { parkedRigPerformance: {
-          ...cloned.parkedRigPerformance,
-          motion: cloned.parkedRigPerformance.motion ? remapShotMotionOwner(cloned.parkedRigPerformance.motion, layerId) : undefined,
-          events: cloned.parkedRigPerformance.events.map(event => ({ ...event, id: eventIds.get(event.id)!, layerId })),
-        } } : {}),
+        ...(() => {
+          const [parkedRigPerformance, ...rest] = parkedRigRecords(cloned).map(record => ({ ...record,
+            motion: record.motion ? remapShotMotionOwner(record.motion, layerId) : undefined,
+            events: record.events.map(event => ({ ...event, id: eventIds.get(event.id)!, layerId })),
+          }));
+          return { ...(parkedRigPerformance ? { parkedRigPerformance } : {}), ...(rest.length ? { parkedRigBacklog: rest } : {}) };
+        })(),
       };
     }),
     backgroundLayerId:
@@ -605,10 +610,19 @@ export function buildShotFromTemplateSnapshot(
         : undefined;
       const scoped = layer.characterAppearance;
       const assetId = (id: string) => remap.assetId?.(id) ?? id;
+      const borrowed = scoped?.rig && remapBorrowedRigAssets(scoped.rig, assetId);
       const characterAppearance = scoped && characterSourceId ? {
         ...scoped,
         ...(scoped.whole ? { whole: { ...scoped.whole, assetId: assetId(scoped.whole.assetId) } } : {}),
         ...(scoped.rigless ? { rigless: { ...scoped.rigless, assetId: assetId(scoped.rigless.assetId) } } : {}),
+        ...(borrowed ? { rig: {
+          ...borrowed,
+          parts: borrowed.parts.map(part => ({ ...part,
+            partId: remap.partId?.(characterSourceId, part.partId) ?? part.partId })),
+          bones: borrowed.bones?.map(bone => ({
+            ...bone, ...(bone.partId ? { partId: remap.partId?.(characterSourceId, bone.partId) ?? bone.partId } : {}),
+          })),
+        } } : {}),
         ...(scoped.mouthOpenAssetId ? { mouthOpenAssetId: assetId(scoped.mouthOpenAssetId) } : {}),
         ...(scoped.expressionImages ? { expressionImages: Object.fromEntries(Object.entries(scoped.expressionImages)
           .map(([id, image]) => [remap.expressionId?.(characterSourceId, id) ?? id, assetId(image)])) } : {}),
@@ -617,14 +631,16 @@ export function buildShotFromTemplateSnapshot(
         ...(scoped.partImages ? { partImages: Object.fromEntries(Object.entries(scoped.partImages)
           .map(([id, visual]) => [remap.partId?.(characterSourceId, id) ?? id, { ...visual, assetId: assetId(visual.assetId) }])) } : {}),
       } : undefined;
-      const parked = layer.parkedRigPerformance;
       const partId = (id: string) => characterSourceId && remap.partId ? remap.partId(characterSourceId, id) : id;
-      const parkedRigPerformance = parked && characterSourceId ? {
+      const mapParked = (parked: ParkedRigPerformance) => characterSourceId ? {
         ...parked,
         ...(parked.motion ? { motion: remapMotionDefinitions(parked.motion, characterSourceId, remap) } : {}),
         partSemantics: Object.fromEntries(Object.entries(parked.partSemantics).map(([id, value]) => [partId(id), value])),
+        ...(parked.registeredPartImages ? { registeredPartImages: Object.fromEntries(Object.entries(parked.registeredPartImages).map(([id, value]) => [partId(id), assetId(value)])) } : {}),
         partRest: Object.fromEntries(Object.entries(parked.partRest).map(([id, value]) => [partId(id), value])),
         boneParts: Object.fromEntries(Object.entries(parked.boneParts).map(([id, value]) => [id, partId(value)])),
+        ...(parked.appearancePartImages ? { appearancePartImages: Object.fromEntries(
+          Object.entries(parked.appearancePartImages).map(([id, visual]) => [partId(id), { ...visual, assetId: assetId(visual.assetId) }])) } : {}),
         ...(parked.overrides ? { overrides: Object.fromEntries(Object.entries(parked.overrides).map(([id, override]) =>
           [partId(id), override.visual ? { ...override, visual: { ...override.visual,
             source: remapPartVisualSource(override.visual.source, remap) } } : override])) } : {}),
@@ -633,11 +649,13 @@ export function buildShotFromTemplateSnapshot(
           : { ...event, partId: partId(event.partId), attachment: event.attachment.kind === 'source'
             ? { ...event.attachment, visual: { ...event.attachment.visual,
               source: remapPartVisualSource(event.attachment.visual.source, remap) } } : event.attachment }),
-      } : undefined;
+      } : parked;
+      const [parkedRigPerformance, ...parkedRigBacklog] = parkedRigRecords(layer).map(mapParked);
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
         ...(parkedRigPerformance ? { parkedRigPerformance } : {}),
+        ...(parkedRigBacklog.length ? { parkedRigBacklog } : {}),
         ...(layer.parkedRigParents ? { parkedRigParents: layer.parkedRigParents.map(entry => ({
           ...entry, attachment: { ...entry.attachment, target: remapAttachmentTargetDefinition(
             entry.attachment.target, parentCharacterSourceId(entry.parentId), remap) },

@@ -1,4 +1,5 @@
-import { resolveCharacterPartVisualSource, type Character, type AdaptivePartsCharacter, type RiglessCharacterAppearance } from '../models/character';
+import { isBundledGenesisFace } from '../services/genesis-face-art';
+import { resolveCharacterPartVisualSource, type Character, type AdaptivePartsCharacter, type RiglessCharacterAppearance, type BorrowedRig } from '../models/character';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
 import type { Project } from '../models/project';
 
@@ -6,6 +7,23 @@ export function activeRiglessAppearance(character: Character | undefined, layer:
   if (character?.mode !== 'adaptive-parts') return undefined;
   const scoped = layer.characterAppearance?.rigless;
   return scoped === false ? undefined : scoped ?? character.riglessAppearance;
+}
+
+export function effectiveRigGeometry(character: AdaptivePartsCharacter, layer: Pick<Layer, 'characterAppearance'>): BorrowedRig | undefined {
+  const scope = layer.characterAppearance?.rig;
+  return scope === false ? undefined : scope ?? character.borrowedRig;
+}
+
+export function resolveEffectiveRig(character: AdaptivePartsCharacter, layer: Pick<Layer, 'characterAppearance'>): AdaptivePartsCharacter {
+  const rig = effectiveRigGeometry(character, layer);
+  if (!rig) return character;
+  const partIds = new Set(rig.parts.map(({ partId }) => partId));
+  const canFace = character.faceBinding && partIds.has(character.faceBinding.targetPartId);
+  return { ...character, ...rig, borrowedRig: rig, vectorSkins: undefined, armChain: undefined, armChains: undefined,
+    headMotionBinding: undefined,
+    faceBinding: canFace ? { ...character.faceBinding!, replacePartIds: character.faceBinding!.replacePartIds.filter(id => partIds.has(id)) } : undefined,
+    actions: character.actions?.filter(action => !('kind' in action) || action.tracks.every(track => partIds.has(track.partId))),
+  };
 }
 
 /** Rigless view keeps every formal slot ID so authored expression and mouth events
@@ -27,13 +45,29 @@ function riglessProjection(character: AdaptivePartsCharacter, art: RiglessCharac
 }
 
 /** Appearance projection only. Identity, controls, motions and authored IDs remain on the Character. */
-export function resolveLayerCharacter(project: Pick<Project, 'characters'>, layer: Pick<Layer, 'source' | 'characterAppearance'>): Character | undefined {
+export function resolveLayerCharacter(project: Pick<Project, 'characters'> & Partial<Pick<Project, 'assets'>>, layer: Pick<Layer, 'source' | 'characterAppearance'>): Character | undefined {
   const source = layer.source;
   if (source.kind !== 'character') return;
-  const character = project.characters.find(item => item.id === source.characterId);
+  let character = project.characters.find(item => item.id === source.characterId);
   if (character?.mode === 'adaptive-parts') {
     const rigless = activeRiglessAppearance(character, layer);
     if (rigless) return riglessProjection(character, rigless);
+    const applied = resolveEffectiveRig(character, layer);
+    const head = applied.borrowedRig && applied.parts.find(part => part.partId === applied.faceBinding?.targetPartId);
+    const visual = head && resolveCharacterPartVisualSource(head);
+    if (visual?.kind === 'image' && project.assets) {
+      const assets = project.assets;
+      const replace = (id: string | undefined) => {
+        const asset = assets.find(item => item.id === id);
+        return asset?.kind === 'image' && isBundledGenesisFace(asset, 'rig');
+      };
+      character = { ...applied,
+        expressions: applied.expressions?.map(entry => !entry.visualSource && replace(entry.assetId) ? { ...entry, assetId: visual.assetId } : entry),
+        mouthOpenAssetId: !applied.mouthOpenVisualSource && replace(applied.mouthOpenAssetId) ? visual.assetId : applied.mouthOpenAssetId,
+        mouthPoseSet: applied.mouthPoseSet && { ...applied.mouthPoseSet, poses: applied.mouthPoseSet.poses.map(pose =>
+          pose.source.kind === 'image' && replace(pose.source.assetId) ? { ...pose, source: { kind: 'image', assetId: visual.assetId } } : pose) },
+      };
+    } else character = applied;
   }
   if (!character || character.mode === 'composite' || !layer.characterAppearance) return character;
   return projectCharacterAppearance(character, layer.characterAppearance);
@@ -76,8 +110,21 @@ export function* layerAppearanceAssetIds(appearance: LayerCharacterAppearance | 
   if (!appearance) return;
   if (appearance.whole) yield appearance.whole.assetId;
   if (appearance.rigless) yield appearance.rigless.assetId;
+  if (appearance.rig) for (const part of appearance.rig.parts) {
+    const source = resolveCharacterPartVisualSource(part);
+    if (source.kind === 'image') yield source.assetId;
+  }
   if (appearance.mouthOpenAssetId) yield appearance.mouthOpenAssetId;
   yield* Object.values(appearance.expressionImages ?? {});
   yield* Object.values(appearance.poseImages ?? {});
   for (const part of Object.values(appearance.partImages ?? {})) yield part.assetId;
+}
+
+export function remapBorrowedRigAssets(rig: BorrowedRig, remap: (id: string) => string): BorrowedRig {
+  return { ...rig, parts: rig.parts.map(part => {
+    const visual = resolveCharacterPartVisualSource(part);
+    if (visual.kind !== 'image') return part;
+    const assetId = remap(visual.assetId);
+    return { ...part, assetId, ...(part.visualSource ? { visualSource: { ...visual, assetId } } : {}) };
+  }) };
 }

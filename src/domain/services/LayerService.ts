@@ -1,3 +1,4 @@
+import { parkedRigRecords } from '../selectors/parkedRigResources';
 import { resolveLayerAnimationTimeLink } from '../animation-time-link';
 import { layerAttachmentTargetKey, resolveLayerAttachmentLocalMatrix } from '../layer-attachment';
 import { layerAttachmentWorldMatrix } from '../layer-parent-space';
@@ -5579,15 +5580,17 @@ export class LayerService {
           }
         : {}),
       ...structuredClone(remapLayerMotionOwner(layer, duplicateId)),
-      ...(layer.parkedRigPerformance ? { parkedRigPerformance: {
-        ...structuredClone(layer.parkedRigPerformance),
-        motion: layer.parkedRigPerformance.motion ? remapShotMotionOwner(layer.parkedRigPerformance.motion, duplicateId) : undefined,
-        events: layer.parkedRigPerformance.events.map(event => {
-          const id = this.nextUniqueId(usedIds);
-          usedIds.add(id);
-          return { ...structuredClone(event), id, layerId: duplicateId };
-        }),
-      } } : {}),
+      ...(() => {
+        const [parkedRigPerformance, ...parkedRigBacklog] = parkedRigRecords(layer).map(record => ({
+          ...structuredClone(record), motion: record.motion ? remapShotMotionOwner(record.motion, duplicateId) : undefined,
+          events: record.events.map(event => {
+            const id = this.nextUniqueId(usedIds);
+            usedIds.add(id);
+            return { ...structuredClone(event), id, layerId: duplicateId };
+          }),
+        }));
+        return { ...(parkedRigPerformance ? { parkedRigPerformance } : {}), ...(parkedRigBacklog.length ? { parkedRigBacklog } : {}) };
+      })(),
       ...(layer.characterPartOverrides
         ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
         : {}),
