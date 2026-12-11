@@ -5,8 +5,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { EXPORT_PREPARATION_RENDER_SETTINGS, type PngSequenceOptions } from '../../shared/export-preparation-types';
-import { planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
-import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema } from '../../shared/export-output-profile';
+import { EXPORT_FPS, planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
+import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema, freezeVideoOutputProfile } from '../../shared/export-output-profile';
 import { Button } from '../ui/Button';
 import './export-options-dialog.css';
 
@@ -46,11 +46,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const shotIds = png && shot ? new Set([shot.id]) : undefined;
   const layerId = spriteSheet && targetLayerId ? targetLayerId : undefined;
   const range = ranged && png ? { startMs, endMs } : undefined;
+  const fps = png ? EXPORT_FPS : gif ? freezeVideoOutputProfile('gif', videoOutput).fps : videoOutput.fps;
   const scopeKey = JSON.stringify([preferences.format, shot?.id, layerId, range, project.updatedAt]);
   const shotId = shot?.id;
   const genesis = useMemo(() => genesisExportSummary(project, png && shotId ? new Set([shotId]) : undefined, {
-    imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined,
-  }), [project, shotId, png, gif, layerId, ranged, startMs, endMs]);
+    imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined, fps,
+  }), [project, shotId, png, gif, layerId, ranged, startMs, endMs, fps]);
   async function checkMedia() {
     const snapshot = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
@@ -182,7 +183,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
           <option value="1920">1920 × 1080</option>
           <option value="1280">1280 × 720</option>
         </select></label>
-        <label>帧率<select value={gif && videoOutput.fps === 60 ? 30 : videoOutput.fps} onChange={event => {
+        <label>帧率<select value={fps} onChange={event => {
           const fps = ExportOutputFpsSchema.parse(Number(event.target.value));
           setPreferences(value => ({ ...value, videoOutput: { ...videoOutput, fps } })); setError('');
         }}>

@@ -210,7 +210,7 @@ export function genesisExportMedia(project: Project, shotIds?: ReadonlySet<strin
 }
 
 export function genesisExportSummary(project: Project, shotIds?: ReadonlySet<string>,
-  options?: { layerId?: string; imagesOnly?: boolean; range?: { startMs: number; endMs: number } }) {
+  options?: { layerId?: string; imagesOnly?: boolean; fps?: number; range?: { startMs: number; endMs: number } }) {
   const shots = shotIds ? project.shots.filter(shot => shotIds.has(shot.id)) : project.shots;
   const inScope = (layer: { id: string; visible: boolean }) => layer.visible && (!options?.layerId || options.layerId === layer.id);
   const visual = shots.flatMap(shot => shot.layers.filter(layer => inScope(layer) && layer.visualPlaceholder));
@@ -218,7 +218,7 @@ export function genesisExportSummary(project: Project, shotIds?: ReadonlySet<str
     inScope(layer) && layer.source.kind === 'character' ? [layer.source.characterId] : [])));
   const roles = project.characters.filter(role => characters.has(role.id) && role.appearanceStatus === 'placeholder');
   const range = options?.range;
-  const faces = countGenesisOutputFaces(project, shots, options);
+  const faces = countGenesisOutputFaces(project, shots, { ...options, shotLocalClock: shotIds !== undefined });
   const preparedVoices = options?.imagesOnly ? 0 : shots.reduce((count, shot) =>
     count + shot.dialogues.filter(row => !!row.preparedAudio).length, 0);
   const arrangements = shots.flatMap(shot => (shot.creativeIntents ?? []).filter(row =>

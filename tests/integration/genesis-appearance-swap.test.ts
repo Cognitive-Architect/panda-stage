@@ -1233,3 +1233,68 @@ it('R03-A formal media uses the actual spoken mouth override, not the hidden old
   expect(resources(flat)).not.toContain(old);
   expect(resources(flat)).not.toContain(newHead.id);
 });
+
+it('R03-B counts only built-in faces drawn on actual short-range export frames', async () => {
+  const { project, rig, r1, r2, w1 } = await scene();
+  const { genesisExportSummary } = await import('../../src/domain/services/GenesisCompletionService');
+  const { iterateFormalProjectFrameSchedule, planPngSequenceFrames } = await import('../../src/shared/export-types');
+  const shotId = project.shots[0]!.id;
+  const speaking = new DialogueService().createManyTimed(project, { shotId, lines: [
+    { characterId: rig.id, speakerLayerId: r1, text: '先说一句。', startMs: 0, endMs: 450, durationMode: 'manual' },
+  ] }).project;
+  const open = rig.mouthOpenAssetId!;
+  const evidence = (p: Project, startMs: number, endMs: number, layerId = r1) => {
+    const range = { startMs, endMs };
+    const schedule = planPngSequenceFrames(p, { shotId, range, transparent: true });
+    const frames = [...schedule.frames()].map(({ shotLocalTimeMs: time }) => {
+      const evaluated = evaluateExportShotAtTime(p, schedule.shot, time, undefined, undefined, layerId);
+      const layer = evaluated.layers[0]!;
+      const drawn = layer.visible && layer.opacity > 0
+        ? resolveShotVisualParts(p, schedule.shot, evaluated)[0]?.activeFace?.assetId
+        : undefined;
+      return [time, drawn === open] as const;
+    });
+    return { frames, faces: genesisExportSummary(p, new Set([shotId]), { layerId, range }).faces };
+  };
+  expect(evidence(speaking, 310, 360)).toEqual({ frames: [[333, true]], faces: 1 });
+  expect(evidence(speaking, 250, 310)).toEqual({ frames: [[250, false], [291, false]], faces: 0 });
+  expect(evidence(speaking, 310, 360, w1)).toEqual({ frames: [[333, false]], faces: 0 });
+  const withEvents = (...events: Project['shots'][number]['timelineEvents']) => ProjectSchema.parse({
+    ...speaking,
+    shots: speaking.shots.map(shot => shot.id === shotId
+      ? { ...shot, timelineEvents: [...shot.timelineEvents, ...events] } : shot),
+  });
+  const hidden = withEvents(
+    { type: 'visibility', id: randomUUID(), layerId: r1, startMs: 325, endMs: 325, visible: false },
+    { type: 'visibility', id: randomUUID(), layerId: r1, startMs: 350, endMs: 350, visible: true },
+  );
+  expect(evidence(hidden, 310, 360)).toEqual({ frames: [[333, false]], faces: 0 });
+  const transparent = withEvents(
+    { type: 'opacity', id: randomUUID(), layerId: r1, startMs: 250, endMs: 325, from: 1, to: 0, easing: 'linear' },
+    { type: 'opacity', id: randomUUID(), layerId: r1, startMs: 350, endMs: 390, from: 0, to: 1, easing: 'linear' },
+  );
+  expect(evidence(transparent, 310, 360)).toEqual({ frames: [[333, false]], faces: 0 });
+  expect(evidence(transparent, 310, 400)).toEqual({ frames: [[333, false], [375, true]], faces: 1 });
+
+  // A Project-level 24 fps clock is not reset at an off-grid Shot boundary.
+  const secondId = project.shots[1]!.id;
+  const shifted = new ShotService().setDuration(project, shotId, 1510);
+  const twoShots = ProjectSchema.parse({
+    ...shifted,
+    shots: shifted.shots.map(shot => shot.id === secondId ? { ...shot, timelineEvents: [
+      ...shot.timelineEvents,
+      { type: 'mouth-cue', id: randomUUID(), layerId: r2, startMs: 331, endMs: 331, state: 'open' },
+      { type: 'mouth-cue', id: randomUUID(), layerId: r2, startMs: 341, endMs: 341, state: 'rest' },
+    ] } : shot),
+  });
+  const local = [...planPngSequenceFrames(twoShots, {
+    shotId: secondId, range: { startMs: 310, endMs: 360 }, transparent: true,
+  }).frames()];
+  const global = [...iterateFormalProjectFrameSchedule(twoShots)].filter(frame => frame.shotId === secondId &&
+    frame.shotLocalTimeMs >= 310 && frame.shotLocalTimeMs < 360);
+  expect(local.map(frame => frame.shotLocalTimeMs)).toEqual([333]);
+  expect(global.map(frame => frame.shotLocalTimeMs)).toEqual([323]);
+  expect(genesisExportSummary(twoShots, new Set([secondId]), { layerId: r2 }).faces).toBe(1);
+  expect(genesisExportSummary(twoShots, undefined, { layerId: r2 }).faces).toBe(0);
+  expect(genesisExportSummary(twoShots, undefined, { layerId: r2, fps: 60 }).faces).toBe(1);
+});
