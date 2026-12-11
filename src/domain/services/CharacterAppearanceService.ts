@@ -133,12 +133,12 @@ export interface LegacyFaceReplacement {
 }
 
 function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>>(
-  project: Project, character: T, defaultAssetId: string, choices: Readonly<Record<string, string>>, onlyAssetId?: string,
+  project: Project, character: T, defaultAssetId: string, choices: Readonly<Record<string, string>>,
 ): { character: T; affected: LegacyFaceReplacement[] } {
   const template = character.mode === 'adaptive-parts' ? 'rig' : 'image';
   const sources = new Map<string, Set<string>>();
   const register = (assetId: string | undefined, label: string) => {
-    if (!assetId || assetId === defaultAssetId || (onlyAssetId && onlyAssetId !== assetId) || !isBundledGenesisFace(image(project, assetId), template)) return;
+    if (!assetId || assetId === defaultAssetId || !isBundledGenesisFace(image(project, assetId), template)) return;
     const labels = sources.get(assetId) ?? new Set<string>();
     labels.add(label);
     sources.set(assetId, labels);
@@ -188,19 +188,102 @@ export function listGenesisFaceResources(project: Project, character: Character)
   return base ? replaceBundledFaces(project, character, base, {}).affected : [];
 }
 
-export function replaceGenesisFaceResource(project: Project, characterId: string, sourceAssetId: string, assetId: string): Project {
+/** The renderer takes projected face slots from the effective Character but its
+ * placement target from the frozen basis, when present. A frozen geometry is
+ * not itself a private face or a reason to forbid a compatible image override. */
+export function listLayerGenesisFaceResources(project: Project, layer: Layer): readonly LegacyFaceReplacement[] {
+  const character = resolveLayerCharacter(project, layer);
+  if (!character || character.mode === 'composite') return [];
+  if (character.mode === 'adaptive-parts') {
+    const partId = character.faceBinding?.targetPartId;
+    if (!partId) return [];
+    const basis = layer.shotMotion?.adaptiveBasis;
+    const hasTarget = basis ? basis.parts.some(part => part.visible && part.target.partId === partId)
+      : character.parts.some(part => part.partId === partId && part.visible);
+    if (!hasTarget) return [];
+  }
+  return listGenesisFaceResources(project, character);
+}
+
+export function planGenesisFaceResource(project: Project, characterId: string, sourceAssetId: string, assetId: string) {
   const role = project.characters.find(entry => entry.id === characterId);
   if (!role || role.mode === 'composite') throw new Error('角色不存在或不支持此表情换源。');
-  const base = genesisFaceDefault(role);
-  if (!base) throw new Error('找不到角色的默认脸。');
-  const layers = [...project.shots.flatMap(shot => shot.layers), ...(project.shotTemplates ?? []).flatMap(item => item.snapshot.layers)];
-  if (layers.some(layer => layer.source.kind === 'character' && layer.source.characterId === role.id &&
-    (layer.locked || layer.characterAppearance || layer.characterPartOverrides || layer.shotMotion?.adaptiveBasis))) {
-    throw new Error('存在锁定、私有或冻结的出场，请在角色外观中检查，不会批量覆盖。');
+  const replacement = image(project, assetId);
+  const old = image(project, sourceAssetId);
+  if (!replacement?.sha256 || !isBundledGenesisFace(old, role.mode === 'adaptive-parts' ? 'rig' : 'image') ||
+    isBundledGenesisFace(replacement, role.mode === 'adaptive-parts' ? 'rig' : 'image')) {
+    throw new Error('请选择项目内可核验的新表情图片，原内置外观不变。');
   }
-  const next = replaceBundledFaces(project, role, base, { [sourceAssetId]: assetId }, sourceAssetId);
-  if (!next.affected.length) throw new Error('原内置表情或口型已变化，请重新检查。');
-  return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry.id === role.id ? next.character : entry) });
+  const affected: { shotId: string; layerId: string }[] = [];
+  const retained: { layerId: string; name: string; reason: string }[] = [];
+  const originalHasResource = listGenesisFaceResources(project, role).some(item => item.sourceAssetId === sourceAssetId);
+  const accounted = (layer: Layer) => layer.source.kind === 'character' && layer.source.characterId === role.id;
+  const update = (layer: Layer, shotId: string): Layer => {
+    if (!accounted(layer)) return layer;
+    const face = listLayerGenesisFaceResources(project, layer).find(item => item.sourceAssetId === sourceAssetId);
+    if (!face) {
+      // The original definition is intentionally kept for restoration and editing.
+      if (originalHasResource) {
+        retained.push({ layerId: layer.id, name: layer.name, reason: '不是当前有效的表情／口型来源' });
+      }
+      return layer;
+    }
+    const effective = resolveLayerCharacter(project, layer);
+    if (!effective || effective.mode === 'composite') return layer;
+    const appearance = layer.characterAppearance;
+    const head = effective.mode === 'adaptive-parts' ? effective.faceBinding?.targetPartId : undefined;
+    const privateHead = head && (appearance?.partImages?.[head] || layer.characterPartOverrides?.[head]?.visual);
+    if (layer.locked || privateHead || appearance?.whole || appearance?.rig !== undefined || appearance?.rigless !== undefined) {
+      retained.push({ layerId: layer.id, name: layer.name, reason: layer.locked ? '已锁定' : '保留私有外观' });
+      return layer;
+    }
+    const expressionImages = { ...appearance?.expressionImages };
+    const poseImages = { ...appearance?.poseImages };
+    const privateSlot = (effective.expressions ?? []).some(entry => !entry.visualSource &&
+      entry.assetId === sourceAssetId && !!expressionImages[entry.id])
+      || (effective.mouthPoseSet?.poses ?? []).some(pose => pose.target.kind === 'face' &&
+        pose.source.kind === 'image' && pose.source.assetId === sourceAssetId && !!poseImages[pose.id])
+      || (!effective.mouthOpenVisualSource && effective.mouthOpenAssetId === sourceAssetId && !!appearance?.mouthOpenAssetId);
+    if (privateSlot) {
+      retained.push({ layerId: layer.id, name: layer.name, reason: '保留已单独设置的表情／口型' });
+      return layer;
+    }
+    let changed = false;
+    for (const expression of effective.expressions ?? []) {
+      if (expression.visualSource || expression.assetId !== sourceAssetId) continue;
+      expressionImages[expression.id] = assetId; changed = true;
+    }
+    for (const pose of effective.mouthPoseSet?.poses ?? []) {
+      if (pose.target.kind !== 'face' || pose.source.kind !== 'image' || pose.source.assetId !== sourceAssetId) continue;
+      poseImages[pose.id] = assetId; changed = true;
+    }
+    let mouthOpenAssetId = appearance?.mouthOpenAssetId;
+    if (!effective.mouthOpenVisualSource && effective.mouthOpenAssetId === sourceAssetId) {
+      mouthOpenAssetId = assetId; changed = true;
+    }
+    if (!changed) return layer;
+    affected.push({ shotId, layerId: layer.id });
+    return { ...layer, characterAppearance: {
+      ...appearance,
+      ...(Object.keys(expressionImages).length ? { expressionImages } : {}),
+      ...(Object.keys(poseImages).length ? { poseImages } : {}),
+      ...(mouthOpenAssetId ? { mouthOpenAssetId } : {}),
+    } };
+  };
+  const shots = project.shots.map(shot => {
+    const layers = shot.layers.map(layer => update(layer, shot.id));
+    return layers.some((layer, i) => layer !== shot.layers[i]) ? { ...shot, layers } : shot;
+  });
+  for (const template of project.shotTemplates ?? []) {
+    if (template.snapshot.layers.some(layer => accounted(layer) &&
+      listLayerGenesisFaceResources(project, layer).some(item => item.sourceAssetId === sourceAssetId))) {
+      retained.push({ layerId: template.id, name: template.name, reason: '保留镜头模板的原有外观' });
+    }
+  }
+  if (affected.length === 0) throw new Error(retained.length
+    ? '没有可更换的出场：' + retained.map(item => `${item.name}（${item.reason}）`).join('、')
+    : '没有使用该来源的有效出场，请到角色外观中检查。');
+  return { project: ProjectSchema.parse({ ...project, shots }), affected, retained };
 }
 
 export interface CharacterAppearancePlan {

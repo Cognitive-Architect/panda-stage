@@ -1,4 +1,5 @@
-import { completionSourceAssetIds, planGenesisCompletion } from '../../domain/services/GenesisCompletionService';
+import { summarizeCreativeActionBinding } from '../../domain/services/CreativeIntentService';
+import { applyGenesisCompletion, completionSourceAssetIds, planGenesisCompletion } from '../../domain/services/GenesisCompletionService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -28,12 +29,19 @@ export async function executeGenesisCompletionCommand(
       ...plan.skipped.map(item => ({ ...item, index: legal[item.index]!.index })),
     ];
     const included = plan.included.map(item => legal[item.index]!.index);
-    if (command.name === 'completion.plan') return { ok: true, data: { included, skipped, changed: false, revision: snapshot.revision } };
+    const retained = plan.retained.map(item => ({ ...item, index: legal[item.index]!.index }));
+    const actionBindings = plan.included.flatMap(item => item.actionBinding
+      ? [{ index: legal[item.index]!.index, binding: item.actionBinding, outcome: summarizeCreativeActionBinding(item.actionBinding) }] : []);
+    const actionDetails = actionBindings.length ? { actionBindings } : {};
+    if (command.name === 'completion.plan') return { ok: true, data: { included, skipped, retained, ...actionDetails,
+      changed: false, revision: snapshot.revision } };
     if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance) {
       return fail('工程已变化，请重新检查。');
     }
-    if (skipped.length && !command.allowPartial) return fail('部分项目不可用，请查看计划或明确确认合法子集。');
-    if (included.length) editorProjectStore.updateProject(plan.project, '批量完善创作素材');
-    return { ok: true, data: { included, skipped, changed: included.length > 0, revision: editorProjectStore.getSnapshot()?.revision } };
+    if ((skipped.length || retained.length) && !command.allowPartial) return fail('部分项目不可用，请查看计划或明确确认合法子集。');
+    if (included.length) editorProjectStore.updateProject(
+      applyGenesisCompletion(snapshot.project, plan, command.acceptActionChanges), '批量完善创作素材');
+    return { ok: true, data: { included, skipped, retained, ...actionDetails, changed: included.length > 0,
+      revision: editorProjectStore.getSnapshot()?.revision } };
   } catch (error) { return fail(error instanceof Error ? error.message : '未能完善，工程未修改。'); }
 }

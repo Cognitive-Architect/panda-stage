@@ -19,11 +19,12 @@ export function validateCreativeIntents(
     creativeIntents?: readonly CreativeIntent[];
     audioClips: readonly { id: string }[];
     timelineEvents: readonly { id: string }[];
-    layers: readonly { id: string; source: { kind: string } }[];
+    layers: readonly { id: string; source: { kind: string }; creativeActionBindings?: readonly { id: string }[] }[];
   },
   context: z.RefinementCtx,
 ): void {
   const ids = new Set([...owner.audioClips, ...owner.timelineEvents].map(({ id }) => id));
+  owner.layers.forEach(layer => layer.creativeActionBindings?.forEach(binding => ids.add(binding.id)));
   const characters = new Set(owner.layers.filter(({ source }) => source.kind === 'character').map(({ id }) => id));
   owner.creativeIntents?.forEach((intent, index) => {
     if (ids.has(intent.id)) context.addIssue({

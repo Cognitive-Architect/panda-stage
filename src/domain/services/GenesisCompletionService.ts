@@ -1,10 +1,12 @@
+import { countGenesisOutputFaces } from './GenesisOutputFaces';
+import type { CreativeActionBinding } from '../models/creativeActionBinding';
 import { promoteGenesisActor } from './GenesisActorService';
 import { DialogueService } from './DialogueService';
 import { collectExportPreparationMedia } from '../export-preparation';
 import type { Project } from '../models/project';
 import { scanAssetReferences } from '../validators/referenceScanner';
-import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem, characterAppearanceSlots, listGenesisFaceResources, planCharacterAppearance, replaceGenesisFaceResource, type CharacterAppearanceInput } from './CharacterAppearanceService';
-import { creativeIntentSources, planCreativeIntentBinding, type CreativeIntentSource } from './CreativeIntentService';
+import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem, characterAppearanceSlots, listGenesisFaceResources, listLayerGenesisFaceResources, planCharacterAppearance, planGenesisFaceResource, type CharacterAppearanceInput } from './CharacterAppearanceService';
+import { creativeIntentSources, planCreativeIntentBinding, summarizeCreativeActionBinding, type CreativeIntentSource } from './CreativeIntentService';
 import { planGenesisVisual } from './GenesisVisualService';
 
 export type CompletionChoice =
@@ -14,8 +16,9 @@ export type CompletionChoice =
   | { kind: 'voice'; shotId: string; dialogueId: string; assetId: string }
   | { kind: 'arrangement'; shotId: string; intentId: string; source: CreativeIntentSource };
 export type CompletionRow = {
-  key: string; name: string; context: string; state: 'placeholder' | 'pending' | 'missing' | 'completed';
+  key: string; name: string; context: string; state: 'placeholder' | 'pending' | 'missing' | 'completed' | 'parked';
   options: Array<{ label: string; choice: CompletionChoice }>;
+  actionBinding?: CreativeActionBinding;
   dialogue?: { shotId: string; dialogueId: string };
 };
 export type CompletionHealth = Record<string, 'missing' | 'damaged' | 'unavailable'>;
@@ -24,11 +27,24 @@ export type CompletionHealth = Record<string, 'missing' | 'damaged' | 'unavailab
 export function listGenesisCompletion(project: Project, health: CompletionHealth = {}, includeFinished = false): CompletionRow[] {
   const rows: CompletionRow[] = [];
   const images = project.assets.filter(asset => asset.kind === 'image' && !health[asset.id]);
+  type FaceResource = ReturnType<typeof listLayerGenesisFaceResources>[number];
+  const currentFaces = new Map<string, Map<string, FaceResource>>();
+  for (const shot of project.shots) for (const layer of shot.layers) {
+    if (layer.source.kind !== 'character') continue;
+    const groups = currentFaces.get(layer.source.characterId) ?? new Map<string, FaceResource>();
+    for (const group of listLayerGenesisFaceResources(project, layer)) groups.set(group.sourceAssetId, group);
+    if (groups.size) currentFaces.set(layer.source.characterId, groups);
+  }
   for (const character of project.characters) {
-    for (const face of listGenesisFaceResources(project, character)) {
+    const active = currentFaces.get(character.id) ?? new Map<string, FaceResource>();
+    const dormant = listGenesisFaceResources(project, character).filter(face => !active.has(face.sourceAssetId));
+    for (const face of [...active.values(), ...dormant]) {
+      const live = active.has(face.sourceAssetId);
       rows.push({ key: 'face:' + character.id + ':' + face.sourceAssetId, name: face.labels.join(' / '), context: character.name,
-        state: health[face.sourceAssetId] ? 'missing' : 'pending', options: images.filter(asset => asset.id !== face.sourceAssetId && !!asset.sha256)
-          .map(asset => ({ label: asset.name, choice: { kind: 'face', characterId: character.id, sourceAssetId: face.sourceAssetId, assetId: asset.id } })) });
+        state: !live ? 'parked' : health[face.sourceAssetId] ? 'missing' : 'pending',
+        options: live ? images.filter(asset => asset.id !== face.sourceAssetId && !!asset.sha256)
+          .map(asset => ({ label: asset.name, choice: { kind: 'face', characterId: character.id, sourceAssetId: face.sourceAssetId, assetId: asset.id } })) : [],
+      });
     }
     if (character.appearanceStatus !== 'placeholder') continue;
     const slots = characterAppearanceSlots(character).filter(slot => slot.assetId);
@@ -42,6 +58,10 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
   }
   for (const shot of project.shots) {
     for (const layer of shot.layers) {
+      if (includeFinished) for (const binding of layer.creativeActionBindings ?? []) {
+        rows.push({ key: `binding:${shot.id}:${layer.id}:${binding.id}`, name: binding.name, context: `${shot.name} · ${layer.name}`,
+          state: 'completed', options: [], actionBinding: binding });
+      }
       if (layer.source.kind !== 'asset') continue;
       const oldId = layer.source.assetId;
       const missing = health[oldId];
@@ -102,8 +122,9 @@ export function completionSourceAssetIds(project: Project, choice: CompletionCho
 
 export function planGenesisCompletion(project: Project, choices: readonly CompletionChoice[]) {
   let candidate = project;
-  const included: { index: number; choice: CompletionChoice }[] = [];
+  const included: { index: number; choice: CompletionChoice; actionBinding?: CreativeActionBinding }[] = [];
   const skipped: { index: number; message: string }[] = [];
+  const retained: { index: number; message: string }[] = [];
   const consumed = new Set<string>();
   for (const [index, choice] of choices.entries()) {
     try {
@@ -115,6 +136,7 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
       if (consumed.has(key)) throw new Error('同一对象不能重复选择。');
       const before = candidate;
       let next: Project;
+      let actionBinding: CreativeActionBinding | undefined;
       if (choice.kind === 'visual') {
         const { shotId, layerId, assetId } = choice;
         next = planGenesisVisual(candidate, assetId
@@ -135,7 +157,9 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
           next = appearance.project;
         }
       } else if (choice.kind === 'face') {
-        next = replaceGenesisFaceResource(candidate, choice.characterId, choice.sourceAssetId, choice.assetId);
+        const face = planGenesisFaceResource(candidate, choice.characterId, choice.sourceAssetId, choice.assetId);
+        next = face.project;
+        retained.push(...face.retained.map(entry => ({ index, message: `${entry.name}：${entry.reason}` })));
       } else if (choice.kind === 'voice') {
         const shot = candidate.shots.find(shot => shot.id === choice.shotId);
         const line = shot?.dialogues.find(line => line.id === choice.dialogueId);
@@ -148,17 +172,28 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
         }
         next = bound;
       } else {
-        next = planCreativeIntentBinding(candidate, choice.shotId, choice.intentId, choice.source).result;
+        const arrangement = planCreativeIntentBinding(candidate, choice.shotId, choice.intentId, choice.source);
+        next = arrangement.result;
+        actionBinding = arrangement.actionBinding;
       }
       if (next === before) throw new Error('没有需要保存的改动。');
       candidate = next;
       consumed.add(key);
-      included.push({ index, choice });
+      included.push({ index, choice, ...(actionBinding ? { actionBinding } : {}) });
     } catch (error) {
       skipped.push({ index, message: error instanceof Error ? error.message : '不能应用此项。' });
     }
   }
-  return { base: project, project: candidate, included, skipped };
+  return { base: project, project: candidate, included, skipped, retained };
+}
+
+export function applyGenesisCompletion(project: Project, plan: ReturnType<typeof planGenesisCompletion>, acceptActionChanges = false): Project {
+  if (project !== plan.base) throw new Error('工程已变化，请重新检查。');
+  if (!acceptActionChanges && plan.included.some(item =>
+    item.actionBinding && summarizeCreativeActionBinding(item.actionBinding).requiresAcceptance)) {
+    throw new Error('请明确接受转为关键帧或未覆盖的安排区间；原安排保留。');
+  }
+  return plan.project;
 }
 
 export function completionLegacyFaces(project: Project, choice: CompletionChoice) {
@@ -183,8 +218,7 @@ export function genesisExportSummary(project: Project, shotIds?: ReadonlySet<str
     inScope(layer) && layer.source.kind === 'character' ? [layer.source.characterId] : [])));
   const roles = project.characters.filter(role => characters.has(role.id) && role.appearanceStatus === 'placeholder');
   const range = options?.range;
-  const faces = project.characters.filter(role => characters.has(role.id))
-    .reduce((count, role) => count + listGenesisFaceResources(project, role).length, 0);
+  const faces = countGenesisOutputFaces(project, shots, options);
   const preparedVoices = options?.imagesOnly ? 0 : shots.reduce((count, shot) =>
     count + shot.dialogues.filter(row => !!row.preparedAudio).length, 0);
   const arrangements = shots.flatMap(shot => (shot.creativeIntents ?? []).filter(row =>

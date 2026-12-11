@@ -1109,3 +1109,127 @@ it('requires explicit old face choices in completion, then updates real face art
   await service.save(root, confirmed.project);
   expect((await service.openReadOnly(root)).project.characters.find(role => role.id === whole.id)).toEqual(next);
 });
+
+it('R03-A replaces effective expression and mouth art on normal and frozen occurrences only', async () => {
+  const { project, rig, donor, newWhole, newHead, r1, root, service } = await sceneWithDistinctDonor();
+  const { listGenesisCompletion, planGenesisCompletion, genesisExportSummary } = await import('../../src/domain/services/GenesisCompletionService');
+  const layers = new LayerService();
+  const shotId = project.shots[0]!.id;
+  const happy = rig.expressions!.find(entry => entry.name === '高兴')!;
+  const open = rig.mouthPoseSet!.poses.find(entry => entry.name === '张嘴')!;
+  if (!happy.assetId || open.source.kind !== 'image') throw new Error('Expected built-in face and mouth');
+  const openAssetId = open.source.assetId;
+  let draft = project;
+  const create = (x: number) => {
+    const result = layers.createFromAdaptiveCharacter(draft, shotId, rig.id, { x, y: 460 });
+    draft = result.project;
+    return result.layer.id;
+  };
+  const plain = create(400), locked = create(520), privateLayer = create(880), flat = create(1070), borrowed = create(1250);
+  const scope = (layerId: string) => ({ kind: 'instance' as const, shotId, layerId });
+  draft = planCharacterAppearance(draft, { characterId: rig.id, rigAppearance: 'whole', scope: scope(flat),
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] }).project;
+  draft = planCharacterAppearance(draft, { characterId: rig.id, rigDonorId: donor.id, scope: scope(borrowed), choices: [] }).project;
+  for (const layerId of [r1, plain, locked, privateLayer, flat, borrowed]) {
+    draft = upsertExpressionEventAtTime(draft, shotId, layerId, happy.id, 250);
+    draft = setManualMouthPose(draft, shotId, layerId, randomUUID(), { poseId: open.id, startMs: 500, endMs: 750 });
+  }
+  draft = layers.setLocked(draft, shotId, locked, true);
+  draft = ProjectSchema.parse({ ...draft, shots: draft.shots.map(shot => shot.id !== shotId ? shot : { ...shot, layers: shot.layers.map(layer =>
+    layer.id === privateLayer ? { ...layer, characterAppearance: {
+      ...layer.characterAppearance, expressionImages: { [happy.id]: happy.assetId }, poseImages: { [open.id]: openAssetId },
+    } } : layer),
+  }) });
+  const output = (p: Project, layerId: string, time: number) => {
+    const shot = p.shots.find(entry => entry.id === shotId)!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, time)).find(item => item.ownerLayerId === layerId)!;
+  };
+  const artwork = (p: Project, layerId: string, time: number) => output(p, layerId, time).activeFace?.assetId;
+  expect(artwork(draft, r1, 300)).toBe(happy.assetId);
+  expect(artwork(draft, plain, 550)).toBe(openAssetId);
+  const later = { range: { startMs: 250, endMs: 700 } };
+  expect(genesisExportSummary(draft, new Set([shotId]), { ...later, layerId: flat }).faces).toBe(0);
+  expect(genesisExportSummary(draft, new Set([shotId]), { ...later, layerId: borrowed }).faces).toBe(0);
+  expect(genesisExportSummary(draft, new Set([shotId]), { layerId: plain, range: { startMs: 0, endMs: 125 } }).faces).toBe(0);
+  expect(genesisExportSummary(draft, new Set([shotId]), { ...later, layerId: plain }).faces).toBe(2);
+  const target = newHead.id;
+  const batch = planGenesisCompletion(draft, [
+    { kind: 'face', characterId: rig.id, sourceAssetId: happy.assetId, assetId: target },
+    { kind: 'face', characterId: rig.id, sourceAssetId: openAssetId, assetId: target },
+  ]);
+  expect(batch.skipped).toEqual([]);
+  expect(batch.included).toHaveLength(2);
+  expect(batch.retained.map(item => item.message).join(' ')).toMatch(/已锁定.*保留已单独设置/);
+  for (const layerId of [r1, plain]) {
+    expect(artwork(batch.project, layerId, 300)).toBe(target);
+    expect(artwork(batch.project, layerId, 550)).toBe(target);
+    const oldLayer = draft.shots[0]!.layers.find(layer => layer.id === layerId);
+    const currentLayer = batch.project.shots[0]!.layers.find(layer => layer.id === layerId);
+    expect(currentLayer?.shotMotion).toEqual(oldLayer?.shotMotion);
+  }
+  for (const layerId of [locked, privateLayer, flat, borrowed]) for (const time of [300, 550]) {
+    expect(output(batch.project, layerId, time)).toEqual(output(draft, layerId, time));
+  }
+  expect(batch.project.characters).toEqual(draft.characters);
+  expect(batch.project.shotTemplates).toEqual(draft.shotTemplates);
+  expect(batch.project.shots[0]?.timelineEvents).toEqual(draft.shots[0]?.timelineEvents);
+  expect(genesisExportSummary(batch.project, new Set([shotId]), { ...later, layerId: plain }).faces).toBe(0);
+  expect(genesisExportSummary(batch.project, new Set([shotId]), { ...later, layerId: locked }).faces).toBe(2);
+  const editor = new EditorProjectStore();
+  editor.open(root, draft);
+  editor.updateProject(batch.project, '完善表情口型');
+  expect(editor.history.getSnapshot().undoCount).toBe(1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()?.project).toEqual(draft);
+  expect(editor.redo()).toBe(true);
+  await service.save(root, editor.getSnapshot()!.project);
+  const reopened = (await service.openReadOnly(root)).project;
+  expect(artwork(reopened, plain, 550)).toBe(target);
+  const flatProject = planCharacterAppearance(draft, { characterId: rig.id, rigAppearance: 'whole',
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] }).project;
+  // Fresh unlocked occurrence inherits the new flat display; restoring the
+  // rig restores its original face choice, not stale global property metadata.
+  expect(genesisExportSummary(flatProject, new Set([shotId]), { ...later, layerId: plain }).faces).toBe(0);
+  const restored = planCharacterAppearance(flatProject, { characterId: rig.id, rigAppearance: 'restore',
+    scope: scope(plain), choices: [] }).project;
+  expect(genesisExportSummary(restored, new Set([shotId]), { ...later, layerId: plain }).faces).toBe(2);
+  expect(listGenesisCompletion(restored).some(row => row.key === 'face:' + rig.id + ':' + openAssetId)).toBe(true);
+});
+
+it('R03-A formal media uses the actual spoken mouth override, not the hidden old rig on a flat occurrence', async () => {
+  const { project, rig, root, r1, newHead, newWhole } = await scene();
+  const { planGenesisFaceResource } = await import('../../src/domain/services/CharacterAppearanceService');
+  const { collectExportPreparationMedia } = await import('../../src/domain/export-preparation');
+  const shotId = project.shots[0]!.id;
+  const old = rig.mouthOpenAssetId!;
+  const sampleRate = 8000, durationMs = 500, samples = sampleRate * durationMs / 1000;
+  const wave = Buffer.alloc(44 + samples * 2);
+  wave.write('RIFF', 0); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+  wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+  wave.writeUInt32LE(sampleRate, 24); wave.writeUInt32LE(sampleRate * 2, 28);
+  wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34); wave.write('data', 36);
+  wave.writeUInt32LE(samples * 2, 40);
+  for (let i = 0; i < samples; i++) wave.writeInt16LE(Math.round(4000 * Math.sin(Math.PI * 2 * 220 * i / sampleRate)), 44 + i * 2);
+  const audioId = randomUUID(), relativePath = 'assets/voice-r03a.wav';
+  await writeFile(path.join(root, relativePath), wave);
+  const audio = ProjectSchema.parse({ ...project, assets: [...project.assets, {
+    id: audioId, kind: 'audio', name: '有声台词', relativePath, mimeType: 'audio/wav', durationMs,
+    sha256: createHash('sha256').update(wave).digest('hex'),
+  }] });
+  const line = audio.shots[0]!.dialogues[0]!;
+  const speaking = new DialogueService().bindAudio(audio, { shotId, dialogueId: line.id, assetId: audioId });
+  const resources = (p: Project) => collectExportPreparationMedia({ ...p, shots: [p.shots[0]!] }, r1).map(item => item.asset.id);
+  const faceAt = (p: Project) => resolveShotVisualParts(p, p.shots[0]!, evaluateExportShotAtTime(p, p.shots[0]!, 535))
+    .find(item => item.ownerLayerId === r1)?.activeFace?.assetId;
+  expect(resources(speaking)).toContain(old);
+  expect(faceAt(speaking)).toBe(old);
+  const edited = planGenesisFaceResource(speaking, rig.id, old, newHead.id).project;
+  expect(faceAt(edited)).toBe(newHead.id);
+  expect(resources(edited)).toContain(newHead.id);
+  expect(resources(edited)).not.toContain(old);
+  const flat = planCharacterAppearance(edited, { characterId: rig.id, rigAppearance: 'whole',
+    scope: { kind: 'instance', shotId, layerId: r1 }, choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] }).project;
+  expect(resources(flat)).toContain(newWhole.id);
+  expect(resources(flat)).not.toContain(old);
+  expect(resources(flat)).not.toContain(newHead.id);
+});

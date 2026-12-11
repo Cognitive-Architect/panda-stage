@@ -1,6 +1,6 @@
 import {
   ACTION_PRESETS, DialogueService, applyActionRecipe,
-  applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding,
+  applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
@@ -38,7 +38,8 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
       ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),
       dialogues: shot.dialogues.map(({ id, text, startMs, endMs }) => ({ id, text, startMs, endMs })),
-      layers: shot.layers.map(({ id, name, locked, source }) => ({ id, name, locked,
+      layers: shot.layers.map(({ id, name, locked, source, creativeActionBindings }) => ({ id, name, locked,
+        ...(creativeActionBindings?.length ? { creativeActionBindings } : {}),
         ...(source.kind === 'character' ? { characterId: source.characterId } : {}),
       })),
     } : null,
@@ -245,15 +246,18 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
         return fail('COMMAND_FAILED', '工程已变化，请重新预览绑定。');
       }
       const plan = planCreativeIntentBinding(current.project, command.shotId, command.intentId, command.source);
+      const actionOutcome = plan.actionBinding && summarizeCreativeActionBinding(plan.actionBinding);
       if (command.name === 'arrangement.apply') {
         const verified = typeof verifiedIntentMedia === 'string' ? new Set([verifiedIntentMedia]) : verifiedIntentMedia;
         if (plan.mediaAssetIds.some(id => !verified?.has(id))) return fail('UNAVAILABLE', '所需媒体需通过桌面原件检查。');
         plan.mediaAssetIds.forEach(id => editorProjectStore.assertAssetNotDeleting(id));
-        editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan), '原位绑定安排');
+        editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan, command.acceptActionChanges),
+          actionOutcome?.converted ? '将安排转换为关键帧' : '原位绑定安排');
       }
       return outcome(current.revision, { command: command.name, shotId: plan.shotId, intentId: plan.intent.id,
-        name: plan.intent.name, kind: plan.intent.kind, startMs: plan.intent.startMs, endMs: plan.endMs,
-        shortened: plan.endMs !== plan.intent.endMs });
+        name: plan.intent.name, kind: plan.intent.kind, startMs: plan.startMs, endMs: plan.endMs,
+        shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
+        ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
     }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);

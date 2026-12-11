@@ -1,3 +1,4 @@
+import type { CreativeActionBinding } from '../models/creativeActionBinding';
 import type { CreativeIntentSource } from '../../shared/creative-intent-source';
 import { transformActionPresetBatchApplication } from '../actions/action-preset-batch';
 import { ACTION_PRESET_BY_ID } from '../actions/ActionPreset';
@@ -25,7 +26,9 @@ export interface CreativeIntentPlan {
   readonly result: Project;
   readonly shotId: string;
   readonly intent: CreativeIntent;
+  readonly startMs: number;
   readonly endMs: number;
+  readonly actionBinding?: CreativeActionBinding;
   readonly mediaAssetIds: readonly string[];
 }
 
@@ -123,12 +126,13 @@ export function planCreativeIntentBinding(project: Project, shotId: string, inte
     if (!source.shorten && endMs !== intent.endMs) {
       throw new Error('素材不足以覆盖安排时长。请换用更长的素材，或明确允许缩短该安排。');
     }
-    return { project, result, shotId, intent, endMs, mediaAssetIds: [source.assetId] };
+    return { project, result, shotId, intent, startMs: intent.startMs, endMs, mediaAssetIds: [source.assetId] };
   }
   if (source.kind === 'audio' || !layer) throw new Error('该安排需要兼容的角色动作。');
   if (source.kind !== 'action') {
-    const result = applyCreativeActionResource(base, shot, layer, intent, source);
-    return { project, result, shotId, intent, endMs: intent.endMs, mediaAssetIds: [] };
+    const { result, actionBinding } = applyCreativeActionResource(base, shot, layer, intent, source);
+    const actual = actionBinding ? summarizeCreativeActionBinding(actionBinding) : intent;
+    return { project, result, shotId, intent, startMs: actual.startMs, endMs: actual.endMs, actionBinding, mediaAssetIds: [] };
   }
   const ownerId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
   const raw = project.characters.find(candidate => candidate.id === ownerId);
@@ -170,7 +174,7 @@ export function planCreativeIntentBinding(project: Project, shotId: string, inte
   const mediaAssetIds = listCharacterActionVisualAssetIds(result, {
     ...applied, timelineEvents: applied.timelineEvents.filter(event => event.id === intent.id),
   });
-  return { project, result, shotId, intent, endMs: intent.endMs, mediaAssetIds };
+  return { project, result, shotId, intent, startMs: intent.startMs, endMs: intent.endMs, mediaAssetIds };
 
 }
 
@@ -179,9 +183,10 @@ const builtinIntentPresets = ['enter-left', 'enter-right', 'scale-emphasis', 'sh
 function applyCreativeActionResource(
   project: Project, shot: Shot, layer: Shot['layers'][number], intent: Extract<CreativeIntent, { kind: 'action' }>,
   source: Exclude<CreativeIntentSource, { kind: 'audio' } | { kind: 'action' }>,
-): Project {
+): { result: Project; actionBinding?: CreativeActionBinding } {
   if (source.kind === 'segment') throw new Error('动画片段只能作为独立元件图层放置；不能替换此角色的现有出场。');
   let firstEvent = true;
+  const steps: CreativeActionBinding['steps'] = [];
   const applyPreset = (draft: Project, presetId: keyof typeof ACTION_PRESET_BY_ID, startMs: number, endMs: number,
     params?: CreatePresetEventsParams): Project => {
     if (endMs > intent.endMs || endMs <= startMs) throw new Error('步骤超出所安排的时间。');
@@ -190,12 +195,16 @@ function applyCreativeActionResource(
       params: { ...params, startMs, durationMs: endMs - startMs },
     });
     if (!result.ok) throw new Error(result.errors.join('；'));
-    if (!firstEvent) return result.project;
+    const generated = getShot(result.project, shot.id);
+    const event = generated.timelineEvents.find(item => item.id === result.eventIds[0]);
+    if (!event) throw new Error('未生成可追踪的动作事件。');
+    const eventId = firstEvent ? intent.id : event.id;
     firstEvent = false;
-    const id = result.eventIds[0];
-    return editShot(result.project, { ...getShot(result.project, shot.id),
-      timelineEvents: getShot(result.project, shot.id).timelineEvents.map(event =>
-        event.id === id ? { ...event, id: intent.id } : event) });
+    steps.push({ kind: 'event', name: ACTION_PRESET_BY_ID[presetId].label,
+      startMs: event.startMs, endMs: event.endMs, eventId });
+    return eventId === event.id ? result.project : editShot(result.project, { ...generated,
+      timelineEvents: generated.timelineEvents.map(item => item.id === event.id ? { ...item, id: eventId } : item),
+    });
   };
   const applyMotion = (draft: Project, presetId: string, startMs: number) => {
     const preset = draft.userMotionPresets?.find(entry => entry.id === presetId);
@@ -217,23 +226,58 @@ function applyCreativeActionResource(
       event.startMs <= intent.endMs && ['move', 'shake', 'scale'].includes(event.type))) {
       throw new Error('与现有根运动重叠，原安排及运动均保留。');
     }
-    return new LayerMotionService().applyUserMotionPreset(draft, { shotId: shot.id, layerId: layer.id, timeMs: startMs },
-      presetId, { allowOrdinaryRoot: true });
+    const next = new LayerMotionService().applyUserMotionPreset(draft,
+      { shotId: shot.id, layerId: layer.id, timeMs: startMs }, presetId, { allowOrdinaryRoot: true });
+    steps.push({ kind: 'keyframes', name: preset.name, startMs, endMs: range.endMs, restoreAtMs: range.restoreAtMs });
+    return next;
   };
-  if (source.kind === 'preset') return applyPreset(project, source.presetId, intent.startMs, intent.endMs);
-  if (source.kind === 'motion') return applyMotion(project, source.presetId, intent.startMs);
-  const recipe = project.actionRecipes?.find(entry => entry.id === source.recipeId);
-  if (!recipe) throw new Error('配方已不存在。');
-  return recipe.steps.reduce((draft, step, index) => {
-    const start = intent.startMs + step.offsetMs;
-    if (step.kind === 'motion') return applyMotion(draft, step.presetId, start);
-    if (step.kind === 'preset') return applyPreset(draft, step.presetId, start, start + step.durationMs, step.parameters);
-    throw new Error(`第 ${index + 1} 步需要单独指定角色动作或表情，请从动作工具箱选择对应项；原安排保留。`);
-  }, project);
+  if (source.kind === 'preset') return { result: applyPreset(project, source.presetId, intent.startMs, intent.endMs) };
+  let candidate: Project;
+  let sourceName: string;
+  if (source.kind === 'motion') {
+    candidate = applyMotion(project, source.presetId, intent.startMs);
+    sourceName = steps[0]!.name;
+  } else {
+    const recipe = project.actionRecipes?.find(entry => entry.id === source.recipeId);
+    if (!recipe) throw new Error('配方已不存在。');
+    sourceName = recipe.name;
+    candidate = recipe.steps.reduce((draft, step, index) => {
+      const start = intent.startMs + step.offsetMs;
+      if (step.kind === 'motion') return applyMotion(draft, step.presetId, start);
+      if (step.kind === 'preset') return applyPreset(draft, step.presetId, start, start + step.durationMs, step.parameters);
+      throw new Error(`第 ${index + 1} 步需要单独指定角色动作或表情，请从动作工具箱选择对应项；原安排保留。`);
+    }, project);
+  }
+  const actionBinding: CreativeActionBinding = {
+    id: intent.id, name: intent.name, sourceName, requestedStartMs: intent.startMs, requestedEndMs: intent.endMs, steps,
+  };
+  const updated = getShot(candidate, shot.id);
+  return { result: editShot(candidate, { ...updated, layers: updated.layers.map(item => item.id === layer.id
+    ? { ...item, creativeActionBindings: [...(item.creativeActionBindings ?? []), actionBinding] } : item) }), actionBinding };
 }
 
-export function applyCreativeIntentBinding(project: Project, plan: CreativeIntentPlan): Project {
+export function summarizeCreativeActionBinding(binding: CreativeActionBinding) {
+  const byTime = [...binding.steps].sort((a, b) => a.startMs - b.startMs);
+  const startMs = byTime[0]!.startMs;
+  const endMs = Math.max(...byTime.map(step => step.endMs));
+  const converted = byTime.some(step => step.kind === 'keyframes');
+  const uncovered: { startMs: number; endMs: number }[] = [];
+  let coveredTo = binding.requestedStartMs;
+  for (const step of byTime) {
+    if (step.startMs > coveredTo) uncovered.push({ startMs: coveredTo, endMs: step.startMs });
+    coveredTo = Math.max(coveredTo, step.endMs);
+  }
+  if (coveredTo < binding.requestedEndMs) uncovered.push({ startMs: coveredTo, endMs: binding.requestedEndMs });
+  const coveredDurationMs = binding.requestedEndMs - binding.requestedStartMs -
+    uncovered.reduce((total, gap) => total + gap.endMs - gap.startMs, 0);
+  return { startMs, endMs, coveredDurationMs, converted, uncovered, requiresAcceptance: converted || uncovered.length > 0 };
+}
+
+export function applyCreativeIntentBinding(project: Project, plan: CreativeIntentPlan, acceptActionChanges = false): Project {
   if (project !== plan.project) throw new Error('工程已变化，请重新预览绑定。');
+  if (plan.actionBinding && summarizeCreativeActionBinding(plan.actionBinding).requiresAcceptance && !acceptActionChanges) {
+    throw new Error('请明确接受转为关键帧或未覆盖的安排区间；原安排保留。');
+  }
   return plan.result;
 }
 

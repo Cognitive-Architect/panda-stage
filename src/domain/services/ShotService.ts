@@ -237,6 +237,7 @@ function cloneShotContent(
     defaultSubtitleStyleId: content.defaultSubtitleStyleId,
     layers: content.layers.map((layer) => {
       const cloned = structuredClone(layer);
+      delete cloned.creativeActionBindings;
       const layerId = layerIds.get(layer.id)!;
       if (cloned.parentLayerId !== undefined) {
         const remappedParentId = layerIds.get(cloned.parentLayerId);

@@ -1,9 +1,10 @@
+import { CreativeActionBindingDetails } from './CreativeActionBindingDetails';
 import { verifyCreativeIntentMedia } from './verifyCreativeIntentMedia';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CircleDashed, Copy, Plus, Trash2, X } from 'lucide-react';
 import {
   applyCreativeIntentBinding, creativeIntentSources, editCreativeIntent, planCreativeIntentBinding,
-  type CreativeIntent, type CreativeIntentEdit, type CreativeIntentSource, type Project, type Shot,
+  summarizeCreativeActionBinding, type CreativeIntent, type CreativeIntentEdit, type CreativeIntentSource, type Project, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { shotStore } from '../../stores/shotStore';
@@ -69,6 +70,7 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
   const [length, setLength] = useState(String(intent ? intent.endMs - intent.startMs : Math.min(1_000, shot.durationMs - initialStart)));
   const [source, setSource] = useState('');
   const [offset, setOffset] = useState('0');
+  const [acceptActionChanges, setAcceptActionChanges] = useState(false);
   const [shorten, setShorten] = useState(false);
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
@@ -96,6 +98,8 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
   }, [snapshot, shot.id, intentId, sources, source, dirty, offset, shorten]);
 
   if (!kind || ('id' in target && !intent)) return null;
+  const actionBinding = binding?.plan?.actionBinding;
+  const actionOutcome = actionBinding && summarizeCreativeActionBinding(actionBinding);
   const selectedSource = sources.find(item => sourceId(item.source) === source)?.source;
   const layerId = intent?.kind === 'action' ? intent.layerId : 'layerId' in target ? target.layerId : undefined;
   const layer = shot.layers.find(entry => entry.id === layerId);
@@ -120,7 +124,7 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
   async function bind() {
     try {
       guard();
-      if (!binding?.plan || !selectedSource || checking) return;
+      if (!binding?.plan || !selectedSource || checking || (actionOutcome?.requiresAcceptance && !acceptActionChanges)) return;
       const plan = binding.plan;
       if (instance === null) return;
       if (plan.mediaAssetIds.length) {
@@ -129,7 +133,9 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
         guard();
         plan.mediaAssetIds.forEach(id => editorProjectStore.assertAssetNotDeleting(id));
       }
-      editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan), { label: '原位绑定安排' });
+      editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan, acceptActionChanges), {
+        label: actionOutcome?.converted ? '将安排转换为关键帧' : '原位绑定安排',
+      });
       onClose();
     } catch (reason) {
       if (live.current) setError(reason instanceof Error ? reason.message : '无法绑定来源。');
@@ -166,7 +172,7 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
     </div>
     {intent ? <div className="creative-intent-editor-row">
       <label>绑定来源<select value={source} disabled={!permitted || checking || dirty}
-        onChange={event => { setSource(event.target.value); setError(''); }}>
+        onChange={event => { setSource(event.target.value); setError(''); setAcceptActionChanges(false); }}>
         <option value="">{sources.length ? '选择已有来源' : kind === 'action' ? '没有可选动作' : '请先从素材库导入音频'}</option>
         {sources.map(candidate => <option key={sourceId(candidate.source)} value={sourceId(candidate.source)}>{candidate.name}</option>)}
       </select></label>
@@ -183,15 +189,25 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
             await verifyCreativeIntentMedia(snapshot, instance, binding.plan);
             guard();
           }
-          onPreview(binding.plan.result, intent.startMs);
+          onPreview(binding.plan.result, binding.plan.startMs);
         } catch (reason) {
           if (live.current) setError(reason instanceof Error ? reason.message : '无法预演。');
         } finally { if (live.current) setChecking(false); }
       })()}>预演</button> : null}
-      <button type="button" disabled={!permitted || checking || !binding?.plan} onClick={() => void bind()}>
-        {checking ? '检查来源…' : binding?.plan && binding.plan.endMs !== intent.endMs ? `绑定 · 缩短至 ${binding.plan.endMs - intent.startMs}ms` : '确认绑定'}
+      <button type="button" disabled={!permitted || checking || !binding?.plan ||
+        Boolean(actionOutcome?.requiresAcceptance && !acceptActionChanges)} onClick={() => void bind()}>
+        {checking ? '检查来源…' : actionOutcome?.converted ? '确认转换'
+          : binding?.plan && binding.plan.endMs !== intent.endMs
+            ? kind === 'action' ? '确认实际区间' : `绑定 · 缩短至 ${binding.plan.endMs - intent.startMs}ms`
+            : '确认绑定'}
       </button>
     </div> : null}
+    {actionBinding && <CreativeActionBindingDetails binding={actionBinding} />}
+    {actionOutcome?.requiresAcceptance && <label>
+      <input type="checkbox" checked={acceptActionChanges} disabled={!permitted || checking}
+        onChange={event => setAcceptActionChanges(event.target.checked)} />
+      接受{actionOutcome.converted ? '转换为关键帧' : '实际动作区间'}{actionOutcome.uncovered.length > 0 ? '，不填补未覆盖区间' : ''}
+    </label>}
     {!current ? <span role="alert">工程已变化，请重新打开该安排。</span> :
       error || binding?.error ? <span role="alert">{error || binding?.error}</span> : null}
   </form>;

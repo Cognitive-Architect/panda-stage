@@ -95,3 +95,14 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 `character.appearance.plan` 一致的兼容换源参数。保留现状转正不触碰有效骨骼。
 `{kind:"face",characterId,sourceAssetId,assetId}` 只替换指定的内置表情／口型来源；
 `{kind:"voice",shotId,dialogueId,assetId}` 替换已排轴录音并保护原对白时序。
+
+集中完善的 `face` 改用当前有效出场的独立表情／口型槽，不覆盖角色共享定义、已保护出场或镜头模板。
+`completion.plan/apply` 返回 `retained` 原因；存在保留项时，CLI 应明确传 `allowPartial: true` 确认合法子集。
+输出提示只跟本次实际求值可见的内置脸／口型有关，不把暂存、借用或整图背后的旧结构当作本次问题。
+
+运动预设和配方的安排计划另返回 `actionBinding`／`actionOutcome`，集中计划的同类结果在
+`actionBindings`（按输入索引）。它们报告安排区间、每步实际区间、还原键及不覆盖的区间。
+动作开始/结束是实际内容边界，不把还原点当成完整动作。存在未覆盖区间或会转为关键帧时，
+只有显式传 `acceptActionChanges: true` 给 `arrangement.apply`／`completion.apply` 才会消耗原安排。
+确认时的信息重开后仍可从 `state.data.shot.layers[].creativeActionBindings` 读取；这是历史回执，
+不是额外动作段，不随之后对实际事件和关键帧的编辑变化。

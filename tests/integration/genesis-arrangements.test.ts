@@ -8,7 +8,7 @@ import { afterEach, expect, it } from 'vitest';
 import {
   AudioClipService, DialogueService, LayerService, ProjectSchema, ShotService,
   applyCreativeIntentBinding, buildFormalExportAudioMixPlan, editCreativeIntent,
-  planCreativeIntentBinding, type ImageAsset,
+  planCreativeIntentBinding, summarizeCreativeActionBinding, type ImageAsset,
 } from '../../src/domain';
 import { createGenesisActor } from '../../src/domain/services/GenesisActorService';
 import { createPresetEvents } from '../../src/domain/actions/createPresetEvents';
@@ -312,6 +312,11 @@ it('uses the real reusable motion planner and safe preset recipes, refusing segm
     kind: 'action', name: '复用动作', layerId: f.layerId, startMs: 500, endMs: 1500,
   } });
   const motion = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'motion', presetId: motionId });
+  expect(motion).toMatchObject({ startMs: 500, endMs: 750, actionBinding: {
+    id: intent.intentId, requestedStartMs: 500, requestedEndMs: 1500,
+    steps: [{ kind: 'keyframes', name: '回转', startMs: 500, endMs: 750, restoreAtMs: 792 }],
+  } });
+  expect(() => applyCreativeIntentBinding(intent.project, motion)).toThrow('明确接受');
   const picked = evaluateExportShotAtTime(motion.result, motion.result.shots[0]!, 750).layers.find(item => item.id === f.layerId);
   expect(picked?.rotationDeg).toBe(25);
   const guarded = ProjectSchema.parse({ ...intent.project, shots: intent.project.shots.map(shot => ({
@@ -326,7 +331,112 @@ it('uses the real reusable motion planner and safe preset recipes, refusing segm
   expect(guarded.shots[0]?.layers.find(layer => layer.id === f.layerId)?.shotMotion?.tracks[0]?.keys[0]?.value).toBe(12);
 
   const recipe = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'recipe', recipeId });
+  expect(recipe).toMatchObject({ startMs: 500, endMs: 750 });
   expect(recipe.result.shots[0]?.timelineEvents.find(event => event.id === intent.intentId)).toMatchObject({ type: 'opacity', startMs: 500, endMs: 750 });
+  expect(summarizeCreativeActionBinding(recipe.actionBinding!)).toMatchObject({
+    converted: false, uncovered: [{ startMs: 750, endMs: 1500 }], requiresAcceptance: true,
+  });
+  expect(() => applyCreativeIntentBinding(intent.project, recipe)).toThrow('明确接受');
   expect(() => planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'segment', segmentId })).toThrow('独立元件图层');
   expect(intent.project.shots[0]?.creativeIntents?.map(item => item.id)).toEqual([intent.intentId]);
+});
+
+
+it('persists a single motion conversion receipt with the original arrangement and real restoration boundary', async () => {
+  const f = await fixture();
+  const presetId = randomUUID();
+  const project = ProjectSchema.parse({ ...f.project, userMotionPresets: [{ id: presetId, name: '转身', durationFrames: 6, tracks: [{
+    property: 'transform.rotationDeg', keys: [{ frameOffset: 0, value: 0, interpolationToNext: 'linear' },
+      { frameOffset: 6, value: 30, interpolationToNext: 'step' }],
+  }] }] });
+  const pending = editCreativeIntent(project, f.shotId, { kind: 'create', intent: {
+    kind: 'action', name: '转身安排', layerId: f.layerId, startMs: 500, endMs: 1000,
+  } });
+  const plan = planCreativeIntentBinding(pending.project, f.shotId, pending.intentId, { kind: 'motion', presetId });
+  const confirmed = applyCreativeIntentBinding(pending.project, plan, true);
+  await f.projects.save(f.root, confirmed, 1);
+  const { project: loaded } = await f.projects.openReadOnly(f.root);
+  const receipt = loaded.shots[0]!.layers.find(layer => layer.id === f.layerId)!.creativeActionBindings?.[0];
+  expect(receipt).toMatchObject({ id: pending.intentId, name: '转身安排', sourceName: '转身', requestedEndMs: 1000,
+    steps: [{ kind: 'keyframes', startMs: 500, endMs: 750, restoreAtMs: 792 }] });
+  expect(loaded.shots[0]!.creativeIntents).toBeUndefined();
+  expect(loaded.shots[0]!.timelineEvents.some(event => event.id === pending.intentId)).toBe(false);
+  const rotation = (at: number) => evaluateExportShotAtTime(loaded, loaded.shots[0]!, at).layers.find(layer => layer.id === f.layerId)?.rotationDeg;
+  expect(rotation(750)).toBe(30);
+  expect(rotation(792)).toBe(0);
+});
+
+it('reports every recipe step, applies one accepted transaction, and restores the arrangement through Undo and project reopen', async () => {
+  const { planGenesisCompletion, applyGenesisCompletion, listGenesisCompletion } = await import('../../src/domain/services/GenesisCompletionService');
+  const f = await fixture();
+  const presetId = randomUUID(), recipeId = randomUUID(), fullRecipeId = randomUUID(), invalidRecipeId = randomUUID();
+  const project = ProjectSchema.parse({
+    ...f.project,
+    userMotionPresets: [{ id: presetId, name: '转身', durationFrames: 6, tracks: [{
+      property: 'transform.rotationDeg', keys: [{ frameOffset: 0, value: 0, interpolationToNext: 'linear' },
+        { frameOffset: 6, value: 30, interpolationToNext: 'step' }],
+    }] }],
+    actionRecipes: [
+      { id: recipeId, name: '登场转身', steps: [
+        { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 250 },
+        { id: randomUUID(), kind: 'motion', presetId, offsetMs: 250 },
+        { id: randomUUID(), kind: 'preset', presetId: 'fade-out', offsetMs: 625, durationMs: 250 },
+      ] },
+      { id: fullRecipeId, name: '完整淡入淡出', steps: [
+        { id: randomUUID(), kind: 'preset', presetId: 'fade-in', offsetMs: 0, durationMs: 500 },
+        { id: randomUUID(), kind: 'preset', presetId: 'fade-out', offsetMs: 500, durationMs: 500 },
+      ] },
+      { id: invalidRecipeId, name: '超界', steps: [{ id: randomUUID(), kind: 'motion', presetId, offsetMs: 750 }] },
+    ],
+  });
+  const arrangement = editCreativeIntent(project, f.shotId, { kind: 'create', intent: {
+    kind: 'action', name: '登场安排', layerId: f.layerId, startMs: 500, endMs: 1500,
+  } });
+  const store = new EditorProjectStore();
+  store.open(f.root, arrangement.project);
+  const before = store.getSnapshot()!.project;
+  const binding = (id: string) => planCreativeIntentBinding(before, f.shotId, arrangement.intentId, { kind: 'recipe', recipeId: id });
+  const full = binding(fullRecipeId);
+  expect(summarizeCreativeActionBinding(full.actionBinding!)).toMatchObject({ startMs: 500, endMs: 1500, requiresAcceptance: false });
+  expect(applyCreativeIntentBinding(before, full).shots[0]!.creativeIntents).toBeUndefined();
+  expect(() => binding(invalidRecipeId)).toThrow('超出安排时长');
+
+  const choice = { kind: 'arrangement', shotId: f.shotId, intentId: arrangement.intentId, source: { kind: 'recipe', recipeId } } as const;
+  const preview = planGenesisCompletion(before, [choice]);
+  const receipt = preview.included[0]!.actionBinding!;
+  expect(receipt).toMatchObject({ id: arrangement.intentId, name: '登场安排', sourceName: '登场转身',
+    requestedStartMs: 500, requestedEndMs: 1500,
+    steps: [
+      { kind: 'event', eventId: arrangement.intentId, startMs: 500, endMs: 750 },
+      { kind: 'keyframes', startMs: 750, endMs: 1000, restoreAtMs: 1042 },
+      { kind: 'event', startMs: 1125, endMs: 1375 },
+    ] });
+  expect(summarizeCreativeActionBinding(receipt)).toMatchObject({ startMs: 500, endMs: 1375, converted: true,
+    uncovered: [{ startMs: 1000, endMs: 1125 }, { startMs: 1375, endMs: 1500 }], requiresAcceptance: true });
+  expect(() => store.editProject(snapshot => applyGenesisCompletion(snapshot, preview), '完成动作')).toThrow('明确接受');
+  expect(store.history.getSnapshot().undoCount).toBe(0);
+  expect(store.getSnapshot()!.project).toBe(before);
+  store.editProject(snapshot => applyGenesisCompletion(snapshot, preview, true), '完成动作');
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  const accepted = store.getSnapshot()!.project;
+  expect(accepted.shots[0]!.creativeIntents).toBeUndefined();
+  expect(accepted.shots[0]!.dialogues).toEqual(before.shots[0]!.dialogues);
+  expect(store.undo()).toBe(true);
+  expect(store.getSnapshot()!.project.shots[0]!.creativeIntents).toEqual(before.shots[0]!.creativeIntents);
+  expect(store.redo()).toBe(true);
+  await f.projects.save(f.root, store.getSnapshot()!.project, 1);
+
+  const { project: loaded } = await f.projects.openReadOnly(f.root);
+  const shot = loaded.shots[0]!;
+  const role = shot.layers.find(layer => layer.id === f.layerId)!;
+  expect(role.creativeActionBindings).toEqual([receipt]);
+  expect(listGenesisCompletion(loaded, {}, true).find(row => row.actionBinding?.id === receipt.id)?.actionBinding).toEqual(receipt);
+  for (const step of receipt.steps) if (step.kind === 'event') {
+    expect(shot.timelineEvents.find(event => event.id === step.eventId)).toMatchObject({ layerId: role.id, startMs: step.startMs, endMs: step.endMs });
+  }
+  const evaluated = (at: number) => evaluateExportShotAtTime(loaded, shot, at).layers.find(layer => layer.id === role.id);
+  expect(evaluated(1000)?.rotationDeg).toBe(30);
+  expect(evaluated(1042)?.rotationDeg).toBe(0);
+  expect(evaluated(1250)?.opacity).toBeLessThan(1);
+  expect(f.layers.duplicateLayer(loaded, f.shotId, f.layerId).layer.creativeActionBindings).toBeUndefined();
 });

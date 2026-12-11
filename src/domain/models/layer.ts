@@ -1,3 +1,4 @@
+import { CreativeActionBindingSchema } from './creativeActionBinding';
 import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
 import { LayerVisualEffectsSchema } from './layerVisualEffects';
@@ -388,6 +389,7 @@ export const LayerSchema = z
     flaGraphicInstanceTextOverrides: FlaGraphicInstanceTextOverridesSchema.optional(),
     animationSourceRange: AnimationSourceRangeSchema.optional(),
     shotMotion: ShotMotionSchema.optional(),
+    creativeActionBindings: z.array(CreativeActionBindingSchema).optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
     parkedRigPerformance: ParkedRigPerformanceSchema.optional(),
@@ -441,6 +443,10 @@ export const LayerSchema = z
           parked.motion?.adaptiveBasis?.parts.some(part => part.target.layerId !== layer.id)) {
         context.addIssue({ code: 'custom', path: ['parkedRigPerformance'], message: 'Parked performance must belong to this Character layer.' });
       }
+    }
+    if (layer.creativeActionBindings && (layer.source.kind !== 'character' ||
+      new Set(layer.creativeActionBindings.map(binding => binding.id)).size !== layer.creativeActionBindings.length)) {
+      context.addIssue({ code: 'custom', path: ['creativeActionBindings'], message: 'Binding receipts need a Character layer and distinct arrangement IDs.' });
     }
     if (layer.characterAppearance && layer.source.kind !== 'character') {
       context.addIssue({ code: 'custom', path: ['characterAppearance'], message: 'Appearance requires a Character layer.' });

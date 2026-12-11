@@ -1,7 +1,7 @@
 import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
 import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { EXPORT_PREPARATION_RENDER_SETTINGS, type PngSequenceOptions } from '../../shared/export-preparation-types';
@@ -36,7 +36,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       : '';
   const [targetLayerId, setTargetLayerId] = useState<string>('');
   const [error, setError] = useState('');
-  const [health, setHealth] = useState<{ key: string; missing: string[] }>();
+  const [health, setHealth] = useState<{ key: string; project: Project; missing: string[] }>();
   const [checking, setChecking] = useState(false);
   const spriteSheet = preferences.format === 'sprite-sheet';
   const gif = preferences.format === 'gif';
@@ -47,7 +47,10 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const layerId = spriteSheet && targetLayerId ? targetLayerId : undefined;
   const range = ranged && png ? { startMs, endMs } : undefined;
   const scopeKey = JSON.stringify([preferences.format, shot?.id, layerId, range, project.updatedAt]);
-  const genesis = genesisExportSummary(project, shotIds, { imagesOnly: png || gif, layerId, range });
+  const shotId = shot?.id;
+  const genesis = useMemo(() => genesisExportSummary(project, png && shotId ? new Set([shotId]) : undefined, {
+    imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined,
+  }), [project, shotId, png, gif, layerId, ranged, startMs, endMs]);
   async function checkMedia() {
     const snapshot = editorProjectStore.getSnapshot();
     const instance = editorProjectStore.getProjectInstanceId();
@@ -56,7 +59,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
     try {
       const media = genesisExportMedia(project, shotIds, layerId, png || gif);
       const { ready } = await inspectGenesisFiles(snapshot, instance, media.map(entry => entry.asset.id));
-      setHealth({ key: scopeKey, missing: media.filter(entry => !ready.has(entry.asset.id))
+      setHealth({ key: scopeKey, project, missing: media.filter(entry => !ready.has(entry.asset.id))
         .map(entry => `${entry.asset.name}（${entry.optionalExpression ? '可用替代显示' : '正式导出会继续检查'}）`) });
       setError('');
     } catch (cause) {
@@ -190,11 +193,11 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {gif ? <label className="export-options-alpha"><input type="checkbox" checked={preferences.gifLoop ?? true}
           onChange={event => setPreferences(value => ({ ...value, gifLoop: event.target.checked }))} />循环播放</label> : null}
       </>}
-      {remainder.length > 0 && <p>本次可正常导出：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
+      {remainder.length > 0 && <p>本次输出的处理方式：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
       {onOpenCompletion && <div>
         <Button type="button" variant="secondary" disabled={checking} onClick={() => void checkMedia()}>{checking ? '检查中…' : '检查本次输出的素材'}</Button>
-        {health?.key === scopeKey && <p role="status">{health.missing.length ? '文件不可用：' + health.missing.join('、') : '本次使用的文件均可读取。'}</p>}
-        {(remainder.length > 0 || (health?.key === scopeKey && health.missing.length > 0)) &&
+        {health?.key === scopeKey && health.project === project && <p role="status">{health.missing.length ? '文件不可用：' + health.missing.join('、') : '本次使用的文件均可读取。'}</p>}
+        {(remainder.length > 0 || (health?.key === scopeKey && health.project === project && health.missing.length > 0)) &&
           <Button type="button" variant="secondary" onClick={onOpenCompletion}>前往素材库</Button>}
       </div>}
       {error ? <p role="alert">{error}</p> : null}

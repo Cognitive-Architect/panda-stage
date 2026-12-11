@@ -1,15 +1,17 @@
+import { CreativeActionBindingDetails } from '../timeline/CreativeActionBindingDetails';
+import { summarizeCreativeActionBinding } from '../../../domain/services/CreativeIntentService';
 import { useActionWorkbench } from '../actions/actionWorkbench';
 import { shotStore } from '../../stores/shotStore';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import './genesis-completion.css';
 import { inspectGenesisFiles } from './inspectGenesisFiles';
 import { useContext, useRef, useState, useSyncExternalStore } from 'react';
-import { completionLegacyFaces, completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionChoice, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
+import { applyGenesisCompletion, completionLegacyFaces, completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionChoice, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
-const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材' };
+const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材', parked: '原定义保留 · 当前未使用' };
 type Batch = ReturnType<typeof planGenesisCompletion>;
 
 export function GenesisCompletionPanel() {
@@ -21,6 +23,7 @@ export function GenesisCompletionPanel() {
   const [checked, setChecked] = useState<{ base: EditorProjectSnapshot; health: CompletionHealth }>();
   const [faceChoices, setFaceChoices] = useState<Record<string, Record<string, string>>>({});
   const [choices, setChoices] = useState<Record<string, string>>({});
+  const [acceptActionChanges, setAcceptActionChanges] = useState(false);
   const [preview, setPreview] = useState<{ base: EditorProjectSnapshot; instance: number; batch: Batch; issues: string[] }>();
   const [status, setStatus] = useState('');
   const busyRef = useRef(false);
@@ -29,8 +32,10 @@ export function GenesisCompletionPanel() {
   const current = snapshot;
   const health = checked?.base === snapshot ? checked.health : undefined;
   const rows = expanded ? listGenesisCompletion(snapshot.project, health, filter === 'completed') : [];
-  const visible = rows.filter(row => filter === 'all' || row.state === filter);
+  const visible = rows.filter(row => filter === 'all' ? row.state !== 'parked' : row.state === filter);
   const resolved = preview?.base === snapshot ? preview : undefined;
+  const actionBindings = resolved?.batch.included.flatMap(item => item.actionBinding ? [item.actionBinding] : []) ?? [];
+  const requiresActionAcceptance = actionBindings.some(binding => summarizeCreativeActionBinding(binding).requiresAcceptance);
 
   const exclusive = async (operation: (instance: number) => Promise<void>) => {
     const instance = editorProjectStore.getProjectInstanceId();
@@ -74,9 +79,11 @@ export function GenesisCompletionPanel() {
     const legal = selected.filter(({ choice }) => needed(choice).every(id => ready.has(id)));
     const unavailable = selected.filter(item => !legal.includes(item));
     const batch = planGenesisCompletion(current.project, legal.map(item => item.choice));
+    setAcceptActionChanges(false);
     setPreview({ base: current, instance, batch, issues: [
       ...unavailable.map(item => `${item.row.name}：来源文件不可用`),
       ...batch.skipped.map(item => `${legal[item.index]?.row.name}：${item.message}`),
+      ...batch.retained.map(item => `${legal[item.index]?.row.name}：${item.message}`),
     ] });
   }
   async function apply(instance: number) {
@@ -87,7 +94,7 @@ export function GenesisCompletionPanel() {
     if (editorProjectStore.getSnapshot() !== resolved.base || editorProjectStore.getProjectInstanceId() !== instance) {
       throw new Error('工程已变化，请重新检查。');
     }
-    editorProjectStore.updateProject(resolved.batch.project, '批量完善创作素材');
+    editorProjectStore.updateProject(applyGenesisCompletion(current.project, resolved.batch, acceptActionChanges), '批量完善创作素材');
     setChoices({}); setPreview(undefined); setStatus('');
   }
 
@@ -114,7 +121,8 @@ export function GenesisCompletionPanel() {
             layer.source.kind === 'character' && layer.source.characterId === characterId && !layer.locked)) : undefined;
           const targetLayer = targetShot?.layers.find(layer => layer.source.kind === 'character' &&
             layer.source.characterId === characterId && !layer.locked);
-          return <li key={row.key}><strong>{row.name}</strong> <small>{row.context} · {names[row.state]}</small>
+          return <li key={row.key}><strong>{row.name}</strong> <small>{row.context} · {row.actionBinding ? '动作完成记录' : names[row.state]}</small>
+          {row.actionBinding && <CreativeActionBindingDetails binding={row.actionBinding} historical />}
           {row.options.length > 0 && <select aria-label={`${row.name}的来源`} disabled={busy} value={choices[row.key] ?? ''}
             onChange={event => choose(row, event.target.value)}>
             <option value="">保留原样</option>
@@ -162,13 +170,20 @@ export function GenesisCompletionPanel() {
       {resolved && <>
         <p>可确认 {resolved.batch.included.length} 项，保留 {resolved.issues.length} 项。</p>
         {!!resolved.issues.length && <ul>{resolved.issues.map((message, index) => <li key={index}>{message}</li>)}</ul>}
+        {actionBindings.map(binding => <div key={binding.id}><strong>{binding.name}</strong>
+          <CreativeActionBindingDetails binding={binding} />
+        </div>)}
+        {requiresActionAcceptance && <label>
+          <input type="checkbox" disabled={busy} checked={acceptActionChanges} onChange={event => setAcceptActionChanges(event.target.checked)} />
+          接受所列关键帧转换及未覆盖区间
+        </label>}
         {resolved.batch.included.length > 0 && <>
           <Button variant="secondary" disabled={busy} onClick={() => {
             const choice = resolved.batch.included.find(item => 'shotId' in item.choice)?.choice;
             const shot = choice && 'shotId' in choice ? choice.shotId : current.project.shots[0]?.id;
             if (shot && !actions.preview(resolved.batch.project, shot)) setStatus('请先关闭正在打开的预演。');
           }}>播放候选</Button>
-          <Button disabled={busy} onClick={() => void exclusive(apply)}>确认合法项</Button>
+          <Button disabled={busy || requiresActionAcceptance && !acceptActionChanges} onClick={() => void exclusive(apply)}>确认合法项</Button>
         </>}
         <Button variant="secondary" disabled={busy} onClick={() => setPreview(undefined)}>取消</Button>
       </>}
