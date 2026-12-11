@@ -98,6 +98,8 @@ const pandaStageApi = {
   },
   assets: {
     createGenesisActor: invokeContract(assetsInvoke.createGenesisActor),
+    planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
+    commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
     choose: invokeContract(assetsInvoke.choose),
     /**
      * The only method that accepts `File` objects: the trusted preload turns

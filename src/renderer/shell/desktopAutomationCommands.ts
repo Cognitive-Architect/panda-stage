@@ -147,7 +147,7 @@ function buildScriptPlanFromCommand(
   });
 }
 
-function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
+export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
   return {
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,

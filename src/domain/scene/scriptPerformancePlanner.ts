@@ -38,6 +38,7 @@ import { upsertCharacterActionEvent } from '../services/CharacterActionEventServ
 import { DialogueService } from '../services/DialogueService';
 import { layerCompositeKeyPropertiesAtTime, layerCompositeKeyTimes } from '../services/LayerMotionService';
 import { ShotService } from '../services/ShotService';
+import { normalizeSceneResourceName } from './sceneResolver';
 import { frameDurationMs, snapToFrame } from '../timeline/frame-grid';
 import { userMotionPresetRange } from '../user-motion-presets';
 import { validatePresetApplication } from '../validators';
@@ -53,7 +54,8 @@ import {
 import {
   BASIC_PERFORMANCE_PRESET_IDS,
   PERFORMANCE_ACTION_LABELS,
-  parseScriptPerformanceInput,
+  parseScriptPerformanceScenes,
+  parseScriptSceneInput,
   type ParsedPerformanceDirective,
   type ParseScriptPerformanceResult,
   type ScriptDialogueDraftLine,
@@ -106,6 +108,8 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
   readonly speechPace?: number;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
+  /** Pin audition and offstage dialogue to the staged occurrences. */
+  readonly bindSpeakerInstances?: boolean;
 }
 
 export type PlannedScriptDialogueStatus =
@@ -466,10 +470,24 @@ export function planScriptPerformance(
   const speechPace = options.speechPace ?? 1;
   const createId = options.createId ?? (() => crypto.randomUUID());
 
-  const parsed = parseScriptPerformanceInput(rawInput, project.characters, {
-    ...(options.defaultDurationMs !== undefined
-      ? { defaultDurationMs: options.defaultDurationMs }
-      : {}),
+  const parsedScenes = parseScriptSceneInput(rawInput, {
+    ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
+  });
+  // Stage first: explicit cast remaps must carry the same logical identity
+  // into dialogue reconciliation, audio matching, and the formal actor layer.
+  const scenePlan = planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
+  const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
+  const matchingSlots = (blockIndex: number, speakerName: string) => {
+    const role = normalizeSceneResourceName(speakerName);
+    return placedByBlock.get(blockIndex)?.cast.filter(item =>
+      normalizeSceneResourceName(item.match.queryName) === role) ?? [];
+  };
+  const parsed = parseScriptPerformanceScenes(parsedScenes, project.characters, (blockIndex, speakerName) => {
+    const slots = matchingSlots(blockIndex, speakerName);
+    if (!slots.length) return undefined;
+    const ids = slots.flatMap(slot => slot.match.selectedRef && slot.layerId ? [slot.match.selectedRef.characterId] : []);
+    if (!ids.length) return undefined;
+    return ids.flatMap(id => project.characters.filter(character => character.id === id));
   });
 
   // Step 1: Stable draft-row reconciliation (WF-01)
@@ -600,14 +618,6 @@ export function planScriptPerformance(
     },
   );
 
-  // Step 3: Scene staging (WF-03)
-  const scenePlan = planAutoScenes(
-    project,
-    parsed.sceneBlocks,
-    overrides.scene ?? {},
-    options,
-  );
-
   const shotService = new ShotService({
     createId,
     ...(options.now ? { now: options.now } : {}),
@@ -736,20 +746,27 @@ export function planScriptPerformance(
     }
 
     if (readyLinesForShot.length > 0) {
-      const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => ({
-        draftRowId,
-        sourceLineNumber: line.sourceLineNumber,
-        text: line.text,
-        speakerType: line.speakerType,
-        ...(line.characterId ? { characterId: line.characterId } : {}),
-        ...(match?.ready && match.audioAssetId ? {
-          audioAssetId: match.audioAssetId,
-          ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
-          ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
-        } : {
+      const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
+        const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
+        const slots = matchingSlots(line.blockIndex, rawSpeaker);
+        const castIds = sceneBlock?.castLayerIdsByCharacterId[line.characterId ?? ''] ?? [];
+        const speakerLayerId = slots.length ? slots[0]?.layerId ?? null :
+          castIds.length === 1 ? castIds[0]! : null;
+        return {
+          draftRowId,
+          sourceLineNumber: line.sourceLineNumber,
+          text: line.text,
+          speakerType: line.speakerType,
+          ...(line.characterId ? { characterId: line.characterId } : {}),
+          ...(options.bindSpeakerInstances && line.characterId ? { speakerLayerId } : {}),
+          ...(match?.ready && match.audioAssetId ? {
+            audioAssetId: match.audioAssetId,
+            ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
+            ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
+          } : {}),
           durationMs: overrides.dialogueDurationByDraftRowId?.[draftRowId],
-        }),
-      }));
+        };
+      });
 
       const schedulePlan = autoSubtitleAudio.plan(candidate, {
         shotId,
@@ -1134,7 +1151,10 @@ export function planScriptPerformance(
 
     const characterId = targetDialogue.characterId;
     const layerIds = sceneBlock.castLayerIdsByCharacterId[characterId] ?? [];
-    const layerId = layerIds[0] ?? null;
+    const shot = candidate.shots.find((s) => s.id === targetDialogue.shotId);
+    const formalSpeaker = shot?.dialogues.find(dialogue => dialogue.id === targetDialogue.dialogueId);
+    const layerId = formalSpeaker?.speakerLayerId !== undefined
+      ? formalSpeaker.speakerLayerId : layerIds[0] ?? null;
     if (!layerId) {
       pushIssue(
         'TARGET_LAYER_UNRESOLVED',
@@ -1143,7 +1163,6 @@ export function planScriptPerformance(
       continue;
     }
 
-    const shot = candidate.shots.find((s) => s.id === targetDialogue.shotId);
     const character = candidate.characters.find((c) => c.id === characterId);
     if (!shot || !character) {
       pushIssue(
@@ -1663,6 +1682,7 @@ export function planScriptPerformance(
   const hasIssues =
     parsed.sceneParseIssues.length > 0 ||
     scenePlan.blockedCount > 0 ||
+    (options.bindSpeakerInstances === true && scenePlan.blocks.some(block => block.included && block.issues.length > 0)) ||
     unreadyDialogueCount > 0 ||
     issuePerformanceCount > 0;
 

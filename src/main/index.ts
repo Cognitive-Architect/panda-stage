@@ -40,6 +40,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { GenesisScriptService } from './services/GenesisScriptService';
 import { commitGenesisActor } from './services/GenesisActorCreation';
 import { declaredMimeTypeForPath } from './services/MediaInspectionService';
 import { registerAssetImportIpcHandlers } from './ipc/register-asset-import-ipc-handlers';
@@ -603,7 +604,16 @@ async function initialize(): Promise<void> {
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
+  const genesisScript = new GenesisScriptService({
+    projects: projectService,
+    importer: assetImportService,
+    getSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+    getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
+    settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+      autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
+  });
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
+    genesisScript,
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
@@ -649,6 +659,7 @@ async function initialize(): Promise<void> {
     assetMetadataService,
   });
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
+    readCandidateImage: request => genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
     assetDeleteService: new AssetDeleteService({
       projectService,

@@ -29,6 +29,8 @@ export const IPC_CHANNELS = Object.freeze({
   PROJECT_SAVE: 'project:save',
   ASSET_IMPORT_CHOOSE: 'asset-import:choose',
   GENESIS_CREATE_ACTOR: 'genesis:create-actor',
+  GENESIS_PLAN_SCRIPT: 'genesis:plan-script',
+  GENESIS_COMMIT_SCRIPT: 'genesis:commit-script',
   ASSET_IMPORT_DROPPED: 'asset-import:dropped',
   PROJECT_RESOURCE_IMPORT_CHOOSE: 'project-resource-import:choose',
   PROJECT_RESOURCE_IMPORT_PREVIEW: 'project-resource-import:preview',

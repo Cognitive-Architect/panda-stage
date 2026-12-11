@@ -12,6 +12,7 @@ import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageO
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -118,6 +119,8 @@ import { GenesisActorCreationController, type CreateGenesisActor } from '../feat
 import { GenesisActorCreationFeedback } from '../features/characters/GenesisActorCreationFeedback';
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
+import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
+import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
@@ -1018,6 +1021,7 @@ export function EditorShell({
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
+  const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
@@ -1075,6 +1079,7 @@ export function EditorShell({
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    genesisPreviewShotRef.current = null;
   };
   useEffect(
     () => () => {
@@ -2460,6 +2465,32 @@ export function EditorShell({
     openProductPreview();
   };
 
+  const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
+  openGenesisPreview.current = (draft, shotId) => {
+    if (productPreviewOpenRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+    draftPreviewTime.current = 0;
+    genesisPreviewShotRef.current = shotId;
+    setProductPreviewDraft(draft);
+    openProductPreview();
+    return true;
+  };
+  const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
+    typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
+      async plan(request) {
+        return window.pandaStage.assets.planGenesisScript(request);
+      },
+      async commit(request, label, present) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startScript(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.commitGenesisScript(payload),
+        label, (id, project) => !productPreviewOpenRef.current && present(id, project),
+        result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project));
+      },
+      preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
+    } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
     setBuiltinActionDraft(null);
@@ -3239,6 +3270,7 @@ export function EditorShell({
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
       productPreviewFocusRestoreFrameRef.current = null;
@@ -3614,6 +3646,7 @@ export function EditorShell({
 
   useDesktopAutomation({
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
+    genesisScript: genesisScriptActions,
     previewDraft: (project, shotId) => {
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       openDraftPreview(project);
@@ -3942,7 +3975,7 @@ export function EditorShell({
                 layerEffectPreview?.revision === projectSnapshot.revision
                 ? layerEffectPreview : undefined}
               projectRoot={projectSnapshot.projectRoot}
-              shotId={currentShotId}
+              shotId={genesisPreviewShotRef.current ?? currentShotId}
               surfaceActive={productPreviewSurfaceActive}
             />
           ) : null}
@@ -4013,7 +4046,7 @@ export function EditorShell({
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
-          <CharacterArmToolProvider>{surface}</CharacterArmToolProvider>
+          <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

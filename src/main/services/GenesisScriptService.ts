@@ -1,0 +1,275 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { ProjectSchema, planScriptPerformance, scanAssetReferences, type Project, type ScriptPerformancePlan } from '../../domain';
+import { collectExportPreparationMedia } from '../../domain/export-preparation';
+import { resolveProjectAssetPath } from './project-asset-path';
+import type { ImageAsset } from '../../domain/models/asset';
+import { normalizeSceneResourceName } from '../../domain/scene/sceneResolver';
+import { collectGenesisSceneNeeds } from '../../domain/scene/genesisSceneNeeds';
+import { createGenesisActor } from '../../domain/services/GenesisActorService';
+import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
+import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse, GenesisScriptPlanRequest, GenesisScriptPlanResponse } from '../../shared/genesis-script-api';
+import type { AssetImportRevisionSnapshot, AssetImportService } from './AssetImportService';
+import { commitTrackedGenesisProject } from './GenesisActorCreation';
+import { renderGenesisActorImages, renderGenesisScenery } from './genesis-actor-art';
+import type { ProjectService } from './ProjectService';
+
+type Art = { bytes: Uint8Array; asset: ImageAsset };
+type Prepared = {
+  request: GenesisScriptPlanRequest;
+  plan: ScriptPerformancePlan;
+  arts: ReadonlyMap<string, Art>;
+};
+type Options = {
+  projects: ProjectService;
+  importer: AssetImportService;
+  getSnapshot(root: string): AssetImportRevisionSnapshot | null;
+  getSavedProject(root: string): Project | null;
+  settleRecoveredSave(root: string, project: Project, baseRevision: number, openInstanceId: number): boolean;
+};
+
+/** Re-parsing a draft must not orphan the same speaker's manual duration
+ * or audio choice. The formal revision scopes each provisional identity. */
+function roleId(request: GenesisScriptPlanRequest, name: string): string {
+  const hash = createHash('sha256').update(JSON.stringify([
+    request.project.id, request.openInstanceId, request.baseRevision, 'genesis-role', normalizeSceneResourceName(name),
+  ])).digest('hex');
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+}
+
+function snapshotsEqual(left: Project, right: Project): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+// This bounded remap applies only to the new, server-built shots and Genesis
+// definitions. The input Project (including unrelated IDs/text) is never walked.
+function remapStagedImageReferences(model: unknown, byId: ReadonlyMap<string, string>): unknown {
+  if (Array.isArray(model)) return model.map(entry => remapStagedImageReferences(entry, byId));
+  if (!model || typeof model !== 'object') return model;
+  return Object.fromEntries(Object.entries(model).map(([key, value]) => {
+    if ((key === 'assetId' || key === 'baseAssetId' || key === 'mouthOpenAssetId') && typeof value === 'string') {
+      return [key, byId.get(value) ?? value];
+    }
+    return [key, remapStagedImageReferences(value, byId)];
+  }));
+}
+
+export class GenesisScriptService {
+  private readonly plans = new Map<string, Prepared>();
+  private settlingToken: string | null = null;
+  private readonly actorArt = new Map<string, ReadonlyMap<string, Uint8Array>>();
+  private readonly sceneryArt = new Map<string, Uint8Array>();
+
+  constructor(private readonly options: Options) {}
+
+  plan(request: GenesisScriptPlanRequest): GenesisScriptPlanResponse {
+    const active = this.options.getSnapshot(request.projectRoot);
+    if (!active || active.openInstanceId !== request.openInstanceId || active.project.id !== request.project.id) {
+      return { ok: false, message: '当前工程会话已变化，请重新解析。' };
+    }
+    try {
+      const arts = new Map<string, Art>();
+      const sharedActorArt = new Map<string, ImageAsset>();
+      let candidateBase = request.project;
+      const addImage = (name: string, bytes: Uint8Array, usage: ImageAsset['usage']): ImageAsset => {
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const id = randomUUID();
+        const asset: ImageAsset = { kind: 'image', id, name, relativePath: `assets/genesis-${id}.png`,
+          width: encoded.readUInt32BE(16), height: encoded.readUInt32BE(20), mimeType: 'image/png',
+          sha256, usage, keywords: [] };
+        arts.set(id, { asset, bytes });
+        candidateBase = { ...candidateBase, assets: [...candidateBase.assets, asset] };
+        return asset;
+      };
+      const needs = collectGenesisSceneNeeds(request.project, request.script, request.scene, request.defaultDurationMs);
+      for (const need of needs) {
+        if (need.kind === 'actor') {
+          const key = `${need.actor.template}:${need.actor.color}`;
+          let images = this.actorArt.get(key);
+          if (!images) {
+            images = renderGenesisActorImages(need.actor);
+            this.actorArt.set(key, images);
+          }
+          const slots = new Map<string, ImageAsset>();
+          for (const [part, bytes] of images) {
+            const hash = createHash('sha256').update(bytes).digest('hex');
+            let image = sharedActorArt.get(hash);
+            if (!image) {
+              image = addImage(`内置替身-${need.actor.template}-${need.actor.color}-${part}`, bytes, 'character');
+              sharedActorArt.set(hash, image);
+            }
+            slots.set(part, image);
+          }
+          candidateBase = createGenesisActor(candidateBase, need.actor, slots, randomUUID, roleId(request, need.actor.name)).project;
+        } else {
+          let art = this.sceneryArt.get(need.name);
+          if (!art) {
+            art = renderGenesisScenery(need.name);
+            this.sceneryArt.set(need.name, art);
+          }
+          addImage(need.name, art, need.kind);
+        }
+      }
+      const baseOptions = {
+        previousDialogueRows: request.previousDialogueRows,
+        defaultDurationMs: request.defaultDurationMs,
+        speechPace: request.speechPace,
+        extendShotForPerformance: request.extendShotForPerformance,
+        bindSpeakerInstances: true,
+        createDraftRowId: randomUUID,
+        overrides: { scene: request.scene, audioByDraftRowId: request.audioByDraftRowId,
+          dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
+      };
+      // Both CLI ordinal options and UI stable row options feed the same planning seam.
+      let plan = planScriptPerformance(candidateBase, request.script, baseOptions);
+      if (request.audioByOrdinal || request.dialogueDurationByOrdinal) {
+        const audio = { ...request.audioByDraftRowId };
+        const duration = { ...request.dialogueDurationByDraftRowId };
+        for (const row of plan.dialogues) {
+          const key = String(row.ordinal);
+          const voice = request.audioByOrdinal?.[key];
+          const span = request.dialogueDurationByOrdinal?.[key];
+          if (voice) audio[row.draftRowId] = voice;
+          if (span !== undefined) duration[row.draftRowId] = span;
+        }
+        plan = planScriptPerformance(candidateBase, request.script, { ...baseOptions,
+          previousDialogueRows: plan.dialogueDraftRows,
+          overrides: { ...baseOptions.overrides, audioByDraftRowId: audio, dialogueDurationByDraftRowId: duration },
+        });
+      }
+      const token = randomUUID();
+      this.plans.set(token, { request, plan, arts });
+      // Bound the ephemeral in-memory candidates; never evict a save being
+      // reconciled. Each plan is valid only for the original formal revision.
+      for (const old of this.plans.keys()) {
+        if (this.plans.size <= 4) break;
+        if (old !== this.settlingToken) this.plans.delete(old);
+      }
+      return { ok: true, token, plan };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : '无法解析剧本。' };
+    }
+  }
+
+  readCandidateImage(request: AssetCanvasImageReadRequest): AssetCanvasImageReadResponse | undefined {
+    const active = this.options.getSnapshot(request.projectRoot);
+    if (!active) return;
+    for (const prepared of this.plans.values()) {
+      const source = prepared.request;
+      if (source.projectRoot !== request.projectRoot || source.project.id !== active.project.id ||
+        source.openInstanceId !== active.openInstanceId || source.baseRevision !== active.revision) continue;
+      const found = prepared.arts.get(request.assetId);
+      if (!found || found.asset.sha256 !== request.sha256) continue;
+      return { ok: true, status: 'ready', assetId: found.asset.id, mimeType: 'image/png',
+        width: found.asset.width, height: found.asset.height,
+        byteLength: found.bytes.byteLength, bytes: new Uint8Array(found.bytes) };
+    }
+  }
+
+  async commit(request: GenesisScriptCommitRequest): Promise<GenesisScriptCommitResponse> {
+    const prepared = this.plans.get(request.token);
+    if (!prepared) return { ok: false, message: '候选已过期，请重新解析。', ...(request.checkOnly ? { uncertain: true } : {}) };
+    const source = prepared.request;
+    if ((request.script !== undefined && request.script !== source.script) ||
+      source.projectRoot !== request.projectRoot || source.baseRevision !== request.baseRevision ||
+      source.openInstanceId !== request.openInstanceId || !snapshotsEqual(source.project, request.project)) {
+      return { ok: false, message: '当前工程与候选不符，请重新解析。' };
+    }
+    const candidate = prepared.plan.candidateProject;
+    const createdShotIds = [...prepared.plan.createdShotIds];
+    const firstShotId = createdShotIds[0];
+    if (!candidate || !firstShotId) return { ok: false, message: '没有可生成的有效镜头。' };
+    if (!request.checkOnly && prepared.plan.hasIssues && !request.allowPartialConfirm) {
+      return { ok: false, message: '请修正行级问题，或明确确认仅生成合法内容。' };
+    }
+    if (this.settlingToken && this.settlingToken !== request.token) {
+      return { ok: false, message: '另一次生成正在结算，请先查询其结果。' };
+    }
+    const { projects, getSnapshot, getSavedProject, settleRecoveredSave } = this.options;
+    this.settlingToken = request.token;
+    const response = await commitTrackedGenesisProject({ ...request, operationId: request.token },
+      projects, getSnapshot, getSavedProject, settleRecoveredSave, {
+        identity: 'genesis-script',
+        hasCommit: project => createdShotIds.every(id => project.shots.some(shot => shot.id === id)),
+        success: project => ({ ok: true as const, operationId: request.token, firstShotId, createdShotIds,
+          savedRevision: request.baseRevision + 1, project,
+          performanceLinks: prepared.plan.performances.flatMap(row =>
+            row.status === 'ready' && row.shotId && row.dialogueId ? [{
+              status: 'ready' as const, shotId: row.shotId, dialogueId: row.dialogueId, layerId: row.layerId,
+              eventIds: [...row.eventIds], ...(row.motionKeyTimes ? { motionKeyTimes: [...row.motionKeyTimes] } : {}),
+              ...(row.motionKeys ? { motionKeys: row.motionKeys.map(key =>
+                ({ timeMs: key.timeMs, properties: [...key.properties] })) } : {}),
+            }] : []),
+        }),
+        create: settle => this.save(prepared, candidate, request.token, settle),
+      });
+    if (response.ok || !response.uncertain) this.settlingToken = null;
+    return response;
+  }
+
+  private async save(prepared: Prepared, candidate: Project, token: string,
+    settle: (project: Project) => boolean): Promise<Project | { ok: false; message: string }> {
+    const { request, plan } = prepared;
+    const shotIds = new Set(plan.createdShotIds);
+    const createdShots = candidate.shots.filter(shot => shotIds.has(shot.id));
+    const actors = new Set(createdShots.flatMap(shot => [
+      ...shot.layers.flatMap(layer => layer.source.kind === 'character' ? [layer.source.characterId] : []),
+      ...shot.dialogues.flatMap(line => line.characterId ? [line.characterId] : []),
+    ]));
+    const newActors = candidate.characters.filter(actor => actors.has(actor.id) &&
+      !request.project.characters.some(original => actor.id === original.id));
+    const newVoiceIds = new Set(newActors.map(actor => actor.defaultVoiceProfileId));
+    const additions = { ...candidate, characters: newActors, shots: createdShots,
+      voiceProfiles: candidate.voiceProfiles.filter(voice => newVoiceIds.has(voice.id)) };
+    const art = [...prepared.arts.values()].filter(item => scanAssetReferences(additions, item.asset.id).length > 0);
+    const directory = await mkdtemp(path.join(tmpdir(), 'panda-genesis-script-'));
+    try {
+      const candidates = await Promise.all(art.map(async ({ asset, bytes }, index) => {
+        const safeName = asset.name.replace(/[<>:"/\\|?*]/gu, '-');
+        const sourcePath = path.join(directory, `${safeName}-${index + 1}.png`);
+        await writeFile(sourcePath, bytes, { flag: 'wx' });
+        return { sourcePath, declaredMimeType: 'image/png' };
+      }));
+      const result = await this.options.importer.importCandidates({
+        projectRoot: request.projectRoot, project: request.project, baseRevision: request.baseRevision, candidates,
+      }, {
+        openInstanceId: request.openInstanceId, operationId: token,
+        hasCommitted: project => createdShots.every(shot => project.shots.some(item => item.id === shot.id)),
+        imageHashes: new Set(art.map(item => item.asset.sha256!)), settleRecoveredSave: settle,
+        async apply(project, imports) {
+          const assetIds = new Map<string, string>();
+          const newAssets = new Map<string, ImageAsset>();
+          art.forEach(({ asset }, index) => {
+            const row = imports[index];
+            if (!row?.asset || row.asset.kind !== 'image' || row.asset.sha256 !== asset.sha256 ||
+              (row.status !== 'imported' && row.status !== 'duplicate')) throw new Error('内置素材没有完整保存，未生成作品。');
+            assetIds.set(asset.id, row.asset.id);
+            if (row.status === 'imported') newAssets.set(row.asset.id, { ...row.asset, name: asset.name, usage: asset.usage });
+          });
+          const next = ProjectSchema.parse({ ...project,
+            assets: project.assets.map(asset => newAssets.get(asset.id) ?? asset),
+            characters: [...project.characters, ...newActors.map(actor => remapStagedImageReferences(actor, assetIds))],
+            shots: [...project.shots, ...createdShots.map(shot => remapStagedImageReferences(shot, assetIds))],
+            voiceProfiles: [...project.voiceProfiles, ...additions.voiceProfiles],
+          });
+          const media = collectExportPreparationMedia({ ...next, shots: next.shots.filter(shot => shotIds.has(shot.id)) });
+          for (const { asset, optionalExpression } of media) {
+            if (newAssets.has(asset.id) || optionalExpression) continue;
+            const source = await resolveProjectAssetPath(request.projectRoot, asset.relativePath);
+            const details = source ? await stat(source).catch(() => null) : null;
+            if (!details?.isFile() || details.size <= 0) {
+              throw new Error(`镜头引用的素材「${asset.name}」已缺失，请改用其他素材后再生成。`);
+            }
+          }
+          return next;
+        },
+      });
+      return result.projectChanged ? result.project : { ok: false, message: '工程未保存，未生成作品。' };
+    } finally {
+      await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+}

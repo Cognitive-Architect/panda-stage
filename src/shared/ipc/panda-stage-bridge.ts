@@ -59,6 +59,8 @@ export interface PandaStageBridge {
   };
   readonly assets: {
     createGenesisActor: ContractInvoke<typeof assetsInvoke.createGenesisActor>;
+    planGenesisScript: ContractInvoke<typeof assetsInvoke.planGenesisScript>;
+    commitGenesisScript: ContractInvoke<typeof assetsInvoke.commitGenesisScript>;
     choose: ContractInvoke<typeof assetsInvoke.choose>;
     /**
      * The only method that accepts `File` objects: the trusted preload turns

@@ -529,7 +529,11 @@ export function resolveCharacterMatch(
   const exact = allCandidates.filter(
     (candidate) => normalizeSceneResourceName(candidate.name) === key,
   );
-  const exactUsable = exact.filter((candidate) => candidate.usable);
+  const allExactUsable = exact.filter((candidate) => candidate.usable);
+  const realIds = new Set(project.characters.filter(character =>
+    character.appearanceStatus !== 'placeholder').map(character => character.id));
+  const realMatches = allExactUsable.filter(candidate => realIds.has(candidate.characterId));
+  const exactUsable = realMatches.length ? realMatches : allExactUsable;
 
   if (exactUsable.length === 1) {
     const chosen = exactUsable[0]!;

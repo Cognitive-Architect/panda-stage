@@ -1,0 +1,60 @@
+import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { shotStore } from '../stores/shotStore';
+import { summarizeScriptPlan } from './desktopAutomationCommands';
+
+const fail = (code: Extract<DesktopAutomationResult, { ok: false }>['code'], message: string): DesktopAutomationResult =>
+  ({ ok: false, code, message });
+
+export async function executeGenesisScriptCommand(
+  request: DesktopAutomationRendererRequest, actions: GenesisScriptActions, canCommit: () => boolean = () => true,
+): Promise<DesktopAutomationResult> {
+  const command = request.command;
+  if (command.name !== 'script.plan' && command.name !== 'script.apply') {
+    return fail('COMMAND_FAILED', 'Expected a script planning command.');
+  }
+  const before = editorProjectStore.getSnapshot();
+  const instanceId = editorProjectStore.getProjectInstanceId();
+  if (!before || instanceId === null || command.session.sessionId !== request.sessionId ||
+    command.session.projectId !== before.project.id || command.session.instanceId !== instanceId) {
+    return fail('STALE_SESSION', 'The original desktop Project session is no longer active. Read state again.');
+  }
+  const expired = () => Date.now() >= request.deadlineMs;
+  if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
+  try {
+    editorProjectStore.assertProjectOperationIdle();
+    const capture = { projectRoot: before.projectRoot, project: before.project,
+      baseRevision: before.revision, openInstanceId: instanceId };
+    const existing = command.name === 'script.apply' ? command.planToken : undefined;
+    const planned = existing ? undefined : await actions.plan({
+      ...capture, script: command.script, scene: command.scene, defaultDurationMs: command.defaultDurationMs,
+      speechPace: command.speechPace, extendShotForPerformance: command.extendShotForPerformance,
+      audioByOrdinal: command.audioByOrdinal, dialogueDurationByOrdinal: command.dialogueDurationByOrdinal,
+      excludedDirectiveIds: command.excludedDirectiveIds,
+    });
+    if (expired()) return fail('TIMEOUT', 'The desktop command expired.');
+    if (editorProjectStore.getSnapshot() !== before || editorProjectStore.getProjectInstanceId() !== instanceId) {
+      return fail('STALE_SESSION', 'Project changed while planning. Read state and plan again.');
+    }
+    if (planned && !planned.ok) return fail('COMMAND_FAILED', planned.message);
+    if (command.name === 'script.plan' && planned?.ok) {
+      return { ok: true, data: { command: command.name, planToken: planned.token,
+        ...summarizeScriptPlan(planned.plan), changed: false, revision: before.revision, dirty: before.dirty } };
+    }
+    if (command.name !== 'script.apply' || (!existing && !planned?.ok)) return fail('COMMAND_FAILED', 'No valid script plan.');
+    if (!canCommit()) return fail('COMMAND_FAILED', 'Editor became busy while planning. Apply again when idle.');
+    const result = await actions.commit({
+      ...capture, token: existing ?? (planned?.ok ? planned.token : ''),
+      script: command.script, allowPartialConfirm: command.allowPartialConfirm ?? false,
+    }, '剧本布景生成', firstShotId => {
+      shotStore.select(firstShotId);
+      return true;
+    });
+    if (!result.ok) return fail('COMMAND_FAILED', result.message);
+    return { ok: true, data: { command: command.name, ...(planned?.ok ? summarizeScriptPlan(planned.plan) : {}),
+      firstShotId: result.firstShotId, createdShotIds: result.createdShotIds, changed: true, revision: result.savedRevision, dirty: false } };
+  } catch (error) {
+    return fail('COMMAND_FAILED', error instanceof Error ? error.message : 'The requested operation failed.');
+  }
+}

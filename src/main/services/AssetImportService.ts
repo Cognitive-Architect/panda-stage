@@ -8,6 +8,7 @@ import {
 } from '../../domain';
 import {
   AssetImportDroppedRequestSchema,
+  AssetImportProjectRequestSchema,
   type AssetImportDroppedRequest,
   type AssetImportResult,
 } from '../../shared/asset-import-api';
@@ -67,9 +68,10 @@ export interface AssetImportServiceOptions {
 export interface AssetImportCompletion {
   openInstanceId: number;
   operationId: string;
+  hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
   settleRecoveredSave(project: Project): boolean;
-  apply(project: Project, results: readonly AssetImportResult[]): Project;
+  apply(project: Project, results: readonly AssetImportResult[]): Project | Promise<Project>;
 }
 
 export interface AssetImportOperation {
@@ -158,7 +160,11 @@ export class AssetImportService {
   ): Promise<AssetImportOperation> {
     let request: AssetImportDroppedRequest;
     try {
-      request = AssetImportDroppedRequestSchema.parse(rawRequest);
+      request = completion && rawRequest.candidates.length === 0
+        ? { ...AssetImportProjectRequestSchema.parse({
+          project: rawRequest.project, projectRoot: rawRequest.projectRoot, baseRevision: rawRequest.baseRevision,
+        }), candidates: [] }
+        : AssetImportDroppedRequestSchema.parse(rawRequest);
     } catch (error) {
       throw new AssetImportServiceError(
         'ASSET_IMPORT_PROJECT_INVALID',
@@ -250,7 +256,7 @@ export class AssetImportService {
             };
             if (completion) {
               assertActive();
-              if (diskProject.characters.some(character => character.id === completion.operationId)) {
+              if (completion.hasCommitted?.(diskProject) ?? diskProject.characters.some(character => character.id === completion.operationId)) {
                 throw new Error('该创建操作已写入项目，请重新打开项目核对。');
               }
             }
@@ -450,7 +456,7 @@ export class AssetImportService {
               updatedAt: this.now().toISOString(),
             });
             const nextProject = completion
-              ? ProjectSchema.parse(completion.apply(withAssets, results))
+              ? ProjectSchema.parse(await completion.apply(withAssets, results))
               : withAssets;
             const savedRevision = request.baseRevision + 1;
             this.assertCurrentRevision(

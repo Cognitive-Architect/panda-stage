@@ -13,6 +13,7 @@ import {
   AssetImportService,
   AssetImportServiceError,
 } from '../services/AssetImportService';
+import type { GenesisScriptService } from '../services/GenesisScriptService';
 import { assertChannelTrustedSender } from './trusted-sender';
 import { createIpcRegistrar } from './registration';
 
@@ -20,6 +21,7 @@ export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetImportService: AssetImportService;
   createGenesisActor?: (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
+  genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit'>;
   selectAssetCandidates: (
     window: BrowserWindow,
   ) => Promise<AssetImportCandidate[] | null>;
@@ -92,6 +94,27 @@ export function registerAssetImportIpcHandlers(
       } catch {
         // If a handler/response failed, do not infer that its write did not run.
         return contract.response.parse({ ok: false, uncertain: true, message: '无法确认替身是否保存，请查询结果。' });
+      }
+    });
+  }
+
+  const script = dependencies.genesisScript;
+  if (script) {
+    const plan = assetsInvoke.planGenesisScript;
+    ipc.handle(plan, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), plan.channel);
+      const parsed = plan.request.safeParse(raw);
+      return plan.response.parse(parsed.success ? script.plan(parsed.data) : { ok: false, message: '剧本请求无效。' });
+    });
+    const commit = assetsInvoke.commitGenesisScript;
+    ipc.handle(commit, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), commit.channel);
+      const parsed = commit.request.safeParse(raw);
+      if (!parsed.success) return commit.response.parse({ ok: false, message: '生成请求无效。' });
+      try {
+        return commit.response.parse(await script.commit(parsed.data));
+      } catch {
+        return commit.response.parse({ ok: false, uncertain: true, message: '无法确认是否已生成，请查询同一操作。' });
       }
     });
   }

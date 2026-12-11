@@ -33,6 +33,7 @@ export interface SceneStanceSpec {
 }
 
 export interface SceneCastDraft {
+  readonly genesisTemplate?: 'image';
   readonly index: number;
   readonly name: string;
   readonly expressionName?: string;
@@ -168,6 +169,8 @@ function parseCastEntry(rawToken: string, index: number): SceneCastDraft | null 
   let token = rawToken.trim();
   if (!token) return null;
 
+  const light = /(?:【整图】|\[整图\])$/u.exec(token);
+  if (light) token = token.slice(0, light.index).trim();
   let explicitPosition: SceneManualPoint | undefined;
   const bracketMatch = token.match(/[[【]([^\]】]+)[\]】]/u);
   if (bracketMatch) {
@@ -201,6 +204,7 @@ function parseCastEntry(rawToken: string, index: number): SceneCastDraft | null 
   return {
     index,
     name: token,
+    ...(light ? { genesisTemplate: 'image' as const } : {}),
     ...(expressionName ? { expressionName } : {}),
     ...(explicitPosition ? { explicitPosition } : {}),
   };

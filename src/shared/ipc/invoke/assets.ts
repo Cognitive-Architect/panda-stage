@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
+import { GenesisScriptCommitRequestSchema, GenesisScriptCommitResponseSchema, GenesisScriptPlanRequestSchema, GenesisScriptPlanResponseSchema } from '../../genesis-script-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   AssetImportDroppedRequestSchema,
@@ -47,6 +48,16 @@ export const assetsInvoke = {
     channel: IPC_CHANNELS.GENESIS_CREATE_ACTOR,
     request: GenesisActorRequestSchema,
     response: GenesisActorResponseSchema,
+  },
+  planGenesisScript: {
+    channel: IPC_CHANNELS.GENESIS_PLAN_SCRIPT,
+    request: GenesisScriptPlanRequestSchema,
+    response: GenesisScriptPlanResponseSchema,
+  },
+  commitGenesisScript: {
+    channel: IPC_CHANNELS.GENESIS_COMMIT_SCRIPT,
+    request: GenesisScriptCommitRequestSchema,
+    response: GenesisScriptCommitResponseSchema,
   },
   choose: {
     channel: IPC_CHANNELS.ASSET_IMPORT_CHOOSE,

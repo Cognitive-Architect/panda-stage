@@ -99,7 +99,7 @@ export class DialoguePerformanceLinkStore {
 
   capture(
     projectId: string,
-    rows: readonly PlannedPerformanceRow[],
+    rows: readonly Pick<PlannedPerformanceRow, 'status' | 'shotId' | 'dialogueId' | 'layerId' | 'eventIds' | 'motionKeys' | 'motionKeyTimes'>[],
     project?: Project,
   ): void {
     this.ensureProject(projectId);

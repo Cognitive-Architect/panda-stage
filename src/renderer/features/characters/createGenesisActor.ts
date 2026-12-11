@@ -1,15 +1,25 @@
 import type { GenesisActorInput } from '../../../domain/services/GenesisActorService';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../../shared/genesis-actor-api';
+import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse } from '../../../shared/genesis-script-api';
 import {
   editorProjectStore, type EditorProjectOperationLease, type EditorProjectSnapshot, type EditorProjectStore,
 } from '../../stores/EditorProjectStore';
 
 type Invoke = (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
+type Reply = GenesisActorResponse | GenesisScriptCommitResponse;
+type Capture = Pick<GenesisActorRequest, 'projectRoot' | 'project' | 'baseRevision' | 'openInstanceId'>;
+type Sync = (snapshot: EditorProjectSnapshot) => Promise<unknown>;
 
 interface PendingCreate {
-  request: GenesisActorRequest;
+  request: Capture;
+  operationId: string;
   lease: EditorProjectOperationLease;
-  invoke: Invoke;
+  invoke: (checkOnly: boolean) => Promise<Reply>;
+  verify: (reply: Extract<Reply, { ok: true }>) => boolean;
+  present: (reply: Extract<Reply, { ok: true }>) => boolean;
+  accepted?: (reply: Extract<Reply, { ok: true }>) => void;
+  label: string;
+  createdMessage: string;
 }
 
 type Feedback =
@@ -17,8 +27,8 @@ type Feedback =
   | { kind: 'working'; message: string; openInstanceId: number }
   | { kind: 'unknown' | 'failed' | 'created'; message: string; openInstanceId: number };
 
-/** The EditorShell owns one create task, not the transient character form.
- * The same saved-command lease used by FLA stays held until Main settles. */
+/** The editor session owns the formal Genesis lease until Main settles it.
+ * Actor library and script workbench consume the same receipt path. */
 export class GenesisActorCreationController {
   private pending: PendingCreate | null = null;
   private feedback: Feedback = { kind: 'idle' };
@@ -39,14 +49,7 @@ export class GenesisActorCreationController {
     if (!this.pending) this.publish({ kind: 'idle' });
   }
 
-  async start(
-    actor: GenesisActorInput,
-    sync: (snapshot: EditorProjectSnapshot) => Promise<unknown>,
-    invoke: Invoke,
-    present: (characterId: string) => boolean,
-  ): Promise<void> {
-    // A second confirmation while the first write is unresolved may never
-    // become a second request, even if the author re-enters the create view.
+  async start(actor: GenesisActorInput, sync: Sync, invoke: Invoke, present: (characterId: string) => boolean): Promise<void> {
     if (this.pending) return;
     const snapshot = this.store.getSnapshot();
     const openInstanceId = this.store.getProjectInstanceId();
@@ -55,47 +58,82 @@ export class GenesisActorCreationController {
       projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
       openInstanceId, operationId: crypto.randomUUID(), actor,
     };
+    await this.startOperation({
+      request, operationId: request.operationId, label: '创建内置角色',
+      createdMessage: `已创建“${actor.name}”，可在角色库中查看。`,
+      invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
+      verify: reply => 'characterId' in reply && reply.characterId === request.operationId &&
+        reply.project.characters.some(c => c.id === reply.characterId),
+      present: reply => 'characterId' in reply && present(reply.characterId),
+    }, snapshot, sync, '正在保存替身…');
+  }
+
+  async startScript(request: GenesisScriptCommitRequest, sync: Sync,
+    invoke: (request: GenesisScriptCommitRequest) => Promise<GenesisScriptCommitResponse>,
+    label: string, present: (shotId: string, project: Capture['project']) => boolean,
+    accepted?: (result: Extract<GenesisScriptCommitResponse, { ok: true }>) => void,
+  ): Promise<GenesisScriptCommitResponse> {
+    if (this.pending) return { ok: false, message: '另一次操作尚未结算。' };
+    const snapshot = this.store.getSnapshot();
+    if (!snapshot || snapshot.project !== request.project || snapshot.revision !== request.baseRevision ||
+      snapshot.projectRoot !== request.projectRoot || this.store.getProjectInstanceId() !== request.openInstanceId) {
+      return { ok: false, message: '工程已变化，请重新解析。' };
+    }
+    const reply = await this.startOperation({
+      request, operationId: request.token, label, createdMessage: '已生成作品，可在镜头列表查看。',
+      invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
+      verify: result => 'firstShotId' in result && result.createdShotIds.includes(result.firstShotId) &&
+        result.createdShotIds.every(id => result.project.shots.some(shot => shot.id === id)),
+      present: result => 'firstShotId' in result && present(result.firstShotId, result.project),
+      accepted: result => { if ('firstShotId' in result) accepted?.(result); },
+    }, snapshot, sync, '正在生成作品…');
+    if (!reply.ok || 'firstShotId' in reply) return reply;
+    return { ok: false, uncertain: true, message: '无法确认作品是否已保存，请查询同一操作。' };
+  }
+
+  private async startOperation(
+    operation: Omit<PendingCreate, 'lease'>, snapshot: EditorProjectSnapshot, sync: Sync, message: string,
+  ): Promise<Reply> {
+    const { request } = operation;
     const lease = this.store.acquireProjectOperationLease({
       projectRoot: request.projectRoot, projectId: request.project.id,
-      revision: request.baseRevision, openInstanceId,
+      revision: request.baseRevision, openInstanceId: request.openInstanceId,
     });
-    const pending = { request, lease, invoke };
+    const pending = { ...operation, lease };
     this.pending = pending;
-    this.publish({ kind: 'working', message: '正在保存替身…', openInstanceId });
+    this.publish({ kind: 'working', message, openInstanceId: request.openInstanceId });
     try {
       await sync(snapshot);
     } catch (error) {
-      this.finish(pending, 'failed', error instanceof Error ? error.message : '未能同步工程，未创建替身。');
-      return;
+      const message = error instanceof Error ? error.message : '未能同步工程，没有保存。';
+      this.finish(pending, 'failed', message);
+      return { ok: false, message };
     }
-    const response = await this.call(pending, false);
-    if (this.settle(pending, response, present)) return;
-    // As in FLA, try to settle a lost response once via Main's read-only
-    // status path. A further retry is user-driven and uses the same ID.
-    await this.check(pending, present);
+    const reply = await this.call(pending, false);
+    if (reply && this.settle(pending, reply)) return reply;
+    return this.check(pending);
   }
 
   async query(): Promise<void> {
     if (!this.pending || this.feedback.kind !== 'unknown') return;
-    await this.check(this.pending);
+    await this.check(this.pending, false);
   }
 
-  private async check(pending: PendingCreate, present?: (characterId: string) => boolean): Promise<void> {
+  private async check(pending: PendingCreate, present = true): Promise<Reply> {
     const openInstanceId = pending.request.openInstanceId;
-    this.publish({ kind: 'working', message: '正在查询替身保存结果…', openInstanceId });
+    this.publish({ kind: 'working', message: '正在查询保存结果…', openInstanceId });
     const response = await this.call(pending, true);
-    if (this.settle(pending, response, present)) return;
-    this.publish({
-      kind: 'unknown', openInstanceId,
-      message: response && !response.ok ? response.message : '暂时无法确认保存结果。请重查同一操作，不要重复创建。',
-    });
+    if (response && this.settle(pending, response, present)) return response;
+    const message = response && !response.ok ? response.message : '暂时无法确认保存结果。请重查同一操作，不要重复创建。';
+    this.publish({ kind: 'unknown', openInstanceId, message });
+    return { ok: false, uncertain: true, message };
   }
 
-  private async call(pending: PendingCreate, checkOnly: boolean): Promise<GenesisActorResponse | null> {
+  private async call(pending: PendingCreate, checkOnly: boolean): Promise<Reply | null> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        Promise.resolve().then(() => pending.invoke({ ...pending.request, ...(checkOnly ? { checkOnly } : {}) })),
+        Promise.resolve().then(() => pending.invoke(checkOnly)),
         new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), this.replyTimeoutMs); }),
       ]);
     } catch {
@@ -105,36 +143,29 @@ export class GenesisActorCreationController {
     }
   }
 
-  private settle(
-    pending: PendingCreate,
-    response: GenesisActorResponse | null,
-    present?: (characterId: string) => boolean,
-  ): boolean {
-    if (!response || this.pending !== pending) return false;
+  private settle(pending: PendingCreate, response: Reply, present = true): boolean {
+    if (this.pending !== pending) return false;
     if (!response.ok) {
       if (response.uncertain) return false;
       this.finish(pending, 'failed', response.message);
       return true;
     }
     const request = pending.request;
-    if (response.operationId !== request.operationId || response.characterId !== request.operationId ||
+    if (response.operationId !== pending.operationId ||
       response.savedRevision !== request.baseRevision + 1 || response.project.id !== request.project.id ||
-      !response.project.characters.some(c => c.id === response.characterId) ||
-      this.store.getProjectInstanceId() !== request.openInstanceId) return false;
+      this.store.getProjectInstanceId() !== request.openInstanceId || !pending.verify(response)) return false;
     try {
-      this.store.acceptSavedProjectCommand(pending.lease, response.project, response.savedRevision, '创建内置角色');
+      this.store.acceptSavedProjectCommand(pending.lease, response.project, response.savedRevision, pending.label);
     } catch {
       return false;
     }
-    // Presentation is not the commit. Release before rendering the result;
-    // a closed opener must not resurrect a pane, take focus, or rewrite state.
     this.store.releaseProjectOperationLease(pending.lease);
     this.pending = null;
     let surfaced = false;
-    try { surfaced = present?.(response.characterId) ?? false; } catch { /* role is already saved */ }
+    try { pending.accepted?.(response); } catch { /* result is already saved */ }
+    try { surfaced = present && pending.present(response); } catch { /* result is already saved */ }
     this.publish(surfaced ? { kind: 'idle' } : {
-      kind: 'created', openInstanceId: request.openInstanceId,
-      message: `已创建“${request.actor.name}”，可在角色库中查看。`,
+      kind: 'created', openInstanceId: request.openInstanceId, message: pending.createdMessage,
     });
     return true;
   }

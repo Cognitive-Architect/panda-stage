@@ -67,6 +67,8 @@ describe('IPC channel registry', () => {
       'project:save',
       'asset-import:choose',
       'genesis:create-actor',
+      'genesis:plan-script',
+      'genesis:commit-script',
       'asset-import:dropped',
       'project-resource-import:choose',
       'project-resource-import:preview',

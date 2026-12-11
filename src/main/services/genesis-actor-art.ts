@@ -95,3 +95,33 @@ export function renderGenesisActorImages(input: GenesisActorInput): ReadonlyMap<
     return [key, encodeRgbaPng(rasterize(p.width, p.height, art(key, p.width, p.height, color)))];
   }));
 }
+
+/** Compact original blocking art. The formal background/prop Layers keep
+ * editable transforms and names; no external image or embedded label. */
+export function renderGenesisScenery(name: import('../../domain/scene/genesisSceneNeeds').GenesisSceneryName): Uint8Array {
+  if (name === '圆凳' || name === '方箱') {
+    const shapes = name === '圆凳'
+      ? [box(30, 45, 12, 46, 4, ink), box(76, 45, 12, 46, 4, ink), box(15, 26, 90, 28, 14, [198, 137, 84])]
+      : [box(11, 12, 98, 76, 6, ink), box(15, 16, 90, 68, 3, [171, 117, 75]),
+        box(24, 25, 72, 7, 2, [217, 158, 103]), box(24, 67, 72, 7, 2, [217, 158, 103])];
+    return encodeRgbaPng(rasterize(120, 96, shapes));
+  }
+  const width = 480, height = 270;
+  const data = new Uint8Array(width * height * 4);
+  const sky: RGB = name === '草地' ? [156, 207, 220] : name === '夜色' ? [35, 43, 74] : [217, 204, 183];
+  const ground: RGB = name === '草地' ? [92, 150, 101] : name === '夜色' ? [53, 68, 87] : [174, 145, 122];
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const horizon = name === '排练室' ? 177 : 175 + Math.round(Math.sin(x / 49) * 10);
+      const color: RGB = name === '夜色' && Math.hypot(x - 377, y - 64) < 24 ? [235, 226, 184]
+        : y > horizon ? ground : sky;
+      const shade = Math.round((y - 120) / 20);
+      const offset = (y * width + x) * 4;
+      data[offset] = color[0] + shade;
+      data[offset + 1] = color[1] + shade;
+      data[offset + 2] = color[2] + shade;
+      data[offset + 3] = 255;
+    }
+  }
+  return encodeRgbaPng({ width, height, data });
+}

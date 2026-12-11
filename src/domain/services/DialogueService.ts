@@ -75,12 +75,12 @@ export interface CreateManyDialogueInput {
     speakerType?: DialogueSpeakerType;
     text: string;
     prepareAudio?: PrepareDialogueAudioInput;
-    speakerLayerId?: string;
+    speakerLayerId?: string | null;
   }>;
 }
 
 export interface CreateTimedDialogueLine {
-  speakerLayerId?: string;
+  speakerLayerId?: string | null;
   /** Optional existing formal Dialogue.id in this shot to update in place. */
   existingDialogueId?: string;
   characterId?: string;
@@ -764,8 +764,9 @@ export class DialogueService {
     }, undefined, dialogueId);
   }
 
-  private explicitSpeakerTarget(shot: Shot, characterId: string | undefined, speakerLayerId?: string) {
-    if (!speakerLayerId) return {};
+  private explicitSpeakerTarget(shot: Shot, characterId: string | undefined, speakerLayerId?: string | null) {
+    if (speakerLayerId === null) return characterId ? { speakerLayerId: null } : {};
+    if (speakerLayerId === undefined) return {};
     if (!dialogueSpeakerCandidates(shot, characterId).some(({ id }) => id === speakerLayerId)) {
       throw new DialogueServiceError('DIALOGUE_SPEAKER_INVALID', '请选择该角色在当前镜头里的说话实例。');
     }

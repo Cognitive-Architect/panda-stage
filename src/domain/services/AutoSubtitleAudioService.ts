@@ -200,7 +200,7 @@ export interface DialogueAudioScheduleRowInput {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
-  readonly speakerLayerId?: string;
+  readonly speakerLayerId?: string | null;
   readonly existingDialogueId?: string;
   readonly audioAssetId?: string | null;
   /** Explicit subtitle duration; the recording retains its own source range. */
@@ -226,7 +226,7 @@ export interface PlannedDialogueAudioRow {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
-  readonly speakerLayerId?: string;
+  readonly speakerLayerId?: string | null;
   readonly existingDialogueId?: string;
   readonly audioAssetId: string | null;
   readonly sourceStartMs: number | null;
@@ -1114,7 +1114,7 @@ export class AutoSubtitleAudioService {
         text: trimmedText,
         speakerType: row.speakerType,
         ...(row.characterId ? { characterId: row.characterId } : {}),
-        ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
+        ...(row.speakerLayerId !== undefined ? { speakerLayerId: row.speakerLayerId } : {}),
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
@@ -1200,7 +1200,7 @@ export class AutoSubtitleAudioService {
             : {}),
           speakerType: row.speakerType,
           ...(row.characterId ? { characterId: row.characterId } : {}),
-          ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
+          ...(row.speakerLayerId !== undefined ? { speakerLayerId: row.speakerLayerId } : {}),
           text: row.text,
           startMs: row.startMs,
           endMs: row.endMs,

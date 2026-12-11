@@ -1,3 +1,4 @@
+import { GenesisSceneOverridesSchema } from './genesis-script-api';
 import { z } from 'zod';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
@@ -35,6 +36,7 @@ const ScriptCommandShape = {
   excludedDirectiveIds: z.array(z.string().min(1).max(128)).max(128).optional(),
   audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
   defaultDurationMs: z.number().int().positive().optional(),
+  scene: GenesisSceneOverridesSchema.optional(),
 };
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
@@ -61,7 +63,7 @@ export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, ...Scene }).strict(),
   z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
-  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, operations: z.array(EditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...Scene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
 ]);
