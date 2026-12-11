@@ -511,3 +511,54 @@ it('swaps compatible fitted rig Art only in the selected instance without touchi
   expect(retained.overriddenLayers).toBe(1);
   expect(retained.project).toBe(project);
 });
+
+it('borrows a foreign image through a read-only candidate and one formal file/appearance transaction', async () => {
+  const target = await scene();
+  const source = await scene();
+  const project = ProjectSchema.parse({ ...target.project, assets: target.project.assets.filter(asset => asset.id !== target.newWhole.id) });
+  await target.service.save(target.root, project);
+  const context = { projectRoot: target.root, project, baseRevision: 0, openInstanceId: 12 };
+  const snapshot = () => ({ project, revision: 0, openInstanceId: 12 });
+  const { AssetImportService } = await import('../../src/main/services/AssetImportService');
+  const importer = new AssetImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot });
+  const transfer = new ProjectResourceImportService({ projectService: target.service, getCurrentProjectSnapshot: snapshot,
+    appearanceTransactions: { importer, getSavedProject: () => project, settleRecoveredSave: () => true } });
+  const targetFiles = await readdir(path.join(target.root, 'assets'));
+  const sourceFiles = await readdir(path.join(source.root, 'assets'));
+  const selection = await transfer.selectSourceProject({ ...context, forAppearance: true }, source.root);
+  if (!selection.ok || selection.status !== 'selected') throw new Error('Expected cross-project source selection');
+  const image = selection.appearanceImages?.find(entry => entry.sha256 === source.newWhole.sha256);
+  if (!image?.sha256) throw new Error('Expected the verified source image');
+  expect(image.id).not.toBe(source.newWhole.id);
+
+  const read = await transfer.readAppearanceImage({ projectRoot: target.root,
+    sourceToken: selection.sourceToken, assetId: image.id, sha256: image.sha256 });
+  expect(read).toMatchObject({ ok: true, assetId: image.id, width: source.newWhole.width, height: source.newWhole.height });
+  const input = { characterId: target.whole.id, choices: [{ assetId: image.id, slot: { kind: 'whole' as const } }],
+    scope: { kind: 'instance' as const, shotId: project.shots[0]!.id, layerId: target.w1 } };
+  const request = { ...context, sourceToken: selection.sourceToken, input };
+  const plan = transfer.planExternalAppearance(request);
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.layerIds).toEqual([target.w1]);
+  expect(plan.legacyFaces).toHaveLength(2);
+  expect(await readdir(path.join(target.root, 'assets'))).toEqual(targetFiles);
+  expect((await target.service.openReadOnly(target.root)).project).toEqual(project);
+  const operationId = randomUUID();
+  const confirmed = { ...request, operationId, input: { ...input,
+    legacyFaceChoices: Object.fromEntries(plan.legacyFaces.map(row => [row.sourceAssetId, 'default'])) } };
+  const result = await transfer.applyExternalAppearance(confirmed);
+  if (!result.ok) throw new Error(result.message);
+  const reopened = (await target.service.openReadOnly(target.root)).project;
+  const imported = reopened.assets.find(asset => asset.sha256 === image.sha256);
+  expect(imported?.id).not.toBe(image.id);
+  expect(imported?.id).not.toBe(source.newWhole.id);
+  expect(reopened.characters).toEqual(project.characters);
+  expect(reopened.shots[1]).toEqual(project.shots[1]);
+  const chosen = reopened.shots[0]!.layers.find(layer => layer.id === target.w1);
+  expect(chosen?.characterAppearance?.whole?.assetId).toBe(imported?.id);
+  expect(reopened.shots[0]?.dialogues).toEqual(project.shots[0]?.dialogues);
+  expect(await readdir(path.join(target.root, 'assets'))).toHaveLength(targetFiles.length + 1);
+  expect(await readdir(path.join(source.root, 'assets'))).toEqual(sourceFiles);
+  expect((await source.service.openReadOnly(source.root)).project).toEqual(source.project);
+  expect(await transfer.applyExternalAppearance(confirmed)).toEqual(result);
+});

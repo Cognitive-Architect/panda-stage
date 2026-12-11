@@ -923,6 +923,7 @@ export function useProductPreviewImages(
   project: Project,
   scope: ProductPreviewImageScopeInput,
   nextAssetIds: ProductPreviewImageScopeInput = [],
+  readCanvasImage?: ProductPreviewImageSessionOptions['readCanvasImage'],
 ): ProductPreviewAssetLoadState {
   const [session, setSession] = useState<ProductPreviewImageSession | null>(null);
   const [, setRevision] = useState(0);
@@ -976,10 +977,10 @@ export function useProductPreviewImages(
   const nextAssetKey = scopeKey(normalizedNextScope);
 
   useEffect(() => {
-    const nextSession = new ProductPreviewImageSession();
+    const nextSession = new ProductPreviewImageSession({ readCanvasImage });
     setSession(nextSession);
     return () => nextSession.dispose();
-  }, [projectRoot]);
+  }, [projectRoot, readCanvasImage]);
 
   useEffect(() => {
     if (!session) return;

@@ -147,6 +147,9 @@ const pandaStageApi = {
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
     preview: invokeContract(projectResourceImportInvoke.preview),
     apply: invokeContract(projectResourceImportInvoke.apply),
+    readAppearance: invokeContract(projectResourceImportInvoke.readAppearance),
+    planAppearance: invokeContract(projectResourceImportInvoke.planAppearance),
+    applyAppearance: invokeContract(projectResourceImportInvoke.applyAppearance),
   },
   recentProjects: {
     list: () => invokeContract(recentProjectsInvoke.list)({}),

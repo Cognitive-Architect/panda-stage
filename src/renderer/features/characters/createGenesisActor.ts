@@ -1,3 +1,4 @@
+import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
 import type { GenesisActorInput } from '../../../domain/services/GenesisActorService';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../../shared/genesis-actor-api';
 import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse } from '../../../shared/genesis-script-api';
@@ -6,7 +7,7 @@ import {
 } from '../../stores/EditorProjectStore';
 
 type Invoke = (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
-type Reply = GenesisActorResponse | GenesisScriptCommitResponse;
+type Reply = GenesisActorResponse | GenesisScriptCommitResponse | ExternalAppearanceApplyResponse;
 type Capture = Pick<GenesisActorRequest, 'projectRoot' | 'project' | 'baseRevision' | 'openInstanceId'>;
 type Sync = (snapshot: EditorProjectSnapshot) => Promise<unknown>;
 
@@ -89,6 +90,21 @@ export class GenesisActorCreationController {
     }, snapshot, sync, '正在生成作品…');
     if (!reply.ok || 'firstShotId' in reply) return reply;
     return { ok: false, uncertain: true, message: '无法确认作品是否已保存，请查询同一操作。' };
+  }
+
+  async startAppearance(
+    request: ExternalAppearanceApplyRequest, sync: Sync, invoke: (request: ExternalAppearanceApplyRequest) => Promise<ExternalAppearanceApplyResponse>,
+  ): Promise<ExternalAppearanceApplyResponse> {
+    if (this.pending) return { ok: false, message: '另一次操作尚未结算。' };
+    const snapshot = this.store.getSnapshot();
+    if (!snapshot || snapshot.project !== request.project || snapshot.revision !== request.baseRevision ||
+      snapshot.projectRoot !== request.projectRoot || this.store.getProjectInstanceId() !== request.openInstanceId) {
+      return { ok: false, message: '工程已变化，请重新预演换源。' };
+    }
+    return this.startOperation({ request, operationId: request.operationId, label: '跨项目换源',
+      createdMessage: '换源结果已保存。', invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
+      verify: reply => !("characterId" in reply) && !("firstShotId" in reply), present: () => true,
+    }, snapshot, sync, '正在保存换源…');
   }
 
   private async startOperation(

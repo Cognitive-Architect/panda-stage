@@ -40,8 +40,8 @@ export function useDesktopAutomation(state: EditorState): void {
         queue.shift();
         const { genesisScript } = latest.current;
         const name = request.command.name;
-        const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply'
-          ? executeCharacterAppearanceAutomation(request, canCommit)
+        const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
+          ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
             ? executeGenesisScriptCommand(request, genesisScript, canCommit) : undefined;
         if (asynchronous) {

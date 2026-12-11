@@ -593,6 +593,12 @@ async function initialize(): Promise<void> {
   });
   const projectResourceImportService = new ProjectResourceImportService({
     projectService,
+    appearanceTransactions: {
+      importer: assetImportService,
+      getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
+      settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+        autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
+    },
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     pathService,

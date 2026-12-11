@@ -2489,6 +2489,25 @@ export function EditorShell({
         label, (id, project) => !productPreviewOpenRef.current && present(id, project),
         result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project));
       },
+      async chooseAppearance(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.project !== request.project || snapshot.revision !== request.baseRevision) {
+          throw new Error('工程已变化，请重新打开换源。');
+        }
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw new Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.projectResourceImport.chooseSource(request);
+      },
+      async applyAppearance(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startAppearance(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
+      },
       preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {

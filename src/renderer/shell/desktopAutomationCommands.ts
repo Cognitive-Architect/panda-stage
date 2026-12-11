@@ -213,7 +213,7 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
-  if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply') {
+  if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
     return fail('UNAVAILABLE', 'Character appearance commands require the guarded desktop dispatch.');
   }
   const current = editorProjectStore.getSnapshot();

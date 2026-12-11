@@ -1,3 +1,4 @@
+import { CharacterAppearanceShape } from './character-appearance-api';
 import { GenesisSceneOverridesSchema } from './genesis-script-api';
 import { z } from 'zod';
 
@@ -40,35 +41,13 @@ const ScriptCommandShape = {
 };
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
-const CharacterAppearanceShape = {
-  characterId: z.uuid(),
-  scope: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('project') }),
-    z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
-    z.strictObject({ kind: z.literal('instance'), shotId: z.uuid(), layerId: z.uuid() }),
-  ]).optional(),
-  choices: z.array(z.object({
-    slot: z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('whole') }).strict(),
-      z.object({ kind: z.literal('part'), partId: z.uuid() }).strict(),
-    ]),
-    assetId: z.uuid(),
-  }).strict()).min(1).max(128),
-  wholeAdjustment: z.object({
-    scale: z.number().min(0.05).max(8),
-    offsetX: z.number().finite(),
-    offsetY: z.number().finite(),
-    fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
-  }).strict().optional(),
-  promote: z.boolean().optional(),
-  legacyFaceChoices: z.record(z.uuid(), z.union([z.literal('default'), z.uuid()])).optional(),
-};
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
   DialogueEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
-  z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, ...Scene }).strict(),
-  z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, ...Scene }).strict(),
+  z.strictObject({ name: z.literal('character.appearance.source'), ...Scene }),
+  z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
   z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, operations: z.array(EditSchema).min(1).max(32) }).strict(),

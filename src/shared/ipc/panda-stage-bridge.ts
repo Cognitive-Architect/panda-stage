@@ -87,6 +87,9 @@ export interface PandaStageBridge {
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
     apply: ContractInvoke<typeof projectResourceImportInvoke.apply>;
+    readAppearance: ContractInvoke<typeof projectResourceImportInvoke.readAppearance>;
+    planAppearance: ContractInvoke<typeof projectResourceImportInvoke.planAppearance>;
+    applyAppearance: ContractInvoke<typeof projectResourceImportInvoke.applyAppearance>;
   };
   readonly recentProjects: {
     list(): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;

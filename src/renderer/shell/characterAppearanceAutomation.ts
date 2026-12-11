@@ -1,3 +1,5 @@
+import { CharacterAppearanceInputSchema } from '../../shared/character-appearance-api';
+import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from '../../domain/services/CharacterAppearanceService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { validateCharacterAppearanceFiles } from '../features/characters/validateCharacterAppearanceFiles';
@@ -11,9 +13,10 @@ export async function executeCharacterAppearanceAutomation(
   request: DesktopAutomationRendererRequest,
   canCommit: () => boolean,
   readImage?: Parameters<typeof validateCharacterAppearanceFiles>[3],
+  external?: Pick<GenesisScriptActions, 'applyAppearance' | 'chooseAppearance'>,
 ): Promise<DesktopAutomationResult> {
   const command = request.command;
-  if (command.name !== 'character.appearance.plan' && command.name !== 'character.appearance.apply') {
+  if (command.name !== 'character.appearance.plan' && command.name !== 'character.appearance.apply' && command.name !== 'character.appearance.source') {
     return fail('INVALID_REQUEST', 'Expected a character appearance command.');
   }
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
@@ -28,6 +31,40 @@ export async function executeCharacterAppearanceAutomation(
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'character.appearance.source') {
+      if (!external?.chooseAppearance || !canCommit()) return fail('UNAVAILABLE', '需要打开桌面选择来源工程。');
+      const selection = await external.chooseAppearance({ projectRoot: snapshot.projectRoot, project: snapshot.project,
+        baseRevision: snapshot.revision, openInstanceId: command.session.instanceId, forAppearance: true });
+      if (!selection.ok) return fail('COMMAND_FAILED', selection.error.message);
+      if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '选择来源命令已过期。');
+      if (selection.status === 'cancelled') return { ok: true, data: { cancelled: true, changed: false,
+        revision: snapshot.revision, dirty: snapshot.dirty } };
+      return { ok: true, data: { changed: false, revision: snapshot.revision, dirty: snapshot.dirty,
+        sourceToken: selection.sourceToken, sourceProjectName: selection.sourceProjectName,
+        images: selection.appearanceImages?.map(({ id, name, width, height }) => ({ id, name, width, height })),
+        roles: selection.appearanceRoles } };
+    }
+    if (command.sourceToken) {
+      if (!external?.applyAppearance || !window.pandaStage?.projectResourceImport) return fail('UNAVAILABLE', '未启用跨项目换源。');
+      const { session, sourceToken, name, ...data } = command;
+      const input = CharacterAppearanceInputSchema.parse(
+        Object.fromEntries(Object.entries(data).filter(([key]) => key !== 'expectedRevision')));
+      const captured = { projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
+        openInstanceId: session.instanceId, sourceToken, input };
+      const plan = await window.pandaStage.projectResourceImport.planAppearance(captured);
+      if (!plan.ok) return fail('COMMAND_FAILED', plan.message);
+      if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换源命令已过期。');
+      const summary = { shotIds: plan.shotIds, layerIds: plan.layerIds, affectedLayers: plan.affectedLayers,
+        overriddenLayers: plan.overriddenLayers, retainedFrozenLayers: plan.retainedFrozenLayers,
+        templateCount: plan.templateCount, legacyFaces: plan.legacyFaces, hasChanges: plan.hasChanges };
+      if (name === 'character.appearance.plan') return { ok: true, data: { ...summary, changed: false,
+        revision: snapshot.revision, dirty: snapshot.dirty } };
+      if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) return fail('COMMAND_FAILED', '项目已变化，请重新规划换源。');
+      const reply = await external.applyAppearance({ ...captured, operationId: request.requestId });
+      if (!reply.ok) return fail('COMMAND_FAILED', reply.message);
+      const current = editorProjectStore.getSnapshot()!;
+      return { ok: true, data: { ...summary, changed: current !== snapshot, revision: current.revision, dirty: current.dirty } };
+    }
     const effect = planCharacterAppearance(snapshot.project, command);
     const summary = { command: command.name, characterId: command.characterId, shotIds: effect.shotIds, layerIds: effect.layerIds, scope: command.scope?.kind ?? 'project',
       affectedLayers: effect.affectedLayers, templateCount: effect.templateCount,

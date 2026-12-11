@@ -1,3 +1,4 @@
+import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
 import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
 import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
@@ -301,11 +302,30 @@ export function CharacterManager({
     }
   }, [snapshot, view]);
   useEffect(() => () => { appearanceSwapRef.current = null; }, []);
-  const confirmAppearanceSwap = async (input: CharacterAppearanceInput): Promise<void> => {
+  const genesis = useContext(GenesisScriptContext);
+  const chooseAppearanceProject = genesis?.chooseAppearance ? async () => {
+    const attempt = appearanceSwapRef.current;
+    if (!attempt) throw new Error('换源窗口已关闭。');
+    return genesis.chooseAppearance!({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
+      openInstanceId: attempt.instanceId, baseRevision: attempt.snapshot.revision, forAppearance: true });
+  } : undefined;
+  const confirmAppearanceSwap = async (input: CharacterAppearanceInput, sourceToken?: string): Promise<void> => {
     const attempt = appearanceSwapRef.current;
     const changed = () => new Error('项目或替换目标已变化，请重新打开兼容换源。');
     if (!attempt || attempt.characterId !== input.characterId) throw changed();
     const guard = { snapshot: attempt.snapshot, projectInstanceId: attempt.instanceId, onStale: changed };
+    if (sourceToken) {
+      if (!genesis?.applyAppearance) throw new Error('此环境不支持跨项目换源。');
+      const reply = await genesis.applyAppearance({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
+        openInstanceId: attempt.instanceId, baseRevision: attempt.snapshot.revision, operationId: crypto.randomUUID(), sourceToken,
+        input: { ...input, choices: [...input.choices] },
+      });
+      if (!reply.ok && !reply.uncertain) throw new Error(reply.message);
+      // Unknown outcomes retain the shared Genesis lease and query button.
+      closeAppearanceSwap();
+      if (attempt.returnFocusTo?.isConnected) attempt.returnFocusTo.focus({ preventScroll: true });
+      return;
+    }
     const plan = planCharacterAppearance(attempt.snapshot.project, input);
     assertCharacterAppearanceConfirmed(plan);
     await validateCharacterAppearanceFiles(attempt.snapshot, input, () => {
@@ -964,7 +984,8 @@ export function CharacterManager({
         <CharacterAppearanceSwapDialog key={appearanceSwap.characterId} snapshot={appearanceSwap.snapshot}
           character={appearanceCharacter} thumbnails={thumbnails} assets={imageAssets}
           initialShotId={currentShotId} returnFocusTo={appearanceSwap.returnFocusTo}
-          onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap} />
+          onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap}
+          onChooseProject={chooseAppearanceProject} />
       ) : null}
       {view === 'list' &&
       flaCharacterImportAttempt &&

@@ -1,3 +1,8 @@
+import {
+  ExternalAppearanceApplyRequestSchema, ExternalAppearanceApplyResponseSchema,
+  ExternalAppearanceImageRequestSchema, ExternalAppearancePlanRequestSchema, ExternalAppearancePlanResponseSchema,
+} from '../../character-appearance-api';
+import { AssetCanvasImageReadResponseSchema } from '../../asset-canvas-image-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   ProjectResourceImportApplyRequestSchema,
@@ -28,5 +33,17 @@ export const projectResourceImportInvoke = {
     channel: IPC_CHANNELS.PROJECT_RESOURCE_IMPORT_APPLY,
     request: ProjectResourceImportApplyRequestSchema,
     response: ProjectResourceImportApplyResponseSchema,
+  },
+  readAppearance: {
+    channel: IPC_CHANNELS.EXTERNAL_APPEARANCE_READ,
+    request: ExternalAppearanceImageRequestSchema, response: AssetCanvasImageReadResponseSchema,
+  },
+  planAppearance: {
+    channel: IPC_CHANNELS.EXTERNAL_APPEARANCE_PLAN,
+    request: ExternalAppearancePlanRequestSchema, response: ExternalAppearancePlanResponseSchema,
+  },
+  applyAppearance: {
+    channel: IPC_CHANNELS.EXTERNAL_APPEARANCE_APPLY,
+    request: ExternalAppearanceApplyRequestSchema, response: ExternalAppearanceApplyResponseSchema,
   },
 } as const satisfies Record<string, InvokeContract>;

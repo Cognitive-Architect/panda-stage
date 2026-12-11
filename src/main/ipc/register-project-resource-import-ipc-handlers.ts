@@ -133,6 +133,28 @@ export function registerProjectResourceImportIpcHandlers(
     },
   );
 
+  const read = projectResourceImportInvoke.readAppearance;
+  ipc.handle(read, async (event, raw: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), read.channel);
+    const request = read.request.parse(raw);
+    try {
+      return read.response.parse(await dependencies.projectResourceImportService.readAppearanceImage(request));
+    } catch (error) {
+      return read.response.parse({ ok: false, error: { code: 'ASSET_CANVAS_IMAGE_READ_FAILED',
+        message: error instanceof Error ? error.message : '无法读取换源预览。', assetId: request.assetId } });
+    }
+  });
+  const plan = projectResourceImportInvoke.planAppearance;
+  ipc.handle(plan, (event, raw: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), plan.channel);
+    return plan.response.parse(dependencies.projectResourceImportService.planExternalAppearance(plan.request.parse(raw)));
+  });
+  const apply = projectResourceImportInvoke.applyAppearance;
+  ipc.handle(apply, async (event, raw: unknown) => {
+    assertChannelTrustedSender(event, dependencies.getMainWindow(), apply.channel);
+    return apply.response.parse(await dependencies.projectResourceImportService.applyExternalAppearance(apply.request.parse(raw)));
+  });
+
   return () => {
     ipc.dispose();
   };
