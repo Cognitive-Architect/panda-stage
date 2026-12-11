@@ -1,3 +1,4 @@
+import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import type { CameraView, SubtitleStyle } from '../../domain';
 import type { StageRenderModel } from '../../shared/stage/render-model';
 
@@ -5,6 +6,7 @@ export interface StageVisualFrame<TModel = StageRenderModel> {
   model: TModel;
   caption: string | null;
   captionStyle?: SubtitleStyle;
+  captions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
 }
 

@@ -42,7 +42,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { discretePropertyKeyId, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
+import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -70,7 +70,7 @@ import {
   collectShotSnapCandidates,
   snapTimeWithFrameGrid,
 } from './timelineSnapping';
-import { buildTimelineTrackProjection } from './timelineTrackModel';
+import { buildTimelineTrackProjection, type TimelineCharacterScope } from './timelineTrackModel';
 import {
   collectTimelinePropertyKeyRefs,
   normalizeSelectionRect,
@@ -83,13 +83,24 @@ import {
   commitDuplicateDiscreteKeys,
   commitPasteDiscreteKeys,
   copySelectedDiscreteKeys,
+  getPartAttachmentClipboard,
+  setPartAttachmentClipboard,
+  subscribeDopeSheetClipboard,
 } from './dopeSheetEditing';
+import {
+  attachmentTimeRef,
+  collectPartAttachmentClipboard,
+  commitPartAttachmentDelete,
+  commitPartAttachmentPaste,
+  type PartAttachmentTimeRef,
+} from './timelinePartAttachmentEditing';
 import {
   timelineTimeSelectionKey,
   type TimelineTimeSelectionRef,
 } from '../../stores/selectionStore';
 import { resolveTimelineFrameTime } from '../../../domain';
 import { DialogueClip } from './DialogueClip';
+import { placeDialogueSublanes } from './dialogueSublanes';
 import { AudioClip } from './AudioClip';
 import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import { usePendingDialoguePlacement } from './PendingDialoguePlacement';
@@ -105,7 +116,7 @@ import { projectWaveformViewport } from './audioWaveformGeometry';
 import { TimelineAudioWaveform } from './TimelineAudioWaveform';
 import { useTimelineAudio } from './useTimelineAudio';
 import { NumericField } from '../../ui/NumericField';
-import { isImeComposingEvent } from '../../ui/keyboard';
+import { isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../../ui/keyboard';
 import { hasAnimationCurveTracks } from './AnimationCurvePanel';
 import { BatchTimeEditPanel } from './BatchTimeEditPanel';
 import { TimelineSpacerBar } from './TimelineSpacerBar';
@@ -193,6 +204,8 @@ export function TimelineDock({
     selectionStore.getBatchLayerIds,
   );
   const ui = useTimelineUi();
+  const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const instanceSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const formalTimeSelection = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedTimeItems);
   const selectedAudioClipId = useSyncExternalStore(audioClipSelectionStore.subscribe, audioClipSelectionStore.getSelectedAudioClipId);
   const selectedDialogueId = useSyncExternalStore(
@@ -252,6 +265,7 @@ export function TimelineDock({
   const [viewportWidth, setViewportWidth] = useState(0);
   const viewportWidthRef = useRef(0);
   const verticalScroll = useRef(0);
+  const scopedScroll = useRef<{ outerKey: string; left: number; top: number; view: typeof ui.viewMode } | null>(null);
   const labelResizeRef = useRef<{
     pointerId: number;
     element: HTMLDivElement;
@@ -282,7 +296,14 @@ export function TimelineDock({
       ? PORTRAIT_TIMELINE_LANE_LABEL_WIDTH
       : TIMELINE_LANE_LABEL_WIDTH;
   const contentWidth = desktop ? Math.max(0, viewportWidth - laneLabelWidth) : viewportWidth;
-  const trackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
+  const outerTrackScopeKey = `${projectInstance ?? 'none'}:${currentShotId ?? 'none'}`;
+  const timelineCharacterScope = desktop && !clipGesturesSuspended && instanceScope?.shotId === currentShotId
+    && instanceScope.projectInstanceId === projectInstance
+    ? ({ layerId: instanceScope.layerId, selection: instanceSelection } satisfies TimelineCharacterScope)
+    : undefined;
+  // Retain scoped/outer view identity while temporarily suspended by playback or the host.
+  const trackScopeKey = instanceScope?.layerId
+    ? `${outerTrackScopeKey}:character:${instanceScope.layerId}` : outerTrackScopeKey;
   const expandedTrackIds = ui.expandedTracksByScope[trackScopeKey] ?? [];
   const trackProjection =
     desktop && shot && snapshot
@@ -291,15 +312,57 @@ export function TimelineDock({
           shot,
           selectedLayerId,
           batchLayerIds,
-          filter: ui.trackFilter,
-          searchQuery: ui.trackSearchQuery,
+          filter: timelineCharacterScope ? 'all' : ui.trackFilter,
+          searchQuery: timelineCharacterScope ? '' : ui.trackSearchQuery,
+          characterScope: timelineCharacterScope,
         })
       : null;
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (instanceScope && !scopedScroll.current) {
+      const liveUi = timelineUiStore.getSnapshot();
+      scopedScroll.current = {
+        outerKey: outerTrackScopeKey, left: liveUi.scrollPx, top: verticalScroll.current, view: liveUi.viewMode,
+      };
+      if (viewport) viewport.scrollTop = 0;
+      verticalScroll.current = 0;
+    } else if (!instanceScope && scopedScroll.current) {
+      const saved = scopedScroll.current;
+      scopedScroll.current = null;
+      if (saved.outerKey === outerTrackScopeKey) {
+        timelineUiStore.setScrollPx(saved.left);
+        timelineUiStore.setViewMode(saved.view);
+        verticalScroll.current = saved.top;
+        if (viewport) viewport.scrollTop = saved.top;
+      }
+    }
+  }, [instanceScope, outerTrackScopeKey]);
+
+  useLayoutEffect(() => {
+    if (!timelineCharacterScope || !trackProjection) return;
+    const now = timelineUiStore.getSnapshot().expandedTracksByScope[trackScopeKey] ?? [];
+    const owner = trackProjection.objects[0];
+    if (!owner) return;
+    const desired = [owner.layer.id, ...(instanceSelection ? owner.propertyGroups.map((group) => group.groupId) : [])];
+    for (const id of desired) if (!now.includes(id)) timelineUiStore.setTrackExpanded(trackScopeKey, id, true);
+  // Expansion is established when the scope/target changes, not while the user toggles a row.
+  }, [trackScopeKey, instanceSelection, Boolean(timelineCharacterScope)]);
+
   const [motionToolbarHost, setMotionToolbarHost] = useState<HTMLDivElement | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [batchTimeOpen, setBatchTimeOpen] = useState(false);
   const [batchTimeSelection, setBatchTimeSelection] = useState<readonly TimelineTimeSelectionRef[]>();
   const [spacerOpen, setSpacerOpen] = useState(false);
+  const [attachmentError, setAttachmentError] = useState('');
+  useLayoutEffect(() => setAttachmentError(''), [projectInstance, currentShotId, panelVisible, ui.expanded, playbackActive, productPreviewOpen]);
+  const visibleAttachmentRefs = (trackProjection?.objects ?? []).flatMap((model) =>
+    expandedTrackIds.includes(model.layer.id)
+      ? model.attachmentRows.flatMap(({ points }) => points.map(attachmentTimeRef))
+      : []);
+  const visibleAttachmentIds = new Set(visibleAttachmentRefs.map(timelineTimeSelectionKey));
+  const selectedAttachmentRefs = formalTimeSelection.filter((item): item is PartAttachmentTimeRef =>
+    item.kind === 'part-attachment' && visibleAttachmentIds.has(timelineTimeSelectionKey(item)));
+  const attachmentClipboard = useSyncExternalStore(subscribeDopeSheetClipboard, getPartAttachmentClipboard);
   const [spacerRulerHost, setSpacerRulerHost] = useState<HTMLDivElement | null>(null);
   const visiblePropertyRefs = collectTimelinePropertyKeyRefs(trackProjection?.objects ?? []);
   const timeKeyRefs = new Map(visiblePropertyRefs.map((ref) => [timelineTimeSelectionKey(ref), ref]));
@@ -726,12 +789,51 @@ export function TimelineDock({
     mirrorDialogueOnlySelection(shot, previous);
   };
 
+  const runAttachmentCommand = (
+    command: 'copy' | 'paste' | 'paste-to-part' | 'duplicate' | 'delete',
+  ): void => {
+    if (!snapshot || !shot || clipGesturesSuspended ||
+        isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) || ui.viewMode !== 'dopesheet') return;
+    setAttachmentError('');
+    try {
+      if (command === 'copy') {
+        if (selectedAttachmentRefs.length > 0) {
+          setPartAttachmentClipboard(collectPartAttachmentClipboard(shot, selectedAttachmentRefs));
+        }
+      } else if (command === 'delete') {
+        commitPartAttachmentDelete(snapshot, projectInstance, shot, selectedAttachmentRefs);
+      } else if (command === 'duplicate') {
+        const clipboard = collectPartAttachmentClipboard(shot, selectedAttachmentRefs);
+        const last = clipboard.events.at(-1);
+        if (last) commitPartAttachmentPaste(snapshot, projectInstance, shot, clipboard,
+          frameTimeMs(frameIndexForTimeMs(last.startMs) + 1), { duplicate: true });
+      } else {
+        const clipboard = getPartAttachmentClipboard();
+        if (!clipboard) return;
+        const scope = selectionStore.getCharacterInstanceEditScope();
+        const partId = selectionStore.getSelectedCharacterPartId();
+        const target = scope?.projectInstanceId === projectInstance && scope.shotId === shot.id && partId
+          ? { layerId: scope.layerId, partId } : undefined;
+        if (command === 'paste-to-part' && !target) throw new Error('请先进入角色实例并选择粘贴目标部件。');
+        // Ordinary same-shot paste keeps authored targets. Cross-shot paste
+        // requires a real selected Part in an explicit, current instance scope.
+        const remap = command === 'paste-to-part' || clipboard.shotId !== shot.id ? target : undefined;
+        const pasted = commitPartAttachmentPaste(snapshot, projectInstance, shot, clipboard, ui.currentTimeMs, { target: remap });
+        for (const layerId of new Set(pasted.map((ref) => ref.layerId))) {
+          timelineUiStore.setTrackExpanded(trackScopeKey, layerId, true);
+        }
+      }
+    } catch (cause) {
+      setAttachmentError(cause instanceof Error ? cause.message : '无法编辑部件换件点。');
+    }
+  };
+
   const handleTimelineKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
     if (
       !desktop || !panelVisible || !ui.expanded || !snapshot || !shot ||
       playbackActive || productPreviewOpen || ui.viewMode !== 'dopesheet' ||
       isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) ||
-      event.defaultPrevented || isImeComposingEvent(event.nativeEvent)
+      event.defaultPrevented || isImeComposingEvent(event.nativeEvent) || isMenuOrModalKeyboardTarget(event.target)
     ) return;
     const target = event.target as HTMLElement | null;
     if (
@@ -754,8 +856,32 @@ export function TimelineDock({
 
     if (mod && keyLower === 'a' && trackProjection) {
       event.preventDefault();
-      selectionStore.selectTimeItems([...timeKeyRefs.values()]);
+      selectionStore.selectTimeItems(target?.closest('[data-track-content="part-attachment"]')
+        ? visibleAttachmentRefs : [...timeKeyRefs.values()]);
       return;
+    }
+
+    if (mod && keyLower === 'v' && getPartAttachmentClipboard()) {
+      event.preventDefault();
+      runAttachmentCommand('paste');
+      return;
+    }
+    const attachmentCommand = mod && keyLower === 'c' ? 'copy' :
+      mod && keyLower === 'd' ? 'duplicate' :
+        event.key === 'Delete' || event.key === 'Backspace' ? 'delete' : null;
+    if (formalTimeSelection.some((item) => item.kind === 'part-attachment')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        selectionStore.clearTimeSelection();
+        return;
+      }
+      if (attachmentCommand) {
+        event.preventDefault();
+        if (formalTimeSelection.some((item) => item.kind !== 'part-attachment')) {
+          setAttachmentError('复制或删除换件点时，请单独选择换件点。');
+        } else runAttachmentCommand(attachmentCommand);
+        return;
+      }
     }
 
     if (mod && keyLower === 'c' && allSelectedKeys.length > 0) {
@@ -889,8 +1015,7 @@ export function TimelineDock({
       />
     ) : null}
   </>;
-  const motionTracks = <>
-    {shot && snapshot ? (
+  const characterMotionTrack = shot && snapshot ? (
       <CharacterMotionLane
         project={snapshot.project}
         shot={shot}
@@ -903,7 +1028,9 @@ export function TimelineDock({
         playbackActive={playbackActive}
         authoringSuspended={!panelVisible || !ui.expanded}
       />
-    ) : null}
+    ) : null;
+  const motionTracks = <>
+    {characterMotionTrack}
     {shot && snapshot && selectedLayerId ? <MouthPoseLane
       key={`${snapshot.project.id}/${shot.id}/${selectedLayerId}`}
       project={snapshot.project} shot={shot} layerId={selectedLayerId}
@@ -925,6 +1052,7 @@ export function TimelineDock({
     ) : null}
   </>;
 
+  const subtitleSublanes = placeDialogueSublanes(shot?.dialogues ?? []);
   return (
     <section
       aria-label="镜头时间轴"
@@ -1231,6 +1359,25 @@ export function TimelineDock({
           </button>
         </div>
       </header>
+      {attachmentError && <div className="timeline-group-error" role="alert">{attachmentError}</div>}
+      {desktop && !clipGesturesSuspended && ui.viewMode === 'dopesheet' &&
+          !isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) &&
+          (selectedAttachmentRefs.length > 0 || attachmentClipboard) ? (
+        <div className="timeline-selection-bar" role="group" aria-label="换件点操作">
+          {selectedAttachmentRefs.length > 0 ? <>
+            <span>{selectedAttachmentRefs.length} 个换件点</span>
+            <button type="button" className="timeline-selection-btn" onClick={() => runAttachmentCommand('copy')}>复制换件点</button>
+            <button type="button" className="timeline-selection-btn" onClick={() => runAttachmentCommand('duplicate')}>建立副本</button>
+            <button type="button" className="timeline-selection-btn" onClick={() => runAttachmentCommand('delete')}>删除换件点</button>
+          </> : null}
+          {attachmentClipboard ? <>
+            <button type="button" className="timeline-selection-btn" onClick={() => runAttachmentCommand('paste')}>粘贴换件点</button>
+            {selectionStore.getCharacterInstanceEditScope() && selectionStore.getSelectedCharacterPartId() ? (
+              <button type="button" className="timeline-selection-btn" onClick={() => runAttachmentCommand('paste-to-part')}>粘贴到当前部件</button>
+            ) : null}
+          </> : null}
+        </div>
+      ) : null}
       {findOpen && !productPreviewOpen && snapshot && currentShotId ? (
         <DialogueFindReplace key={editorProjectStore.getProjectInstanceId()} project={snapshot.project} shotId={currentShotId}
           onLocate={locateDialogue} onClose={() => {
@@ -1473,9 +1620,7 @@ export function TimelineDock({
                   <div className="timeline-group-preview" data-testid="timeline-group-preview"
                     data-delta-ms={groupDrag.preview.deltaMs} aria-hidden="true">
                     {groupDrag.preview.boxes.map((box, i) => (
-                      <span className="timeline-group-ghost" key={i} style={{
-                        ...box, left: box.left + groupDrag.preview!.offset,
-                      }} />
+                      <span className="timeline-group-ghost" key={i} style={box} />
                     ))}
                   </div>
                 )}
@@ -1505,7 +1650,7 @@ export function TimelineDock({
                   />
                 ) : (
                 <div className="timeline-lanes" data-testid="timeline-lanes" inert={playbackActive || undefined}>
-                  {(shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
+                  {!timelineCharacterScope && (shot?.camera?.mode === 'manual' || shot?.camera?.mode === 'hybrid') && snapshot ? (
                     <ShotCameraLane key={shot.id} shot={shot} snapshot={snapshot} currentTimeMs={ui.currentTimeMs}
                       pixelsPerMs={pixelsPerMs} trackWidth={trackWidth} disabled={Boolean(productPreviewOpen)} />
                   ) : null}
@@ -1516,6 +1661,7 @@ export function TimelineDock({
                       snapshot={snapshot}
                       selectedLayerId={selectedLayerId}
                       batchLayerIds={batchLayerIds}
+                      characterScope={timelineCharacterScope}
                       currentTimeMs={ui.currentTimeMs}
                       timeDisplayMode={ui.timeDisplayMode}
                       pixelsPerMs={pixelsPerMs}
@@ -1529,6 +1675,7 @@ export function TimelineDock({
                       snapshot={snapshot}
                       objects={trackProjection.objects}
                       scopeKey={trackScopeKey}
+                      characterScope={timelineCharacterScope}
                       expandedTrackIds={expandedTrackIds}
                       currentTimeMs={ui.currentTimeMs}
                       timeDisplayMode={ui.timeDisplayMode}
@@ -1544,7 +1691,7 @@ export function TimelineDock({
                       openGraph={() => timelineUiStore.setViewMode('graph')}
                     />
                   ) : mainTracks}
-                  <div
+                  {!timelineCharacterScope ? <div
                     className="timeline-media-lanes"
                     onPointerDown={mediaPointerDown}
                     onPointerMove={mediaPointerMove}
@@ -1556,6 +1703,7 @@ export function TimelineDock({
                     className="timeline-lane timeline-subtitle-lane"
                     data-testid="timeline-subtitle-track"
                     data-track-kind="subtitle"
+                    style={subtitleSublanes.rowCount > 1 ? { flexBasis: `${48 + (subtitleSublanes.rowCount - 1) * 34}px` } : undefined}
                   >
                     <span
                       className="timeline-lane-label"
@@ -1591,6 +1739,7 @@ export function TimelineDock({
                               characters,
                             )}
                             dialogue={dialogue}
+                            laneRow={subtitleSublanes.rowByDialogue.get(dialogue.id)}
                             durationMs={durationMs}
                             key={dialogue.id}
                             pixelsPerMs={pixelsPerMs}
@@ -1729,7 +1878,7 @@ export function TimelineDock({
                       trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
                       suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} />
                   )) : null}
-                  </div>
+                  </div> : characterMotionTrack}
                 </div>
                 )}
               </div>

@@ -4,16 +4,19 @@ import {
   PROJECT_HEIGHT,
   type SubtitleStyle,
 } from '../../../domain';
+import type { ActiveSubtitleCaption } from '../../../shared/preview/dialogue-subtitle';
 import { STAGE_CAPTION_SAFE_AREA } from '../../../shared/stage/layout';
 import {
   DEFAULT_SUBTITLE_STYLE,
   layoutSubtitleText,
+  layoutSubtitleStack,
   subtitleStyleOrDefault,
 } from '../../../shared/preview/subtitle-layout';
 
 export interface SubtitleRendererProps {
   text: string | null;
   style?: SubtitleStyle;
+  placement?: { y: number; height: number };
 }
 
 function subtitleY(position: SubtitleStyle['position']): number {
@@ -28,15 +31,16 @@ function subtitleY(position: SubtitleStyle['position']): number {
 export function SubtitleRenderer({
   text,
   style,
+  placement,
 }: SubtitleRendererProps): React.JSX.Element | null {
   if (!text?.trim()) return null;
   const resolvedStyle = subtitleStyleOrDefault(style);
   const layout = layoutSubtitleText(text, resolvedStyle);
   if (!layout.text) return null;
-  const y = subtitleY(resolvedStyle.position);
+  const y = placement?.y ?? subtitleY(resolvedStyle.position);
   const x = STAGE_CAPTION_SAFE_AREA.x;
   const textWidth = layout.width;
-  const backgroundHeight = STAGE_CAPTION_SAFE_AREA.height;
+  const backgroundHeight = placement?.height ?? STAGE_CAPTION_SAFE_AREA.height;
 
   return (
     <Group
@@ -72,6 +76,21 @@ export function SubtitleRenderer({
         x={x + (STAGE_CAPTION_SAFE_AREA.width - textWidth) / 2}
         y={y + STAGE_CAPTION_SAFE_AREA.verticalPadding}
       />
+    </Group>
+  );
+}
+
+export function SubtitleStack({ captions }: { captions: readonly ActiveSubtitleCaption[] }): React.JSX.Element | null {
+  if (captions.length < 2 && captions[0]?.anchorY === undefined) {
+    const caption = captions[0];
+    return caption ? <SubtitleRenderer text={caption.text} style={caption.style} /> : null;
+  }
+  const positioned = layoutSubtitleStack(captions, PROJECT_HEIGHT);
+  return (
+    <Group listening={false} name={positioned.some(({ overcrowded }) => overcrowded) ? 'subtitle-stack-overcrowded' : 'subtitle-stack'}>
+      {positioned.map(({ id, text, style, y, height }) => (
+        <SubtitleRenderer key={id} text={text} style={style} placement={{ y, height }} />
+      ))}
     </Group>
   );
 }

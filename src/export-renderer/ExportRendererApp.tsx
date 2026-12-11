@@ -28,7 +28,7 @@ import {
   PROBE_SHOT,
   PROBE_SUBTITLE_CUES,
 } from '../shared/probe/probe-project';
-import { buildDialogueSubtitleCues } from '../shared/preview/dialogue-subtitle';
+import { buildDialogueSubtitleCues, resolveActiveSubtitleCaptions } from '../shared/preview/dialogue-subtitle';
 import { evaluateSubtitleAtTime } from '../shared/preview/subtitle-engine';
 import { CanvasStage } from '../renderer/stage/CanvasStage';
 import { PROBE_ASSET_URLS } from '../renderer/stage/probe-assets';
@@ -235,6 +235,9 @@ export function ExportRendererApp(): React.JSX.Element {
   const captionStyle = formalRequest
     ? resolveProductPreviewSubtitleStyle(project, subtitle)
     : undefined;
+  const captions = useMemo(() => !formalRequest || formalRequest.outputLayerId ? undefined :
+    resolveActiveSubtitleCaptions(project.subtitleStyles, subtitleCues, evaluatedShot.timeMs, shot, project.characters),
+  [formalRequest, project.subtitleStyles, project.characters, subtitleCues, evaluatedShot.timeMs, shot]);
 
   const acknowledgeLoad = useCallback((request: ExportLoadProbeRequest) => {
     window.pandaStageHidden.probeLoaded({
@@ -615,6 +618,7 @@ export function ExportRendererApp(): React.JSX.Element {
         evaluatedShot={evaluatedShot}
         camera={camera}
         captionStyle={captionStyle}
+        captions={captions}
         showStageLabel={false}
         solidClear={formalRequest?.solidClear}
         drawMode={exportStageDrawMode}

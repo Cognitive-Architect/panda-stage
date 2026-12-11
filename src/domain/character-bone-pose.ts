@@ -1,3 +1,5 @@
+import type { CharacterBonePoseValues } from './models/characterBonePose';
+export type { CharacterBonePoseValues } from './models/characterBonePose';
 import {
   invertAffineMatrix,
   multiplyAffineMatrices,
@@ -257,15 +259,6 @@ export function characterBoneWorldRestTransforms(
   return restWorlds;
 }
 
-/** Per-Bone authored pose values read from one Layer instance's Clip values. */
-export interface CharacterBonePoseValues {
-  readonly offsetX: number;
-  readonly offsetY: number;
-  readonly rotationDeg: number;
-  readonly scaleX: number;
-  readonly scaleY: number;
-}
-
 export const NEUTRAL_CHARACTER_BONE_POSE: Readonly<CharacterBonePoseValues> = Object.freeze({
   offsetX: 0,
   offsetY: 0,
@@ -274,7 +267,7 @@ export const NEUTRAL_CHARACTER_BONE_POSE: Readonly<CharacterBonePoseValues> = Ob
   scaleY: 1,
 });
 
-function isNeutralBonePose(values: CharacterBonePoseValues): boolean {
+export function isNeutralBonePose(values: CharacterBonePoseValues): boolean {
   return values.offsetX === 0 && values.offsetY === 0 && values.rotationDeg === 0 &&
     values.scaleX === 1 && values.scaleY === 1;
 }
@@ -339,6 +332,47 @@ export function characterBonePoseValuesFromAnimationValues(
   }
   for (const [boneId, pose] of mutable) result.set(boneId, pose);
   return result;
+}
+
+/** Canonical property conversion shared by base authoring, formal FK and saved poses. */
+export function characterBonePoseTrackValues(pose: CharacterBonePoseValues) {
+  return {
+    'transform.offsetX': pose.offsetX,
+    'transform.offsetY': pose.offsetY,
+    'transform.rotationDeg': pose.rotationDeg,
+    'transform.scaleX': pose.scaleX,
+    'transform.scaleY': pose.scaleY,
+  };
+}
+
+/** Compose instance base beneath authored relative keys once, before FK and end-effector solving. */
+export function composeCharacterBoneBasePoseValues(
+  values: EvaluatedAnimationValue[],
+  layerId: string,
+  character: CharacterBoneTreeSource,
+  base: Readonly<Record<string, CharacterBonePoseValues>> | undefined,
+): EvaluatedAnimationValue[] {
+  if (!base || !Object.keys(base).length) return values;
+  const relative = characterBonePoseValuesFromAnimationValues(values, layerId);
+  const merged = values.filter(({ target }) =>
+    target.kind !== 'character-bone' || target.layerId !== layerId || !Object.hasOwn(base, target.boneId));
+  for (const bone of character.bones ?? []) {
+    const authored = base[bone.id];
+    if (!authored) continue;
+    const add = relative.get(bone.id) ?? NEUTRAL_CHARACTER_BONE_POSE;
+    const effective = characterBonePoseTrackValues({
+      offsetX: authored.offsetX + add.offsetX,
+      offsetY: authored.offsetY + add.offsetY,
+      rotationDeg: clampCharacterBonePoseRotation(bone, authored.rotationDeg + add.rotationDeg),
+      scaleX: authored.scaleX * add.scaleX,
+      scaleY: authored.scaleY * add.scaleY,
+    });
+    const target = characterBoneTargetRef(layerId, bone.id);
+    for (const property of Object.keys(effective) as (keyof typeof effective)[]) {
+      merged.push({ target, property, value: effective[property] });
+    }
+  }
+  return merged;
 }
 
 function isIdentityMatrix(matrix: AffineMatrix2D): boolean {

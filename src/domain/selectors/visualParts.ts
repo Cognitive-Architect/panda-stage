@@ -45,7 +45,7 @@ import {
 } from '../character-part-animation';
 import { characterBonePartDeltas, characterBonePoseMap, characterBoneProtectedPartIds, evaluateCharacterBonePose, type EvaluatedCharacterBonePose } from '../character-bone-pose';
 import type { AdaptiveShotMotion } from '../models/animationCore';
-import type { EvaluatedAnimationValue } from '../evaluate-animation-core';
+import { evaluateAnimationTrackAtTime, type EvaluatedAnimationValue } from '../evaluate-animation-core';
 import {
   evaluateVectorSkinDeformation,
   vectorSkinAnchorWeightsMap,
@@ -55,12 +55,18 @@ import {
 } from '../character-vector-skin';
 import { multiplyAffineMatrices } from '../../shared/affine-matrix';
 import {
+  characterPartInstanceBase, resolveCharacterPartInstanceBaseSource, withCharacterPartInstanceAdjustment,
+  withCharacterPartInstanceBasisAdjustments,
+} from '../character-part-instance';
+import { resolveCharacterPartInstanceVisualSelection } from '../character-part-instance-deformation';
+import type { CharacterPartInstanceVisual } from '../models/layer';
+import {
   evaluateCompositeFacePoseAtTime,
   type EvaluatedCharacterNodePose,
 } from '../character-node-animation';
 import { layerPivotStageVector } from '../layer-animation';
 import type { LayerDisplayTransformPatch } from '../services/LayerMotionService';
-import { sameAnimationTarget } from '../models/animationCore';
+import { animationTargetIdentity } from '../models/animationCore';
 import {
   resolveCharacterFaceSource,
   resolveCharacterFaceSourceOrNull,
@@ -69,6 +75,30 @@ import {
   listTalkingAnimationImageIds,
   resolveCharacterTalkingFace,
 } from './characterFaceSource';
+
+// Live definition geometry is stable for an immutable Project snapshot. Static
+// instance poses need it for FK, but must neither recapture it every frame nor
+// persist it as the character's frozen animation basis.
+const liveCharacterPoseBasis = new WeakMap<Project, Map<string, AdaptiveShotMotion | null>>();
+
+function resolveLiveCharacterPoseBasis(
+  project: Project, character: Extract<Project['characters'][number], { mode: 'adaptive-parts' }>,
+  layerId: string, requireBasis: boolean,
+): AdaptiveShotMotion | undefined {
+  let byLayer = liveCharacterPoseBasis.get(project);
+  if (!byLayer) liveCharacterPoseBasis.set(project, byLayer = new Map());
+  const cached = byLayer.get(layerId);
+  if (cached || (cached === null && !requireBasis)) return cached ?? undefined;
+  try {
+    const basis = captureCharacterPartAnimationBasis(project, character, layerId);
+    byLayer.set(layerId, basis);
+    return basis;
+  } catch (cause) {
+    if (requireBasis) throw cause;
+    byLayer.set(layerId, null);
+    return undefined;
+  }
+}
 
 export type LayerVisualKind =
   | 'ordinary-image'
@@ -191,8 +221,9 @@ export interface LayerVisualPart {
   flipX: boolean;
   /** Optional exact source-pixel-to-Character affine, used by Adaptive Parts. */
   imageTransform?: CharacterPartTransform;
-  /** Persisted visibility for an Adaptive Part; other visual kinds default visible. */
+  /** Evaluated appearance for an Adaptive Part; other visual kinds default visible and opaque. */
   visible?: boolean;
+  opacity?: number;
   drawOrder: number;
   ownerZIndex: number;
 }
@@ -485,7 +516,7 @@ function transformedPartRect(part: LayerVisualPart): VisualLocalRect {
   return transformVisualRectByPart(part.localRect, part);
 }
 
-function visualBounds(
+export function visualPartBounds(
   parts: readonly LayerVisualPart[],
   headGroup: LayerVisualHeadGroup | null,
   includeHidden = false,
@@ -523,7 +554,7 @@ export function withVisualHeadGroupTransform(
   return {
     ...visual,
     headGroup,
-    combinedLocalBounds: visualBounds(visual.parts, headGroup),
+    combinedLocalBounds: visualPartBounds(visual.parts, headGroup),
   };
 }
 
@@ -1034,6 +1065,7 @@ function adaptivePartVisuals(
   ownerZIndex: number,
   layerStartTimeMs = 0,
   timeMs?: number,
+  replacements?: ReadonlyMap<string, CharacterPartInstanceVisual>,
 ): LayerVisualPart[] {
   return character.parts.map((part): LayerVisualPart => {
     const visualSource = resolveCharacterPartVisualSource(part);
@@ -1205,6 +1237,14 @@ function adaptivePartVisuals(
         character.sourceRootTransform,
         part.restTransform,
       );
+      const replacementBounds = replacements?.has(part.partId)
+        ? (measureFlaGraphicSubtreeBounds(flaGraphic, project.assets) ?? {
+            x: -flaGraphic.anchor.x,
+            y: -flaGraphic.anchor.y,
+            width: flaGraphic.canvas.width,
+            height: flaGraphic.canvas.height,
+          })
+        : undefined;
       return {
         partId: `${ownerLayerId}:${part.partId}`,
         ownerLayerId,
@@ -1215,7 +1255,7 @@ function adaptivePartVisuals(
           animationId: definition.id,
         },
         flaGraphic,
-        localRect: {
+        localRect: replacementBounds ?? {
           x: 0,
           y: 0,
           width: flaGraphic.canvas.width,
@@ -1314,7 +1354,7 @@ function adaptiveCharacterSourceBounds(
   if (measuredParts.length === 0) {
     return { x: 0, y: 0, width: 0, height: 0 };
   }
-  return visualBounds(measuredParts, null, true);
+  return visualPartBounds(measuredParts, null, true);
 }
 
 /** Returns the source-stage visual center used by a center-anchored Shot Layer. */
@@ -1347,6 +1387,9 @@ function applyCharacterVectorSkinVisuals(input: {
   assets: readonly FlaGraphicAssetDimensionLike[];
   parts: readonly LayerVisualPart[];
   poses?: ReadonlyMap<string, EvaluatedCharacterBonePose>;
+  /** Effective compatible replacements, not rigid fallback Parts. */
+  replacements?: ReadonlyMap<string, CharacterPartInstanceVisual>;
+  rigidPartIds?: ReadonlySet<string>;
 }): LayerVisualPart[] {
   const skins = input.character.vectorSkins ?? [];
   if (skins.length === 0) return [...input.parts];
@@ -1365,6 +1408,7 @@ function applyCharacterVectorSkinVisuals(input: {
   const basisByPartId = new Map(input.clip.adaptiveBasis.parts.map((basis) => [basis.target.partId, basis]));
   return input.parts.map((part): LayerVisualPart => {
     if (part.source.kind !== 'adaptive-part-fla-graphic') return part;
+    if (input.rigidPartIds?.has(part.source.characterPartId)) return part;
     const skin = skinByPartId.get(part.source.characterPartId);
     if (!skin) return part;
     const statusBase = {
@@ -1385,10 +1429,11 @@ function applyCharacterVectorSkinVisuals(input: {
     if (!part.imageTransform) return fallback('missing-part');
     const basis = basisByPartId.get(skin.partId);
     if (!basis) return fallback('missing-part');
+    const alignment = input.replacements?.get(skin.partId)?.alignment;
     const result = evaluateVectorSkinDeformation({
       visual: part.flaGraphic,
       posedClipTransform: part.imageTransform,
-      restCharacterTransform: basis.baseTransform,
+      restCharacterTransform: alignment ? multiplyAffineMatrices(basis.baseTransform, alignment) : basis.baseTransform,
       clipDeltas,
       skin,
       boneSegments,
@@ -1433,7 +1478,7 @@ function baseResult(
     facePlacement,
     parts,
     headGroup,
-    combinedLocalBounds: visualBounds(parts, headGroup),
+    combinedLocalBounds: visualPartBounds(parts, headGroup),
     activeFace,
     resources,
   };
@@ -1809,7 +1854,32 @@ export function resolveLayerVisualParts(
   if (character.mode === 'adaptive-parts') {
     const authoredClip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : undefined;
     const layeredAction = evaluated.layeredCharacterAction;
-    const clip = authoredClip ?? (layeredAction ? captureCharacterPartAnimationBasis(project, character, layer.id) : undefined);
+    const clip = authoredClip ?? (layeredAction || layer.characterBoneBasePose
+      ? resolveLiveCharacterPoseBasis(project, character, layer.id, Boolean(layeredAction)) : undefined);
+    const protectedParts = characterBoneProtectedPartIds(character);
+    const partOverrides = layer.characterPartOverrides;
+    const replacements = new Map<string, CharacterPartInstanceVisual>();
+    const rigidPartIds = new Set<string>();
+    const originalBitmapFallbackIds = new Set<string>();
+    if (partOverrides || evaluated.characterPartAttachments?.length) {
+      const active = new Map(evaluated.characterPartAttachments?.map(event => [event.partId, event]));
+      const partIds = new Set([...Object.keys(partOverrides ?? {}), ...active.keys()]);
+      for (const partId of partIds) {
+        if (protectedParts.has(partId)) continue;
+        const authoredBase = partOverrides?.[partId]?.visual;
+        const { visual } = resolveCharacterPartInstanceVisualSelection(
+          project, layer, character, partId, active.get(partId), isImageUnavailable,
+        );
+        if (!visual) continue;
+        replacements.set(partId, visual);
+        if (visual.deformation === 'rigid') rigidPartIds.add(partId);
+        if (authoredBase && authoredBase !== visual && authoredBase.source.kind === 'image') {
+          originalBitmapFallbackIds.add(authoredBase.source.assetId);
+        }
+        const original = resolveCharacterPartInstanceBaseSource(layer, character, partId);
+        if (original?.kind === 'image') originalBitmapFallbackIds.add(original.assetId);
+      }
+    }
     let parts: LayerVisualPart[];
     let visualDefinition: AdaptivePartVisualDefinition = character;
     if (clip) {
@@ -1817,28 +1887,38 @@ export function resolveLayerVisualParts(
       // The lock post-pass can synthesize Bone values without authoring Bone
       // tracks. Require every authored slot exactly once, while admitting only
       // the formal instance's evaluated Bone pose slots beyond the Clip.
-      const matches = (a: EvaluatedAnimationValue, b: { target: EvaluatedAnimationValue['target']; property: EvaluatedAnimationValue['property'] }) =>
-        sameAnimationTarget(a.target, b.target) && a.property === b.property;
-      const authoredPoseTracks = clip.tracks.filter(({ target }) => target.kind !== 'layer');
-      if (authoredPoseTracks.some(track => values.filter(value => matches(value, track)).length !== 1) ||
-        values.some(value => {
-          if (values.filter(other => matches(other, value)).length !== 1) return true;
-          if (authoredPoseTracks.some(track => matches(value, track))) return false;
-          return !(layer.endEffectorLocks?.length &&
-            value.target.kind === 'character-bone' && value.target.layerId === layer.id &&
-            evaluated.characterBonePose?.some(pose => value.target.kind === 'character-bone' && pose.boneId === value.target.boneId) &&
-            values.filter(other => sameAnimationTarget(other.target, value.target)).length === 5 &&
-            ['transform.offsetX', 'transform.offsetY', 'transform.rotationDeg', 'transform.scaleX', 'transform.scaleY'].includes(value.property));
-        })) throw new Error('Animation Clip requires complete Shot-time evaluation.');
-      const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(clip, character, values, layeredAction) : undefined;
+      const poseSlot = ({ target, property }: Pick<EvaluatedAnimationValue, 'target' | 'property'>) =>
+        `${animationTargetIdentity(target)}:${property}`;
+      const remaining = new Set(clip.tracks.filter(({ target }) => target.kind !== 'layer').map(poseSlot));
+      const seen = new Set<string>();
+      const boneSlots = new Map<string, number>();
+      const syntheticBones = new Set<string>();
+      const posedBones = new Set(evaluated.characterBonePose?.map(pose => pose.boneId));
+      const invalid = values.some(value => {
+        const slot = poseSlot(value);
+        if (seen.has(slot)) return true;
+        seen.add(slot);
+        const { target, property } = value;
+        if (target.kind === 'character-bone') boneSlots.set(target.boneId, 1 + (boneSlots.get(target.boneId) ?? 0));
+        if (remaining.delete(slot)) return false;
+        if (target.kind !== 'character-bone' || target.layerId !== layer.id ||
+            !(layer.endEffectorLocks?.length || layer.characterBoneBasePose?.[target.boneId]) ||
+            !posedBones.has(target.boneId) || !property.startsWith('transform.')) return true;
+        syntheticBones.add(target.boneId);
+        return false;
+      });
+      if (invalid || remaining.size > 0 || [...syntheticBones].some(boneId => boneSlots.get(boneId) !== 5))
+        throw new Error('Animation Clip requires complete Shot-time evaluation.');
+      const poseClip = withCharacterPartInstanceBasisAdjustments(clip, layer, protectedParts);
+      const layeredTransforms = layeredAction ? resolveLayeredCharacterPartTransforms(poseClip, character, values, layeredAction) : undefined;
       // One authored Bone delta on top of one authored Part pose. Parts without
       // a Bone keep today's matrices exactly; protected face/mouth/head Parts
       // never take a Bone delta.
       // A skinned Part is deformed by both of its Bones instead of one rigid
       // Bone delta, so its own Bone binding (if any) must not be applied twice.
       const rigidDeltaExcludedPartIds = new Set([
-        ...characterBoneProtectedPartIds(character),
-        ...(character.vectorSkins ?? []).map((skin) => skin.partId),
+        ...protectedParts,
+        ...(character.vectorSkins ?? []).filter(skin => !rigidPartIds.has(skin.partId)).map(skin => skin.partId),
       ]);
       const poses = evaluated.characterBonePose
         ? characterBonePoseMap(evaluated.characterBonePose)
@@ -1856,18 +1936,20 @@ export function resolveLayerVisualParts(
         : undefined;
       visualDefinition = {
         sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
-        parts: clip.adaptiveBasis.parts.map(basis => {
+        parts: poseClip.adaptiveBasis.parts.map(basis => {
           const partId = basis.target.partId;
           const posed = layeredTransforms?.get(partId) ?? composeAnimatedCharacterPartTransform(basis, clip.adaptiveBasis.fixedCharacterCenter, values);
           const delta = boneDeltas?.get(partId);
+          const replacement = replacements.get(partId);
+          const restTransform = delta ? multiplyAffineMatrices(delta, posed) : posed;
           return {
-            partId, visualSource: basis.visualSource,
-            restTransform: delta ? multiplyAffineMatrices(delta, posed) : posed,
+            partId, visualSource: replacement?.source ?? basis.visualSource,
+            restTransform: replacement ? multiplyAffineMatrices(restTransform, replacement.alignment) : restTransform,
             visible: basis.visible, drawOrder: basis.drawOrder,
           };
         }),
       };
-      parts = adaptivePartVisuals(project, visualDefinition, layer.id, evaluated.zIndex, layer.startTimeMs ?? 0, evaluated.animationTimeMs ?? timeMs);
+      parts = adaptivePartVisuals(project, visualDefinition, layer.id, evaluated.zIndex, layer.startTimeMs ?? 0, evaluated.animationTimeMs ?? timeMs, replacements);
       parts = applyCharacterVectorSkinVisuals({
         character,
         clip,
@@ -1875,16 +1957,39 @@ export function resolveLayerVisualParts(
         layerId: layer.id,
         assets: project.assets,
         parts,
+        replacements,
+        rigidPartIds,
         ...(poses ? { poses } : {}),
       });
     } else {
+      if (partOverrides || replacements.size) {
+        // Keep the source pose and fixed Character anchor untouched; only the
+        // displayed Part transforms and source point mapping are replaced.
+        visualDefinition = {
+          sourceRootTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+          parts: character.parts.map(part => {
+            const partId = part.partId;
+            const adjustment = protectedParts.has(partId) ? undefined : partOverrides?.[partId]?.adjustment;
+            const replacement = replacements.get(partId);
+            const base = multiplyAffineMatrices(character.sourceRootTransform, part.restTransform);
+            const reference = adjustment ? characterPartInstanceBase(project, layer, character, partId) : undefined;
+            const posed = reference ? withCharacterPartInstanceAdjustment(base, reference.pivot, adjustment) : base;
+            return {
+              ...part,
+              ...(replacement ? { visualSource: replacement.source } : {}),
+              restTransform: replacement ? multiplyAffineMatrices(posed, replacement.alignment) : posed,
+            };
+          }),
+        };
+      }
       const sourceParts = adaptivePartVisuals(
         project,
-        character,
+        visualDefinition,
         layer.id,
         evaluated.zIndex,
         layer.startTimeMs ?? 0,
         timeMs,
+        replacements,
       );
       // Keep the visual pivot tied to the trusted source pose. If it followed
       // the edited bounds, moving an edge Part would recenter every other Part
@@ -1921,6 +2026,44 @@ export function resolveLayerVisualParts(
           ty: part.imageTransform!.ty - sourceCenterY,
         },
       }));
+    }
+    const appearanceByPart = new Map<string, { opacity?: number; visible?: boolean }>();
+    for (const [partId, { opacity, visible }] of Object.entries(partOverrides ?? {})) {
+      if (!protectedParts.has(partId) && (opacity !== undefined || visible !== undefined)) {
+        appearanceByPart.set(partId, { opacity, visible });
+      }
+    }
+    function setEvaluatedAppearance(partId: string, property: EvaluatedAnimationValue['property'], value: number): void {
+      if (protectedParts.has(partId)) return;
+      if (property === 'appearance.opacity' || property === 'appearance.visible') {
+        const appearance = appearanceByPart.get(partId) ?? {};
+        if (property === 'appearance.opacity') appearance.opacity = value;
+        else appearance.visible = value === 1;
+        appearanceByPart.set(partId, appearance);
+      }
+    }
+    for (const { target, property, value } of evaluated.animationValues ?? []) {
+      if (target.kind === 'character-part' && target.layerId === layer.id) setEvaluatedAppearance(target.partId, property, value);
+    }
+    if (layeredAction) {
+      for (const track of layeredAction.action.tracks) {
+        if (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible') continue;
+        const sampleTimeMs = track.property === 'appearance.visible'
+          ? layeredAction.visibilityTimeMs ?? layeredAction.localTimeMs : layeredAction.localTimeMs;
+        setEvaluatedAppearance(track.partId, track.property, evaluateAnimationTrackAtTime(track, sampleTimeMs));
+      }
+    }
+    if (appearanceByPart.size) {
+      parts = parts.map(part => {
+        const partId = adaptivePartIdOfSource(part.source);
+        const appearance = partId ? appearanceByPart.get(partId) : undefined;
+        if (!appearance) return part;
+        return {
+          ...part,
+          ...(appearance.opacity === undefined ? {} : { opacity: appearance.opacity }),
+          ...(appearance.visible === undefined ? {} : { visible: appearance.visible }),
+        };
+      });
     }
     const validImageAssetIds = new Set(
       project.assets
@@ -1968,6 +2111,9 @@ export function resolveLayerVisualParts(
     }
     const requiredAssetIds = new Set<string>();
     const candidateAssetIds = new Set<string>();
+    originalBitmapFallbackIds.forEach(assetId => {
+      if (!requiredAssetIds.has(assetId) && validImageAssetIds.has(assetId)) candidateAssetIds.add(assetId);
+    });
     for (const part of parts) {
       if (part.assetId) {
         requiredAssetIds.add(part.assetId);

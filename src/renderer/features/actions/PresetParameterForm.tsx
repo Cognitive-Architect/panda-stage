@@ -15,6 +15,9 @@ interface PresetParameterFormProps {
   onApply: (params: CreatePresetEventsParams) => void;
   onPreview?: (params: CreatePresetEventsParams) => void;
   onCancel: () => void;
+  initialStartMs?: number;
+  onPickPoint?: (accept: (point: { x: number; y: number }) => void) => void;
+  policyControls?: React.ReactNode;
 }
 
 /**
@@ -27,11 +30,12 @@ export function PresetParameterForm({
   characterExpressions,
   onApply,
   onPreview,
-  onCancel,
+  onCancel, initialStartMs, onPickPoint, policyControls,
 }: PresetParameterFormProps): React.JSX.Element {
   const [expressionId, setExpressionId] = useState(
     characterExpressions[0]?.id ?? '',
   );
+  const [startMs, setStartMs] = useState(String(initialStartMs ?? 0));
   const [targetX, setTargetX] = useState('');
   const [targetY, setTargetY] = useState('');
   const [scaleFactor, setScaleFactor] = useState('1.3');
@@ -43,13 +47,24 @@ export function PresetParameterForm({
 
   const buildParams = (): CreatePresetEventsParams => {
     const params: CreatePresetEventsParams = {};
+    if (initialStartMs !== undefined) {
+      const start = Number(startMs);
+      if (!startMs.trim() || !Number.isSafeInteger(start) || start < 0) throw new Error('请输入有效的起始时间。');
+      params.startMs = start;
+    }
     const duration = Number(durationMs);
+    if (initialStartMs !== undefined && (!durationMs.trim() || !Number.isSafeInteger(duration) || duration < 1)) {
+      throw new Error('请输入大于零的整数时长。');
+    }
     if (Number.isFinite(duration) && duration > 0) {
       params.durationMs = Math.round(duration);
     }
     if (preset.id === 'move-to') {
       const x = Number(targetX);
       const y = Number(targetY);
+      if (initialStartMs !== undefined && (!targetX.trim() || !targetY.trim() || !Number.isFinite(x) || !Number.isFinite(y))) {
+        throw new Error('请在舞台上选取终点，或填写有效坐标。');
+      }
       if (Number.isFinite(x)) params.targetX = x;
       if (Number.isFinite(y)) params.targetY = y;
     }
@@ -106,6 +121,12 @@ export function PresetParameterForm({
       <p className="preset-parameter-title">
         {preset.label} · 参数
       </p>
+      {initialStartMs !== undefined && <label>起始时间 (ms)<input data-testid="preset-param-startMs"
+        inputMode="numeric" value={startMs} onChange={(event) => setStartMs(event.currentTarget.value)} /></label>}
+      {preset.id === 'move-to' && onPickPoint && <button type="button" onClick={() => onPickPoint((point) => {
+        setTargetX(String(Math.round(point.x * 100) / 100));
+        setTargetY(String(Math.round(point.y * 100) / 100));
+      })}>在舞台拾取终点</button>}
       {preset.parameterFields.map((field) => {
         if (field.kind === 'expression') {
           return (
@@ -137,9 +158,14 @@ export function PresetParameterForm({
           </label>
         );
       })}
+      {policyControls}
       <div className="preset-parameter-actions">
         <button type="submit">应用</button>
-        {onPreview && <button type="button" onClick={() => onPreview(buildParams())}>预览</button>}
+        {onPreview && <button type="button" onClick={() => {
+          try { setStatus(''); onPreview(buildParams()); } catch (error) {
+            setStatus(error instanceof Error ? error.message : '无法预览。');
+          }
+        }}>预览</button>}
         <button type="button" onClick={onCancel}>
           取消
         </button>

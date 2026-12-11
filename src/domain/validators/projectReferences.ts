@@ -6,10 +6,12 @@ import {
 } from '../models/flaGraphicStructure';
 import { isTalkingAnimationPlaybackInRange, resolveFlaGraphicPreviewTimeline } from '../selectors/animationSourceTimeline';
 import { isFlaGraphicDefinition } from '../models/animation';
-import { resolveCharacterPartVisualSource } from '../models/character';
+import { resolveCharacterPartVisualSource, type CharacterPartVisualSource } from '../models/character';
+import { isValidFrameTime } from '../timeline/frame-grid';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import type { ProjectData } from '../models/project';
 import type { Shot } from '../models/shot';
+import { resolveDialogueVoice } from '../selectors/dialogue-voice';
 import { isNarratorDialogue } from '../models/dialogue';
 
 function addIssue(
@@ -665,6 +667,74 @@ export function validateProjectReferences(
       }
     });
 
+    // An authored frozen basis owns its Part set even after its shared definition changes.
+    const partIdsByLayer = new Map<string, ReadonlySet<string>>();
+    const adaptivePartIds = (layer: Shot['layers'][number]): ReadonlySet<string> | undefined => {
+      const existing = partIdsByLayer.get(layer.id);
+      if (existing) return existing;
+      const character = layer.source.kind === 'character' ? characters.get(layer.source.characterId) : undefined;
+      if (character?.mode !== 'adaptive-parts') return undefined;
+      const basis = layer.shotMotion?.adaptiveBasis;
+      const ids = new Set(basis
+        ? basis.parts.map(({ target }) => target.partId)
+        : character.parts.map(({ partId }) => partId));
+      partIdsByLayer.set(layer.id, ids);
+      return ids;
+    };
+
+    const validatePartVisualSource = (
+      source: CharacterPartVisualSource, sourcePath: PropertyKey[], owner: string,
+    ): void => {
+      if (source.kind === 'image') {
+        const asset = assets.get(source.assetId);
+        if (asset?.kind !== 'image') {
+          addIssue(context, [...sourcePath, 'assetId'], `${owner} requires an existing image asset.`);
+        } else {
+          const { crop, exportScale } = source.imageMapping;
+          if (asset.width !== Math.round(crop.width * exportScale) ||
+              asset.height !== Math.round(crop.height * exportScale)) {
+            addIssue(context, [...sourcePath, 'imageMapping'], `${owner} image mapping must match its asset dimensions.`);
+          }
+        }
+        return;
+      }
+      const definition = animations.get(source.animationId);
+      if (!definition || !isFlaGraphicDefinition(definition) || !definition.structure) {
+        addIssue(context, [...sourcePath, 'animationId'], `${owner} requires a structured FLA Graphic Definition.`);
+      }
+    };
+
+    shot.layers.forEach((layer, layerIndex) => {
+      if (layer.source.kind !== 'character') return;
+      if (layer.characterBoneBasePose) {
+        const character = characters.get(layer.source.characterId);
+        const path = [...pathPrefix, 'layers', layerIndex, 'characterBoneBasePose'];
+        if (character?.mode !== 'adaptive-parts') {
+          addIssue(context, path, 'Bone base poses require an Adaptive Parts Character.');
+        } else {
+          const boneIds = new Set(character.bones?.map(({ id }) => id));
+          for (const boneId of Object.keys(layer.characterBoneBasePose)) {
+            if (!boneIds.has(boneId)) {
+              addIssue(context, [...path, boneId], `Bone base pose refers to an unknown Bone: ${boneId}`);
+            }
+          }
+        }
+      }
+      if (!layer.characterPartOverrides) return;
+      const path = [...pathPrefix, 'layers', layerIndex, 'characterPartOverrides'];
+      const partIds = adaptivePartIds(layer);
+      if (!partIds) {
+        addIssue(context, path, 'Part instance overrides require an Adaptive Parts Character.');
+        return;
+      }
+      for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides)) {
+        if (!partIds.has(partId)) {
+          addIssue(context, [...path, partId], `Part instance override refers to an unknown Part: ${partId}`);
+        }
+        if (visual) validatePartVisualSource(visual.source, [...path, partId, 'visual', 'source'], 'Part instance override');
+      }
+    });
+
     // Frozen Clip v1 visual sources stay valid for the life of the shot/template;
     // they are real references even after the Character definition changes.
     shot.layers.forEach((layer, layerIndex) => {
@@ -783,6 +853,26 @@ export function validateProjectReferences(
           `Dialogue references unknown audio clip: ${dialogue.audioClipId}`,
         );
       }
+      if (typeof dialogue.speakerLayerId === 'string') {
+        const speakerLayer = shot.layers.find((layer) => layer.id === dialogue.speakerLayerId);
+        if (!speakerLayer || speakerLayer.id === shot.backgroundLayerId ||
+          speakerLayer.source.kind !== 'character' ||
+          speakerLayer.source.characterId !== dialogue.characterId) {
+          addIssue(
+            context,
+            [...pathPrefix, 'dialogues', dialogueIndex, 'speakerLayerId'],
+            'Dialogue speaker must reference an occurrence of its Character in the same shot.',
+          );
+        }
+      }
+      if (dialogue.preparedAudio) {
+        const source = assets.get(dialogue.preparedAudio.assetId);
+        if (source?.kind !== 'audio' || source.durationMs === undefined ||
+          dialogue.preparedAudio.sourceEndMs > source.durationMs) {
+          addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'preparedAudio'],
+            'Prepared dialogue voice requires a valid available source range.');
+        }
+      }
       const boundClip = dialogue.audioClipId === undefined
         ? undefined : audioClips.get(dialogue.audioClipId);
       if (boundClip && boundClip.role !== 'dialogue') {
@@ -799,6 +889,10 @@ export function validateProjectReferences(
           `Dialogue references unknown subtitle style: ${dialogue.subtitleStyleId}`,
         );
       }
+      if (dialogue.subtitleWindow && dialogue.subtitleWindow.endMs > shot.durationMs) {
+        addIssue(context, [...pathPrefix, 'dialogues', dialogueIndex, 'subtitleWindow', 'endMs'],
+          'Dialogue subtitle window must end within the shot duration.');
+      }
       if (dialogue.endMs > shot.durationMs) {
         addIssue(
           context,
@@ -809,6 +903,7 @@ export function validateProjectReferences(
     });
 
     const graphicFrameKeys = new Set<string>();
+    const partAttachmentKeys = new Set<string>();
     const graphicPlaybackRanges = new Map<string, { startMs: number; endMs: number; index: number }[]>();
     shot.timelineEvents.forEach((event, eventIndex) => {
       const layer = layers.get(event.layerId);
@@ -825,6 +920,23 @@ export function validateProjectReferences(
           [...pathPrefix, 'timelineEvents', eventIndex, 'endMs'],
           'Timeline event must end within the shot duration.',
         );
+      }
+      if (event.type === 'character-part-attachment') {
+        const path = [...pathPrefix, 'timelineEvents', eventIndex];
+        if (layer && !adaptivePartIds(layer)?.has(event.partId)) {
+          addIssue(context, [...path, 'partId'], 'Part attachment key must target a Part of its Adaptive Parts layer.');
+        }
+        if (!isValidFrameTime(event.startMs) || event.startMs >= shot.durationMs) {
+          addIssue(context, [...path, 'startMs'], 'Part attachment key must be on a Timeline frame before the shot end.');
+        }
+        const key = `${event.layerId}:${event.partId}:${event.startMs}`;
+        if (partAttachmentKeys.has(key)) {
+          addIssue(context, [...path, 'startMs'], 'Only one Part attachment key per layer, Part and time.');
+        }
+        partAttachmentKeys.add(key);
+        if (event.attachment.kind === 'source') {
+          validatePartVisualSource(event.attachment.visual.source, [...path, 'attachment', 'visual', 'source'], 'Part attachment key');
+        }
       }
       if (event.type === 'graphic-frame' || event.type === 'graphic-playback') {
         const path = [...pathPrefix, 'timelineEvents', eventIndex];
@@ -895,10 +1007,16 @@ export function validateProjectReferences(
         }
         if (event.dialogueId) {
           const dialogue = shot.dialogues.find((item) => item.id === event.dialogueId);
+          const voice = dialogue && event.origin === 'generated'
+            ? resolveDialogueVoice(shot, dialogue, (id) => assets.get(id)) : undefined;
+          const fits = (window: { startMs: number; endMs: number } | undefined) =>
+            window !== undefined && window.startMs <= event.startMs && event.endMs <= window.endMs;
+          // Older projects could persist generated rest segments anywhere in
+          // the Dialogue window. Keep that shape readable; the evaluator only
+          // uses generated poses in the effective voice window.
           if (!dialogue || !characterId || dialogue.characterId !== characterId ||
-              event.startMs < dialogue.startMs || event.endMs > dialogue.endMs ||
-              (event.origin === 'generated' && !dialogue.audioClipId)) {
-            addIssue(context, [...path, 'dialogueId'], 'Mouth pose must belong to the same character and fit its dialogue window.');
+              (event.origin === 'generated' ? !voice || !(fits(voice) || fits(dialogue)) : !fits(dialogue))) {
+            addIssue(context, [...path, 'dialogueId'], 'Mouth pose must belong to the same character and fit its voice or dialogue window.');
           }
         }
       }

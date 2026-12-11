@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   IdSchema,
   MillisecondsSchema,
@@ -26,6 +27,17 @@ const DialogueSpeakerTypeV22Schema = z.enum([
 export const DialogueSpeakerTypeSchema = DialogueSpeakerTypeV22Schema;
 
 export type DialogueSpeakerType = z.infer<typeof DialogueSpeakerTypeSchema>;
+
+const PreparedDialogueAudioSchema = z.object({
+  assetId: IdSchema,
+  sourceStartMs: MillisecondsSchema,
+  sourceEndMs: MillisecondsSchema,
+}).strict().refine(({ sourceStartMs, sourceEndMs }) => sourceEndMs > sourceStartMs,
+  'Prepared voice must have a positive source interval.');
+
+export type PreparedDialogueAudio = z.infer<typeof PreparedDialogueAudioSchema>;
+export type PrepareDialogueAudioInput = Pick<PreparedDialogueAudio, 'assetId'> &
+  Partial<Omit<PreparedDialogueAudio, 'assetId'>>;
 
 interface DialogueBaseShape {
   id: typeof IdSchema;
@@ -75,6 +87,7 @@ function refineDialogueSpeaker(
     speakerType?: DialogueSpeakerType;
     characterId?: string;
     voiceProfileId?: string;
+    speakerLayerId?: string | null;
   },
   context: z.RefinementCtx,
 ): void {
@@ -91,6 +104,13 @@ function refineDialogueSpeaker(
         code: 'custom',
         message: 'Narration dialogue must not reference a voice profile.',
         path: ['voiceProfileId'],
+      });
+    }
+    if (dialogue.speakerLayerId !== undefined) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Narration dialogue cannot bind a stage instance.',
+        path: ['speakerLayerId'],
       });
     }
     return;
@@ -128,10 +148,26 @@ export const DialogueV22Schema = z
     characterId: IdSchema.optional(),
     voiceProfileId: IdSchema.optional(),
     audioClipId: IdSchema.optional(),
+    speakerLayerId: IdSchema.nullable().optional(),
+    subtitleHidden: z.boolean().optional(),
+    subtitleStyleInherits: z.boolean().optional(),
+    subtitleLocalStyle: SubtitleStyleOverrideSchema.optional(),
+    subtitleAnchorY: z.number().finite().min(0).max(1).optional(),
+    autoSpeechDisabled: z.boolean().optional(),
+    preparedAudio: PreparedDialogueAudioSchema.optional(),
+    audioDurationMode: z.enum(['auto', 'manual']).optional(),
+    subtitleWindow: z.object({ startMs: MillisecondsSchema, endMs: MillisecondsSchema }).strict()
+      .refine(({ startMs, endMs }) => endMs > startMs, 'Subtitle window must have positive duration.').optional(),
   })
   .strict()
   .superRefine(refineDialogueSpeaker)
-  .superRefine(refineDialogueDuration);
+  .superRefine(refineDialogueDuration)
+  .superRefine((dialogue, context) => {
+    if (dialogue.preparedAudio && (dialogue.audioClipId || dialogue.startMs !== dialogue.endMs)) {
+      context.addIssue({ code: 'custom', path: ['preparedAudio'],
+        message: 'Prepared voice belongs only to an untimed dialogue without a playback clip.' });
+    }
+  });
 
 export const DialogueSchema = DialogueV22Schema;
 

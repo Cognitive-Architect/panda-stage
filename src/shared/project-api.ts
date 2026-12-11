@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { PROJECT_SCHEMA_VERSION, ProjectSchema } from '../domain';
+import { READABLE_PROJECT_SCHEMA_VERSIONS, ProjectSchema } from '../domain';
 
 const FileSystemPathSchema = z.string().trim().min(1).max(32_767);
 
@@ -203,7 +203,7 @@ export const ProjectDocumentSchema = z
     projectFilePath: FileSystemPathSchema,
     project: ProjectSchema,
     migrated: z.boolean(),
-    sourceVersion: z.literal([48, 49, PROJECT_SCHEMA_VERSION]),
+    sourceVersion: z.literal(READABLE_PROJECT_SCHEMA_VERSIONS),
   })
   .strict();
 

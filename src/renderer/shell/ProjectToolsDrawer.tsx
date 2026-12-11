@@ -1,3 +1,5 @@
+import { CREATIVE_TOOL_GROUPS } from '../features/tools/creativeToolCatalog';
+import { useActionWorkbench } from '../features/actions/actionWorkbench';
 import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageOverlay';
 import { ArrowLeft, Bomb, Ghost, LayoutGrid, Sparkles, Spline } from 'lucide-react';
 import { useState } from 'react';
@@ -40,7 +42,20 @@ export function ProjectToolsDrawer({
   onPreview,
   onCurveMotionDraft,
 }: ProjectToolsDrawerProps): React.JSX.Element {
+  const actionWorkbench = useActionWorkbench();
   const [view, setView] = useState<ProjectToolsView>('home');
+  if (actionWorkbench?.openTool) {
+    return <section className="workbench-scroll creative-tool-launcher" aria-label="创作工具" data-testid="project-tools-drawer">
+      <button type="button" onClick={() => { actionWorkbench.openLibrary(); onClose(); }}>动作库</button>
+      {CREATIVE_TOOL_GROUPS.map(({ label, tools }) => <div key={label}>
+        <strong>{label}</strong>
+        {tools.map(({ id, label: toolLabel }) => <button key={id} type="button" data-testid={`project-tools-${id}`}
+          onClick={() => { if (actionWorkbench.openTool?.(id)) onClose(); }}>{toolLabel}</button>)}
+      </div>)}
+      <DesktopAutomationCard />
+    </section>;
+  }
+
 
   return (
     <section
@@ -110,7 +125,7 @@ export function ProjectToolsDrawer({
               className="project-tools-action-preset-launcher"
               data-project-tools-action="action-presets"
               data-testid="project-tools-action-presets"
-              onClick={() => setView('action-presets')}
+              onClick={() => { if (actionWorkbench) { actionWorkbench.openLibrary(); onClose(); } else setView('action-presets'); }}
               type="button"
             >
               <DecorativeIcon icon={Sparkles} size={18} />

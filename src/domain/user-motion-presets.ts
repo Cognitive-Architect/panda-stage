@@ -9,6 +9,8 @@ export const MOTION_PROPERTY_LABELS: Readonly<Record<AnimationProperty, string>>
   'transform.rotationDeg': '旋转',
   'transform.scaleX': '水平缩放',
   'transform.scaleY': '垂直缩放',
+  'appearance.opacity': '不透明度',
+  'appearance.visible': '显隐',
 };
 
 const frameNumber = (timeMs: number): number => Math.round(timeMs * TIMELINE_FPS / 1_000);
@@ -16,8 +18,9 @@ const RESTORE_FRAME_OFFSET = 1;
 const scaleProperty = (property: AnimationProperty): boolean =>
   property === 'transform.scaleX' || property === 'transform.scaleY';
 
-export function captureMotionTrackRange(track: AnimationTrack, startMs: number, endMs: number,
-  relative: boolean): UserMotionPreset['tracks'][number] {
+export function captureMotionTrackRange<Property extends AnimationProperty>(
+  track: AnimationTrack & { property: Property }, startMs: number, endMs: number, relative: boolean,
+): { property: Property; keys: UserMotionPreset['tracks'][number]['keys'] } {
   const times = [startMs, ...track.keys.map((key) => key.timeMs).filter((time) => time > startMs && time < endMs), endMs];
   const fromFrame = frameNumber(startMs);
   const baseline = evaluateAnimationTrackAtTime(track, startMs);
@@ -53,7 +56,9 @@ export function captureMotionTrackRange(track: AnimationTrack, startMs: number, 
 }
 
 export function captureUserMotionPreset(clip: ShotMotion, id: string, name: string, startMs: number, endMs: number): UserMotionPreset {
-  const tracks = clip.tracks.filter(({ target }) => target.kind === 'layer').map((track) => captureMotionTrackRange(track, startMs, endMs, true))
+  const tracks = clip.tracks.flatMap(track => track.target.kind === 'layer' &&
+    track.property !== 'appearance.opacity' && track.property !== 'appearance.visible'
+    ? [captureMotionTrackRange({ ...track, property: track.property }, startMs, endMs, true)] : [])
     .filter(({ property, keys }) => keys.some(({ value }) => value !== (scaleProperty(property) ? 1 : 0)));
   if (!tracks.length) throw new Error('这个时段内没有可保存的运动。');
   return UserMotionPresetSchema.parse({ id, name, durationFrames: frameNumber(endMs) - frameNumber(startMs), tracks });

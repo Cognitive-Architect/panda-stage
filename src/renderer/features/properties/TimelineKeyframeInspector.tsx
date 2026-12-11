@@ -21,6 +21,8 @@ const PROPERTY_LABELS: Record<AnimationProperty, string> = {
   'transform.rotationDeg': '旋转 (°)',
   'transform.scaleX': '缩放 X',
   'transform.scaleY': '缩放 Y',
+  'appearance.opacity': '不透明度',
+  'appearance.visible': '显隐',
 };
 
 const INTERPOLATION_OPTIONS: readonly {
@@ -97,6 +99,8 @@ export function TimelineKeyframeInspector({
   )
     ? resolvedKeys[0]!.keyframe.interpolationToNext
     : '';
+
+  const hasVisibilityKeys = refs.some(ref => ref.property === 'appearance.visible');
 
   const runEdit = (fn: () => void) => {
     if (disabled) return;
@@ -255,9 +259,22 @@ export function TimelineKeyframeInspector({
           </label>
           <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span>作者值</span>
+            {single.item.property === 'appearance.visible' ? (
+              <select
+                data-testid="keyframe-inspector-value"
+                disabled={disabled}
+                value={single.keyframe.value}
+                onChange={event => handleSingleValueChange(event.target.value)}
+              >
+                <option value={1}>显示</option>
+                <option value={0}>隐藏</option>
+              </select>
+            ) : (
             <input
               type="number"
-              step="any"
+              step={single.item.property === 'appearance.opacity' ? 0.01 : 'any'}
+              min={single.item.property === 'appearance.opacity' ? 0 : undefined}
+              max={single.item.property === 'appearance.opacity' ? 1 : undefined}
               data-testid="keyframe-inspector-value"
               disabled={disabled}
               defaultValue={single.keyframe.value}
@@ -268,6 +285,7 @@ export function TimelineKeyframeInspector({
               }}
               style={{ width: 96 }}
             />
+            )}
           </label>
         </div>
       ) : (
@@ -306,7 +324,8 @@ export function TimelineKeyframeInspector({
         <span>出段插值</span>
         <select
           data-testid="keyframe-inspector-easing"
-          disabled={disabled}
+          title={hasVisibilityKeys ? '显隐关键帧始终使用保持插值' : undefined}
+          disabled={disabled || hasVisibilityKeys}
           value={commonInterp}
           onChange={(e) => {
             if (e.target.value) handleInterpolationChange(e.target.value as AnimationInterpolation);

@@ -18,7 +18,7 @@ function functionBody(source: string, start: string, end: string): string {
 
 describe('Issue #653 persistent automatic Camera mode', () => {
   it('keeps a separate one-click mode beside, not inside, right activity navigation', () => {
-    expect(workspace).toContain("{ id: 'subtitles', label: '字幕', icon: MessageCircleMore }");
+    expect(workspace).toContain("{ id: 'subtitles', label: '对白', icon: MessageCircleMore }");
     expect(workspace).toContain("{ id: 'properties', label: '属性', icon: SlidersHorizontal }");
     expect(workspace).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(workspace).not.toMatch(/id: 'auto-camera'/u);

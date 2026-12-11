@@ -161,16 +161,25 @@ export function FlaGraphicStructureTree({
         : undefined,
     [scope?.editMode, target],
   );
+  const occurrence = target?.partOccurrence;
   const rows = useMemo(
     () =>
       target?.animation.structure
-        ? projectStructureTree(
-            target.frame,
-            target.animation.structure,
-            frameShapeOverrides,
-          )
+        ? (() => {
+          const allRows = projectStructureTree(target.frame, target.animation.structure, frameShapeOverrides);
+          if (!occurrence?.rootPath.length) return allRows;
+          const find = (rows: readonly StructureTreeRow[]): StructureTreeRow | undefined => {
+            for (const row of rows) {
+              if (flaGraphicNodePathsEqual(row.path, occurrence!.rootPath)) return row;
+              const found = find(row.children);
+              if (found) return found;
+            }
+          };
+          const root = find(allRows);
+          return root ? [root] : [];
+        })()
         : [],
-    [frameShapeOverrides, target?.animation, target?.frame],
+    [frameShapeOverrides, occurrence, target?.animation, target?.frame],
   );
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [stagedSubtrees, setStagedSubtrees] = useState<readonly StagedSubtreeSelection[]>([]);
@@ -340,13 +349,15 @@ export function FlaGraphicStructureTree({
     selectedRegion: string | null = null,
   ) => {
     selectionStore.setStructuredEditScope({ targetKey: target.key, sessionKey: target.sessionKey,
-      editMode: scope?.editMode ?? 'instance', frameOrdinal: target.frameOrdinal, path: scopePath });
+      editMode: scope?.editMode ?? 'instance', frameOrdinal: target.frameOrdinal, path: scopePath,
+      ...(occurrence ? { partOccurrence: { partId: occurrence.partId, sourceIdentity: occurrence.sourceIdentity } } : {}),
+    });
     selectionStore.setSelectedStructuredNodeSelection(selectedPath, selectedRegion);
   };
   const returnToParentScope = (): void => {
     if (!scope || selectionStore.getStructuredEditScope() !== scope) return;
     const next = resolveFlaGraphicExitScopeTransition(target.frame, scope.path, target.animation.structure);
-    if (next.nextScopePath) setScope(next.nextScopePath, next.nextSelectedNodePath);
+    if (next.nextScopePath && scope.path.length > (occurrence?.rootPath.length ?? 0)) setScope(next.nextScopePath, next.nextSelectedNodePath);
     else {
       selectionStore.setStructuredEditScope(null);
       selectionStore.setSelectedStructuredNodeSelection(null, null);
@@ -986,6 +997,18 @@ export function FlaGraphicStructureTree({
       );
     }
   };
+
+  if (occurrence) return <section className="right-inspector-section fla-structure-section" data-testid="nested-graphic-structure">
+    <div className="fla-subtree-action-row" data-testid="graphic-structure-context">
+      <IconButton aria-label={scope && scope.path.length > occurrence.rootPath.length ? '返回上一级元件结构' : '返回角色部件'}
+        icon={<DecorativeIcon icon={ArrowLeft} size={14} />} variant="secondary" onClick={returnToParentScope} />
+      <span>部件 Graphic 实例</span>
+      <span>{target.heldExposure
+        ? `显示第 ${target.exposureFrameOrdinal + 1} 帧 · 编辑第 ${target.frameOrdinal + 1} 帧`
+        : `第 ${target.frameOrdinal + 1} 帧`}</span>
+    </div>
+    <div role="tree" aria-label="部件元件结构" className="fla-structure-tree" ref={treeRef}>{rows.map(row => renderRow(row, 0))}</div>
+  </section>;
 
   const sectionOpen = forceOpen || (onOpenChange ? defaultOpen : uncontrolledOpen);
   return <details

@@ -1,3 +1,4 @@
+import { hasActionPresetDrag, readActionPresetDrag, useActionWorkbench } from '../actions/actionWorkbench';
 import './timelineLayerTracks.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
@@ -12,6 +13,7 @@ import {
   Lock,
   MoreHorizontal,
   Plus,
+  Replace,
   SlidersHorizontal,
   Spline,
   Trash2,
@@ -82,9 +84,11 @@ import {
 } from './timeGeometry';
 import { collectShotSnapCandidates, snapTimeWithFrameGrid } from './timelineSnapping';
 import { timelineUiStore } from './timelineUiStore';
-import type {
-  TimelineObjectTrackModel,
-  TimelinePropertyRowModel,
+import {
+  isTimelineTargetInCharacterScope,
+  type TimelineCharacterScope,
+  type TimelineObjectTrackModel,
+  type TimelinePropertyRowModel,
 } from './timelineTrackModel';
 
 const INTERPOLATION_ITEMS: readonly [AnimationInterpolation, string][] = [
@@ -107,7 +111,7 @@ function isUnambiguousRootKey(layer: Layer, shot: Shot, timeMs: number): boolean
   for (const key of layer.parentKeys ?? []) otherTimes.add(key.timeMs);
   for (const key of layer.depthKeys ?? []) otherTimes.add(key.timeMs);
   for (const event of shot.timelineEvents) {
-    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action') {
+    if ('layerId' in event && event.layerId === layer.id && event.type !== 'character-action' && event.type !== 'character-part-attachment') {
       otherTimes.add(event.startMs);
     }
   }
@@ -140,6 +144,7 @@ export interface TimelineLayerTracksProps {
   snapshot: EditorProjectSnapshot;
   objects: readonly TimelineObjectTrackModel[];
   scopeKey: string;
+  characterScope?: TimelineCharacterScope;
   expandedTrackIds: readonly string[];
   currentTimeMs: number;
   timeDisplayMode: TimelineTimeDisplayMode;
@@ -160,6 +165,7 @@ export function TimelineLayerTracks({
   snapshot,
   objects,
   scopeKey,
+  characterScope,
   expandedTrackIds,
   currentTimeMs,
   timeDisplayMode,
@@ -174,6 +180,7 @@ export function TimelineLayerTracks({
   openCurve,
   openGraph,
 }: TimelineLayerTracksProps): React.JSX.Element {
+  const actionWorkbench = useActionWorkbench();
   const [menu, setMenu] = useState<string | null>(null);
   const [rename, setRename] = useState<{ id: string; name: string } | null>(null);
   const [error, setError] = useState('');
@@ -409,6 +416,17 @@ export function TimelineLayerTracks({
     event.stopPropagation();
     if (!isCurrent() || disabled) return;
     timelineUiStore.setFocusedTrackLayerId(layer.id);
+    if (characterScope) {
+      if (row.target.kind === 'character-part') {
+        if (characterScope.selection?.kind !== 'part' || !characterScope.selection.ids.includes(row.target.partId)) {
+          selectionStore.selectCharacterInstanceItem('part', row.target.partId);
+        }
+      } else if (row.target.kind === 'character-bone') {
+        if (characterScope.selection?.kind !== 'bone' || !characterScope.selection.ids.includes(row.target.boneId)) {
+          selectionStore.selectCharacterInstanceItem('bone', row.target.boneId);
+        }
+      }
+    }
     const ref: Extract<TimelineTimeSelectionRef, { kind: 'property-key' }> = {
       kind: 'property-key',
       layerId: row.layerId,
@@ -452,7 +470,7 @@ export function TimelineLayerTracks({
         }
       } else {
         selectionStore.selectTimeItems(leafRefs);
-        selectionStore.selectRootKeys(
+        if (!characterScope) selectionStore.selectRootKeys(
           isUnambiguousRootKey(layer, shot, timeMs) ? [timeMs] : [],
         );
       }
@@ -670,6 +688,7 @@ export function TimelineLayerTracks({
           expandable,
           summaryKeyTimesMs: keys,
           actions,
+          attachmentRows,
           propertyGroups,
           opacityRow,
           hasParentKeys,
@@ -677,13 +696,13 @@ export function TimelineLayerTracks({
         } = model;
         const open = expandable && expandedSet.has(layer.id);
         const frame = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-        const canAddKey = isLayerMotionTransformEditableAtTime(
+        const canAddKey = !characterScope && isLayerMotionTransformEditableAtTime(
           snapshot.project,
           shot.id,
           layer.id,
           frame,
         );
-        const positionLane = open ? recognizeSelectedPositionLane(shot, layer.id) : null;
+        const positionLane = open && !characterScope ? recognizeSelectedPositionLane(shot, layer.id) : null;
         const Icon =
           layer.source.kind === 'character'
             ? UserRound
@@ -786,6 +805,13 @@ export function TimelineLayerTracks({
                     <span>{layer.name}</span>
                   </button>
                 )}
+                {!open && attachmentRows.length > 0 ? (
+                  <button type="button" className="timeline-layer-disclosure timeline-attachment-badge"
+                    aria-label="展开部件换件轨道" title="展开部件换件轨道" disabled={disabled}
+                    onClick={toggleObjectExpanded}>
+                    <Replace size={12} aria-hidden="true" />
+                  </button>
+                ) : null}
                 <div className="timeline-layer-quick-toggles">
                   {!background && layer.source.kind !== 'control' ? (
                     <button
@@ -908,9 +934,30 @@ export function TimelineLayerTracks({
                 data-track-content="layer-summary"
                 data-layer-id={layer.id}
                 style={{ width: trackWidth }}
+                onDragOver={actionWorkbench && !disabled && !playbackActive && !authoringSuspended &&
+                  !background && !layer.locked ? (event) => {
+                    if (!hasActionPresetDrag(event.dataTransfer)) return;
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = 'copy';
+                  } : undefined}
+                onDrop={actionWorkbench && !disabled && !playbackActive && !authoringSuspended &&
+                  !background && !layer.locked ? (event) => {
+                    if (!hasActionPresetDrag(event.dataTransfer)) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const presetId = readActionPresetDrag(event.dataTransfer);
+                    const offset = event.clientX - event.currentTarget.getBoundingClientRect().left;
+                    const dropTime = resolveTimelineFrameTime(
+                      pxToTime(offset, pixelsPerMs), shot.durationMs - 1, snapshot.project.fps,
+                    );
+                    if (!presetId || !actionWorkbench.openPreset(presetId, layer.id, dropTime)) {
+                      setError('动作拖放已过期，或目标不适用。');
+                    }
+                  } : undefined}
               >
                 {keys.map((time) => {
-                  const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time);
+                  const leafRefs = expandLayerSummaryKeyToLeafRefs(layer, time).filter((ref) =>
+                    !characterScope || isTimelineTargetInCharacterScope(ref.target, characterScope));
                   const summaryState = resolveSummaryKeySelectionState(leafRefs, selectedTimeIds);
                   const rootSelected = selected && selectedRootKeyTimes.includes(time);
                   const isFull = summaryState === 'full' || (leafRefs.length === 0 && rootSelected);
@@ -1306,6 +1353,44 @@ export function TimelineLayerTracks({
                     </div>
                   );
                 })}
+
+                {attachmentRows.map(({ partId, label, points }) => (
+                  <div key={partId} className="timeline-lane timeline-detail-lane timeline-property-row"
+                    data-testid="timeline-part-attachment-row" data-layer-id={layer.id}>
+                    <div className="timeline-lane-label timeline-sub-label" onPointerDown={(event) => event.stopPropagation()}>
+                      <span className="timeline-sub-label-text" title={`${label} · 换件`}>{label} · 换件</span>
+                    </div>
+                    <div className="timeline-lane-content" data-track-content="part-attachment" style={{ width: trackWidth }}>
+                      {points.map((point) => {
+                        const ref = { kind: 'part-attachment' as const, layerId: layer.id, partId, eventId: point.id };
+                        const pointSelected = selectedTimeIds.has(timelineTimeSelectionKey(ref));
+                        const labelText = `${label} · ${point.attachment.kind === 'inherit' ? '继承实例基础' : '换件'} ${formatTimelineReadout(point.startMs, timeDisplayMode)}`;
+                        return (
+                          <button key={point.id} type="button" className="timeline-layer-key timeline-part-attachment-point"
+                            data-testid="timeline-part-attachment-point" data-timeline-attachment-id={point.id}
+                            data-timeline-clip-layer={layer.id} data-timeline-attachment-part={partId}
+                            data-start-ms={point.startMs} data-selected={pointSelected}
+                            data-current={frame === point.startMs} data-attachment-kind={point.attachment.kind}
+                            style={{ left: timeToPx(point.startMs, pixelsPerMs) }}
+                            aria-label={labelText} aria-pressed={pointSelected}
+                            title={labelText} disabled={disabled}
+                            onClick={(event) => {
+                              if (!isCurrent() || disabled || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                              selectionStore.selectTimeItems([ref]);
+                              if (characterScope && (characterScope.selection?.kind !== 'part' ||
+                                  !characterScope.selection.ids.includes(partId))) {
+                                selectionStore.selectCharacterInstanceItem('part', partId);
+                              }
+                              timelineUiStore.setFocusedTrackLayerId(layer.id);
+                              timelineUiStore.seek(point.startMs, shot.durationMs);
+                            }}>
+                            <i aria-hidden="true" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
 
                 {opacityRow ? (
                   <div

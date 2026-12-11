@@ -556,6 +556,7 @@ export async function createShotThumbnailDataUrl(
         }
         const { x, y, width, height } = part.localRect;
         target.save();
+        target.globalAlpha *= part.opacity ?? 1;
         if (part.imageTransform) {
           const transform = part.imageTransform;
           target.transform(

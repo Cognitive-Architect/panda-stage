@@ -1,3 +1,4 @@
+import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import {
   useCallback,
   useEffect,
@@ -34,8 +35,9 @@ import { renderFlaGraphicCanvas } from '../features/canvas/flaGraphicCanvasRende
 import {
   layoutSubtitleText,
   subtitleStyleOrDefault,
+  subtitleStackNeedsRoom,
 } from '../../shared/preview/subtitle-layout';
-import { SubtitleRenderer } from '../features/subtitles/SubtitleRenderer';
+import { SubtitleRenderer, SubtitleStack } from '../features/subtitles/SubtitleRenderer';
 import {
   createStageCompositeCacheSignature,
   shouldReuseStageCompositeCache,
@@ -85,6 +87,7 @@ interface StageRendererProps {
   prewarmAssetIds?: readonly string[];
   caption: string | null;
   captionStyle?: SubtitleStyle;
+  captions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
   onReady?: (stage: Konva.Stage) => void;
   /** Fires when a complete drawable frame exists, including an intentional Preview fallback. */
@@ -405,7 +408,7 @@ export function StagePartImages({
         <Group
           key={part.id}
           listening={false}
-          opacity={1}
+          opacity={render.opacity}
           offsetX={render.offsetX}
           offsetY={render.offsetY}
           rotation={render.rotationDeg}
@@ -440,7 +443,7 @@ export function StagePartImages({
         image={image}
         key={part.id}
         listening={false}
-        opacity={1}
+        opacity={render.opacity}
         offsetX={render.offsetX}
         offsetY={render.offsetY}
         rotation={render.rotationDeg}
@@ -499,6 +502,7 @@ export function StageRenderer({
   prewarmAssetIds = [],
   caption,
   captionStyle,
+  captions,
   camera,
   onReady,
   onDisplayReady,
@@ -574,6 +578,7 @@ export function StageRenderer({
         model: modelResult.model,
         caption,
         captionStyle,
+        captions,
         camera,
       }
     : null;
@@ -651,6 +656,7 @@ export function StageRenderer({
   });
   const displayCaption = displayFrame?.caption ?? caption;
   const displayCaptionStyle = displayFrame?.captionStyle ?? captionStyle;
+  const displayCaptions = displayFrame ? displayFrame.captions : captions;
   const displayCamera = displayFrame ? displayFrame.camera : camera;
   const imageSizes = useMemo(() => {
     const sizes = new Map<string, { width: number; height: number }>();
@@ -721,7 +727,9 @@ export function StageRenderer({
     void (async () => {
       try {
         const fontWaitStartedAt = performance.now();
-        await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
+        if (displayCaptions) {
+          await Promise.all(displayCaptions.map(({ text, style }) => waitForSubtitleFonts(text, style)));
+        } else await waitForSubtitleFonts(displayCaption, displayCaptionStyle);
         if (cancelled) return;
         const stage = stageRef.current;
         const stageRenderer = stageRendererRef.current;
@@ -759,6 +767,7 @@ export function StageRenderer({
   }, [
     displayCaption,
     displayCaptionStyle,
+    displayCaptions,
     drawMode,
     imageState.error,
     imageState.failures,
@@ -851,6 +860,9 @@ export function StageRenderer({
       data-camera-view={displayCamera ? JSON.stringify(displayCamera) : ''}
       data-testid="stage-renderer"
     >
+      {showStageLabel && displayCaptions && subtitleStackNeedsRoom(displayCaptions, displayModel!.height) && (
+        <span className="p63-subtitle-room-warning" role="status">字幕空间不足，请在对白属性中调整位置、字号或显示时间。</span>
+      )}
       <Stage
         height={displayModel!.height}
         listening={false}
@@ -949,10 +961,9 @@ export function StageRenderer({
             );
           })}
           </Group>
-          <SubtitleRenderer
-            text={displayCaption}
-            style={displayCaptionStyle}
-          />
+          {displayCaptions
+            ? <SubtitleStack captions={displayCaptions} />
+            : <SubtitleRenderer text={displayCaption} style={displayCaptionStyle} />}
           <Text
             fill="#e3e7ed"
             fontFamily="Segoe UI, sans-serif"

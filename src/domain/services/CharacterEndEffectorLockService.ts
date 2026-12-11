@@ -1,4 +1,4 @@
-import { hasAdaptiveBasis } from '../models/animationCore';
+import { hasAdaptiveBasis, type AdaptiveShotMotion } from '../models/animationCore';
 import {
   applyCharacterEndEffectorLocksToValues,
   characterEndEffectorLayerStageMatrix,
@@ -10,7 +10,9 @@ import {
 import {
   characterBoneProtectedPartIds,
   characterBoneTargetRef,
+  composeCharacterBoneBasePoseValues,
 } from '../character-bone-pose';
+import { createCharacterPartAnimationClip } from '../character-part-animation';
 import { evaluateAnimationClipAtTime } from '../evaluate-animation-core';
 import { evaluateShotAtTime, type EvaluatedLayer } from '../evaluate-shot-at-time';
 import { upsertTargetKeyValues } from '../animation-track-ops';
@@ -110,7 +112,7 @@ function replaceLayer(
   project: Project,
   shotId: string,
   layerId: string,
-  patch: Partial<Pick<Layer, 'endEffectorLocks'>>,
+  patch: Partial<Pick<Layer, 'endEffectorLocks' | 'shotMotion'>>,
 ): Project {
   return ProjectSchema.parse({
     ...project,
@@ -138,6 +140,24 @@ function assertValidLock(
     ...(ignoreLockId === undefined ? {} : { ignoreLockId }),
   });
   if (message) throw new Error(message);
+}
+
+function addLockToLayer(
+  project: Project,
+  context: EndEffectorLockContext,
+  lock: CharacterEndEffectorLock,
+  captured?: AdaptiveShotMotion,
+): Project {
+  assertValidLock(context, lock);
+  // A lock retains a stable Character-local/Stage reference even after its
+  // base pose is reset. Capturing that basis is part of the explicit lock
+  // command, not part of ordinary static posing, and authors no motion keys.
+  const shotMotion = hasAdaptiveBasis(context.layer.shotMotion) ? undefined
+    : captured ?? createCharacterPartAnimationClip(project, context.shot.id, context.layer.id);
+  return replaceLayer(project, context.shot.id, context.layer.id, {
+    endEffectorLocks: [...(context.layer.endEffectorLocks ?? []), lock],
+    ...(shotMotion ? { shotMotion } : {}),
+  });
 }
 
 function requireFrame(context: EndEffectorLockContext, timeMs: number): void {
@@ -218,10 +238,7 @@ export class CharacterEndEffectorLockService {
       ...(input.weight === undefined ? {} : { weight: input.weight }),
       ...(input.activeRange === undefined ? {} : { activeRange: input.activeRange }),
     });
-    assertValidLock(context, lock);
-    return replaceLayer(project, address.shotId, address.layerId, {
-      endEffectorLocks: [...(context.layer.endEffectorLocks ?? []), lock],
-    });
+    return addLockToLayer(project, context, lock);
   }
 
   updateLock(
@@ -290,9 +307,9 @@ export class CharacterEndEffectorLockService {
   ): { readonly project: Project; readonly lock: CharacterEndEffectorLock } {
     const context = requireEditableContext(project, address);
     requireFrame(context, address.timeMs);
-    if (!hasAdaptiveBasis(context.layer.shotMotion)) {
-      throw new Error('请先为角色记录基础姿势或关键帧。');
-    }
+    const clip = hasAdaptiveBasis(context.layer.shotMotion) ? context.layer.shotMotion
+      : context.layer.characterBoneBasePose ? createCharacterPartAnimationClip(project, context.shot.id, context.layer.id) : undefined;
+    if (!clip) throw new Error('请先为角色记录基础姿势或关键帧。');
     const chain = resolveCharacterEndEffectorLockChain(context.character, { boneId: input.boneId });
     if (!chain.ok) throw new Error(chain.message);
     const { evaluated, pose } = leafPoseAt(project, context, address.timeMs, input.boneId);
@@ -300,7 +317,7 @@ export class CharacterEndEffectorLockService {
     const characterPoint = { x: pose.world.tx, y: pose.world.ty };
     const localToStage = characterEndEffectorLayerStageMatrix(
       { ...evaluated, parentSpace: evaluated.parentSpace },
-      context.layer.shotMotion.adaptiveBasis.fixedCharacterCenter,
+      clip.adaptiveBasis.fixedCharacterCenter,
     );
     const target = input.space === 'stage'
       ? transformPoint(localToStage, characterPoint)
@@ -318,11 +335,7 @@ export class CharacterEndEffectorLockService {
       ...(input.weight === undefined ? {} : { weight: input.weight }),
       ...(input.activeRange === undefined ? {} : { activeRange: input.activeRange }),
     });
-    assertValidLock(context, lock);
-    const next = replaceLayer(project, address.shotId, address.layerId, {
-      endEffectorLocks: [...(context.layer.endEffectorLocks ?? []), lock],
-    });
-    return { project: next, lock };
+    return { project: addLockToLayer(project, context, lock, clip), lock };
   }
 
   /** Current achieved foot direction in the lock's space, for the foot-direction toggle. */
@@ -400,7 +413,8 @@ export class CharacterEndEffectorLockService {
     );
     const applied = applyCharacterEndEffectorLocksToValues({
       character: context.character,
-      values: evaluateAnimationClipAtTime(clip, address.timeMs),
+      values: composeCharacterBoneBasePoseValues(evaluateAnimationClipAtTime(clip, address.timeMs),
+        context.layer.id, context.character, context.layer.characterBoneBasePose),
       layerId: context.layer.id,
       locks: activeLocks,
       localToStage,
@@ -418,12 +432,15 @@ export class CharacterEndEffectorLockService {
         boneId,
         timeMs: address.timeMs,
       });
-      if (current['transform.rotationDeg'] === pose.rotationDeg) continue;
+      // The solver reads the effective local pose; keys remain relative to
+      // the Layer base, so persisting the solve cannot apply the base twice.
+      const relativeRotation = pose.rotationDeg - (context.layer.characterBoneBasePose?.[boneId]?.rotationDeg ?? 0);
+      if (current['transform.rotationDeg'] === relativeRotation) continue;
       tracks = upsertTargetKeyValues(
         tracks,
         characterBoneTargetRef(context.layer.id, boneId),
         address.timeMs,
-        { 'transform.rotationDeg': pose.rotationDeg },
+        { 'transform.rotationDeg': relativeRotation },
       );
     }
     if (tracks === clip.tracks) return project;
@@ -460,7 +477,7 @@ export class CharacterEndEffectorLockService {
     const context = requireEditableContext(project, address);
     const hasLocks = (context.layer.endEffectorLocks ?? []).length > 0;
     const applied = new CharacterBoneService().applyBonePose(project, address, changes);
-    if (!hasLocks) return applied;
+    if (!hasLocks || address.autoKey === false) return applied;
     if (applied === project && options.solveUnchangedPose !== true) return project;
     return this.solveAtFrame(applied, address);
   }

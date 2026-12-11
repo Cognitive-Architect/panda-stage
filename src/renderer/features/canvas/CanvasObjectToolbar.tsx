@@ -11,6 +11,8 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { DecorativeIcon, IconButton } from '../../ui';
+import { useActionWorkbench } from '../actions/actionWorkbench';
+import { CREATIVE_TOOL_GROUPS } from '../tools/creativeToolCatalog';
 import { actionPresetStore } from '../actions/actionPresetStore';
 import { PresetParameterForm } from '../actions/PresetParameterForm';
 import { isLayerOrderActionDisabled } from '../properties/LayerOrderControls';
@@ -34,6 +36,7 @@ interface CanvasObjectToolbarProps {
 }
 
 export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapshot, instanceId, shot, layer, currentTimeMs }: CanvasObjectToolbarProps): React.JSX.Element | null {
+  const actionWorkbench = useActionWorkbench();
   const [preset, setPreset] = useState<ActionPresetDefinition | null>(null);
   const [error, setError] = useState('');
   const dialog = useRef<HTMLDialogElement>(null);
@@ -78,7 +81,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
   const reorder = (direction: 'forward' | 'backward') => execute(() => { layerStore.reorder(layer.id, direction); });
   const hide = () => execute(() => { layerStore.setVisible(layer.id, false); });
   const presetItems = <>
-    {presets.map(item => <Menu.Item key={item.id} onSelect={() => setPreset(item)}>{item.label}…</Menu.Item>)}
+    {presets.map(item => <Menu.Item key={item.id} onSelect={() => { if (actionWorkbench) actionWorkbench.openPreset(item.id, layer.id, time); else setPreset(item); }}>{item.label}…</Menu.Item>)}
     {presets.length > 0 && motionPresets.length > 0 && <Menu.Separator />}
     {motionPresets.map(item => {
       let available = true;
@@ -121,6 +124,15 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
           {!controls && <Menu.Item onSelect={hide}>隐藏图层</Menu.Item>}
         </>}
         <Menu.Item onSelect={lock}>{lockLabel}</Menu.Item>
+        {actionWorkbench?.openTool && !layer.locked && !controls &&
+          <Menu.Sub>
+            <Menu.SubTrigger>创作工具</Menu.SubTrigger>
+            <Menu.Portal><Menu.SubContent className="workbench-menu">
+              {CREATIVE_TOOL_GROUPS.flatMap(({ tools }) => tools.map(({ id, label }) =>
+                <Menu.Item key={id} onSelect={() => actionWorkbench.openTool?.(id, layer.id)}>{label}…</Menu.Item>
+              ))}
+            </Menu.SubContent></Menu.Portal>
+          </Menu.Sub>}
       </Menu.Content></Menu.Portal>
     </Menu.Root> : <>
       {canKey && button('添加关键帧', DiamondPlus, addKey, hasKey)}

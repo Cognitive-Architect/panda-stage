@@ -506,7 +506,26 @@ describe('BFM-S04 composite Character Editor Canvas', () => {
     expect(model.layer.opacity).toBe(1);
     expect(root.opacity).toBe(0.4);
     expect(parts).toHaveLength(2);
-    expect(parts.every((part) => !('opacity' in (part.props as object)))).toBe(true);
+    expect(parts.map(part => (part.props as { opacity?: number }).opacity ?? 1)).toEqual([1, 1]);
+
+    const weighted = SelectableLayer({
+      images: imageMap([BODY_ID, FACE_NORMAL_ID]),
+      layer: model.layer,
+      nodeRef: { current: null },
+      render: { ...model.render, opacity: 0.4 },
+      selected: true,
+      visual: {
+        ...model.visual,
+        parts: model.visual.parts.map(part => part.assetId === BODY_ID ? { ...part, opacity: 0.25 } : part),
+      },
+      onSelect: vi.fn(),
+      onCommitPosition: vi.fn(),
+      onCommitTransform: vi.fn(),
+      onError: vi.fn(),
+    }).props as typeof root;
+    const weightedParts = childElements(weighted.children).filter(part => part.type === KonvaImage);
+    expect(weighted.opacity).toBe(0.4);
+    expect(weightedParts.map(part => (part.props as { opacity?: number }).opacity ?? 1)).toEqual([0.25, 1]);
   });
 
   it('renders Body and Face under one root with shared selection and combined bounds', () => {
@@ -559,7 +578,7 @@ describe('BFM-S04 composite Character Editor Canvas', () => {
     expect(parts).toHaveLength(2);
     expect(parts.map((part) => partProps(part).x)).toEqual([-400, 370]);
     expect(parts.map((part) => partProps(part).y)).toEqual([-500, -33]);
-    expect(parts.every((part) => !('opacity' in partProps(part)))).toBe(true);
+    expect(parts.map(part => partProps(part).opacity ?? 1)).toEqual([1, 1]);
     expect(outline?.props).toMatchObject({
       x: -400,
       y: -500,

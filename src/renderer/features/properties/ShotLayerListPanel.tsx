@@ -13,6 +13,8 @@ import {
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeft,
+  Bone,
   ArrowUp,
   Box,
   Check,
@@ -36,6 +38,7 @@ import {
 import {
   evaluateAnimationTrackAtTime,
   findLayerMotionGraphic,
+  resolveCharacterBoneTree,
   resolveLayerDepthSource,
   resolveLayerParentBindingAtTime,
   resolveTimelineFrameTime,
@@ -54,6 +57,7 @@ import {
   isImeComposingEvent,
   isMenuOrModalKeyboardTarget,
 } from '../../ui/keyboard';
+import { characterBoneDisplayName, resolveCharacterView } from '../characters/characterView';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
 import { LayerBatchToolbar } from './LayerBatchToolbar';
 import {
@@ -160,6 +164,8 @@ export function ShotLayerListPanel({
     selectionStore.subscribe,
     selectionStore.getSelectedLayerIds,
   );
+  const instanceScope = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const instanceItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
   const { currentTimeMs } = useTimelineUi();
   const { parentChainVisible } = useLayerListUi();
 
@@ -193,11 +199,19 @@ export function ShotLayerListPanel({
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const rowButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const contextKeyRef = useRef<string | null>(null);
+  const outerScroll = useRef<{ context: string | null; top: number } | null>(null);
 
   const contextKey =
     snapshot && shot && projectInstanceId !== null
       ? `${projectInstanceId}:${snapshot.project.id}:${shot.id}`
       : null;
+
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (!node || instanceScope) return;
+    if (outerScroll.current?.context === contextKey) node.scrollTop = outerScroll.current.top;
+    return () => { outerScroll.current = { context: contextKey, top: node.scrollTop }; };
+  }, [instanceScope, contextKey]);
 
   // Clear transient UI sessions when switching project, reopening same path, or switching shot.
   useEffect(() => {
@@ -417,6 +431,64 @@ export function ShotLayerListPanel({
   }, [activePendingDelete?.layerId]);
 
   if (!snapshot || !shot || !viewModel) return null;
+  if (instanceScope?.shotId === shot.id && instanceScope.projectInstanceId === projectInstanceId) {
+    const owner = shot.layers.find((layer) => layer.id === instanceScope.layerId);
+    const character = snapshot.project.characters.find(({ id }) => id === instanceScope.characterId);
+    const view = owner ? resolveCharacterView(snapshot.project, owner) : null;
+    if (owner && view && character?.mode === 'adaptive-parts') {
+      const parts = view.nodes.flatMap((node) => node.role === 'part' ? [{ id: node.partId, name: node.name }] : []);
+      const bones = resolveCharacterBoneTree(character);
+      const boneRows = bones.ok ? bones.order.flatMap((id, index) => {
+        const bone = bones.byId.get(id);
+        return bone ? [{ id, name: characterBoneDisplayName(bone, index) }] : [];
+      }) : [];
+      const rows = (kind: 'part' | 'bone', title: string, entries: readonly { id: string; name: string }[]) => {
+        if (!entries.length) return null;
+        const ids = entries.map(({ id }) => id);
+        const current = instanceItems?.kind === kind ? instanceItems : null;
+        return (
+          <div role="group" aria-label={title}>
+            <div className="workbench-layer-empty">{title}</div>
+            {entries.map(({ id, name }) => (
+              <div key={id} className="workbench-layer-row"
+                data-selected={current?.primaryId === id}
+                data-multi-selected={Boolean(current?.ids.includes(id) && current.primaryId !== id)}>
+                <button type="button" className="workbench-layer-name"
+                  aria-pressed={Boolean(current?.ids.includes(id))}
+                  data-testid={`character-instance-${kind}-row`}
+                  data-part-id={kind === 'part' ? id : undefined}
+                  data-bone-id={kind === 'bone' ? id : undefined}
+                  onClick={(event) => selectionStore.selectCharacterInstanceItem(kind, id, {
+                    toggle: event.ctrlKey || event.metaKey, extend: event.shiftKey, visibleIds: ids,
+                  })}>
+                  <DecorativeIcon icon={kind === 'part' ? Box : Bone} />
+                  <span>{name}</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        );
+      };
+      return (
+        <section className="workbench-layer-panel" aria-label={`${owner.name} · 实例结构`}
+          data-testid="shot-layer-list-panel" data-character-instance-structure="true">
+          <div className="workbench-layer-toolbar">
+            <IconButton variant="secondary" aria-label="返回镜头图层" title="返回镜头图层"
+              icon={<DecorativeIcon icon={ArrowLeft} />}
+              onClick={() => selectionStore.exitCharacterInstanceEdit()} />
+            <span>{owner.name} · 实例结构</span>
+          </div>
+          <div className="workbench-layer-scroll" data-testid="character-instance-structure">
+            <div className="workbench-layer-rows">
+            {rows('part', '部件', parts)}
+            {rows('bone', '骨骼', boneRows)}
+            </div>
+          </div>
+        </section>
+      );
+    }
+  }
+
 
   const fullContentLayersDesc = getContentLayersDescending(shot);
   const visibleLayerIds = viewModel.rows.map((row) => row.layer.id);

@@ -64,10 +64,10 @@ function projectWithVectorSkins(
 
 describe('vector skin schema', () => {
   it('keeps the combined schema at current version and round-trips through JSON with no rest geometry', () => {
-    expect(PROJECT_SCHEMA_VERSION).toBe(52);
     const fixture = buildVectorSkinFixture();
     const withSkin = withVectorSkin(fixture);
     const reopened = ProjectSchema.parse(JSON.parse(JSON.stringify(withSkin.project)));
+    expect(reopened.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
     const character = reopened.characters.find(({ id }) => id === fixture.characterId)!;
     if (character.mode !== 'adaptive-parts') throw new Error('Expected adaptive parts.');
     expect(character.vectorSkins).toEqual([{

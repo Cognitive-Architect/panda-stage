@@ -13,7 +13,8 @@ import {
   lastValidFrameTime,
 } from './timeline/frame-grid';
 
-export type AnimationMotionValues = Record<AnimationProperty, number>;
+export type TransformAnimationMotionValues = Record<Extract<AnimationProperty, `transform.${string}`>, number>;
+export type AnimationMotionValues = TransformAnimationMotionValues & Partial<Record<Extract<AnimationProperty, `appearance.${string}`>, number>>;
 
 export const NEUTRAL_ANIMATION_MOTION: Readonly<AnimationMotionValues> = {
   'transform.offsetX': 0,
@@ -122,7 +123,7 @@ export function targetOutgoingPropertyKeysAtTime<TTrack extends AnimationTrack>(
   }> = [];
   for (let trackIndex = 0; trackIndex < tracks.length; trackIndex += 1) {
     const track = tracks[trackIndex]!;
-    if (!sameAnimationTarget(track.target, target)) continue;
+    if (!sameAnimationTarget(track.target, target) || track.property === 'appearance.visible') continue;
     const keyIndex = track.keys.findIndex((key) => key.timeMs === timeMs);
     if (keyIndex >= 0 && keyIndex < track.keys.length - 1) {
       entries.push({
@@ -172,14 +173,14 @@ export function upsertTargetKeyValues<TTrack extends AnimationTrack>(
   target: TTrack['target'],
   timeMs: number,
   changes: Partial<AnimationMotionValues>,
-  options: { readonly forceWrite?: boolean } = {},
+  options: { readonly forceWrite?: boolean; readonly seed?: Partial<AnimationMotionValues> } = {},
 ): TTrack[] {
   const current = evaluateTargetMotionValues(tracks, target, timeMs);
   const properties = (Object.keys(changes) as AnimationProperty[]).filter(
     (property) => {
       const nextValue = changes[property];
       if (nextValue === undefined) return false;
-      if (!options.forceWrite) return nextValue !== current[property];
+      if (!options.forceWrite) return nextValue !== (current[property] ?? options.seed?.[property]);
       const existing = tracks.find(
         (track) =>
           sameAnimationTarget(track.target, target) && track.property === property,
@@ -199,15 +200,15 @@ export function upsertTargetKeyValues<TTrack extends AnimationTrack>(
     const keys = existing?.keys ?? [
       {
         timeMs: 0,
-        value: NEUTRAL_ANIMATION_MOTION[property],
-        interpolationToNext: 'linear' as const,
+        value: options.seed?.[property] ?? NEUTRAL_ANIMATION_MOTION[property] ?? 1,
+        interpolationToNext: property === 'appearance.visible' ? ('step' as const) : ('linear' as const),
       },
     ];
     const atTime = keys.find((key) => key.timeMs === timeMs);
     const nextKey = {
       timeMs,
       value: changes[property]!,
-      interpolationToNext: atTime?.interpolationToNext ?? ('linear' as const),
+      interpolationToNext: atTime?.interpolationToNext ?? (property === 'appearance.visible' ? ('step' as const) : ('linear' as const)),
     };
     const parsedTrack = AnimationTrackSchema.parse({
       target,

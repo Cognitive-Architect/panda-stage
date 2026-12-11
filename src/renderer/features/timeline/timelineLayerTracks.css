@@ -152,6 +152,23 @@
   border-color: #ffffff;
 }
 
+.timeline-attachment-badge {
+  flex: none;
+  color: var(--ui-color-text-secondary);
+}
+
+.timeline-part-attachment-point:not([data-selected='true']) {
+  color: var(--ui-color-text-secondary);
+}
+.timeline-part-attachment-point > i {
+  border-radius: 1px;
+  transform: none;
+}
+.timeline-part-attachment-point[data-attachment-kind='inherit'] > i {
+  background: transparent;
+  border-color: currentColor;
+}
+
 .timeline-opacity-span {
   position: absolute;
   top: 6px;

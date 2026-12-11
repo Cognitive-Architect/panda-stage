@@ -24,7 +24,7 @@ describe('Issue #426 unified Right Workspace R1', () => {
   it('defines one right rail with the accepted labels and icon silhouettes', () => {
     const workspace = source('src/renderer/shell/RightWorkspace.tsx');
 
-    expect(workspace).toContain("{ id: 'subtitles', label: '字幕', icon: MessageCircleMore }");
+    expect(workspace).toContain("{ id: 'subtitles', label: '对白', icon: MessageCircleMore }");
     expect(workspace).toContain("{ id: 'properties', label: '属性', icon: SlidersHorizontal }");
     expect(workspace).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
     expect(workspace.match(/className="right-activity-rail"/gu)).toHaveLength(1);

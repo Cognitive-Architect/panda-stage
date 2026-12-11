@@ -11,15 +11,26 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  LayerService,
+  ShotService,
   PROJECT_FPS,
   PROJECT_HEIGHT,
   PROJECT_SCHEMA_VERSION,
   PROJECT_WIDTH,
   ProjectSchema,
+  analyzeProjectResourceReuse,
+  collectProjectResourceClosure,
+  createCharacterPartAnimationClip,
+  evaluateFlaGraphicInstanceTransform,
+  evaluateShotAtTime,
+  findFlaGraphicStructureNodeAtPath,
+  resolveLayerVisualParts,
   type Character,
   type FlaGraphicDefinition,
   type Project,
 } from '../../src/domain';
+import { evaluateFormalExportFrame } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { buildStageRenderModel } from '../../src/shared/stage/render-model';
 import { AssetImportFileSystemService } from '../../src/main/services/AssetImportFileSystemService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -277,6 +288,291 @@ async function createSourceFixture(parentDir: string): Promise<{
 }
 
 describe('ProjectResourceImportService integration', () => {
+  it('keeps each instance Bone base and saved Bone pose through layer/Shot copy and real template import', async () => {
+    const dir = await makeTempDir('panda-p62-bone-pose-import-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const character = sourceProject.characters.find(({ id }) => id === characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const boneId = randomUUID();
+    const poseId = randomUUID();
+    const pose = { offsetX: 12, offsetY: -4, rotationDeg: 26, scaleX: 1.2, scaleY: 0.8 };
+    character.bones = [
+      { id: boneId, parentBoneId: null, restLocal: { x: 0, y: 0, rotationDeg: 0 }, partId: character.parts[0]!.partId },
+    ];
+    character.bodyPoses = [{ id: poseId, name: 'Root only', parts: [], bones: [{ boneId, pose }] }];
+    const shots = new ShotService();
+    const layers = new LayerService();
+    const initial = shots.create(ProjectSchema.parse(sourceProject), { name: 'Bone base', durationMs: 2000 });
+    const shotId = initial.shots[0]!.id;
+    const first = layers.createFromAdaptiveCharacter(initial, shotId, characterId, { x: 300, y: 300 });
+    const second = layers.createFromAdaptiveCharacter(first.project, shotId, characterId, { x: 600, y: 300 });
+    const firstLayer = second.project.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
+    firstLayer.characterBoneBasePose = { [boneId]: pose };
+    const source = shots.saveShotTemplate(ProjectSchema.parse(second.project), shotId, { name: 'Bone base' });
+    const template = source.shotTemplates![0]!;
+    const sourceBase = source.shots[0]!.layers.find(({ id }) => id === firstLayer.id)!.characterBoneBasePose!;
+    const copiedLayer = layers.duplicateLayer(source, shotId, firstLayer.id).layer;
+    expect(copiedLayer.id).not.toBe(firstLayer.id);
+    expect(copiedLayer.characterBoneBasePose).toEqual(sourceBase);
+    expect(copiedLayer.characterBoneBasePose![boneId]).not.toBe(sourceBase[boneId]);
+    const copiedShot = shots.duplicate(source, shotId).shots[1]!;
+    const copiedA = copiedShot.layers.find(({ characterBoneBasePose }) => characterBoneBasePose)!;
+    expect(copiedA.characterBoneBasePose).toEqual(sourceBase);
+    expect(copiedShot.layers.filter(({ characterBoneBasePose }) => characterBoneBasePose)).toHaveLength(1);
+
+    const document = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), document);
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const { project } = await projectService.create(targetRoot, { name: 'Bone import target' });
+    const snapshot = { project, revision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: () => snapshot });
+    const scope = { projectRoot: targetRoot, project, baseRevision: 0, openInstanceId: 8 };
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('Could not select template source');
+    await importer.importResources({
+      ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }],
+    });
+    const { project: reopened } = await projectService.openReadOnly(targetRoot);
+    expect(reopened.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+    const imported = reopened.characters[0]!;
+    if (imported.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts import');
+    expect(imported.id).not.toBe(characterId);
+    expect(imported.bones).toMatchObject([{ id: boneId, partId: imported.parts[0]!.partId }]);
+    expect(imported.parts[0]!.partId).not.toBe(character.parts[0]!.partId);
+    expect(imported.bodyPoses).toEqual([{ id: expect.any(String), name: 'Root only', parts: [], bones: [{ boneId, pose }] }]);
+    expect(imported.bodyPoses![0]!.id).not.toBe(poseId);
+    const importedLayers = reopened.shots[0]!.layers.filter(({ source }) => source.kind === 'character');
+    expect(importedLayers).toHaveLength(2);
+    expect(importedLayers.map(({ source }) => source)).toEqual([
+      { kind: 'character', characterId: imported.id }, { kind: 'character', characterId: imported.id },
+    ]);
+    const importedA = importedLayers.find(({ characterBoneBasePose }) => characterBoneBasePose)!;
+    const importedB = importedLayers.find(({ id }) => id !== importedA.id)!;
+    expect(importedA.id).not.toBe(firstLayer.id);
+    expect(importedA.characterBoneBasePose).toEqual(sourceBase);
+    expect(importedB.characterBoneBasePose).toBeUndefined();
+    const sourceShot = source.shots[0]!;
+    const sourceEval = evaluateShotAtTime(sourceShot, 1000, source).layers.find(({ id }) => id === firstLayer.id)!;
+    const sourcePose = sourceEval.characterBonePose?.find((entry) => entry.boneId === boneId);
+    expect(sourcePose?.delta).toMatchObject({ tx: pose.offsetX, ty: pose.offsetY });
+    const importedShot = reopened.shots[0]!;
+    const evalImported = evaluateShotAtTime(importedShot, 1000, reopened);
+    const evalA = evalImported.layers.find(({ id }) => id === importedA.id)!;
+    const evalB = evalImported.layers.find(({ id }) => id === importedB.id)!;
+    expect(evalA.characterBonePose?.find((entry) => entry.boneId === boneId)).toEqual(sourcePose);
+    expect(evalB.characterBonePose).toBeUndefined();
+    const sourceVisual = resolveLayerVisualParts(source, sourceShot, sourceEval, 1000).parts[0]!;
+    const visualA = resolveLayerVisualParts(reopened, importedShot, evalA, 1000).parts[0]!;
+    const visualB = resolveLayerVisualParts(reopened, importedShot, evalB, 1000).parts[0]!;
+    expect(visualA.imageTransform).toMatchObject({ a: sourcePose!.delta.a, b: sourcePose!.delta.b });
+    expect(visualA.imageTransform).toEqual(sourceVisual.imageTransform);
+    expect(visualB.imageTransform).not.toEqual(visualA.imageTransform);
+    const assetUrls = Object.fromEntries(reopened.assets.map(({ id }) => [id, `fixture:${id}`]));
+    const renderedA = (frame: ReturnType<typeof evaluateShotAtTime>) =>
+      buildStageRenderModel(reopened, frame, assetUrls).layers.find(({ id }) => id === importedA.id)?.parts?.[0]?.render;
+    expect(renderedA(evalImported)).toBeDefined();
+    expect(renderedA(evaluateFormalExportFrame(reopened, importedShot, 1000, []).evaluatedShot))
+      .toEqual(renderedA(evalImported));
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(document);
+
+    // A changed Bone-only preset must prevent reuse of an otherwise identical definition.
+    const changed = structuredClone(reopened);
+    const changedCharacter = changed.characters[0]!;
+    if (changedCharacter.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts import');
+    changedCharacter.bodyPoses![0]!.bones![0]!.pose = { ...pose, rotationDeg: 47 };
+    const closure = collectProjectResourceClosure(source, [{ kind: 'character', id: characterId }]);
+    expect(analyzeProjectResourceReuse({ sourceProject: source, targetProject: reopened, closure }).reusableDefinitions)
+      .toContainEqual(expect.objectContaining({ kind: 'character', sourceId: characterId, targetId: imported.id }));
+    expect(analyzeProjectResourceReuse({ sourceProject: source, targetProject: changed, closure }).diagnostics)
+      .toContainEqual(expect.objectContaining({ kind: 'character', sourceId: characterId, targetId: imported.id, code: 'TARGET_MODIFIED' }));
+  });
+
+  it.each(['instance override', 'attachment key'] as const)('copies a Graphic used only by an %s and its nested pixels from a Shot template onto disk', async (owner) => {
+    const dir = await makeTempDir('panda-p62-part-override-import-');
+    const { sourceRoot, sourceProject, characterId } = await createSourceFixture(dir);
+    const graphic = sourceProject.animations[0] as FlaGraphicDefinition;
+    const character = sourceProject.characters.find(({ id }) => id === characterId)!;
+    if (character.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const replacementId = randomUUID();
+    const leafId = randomUUID();
+    const frameId = randomUUID();
+    const framePath = 'assets/replacement.svg';
+    const leafPath = 'assets/replacement.png';
+    await writeFile(path.join(sourceRoot, leafPath), TINY_PNG_B);
+    await writeFile(path.join(sourceRoot, framePath), TINY_SVG);
+    const frame = graphic.frames[0]!;
+    const replacement: FlaGraphicDefinition = {
+      ...graphic, id: replacementId, name: 'Replacement',
+      source: { ...graphic.source, renderTargetId: 'symbol:Replacement' },
+      frames: [{ ...frame, assetId: frameId }],
+      structure: {
+        version: 1,
+        frames: [{
+          ordinal: 0, layers: [{
+            name: 'Replacement', nodes: [{
+              type: 'symbol', id: 'nested-replacement', symbolRef: 'Replacement', drawOrder: 0,
+              localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+              children: [{
+                type: 'bitmap', id: 'replacement-bitmap', drawOrder: 0,
+                bitmapRef: 'replacement.png', assetId: leafId,
+                localTransform: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+              }],
+            }],
+          }],
+        }],
+      },
+    };
+    const shots = new ShotService();
+    const layerService = new LayerService();
+    const withShot = shots.create(ProjectSchema.parse({
+      ...sourceProject,
+      animations: [...sourceProject.animations, replacement],
+      assets: [
+        ...sourceProject.assets,
+        {
+          id: leafId, kind: 'image', name: 'Replacement bitmap',
+          relativePath: leafPath, mimeType: 'image/png', width: 1, height: 1,
+          sha256: sha256(TINY_PNG_B), usage: 'prop', keywords: [],
+        }, {
+          id: frameId, kind: 'image', name: 'Replacement frame',
+          relativePath: framePath, mimeType: 'image/svg+xml', width: 100, height: 100,
+          sha256: frame.sha256, usage: 'character', keywords: [],
+          flaGraphicFrame: { definitionId: replacementId, ordinal: 0 },
+        },
+      ],
+    }), { name: 'Painted Part', durationMs: 3000 });
+    const shotId = withShot.shots[0]!.id;
+    const first = layerService.createFromAdaptiveCharacter(withShot, shotId, characterId, { x: 300, y: 300 });
+    const second = layerService.createFromAdaptiveCharacter(first.project, shotId, characterId, { x: 600, y: 300 });
+    const partId = character.parts[0]!.partId;
+    const draft = structuredClone(second.project);
+    const a = draft.shots[0]!.layers.find(({ id }) => id === first.layer.id)!;
+    const nestedPath = ['nested-replacement', 'replacement-bitmap'];
+    const editedMatrix = { a: 1, b: 0, c: 0, d: 1, tx: 34, ty: 21 };
+    const transforms = { 0: { [JSON.stringify(nestedPath)]: editedMatrix } };
+    const visual = {
+      source: { kind: 'fla-graphic' as const, animationId: replacementId, instanceTransformOverrides: transforms },
+      alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 },
+    };
+    const opacityKeys = [
+      { timeMs: 0, value: 0.75, interpolationToNext: 'linear' as const },
+      { timeMs: 1000, value: 0.4, interpolationToNext: 'linear' as const },
+    ];
+    const visibilityKeys = [
+      { timeMs: 0, value: 0, interpolationToNext: 'step' as const },
+      { timeMs: 1000, value: 1, interpolationToNext: 'step' as const },
+    ];
+    const appearanceTracks = (layerId: string, partId: string) => [
+      { target: { kind: 'character-part' as const, layerId, partId },
+        property: 'appearance.opacity' as const, keys: opacityKeys },
+      { target: { kind: 'character-part' as const, layerId, partId },
+        property: 'appearance.visible' as const, keys: visibilityKeys },
+    ];
+    a.shotMotion = createCharacterPartAnimationClip(draft, shotId, a.id);
+    a.shotMotion.tracks.push(...appearanceTracks(a.id, partId));
+    const sourceKeyId = randomUUID();
+    const inheritKeyId = randomUUID();
+    if (owner === 'instance override') {
+      a.characterPartOverrides = { [partId]: { visual, visible: false, opacity: 0.75 } };
+    } else {
+      draft.shots[0]!.timelineEvents.push(
+        { type: 'character-part-attachment', id: sourceKeyId, layerId: a.id, partId,
+          startMs: 500, endMs: 500, attachment: { kind: 'source', visual } },
+        { type: 'character-part-attachment', id: inheritKeyId, layerId: a.id, partId,
+          startMs: 1500, endMs: 1500, attachment: { kind: 'inherit' } },
+      );
+    }
+    const source = shots.saveShotTemplate(ProjectSchema.parse(draft), shotId, { name: 'Painted Part' });
+    const template = source.shotTemplates![0]!;
+    const sameProjectCopy = shots.createShotFromTemplate(source, template.id).shots.at(-1)!;
+    const sameProjectA = sameProjectCopy.layers.find((layer) => !!layer.shotMotion)!;
+    expect(sameProjectA.id).not.toBe(a.id);
+    expect(sameProjectA.shotMotion?.tracks).toEqual(appearanceTracks(sameProjectA.id, partId));
+    expect(sameProjectA.characterPartOverrides).toEqual(a.characterPartOverrides);
+    expect(sameProjectA.shotMotion?.tracks[0]?.keys).not.toBe(a.shotMotion.tracks[0]?.keys);
+
+    const sourceDocument = JSON.stringify(source);
+    await writeFile(path.join(sourceRoot, 'project.json'), sourceDocument);
+
+    const projectService = new ProjectService();
+    const targetRoot = path.join(dir, 'target.pandastage');
+    const target = await projectService.create(targetRoot, { name: 'Part import target' });
+    const snapshot = { project: target.project, revision: 0, openInstanceId: 8 };
+    const importer = new ProjectResourceImportService({ projectService, getCurrentProjectSnapshot: () => snapshot });
+    const scope = { projectRoot: targetRoot, project: target.project, baseRevision: 0, openInstanceId: 8 };
+    const choice = await importer.selectSourceProject(scope, sourceRoot);
+    if (!choice.ok || choice.status !== 'selected') throw new Error('Could not select template source');
+    const output = await importer.importResources({
+      ...scope, sourceToken: choice.sourceToken, resources: [{ kind: 'shot-template', id: template.id }],
+    });
+    const reopened = await projectService.openReadOnly(targetRoot);
+    expect(reopened.project).toEqual(output.project);
+    const pastedShot = reopened.project.shots[0]!;
+    const pastedLayers = pastedShot.layers;
+    const attachmentKeys = pastedShot.timelineEvents.filter((event) => event.type === 'character-part-attachment');
+    const sourceKey = attachmentKeys.find((event) => event.attachment.kind === 'source');
+    const pastedA = pastedLayers.find((layer) =>
+      owner === 'attachment key' ? layer.id === sourceKey?.layerId : !!layer.characterPartOverrides)!;
+    const pastedB = pastedLayers.find((layer) => layer.source.kind === 'character' && layer.id !== pastedA.id)!;
+    expect(pastedA.id).not.toBe(first.layer.id);
+    expect(pastedB.id).not.toBe(second.layer.id);
+    expect(pastedB.source).toEqual(pastedA.source);
+    expect(pastedB.characterPartOverrides).toBeUndefined();
+    let newPartId;
+    let nestedSource;
+    if (owner === 'attachment key') {
+      if (sourceKey?.attachment.kind !== 'source') throw new Error('Missing remapped attachment key');
+      expect(attachmentKeys).toHaveLength(2);
+      expect(sourceKey.id).not.toBe(sourceKeyId);
+      const inheritKey = attachmentKeys.find((event) => event.attachment.kind === 'inherit')!;
+      expect(inheritKey.id).not.toBe(inheritKeyId);
+      expect(inheritKey).toMatchObject({ layerId: pastedA.id, partId: sourceKey.partId, startMs: 1500, endMs: 1500 });
+      expect(sourceKey).toMatchObject({ startMs: 500, endMs: 500, attachment: { visual: { alignment: visual.alignment } } });
+      expect(pastedA.characterPartOverrides).toBeUndefined();
+      newPartId = sourceKey.partId;
+      nestedSource = sourceKey.attachment.visual.source;
+    } else {
+      const [partId, override] = Object.entries(pastedA.characterPartOverrides!)[0]!;
+      newPartId = partId;
+      nestedSource = override.visual?.source;
+      expect(override).toMatchObject({ opacity: 0.75, visible: false });
+    }
+    expect(newPartId).not.toBe(partId);
+    expect(pastedA.shotMotion?.tracks).toEqual(appearanceTracks(pastedA.id, newPartId));
+    expect(pastedB.shotMotion?.tracks).toBeUndefined();
+    const project = reopened.project;
+    const assetUrls = Object.fromEntries(project.assets.map(({ id }) => [id, 'fixture:' + id]));
+    const partRenderAt = (layerId: string, timeMs: number) =>
+      buildStageRenderModel(project, evaluateShotAtTime(pastedShot, timeMs, project), assetUrls)
+        .layers.find(({ id }) => id === layerId)?.parts?.find(({ id }) => id.endsWith(newPartId))?.render;
+    expect(partRenderAt(pastedA.id, 0)).toMatchObject({ opacity: 0.75, visible: false });
+    expect(partRenderAt(pastedA.id, 1000)).toMatchObject({ opacity: 0.4, visible: true });
+    expect(partRenderAt(pastedB.id, 0)).toMatchObject({ opacity: 1, visible: true });
+    expect(partRenderAt(pastedB.id, 1000)).toMatchObject({ opacity: 1, visible: true });
+
+    const pastedCharacter = reopened.project.characters.find(({ id }) => pastedA.source.kind === 'character' && id === pastedA.source.characterId);
+    expect(pastedCharacter?.mode === 'adaptive-parts' && pastedCharacter.parts.some(({ partId }) => partId === newPartId)).toBe(true);
+    if (nestedSource?.kind !== 'fla-graphic') throw new Error('Missing remapped Graphic instance source');
+    expect(nestedSource.animationId).not.toBe(replacementId);
+    expect(nestedSource.instanceTransformOverrides).toEqual(transforms);
+    const nestedBitmap = reopened.project.assets.find(({ name }) => name === 'Replacement bitmap')!;
+    expect(nestedBitmap.id).not.toBe(leafId);
+    expect(await readFile(path.join(targetRoot, nestedBitmap.relativePath))).toEqual(TINY_PNG_B);
+    const nestedGraphic = reopened.project.animations.find(({ id }) => id === nestedSource.animationId);
+    expect(nestedGraphic).toMatchObject({
+      name: 'Replacement',
+      structure: { frames: [{ layers: [{ nodes: [{ children: [{ assetId: nestedBitmap.id }] }] }] }] },
+    });
+    if (!nestedGraphic || !('kind' in nestedGraphic) || nestedGraphic.kind !== 'fla-graphic' || !nestedGraphic.structure) throw new Error('Missing remapped Graphic structure');
+    const remappedNode = findFlaGraphicStructureNodeAtPath(nestedGraphic.structure, 0, nestedPath);
+    if (remappedNode?.type !== 'bitmap') throw new Error('Sparse transform lost its original occurrence path');
+    expect(remappedNode.localTransform).not.toEqual(editedMatrix);
+    expect(evaluateFlaGraphicInstanceTransform(remappedNode.localTransform, nestedSource.instanceTransformOverrides, 0, nestedPath))
+      .toEqual(editedMatrix);
+    expect(await readFile(path.join(sourceRoot, 'project.json'), 'utf8')).toBe(sourceDocument);
+  });
+
   it('U5 previews and atomically imports one Graphic character with 301 dependencies', async () => {
     const tempDir = await makeTempDir('panda-wf05-capacity-');
     const source = await createSourceFixture(tempDir);

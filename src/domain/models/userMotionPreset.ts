@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { AnimationCurveSchema, AnimationInterpolationSchema, AnimationPropertySchema } from './animationCore';
+import { AnimationCurveSchema, AnimationInterpolationSchema } from './animationCore';
+import { TransformAnimationPropertySchema } from './animationKeys';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
 
 const PresetKeyV32Schema = z.object({
@@ -10,7 +11,7 @@ const PresetKeyV32Schema = z.object({
 
 const PresetKeySchema = PresetKeyV32Schema.extend({ curveToNext: AnimationCurveSchema.optional() });
 const PresetTrackSchema = z.object({
-  property: AnimationPropertySchema,
+  property: TransformAnimationPropertySchema,
   keys: z.array(PresetKeySchema).min(2),
 }).strict();
 
@@ -18,7 +19,7 @@ export const UserMotionPresetSchema = z.object({
   id: IdSchema,
   name: NameSchema,
   durationFrames: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  tracks: z.array(PresetTrackSchema).min(1).max(AnimationPropertySchema.options.length),
+  tracks: z.array(PresetTrackSchema).min(1).max(TransformAnimationPropertySchema.options.length),
 }).strict().superRefine((preset, context) => {
   const properties = new Set<string>();
   preset.tracks.forEach(({ property, keys }, trackIndex) => {

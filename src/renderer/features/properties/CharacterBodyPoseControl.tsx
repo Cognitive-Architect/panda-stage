@@ -1,13 +1,19 @@
-import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
-  characterFaceAndMouthPartIds, deleteCharacterBodyPose, planCharacterBodyPose, resolveTimelineFrameTime, saveCharacterBodyPose,
+  characterFaceAndMouthPartIds, deleteCharacterBodyPose, planCharacterBodyPose, resolveCharacterBoneTree,
+  resolveTimelineFrameTime, saveCharacterBodyPose,
   type AdaptivePartsCharacter, type CharacterBodyPose, type Layer, type Shot,
 } from '../../../domain';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { selectionStore } from '../../stores/selectionStore';
+import { shotStore } from '../../stores/shotStore';
+import { isEditableKeyboardTarget, isImeComposingEvent, isMenuOrModalKeyboardTarget } from '../../ui/keyboard';
 import { Button } from '../../ui/Button';
 import { useCharacterArmTool } from '../canvas/CharacterArmTool';
 import { AnimationCurveDraftDispatch } from '../timeline/AnimationCurveDraft';
 import { timelineUiStore, useTimelineUi } from '../timeline/timelineUiStore';
+import { characterBoneDisplayName } from '../characters/characterView';
+import { SetCanvasPropertyPreviewContext, type CanvasPropertyPreview } from './CanvasPropertyPreview';
 import { CharacterBodyPoseGallery } from './CharacterBodyPoseGallery';
 
 interface CharacterBodyPoseControlProps {
@@ -29,55 +35,102 @@ export function CharacterBodyPoseControl(props: CharacterBodyPoseControlProps): 
 function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, embedded = false }: CharacterBodyPoseControlProps & {
   character: AdaptivePartsCharacter;
 }): React.JSX.Element {
-  const { currentTimeMs } = useTimelineUi();
+  const { currentTimeMs, characterMotionAutoKey } = useTimelineUi();
+  const currentLayerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
+  const selectedInstance = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceEditScope);
+  const selectedItems = useSyncExternalStore(selectionStore.subscribe, selectionStore.getCharacterInstanceSelection);
+  const setCanvasDraft = useContext(SetCanvasPropertyPreviewContext);
+  const ownedCanvasDraft = useRef<CanvasPropertyPreview | null>(null);
   const onDraft = useContext(AnimationCurveDraftDispatch);
   const draftActive = useRef(false);
   const [expanded, setExpanded] = useState(false);
   const [name, setName] = useState('');
   const [activePoseId, setActivePoseId] = useState('');
   const [selectedParts, setSelectedParts] = useState<readonly string[]>([]);
+  const [selectedBones, setSelectedBones] = useState<readonly string[]>([]);
+  const [captureMode, setCaptureMode] = useState<'whole' | 'selection'>('whole');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [preview, setPreview] = useState<{ poseId: string; timeMs: number; revision: number; instance: number | null;
     plan: ReturnType<typeof planCharacterBodyPose> }>();
   const instance = editorProjectStore.getProjectInstanceId();
   const timeMs = resolveTimelineFrameTime(currentTimeMs, shot.durationMs);
-  const address = { shotId: shot.id, layerId: layer.id, timeMs };
+  const scope = selectedInstance?.layerId === layer.id && selectedInstance.shotId === shot.id &&
+    selectedInstance.projectInstanceId === instance ? selectedInstance : null;
+  const address = { shotId: shot.id, layerId: layer.id, timeMs, ...(scope ? { autoKey: characterMotionAutoKey } : {}) };
+  const canPreview = scope ? Boolean(setCanvasDraft) : Boolean(onDraft);
   const assemblingArm = Boolean(useCharacterArmTool({ ...address, projectInstanceId: instance }).assembly);
   const pose = character.bodyPoses?.find(({ id }) => id === activePoseId) ?? character.bodyPoses?.[0];
   const protectedParts = characterFaceAndMouthPartIds(character);
   const bodyParts = character.parts.filter(({ partId, visible }) => visible && !protectedParts.has(partId) &&
     (!layer.shotMotion?.adaptiveBasis || layer.shotMotion.adaptiveBasis.parts.some(({ target, visible }) => visible && target.partId === partId)));
+  const tree = resolveCharacterBoneTree(character);
+  const bones = tree.ok ? tree.order.flatMap((id, index) => {
+    const bone = tree.byId.get(id);
+    return bone ? [{ id, name: characterBoneDisplayName(bone, index) }] : [];
+  }) : [];
+  const captureParts = bodyParts.filter(({ partId }) => scope
+    ? captureMode === 'whole' || (selectedItems?.kind === 'part' && selectedItems.ids.includes(partId))
+    : selectedParts.includes(partId)).map(({ partId }) => partId);
+  const captureBones = bones.filter(({ id }) => scope
+    ? captureMode === 'whole' || (selectedItems?.kind === 'bone' && selectedItems.ids.includes(id))
+    : selectedBones.includes(id)).map(({ id }) => id);
+  const isCurrent = () => taskActive && !assemblingArm && editorProjectStore.getSnapshot() === snapshot &&
+    selectionStore.getSelectedLayerId() === currentLayerId &&
+    editorProjectStore.getProjectInstanceId() === instance && shotStore.getCurrentShotId() === shot.id &&
+    resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) === timeMs &&
+    (!scope || (selectionStore.getCharacterInstanceEditScope() === scope &&
+      selectionStore.getCharacterInstanceSelection() === selectedItems &&
+      timelineUiStore.getSnapshot().characterMotionAutoKey === characterMotionAutoKey));
   const currentPreview = taskActive && !assemblingArm && preview?.instance === instance && preview?.revision === snapshot.revision &&
     preview.timeMs === timeMs && preview.poseId === pose?.id ? preview : undefined;
 
   useLayoutEffect(() => {
     setPreview(undefined);
     return () => {
-      if (draftActive.current) {
-        draftActive.current = false;
-        onDraft?.(null);
-      }
+      const prior = ownedCanvasDraft.current;
+      if (prior) {
+        ownedCanvasDraft.current = null;
+        setCanvasDraft?.((current) => current === prior ? null : current);
+      } else if (draftActive.current) onDraft?.(null);
+      draftActive.current = false;
     };
-  }, [assemblingArm, instance, layer.id, onDraft, shot.id, snapshot.revision, timeMs, taskActive]);
+  }, [assemblingArm, characterMotionAutoKey, currentLayerId, instance, layer.id, onDraft, scope, selectedItems, setCanvasDraft,
+    shot.id, snapshot.revision, timeMs, taskActive]);
 
   function cancelPreview(): void {
-    if (draftActive.current) onDraft?.(null);
+    const prior = ownedCanvasDraft.current;
+    if (prior) {
+      ownedCanvasDraft.current = null;
+      setCanvasDraft?.((current) => current === prior ? null : current);
+    } else if (draftActive.current) onDraft?.(null);
     draftActive.current = false;
     setPreview(undefined);
     setNotice('');
   }
 
+  useLayoutEffect(() => {
+    if (!currentPreview) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || isImeComposingEvent(event) ||
+          isEditableKeyboardTarget(event.target) || isMenuOrModalKeyboardTarget(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancelPreview();
+    };
+    window.addEventListener('keydown', escape, true);
+    return () => window.removeEventListener('keydown', escape, true);
+  }, [currentPreview]);
+
   function save(): void {
     cancelPreview();
     try {
-      const state = editorProjectStore.getSnapshot();
-      if (!state) return;
-      const project = saveCharacterBodyPose(state.project, address, name, selectedParts);
+      if (!isCurrent()) return;
+      const project = saveCharacterBodyPose(snapshot.project, { ...address, boneIds: captureBones }, name, captureParts);
       const updated = project.characters.find(({ id }) => id === character.id);
       const saved = updated?.mode === 'adaptive-parts' ? updated.bodyPoses?.at(-1) : undefined;
       const omitted = bodyParts.flatMap(({ partId, displayName }, index) =>
-        selectedParts.includes(partId) && !saved?.parts.some(part => part.partId === partId)
+        captureParts.includes(partId) && !saved?.parts.some(part => part.partId === partId)
           ? [displayName ?? `部件 ${index + 1}`] : []);
       editorProjectStore.updateProject(project, '保存身体姿势');
       if (saved) setActivePoseId(saved.id);
@@ -90,17 +143,26 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   }
 
   function previewPose(selected: CharacterBodyPose): void {
-    if (!taskActive || assemblingArm || !onDraft || editorProjectStore.getSnapshot() !== snapshot) return;
+    if (!canPreview || !isCurrent()) return;
     cancelPreview();
     setActivePoseId(selected.id);
     try {
       const plan = planCharacterBodyPose(snapshot.project, address, selected.id);
       const list = (ids: readonly string[]) => ids.map(id => selected.parts.find(part => part.partId === id)?.partName ?? id).join('、');
       const feedback = [plan.missingPartIds.length ? `缺少部件：${list(plan.missingPartIds)}` : '',
+        plan.missingBoneIds.length ? `缺少 ${plan.missingBoneIds.length} 根骨骼` : '',
+        plan.unrepresentablePartIds?.length ? `无法在当前基础或关键帧下应用：${list(plan.unrepresentablePartIds)}` : '',
         plan.actionPartIds.length ? `当前动作占用：${list(plan.actionPartIds)}` : ''].filter(Boolean);
       if (plan.project !== snapshot.project) {
         draftActive.current = true;
-        onDraft({ project: plan.project, projectInstanceId: instance, revision: snapshot.revision,
+        if (scope && setCanvasDraft) {
+          const draft: CanvasPropertyPreview = {
+            project: plan.project, instance, revision: snapshot.revision, shotId: shot.id, layerId: layer.id, timeMs: currentTimeMs,
+            characterPartScope: { instanceEdit: scope, selection: selectedItems, autoKey: characterMotionAutoKey },
+          };
+          ownedCanvasDraft.current = draft;
+          setCanvasDraft(draft);
+        } else onDraft?.({ project: plan.project, projectInstanceId: instance, revision: snapshot.revision,
           shotId: shot.id, layerId: layer.id, timeMs });
         setPreview({ poseId: selected.id, timeMs, revision: snapshot.revision, instance, plan });
       } else if (!feedback.length) {
@@ -114,9 +176,8 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   }
 
   function apply(): void {
-    if (!draftActive.current || !currentPreview || editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instance ||
-        resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) !== currentPreview.timeMs) return;
-    editorProjectStore.updateProject(currentPreview.plan.project, '应用身体姿势');
+    if (!draftActive.current || !currentPreview || !isCurrent()) return;
+    editorProjectStore.updateProject(currentPreview.plan.project, scope && !characterMotionAutoKey ? '应用实例基础姿势' : '应用身体姿势');
     cancelPreview();
   }
 
@@ -124,10 +185,9 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
     if (!pose) return;
     cancelPreview();
     try {
-      const state = editorProjectStore.getSnapshot();
-      if (!state) return;
-      const project = deleteCharacterBodyPose(state.project, address, pose.id);
-      if (project !== state.project) editorProjectStore.updateProject(project, '删除身体姿势');
+      if (!isCurrent()) return;
+      const project = deleteCharacterBodyPose(snapshot.project, address, pose.id);
+      if (project !== snapshot.project) editorProjectStore.updateProject(project, '删除身体姿势');
       setActivePoseId('');
       setError('');
     } catch (cause) {
@@ -138,27 +198,39 @@ function BodyPoseForm({ snapshot, shot, layer, character, taskActive = true, emb
   const body = <>
     {(embedded || expanded) && pose ? <>
       <CharacterBodyPoseGallery project={snapshot.project} projectRoot={snapshot.projectRoot} shot={shot}
-        layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !onDraft || assemblingArm} onSelect={previewPose} />
+        layerId={layer.id} character={character} selectedId={pose.id} disabled={layer.locked || !canPreview || assemblingArm || !taskActive} onSelect={previewPose} />
       <div className="animation-curve-fields">
       {currentPreview ? <>
-        <Button onClick={apply} disabled={layer.locked}>应用并落键</Button>
+        <Button onClick={apply} disabled={layer.locked}>{scope && !characterMotionAutoKey ? '应用至实例基础' : '应用并落键'}</Button>
         <Button onClick={cancelPreview} variant="secondary">取消预览</Button>
       </> : <Button onClick={remove} disabled={layer.locked} variant="secondary">删除姿势</Button>}
       </div>
     </> : null}
-    {bodyParts.length ? <details className="animation-key-selection">
+    {bodyParts.length || bones.length ? <details className="animation-key-selection">
       <summary>保存当前姿势</summary>
-      <div className="animation-key-targets">
+      {scope ? <div className="animation-curve-fields">
+        <label>保存范围<select value={captureMode} onChange={event => setCaptureMode(event.target.value === 'selection' ? 'selection' : 'whole')}>
+          <option value="whole">整个实例姿势</option>
+          <option value="selection">当前部件或骨骼选区</option>
+        </select></label>
+        <span>{captureParts.length} 个部件，{captureBones.length} 根骨骼</span>
+      </div> : <div className="animation-key-targets">
         {bodyParts.map(({ partId, displayName }, index) => <label key={partId}>
           <input type="checkbox" disabled={layer.locked} checked={selectedParts.includes(partId)} onChange={event => {
             const checked = event.target.checked;
             setSelectedParts(values => checked ? [...values, partId] : values.filter(id => id !== partId));
           }} />{displayName ?? `部件 ${index + 1}`}
         </label>)}
-      </div>
+        {bones.map(({ id, name: boneName }) => <label key={id}>
+          <input type="checkbox" disabled={layer.locked} checked={selectedBones.includes(id)} onChange={event => {
+            const checked = event.target.checked;
+            setSelectedBones(values => checked ? [...values, id] : values.filter(value => value !== id));
+          }} />{boneName}
+        </label>)}
+      </div>}
       <div className="animation-curve-fields">
         <label>名称<input maxLength={64} disabled={layer.locked} value={name} onChange={event => setName(event.target.value)} /></label>
-        <Button disabled={layer.locked || !name.trim() || !bodyParts.some(({ partId }) => selectedParts.includes(partId))}
+        <Button disabled={layer.locked || !taskActive || !name.trim() || captureParts.length + captureBones.length === 0}
           onClick={save}>保存姿势</Button>
       </div>
     </details> : null}

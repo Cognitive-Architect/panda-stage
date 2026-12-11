@@ -6,8 +6,11 @@ import {
   AFTERIMAGE_MAX_COUNT,
   AFTERIMAGE_MIN_COUNT,
   TIMELINE_FPS,
-  isFlaGraphicDefinition,
+  frameTimeMs,
+  type Project,
+  resolveDynamicToolTemplate,
   lastValidFrameTime,
+  LayerService,
   resolveTimelineFrameTime,
   type AfterimageInput,
   type Layer,
@@ -19,13 +22,15 @@ import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { Button } from '../../ui';
+import { isDynamicToolPreviewSubmission, type DynamicToolDraftProps } from './dynamicToolDraft';
 
-export interface AfterimagePanelProps {
-  onCancel(): void;
-}
+export type AfterimagePanelProps = DynamicToolDraftProps;
+
+const previewService = new LayerService();
 
 interface AfterimageTarget {
   readonly key: string;
+  readonly project: Project;
   readonly shot: Shot;
   readonly layer: Layer;
   readonly maxFrame: number;
@@ -54,33 +59,26 @@ function frameIndexFromMs(timeMs: number): number {
   return Math.max(0, Math.round((timeMs * TIMELINE_FPS) / 1_000));
 }
 
-function resolveAfterimageTarget(): AfterimageTargetState {
+function resolveAfterimageTarget(targetLayerId?: string): AfterimageTargetState {
   const snapshot = editorProjectStore.getSnapshot();
   const shotId = shotStore.getCurrentShotId();
-  const selectedLayerId = selectionStore.getSelectedLayerId();
+  const selectedLayerId = targetLayerId ?? selectionStore.getSelectedLayerId();
   if (!snapshot || !shotId) {
     return { ok: false, message: '请先打开项目并选择镜头。' };
   }
   const shot = snapshot.project.shots.find((candidate) => candidate.id === shotId);
   if (!shot || !selectedLayerId) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请先选中图片或动画图层。' };
   }
   const layer = shot.layers.find((candidate) => candidate.id === selectedLayerId);
   if (!layer) {
-    return { ok: false, message: '请先选中一个 FLA 图形动画图层。' };
+    return { ok: false, message: '请先选中图片或动画图层。' };
   }
   if (shot.backgroundLayerId === layer.id) {
     return { ok: false, message: '背景图层不能生成残影。' };
   }
-  if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-    return { ok: false, message: '位置残影仅支持 FLA 图形动画图层。' };
-  }
-  const animationId = layer.source.animationId;
-  const definition = snapshot.project.animations.find(
-    (candidate) => candidate.id === animationId,
-  );
-  if (!definition || !isFlaGraphicDefinition(definition)) {
-    return { ok: false, message: '位置残影仅支持 FLA 图形动画图层。' };
+  if (!resolveDynamicToolTemplate(snapshot.project, layer)) {
+    return { ok: false, message: '位置残影需要可独立生成的图片或动画图层。' };
   }
   if (layer.locked) {
     return { ok: false, message: `图层“${layer.name}”已锁定，请先解锁。` };
@@ -100,6 +98,7 @@ function resolveAfterimageTarget(): AfterimageTargetState {
         shot.id,
         layer.id,
       ]),
+      project: snapshot.project,
       shot,
       layer,
       maxFrame,
@@ -122,13 +121,8 @@ function buildInitialDraft(
     };
   }
   const legalMs = resolveTimelineFrameTime(currentTimeMs, target.shot.durationMs);
-  let startFrame = Math.min(target.maxFrame, frameIndexFromMs(legalMs));
-  let endFrame = Math.min(target.maxFrame, startFrame + TIMELINE_FPS);
-  const minSpan = AFTERIMAGE_DEFAULT_COUNT * AFTERIMAGE_DEFAULT_DELAY_FRAMES;
-  if (endFrame - startFrame < minSpan) {
-    startFrame = Math.max(0, target.maxFrame - minSpan);
-    endFrame = target.maxFrame;
-  }
+  const startFrame = Math.min(target.maxFrame, frameIndexFromMs(legalMs));
+  const endFrame = Math.min(target.maxFrame, startFrame + TIMELINE_FPS);
   return {
     targetKey: target.key,
     count: String(AFTERIMAGE_DEFAULT_COUNT),
@@ -197,7 +191,7 @@ function parseAfterimageDraft(
 }
 
 export function AfterimagePanel({
-  onCancel,
+  onCancel, targetLayerId, initialTimeMs, suspended, onPreview, onInvalidatePreview, onApplied,
 }: AfterimagePanelProps): React.JSX.Element {
   useSyncExternalStore(
     editorProjectStore.subscribe,
@@ -209,19 +203,20 @@ export function AfterimagePanel({
     selectionStore.getSelectedLayerId,
   );
   const { currentTimeMs } = useTimelineUi();
+  const draftTimeMs = initialTimeMs ?? currentTimeMs;
 
-  const targetState = resolveAfterimageTarget();
+  const targetState = resolveAfterimageTarget(targetLayerId);
   const activeTarget = targetState.ok ? targetState.target : null;
   const activeTargetKey = activeTarget?.key ?? '';
 
   const [draft, setDraft] = useState<AfterimageDraft>(() =>
-    buildInitialDraft(activeTarget, currentTimeMs),
+    buildInitialDraft(activeTarget, draftTimeMs),
   );
   const [status, setStatus] = useState('');
 
   const effectiveDraft =
     activeTarget && draft.targetKey !== activeTargetKey
-      ? buildInitialDraft(activeTarget, currentTimeMs)
+      ? buildInitialDraft(activeTarget, draftTimeMs)
       : draft;
 
   const updateDraft = (patch: Partial<AfterimageDraft>): void => {
@@ -231,12 +226,13 @@ export function AfterimagePanel({
       ...patch,
     });
     setStatus('');
+    onInvalidatePreview?.();
   };
 
   const parsed = activeTarget
     ? parseAfterimageDraft(effectiveDraft, activeTarget.maxFrame)
     : null;
-  const canSubmit = Boolean(activeTarget && parsed?.ok);
+  const canSubmit = Boolean(!suspended && activeTarget && parsed?.ok);
   const feedbackMessage = !targetState.ok
     ? targetState.message
     : parsed && !parsed.ok
@@ -245,13 +241,14 @@ export function AfterimagePanel({
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>): void => {
     event.preventDefault();
-    const live = resolveAfterimageTarget();
+    if (suspended) return;
+    const live = resolveAfterimageTarget(targetLayerId);
     if (!live.ok) {
       setStatus(live.message);
       return;
     }
     if (!activeTarget || live.target.key !== activeTarget.key) {
-      setDraft(buildInitialDraft(live.target, currentTimeMs));
+      setDraft(buildInitialDraft(live.target, draftTimeMs));
       setStatus('选区、镜头或工程会话已变化，请确认参数后再生成。');
       return;
     }
@@ -261,7 +258,15 @@ export function AfterimagePanel({
       return;
     }
     try {
-      layerStore.generateAfterimages(live.target.layer.id, validated.input);
+      if (onPreview && isDynamicToolPreviewSubmission(event)) {
+        const { project, shot, layer } = live.target;
+        const candidate = previewService.generateAfterimages(project, shot.id, layer.id, validated.input);
+        onPreview(candidate.project, frameTimeMs(validated.input.startFrame));
+      } else {
+        const layers = layerStore.generateAfterimages(live.target.layer.id, validated.input);
+        onInvalidatePreview?.();
+        onApplied?.(layers);
+      }
       setStatus('');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '位置残影生成失败。');
@@ -372,9 +377,10 @@ export function AfterimagePanel({
         >
           生成残影
         </Button>
+        {onPreview && <Button disabled={!canSubmit} data-tool-intent="preview" type="submit" variant="secondary">预览</Button>}
         <Button
           data-testid="afterimage-cancel"
-          onClick={onCancel}
+          onClick={() => { onInvalidatePreview?.(); onCancel(); }}
           type="button"
           variant="secondary"
         >

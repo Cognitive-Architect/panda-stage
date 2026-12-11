@@ -75,20 +75,20 @@ function worldAndScreenAreSeparated(source: string): boolean {
   const layers = descendants(ast, ts.isJsxElement).filter((node) => jsxTag(node) === 'Layer');
   const owner = layers.find((layer) => layer.children.includes(world));
   if (!owner) return false;
-  const children = owner.children.filter(
-    (child): child is ts.JsxElement | ts.JsxSelfClosingElement =>
-      ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child),
-  );
+  const children = Array.from(owner.children);
+  const subtitleTags = new Set(['SubtitleRenderer', 'SubtitleStack']);
+  const containsSubtitle = (node: ts.Node): boolean => descendants(node, ts.isJsxSelfClosingElement)
+    .some((child) => subtitleTags.has(jsxTag(child)));
   const worldIndex = children.indexOf(world);
-  const subtitleIndex = children.findIndex((child) => jsxTag(child) === 'SubtitleRenderer');
-  const diagnosticIndex = children.findIndex((child) => jsxTag(child) === 'Text');
+  const subtitleIndex = children.findIndex((child) => child !== world && containsSubtitle(child));
+  const diagnosticIndex = children.findIndex((child) => ts.isJsxSelfClosingElement(child) && jsxTag(child) === 'Text');
   return (
     worldIndex >= 0 &&
     subtitleIndex > worldIndex &&
     diagnosticIndex > subtitleIndex &&
     world.getText().includes('displayModel!.layers.map') &&
     world.getText().includes('<KonvaImage') &&
-    !world.getText().includes('<SubtitleRenderer') &&
+    !containsSubtitle(world) &&
     !world.getText().includes('<Text')
   );
 }

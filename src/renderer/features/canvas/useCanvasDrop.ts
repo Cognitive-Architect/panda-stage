@@ -1,3 +1,5 @@
+import type { ActionPresetId } from '../../../domain';
+import { hasActionPresetDrag, readActionPresetDrag } from '../actions/actionWorkbench';
 import {
   useState,
   type DragEvent,
@@ -44,6 +46,7 @@ export interface CanvasDropOptions {
     point: Point,
   ) => void;
   onError: (message: string) => void;
+  onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
 }
 
 export interface CanvasClientPointInput {
@@ -96,6 +99,7 @@ export function useCanvasDrop({
   animationDropTarget,
   onPreview,
   onDropAsset,
+  onActionDrop,
   onError,
 }: CanvasDropOptions): CanvasDropHandlers {
   const [dragOver, setDragOver] = useState(false);
@@ -130,7 +134,9 @@ export function useCanvasDrop({
   return {
     dragOver,
     onDragEnter: (event) => {
-      if (disabled || !hasAssetType(event)) return;
+      if (disabled) return;
+      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) { event.preventDefault(); return; }
+      if (!hasAssetType(event)) return;
       event.preventDefault();
       setDragOver(true);
       preview(event);
@@ -146,14 +152,30 @@ export function useCanvasDrop({
       onPreview(null);
     },
     onDragOver: (event) => {
-      if (disabled || !hasAssetType(event)) return;
+      if (disabled) return;
+      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+        return;
+      }
+      if (!hasAssetType(event)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = 'copy';
       setDragOver(true);
       preview(event);
     },
     onDrop: (event) => {
-      if (disabled || !hasAssetType(event)) return;
+      if (disabled) return;
+      if (onActionDrop && hasActionPresetDrag(event.dataTransfer)) {
+        event.preventDefault();
+        event.stopPropagation();
+        const id = readActionPresetDrag(event.dataTransfer);
+        const point = pointFor(event);
+        if (!id || !point) { onError('动作拖放已过期或不在舞台内。'); return; }
+        onActionDrop(id, point);
+        return;
+      }
+      if (!hasAssetType(event)) return;
       event.preventDefault();
       const payload = readPayload(event);
       const point = pointFor(event);

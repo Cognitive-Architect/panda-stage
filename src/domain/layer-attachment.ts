@@ -5,6 +5,7 @@ import {
   composeAnimatedCharacterPartTransform,
   resolveLayeredCharacterPartTransforms,
 } from './character-part-animation';
+import { withCharacterPartInstanceBasisAdjustments } from './character-part-instance';
 import {
   characterBonePartDeltas,
   characterBonePoseMap,
@@ -255,7 +256,11 @@ export function resolveLayerAttachmentTargets(
   if (source.kind === 'character' && !evaluated.characterAction) {
     const character = project.characters.find(({ id }) => id === source.characterId);
     if (character?.mode !== 'adaptive-parts') return [];
-    const clip = hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : captureCharacterPartAnimationBasis(project, character, layer.id);
+    const protectedPartIds = characterBoneProtectedPartIds(character);
+    const clip = withCharacterPartInstanceBasisAdjustments(
+      hasAdaptiveBasis(layer.shotMotion) ? layer.shotMotion : captureCharacterPartAnimationBasis(project, character, layer.id),
+      layer, protectedPartIds,
+    );
     const values = evaluated.animationValues ?? [];
     const layered = evaluated.layeredCharacterAction
       ? resolveLayeredCharacterPartTransforms(clip, character, values, evaluated.layeredCharacterAction)
@@ -267,7 +272,7 @@ export function resolveLayerAttachmentTargets(
           values,
           layerId: layer.id,
           fixedCharacterCenter: clip.adaptiveBasis.fixedCharacterCenter,
-          protectedPartIds: characterBoneProtectedPartIds(character),
+          protectedPartIds,
           ...(evaluated.characterBonePose
             ? { poses: characterBonePoseMap(evaluated.characterBonePose) }
             : {}),

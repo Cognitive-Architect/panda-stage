@@ -7,10 +7,13 @@ import {
   PROJECT_SCHEMA_VERSION,
   ProjectSchema,
   migrateProject,
+  resolveCharacterPartVisualSource,
+  type CharacterPartInstanceOverride,
 } from '../../src/domain';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { RECOVERY_SCHEMA_VERSION } from '../../src/shared/recovery-api';
+import { characterPartAnimationFixture } from '../helpers/characterPartAnimationFixture';
 
 const tempRoots: string[] = [];
 
@@ -142,7 +145,7 @@ function buildLegacyProjectEnvelope(
 }
 
 describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery (#1632)', () => {
-  it('opens main V48, UI2 V49, and C01 V52 projects via ProjectService without mutating source files on open, then saves and reopens as V52', async () => {
+  it('opens main V48, UI2 V49, and C01 V52 projects via ProjectService without mutating source files on open, then saves and reopens in the current version', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'panda-stage-1632-compat-'));
     tempRoots.push(dir);
     const service = new ProjectService();
@@ -222,18 +225,68 @@ describe('UI2 × C01 merge compatibility: V48 / V49 / V52 projects and recovery 
     expect(reopenedV49.migrated).toBe(false);
     expect(reopenedV49.project).toEqual(openedV49.project);
 
-    // 3. C01 V52 project (with optional metadata absent) remains directly readable & round-trips
+    // 3. Actual C01 V52 bytes with no Part overrides are read unchanged, then
+    // the explicit current-version save preserves the full Project.
     const v52Root = join(dir, 'c01-v52.pandastage');
     const createdV52 = await service.create(v52Root, { name: 'Seed V52' });
-    const v52Project = ProjectSchema.parse({
-      ...migrateProject(exampleProject),
-      id: createdV52.project.id,
-    });
-    await service.save(v52Root, v52Project);
+    const v52Path = join(v52Root, 'project.json');
+    const v52DiskBefore = `${JSON.stringify({ ...exampleProject, id: createdV52.project.id, schemaVersion: 52 }, null, 2)}\n`;
+    await writeFile(v52Path, v52DiskBefore, 'utf8');
+    const openedV52 = await service.open(v52Root);
+    expect(openedV52.sourceVersion).toBe(52);
+    expect(openedV52.migrated).toBe(true);
+    expect(openedV52.project.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
+    expect(openedV52.project.shots.flatMap((shot) => shot.layers)
+      .every((layer) => layer.characterPartOverrides === undefined)).toBe(true);
+    expect(await readFile(v52Path, 'utf8')).toBe(v52DiskBefore);
+    await service.save(v52Root, openedV52.project);
     const reopenedV52 = await service.open(v52Root);
     expect(reopenedV52.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
     expect(reopenedV52.migrated).toBe(false);
-    expect(reopenedV52.project).toEqual(v52Project);
+    expect(reopenedV52.project).toEqual(openedV52.project);
+  });
+
+  it.each([53, 54, 55] as const)('opens V%s Part edits without inventing Bone poses or writing the original file', async (schemaVersion) => {
+    const dir = await mkdtemp(join(tmpdir(), `panda-stage-v${schemaVersion}-part-override-`));
+    tempRoots.push(dir);
+    const projectRoot = join(dir, `wardrobe-v${schemaVersion}.pandastage`);
+    const service = new ProjectService();
+    const created = await service.create(projectRoot, { name: `Seed V${schemaVersion}` });
+    const { project, layerId, characterId, imagePartId } = characterPartAnimationFixture();
+    const definition = project.characters.find(({ id }) => id === characterId)!;
+    if (definition.mode !== 'adaptive-parts') throw new Error('Expected an Adaptive Parts fixture');
+    const part = definition.parts.find(({ partId }) => partId === imagePartId)!;
+    const override: Record<string, CharacterPartInstanceOverride> = {
+      [imagePartId]: {
+        visual: { source: resolveCharacterPartVisualSource(part),
+          alignment: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } },
+      },
+    };
+    project.shots[0]!.layers.find(({ id }) => id === layerId)!.characterPartOverrides = override;
+    if (schemaVersion >= 54) {
+      project.shots[0]!.timelineEvents.push({
+        id: '70000000-0000-4000-8000-000000001640',
+        type: 'character-part-attachment', layerId, partId: imagePartId, startMs: 500, endMs: 500,
+        attachment: { kind: 'source', visual: override[imagePartId]!.visual! },
+      });
+    }
+    if (schemaVersion >= 55) override[imagePartId]!.opacity = 0.7;
+    const projectPath = join(projectRoot, 'project.json');
+    const original = `${JSON.stringify({ ...project, id: created.project.id, schemaVersion }, null, 2)}\n`;
+    await writeFile(projectPath, original);
+    const opened = await service.open(projectRoot);
+    expect(opened.sourceVersion).toBe(schemaVersion);
+    expect(opened.migrated).toBe(true);
+    const openedLayer = opened.project.shots[0]!.layers.find(({ id }) => id === layerId)!;
+    expect(openedLayer.characterPartOverrides).toEqual(override);
+    expect(openedLayer.characterBoneBasePose).toBeUndefined();
+    expect(opened.project.shots[0]!.timelineEvents).toEqual(project.shots[0]!.timelineEvents);
+    expect(await readFile(projectPath, 'utf8')).toBe(original);
+    await service.save(projectRoot, opened.project);
+    const reopened = await service.open(projectRoot);
+    expect(reopened.sourceVersion).toBe(PROJECT_SCHEMA_VERSION);
+    expect(reopened.migrated).toBe(false);
+    expect(reopened.project).toEqual(opened.project);
   });
 
   it('detects and restores a UI2 V49 recovery snapshot containing legacy motion and V49 audio/animation metadata', async () => {

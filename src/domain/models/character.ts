@@ -1,10 +1,12 @@
+import { CharacterBonePoseValuesSchema } from './characterBonePose';
 import { z } from 'zod';
+import { SubtitleStyleOverrideSchema } from './subtitle';
 import {
   CHARACTER_PART_MAX_SCALE,
   CHARACTER_PART_MIN_SCALE,
 } from '../constants';
 import { FiniteNumberSchema, IdSchema, NameSchema } from './common';
-import { AnimationKeySchema, AnimationPropertySchema } from './animationKeys';
+import { AnimationKeySchema, AnimationPropertySchema, TransformAnimationPropertySchema, validatePartAppearanceKey } from './animationKeys';
 import {
   cloneFlaEditableShapeRegion,
   FlaEditableShapeRegionSchema,
@@ -26,6 +28,7 @@ const CharacterBaseShape = {
   name: NameSchema,
   baseAssetId: IdSchema,
   defaultVoiceProfileId: IdSchema,
+  subtitleStylePreference: SubtitleStyleOverrideSchema.optional(),
   expressions: z.array(CharacterExpressionV19Schema).min(1),
   defaultExpressionId: IdSchema,
   mouthOpenAssetId: IdSchema.optional(),
@@ -37,6 +40,7 @@ const CharacterIdentityShape = {
   id: IdSchema,
   name: NameSchema,
   defaultVoiceProfileId: IdSchema,
+  subtitleStylePreference: SubtitleStyleOverrideSchema.optional(),
   defaultScale: FiniteNumberSchema.min(0.1).max(10),
   defaultFlipX: z.boolean(),
 };
@@ -670,7 +674,8 @@ const LayeredCharacterActionV37Schema = z.object({
     const scale = property === 'transform.scaleX' || property === 'transform.scaleY';
     if (addresses.has(address) || keys[0]?.timeMs !== 0 || keys.some((key, keyIndex) =>
       (keyIndex > 0 && key.timeMs <= keys[keyIndex - 1]!.timeMs) ||
-      (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)))) {
+      (scale && (key.value < CHARACTER_PART_MIN_SCALE || key.value > CHARACTER_PART_MAX_SCALE)) ||
+      !validatePartAppearanceKey(property, key))) {
       context.addIssue({ code: 'custom', path: ['tracks', index], message: 'Invalid or duplicate layered action track.' });
     }
     addresses.add(address);
@@ -719,29 +724,44 @@ export const CharacterActionSchema = z.union([BakedCharacterActionSchema, Layere
 const BodyPosePartV39Schema = z.strictObject({
   partId: IdSchema,
   partName: NameSchema.optional(),
-  properties: z.partialRecord(AnimationPropertySchema, FiniteNumberSchema),
+  properties: z.partialRecord(TransformAnimationPropertySchema, FiniteNumberSchema),
 });
 const BodyPosePartSchema = BodyPosePartV39Schema.extend({
-  /** Center-local pivot used to encode a pose captured from a layered action. */
+  /** Center-local pivot for effective poses; legacy poses without it store relative motion values. */
   referencePivot: ArmPointSchema.optional(),
 });
 
-function bodyPoseSchema<Part extends typeof BodyPosePartV39Schema>(part: Part) {
-  return z.strictObject({ id: IdSchema, name: NameSchema, parts: z.array(part).min(1) }).superRefine(({ parts }, context) => {
-    const ids = new Set<string>();
-    parts.forEach(({ partId, properties }, index) => {
-      const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
-      if (ids.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
-        scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
-        context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
-      }
-      ids.add(partId);
-    });
+function validateBodyPoseParts(
+  { parts }: { parts: readonly z.infer<typeof BodyPosePartV39Schema>[] },
+  context: z.RefinementCtx,
+): void {
+  const ids = new Set<string>();
+  parts.forEach(({ partId, properties }, index) => {
+    const scales = [properties['transform.scaleX'], properties['transform.scaleY']];
+    if (ids.has(partId) || !Object.keys(properties).length || scales.some((scale) =>
+      scale !== undefined && (scale < CHARACTER_PART_MIN_SCALE || scale > CHARACTER_PART_MAX_SCALE))) {
+      context.addIssue({ code: 'custom', path: ['parts', index], message: 'Invalid or duplicate body pose target.' });
+    }
+    ids.add(partId);
   });
 }
 
-const CharacterBodyPoseV39Schema = bodyPoseSchema(BodyPosePartV39Schema);
-export const CharacterBodyPoseSchema = bodyPoseSchema(BodyPosePartSchema);
+const CharacterBodyPoseV39Schema = z.strictObject({
+  id: IdSchema, name: NameSchema, parts: z.array(BodyPosePartV39Schema).min(1),
+}).superRefine(validateBodyPoseParts);
+
+export const CharacterBodyPoseSchema = z.strictObject({
+  id: IdSchema, name: NameSchema,
+  parts: z.array(BodyPosePartSchema),
+  bones: z.array(z.strictObject({ boneId: IdSchema, pose: CharacterBonePoseValuesSchema })).min(1).optional(),
+}).superRefine(validateBodyPoseParts).superRefine(({ parts, bones }, context) => {
+  if (!parts.length && !bones?.length) {
+    context.addIssue({ code: 'custom', path: ['parts'], message: 'Body poses need at least one Part or Bone.' });
+  }
+  if (bones && new Set(bones.map(({ boneId }) => boneId)).size !== bones.length) {
+    context.addIssue({ code: 'custom', path: ['bones'], message: 'Body poses cannot repeat a Bone.' });
+  }
+});
 
 export const CharacterArmChainSchema = z.object({
   segments: z.array(z.object({
@@ -1105,7 +1125,19 @@ const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safe
   vectorSkins: CharacterVectorSkinsSchema,
 })
   .superRefine(validateCharacterBoneTree)
-  .superRefine(validateCharacterVectorSkins);
+  .superRefine(validateCharacterVectorSkins)
+  .superRefine(({ bones, bodyPoses }, context) => {
+    if (!bodyPoses?.some(pose => pose.bones?.length)) return;
+    const boneIds = new Set(bones?.map(bone => bone.id));
+    for (const [poseIndex, pose] of bodyPoses.entries()) {
+      pose.bones?.forEach(({ boneId }, boneIndex) => {
+        if (!boneIds.has(boneId)) context.addIssue({
+          code: 'custom', path: ['bodyPoses', poseIndex, 'bones', boneIndex, 'boneId'],
+          message: 'Body pose references an unknown Bone.',
+        });
+      });
+    }
+  });
 
 function validateExpressionTalkingSources(character: {
   expressionTalkingSources?: Record<string, ExpressionTalkingSource>;

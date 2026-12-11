@@ -150,6 +150,24 @@ export class LayerStore {
     return this.editShotLayers((project, shotId) => this.service.duplicateAnimationLayerAlongPath(project, shotId, layerId, input), '沿路径阵列');
   }
 
+  previewStaticArray(layerId: string, draft:
+    | { readonly mode: 'grid'; readonly input: GridArrayInput }
+    | { readonly mode: 'radial'; readonly input: RadialArrayInput }
+    | { readonly mode: 'path'; readonly input: PathArrayInput },
+  ): Project {
+    const { project, shotId } = this.context();
+    switch (draft.mode) {
+      case 'grid': return this.service.duplicateAnimationLayerGrid(project, shotId, layerId, draft.input).project;
+      case 'radial': return this.service.duplicateAnimationLayerRadial(project, shotId, layerId, draft.input).project;
+      case 'path': return this.service.duplicateAnimationLayerAlongPath(project, shotId, layerId, draft.input).project;
+    }
+  }
+
+  previewBackgroundTiles(layerId: string, input: BackgroundTileInput): Project {
+    const { project, shotId } = this.context();
+    return this.service.generateBackgroundTiles(project, shotId, layerId, input).project;
+  }
+
   planBackgroundTiles(layerId: string, input: BackgroundTileInput) {
     const { project, shotId } = this.context();
     return this.service.planBackgroundTiles(project, shotId, layerId, input);

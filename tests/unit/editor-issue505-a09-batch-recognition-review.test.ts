@@ -112,8 +112,8 @@ describe('Issue #505 R6.2 A09 batch recognition review', () => {
     expect(batch).toContain('emptySummaryLabel="请选择对应角色"');
     expect(batch).toContain('showDefaultExpression={showDefaultExpression}');
     expect(batch).toContain('dialogueStore.createMany(');
-    expect(batch).toContain('`还有 ${pendingCount} 条待确认`');
-    expect(batch).toContain('`添加 ${resolution.readyCount} 条字幕`');
+    expect(batch).toContain('`${pendingCount} 条待确认`');
+    expect(batch).toContain('`添加 ${plainRows.length} 条待安排对白`');
     expect(sheet).toContain('showDefaultExpression={!rightWorkspace}');
     for (const staleCopy of [
       '没找到这个角色',

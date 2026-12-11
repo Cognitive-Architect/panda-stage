@@ -1,4 +1,5 @@
-import { Volume2 } from 'lucide-react';
+import { Play, Volume2 } from 'lucide-react';
+import { DecorativeIcon, IconButton } from '../../ui';
 import {
   formatAudioDurationMs,
   isAudioAssetReady,
@@ -19,6 +20,8 @@ export interface DialogueBatchAudioRowProps {
   matchRow: DialogueAudioMatchRow;
   plannedRow?: PlannedDialogueAudioRow;
   audioAssets: readonly AudioAsset[];
+  onAudition: () => void;
+  onSetSource: (startMs: number, endMs: number) => void;
   onSelectAudio: (assetId: string | null) => void;
 }
 
@@ -27,8 +30,26 @@ export function DialogueBatchAudioRow({
   matchRow,
   plannedRow,
   audioAssets,
+  onAudition,
+  onSetSource,
   onSelectAudio,
 }: DialogueBatchAudioRowProps): React.JSX.Element {
+  const duration = matchRow.audioAsset?.durationMs;
+  const start = matchRow.sourceStartMs ?? 0;
+  const end = matchRow.sourceEndMs ?? duration;
+  const setBound = (input: HTMLInputElement, edge: 'start' | 'end'): void => {
+    if (duration === undefined || end === undefined) return;
+    const startMs = edge === 'start' ? input.valueAsNumber : start;
+    const endMs = edge === 'end' ? input.valueAsNumber : end;
+    if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs) ||
+      startMs < 0 || startMs >= endMs || endMs > duration) {
+      input.setCustomValidity('请选择录音内有效且大于零的区间。');
+      input.reportValidity();
+      return;
+    }
+    input.setCustomValidity('');
+    if (startMs !== start || endMs !== end) onSetSource(startMs, endMs);
+  };
   return (
     <div
       className="dialogue-batch-audio-row"
@@ -57,6 +78,23 @@ export function DialogueBatchAudioRow({
           </option>
         ))}
       </select>
+      {matchRow.audioAsset?.sha256 && (
+        <IconButton variant="secondary" aria-label={`试听第 ${lineNumber} 行配音`}
+          icon={<DecorativeIcon icon={Play} size={14} />} onClick={onAudition} />
+      )}
+      {duration !== undefined && end !== undefined && (
+        <details className="dialogue-batch-audio-range">
+          <summary>裁切</summary>
+          <label>源起点（ms）<input key={`start:${matchRow.audioAssetId}:${start}`}
+            type="number" min={0} max={duration - 1} defaultValue={start}
+            onChange={({ currentTarget }) => currentTarget.setCustomValidity('')}
+            onBlur={({ currentTarget }) => setBound(currentTarget, 'start')} /></label>
+          <label>源终点（ms）<input key={`end:${matchRow.audioAssetId}:${end}`}
+            type="number" min={1} max={duration} defaultValue={end}
+            onChange={({ currentTarget }) => currentTarget.setCustomValidity('')}
+            onBlur={({ currentTarget }) => setBound(currentTarget, 'end')} /></label>
+        </details>
+      )}
       {matchRow.ready && matchRow.durationMs !== null ? (
         <span
           className="dialogue-batch-audio-timing"

@@ -664,18 +664,42 @@ export class CharacterService {
       return this.replaceCharacter(project, next);
     }
 
+    const prunePartInstanceOverrides = (layer: Layer): Layer => {
+      if (!layer.characterPartOverrides ||
+          !Object.keys(layer.characterPartOverrides).some((id) => removedPartIds.has(id))) {
+        return layer;
+      }
+      const remaining = Object.fromEntries(Object.entries(layer.characterPartOverrides)
+        .filter(([id]) => !removedPartIds.has(id)));
+      const nextLayer = { ...layer };
+      if (Object.keys(remaining).length) nextLayer.characterPartOverrides = remaining;
+      else delete nextLayer.characterPartOverrides;
+      return nextLayer;
+    };
+
+    const prunePartAttachmentKeys = (content: Pick<Shot, 'layers' | 'timelineEvents'>): Shot['timelineEvents'] => {
+      const ownedLayerIds = new Set(content.layers.flatMap((layer) =>
+        layer.source.kind === 'character' && layer.source.characterId === character.id ? [layer.id] : []));
+      const remaining = content.timelineEvents.filter((event) =>
+        event.type !== 'character-part-attachment' ||
+        !ownedLayerIds.has(event.layerId) ||
+        !removedPartIds.has(event.partId));
+      return remaining.length === content.timelineEvents.length ? content.timelineEvents : remaining;
+    };
+
     let shotsChanged = false;
     const shots = project.shots.map((shot) => {
       let layerChanged = false;
-      const layers = shot.layers.map((layer) => {
-        if (
-          layer.source.kind !== 'character' ||
-          layer.source.characterId !== character.id ||
-          !layer.shotMotion?.adaptiveBasis
-        ) {
-          return layer;
+      const layers = shot.layers.map((original) => {
+        if (original.source.kind !== 'character' || original.source.characterId !== character.id) {
+          return original;
         }
+        // Remove the same stable Part from the instance and its authored basis
+        // together, never modifying another Character's overrides.
+        const layer = prunePartInstanceOverrides(original);
+        if (layer !== original) layerChanged = true;
         const clip = layer.shotMotion;
+        if (!clip?.adaptiveBasis) return layer;
         const hasRemovedTarget =
           clip.adaptiveBasis!.parts.some((basis) => removedPartIds.has(basis.target.partId)) ||
           clip.tracks.some((track) =>
@@ -702,9 +726,10 @@ export class CharacterService {
           shotMotion: prunedClip,
         };
       });
-      if (!layerChanged) return shot;
+      const timelineEvents = prunePartAttachmentKeys(shot);
+      if (!layerChanged && timelineEvents === shot.timelineEvents) return shot;
       shotsChanged = true;
-      return { ...shot, layers };
+      return { ...shot, layers, timelineEvents };
     });
 
     let templatesChanged = false;
@@ -792,13 +817,12 @@ export class CharacterService {
         );
       };
       const layers = template.snapshot.layers.map((layer) => {
-        let nextLayer = layer;
-        if (
-          layer.source.kind === 'character' &&
-          layer.source.characterId === character.id &&
-          layer.shotMotion?.adaptiveBasis
-        ) {
-          const clip = layer.shotMotion;
+        const matchesCharacter = layer.source.kind === 'character' &&
+          layer.source.characterId === character.id;
+        let nextLayer = matchesCharacter ? prunePartInstanceOverrides(layer) : layer;
+        if (nextLayer !== layer) templateChanged = true;
+        if (matchesCharacter && nextLayer.shotMotion?.adaptiveBasis) {
+          const clip = nextLayer.shotMotion;
           const hasRemovedTarget =
             clip.adaptiveBasis!.parts.some((basis) =>
               removedPartIds.has(basis.target.partId),
@@ -870,11 +894,12 @@ export class CharacterService {
         }
         return nextLayer;
       });
-      if (!templateChanged) return template;
+      const timelineEvents = prunePartAttachmentKeys(template.snapshot);
+      if (!templateChanged && timelineEvents === template.snapshot.timelineEvents) return template;
       templatesChanged = true;
       return {
         ...template,
-        snapshot: { ...template.snapshot, layers },
+        snapshot: { ...template.snapshot, layers, timelineEvents },
       };
     });
 

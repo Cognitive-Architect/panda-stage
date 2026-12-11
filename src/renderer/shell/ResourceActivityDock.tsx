@@ -71,11 +71,12 @@ export type ResourceActivityPresentation = 'default' | 'landscape';
 
 export interface ResourceCommands {
   importAssets(kind: 'files' | 'fla' | 'project'): void;
+  openActionLibrary(): void;
 }
 
 export interface ResourceActivityDockProps {
   commandsRef?: Ref<ResourceCommands>;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   snapshot: EditorProjectSnapshot;
   /** Force the existing resource owner into the landscape drawer contract. */
   compact?: boolean;
@@ -572,7 +573,17 @@ export function ResourceActivityDock({
     setDrawerOpen(true);
   };
 
+  const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
+    openActionLibrary() {
+      if (flaCharacterImportCommittingRef.current ||
+        (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
+      setInternalActivity('assets');
+      onActiveActivityChange?.('assets');
+      setAssetView('browser');
+      setDrawerOpen(true);
+      setActionLibraryRequest((value) => value + 1);
+    },
     importAssets(kind) {
       if (flaCharacterImportCommittingRef.current) return;
       if (activeActivity !== 'assets' && !confirmLeavingCharacterActivity()) return;
@@ -926,6 +937,7 @@ export function ResourceActivityDock({
             {(docked || activeActivity === 'assets') && (
               <div className={docked ? 'workbench-asset-owner' : undefined} hidden={activeActivity !== 'assets'}>
               <AssetLibrary
+                actionLibraryRequest={actionLibraryRequest}
                 closeRequestToken={assetReviewCloseRequest}
                 compactImport={docked}
                 mediaPreviewAvailable={activeActivity === 'assets' && surfaceOpen && panelVisible && !playbackActive}

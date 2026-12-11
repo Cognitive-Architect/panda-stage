@@ -2,6 +2,7 @@ import type { Project } from './models/project';
 import type { Asset } from './models/asset';
 import type { FlaGraphicDefinition } from './models/animation';
 import { resolveCharacterPartVisualSource } from './models/character';
+import { characterBoneProtectedPartIds } from './character-bone-pose';
 import {
   resolveFlaGraphicStructureFrame,
   resolveFlaGraphicSymbolChildren,
@@ -12,6 +13,8 @@ import { selectFlaGraphicSubtreeVisual } from './fla-graphic-subtree';
 import { evaluateShotAtTime } from './evaluate-shot-at-time';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import { listCharacterActionVisualAssetIds, MOUTH_FLAP_PERIOD_MS, MOUTH_OPEN_MS, projectShotMouth } from './selectors/temporalRender';
+import { resolveDialogueSpeakerLayer } from './selectors/dialogue-speaker';
+import { resolveDialogueVoice } from './selectors/dialogue-voice';
 import { resolveLayerVisualParts } from './selectors/visualParts';
 import { resolveBackgroundVisualDimensions } from './selectors/canvasLayers';
 import { findTalkingAnimation, listCharacterTalkingSources, listTalkingAnimationImageIds, resolveCharacterFaceSource, resolveTalkingAnimationFace } from './selectors/characterFaceSource';
@@ -152,6 +155,8 @@ function referenceLabelsForShot(
 
 function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
   const times = new Set<number>([0]);
+  const attachmentLayerIds = new Set(shot.timelineEvents.flatMap((event) =>
+    event.type === 'character-part-attachment' ? [event.layerId] : []));
   for (const event of shot.timelineEvents) {
     if (
       event.type === 'expression' ||
@@ -159,10 +164,18 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
       event.type === 'mouth-cue' ||
       event.type === 'graphic-frame' ||
       event.type === 'graphic-playback' ||
+      event.type === 'character-part-attachment' ||
       event.type === 'mouth-pose'
     ) {
       times.add(event.startMs);
       if (event.type === 'mouth-pose' || event.type === 'graphic-playback') times.add(event.endMs);
+    }
+  }
+  // A baked Character action can hide the Parts at a switch point; as its
+  // half-open interval ends, sample what the formal renderer actually reveals.
+  for (const event of shot.timelineEvents) {
+    if (event.type === 'character-action' && attachmentLayerIds.has(event.layerId) && event.endMs < shot.durationMs) {
+      times.add(event.endMs);
     }
   }
   for (const layer of shot.layers) {
@@ -183,8 +196,8 @@ function shotVisualSampleTimes(shot: Project['shots'][number]): number[] {
 function characterVisibleDuringMouthOpen(
   project: Project,
   shot: Project['shots'][number],
-  audioClip: Project['shots'][number]['audioClips'][number],
-  characterLayerIds: ReadonlySet<string>,
+  audioClip: { startMs: number; endMs: number },
+  speakerLayerId: string,
 ): boolean {
   const activeEndMs = Math.min(audioClip.endMs, shot.durationMs);
   if (audioClip.startMs >= activeEndMs) return false;
@@ -207,7 +220,7 @@ function characterVisibleDuringMouthOpen(
     const segmentEndMs = stateChangeTimes[index + 1] ?? activeEndMs;
     if (segmentStartMs >= segmentEndMs) continue;
     const visible = evaluateShotAtTime(shot, segmentStartMs, project).layers.some(
-      (layer) => characterLayerIds.has(layer.id) && layer.visible,
+      (layer) => layer.id === speakerLayerId && layer.visible,
     );
     if (!visible) continue;
 
@@ -236,9 +249,19 @@ function addShotVisualAssets(
     const asset = project.assets.find((candidate) => candidate.id === assetId);
     if (asset?.kind === 'image') addUsage(entries, asset, fallbackUsage);
   }
-  for (const timeMs of shotVisualSampleTimes(shot)) {
+  const visualTimes = new Set(shotVisualSampleTimes(shot));
+  const voices = shot.dialogues.map((dialogue) => ({
+    dialogue, voice: resolveDialogueVoice(shot, dialogue, (id) => project.assets.find((asset) => asset.id === id)),
+  }));
+  // A voice ending can uncover another generated pose already in progress.
+  // Its own start/end markers alone do not sample that transition.
+  for (const { dialogue, voice } of voices) {
+    visualTimes.add((voice ?? dialogue).startMs);
+    visualTimes.add((voice ?? dialogue).endMs);
+  }
+  for (const timeMs of visualTimes) {
     const evaluatedShot = evaluateShotAtTime(shot, timeMs, project);
-    const projected = projectShotMouth(project, shot, evaluatedShot, null);
+    const projected = projectShotMouth(project, shot, evaluatedShot);
     for (const [layerIndex, baseLayer] of evaluatedShot.layers.entries()) {
       const poseLayer = projected.layers[layerIndex];
       const evaluatedLayer = poseLayer?.mouthPose ? poseLayer : baseLayer;
@@ -292,15 +315,10 @@ function addShotVisualAssets(
     }
   }
 
-  for (const dialogue of shot.dialogues) {
-    const audioClip = shot.audioClips.find(
-      (clip) => clip.id === dialogue.audioClipId,
-    );
-    if (!dialogue.audioClipId || !audioClip) continue;
-    const audioAsset = project.assets.find(
-      (asset) => asset.id === audioClip.assetId,
-    );
-    if (audioAsset?.kind !== 'audio') continue;
+  for (const { dialogue, voice } of voices) {
+    if (!voice || dialogue.autoSpeechDisabled) continue;
+    const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
+    if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
     const character = project.characters.find(
       (candidate) => candidate.id === dialogue.characterId,
     );
@@ -309,16 +327,6 @@ function addShotVisualAssets(
       (character.mode === 'adaptive-parts' && !character.faceBinding) ||
       (listCharacterTalkingSources(character).length === 0 && !character.mouthOpenAssetId && !character.mouthOpenVisualSource)
     ) continue;
-    const characterLayerIds = new Set(
-      outputLayers
-        .filter(
-          (layer) =>
-            layer.source.kind === 'character' &&
-            layer.source.characterId === dialogue.characterId,
-        )
-        .map((layer) => layer.id),
-    );
-    if (characterLayerIds.size === 0) continue;
     for (const { animationId } of listCharacterTalkingSources(character)) {
       const talking = findTalkingAnimation(project, animationId);
       if (!talking) continue;
@@ -330,8 +338,8 @@ function addShotVisualAssets(
     const visibleDuringMouthOpen = characterVisibleDuringMouthOpen(
       project,
       shot,
-      audioClip,
-      characterLayerIds,
+      voice,
+      speaker.id,
     );
     if (!visibleDuringMouthOpen) continue;
     if (character.mouthOpenVisualSource) {
@@ -405,8 +413,14 @@ function addShotAnimationMedia(
           (candidate) => candidate.id === layerSource.characterId,
         );
         if (character?.mode === 'adaptive-parts') {
-          for (const part of character.parts) {
-            const visualSource = resolveCharacterPartVisualSource(part);
+          const activeAttachments = evaluatedLayer.characterPartAttachments ?? [];
+          const protectedParts = layer?.characterPartOverrides || activeAttachments.length
+            ? characterBoneProtectedPartIds(character) : undefined;
+          const overrideSources = Object.entries(layer?.characterPartOverrides ?? {}).flatMap(([partId, entry]) =>
+            entry.visual && !protectedParts?.has(partId) ? [entry.visual.source] : []);
+          const attachmentSources = activeAttachments.flatMap(({ partId, attachment }) =>
+            attachment.kind === 'source' && !protectedParts?.has(partId) ? [attachment.visual.source] : []);
+          for (const visualSource of [...character.parts.map(resolveCharacterPartVisualSource), ...overrideSources, ...attachmentSources]) {
             if (visualSource.kind === 'fla-graphic') {
               if (!visualSource.nodePath) {
                 if (!visualSource.regionRef && !visualSource.regionVector) {

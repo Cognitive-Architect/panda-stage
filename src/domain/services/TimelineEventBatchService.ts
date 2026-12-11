@@ -3,6 +3,7 @@ import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
   ProjectSchema,
   type CharacterActionEvent,
+  type CharacterPartAttachmentEvent,
   type ExpressionEvent,
   type FlipEvent,
   type GraphicPlaybackEvent,
@@ -91,6 +92,7 @@ export const BATCH_SHIFTABLE_POINT_EVENT_TYPES = [
   'expression',
   'flip',
   'visibility',
+  'character-part-attachment',
 ] as const;
 
 export type BatchShiftablePointEventType =
@@ -99,7 +101,8 @@ export type BatchShiftablePointEventType =
 export type BatchShiftablePointEvent =
   | ExpressionEvent
   | FlipEvent
-  | VisibilityEvent;
+  | VisibilityEvent
+  | CharacterPartAttachmentEvent;
 
 export type BatchShiftableEvent = BatchEditableEvent | BatchShiftablePointEvent;
 
@@ -149,6 +152,7 @@ export const BATCH_POINT_EVENT_TYPE_LABEL: Record<
   expression: '表情',
   flip: '翻转',
   visibility: '显示',
+  'character-part-attachment': '换件',
 };
 
 const ANY_EVENT_TYPE_LABEL: Record<TimelineEvent['type'], string> = {
@@ -439,6 +443,7 @@ function retimeEvent(
     case 'expression':
     case 'flip':
     case 'visibility':
+    case 'character-part-attachment':
       return {
         ...event,
         startMs: entry.nextStartMs,
@@ -489,6 +494,7 @@ function resolveFrameAlignedBatchDelta(params: {
   readonly maxDeltaMs: number;
   readonly shotDurationMs: number;
   readonly spans: readonly { readonly keyTimesMs: readonly number[] }[];
+  readonly attachmentTimesMs?: readonly number[];
   readonly boundaryMode: BatchBoundaryMode;
 }): FrameAlignedBatchDelta {
   const {
@@ -510,6 +516,14 @@ function resolveFrameAlignedBatchDelta(params: {
     // Frame zero is protected. Millisecond bounds apply only to timed items.
     minSpanDeltaFrames = Math.max(minSpanDeltaFrames, 1 - firstFrame);
     maxSpanDeltaFrames = Math.min(maxSpanDeltaFrames, lastShotFrame - lastFrame);
+  }
+  const lastAttachmentFrame = frameIndexForTimeMs(lastValidFrameTime(shotDurationMs - 1));
+  for (const timeMs of params.attachmentTimesMs ?? []) {
+    const index = frameIndexForTimeMs(timeMs);
+    anchorFrameIndex = Math.min(anchorFrameIndex, index);
+    // Attachment switches may move onto 0, but not onto the end boundary.
+    minSpanDeltaFrames = Math.max(minSpanDeltaFrames, -index);
+    maxSpanDeltaFrames = Math.min(maxSpanDeltaFrames, lastAttachmentFrame - index);
   }
   const anchorMs = frameTimeMs(anchorFrameIndex);
   const msForFrames = (df: number): number =>
@@ -878,7 +892,12 @@ export class TimelineEventBatchService {
     if (edit.action === 'shift') {
       let minDeltaMs = Number.NEGATIVE_INFINITY;
       let maxDeltaMs = Number.POSITIVE_INFINITY;
+      const attachmentTimesMs: number[] = [];
       for (const { event } of selectedEvents) {
+        if (event.type === 'character-part-attachment') {
+          attachmentTimesMs.push(event.startMs);
+          continue;
+        }
         minDeltaMs = Math.max(minDeltaMs, -event.startMs);
         if (event.type === 'graphic-playback') {
           minDeltaMs = Math.max(minDeltaMs, -event.playbackStartMs);
@@ -886,12 +905,13 @@ export class TimelineEventBatchService {
         maxDeltaMs = Math.min(maxDeltaMs, shot.durationMs - event.endMs);
       }
 
-      if (selectedSpans.length > 0) {
+      if (selectedSpans.length > 0 || attachmentTimesMs.length > 0) {
         const aligned = resolveFrameAlignedBatchDelta({
           requestedDeltaMs: edit.deltaMs,
           minDeltaMs,
           maxDeltaMs,
           spans: selectedSpans,
+          attachmentTimesMs,
           shotDurationMs: shot.durationMs,
           boundaryMode,
         });
@@ -922,6 +942,7 @@ export class TimelineEventBatchService {
           event,
           effectiveEdit,
           layerName,
+          resolvedDeltaFrames,
         );
         return {
           kind: 'timeline-event',
@@ -1152,6 +1173,7 @@ export class TimelineEventBatchService {
     }
 
     let actionProbe: BatchTimelineEditPlan | null = null;
+    const attachmentTimesMs: number[] = [];
     let skippedOnlyActionError: BatchTimelineSkippedEntry[] = [];
     const shotDurationMs = this.shot(project, input.shotId).durationMs;
     if (eventIds.length > 0 || layerMotionSpans.length > 0) {
@@ -1164,6 +1186,10 @@ export class TimelineEventBatchService {
           boundaryMode: 'reject',
         });
         for (const entry of actionProbe.entries) {
+          if (entry.eventType === 'character-part-attachment') {
+            attachmentTimesMs.push(entry.startMs);
+            continue;
+          }
           // With a zero shift, nextPlaybackStartMs is the current playback start.
           minDeltaMs = Math.max(
             minDeltaMs,
@@ -1198,12 +1224,13 @@ export class TimelineEventBatchService {
     let clamped: boolean;
     let resolvedAllowedRange = { minDeltaMs, maxDeltaMs };
 
-    if (actionProbe && actionProbe.motionSpanEntries.length > 0) {
+    if (actionProbe && (actionProbe.motionSpanEntries.length > 0 || attachmentTimesMs.length > 0)) {
       const aligned = resolveFrameAlignedBatchDelta({
         requestedDeltaMs: input.deltaMs,
         minDeltaMs,
         maxDeltaMs,
         spans: actionProbe.motionSpanEntries,
+        attachmentTimesMs,
         shotDurationMs,
         boundaryMode,
       });
@@ -1668,6 +1695,8 @@ export class TimelineEventBatchService {
         const contentEndMs = Math.max(
           maxEndMs + actualDeltaMs,
           probePlan.latestEndMs,
+          ...(probePlan.actionPlan?.entries.flatMap(entry =>
+            entry.eventType === 'character-part-attachment' ? [entry.nextStartMs + 1] : []) ?? []),
         );
         const needsExtension = contentEndMs > shot.durationMs;
         const planningProject = needsExtension
@@ -1836,7 +1865,16 @@ export class TimelineEventBatchService {
     event: BatchShiftableEvent,
     edit: BatchTimelineEdit,
     layerName: string,
+    deltaFrames?: number,
   ): { startMs: number; endMs: number; playbackStartMs?: number } {
+    if (event.type === 'character-part-attachment' && edit.action === 'shift') {
+      const index = frameIndexForTimeMs(event.startMs) + (deltaFrames ?? deltaMsToFrames(edit.deltaMs));
+      const timeMs = frameTimeMs(index);
+      if (index < 0 || timeMs >= shot.durationMs) {
+        throw new TimelineEventBatchError('TIMELINE_EVENT_BATCH_OUT_OF_RANGE', '换件键必须位于镜头内的有效帧。');
+      }
+      return { startMs: timeMs, endMs: timeMs };
+    }
     const startMs =
       edit.action === 'shift' ? event.startMs + edit.deltaMs : event.startMs;
     const endMs =
@@ -2004,11 +2042,9 @@ export class TimelineEventBatchService {
       return { entries: [...entries], skipped: [] };
     }
 
-    const keyOf = (
-      layerId: string,
-      eventType: TimelineEvent['type'],
-      timeMs: number,
-    ): string => `${layerId}:${eventType}:${timeMs}`;
+    const keyOf = (event: TimelineEvent, timeMs: number): string =>
+      JSON.stringify([event.layerId, event.type, event.type === 'character-part-attachment' ? event.partId : null, timeMs]);
+    const eventById = new Map(shot.timelineEvents.map(event => [event.id, event]));
     const batchIds = new Set(pointEntries.map((entry) => entry.eventId));
 
     // Everything outside this point batch keeps its current position.
@@ -2016,7 +2052,7 @@ export class TimelineEventBatchService {
     for (const other of shot.timelineEvents) {
       if (batchIds.has(other.id)) continue;
       if (!POINT_EVENT_TYPE_SET.has(other.type)) continue;
-      resident.add(keyOf(other.layerId, other.type, other.startMs));
+      resident.add(keyOf(other, other.startMs));
     }
 
     let remaining = [...pointEntries];
@@ -2026,11 +2062,11 @@ export class TimelineEventBatchService {
       guard -= 1;
       const targetCounts = new Map<string, number>();
       for (const entry of remaining) {
-        const key = keyOf(entry.layerId, entry.eventType, entry.nextStartMs);
+        const key = keyOf(eventById.get(entry.eventId)!, entry.nextStartMs);
         targetCounts.set(key, (targetCounts.get(key) ?? 0) + 1);
       }
       const conflicting = remaining.filter((entry) => {
-        const key = keyOf(entry.layerId, entry.eventType, entry.nextStartMs);
+        const key = keyOf(eventById.get(entry.eventId)!, entry.nextStartMs);
         return (targetCounts.get(key) ?? 0) > 1 || resident.has(key);
       });
       if (conflicting.length === 0) break;
@@ -2047,7 +2083,7 @@ export class TimelineEventBatchService {
             entry.nextStartMs,
           )} 秒已有同类型点事件，本次平移会重合；请调整偏移或先处理该点事件，已跳过。`,
         });
-        resident.add(keyOf(entry.layerId, entry.eventType, entry.startMs));
+        resident.add(keyOf(eventById.get(entry.eventId)!, entry.startMs));
       }
       const conflictingIds = new Set(conflicting.map((entry) => entry.eventId));
       remaining = remaining.filter(

@@ -2433,3 +2433,33 @@
 .workbench-properties .character-professional-task-footer {
   margin-block-start: 6px;
 }
+
+.action-library-types,
+.action-library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.action-library-types button[aria-pressed='true'] {
+  color: var(--ui-accent, currentColor);
+}
+
+.creative-tools-heading,
+.creative-tool-launcher > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.creative-tools-heading > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.workbench-tool-menu-label { padding-inline: 8px; }

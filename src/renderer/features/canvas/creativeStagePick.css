@@ -1,0 +1,12 @@
+.canvas-stage-pick-hint {
+  position: absolute;
+  inset-block-start: 10px;
+  inset-inline-start: 12px;
+  max-inline-size: calc(100% - 24px);
+  padding: 4px 8px;
+  border-radius: var(--ui-radius-small);
+  background: var(--ui-color-surface-overlay);
+  color: var(--ui-color-text-primary);
+  font-size: 12px;
+  pointer-events: none;
+}

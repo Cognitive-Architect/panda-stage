@@ -17,11 +17,12 @@ interface Drag {
   cleanup: () => void;
 }
 
-export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手腕' }: {
+export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手腕', isCurrent }: {
   snapshot: EditorProjectSnapshot;
   address: CharacterArmIkAddress;
   chainId: string;
   tipLabel?: string;
+  isCurrent?: () => boolean;
 }): React.JSX.Element | null {
   const projectInstanceId = editorProjectStore.getProjectInstanceId();
   const { active } = useCharacterArmTool({ ...address, projectInstanceId, chainId });
@@ -80,7 +81,7 @@ export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手
   }, [clear, dragging]);
 
   function start(event: PointerEvent<HTMLButtonElement>): void {
-    if (!formalTip || !event.isPrimary || event.button !== 0 || request.current) return;
+    if (!formalTip || (isCurrent && !isCurrent()) || !event.isPrimary || event.button !== 0 || request.current) return;
     const handle = event.currentTarget;
     const stage = handle.closest('[data-testid="project-canvas-stage"]');
     if (!stage) return;
@@ -116,7 +117,7 @@ export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手
     drag.frame = requestAnimationFrame(() => {
       drag.frame = undefined;
       const point = drag.pendingPoint;
-      if (request.current !== drag || !point) return;
+      if (request.current !== drag || !point || (isCurrent && !isCurrent())) return;
       try {
         const plan = planCharacterArmIk(snapshot.project, address, { x: point.x + drag.delta.x, y: point.y + drag.delta.y }, drag.seed, chainId);
         drag.seed = plan.jointAnglesDeg;
@@ -136,7 +137,8 @@ export function CharacterArmHandle({ snapshot, address, chainId, tipLabel = '手
     try {
       const point = commit ? canvasStagePointer(stage, event) : undefined;
       if (point && Math.hypot(point.x - drag.origin.x, point.y - drag.origin.y) >= 1 &&
-        editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === projectInstanceId) {
+        editorProjectStore.getSnapshot() === snapshot && editorProjectStore.getProjectInstanceId() === projectInstanceId &&
+        (!isCurrent || isCurrent())) {
         const result = planCharacterArmIk(snapshot.project, address, { x: point.x + drag.delta.x, y: point.y + drag.delta.y }, drag.seed, chainId);
         if (result.project !== snapshot.project) editorProjectStore.updateProject(result.project, '骨链摆姿势');
       }

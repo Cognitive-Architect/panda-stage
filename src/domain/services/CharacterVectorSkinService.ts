@@ -1,3 +1,4 @@
+import { characterPartSkinDefinition, characterPartSkinSourceVisual } from '../character-part-instance-deformation';
 import {
   characterBoneProtectedPartIds,
   resolveCharacterBoneTree,
@@ -7,8 +8,6 @@ import {
   type CharacterVectorSkinFallbackCode,
 } from '../character-vector-skin';
 import { evaluateShotAtTime } from '../evaluate-shot-at-time';
-import { evaluateFlaGraphicVisual } from '../evaluate-fla-graphic';
-import { selectFlaGraphicSubtreeVisual } from '../fla-graphic-subtree';
 import {
   AdaptivePartsCharacterSchema,
   CHARACTER_VECTOR_SKIN_MAX_COUNT,
@@ -18,7 +17,6 @@ import {
   type CharacterPart,
   type CharacterVectorSkin,
 } from '../models/character';
-import { isFlaGraphicDefinition, type FlaGraphicDefinition } from '../models/animation';
 import { ProjectSchema, type Project } from '../models/project';
 import { resolveLayerVisualParts, type LayerVisualPartVectorSkinStatus } from '../selectors/visualParts';
 import { isValidFrameTime } from '../timeline/frame-grid';
@@ -41,7 +39,7 @@ export interface CharacterVectorSkinStatusRow {
   readonly partName: string;
   readonly boneNames: readonly [string, string];
   readonly status?: LayerVisualPartVectorSkinStatus;
-  /** True when the Layer has no Character Animation Clip yet, so no Bone pose can deform it. */
+  /** True when no keyed or static instance pose can deform this Layer yet. */
   readonly requiresAnimationClip: boolean;
 }
 
@@ -104,66 +102,13 @@ function boneDisplayName(character: AdaptivePartsCharacter, boneId: string): str
   return bone?.name?.trim() || `骨骼 ${Math.max(0, index) + 1}`;
 }
 
-function definitionOf(
-  project: Project,
-  part: CharacterPart,
-): { definition: FlaGraphicDefinition; visualSource: ReturnType<typeof resolveCharacterPartVisualSource> } | null {
-  const visualSource = resolveCharacterPartVisualSource(part);
-  if (visualSource.kind !== 'fla-graphic') return null;
-  const definition = project.animations.find(
-    (candidate): candidate is FlaGraphicDefinition =>
-      isFlaGraphicDefinition(candidate) && candidate.id === visualSource.animationId,
-  );
-  return definition && definition.structure ? { definition, visualSource } : null;
-}
-
-/**
- * Evaluates the Part's authored Definition frame and isolates its selected
- * subtree/region, so the create-time check really inspects vector content.
- */
 function partVectorVisual(
   project: Project,
   part: CharacterPart,
   skin: CharacterVectorSkin,
 ): ReturnType<typeof evaluateVectorSkinDeformation> {
-  const resolved = definitionOf(project, part);
-  if (!resolved) return { ok: false, code: 'not-vector-content' };
-  const { definition, visualSource } = resolved;
-  const frameOrdinal = 'poseFrameOrdinal' in visualSource && visualSource.poseFrameOrdinal !== undefined
-    ? visualSource.poseFrameOrdinal
-    : (definition.frames[0]?.ordinal ?? 0);
-  const evaluated = evaluateFlaGraphicVisual({
-    definition,
-    frameOrdinal,
-    mode: 'instance',
-    ...('instanceTransformOverrides' in visualSource && visualSource.instanceTransformOverrides
-      ? { instanceTransformOverrides: visualSource.instanceTransformOverrides }
-      : {}),
-  });
-  if (!evaluated) return { ok: false, code: 'not-vector-content' };
-  const nodePath = 'nodePath' in visualSource ? visualSource.nodePath : undefined;
-  const regionSelection = 'regionRef' in visualSource || 'regionVector' in visualSource
-    ? {
-        ...('regionRef' in visualSource && visualSource.regionRef
-          ? { regionRef: visualSource.regionRef }
-          : {}),
-        ...('regionVector' in visualSource && visualSource.regionVector
-          ? { regionVector: visualSource.regionVector }
-          : {}),
-      }
-    : undefined;
-  // The formal Part resolver only scopes a region under a node path; a region
-  // selection without one renders an empty subtree and must not be skin-bindable.
-  if (!nodePath && regionSelection && Object.keys(regionSelection).length > 0) {
-    return { ok: false, code: 'not-vector-content' };
-  }
-  const visual = nodePath
-    ? selectFlaGraphicSubtreeVisual(
-        evaluated,
-        nodePath,
-        regionSelection && Object.keys(regionSelection).length > 0 ? regionSelection : undefined,
-      )
-    : evaluated;
+  const visual = characterPartSkinSourceVisual(project, resolveCharacterPartVisualSource(part));
+  if (!visual) return { ok: false, code: 'not-vector-content' };
   return evaluateVectorSkinDeformation({
     visual,
     posedClipTransform: IDENTITY,
@@ -214,7 +159,7 @@ export class CharacterVectorSkinService {
     if (skins.some((skin) => skin.partId === input.partId)) {
       throw new Error('该部件已有蒙皮，请先删除。');
     }
-    if (!definitionOf(project, part)) {
+    if (!characterPartSkinDefinition(project, resolveCharacterPartVisualSource(part))) {
       throw new Error('请选择矢量元件部件。');
     }
     const skin = CharacterVectorSkinSchema.parse({
@@ -260,7 +205,7 @@ export class CharacterVectorSkinService {
     const character = adaptiveCharacter(project, layer.source.characterId);
     const skins = character.vectorSkins ?? [];
     if (skins.length === 0) return [];
-    const requiresAnimationClip = !layer.shotMotion?.adaptiveBasis;
+    const requiresAnimationClip = !layer.shotMotion?.adaptiveBasis && !layer.characterBoneBasePose;
     const evaluated = evaluateShotAtTime(shot, input.timeMs, project)
       .layers.find((candidate) => candidate.id === layer.id);
     let statusByPartId = new Map<string, LayerVisualPartVectorSkinStatus>();

@@ -157,6 +157,7 @@ function selectedImages(items: readonly AssetLibraryItem[]): ImageAsset[] | null
 }
 
 export interface AssetLibraryProps {
+  actionLibraryRequest?: number;
   snapshot: EditorProjectSnapshot | null;
   view?: AssetWorkspaceView;
   presentation?: AssetLibraryPresentation;
@@ -165,7 +166,7 @@ export interface AssetLibraryProps {
   flaReviewRequestToken?: number;
   crossProjectImportRequestToken?: number;
   closeRequestToken?: number;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   hideHeading?: boolean;
   showFlaAction?: boolean;
   compactImport?: boolean;
@@ -187,6 +188,7 @@ export function AssetLibrary({
   crossProjectImportRequestToken,
   closeRequestToken,
   onPreviewDraft,
+  actionLibraryRequest = 0,
   hideHeading = false,
   showFlaAction = true,
   compactImport = false,
@@ -212,6 +214,12 @@ export function AssetLibrary({
     hideHeading ? 'all' : 'background',
   );
   const [workbenchCategory, setWorkbenchCategory] = useState<WorkbenchAssetFilter>('all');
+  useEffect(() => {
+    if (actionLibraryRequest && compactImport) {
+      setWorkbenchCategory('actions');
+      setCategory('all');
+    }
+  }, [actionLibraryRequest, compactImport]);
   const [browsingPreferences, setBrowsingPreferences] = useState<Partial<Record<WorkbenchAssetFilter, {
     display?: BrowserDisplay;
     sort?: BrowserSort;
@@ -1791,9 +1799,9 @@ export function AssetLibrary({
                 </button>
               ))}
             </nav> : null}
-            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft) => {
+            {compactImport && workbenchCategory === 'actions' ? <ActionPresetPanel compact query={searchQuery} onPreview={onPreviewDraft ? (draft, startMs) => {
               closeAudioPreview();
-              onPreviewDraft(draft);
+              onPreviewDraft(draft, startMs);
             } : undefined}
               nameDescending={browserSort === 'name-descending'} contentRef={actionContent} onScroll={rememberScroll} /> : <div className="asset-library-content" ref={assetContent} onScroll={compactImport ? rememberScroll : undefined}
                 onKeyDown={compactImport ? event => {

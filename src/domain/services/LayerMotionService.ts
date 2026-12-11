@@ -214,6 +214,25 @@ function assertMutableLayerContext(
   return resolved;
 }
 
+/** Reusable actions can start a root track on an ordinary visible object. */
+function reusableActionLayerContext(project: Project, input: LayerMotionTargetInput) {
+  const shot = project.shots.find(({ id }) => id === input.shotId);
+  const layer = shot?.layers.find(({ id }) => id === input.layerId);
+  if (shot && layer && layer.id !== shot.backgroundLayerId &&
+    (layer.source.kind === 'asset' || layer.source.kind === 'animation' || layer.source.kind === 'character')) {
+    if (layer.locked) throw new Error(`图层“${layer.name}”已锁定，请先解锁。`);
+    return { shot, layer };
+  }
+  return assertMutableLayerContext(project, input.shotId, input.layerId);
+}
+
+function reusableActionLayerClip(project: Project, shot: Shot, layer: Layer): ShotMotion {
+  const existing = layerRootMotionClip(layer);
+  if (existing) return existing;
+  if (findLayerMotionGraphic(project, layer)) return createLayerAnimationClip(project, shot.id, layer.id);
+  return { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] };
+}
+
 function assertValidFrame(shot: Shot, timeMs: number): void {
   if (!isValidFrameTime(timeMs) || timeMs > shot.durationMs) {
     throw new Error('请选择镜头内的有效帧。');
@@ -351,21 +370,20 @@ export class LayerMotionService {
     project: Project,
     input: LayerKeyTimeInput,
     presetId: string,
-    options: { readonly allowCharacterRoot?: boolean } = {},
+    options: { readonly allowCharacterRoot?: boolean; readonly allowOrdinaryRoot?: boolean } = {},
   ): Project {
-    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId, options.allowCharacterRoot);
+    const { shot, layer } = options.allowOrdinaryRoot ? reusableActionLayerContext(project, input)
+      : assertMutableLayerContext(project, input.shotId, input.layerId, options.allowCharacterRoot);
     const preset = project.userMotionPresets?.find((entry) => entry.id === presetId);
     if (!preset) throw new Error('找不到选择的运动预设。');
     assertValidFrame(shot, input.timeMs);
-    const clip = layerRootMotionClip(layer) ?? (layer.source.kind === 'character'
-      ? { ...layer.shotMotion, tracks: layer.shotMotion?.tracks ?? [] }
-      : createLayerAnimationClip(project, shot.id, layer.id));
+    const clip = reusableActionLayerClip(project, shot, layer);
     const tracks = applyUserMotionPresetTracks(clip, layer.id, preset, input.timeMs, shot.durationMs);
     return this.commitLayerClip(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   applyAudioMotion(project: Project, input: LayerMotionTargetInput, draft: AudioMotionDraft): Project {
-    const { shot, layer } = assertMutableLayerContext(project, input.shotId, input.layerId);
+    const { shot, layer } = reusableActionLayerContext(project, input);
     assertValidFrame(shot, draft.startMs);
     assertValidFrame(shot, draft.endMs);
     if (draft.endMs <= draft.startMs || !Number.isFinite(draft.strength) || draft.strength <= 0 || draft.strength > 1) {
@@ -381,7 +399,7 @@ export class LayerMotionService {
       previous = point.timeMs;
     }
     if (!draft.levels.some(({ level }) => level > 0)) throw new Error('所选时段内没有可生成运动的声音。');
-    const clip = layerRootMotionClip(layer) ?? createLayerAnimationClip(project, shot.id, layer.id);
+    const clip = reusableActionLayerClip(project, shot, layer);
     const tracks = buildAudioMotionTracks(clip, layer.id, draft);
     return this.commitLayerClip(project, shot.id, layer.id, { ...clip, tracks });
   }
@@ -391,11 +409,7 @@ export class LayerMotionService {
    * `transform.offsetX` and `transform.offsetY` keys on the Layer's v2 Clip.
    */
   applyCurveMotion(project: Project, input: LayerCurveMotionInput): Project {
-    const { shot, layer } = assertMutableLayerContext(
-      project,
-      input.shotId,
-      input.layerId,
-    );
+    const { shot, layer } = reusableActionLayerContext(project, input);
     if (
       !Number.isSafeInteger(input.startFrame) ||
       !Number.isSafeInteger(input.endFrame) ||
@@ -458,7 +472,7 @@ export class LayerMotionService {
     const existingClip = layerRootMotionClip(layer);
     const clip = existingClip
       ? structuredClone(existingClip)
-      : createLayerAnimationClip(project, shot.id, layer.id);
+      : reusableActionLayerClip(project, shot, layer);
     const localPivot = rootMotionLocalPivot(clip);
 
     const samplesNeedParentSpace = Boolean(layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset);

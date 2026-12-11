@@ -13,6 +13,7 @@ import { DecorativeIcon } from '../../ui';
 import { AssetObjectMenu } from '../assets/AssetObjectMenu';
 import { assetSelectionMode, useAssetBrowserSelection } from '../assets/useAssetBrowserSelection';
 import { actionPresetStore } from './actionPresetStore';
+import { useActionWorkbench, writeActionPresetDrag } from './actionWorkbench';
 import { isSupportedLayerMotionLayer } from '../properties/layerTransformTemporalGuard';
 import { UserMotionPresetControls } from './UserMotionPresetControls';
 import { AnimationSegmentControls } from './AnimationSegmentControls';
@@ -39,13 +40,16 @@ const presetIcons = {
 } satisfies Record<ActionPresetId, typeof Eye>;
 
 export function ActionPresetPanel({ onPreview, compact = false, query = '', nameDescending = false, contentRef, onScroll }: {
-  onPreview?: (project: Project) => void;
+  onPreview?: (project: Project, startMs?: number) => void;
   compact?: boolean;
   query?: string;
   nameDescending?: boolean;
   contentRef?: Ref<HTMLDivElement>;
   onScroll?: UIEventHandler<HTMLDivElement>;
 }): React.JSX.Element {
+  const workbench = useActionWorkbench();
+  const [catalogSelectionId, setCatalogSelectionId] = useState('');
+  const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
   const snapshot = useSyncExternalStore(
     editorProjectStore.subscribe,
     editorProjectStore.getSnapshot,
@@ -179,6 +183,11 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   const browserSelection = useAssetBrowserSelection(projectIdentity, orderedIds);
   const openBrowserPreset = (id: ActionPresetId) => {
     if (!targetIsCurrent() || !orderedIds.includes(id)) return false;
+    if (workbench) {
+      const opened = workbench.openPreset(id);
+      setStatus(opened ? '' : '请先选择适用的图层。');
+      return opened;
+    }
     const reason = blockedReason(id);
     if (reason) {
       setStatus(reason);
@@ -188,6 +197,9 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
     if (activePresetId === id && formTarget === target) form.current?.focus({ preventScroll: true });
     return true;
   };
+  const previewResource = (id: ActionPresetId) => setStatus(workbench?.previewPreset(id) ?? '');
+  const canQuickApply = (id: ActionPresetId) => id === 'enter-left' || id === 'enter-right' || id === 'fade-in' || id === 'fade-out';
+  const quickApplyResource = (id: ActionPresetId) => setStatus(workbench?.quickApply(id) ?? '');
   const inactiveReason = !layer || isBackground ? '选择一个可编辑图层' : isLocked ? '图层已锁定' : undefined;
 
   return (
@@ -202,20 +214,28 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
         <p className="eyebrow">动作预设</p>
         <h3>动作预设</h3>
       </div>}
-      {presets.length === 0 && <span>没有匹配的动作</span>}
+      {compact && <div className="action-library-types" role="group" aria-label="动作资源">
+        {([['built-in', '内置动作'], ['motion', '我的运动预设'], ['segment', '动画片段'], ['recipe', '动作配方']] as const).map(([id, label]) =>
+          <button type="button" key={id} aria-pressed={resourceKind === id} onClick={() => { setResourceKind(id); setCatalogSelectionId(''); }}>{label}</button>)}
+      </div>}
+      {resourceKind === 'built-in' && presets.length === 0 && <span>没有匹配的动作</span>}
       <div className="action-preset-content" ref={contentRef} onScroll={onScroll}
         onClick={compact ? event => {
           if ((event.target as Element).matches('.action-preset-content, .action-preset-grid')) browserSelection.clear();
         } : undefined}>
-        <div className="action-preset-grid" onKeyDown={compact ? browserSelection.onKeyDown : undefined}>
+        {resourceKind === 'built-in' && <div className="action-preset-grid" onKeyDown={compact ? browserSelection.onKeyDown : undefined}>
           {presets.map((preset) => compact ? (
             <AssetObjectMenu key={`${projectIdentity}:${preset.id}`} itemId={preset.id} label={preset.label}
               onTarget={() => browserSelection.select(preset.id, 'context')}
               commands={[{ id: 'apply-preset', label: '应用动作…',
-                reason: blockedReason(preset.id),
-                run: () => openBrowserPreset(preset.id) }]}>
+                reason: workbench ? undefined : blockedReason(preset.id),
+                run: () => openBrowserPreset(preset.id) },
+              ...(workbench ? [{ id: 'preview-preset', label: '预览动作', run: () => previewResource(preset.id) },
+                ...(canQuickApply(preset.id) ? [{ id: 'quick-apply-preset', label: '快捷应用', run: () => quickApplyResource(preset.id) }] : [])] : [])]}>
               <button type="button" className="workbench-preset-row" data-testid={`preset-${preset.id}`}
                 data-asset-browser-target aria-pressed={browserSelection.selectedIds.has(preset.id)}
+                draggable={Boolean(workbench)}
+                onDragStart={workbench ? event => writeActionPresetDrag(event.dataTransfer, preset.id) : undefined}
                 title={preset.description} aria-description={preset.description}
                 onClick={event => { browserSelection.select(preset.id, assetSelectionMode(event)); setStatus(''); }}
                 onDoubleClick={() => openBrowserPreset(preset.id)}>
@@ -236,8 +256,16 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
               {preset.label}
             </button>
           ))}
-        </div>
-        {activePreset ? (
+        </div>}
+        {compact && workbench && resourceKind === 'built-in' && browserSelection.selectedIds.size === 1 && (() => {
+          const selected = presets.find(({ id }) => browserSelection.selectedIds.has(id));
+          return selected && <div className="action-library-actions">
+            <button type="button" onClick={() => previewResource(selected.id)}>预览</button>
+            <button type="button" onClick={() => openBrowserPreset(selected.id)}>配置</button>
+            {canQuickApply(selected.id) && <button type="button" onClick={() => quickApplyResource(selected.id)}>快捷应用</button>}
+          </div>;
+        })()}
+        {activePreset && !workbench ? (
           <div ref={form} tabIndex={compact ? -1 : undefined}>
             <PresetParameterForm
               key={activePreset.id}
@@ -249,21 +277,41 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
             />
           </div>
         ) : null}
-        {snapshot && shot && layer && isSupportedLayerMotionLayer(snapshot.project, shot, layer) ? (
-          <UserMotionPresetControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id])}
-            snapshot={snapshot} shot={shot} layer={layer} onPreview={onPreview} />
+        {compact && resourceKind !== 'built-in' && project && (() => {
+          const entries = resourceKind === 'motion' ? project.userMotionPresets ?? [] :
+            resourceKind === 'segment' ? project.animationSegments ?? [] : project.actionRecipes ?? [];
+          const direction = nameDescending ? -1 : 1;
+          const visible = entries.filter(({ name }) => name.toLowerCase().includes(normalizedQuery))
+            .sort((a, b) => direction * a.name.localeCompare(b.name, 'zh-CN'));
+          return <div className="action-preset-grid" aria-label="可复用动作">
+            {visible.map(({ id, name }) => <button className="workbench-preset-row" key={id} type="button"
+              aria-pressed={catalogSelectionId === id} onClick={() => setCatalogSelectionId(id)}>{name}</button>)}
+            {!visible.length && normalizedQuery && <span>没有匹配的动作</span>}
+            {catalogSelectionId && <button type="button" onClick={() => setCatalogSelectionId('')}>新建</button>}
+          </div>;
+        })()}
+        {(!compact || resourceKind === 'motion') && snapshot && shot && (!compact ? layer &&
+          isSupportedLayerMotionLayer(snapshot.project, shot, layer) : true) ? (
+          <UserMotionPresetControls key={JSON.stringify([instanceId, shot.id, layer?.id, catalogSelectionId])}
+            snapshot={snapshot} shot={shot} layer={layer?.id === shot.backgroundLayerId ? null : layer}
+            onPreview={onPreview} embedded={compact} catalogSelectionId={compact ? catalogSelectionId : undefined} />
         ) : null}
-        {project && shot && (project.animations.length || project.animationSegments?.length) ? (
-          <AnimationSegmentControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id])}
-            project={project} shot={shot} layer={layer} onPreview={onPreview} />
+        {(!compact || resourceKind === 'segment') && project && shot && (project.animations.length || project.animationSegments?.length) ? (
+          <AnimationSegmentControls key={JSON.stringify([instanceId, shot.id, catalogSelectionId])}
+            project={project} shot={shot} layer={layer} onPreview={onPreview} embedded={compact}
+            catalogSelectionId={compact ? catalogSelectionId : undefined} />
         ) : null}
-        {project && shot ? <ActionRecipeControls key={editorProjectStore.getProjectInstanceId()}
-          project={project} shot={shot} layer={layer} onPreview={onPreview} /> : null}
-        {project && shot && layer && isSupportedLayerMotionLayer(project, shot, layer) &&
-          shot.audioClips.some(({ role }) => role === 'dialogue') ? (
+        {(!compact || resourceKind === 'recipe') && project && shot ? <ActionRecipeControls
+          key={JSON.stringify([instanceId, shot.id, catalogSelectionId])}
+          project={project} shot={shot} layer={layer} onPreview={onPreview} embedded={compact}
+          catalogSelectionId={compact ? catalogSelectionId : undefined} /> : null}
+        {!compact && project && shot && layer && isSupportedLayerMotionLayer(project, shot, layer) &&
+          shot.audioClips.length ? (
             <AudioMotionControls key={JSON.stringify([editorProjectStore.getProjectInstanceId(), shot.id, layer.id])}
               shot={shot} layer={layer} onPreview={onPreview} />
           ) : null}
+        {compact && resourceKind === 'motion' && !layer && <p>选中要捕获或应用运动的图层。</p>}
+        {compact && resourceKind === 'segment' && project && !project.animations.length && !project.animationSegments?.length && <p>暂无动画片段。</p>}
         <output data-testid="action-preset-status">{compact && status === '选择图层后应用动作预设。' ? '' : status}</output>
       </div>
     </section>

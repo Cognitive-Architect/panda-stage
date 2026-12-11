@@ -17,6 +17,7 @@ export interface CanvasToolbarProps {
   cameraControl?: ReactNode;
   parentControl?: ReactNode;
   flaGraphicEditAvailable?: boolean;
+  flaGraphicSharedEditAvailable?: boolean;
   flaGraphicEditActive?: boolean;
   flaGraphicEditMode?: FlaGraphicEditMode;
   canEnterSelected?: boolean;
@@ -43,6 +44,7 @@ export function CanvasToolbar({
   cameraControl,
   parentControl,
   flaGraphicEditAvailable = false,
+  flaGraphicSharedEditAvailable = true,
   flaGraphicEditActive = false,
   flaGraphicEditMode = 'instance',
   canEnterSelected = false,
@@ -231,7 +233,8 @@ export function CanvasToolbar({
               >
                 编辑元件
               </button>
-              <button
+              {flaGraphicSharedEditAvailable ? (
+                <button
                 aria-controls="project-canvas-stage"
                 aria-pressed={false}
                 className="canvas-group-edit-toggle"
@@ -244,6 +247,7 @@ export function CanvasToolbar({
               >
                 编辑共享元件
               </button>
+              ) : null}
             </>
           )}
         </div>

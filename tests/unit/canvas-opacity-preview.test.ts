@@ -294,7 +294,7 @@ describe('Issue #643 runtime opacity preview', () => {
     const controller = readFileSync('src/renderer/features/properties/LayerTransformPanel.tsx', 'utf8');
     const slider = readFileSync('src/renderer/features/properties/LayerBackgroundControl.tsx', 'utf8');
     expect(canvas).toContain('activeOpacityPreview?.layerId === layer.id');
-    expect(canvas).toContain('opacity: activeOpacityPreview.opacity');
+    expect(canvas).toMatch(/opacity: \(activeOpacityPreview\?\.layerId === layer\.id\s*\? activeOpacityPreview\.opacity : render\.opacity\)/u);
     expect(controller).toContain("commitPendingDraft('opacity', nextDraft)");
     expect(controller).toContain('useEffect(() => () => opacitySessionRef.current?.cancel(), []);');
     expect(controller).toContain('layerStore.updateTransform(layer.id, transform)');

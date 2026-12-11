@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PROJECT_SCHEMA_VERSION } from '../../src/domain/constants';
 import { ProjectResourceImportDialog } from '../../src/renderer/features/assets/ProjectResourceImportDialog';
 import type { ProjectResourceImportOption } from '../../src/shared/project-resource-import-api';
 import type { EditorProjectSnapshot } from '../../src/renderer/stores/EditorProjectStore';
@@ -38,7 +39,7 @@ function buildSnapshot(): EditorProjectSnapshot {
     dirty: false,
     project: {
       id: '14430000-0000-4000-8000-000000000003',
-      schemaVersion: 52,
+      schemaVersion: PROJECT_SCHEMA_VERSION,
       name: '目标工程',
       assets: [],
       characters: [],

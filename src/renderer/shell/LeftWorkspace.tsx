@@ -23,7 +23,7 @@ import type { EditorShellLayoutMode } from './shellMode';
 export interface LeftWorkspaceProps {
   projectSnapshot: EditorProjectSnapshot;
   commandsRef?: Ref<ResourceCommands>;
-  onPreviewDraft?: (project: EditorProjectSnapshot['project']) => void;
+  onPreviewDraft?: (project: EditorProjectSnapshot['project'], startMs?: number) => void;
   shellMode?: EditorShellLayoutMode;
   drawerOpen?: boolean;
   docked?: boolean;

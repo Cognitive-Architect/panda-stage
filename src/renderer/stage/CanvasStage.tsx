@@ -1,3 +1,4 @@
+import type { ActiveSubtitleCaption } from '../../shared/preview/dialogue-subtitle';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type Konva from 'konva';
 import { calculateViewportTransform } from '../../domain';
@@ -19,6 +20,7 @@ interface CanvasStageProps {
   prewarmAssetIds?: readonly string[];
   caption: string | null;
   captionStyle?: SubtitleStyle;
+  captions?: readonly ActiveSubtitleCaption[];
   camera?: CameraView;
   onReady?: (stage: Konva.Stage) => void;
   onDisplayReady?: () => void;

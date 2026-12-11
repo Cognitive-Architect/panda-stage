@@ -70,7 +70,7 @@ describe('Issue #436 LM-004 — Canvas visual flattening + viewport mode relocat
 
     expect(styles).not.toContain('.bottom-workspace');
     // R1-R3 right rail: only 字幕 / 属性 / 工具 activities.
-    expect(right).toContain("{ id: 'subtitles', label: '字幕'");
+    expect(right).toContain("{ id: 'subtitles', label: '对白'");
     expect(right).toContain("{ id: 'properties', label: '属性'");
     expect(right).toContain("{ id: 'tools', label: '工具'");
     expect(right.match(/className="right-workspace-surface"/gu)).toHaveLength(

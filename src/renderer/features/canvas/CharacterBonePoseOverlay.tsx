@@ -50,6 +50,10 @@ import {
 } from './characterBoneCanvasOverlay';
 import { CharacterBonePoseGesture } from './characterBonePoseGesture';
 import { canvasStagePointer } from './canvasStagePointer';
+import {
+  applyCharacterInstanceBatchEdit, applyCharacterInstanceBatchMove,
+  projectCharacterInstanceBatchTargets,
+} from '../characters/characterInstanceBatchEdit';
 import { characterBoneDisplayName } from '../characters/characterView';
 import './character-bone-pose.css';
 
@@ -66,10 +70,14 @@ export interface CharacterBonePoseOverlayProps {
   /** Current Canvas viewport scale, used to keep handles screen-sized. */
   readonly scale: number;
   readonly selectedBoneId: string | null;
+  readonly selectedBoneIds?: readonly string[];
+  readonly scopedSelection?: boolean;
+  readonly scopedAutoKey?: boolean;
+  readonly showGuides?: boolean;
   /** Timeline frame time this overlay is bound to. */
   readonly timeMs: number;
   readonly disabled?: boolean;
-  readonly onSelectBone: (boneId: string) => void;
+  readonly onSelectBone: (boneId: string, modifiers?: { toggle?: boolean; extend?: boolean }) => void;
   /** Ephemeral formal candidate for Canvas rendering; never writes to the store. */
   readonly onPreviewProject: (project: Project | null) => void;
   readonly onStatus: (message: string) => void;
@@ -85,7 +93,9 @@ interface ActiveBoneDrag {
   readonly startValues: AnimationMotionValues;
   readonly space: CharacterBoneParentSpace;
   readonly startAngleDeg: number | null;
-  readonly gesture: CharacterBonePoseGesture;
+  readonly gesture: Pick<CharacterBonePoseGesture, 'preview' | 'cancel' | 'commit' | 'isStale' | 'values'>;
+  readonly grouped: boolean;
+  readonly rotationBase: number;
 }
 
 const STALE_MESSAGE = '工程、镜头、骨骼或时间已变化，操作已取消。';
@@ -123,6 +133,10 @@ export function CharacterBonePoseOverlay({
   camera,
   scale,
   selectedBoneId,
+  selectedBoneIds,
+  scopedSelection,
+  scopedAutoKey,
+  showGuides = true,
   timeMs,
   disabled = false,
   onSelectBone,
@@ -215,7 +229,7 @@ export function CharacterBonePoseOverlay({
   // Direct Canvas foot pinning: only a solvable non-protected leaf Bone can hold
   // an end-effector lock (the domain short-chain rule is reused, never re-derived).
   const lockableLeafIds = useMemo(() => {
-    if (!tree.ok || !clip) return new Set<string>();
+    if (!tree.ok || (!clip && !layer.characterBoneBasePose)) return new Set<string>();
     const protectedIds = characterBoneProtectedPartIds(character);
     const parentIds = new Set((character.bones ?? []).flatMap((bone) =>
       bone.parentBoneId === null ? [] : [bone.parentBoneId]));
@@ -226,7 +240,7 @@ export function CharacterBonePoseOverlay({
         ? [bone.id]
         : [];
     }));
-  }, [character, clip, tree]);
+  }, [character, clip, layer.characterBoneBasePose, tree]);
   const contextKey = `${snapshot.revision}:${shot.id}:${layer.id}:${timeMs}`;
   const contextKeyRef = useRef(contextKey);
 
@@ -288,6 +302,9 @@ export function CharacterBonePoseOverlay({
     if (!dragRef.current) return;
     cancelDrag('帧或选择已变化，骨骼手势已取消。');
   }, [contextKey]);
+  useEffect(() => {
+    if (dragRef.current?.gesture.isStale()) cancelDrag(STALE_MESSAGE);
+  }, [selectedBoneIds, selectedBoneId, scopedAutoKey]);
 
   useEffect(() => () => {
     dragRef.current?.gesture.cancel();
@@ -328,24 +345,69 @@ export function CharacterBonePoseOverlay({
       projection,
     });
     if (!space) return;
-    let gesture: CharacterBonePoseGesture;
+    let gesture: ActiveBoneDrag['gesture'];
+    const scope = scopedSelection ? selectionStore.getCharacterInstanceEditScope() : null;
+    const selected = scope ? selectionStore.getCharacterInstanceSelection() : null;
+    const group = selected?.kind === 'bone' && selected.ids.includes(bone.id) && selected.ids.length > 1
+      ? selected : null;
     try {
-      gesture = new CharacterBonePoseGesture(
+      const ownsSelection = () => (!scope || (
+        selectionStore.getCharacterInstanceEditScope() === scope &&
+        selectionStore.getCharacterInstanceSelection() === selected &&
+        timelineUiStore.getSnapshot().characterMotionAutoKey === scopedAutoKey)) &&
+        shotStore.getCurrentShotId() === shot.id &&
+        selectionStore.getSelectedLayerId() === layer.id &&
+        resolveTimelineFrameTime(timelineUiStore.getSnapshot().currentTimeMs, shot.durationMs) === timeMs;
+      const single = new CharacterBonePoseGesture(
         editorProjectStore,
         {
           shotId: shot.id,
           layerId: layer.id,
           boneId: bone.id,
           timeMs,
+          ...(scope ? { autoKey: scopedAutoKey === true } : {}),
         },
-        () =>
-          shotStore.getCurrentShotId() === shot.id &&
-          selectionStore.getSelectedLayerId() === layer.id &&
-          resolveTimelineFrameTime(
-            timelineUiStore.getSnapshot().currentTimeMs,
-            shot.durationMs,
-          ) === timeMs,
+        ownsSelection,
       );
+      if (group) {
+        const address = { shotId: shot.id, layerId: layer.id, timeMs, autoKey: scopedAutoKey === true, selection: group };
+        const boneTargets = projectCharacterInstanceBatchTargets(snapshot.project, address);
+        const property = mode === 'rotate' ? 'transform.rotationDeg' : 'transform.offsetX';
+        if (boneTargets.length !== group.ids.length || boneTargets.some(({ values }) => values[property] === undefined)) {
+          onStatus('选中的骨骼不能一起进行这项调整。');
+          return;
+        }
+        if (address.autoKey && layer.endEffectorLocks?.length) {
+          onStatus('含末端锁定的角色暂不支持舞台批量骨骼手势。');
+          return;
+        }
+        const instanceId = editorProjectStore.getProjectInstanceId();
+        let candidate: Project | null = null;
+        const isStale = () => editorProjectStore.getSnapshot() !== snapshot ||
+          editorProjectStore.getProjectInstanceId() !== instanceId || !ownsSelection();
+        gesture = {
+          values: single.values,
+          isStale,
+          cancel: () => { candidate = null; },
+          preview: (changes) => {
+            if (isStale()) throw new Error(STALE_MESSAGE);
+            const delta = (name: Extract<keyof AnimationMotionValues, `transform.${string}`>) =>
+              (changes[name] ?? single.values[name]) - single.values[name];
+            const next = mode === 'rotate'
+              ? applyCharacterInstanceBatchEdit(snapshot.project, address, 'transform.rotationDeg', 'relative', delta('transform.rotationDeg'))
+              : applyCharacterInstanceBatchMove(snapshot.project, address, delta('transform.offsetX'), delta('transform.offsetY'));
+            candidate = next === snapshot.project ? null : next;
+            return candidate;
+          },
+          commit: () => {
+            if (isStale()) return 'stale';
+            if (!candidate) return 'noop';
+            editorProjectStore.updateProject(candidate, mode === 'rotate' ? '一起旋转实例骨骼' : '一起移动实例骨骼');
+            candidate = null;
+            return 'committed';
+          },
+        };
+      } else gesture = single;
     } catch (error) {
       onError(error instanceof Error ? error.message : '无法开始骨骼手势。');
       return;
@@ -367,6 +429,8 @@ export function CharacterBonePoseOverlay({
       space,
       startAngleDeg,
       gesture,
+      grouped: Boolean(group),
+      rotationBase: scope && !scopedAutoKey ? 0 : layer.characterBoneBasePose?.[bone.id]?.rotationDeg ?? 0,
     };
     setActiveDrag({ boneId: bone.id, mode });
     event.currentTarget.setPointerCapture?.(event.pointerId);
@@ -381,11 +445,10 @@ export function CharacterBonePoseOverlay({
       const currentAngle = characterBonePointerAngleDeg(drag.space, point);
       if (currentAngle === null) return null;
       return {
-        'transform.rotationDeg': clampCharacterBonePoseRotation(
-          drag.bone,
-          drag.startValues['transform.rotationDeg'] +
-            characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle),
-        ),
+        'transform.rotationDeg': drag.grouped
+          ? drag.startValues['transform.rotationDeg'] + characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle)
+          : clampCharacterBonePoseRotation(drag.bone, drag.rotationBase + drag.startValues['transform.rotationDeg'] +
+              characterBoneAngleDeltaDeg(drag.startAngleDeg, currentAngle)) - drag.rotationBase,
       };
     }
     const delta = characterBoneOffsetDelta(drag.space, drag.startStage, point);
@@ -437,7 +500,7 @@ export function CharacterBonePoseOverlay({
       // reported as a plain success; the formal residual stays visible.
       const problems = endEffectorMarksRef.current.filter((mark) => mark.residual);
       if (problems.length === 0) {
-        onStatus('骨骼姿态已记录。');
+        onStatus(scopedSelection && !scopedAutoKey ? '角色实例基础骨骼姿势已更新。' : '骨骼姿态已记录。');
         return;
       }
       const degraded = problems.filter((mark) => mark.residual!.reason !== 'unreachable');
@@ -469,7 +532,7 @@ export function CharacterBonePoseOverlay({
         height={PROJECT_HEIGHT}
         width={PROJECT_WIDTH}
       >
-        {joints.map((joint) => {
+        {showGuides ? joints.map((joint) => {
           const segments = joint.tail
             ? [joint.tail]
             : joint.childHeads;
@@ -484,7 +547,7 @@ export function CharacterBonePoseOverlay({
               y2={end.y}
             />
           ));
-        })}
+        }) : null}
         {endEffectorMarks.map((mark) => (
           <g
             key={mark.lockId}
@@ -572,6 +635,20 @@ export function CharacterBonePoseOverlay({
           boneIndex.get(bone.id) ?? 0,
         );
         const selected = joint.boneId === selectedBoneId;
+        const groupSelected = selected || selectedBoneIds?.includes(joint.boneId);
+        const selectAndStart = (event: React.PointerEvent<HTMLButtonElement>, mode: 'rotate' | 'translate') => {
+          if (scopedSelection) {
+            const toggle = event.ctrlKey || event.metaKey;
+            const extend = event.shiftKey;
+            if (toggle || extend) { onSelectBone(joint.boneId, { toggle, extend }); return; }
+            if (groupSelected && (selectedBoneIds?.length ?? 0) > 1) {
+              startDrag(event, bone, mode);
+              return;
+            }
+          }
+          onSelectBone(joint.boneId);
+          startDrag(event, bone, mode);
+        };
         return (
           <Fragment key={joint.boneId}>
             <button
@@ -579,14 +656,16 @@ export function CharacterBonePoseOverlay({
               className="character-bone-joint"
               data-testid={`character-bone-joint-${joint.boneId}`}
               data-bone-id={joint.boneId}
-              data-selected={selected ? 'true' : 'false'}
+              data-selected={groupSelected ? 'true' : 'false'}
               data-canvas-interactive-chrome="true"
               aria-label={`${label}：拖动旋转骨骼`}
               title={`${label}：拖动旋转骨骼`}
               style={markerStyle(joint.head, scale)}
-              onPointerDown={(event) => {
-                onSelectBone(joint.boneId);
-                startDrag(event, bone, 'rotate');
+              onPointerDown={(event) => selectAndStart(event, 'rotate')}
+              onClick={(event) => {
+                if (scopedSelection && event.detail === 0) onSelectBone(joint.boneId, {
+                  toggle: event.ctrlKey || event.metaKey, extend: event.shiftKey,
+                });
               }}
               onPointerMove={(event) => moveDrag(event)}
               onPointerUp={(event) => finishDrag(event, true)}
@@ -599,7 +678,7 @@ export function CharacterBonePoseOverlay({
                 className="character-bone-translate"
                 data-testid={`character-bone-translate-${joint.boneId}`}
                 data-bone-id={joint.boneId}
-                data-selected={selected ? 'true' : 'false'}
+                data-selected={groupSelected ? 'true' : 'false'}
                 data-canvas-interactive-chrome="true"
                 aria-label={`${label}：拖动平移骨骼`}
                 title={`${label}：拖动平移骨骼`}
@@ -607,10 +686,7 @@ export function CharacterBonePoseOverlay({
                   { x: joint.head.x, y: joint.head.y + translateOffset },
                   scale,
                 )}
-                onPointerDown={(event) => {
-                  onSelectBone(joint.boneId);
-                  startDrag(event, bone, 'translate');
-                }}
+                onPointerDown={(event) => selectAndStart(event, 'translate')}
                 onPointerMove={(event) => moveDrag(event)}
                 onPointerUp={(event) => finishDrag(event, true)}
                 onPointerCancel={(event) => finishDrag(event, false)}

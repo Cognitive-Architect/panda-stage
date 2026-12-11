@@ -85,7 +85,7 @@ export class CharacterBonePoseGesture {
     const { changed } = this.editor.editProjectWithResult(
       () => ({ project: candidate, value: undefined }),
       {
-        label: '摆骨骼姿势',
+        label: this.input.autoKey === false ? '编辑实例骨骼基础姿势' : '摆骨骼姿势',
         guard: {
           snapshot: this.before,
           projectInstanceId: this.instanceId,

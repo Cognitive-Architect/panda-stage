@@ -199,6 +199,7 @@ export interface DialogueAudioScheduleRowInput {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
+  readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
   readonly audioAssetId: string;
   /** Explicit source start offset in ms (defaults to 0). */
@@ -210,6 +211,8 @@ export interface DialogueAudioScheduleRowInput {
 export interface PlanDialogueAudioScheduleInput {
   readonly shotId: string;
   readonly startMs: number;
+  readonly gapMs?: number;
+  readonly overlap?: boolean;
   readonly rows: readonly DialogueAudioScheduleRowInput[];
 }
 
@@ -219,6 +222,7 @@ export interface PlannedDialogueAudioRow {
   readonly text: string;
   readonly speakerType: DialogueSpeakerType;
   readonly characterId?: string;
+  readonly speakerLayerId?: string;
   readonly existingDialogueId?: string;
   readonly audioAssetId: string;
   readonly sourceStartMs: number;
@@ -893,6 +897,10 @@ export class AutoSubtitleAudioService {
         message: '当前排轴起点无效，请重新定位播放头。',
       });
     }
+    const gapMs = input.gapMs ?? 0;
+    if (!Number.isSafeInteger(gapMs) || gapMs < 0) {
+      blockers.push({ code: 'INVALID_START_TIME', message: '对白间隔须为非负整数毫秒。' });
+    }
     if (input.rows.length === 0) {
       blockers.push({
         code: 'EMPTY_BATCH',
@@ -1036,7 +1044,7 @@ export class AutoSubtitleAudioService {
       const conflict = existingTimedDialogues.find(
         (dialogue) => cursor < dialogue.endMs && endMs > dialogue.startMs,
       );
-      if (conflict) {
+      if (conflict && !input.overlap) {
         blockers.push({
           code: 'DIALOGUE_OVERLAP',
           message: `第 ${row.sourceLineNumber} 行（${formatAudioDurationMs(cursor)}–${formatAudioDurationMs(endMs)}）与已有字幕（${formatAudioDurationMs(conflict.startMs)}–${formatAudioDurationMs(conflict.endMs)}）重叠，请移动播放头或调整已有字幕。`,
@@ -1058,6 +1066,7 @@ export class AutoSubtitleAudioService {
         text: trimmedText,
         speakerType: row.speakerType,
         ...(row.characterId ? { characterId: row.characterId } : {}),
+        ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
@@ -1068,12 +1077,12 @@ export class AutoSubtitleAudioService {
         startMs: cursor,
         endMs,
       });
-      cursor = endMs;
+      cursor = input.overlap ? input.startMs : endMs + gapMs;
     }
 
     const ready =
       blockers.length === 0 && plannedRows.length === input.rows.length;
-    const endMs = ready ? cursor : input.startMs;
+    const endMs = ready ? plannedRows.reduce((end, row) => Math.max(end, row.endMs), input.startMs) : input.startMs;
     const totalDurationMs = ready ? endMs - input.startMs : 0;
     const needsShotExtension = ready && endMs > shot.durationMs;
 
@@ -1141,6 +1150,7 @@ export class AutoSubtitleAudioService {
             : {}),
           speakerType: row.speakerType,
           ...(row.characterId ? { characterId: row.characterId } : {}),
+          ...(row.speakerLayerId ? { speakerLayerId: row.speakerLayerId } : {}),
           text: row.text,
           startMs: row.startMs,
           endMs: row.endMs,

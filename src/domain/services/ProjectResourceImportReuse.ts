@@ -748,7 +748,11 @@ function compareBodyPoses(
   for (let i = 0; i < s.length; i += 1) {
     const sp = s[i]!;
     const tp = t[i]!;
-    if (sp.name !== tp.name || sp.parts.length !== tp.parts.length) return false;
+    if (
+      sp.name !== tp.name ||
+      sp.parts.length !== tp.parts.length ||
+      !stableJsonEqual(sp.bones, tp.bones)
+    ) return false;
     for (let j = 0; j < sp.parts.length; j += 1) {
       const spe = sp.parts[j]!;
       const tpe = tp.parts[j]!;

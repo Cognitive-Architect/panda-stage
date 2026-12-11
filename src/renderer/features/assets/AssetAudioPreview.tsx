@@ -5,11 +5,13 @@ import { DecorativeIcon, IconButton } from '../../ui';
 
 type PreviewState = 'idle' | 'loading' | 'playing' | 'paused' | 'error';
 
-export function AssetAudioPreview({ projectRoot, assetId, sha256, name, onClose }: {
+export function AssetAudioPreview({ projectRoot, assetId, sha256, name, startMs = 0, endMs, onClose }: {
   projectRoot: string;
   assetId: string;
   sha256: string;
   name: string;
+  startMs?: number;
+  endMs?: number;
   onClose(): void;
 }): React.JSX.Element {
   const [state, setState] = useState<PreviewState>('idle');
@@ -65,19 +67,28 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, onClose 
       const onPause = () => { if (isCurrent() && !element.ended) setState('paused'); };
       const onEnd = () => { if (isCurrent()) { stop(); onClose(); } };
       const onError = () => { if (isCurrent()) fail('此音频无法播放，请检查文件后重试。'); };
+      const onMetadata = () => {
+        if (!isCurrent()) return;
+        element.currentTime = Math.min(startMs / 1000, element.duration);
+        updatePosition();
+      };
       const updatePosition = () => {
+        if (isCurrent() && endMs !== undefined && element.currentTime * 1000 >= endMs) {
+          onEnd();
+          return;
+        }
         if (isCurrent() && Number.isFinite(element.duration)) {
           setPosition({ current: element.currentTime * 1000, duration: element.duration * 1000 });
         }
       };
-      element.addEventListener('loadedmetadata', updatePosition);
+      element.addEventListener('loadedmetadata', onMetadata);
       element.addEventListener('timeupdate', updatePosition);
       element.addEventListener('playing', onPlay);
       element.addEventListener('pause', onPause);
       element.addEventListener('ended', onEnd);
       element.addEventListener('error', onError);
       player.current = { element, dispose: () => {
-        element.removeEventListener('loadedmetadata', updatePosition);
+        element.removeEventListener('loadedmetadata', onMetadata);
         element.removeEventListener('timeupdate', updatePosition);
         element.removeEventListener('playing', onPlay);
         element.removeEventListener('pause', onPause);
@@ -93,7 +104,7 @@ export function AssetAudioPreview({ projectRoot, assetId, sha256, name, onClose 
     } catch {
       if (isCurrent()) fail('无法播放此音频，请检查文件后重试。');
     }
-  }, [assetId, onClose, projectRoot, sha256, stop]);
+  }, [assetId, endMs, onClose, projectRoot, sha256, startMs, stop]);
 
   useEffect(() => {
     let cancelled = false;

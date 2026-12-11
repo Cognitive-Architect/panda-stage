@@ -11,7 +11,7 @@ import {
 } from '../../../domain';
 import { animationTargetIdentity } from '../../../domain';
 
-export type ValueGraphUnitGroup = 'position' | 'rotation' | 'scale';
+export type ValueGraphUnitGroup = 'position' | 'rotation' | 'scale' | 'opacity' | 'visibility';
 
 export interface ValueGraphPoint {
   readonly timeMs: number;
@@ -44,6 +44,8 @@ export const GRAPH_PROPERTY_COLORS: Readonly<Record<AnimationProperty, string>> 
   'transform.rotationDeg': '#f2b65c',
   'transform.scaleX': '#54cdf3',
   'transform.scaleY': '#b69bf2',
+  'appearance.opacity': '#ef88bb',
+  'appearance.visible': '#7fb4e8',
 };
 
 export const GRAPH_PROPERTY_LABELS: Readonly<Record<AnimationProperty, string>> = {
@@ -52,6 +54,8 @@ export const GRAPH_PROPERTY_LABELS: Readonly<Record<AnimationProperty, string>> 
   'transform.rotationDeg': '旋转',
   'transform.scaleX': '缩放 X',
   'transform.scaleY': '缩放 Y',
+  'appearance.opacity': '不透明度',
+  'appearance.visible': '显隐',
 };
 
 export const GRAPH_PROPERTY_UNITS: Readonly<Record<AnimationProperty, string>> = {
@@ -60,6 +64,8 @@ export const GRAPH_PROPERTY_UNITS: Readonly<Record<AnimationProperty, string>> =
   'transform.rotationDeg': '°',
   'transform.scaleX': '×',
   'transform.scaleY': '×',
+  'appearance.opacity': '',
+  'appearance.visible': '',
 };
 
 export const GRAPH_BEZIER_PRESETS: ReadonlyArray<{
@@ -86,6 +92,8 @@ export function propertyUnitGroup(property: AnimationProperty): ValueGraphUnitGr
     case 'transform.scaleX':
     case 'transform.scaleY':
       return 'scale';
+    case 'appearance.opacity': return 'opacity';
+    case 'appearance.visible': return 'visibility';
   }
 }
 
@@ -102,7 +110,7 @@ export function collectShotGraphCurveTracks(shot: Shot): ValueGraphCurveTrack[] 
   for (const layer of shot.layers) {
     const tracks = collectLayerAnimationTracks(layer);
     for (const track of tracks) {
-      if (track.keys.length === 0) continue;
+      if (track.keys.length === 0 || track.property === 'appearance.visible') continue;
       const targetId = animationTargetIdentity(track.target);
       result.push({
         curveId: `${layer.id}|${targetId}|${track.property}`,

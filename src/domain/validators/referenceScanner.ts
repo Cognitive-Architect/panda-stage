@@ -9,6 +9,8 @@ export type AssetReferenceKind =
   | 'character-body'
   | 'character-head'
   | 'character-part'
+  | 'character-part-instance'
+  | 'character-part-attachment'
   | 'character-expression'
   | 'character-mouth'
   | 'shot-background'
@@ -214,8 +216,39 @@ export function scanAssetReferences(
     }
   });
 
+  const scanPartInstance = (
+    layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
+  ): void => {
+    for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
+      if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
+        references.push({
+          kind: 'character-part-instance',
+          path: `${layerPath}.characterPartOverrides.${partId}.visual.source.assetId`,
+          label: `${label}的角色实例“${layer.name}”部件素材`,
+        });
+      }
+    }
+  };
+
+  const scanPartAttachments = (
+    events: Project['shots'][number]['timelineEvents'], path: string, label: string,
+  ): void => {
+    events.forEach((event, eventIndex) => {
+      if (event.type !== 'character-part-attachment' || event.attachment.kind !== 'source') return;
+      const { source } = event.attachment.visual;
+      if (source.kind !== 'image' || source.assetId !== assetId) return;
+      references.push({
+        kind: 'character-part-attachment',
+        path: `${path}.timelineEvents[${eventIndex}].attachment.visual.source.assetId`,
+        label: `${label}的角色部件切换关键帧`,
+      });
+    });
+  };
+
   project.shots.forEach((shot, shotIndex) => {
+    scanPartAttachments(shot.timelineEvents, `shots[${shotIndex}]`, `镜头“${shot.name}”`);
     shot.layers.forEach((layer, layerIndex) => {
+      scanPartInstance(layer, `shots[${shotIndex}].layers[${layerIndex}]`, `镜头“${shot.name}”`);
       if (layer.source.kind === 'video') {
         if (layer.source.assetId === assetId) {
           references.push({
@@ -249,6 +282,14 @@ export function scanAssetReferences(
       });
     });
 
+    shot.dialogues.forEach((dialogue, dialogueIndex) => {
+      if (dialogue.preparedAudio?.assetId !== assetId) return;
+      references.push({
+        kind: 'dialogue-audio',
+        path: `shots[${shotIndex}].dialogues[${dialogueIndex}].preparedAudio.assetId`,
+        label: `镜头“${shot.name}”的待安排对白“${dialoguePreview(dialogue.text)}”`,
+      });
+    });
     shot.audioClips.forEach((clip, clipIndex) => {
       if (clip.assetId !== assetId) return;
       references.push({
@@ -289,7 +330,9 @@ export function scanAssetReferences(
 
   project.shotTemplates?.forEach((template, templateIndex) => {
     const snapshot = template.snapshot;
+    scanPartAttachments(snapshot.timelineEvents, `shotTemplates[${templateIndex}].snapshot`, `镜头模板“${template.name}”`);
     snapshot.layers.forEach((layer, layerIndex) => {
+      scanPartInstance(layer, `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}]`, `镜头模板“${template.name}”`);
       if (layer.source.kind === 'video') {
         if (layer.source.assetId === assetId) {
           references.push({
@@ -354,6 +397,8 @@ export type AnimationDefinitionReferenceKind =
   | 'character-talking'
   | 'character-action'
   | 'character-part'
+  | 'character-part-instance'
+  | 'character-part-attachment'
   | 'animation-segment';
 
 export interface AnimationDefinitionReference {
@@ -388,6 +433,15 @@ export function scanAnimationDefinitionReferences(
           label: `${label}的${isBackground ? '背景' : '动画'}图层“${layer.name}”`,
         });
       }
+      for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
+        if (visual?.source.kind === 'fla-graphic' && visual.source.animationId === animationId) {
+          references.push({
+            kind: 'character-part-instance',
+            path: `${path}.layers[${layerIndex}].characterPartOverrides.${partId}.visual.source.animationId`,
+            label: `${label}的角色实例“${layer.name}”部件素材`,
+          });
+        }
+      }
       const clip = layer.shotMotion;
       if (clip?.adaptiveBasis) {
         clip.adaptiveBasis.parts.forEach(({ visualSource }, basisIndex) => {
@@ -409,6 +463,16 @@ export function scanAnimationDefinitionReferences(
       }
     });
     content.timelineEvents.forEach((event, eventIndex) => {
+      if (event.type === 'character-part-attachment' && event.attachment.kind === 'source') {
+        const { source } = event.attachment.visual;
+        if (source.kind === 'fla-graphic' && source.animationId === animationId) {
+          references.push({
+            kind: 'character-part-attachment',
+            path: `${path}.timelineEvents[${eventIndex}].attachment.visual.source.animationId`,
+            label: `${label}的角色部件切换关键帧`,
+          });
+        }
+      }
       if (
         (event.type === 'graphic-frame' || event.type === 'graphic-playback') &&
         event.animationId === animationId

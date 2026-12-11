@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DialogueService,
   ProjectSchema,
   ShotService,
   type AudioAsset,
@@ -10,6 +11,9 @@ import {
   type Project,
 } from '../../src/domain';
 import { DialogueAuthoringDraft } from '../../src/renderer/features/dialogue/dialogueAuthoringDraft';
+import { DialogueSheet, type DialogueSheetProps } from '../../src/renderer/features/dialogue/DialogueSheet';
+import { DialogueInspector } from '../../src/renderer/features/dialogue/DialogueInspector';
+import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
 import { DialogueBatchPaste } from '../../src/renderer/features/dialogue/DialogueBatchPaste';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { dialogueStore } from '../../src/renderer/stores/dialogueStore';
@@ -357,4 +361,306 @@ describe('WF-01 DialogueBatchPaste R1 & R2 UI regressions', () => {
     });
     expect(selectByTestId('dialogue-batch-audio-2').value).toBe(audio3.id);
   });
+});
+
+it('commits only valid new untimed rows and leaves unresolved source intact', async () => {
+  const projectRoot = 'D:/p63-plain-partial.pandastage';
+  editorProjectStore.open(projectRoot, makeProject([]));
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  draft.setBatchRaw('熊猫：先写这一句\n未知角色：我稍后确认');
+  const onSuccess = vi.fn();
+  const onPartialSuccess = vi.fn();
+  await act(async () => root.render(createElement(DialogueBatchPaste, { draft, onSuccess, onPartialSuccess })));
+  expect(buttonByTestId('dialogue-batch-commit').disabled).toBe(false);
+  await act(async () => buttonByTestId('dialogue-batch-commit').click());
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues)
+    .toMatchObject([{ text: '先写这一句', startMs: 0, endMs: 0 }]);
+  expect(draft.getSnapshot().batchRaw).toBe('未知角色：我稍后确认');
+  expect(onSuccess).not.toHaveBeenCalled();
+  expect(onPartialSuccess).toHaveBeenCalledOnce();
+  await act(async () => { editorProjectStore.undo(); });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toHaveLength(0);
+});
+
+it('loads a formal line with its stable identity and current binding, not the numbered auto-match', async () => {
+  const suggested = makeAudio(1, '1_熊猫');
+  const confirmed = makeAudio(2, '导演确认');
+  const projectRoot = 'D:/p63-formal-line.pandastage';
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([suggested, confirmed]), {
+    shotId: IDS.shot,
+    lines: [{ text: '沿用我的录音', audioAssetId: confirmed.id, characterId: IDS.character,
+      startMs: 2500, endMs: 3200, offsetMs: 200 }],
+  }).project;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, { draft, onSuccess: vi.fn() })));
+  const load = [...container.querySelectorAll('button')].find((button) => button.textContent === '载入当前镜头对白');
+  await act(async () => load!.click());
+  expect(selectByTestId('dialogue-batch-audio-1').value).toBe(confirmed.id);
+  expect(buttonByTestId('dialogue-batch-commit').disabled).toBe(true);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+  await act(async () => buttonByTestId('dialogue-batch-audio-commit').click());
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.dialogues.map(({ id }) => id)).toEqual(project.shots[0]!.dialogues.map(({ id }) => id));
+  expect(shot.audioClips).toMatchObject([{ assetId: confirmed.id, offsetMs: 200 }]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('#1653 opens the selected formal rows only and applies presentation in one Undo', async () => {
+  const projectRoot = 'D:/p63-selected-formal.pandastage';
+  const audio = makeAudio(2, '确认录音');
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([audio]), {
+    shotId: IDS.shot,
+    lines: [0, 1, 2].map((index) => ({ text: `台词 ${index}`, audioAssetId: audio.id,
+      characterId: IDS.character, startMs: index * 1000, endMs: index * 1000 + 500 })),
+  }).project;
+  const [a, , c] = project.shots[0]!.dialogues;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, {
+    draft, onSuccess: vi.fn(), initialFormalIds: [a!.id, c!.id],
+  })));
+  expect(draft.getSnapshot().batchRaw).toContain('台词 0');
+  expect(draft.getSnapshot().batchRaw).not.toContain('台词 1');
+  expect(draft.getSnapshot().batchRaw).toContain('台词 2');
+  const caption = container.querySelector<HTMLSelectElement>('select[name="caption"]')!;
+  caption.value = 'hide';
+  const apply = [...container.querySelectorAll('button')].find(({ textContent }) => textContent === '应用行编辑')!;
+  await act(async () => apply.click());
+  const changed = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(changed.dialogues.map(({ subtitleHidden }) => subtitleHidden)).toEqual([true, undefined, true]);
+  expect(changed.audioClips).toEqual(project.shots[0]!.audioClips);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  await act(async () => { editorProjectStore.undo(); });
+  expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(project.shots[0]!.dialogues);
+});
+
+it('#1653 keeps both daily lists mounted while selecting and opens the separate Inspector only on demand', async () => {
+  const service = new DialogueService();
+  let project = service.createMany(makeProject([]), {
+    shotId: IDS.shot, pointTimeMs: 0,
+    lines: [{ characterId: IDS.character, text: '待安排' }, { characterId: IDS.character, text: '已安排' }],
+  });
+  const [pending, arranged] = project.shots[0]!.dialogues;
+  project = service.setTiming(project, { shotId: IDS.shot, dialogueId: arranged!.id, startMs: 500, endMs: 1200 });
+  editorProjectStore.open('D:/p63-daily-lists.pandastage', project);
+  shotStore.select(IDS.shot);
+  const openInspector = vi.fn();
+  await act(async () => root.render(createElement<DialogueSheetProps>(DialogueSheet, {
+    presentation: 'right-workspace', unifiedTaskTray: true, onOpenDialogueInspector: openInspector,
+  })));
+  await act(async () => container.querySelector<HTMLButtonElement>('.dialogue-scheduled-row')!.click());
+  expect(dialogueSelectionStore.getSelectedDialogueId()).toBe(arranged!.id);
+  expect(container.querySelector('.dialogue-pending-tray-list')).not.toBeNull();
+  expect(container.querySelector('[data-testid="timeline-subtitle-editor"]')).toBeNull();
+  expect(timelineUiStore.getSnapshot().currentTimeMs).toBe(0);
+  await act(async () => buttonByTestId('dialogue-untimed-select').click());
+  expect(dialogueSelectionStore.getSelectedDialogueId()).toBe(pending!.id);
+  expect(container.querySelector('.dialogue-scheduled-row')).not.toBeNull();
+  const properties = [...container.querySelectorAll('button')].find(button => button.textContent === '对白属性');
+  await act(async () => properties!.click());
+  expect(openInspector).toHaveBeenCalledOnce();
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(0);
+});
+
+it('#1653 edits assigned playback position and both source boundaries from the mounted Inspector', async () => {
+  const audio = makeAudio(3, '正式录音', 2000);
+  const service = new DialogueService();
+  let project = service.createManyTimedWithAudio(makeProject([audio]), {
+    shotId: IDS.shot, lines: [{ characterId: IDS.character, text: '保持字幕', audioAssetId: audio.id,
+      startMs: 200, endMs: 900, offsetMs: 20 }],
+  }).project;
+  const line = project.shots[0]!.dialogues[0]!;
+  project = service.update(project, { shotId: IDS.shot, dialogueId: line.id,
+    audioDurationMode: 'manual', subtitleWindow: { startMs: 400, endMs: 1200 } });
+  editorProjectStore.open('D:/p63-assigned-voice.pandastage', project);
+  shotStore.select(IDS.shot);
+  dialogueSelectionStore.select(line.id);
+  await act(async () => root.render(createElement(DialogueInspector, { dialogueId: line.id, presentation: 'properties' })));
+  const sourceStart = container.querySelector<HTMLInputElement>('input[name="sourceStart"]')!;
+  const form = sourceStart.closest('form')!;
+  await act(async () => {
+    form.querySelector<HTMLInputElement>('input[name="start"]')!.value = '1.1';
+    sourceStart.value = '0.3';
+    form.querySelector<HTMLInputElement>('input[name="sourceEnd"]')!.value = '0.75';
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  });
+  const shot = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot.audioClips[0]).toMatchObject({ startMs: 1100, endMs: 1550, offsetMs: 300, assetId: audio.id });
+  expect(shot.dialogues[0]).toMatchObject({ startMs: 200, endMs: 900, subtitleWindow: { startMs: 400, endMs: 1200 } });
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+});
+
+it('#1653 F07-R1 rebases formal speaker and voice after consecutive actions without rewriting unchanged fields', async () => {
+  const projectRoot = 'D:/p63-continuous-formal.pandastage';
+  const originalVoice = makeAudio(1, '原配音', 500);
+  const nextVoice = makeAudio(2, '新版配音', 800);
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([originalVoice, nextVoice]), {
+    shotId: IDS.shot,
+    lines: [1000, 2000, 3000].map((startMs) => ({ text: '重复台词', audioAssetId: originalVoice.id,
+      characterId: IDS.character, startMs, endMs: startMs + 300, offsetMs: 100 })),
+  }).project;
+  const originalShot = project.shots[0]!;
+  const [a, excluded, b] = originalShot.dialogues;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, {
+    draft, onSuccess: vi.fn(), initialFormalIds: [a!.id, b!.id],
+  })));
+  const initialRows = [...container.querySelectorAll('[data-testid="dialogue-batch-line"]')];
+  const shot = () => editorProjectStore.getSnapshot()!.project.shots[0]!;
+  const pick = (name: string, value: string) => { container.querySelector<HTMLSelectElement>(`select[name="${name}"]`)!.value = value; };
+  const click = async (label: string) => await act(async () => {
+    [...container.querySelectorAll('button')].find(({ textContent }) => textContent === label)!.click();
+  });
+
+  pick('speaker', TIGER_ID);
+  await click('应用行编辑');
+  expect(shot().dialogues.map(({ characterId }) => characterId)).toEqual([TIGER_ID, IDS.character, TIGER_ID]);
+  expect(draft.getSnapshot().batchRaw).toBe('老虎：重复台词\n老虎：重复台词');
+  expect([...container.querySelectorAll('[data-testid="dialogue-batch-line"]')]).toEqual(initialRows);
+  pick('speaker', '');
+  pick('style', originalShot.defaultSubtitleStyleId);
+  await click('应用行编辑');
+  expect(shot().dialogues.map(({ characterId, subtitleStyleInherits }) => [characterId, subtitleStyleInherits]))
+    .toEqual([[TIGER_ID, undefined], [IDS.character, true], [TIGER_ID, undefined]]);
+
+  await act(async () => {
+    const line = container.querySelector<HTMLInputElement>('input[aria-label="第 1 行对白"]')!;
+    line.focus();
+    line.value = '老虎：新台词';
+    line.blur();
+  });
+  await changeSelect('dialogue-batch-audio-1', nextVoice.id);
+  for (const [index, value] of [150, 650].entries()) {
+    await act(async () => {
+      const input = container.querySelectorAll<HTMLInputElement>('[data-testid="dialogue-batch-audio-row-1"] input')[index]!;
+      input.focus();
+      input.value = String(value);
+      input.blur();
+    });
+  }
+  await click('应用配音匹配');
+  expect(shot().dialogues[0]!.text).toBe(a!.text);
+  expect(draft.getSnapshot().batchRaw).toBe('老虎：新台词\n老虎：重复台词');
+  const updatedClip = shot().audioClips.find(({ id }) => id === shot().dialogues[0]!.audioClipId);
+  expect(updatedClip).toMatchObject({ assetId: nextVoice.id, offsetMs: 150, startMs: 1000, endMs: 1500 });
+  expect(selectByTestId('dialogue-batch-audio-1').value).toBe(nextVoice.id);
+
+  pick('style', '');
+  pick('caption', 'hide');
+  pick('automatic', 'off');
+  await click('应用行编辑');
+  expect(shot().dialogues).toMatchObject([
+    { id: a!.id, characterId: TIGER_ID, text: '新台词', subtitleHidden: true, autoSpeechDisabled: true },
+    excluded!,
+    { id: b!.id, characterId: TIGER_ID, text: '重复台词', subtitleHidden: true, autoSpeechDisabled: true },
+  ]);
+  expect(shot().audioClips.find(({ id }) => id === shot().dialogues[0]!.audioClipId)).toEqual(updatedClip);
+
+  pick('speaker', IDS.character);
+  await click('应用行编辑');
+  expect(shot().dialogues.map(({ characterId }) => characterId)).toEqual([IDS.character, IDS.character, IDS.character]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+  await click('应用行编辑');
+  await click('应用配音匹配');
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(5);
+  await act(async () => { editorProjectStore.undo(); });
+  expect(shot().dialogues.map(({ characterId }) => characterId)).toEqual([TIGER_ID, IDS.character, TIGER_ID]);
+  pick('caption', 'show');
+  await click('应用行编辑');
+  expect(shot().dialogues[0]!.subtitleHidden).toBe(true);
+  expect(container.textContent).toContain('已有对白或工程已变化，请重新载入所选对白。');
+});
+
+it('#1653 F07-R1 keeps the rejected row draft during partial success and lets it be corrected in place', async () => {
+  const projectRoot = 'D:/p63-partial-formal.pandastage';
+  const originalVoice = makeAudio(1, '短配音', 500);
+  const longVoice = makeAudio(2, '长配音', 1400);
+  const project = new DialogueService().createManyTimedWithAudio(makeProject([originalVoice, longVoice]), {
+    shotId: IDS.shot,
+    lines: [1000, 19_500].map((startMs, index) => ({ text: `台词 ${index}`, audioAssetId: originalVoice.id,
+      characterId: IDS.character, startMs, endMs: startMs + 300 })),
+  }).project;
+  editorProjectStore.open(projectRoot, project);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, {
+    draft, onSuccess: vi.fn(), initialFormalIds: project.shots[0]!.dialogues.map(({ id }) => id),
+  })));
+  // Each line uses its own requested recording; only the second placement is out of bounds.
+  await changeSelect('dialogue-batch-audio-1', longVoice.id);
+  await changeSelect('dialogue-batch-audio-2', longVoice.id);
+  const speaker = container.querySelector<HTMLSelectElement>('select[name="speaker"]')!;
+  speaker.value = TIGER_ID;
+  const apply = [...container.querySelectorAll('button')].find(({ textContent }) => textContent === '应用行编辑')!;
+  await act(async () => apply.click());
+  const shot = () => editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(shot().dialogues.map(({ characterId }) => characterId)).toEqual([TIGER_ID, IDS.character]);
+  expect(draft.getSnapshot().batchRaw).toBe('老虎：台词 0\n熊猫：台词 1');
+  expect(selectByTestId('dialogue-batch-audio-2').value).toBe(longVoice.id);
+  expect(shot().audioClips.map(({ assetId }) => assetId)).toEqual([longVoice.id, originalVoice.id]);
+  expect(container.textContent).toContain('第 2 行：镜头放不下新配音的完整时长');
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+
+  await changeSelect('dialogue-batch-audio-2', originalVoice.id);
+  await act(async () => apply.click());
+  expect(shot().dialogues.map(({ characterId }) => characterId)).toEqual([TIGER_ID, TIGER_ID]);
+  expect(shot().audioClips.map(({ assetId }) => assetId)).toEqual([longVoice.id, originalVoice.id]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
+});
+
+it('#1653 F07-R1 displays the current instance and does not consume a pending instance pick on voice-only apply', async () => {
+  const projectRoot = 'D:/p63-formal-instance.pandastage';
+  const audio = makeAudio(1, '配音');
+  const project = makeProject([audio]);
+  const originalShot = project.shots[0]!;
+  const duplicateId = '60000000-0000-4000-8000-000000000100';
+  originalShot.layers.push({
+    ...originalShot.layers.find(({ id }) => id === IDS.layerChar)!,
+    id: duplicateId, name: '另一只熊猫', zIndex: 4,
+  });
+  const seeded = new DialogueService().createManyTimedWithAudio(project, {
+    shotId: IDS.shot, lines: [{ text: '保留实例', audioAssetId: audio.id, characterId: IDS.character,
+      speakerLayerId: duplicateId, startMs: 1000, endMs: 1500 }],
+  }).project;
+  const dialogueId = seeded.shots[0]!.dialogues[0]!.id;
+  editorProjectStore.open(projectRoot, seeded);
+  shotStore.select(IDS.shot);
+  const draft = new DialogueAuthoringDraft();
+  draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+  await act(async () => root.render(createElement(DialogueBatchPaste, {
+    draft, onSuccess: vi.fn(), initialFormalIds: [dialogueId],
+  })));
+  const picker = () => [...container.querySelectorAll('select')].find((select) =>
+    [...select.options].some(({ value }) => value === duplicateId),
+  )!;
+  const binding = () => editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues[0]!.speakerLayerId;
+  const click = async (label: string) => await act(async () => {
+    [...container.querySelectorAll('button')].find(({ textContent }) => textContent === label)!.click();
+  });
+  expect(picker().value).toBe(duplicateId);
+  await act(async () => {
+    picker().value = IDS.layerChar;
+    picker().dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await click('应用配音匹配');
+  expect(binding()).toBe(duplicateId);
+  expect(picker().value).toBe(IDS.layerChar);
+  await click('应用行编辑');
+  expect(binding()).toBe(IDS.layerChar);
+  expect(picker().value).toBe(IDS.layerChar);
+  container.querySelector<HTMLSelectElement>('select[name="caption"]')!.value = 'hide';
+  await click('应用行编辑');
+  expect(binding()).toBe(IDS.layerChar);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(2);
 });

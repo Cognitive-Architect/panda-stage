@@ -1,32 +1,37 @@
 import { z } from 'zod';
-import { PROJECT_SCHEMA_VERSION } from '../constants';
+import { PROJECT_SCHEMA_VERSION, READABLE_PROJECT_SCHEMA_VERSIONS } from '../constants';
 import { ProjectSchema, type Project } from '../models/project';
 import { upgradeV48ShotMotion } from './shot-motion-v48';
 
-export type DetectedSchemaVersion = 48 | 49 | typeof PROJECT_SCHEMA_VERSION;
+const ReadableSchemaVersion = z.literal(READABLE_PROJECT_SCHEMA_VERSIONS);
+const ProjectEnvelope = z.looseObject({ schemaVersion: z.unknown() });
+
+export type DetectedSchemaVersion = typeof READABLE_PROJECT_SCHEMA_VERSIONS[number];
 
 export class UnsupportedSchemaVersionError extends Error {
   constructor(readonly receivedVersion: unknown) {
     super(
-      `Unsupported project schemaVersion: ${String(receivedVersion)}. Supported versions are 48, 49, and ${PROJECT_SCHEMA_VERSION}.`,
+      `Unsupported project schemaVersion: ${String(receivedVersion)}. Supported versions are ${READABLE_PROJECT_SCHEMA_VERSIONS.join(', ')}.`,
     );
     this.name = 'UnsupportedSchemaVersionError';
   }
 }
 
 export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
-  const envelope = z.looseObject({ schemaVersion: z.unknown() }).safeParse(input);
+  const envelope = ProjectEnvelope.safeParse(input);
   const version = envelope.success ? envelope.data.schemaVersion : undefined;
-  if (version !== 48 && version !== 49 && version !== PROJECT_SCHEMA_VERSION) {
-    throw new UnsupportedSchemaVersionError(version);
-  }
-  return version;
+  const parsed = ReadableSchemaVersion.safeParse(version);
+  if (!parsed.success) throw new UnsupportedSchemaVersionError(version);
+  return parsed.data;
 }
 
-/** Upgrade V48/V49 projects on read to the single shotMotion V52 model and validate the result. */
+/** Normalize legacy motion, then validate the current Project model without rewriting files on read. */
 export function migrateProject(input: unknown): Project {
   const version = detectSchemaVersion(input);
-  return ProjectSchema.parse(
-    version === 48 || version === 49 ? upgradeV48ShotMotion(input) : input,
-  );
+  if (version === 48 || version === 49) return ProjectSchema.parse(upgradeV48ShotMotion(input));
+  // V53–V56 add optional Part overrides, attachment keys, appearance edits,
+  // and Bone poses. Old data needs no synthesized records.
+  return ProjectSchema.parse(version !== PROJECT_SCHEMA_VERSION
+    ? { ...ProjectEnvelope.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION }
+    : input);
 }

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { AlertTriangle, Volume2, X } from 'lucide-react';
 import {
   BATCH_EVENT_TYPE_LABEL,
+  BATCH_POINT_EVENT_TYPE_LABEL,
   isBatchShiftableEvent,
   layerCompositeKeyTimes,
   type BatchLayerMotionSpanRef,
@@ -93,9 +94,7 @@ type PreviewResult =
 
 const EVENT_TYPE_FALLBACK_LABEL: Record<TimelineEvent['type'], string> = {
   ...BATCH_EVENT_TYPE_LABEL,
-  expression: '表情',
-  flip: '翻转',
-  visibility: '显示',
+  ...BATCH_POINT_EVENT_TYPE_LABEL,
   'mouth-cue': '口型点',
   'mouth-pose': '口型段',
   'graphic-frame': '元件定格',
@@ -529,6 +528,10 @@ export function BatchTimeEditPanel({
           const mixedPlan = planMixedTimelineShift(project, shot.id, timeSelection, parsedDeltaMs, { sharedClipPolicy });
           const ranges = timeSelection.flatMap((item) => {
             if (item.kind === 'property-key') return [item.timeMs];
+            if (item.kind === 'part-attachment') {
+              const entry = shot.timelineEvents.find((event) => event.type === 'character-part-attachment' && event.id === item.eventId);
+              return entry ? [entry.startMs] : [];
+            }
             if (item.kind !== 'clip') return [];
             const entry = item.clipKind === 'dialogue'
               ? shot.dialogues.find(({ id }) => id === item.clipId)
@@ -538,13 +541,16 @@ export function BatchTimeEditPanel({
             return entry ? [entry.startMs, 'endMs' in entry && typeof entry.endMs === 'number' ? entry.endMs : entry.startMs] : [];
           });
           const cross = mixedPlan.crossTypePlan;
+          const pointOnly = timeSelection.every((item) => item.kind === 'part-attachment');
           return {
             ok: true, mode: 'shift', mixedPlan, requestedDeltaMs: parsedDeltaMs,
             effectiveDeltaMs: mixedPlan.effectiveDeltaMs,
             deltaFrames: mixedPlan.discreteKeyPlan?.deltaFrames,
-            frameSnapped: mixedPlan.discreteKeyPlan !== null,
-            earliestStartMs: ranges.length ? Math.min(...ranges) + mixedPlan.effectiveDeltaMs : 0,
-            latestEndMs: ranges.length ? Math.max(...ranges) + mixedPlan.effectiveDeltaMs : 0,
+            frameSnapped: mixedPlan.frameSnapped,
+            earliestStartMs: pointOnly ? cross?.earliestStartMs ?? 0
+              : ranges.length ? Math.min(...ranges) + mixedPlan.effectiveDeltaMs : 0,
+            latestEndMs: pointOnly ? cross?.latestEndMs ?? 0
+              : ranges.length ? Math.max(...ranges) + mixedPlan.effectiveDeltaMs : 0,
             changedCount: mixedPlan.changed ? mixedPlan.totalParticipants : 0,
             dialogueCount: cross?.dialoguePlan?.entries.length ?? 0,
             actionCount: cross?.actionPlan?.entries.length ?? 0,

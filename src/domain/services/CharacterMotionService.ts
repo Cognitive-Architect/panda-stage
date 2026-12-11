@@ -14,6 +14,8 @@ import {
   targetCompositeKeyEasing,
   upsertTargetKeyValues,
   type TargetRetimePolicy,
+  type AnimationMotionValues,
+  type TransformAnimationMotionValues,
 } from '../animation-track-ops';
 import {
   characterFaceAndMouthPartIds,
@@ -22,12 +24,16 @@ import {
 import { evaluateAnimationTrackAtTime } from '../evaluate-animation-core';
 import {
   AnimationInterpolationSchema,
+  hasAdaptiveBasis,
   type AnimationInterpolation,
   type AnimationProperty,
   type CharacterPartTargetRef,
 } from '../models/animationCore';
 import type { Project } from '../models/project';
 import { CharacterService } from './CharacterService';
+import { CharacterPartInstanceService } from './CharacterPartInstanceService';
+import { characterBoneProtectedPartIds } from '../character-bone-pose';
+import { characterPartInstanceBase, NEUTRAL_PART_INSTANCE_ADJUSTMENT } from '../character-part-instance';
 import {
   deleteCharacterActionInstanceKey,
   pasteCharacterActionInstancePose,
@@ -50,16 +56,19 @@ import {
 } from '../timeline/frame-grid';
 
 export const NEUTRAL_CHARACTER_MOTION = { ...NEUTRAL_ANIMATION_MOTION };
-export const CHARACTER_MOTION_PROPERTIES: readonly AnimationProperty[] = [
+export const CHARACTER_MOTION_PROPERTIES: readonly (keyof TransformAnimationMotionValues)[] = [
   'transform.offsetX',
   'transform.offsetY',
   'transform.rotationDeg',
   'transform.scaleX',
   'transform.scaleY',
 ];
-export type CharacterMotionValues = Record<AnimationProperty, number>;
+export type CharacterMotionValues = TransformAnimationMotionValues;
+export interface CharacterPartAppearance { opacity?: number; visible?: boolean }
 export interface CharacterMotionInput {
   shotId: string; layerId: string; partId: string; timeMs: number; autoKey: boolean;
+  /** Explicit Stage instance authoring; old definition consumers stay on their existing route. */
+  editScope?: 'instance' | 'definition';
   /**
    * Optional explicit instance-copy edit context. When omitted the service
    * resolves the active instance-scoped action copy. Null selects Shot motion.
@@ -136,6 +145,14 @@ function motionValuesForPart(
   actionEdit: ReturnType<typeof instanceActionEditFor>,
 ): CharacterMotionValues {
   if (!input.autoKey) {
+    if (input.editScope === 'instance') {
+      const adjustment = layer.characterPartOverrides?.[input.partId]?.adjustment ?? NEUTRAL_PART_INSTANCE_ADJUSTMENT;
+      return {
+        'transform.offsetX': adjustment.offsetX, 'transform.offsetY': adjustment.offsetY,
+        'transform.rotationDeg': adjustment.rotationDeg,
+        'transform.scaleX': adjustment.scaleX, 'transform.scaleY': adjustment.scaleY,
+      };
+    }
     const part = character.parts.find(p => p.partId === input.partId);
     if (!part) throw new Error('角色默认姿势中已没有此部件。');
     const adjustment = part.staticAdjustment;
@@ -150,6 +167,8 @@ function motionValuesForPart(
     partTargetRef(layer.id, input.partId),
     input.timeMs,
   );
+  delete values['appearance.opacity'];
+  delete values['appearance.visible'];
   // Instance-scoped copies are the only edit target inside an action segment:
   // their tracks are appended after base values by the shared evaluator.
   // Protected face/mouth Parts are excluded exactly like layered-action playback.
@@ -157,12 +176,43 @@ function motionValuesForPart(
     return values;
   }
   for (const track of actionEdit.action.tracks) {
-    if (track.partId !== input.partId) continue;
+    if (track.partId !== input.partId || track.property === 'appearance.opacity' || track.property === 'appearance.visible') continue;
     // Editing display and preview read the quantized source frame; formal
     // playback samples the continuous source clock.
     values[track.property] = evaluateAnimationTrackAtTime(track, actionEdit.sourceFrameTimeMs);
   }
   return values;
+}
+
+export function characterPartAppearanceValues(
+  project: Project, input: CharacterMotionInput,
+): Required<CharacterPartAppearance> {
+  const { layer, character } = context(project, input);
+  // Appearance reads need only the effective stable identity and default flag,
+  // not the Graphic geometry/registration computed for TRS and replacements.
+  const visible = hasAdaptiveBasis(layer.shotMotion)
+    ? layer.shotMotion.adaptiveBasis.parts.find(part => part.target.partId === input.partId)?.visible
+    : character.parts.find(part => part.partId === input.partId)?.visible;
+  if (visible === undefined) throw new Error('当前角色实例已没有此部件。');
+  if (characterBoneProtectedPartIds(character).has(input.partId)) return { visible, opacity: 1 };
+  const override = layer.characterPartOverrides?.[input.partId];
+  const appearance = { opacity: override?.opacity ?? 1, visible: override?.visible ?? visible };
+  if (!input.autoKey) return appearance;
+  const values = evaluateTargetMotionValues(
+    layer.shotMotion?.tracks ?? [], partTargetRef(layer.id, input.partId), input.timeMs,
+  );
+  const actionEdit = instanceActionEditFor(project, input, input.timeMs);
+  if (actionEdit) {
+    for (const track of actionEdit.action.tracks) {
+      if (track.partId !== input.partId ||
+          (track.property !== 'appearance.opacity' && track.property !== 'appearance.visible')) continue;
+      values[track.property] = evaluateAnimationTrackAtTime(track, actionEdit.sourceFrameTimeMs);
+    }
+  }
+  return {
+    opacity: values['appearance.opacity'] ?? appearance.opacity,
+    visible: values['appearance.visible'] === undefined ? appearance.visible : values['appearance.visible'] === 1,
+  };
 }
 
 /** UI aggregation only: no Composite Key data is ever persisted. */
@@ -186,7 +236,7 @@ export function hasAuthoredCharacterPartMotion(
         (track.keys.length > 1 ||
           track.keys.some(
             (key) =>
-              key.value !== NEUTRAL_CHARACTER_MOTION[track.property] ||
+              key.value !== NEUTRAL_ANIMATION_MOTION[track.property] ||
               key.interpolationToNext !== 'linear',
           )),
     ),
@@ -251,18 +301,30 @@ function instanceActionEditFor(
 
 /** Thin Property Track facade, adapted from #979 set-key semantics. */
 export class CharacterMotionService {
-  apply(project: Project, input: CharacterMotionInput, changes: Partial<CharacterMotionValues>): Project {
+  apply(project: Project, input: CharacterMotionInput, changes: Partial<TransformAnimationMotionValues>): Project {
     const { shot, layer, character } = context(project, input);
     if (layer.locked) throw new Error('角色图层已锁定。');
     // #1506: inside an instance copy the write target is a SOURCE frame, so the
     // Shot frame-grid check only applies to the ordinary Layer-clip path.
-    const actionEdit = instanceActionEditFor(project, input, input.timeMs);
-    if (!actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
+    const editsInstanceBase = !input.autoKey && input.editScope === 'instance';
+    if (editsInstanceBase && !characterPartInstanceBase(project, layer, character, input.partId)) {
+      throw new Error('当前角色实例已没有此部件。');
+    }
+    const actionEdit = editsInstanceBase ? undefined : instanceActionEditFor(project, input, input.timeMs);
+    if (!editsInstanceBase && !actionEdit && (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs)) {
       throw new Error('请选择镜头内的有效帧。');
     }
     const current = motionValuesForPart(layer, character, input, actionEdit);
-    const properties = (Object.keys(changes) as AnimationProperty[]).filter(property => changes[property] !== current[property]);
+    const properties = (Object.keys(changes) as (keyof TransformAnimationMotionValues)[]).filter(property => changes[property] !== current[property]);
     if (!properties.length) return project;
+    if (editsInstanceBase) {
+      const values = { ...current, ...changes };
+      return new CharacterPartInstanceService().setAdjustment(project, input, {
+        offsetX: values['transform.offsetX'], offsetY: values['transform.offsetY'],
+        rotationDeg: ((values['transform.rotationDeg'] + 180) % 360 + 360) % 360 - 180,
+        scaleX: values['transform.scaleX'], scaleY: values['transform.scaleY'],
+      });
+    }
     if (!input.autoKey) {
       if (actionEdit) throw new Error('当前动作段使用独立副本，请开启自动关键帧后再调整姿势。');
       const part = character.parts.find(p => p.partId === input.partId);
@@ -299,6 +361,41 @@ export class CharacterMotionService {
     if (nextTracks === clip.tracks) return project;
     clip.tracks = nextTracks;
     return replaceLayerAnimation(project, shot.id, layer.id, clip);
+  }
+
+  /** Instance appearance uses the same Project, animation tracks and action source clock as TRS. */
+  editPartAppearance(
+    project: Project,
+    input: CharacterMotionInput & { appearance: CharacterPartAppearance },
+  ): Project {
+    const { shot, layer, character } = context(project, input);
+    if (layer.locked) throw new Error('角色图层已锁定。');
+    if (characterBoneProtectedPartIds(character).has(input.partId)) {
+      throw new Error('此部件由角色表情、口型或随头控制。');
+    }
+    const { appearance } = input;
+    if (appearance.visible !== undefined && typeof appearance.visible !== 'boolean') throw new Error('请选择显示或隐藏。');
+    if (appearance.opacity !== undefined && (!Number.isFinite(appearance.opacity) || appearance.opacity < 0 || appearance.opacity > 1)) {
+      throw new Error('不透明度应在 0%～100% 之间。');
+    }
+    const instance = new CharacterPartInstanceService();
+    if (!input.autoKey) return instance.setAppearance(project, input, appearance);
+    const current = characterPartAppearanceValues(project, input);
+    const changes: Partial<AnimationMotionValues> = {};
+    if (appearance.opacity !== undefined && appearance.opacity !== current.opacity) changes['appearance.opacity'] = appearance.opacity;
+    if (appearance.visible !== undefined && appearance.visible !== current.visible) changes['appearance.visible'] = appearance.visible ? 1 : 0;
+    if (Object.keys(changes).length === 0) return project;
+    const actionEdit = instanceActionEditFor(project, input, input.timeMs);
+    if (actionEdit) return writeCharacterActionInstanceValues(project, actionEdit, input.partId, changes);
+    if (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs) throw new Error('请选择镜头内的有效帧。');
+    const clip = createCharacterPartAnimationClip(project, shot.id, layer.id);
+    const basis = clip.adaptiveBasis.parts.find(part => part.target.partId === input.partId);
+    if (!basis) throw new Error('无法编辑此动画部件。');
+    const baseAppearance = characterPartAppearanceValues(project, { ...input, autoKey: false });
+    const tracks = upsertTargetKeyValues(clip.tracks, basis.target, input.timeMs, changes, {
+      seed: { 'appearance.opacity': baseAppearance.opacity, 'appearance.visible': baseAppearance.visible ? 1 : 0 },
+    });
+    return replaceLayerAnimation(project, shot.id, layer.id, { ...clip, tracks });
   }
 
   /** Delete all Property Keys for this Part at a non-0ms Composite Key time. */

@@ -15,6 +15,7 @@ export interface DialogueAuthoringDraftSnapshot {
   singleSpeakerType: DialogueDraftSpeakerType;
   singleCharacterId: string;
   singleText: string;
+  singleAudioAssetId?: string;
   batchRaw: string;
   batchMapping: Record<number, string>;
 }
@@ -186,6 +187,13 @@ export class DialogueAuthoringDraft {
       singleSpeakerType: value,
       singleCharacterId: value === 'narrator' ? '' : this.snapshot.singleCharacterId,
     });
+  }
+
+  setSingleAudioAssetId(assetId: string | undefined): void {
+    const next = { ...this.snapshot };
+    if (assetId) next.singleAudioAssetId = assetId;
+    else delete next.singleAudioAssetId;
+    this.set(next);
   }
 
   setSingleText(value: string): void {

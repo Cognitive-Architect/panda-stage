@@ -3,11 +3,15 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
 import {
   getBoundAudioEndRange,
+  isAudioAssetReady,
   SubtitleStyleService,
   type AudioAsset,
   type Character,
   type SubtitleStylePatch,
 } from '../../../domain';
+import { dialogueSpeakerCandidates } from '../../../domain/selectors/dialogue-speaker';
+import { DialoguePreparedAudioPicker } from './DialoguePreparedAudioPicker';
+import { resolveDialogueSubtitleStyle } from '../../../shared/preview/dialogue-subtitle';
 import { layoutSubtitleText } from '../../../shared/preview/subtitle-layout';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { dialogueStore } from '../../stores/dialogueStore';
@@ -206,9 +210,9 @@ export function DialogueInspector({
   const speakerName = dialogue
     ? dialogueSpeakerName(dialogue, characters)
     : '未知角色';
-  const subtitleStyle = snapshot?.project.subtitleStyles.find(
-    (style) => style.id === dialogue?.subtitleStyleId,
-  );
+  const subtitleStyle = snapshot && shot && dialogue
+    ? resolveDialogueSubtitleStyle(snapshot.project.subtitleStyles, shot, dialogue, characters)
+    : undefined;
   const audioClip = dialogue?.audioClipId
     ? shot?.audioClips.find(
         (candidate) => candidate.id === dialogue.audioClipId,
@@ -260,6 +264,7 @@ export function DialogueInspector({
   const [error, setError] = useState<DialogueInspectorError | null>(null);
   const [audioTrimEditorOpen, setAudioTrimEditorOpen] = useState(false);
   const [audioPickerOpen, setAudioPickerOpen] = useState(false);
+  const [subtitleEditScope, setSubtitleEditScope] = useState<'shared' | 'character' | 'local'>('shared');
   const audioPickerTriggerRef = useRef<HTMLButtonElement>(null);
   const audioPickerOptionsRef = useRef<HTMLDivElement>(null);
   const [audioTrimDurationMs, setAudioTrimDurationMs] = useState(
@@ -359,12 +364,129 @@ export function DialogueInspector({
     }
   };
 
+  const speakerCandidates = dialogueSpeakerCandidates(shot, dialogue.characterId);
+  const speakerInstanceControl = !narratorSpeaker && (speakerCandidates.length > 0 || dialogue.speakerLayerId === null) ? (
+    <label className="dialogue-field">
+      <span>说话实例</span>
+      <select
+        value={dialogue.speakerLayerId === null ? 'missing' : dialogue.speakerLayerId ?? 'auto'}
+        onChange={({ currentTarget }) => {
+          const value = currentTarget.value;
+          report('speaker', () => dialogueStore.update(dialogue.id, value === 'auto'
+            ? { useAutomaticSpeaker: true }
+            : { speakerLayerId: value }), '说话实例设置失败。');
+        }}
+      >
+        {dialogue.speakerLayerId === null && <option value="missing" disabled>待重新指定</option>}
+        <option value="auto">自动</option>
+        {speakerCandidates.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+      </select>
+    </label>
+  ) : null;
+
+  const subtitleVisibilityControl = (
+    <label className="dialogue-field">
+      <span>显示字幕</span>
+      <input
+        type="checkbox"
+        checked={!dialogue.subtitleHidden}
+        onChange={({ currentTarget }) => {
+          const subtitleHidden = !currentTarget.checked;
+          report('style', () => dialogueStore.update(dialogue.id, { subtitleHidden }), '字幕显示设置失败。');
+        }}
+      />
+    </label>
+  );
+
+  const subtitleWindow = dialogue.subtitleWindow ?? dialogue;
+  const subtitleTimingControl = dialogue.endMs > dialogue.startMs ? (
+    <details className="dialogue-subtitle-window" key={`${dialogue.id}:${subtitleWindow.startMs}:${subtitleWindow.endMs}`}>
+      <summary>字幕时间</summary>
+      {(['startMs', 'endMs'] as const).map((edge) => (
+        <label className="dialogue-field" key={edge}>
+          <span>{edge === 'startMs' ? '开始（秒）' : '结束（秒）'}</span>
+          <input type="number" step="0.001" min={0} defaultValue={subtitleWindow[edge] / 1000}
+            onBlur={({ currentTarget }) => {
+              const timeMs = Math.round(currentTarget.valueAsNumber * 1000);
+              if (!Number.isFinite(timeMs) || timeMs === subtitleWindow[edge]) return;
+              if (!report('style', () => dialogueStore.update(dialogue.id, {
+                subtitleWindow: {
+                  startMs: edge === 'startMs' ? timeMs : subtitleWindow.startMs,
+                  endMs: edge === 'endMs' ? timeMs : subtitleWindow.endMs,
+                },
+              }), '字幕时间无效。')) currentTarget.value = String(subtitleWindow[edge] / 1000);
+            }} />
+        </label>
+      ))}
+      {dialogue.subtitleWindow && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleWindow: null }), '无法恢复字幕时间。')}>
+        跟随对白时间
+      </button>}
+    </details>
+  ) : null;
+
+  const subtitlePlacement = (
+    <details className="dialogue-subtitle-placement">
+      <summary>字幕独立位置</summary>
+      <label className="dialogue-field">
+        垂直位置（%）
+        <input type="number" min="0" max="100" step="1" placeholder="自动堆叠"
+          key={JSON.stringify([dialogue.id, dialogue.subtitleAnchorY])}
+          defaultValue={dialogue.subtitleAnchorY === undefined ? '' : Math.round(dialogue.subtitleAnchorY * 100)}
+          onBlur={({ currentTarget }) => {
+            const subtitleAnchorY = currentTarget.value === '' ? null : currentTarget.valueAsNumber / 100;
+            if (subtitleAnchorY !== null && !currentTarget.checkValidity()) return;
+            report('style', () => dialogueStore.update(dialogue.id, { subtitleAnchorY }), '字幕位置无效。');
+          }} />
+      </label>
+      {dialogue.subtitleAnchorY !== undefined && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleAnchorY: null }), '无法恢复自动位置。')}>
+        恢复自动
+      </button>}
+    </details>
+  );
+  const subtitleStyleScope = (
+    <div className="dialogue-subtitle-style-scope">
+      <label className="dialogue-field">
+        <span>修改范围</span>
+        <select value={subtitleEditScope === 'character' && !character ? 'shared' : subtitleEditScope}
+          onChange={({ currentTarget }) => setSubtitleEditScope(
+            currentTarget.value === 'local' || currentTarget.value === 'character' ? currentTarget.value : 'shared',
+          )}>
+          <option value="shared">共享样式</option>
+          {character && <option value="character">角色偏好（继承时生效）</option>}
+          <option value="local">仅这条字幕</option>
+        </select>
+      </label>
+      <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, {
+          subtitleStyleInherits: true, subtitleLocalStyle: null,
+        }), '无法恢复字幕默认样式。')}>
+        恢复镜头默认
+      </button>
+      {dialogue.subtitleStyleInherits && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('style', () => dialogueStore.update(dialogue.id, { subtitleStyleInherits: false }),
+          '无法恢复已绑定样式。')}>使用已绑定样式</button>}
+    </div>
+  );
+
   const updateSubtitleStyle = (patch: SubtitleStylePatch): void => {
+    if (subtitleEditScope === 'local') {
+      report('style', () => dialogueStore.update(dialogue.id, { subtitleLocalStyle: patch }), '字幕样式更新失败。');
+      return;
+    }
+    if (subtitleEditScope === 'character' && character) {
+      report('style', () => editorProjectStore.editProject(
+        (current) => subtitleStyleService.setCharacterPreference(current, character.id, patch),
+        { label: '修改角色字幕偏好', noProjectMessage: '请先打开项目。' },
+      ), '角色字幕偏好更新失败。');
+      return;
+    }
     report(
       'style',
       () =>
         editorProjectStore.editProject(
-          (current) => subtitleStyleService.update(current, dialogue.subtitleStyleId, patch),
+          (current) => subtitleStyleService.update(current, dialogue.subtitleStyleInherits ? shot.defaultSubtitleStyleId : dialogue.subtitleStyleId, patch),
           { label: 'Edit subtitle style', noProjectMessage: '请先打开项目。' },
         ),
       '字幕样式更新失败。',
@@ -420,8 +542,65 @@ export function DialogueInspector({
     if (applied) setAudioTrimEditorOpen(false);
   };
 
+  const autoSpeechControl = timed && character ? (
+    <label className="dialogue-field">
+      <span>自动说话表现</span>
+      <input type="checkbox" checked={!dialogue.autoSpeechDisabled}
+        onChange={({ currentTarget }) => {
+          const autoSpeechDisabled = !currentTarget.checked;
+          report('speaker', () => dialogueStore.update(dialogue.id, { autoSpeechDisabled }), '说话表现设置失败。');
+        }} />
+    </label>
+  ) : null;
+
   const mouthPoseDraftControl = snapshot && shot && timed ? <MouthPoseDraftControl
-    key={`${shot.id}:${dialogue.id}:${dialogue.startMs}:${dialogue.endMs}`} snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
+    key={JSON.stringify([shot.id, dialogue.id, audioClip?.id, audioClip?.assetId,
+      audioClip?.startMs ?? dialogue.startMs, audioClip?.endMs ?? dialogue.endMs, audioClip?.offsetMs])}
+    snapshot={snapshot} shot={shot} dialogue={dialogue} /> : null;
+  const preparedVoiceControl = !timed && audioAssets.some(isAudioAssetReady) ? (
+    <DialoguePreparedAudioPicker assets={audioAssets.filter(isAudioAssetReady)} assetId={dialogue.preparedAudio?.assetId}
+      onSelect={(assetId) => report('audio', () => dialogueStore.prepareVoice(dialogue.id, assetId ? { assetId } : null),
+        '待安排配音设置失败。')} />
+  ) : null;
+  const fitVoiceControl = audioClip ? (
+    <div className="dialogue-voice-duration-tools">
+      <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('audio', () => dialogueStore.fitVoice(dialogue.id), '无法按配音重新适配。')}>
+        {dialogue.audioDurationMode === 'auto' ? '重新适配配音时长' : '按配音适配时长'}
+      </button>
+      {dialogue.audioDurationMode === 'auto' && <button type="button" className="dialogue-secondary-action"
+        onClick={() => report('audio', () => dialogueStore.update(dialogue.id, { audioDurationMode: 'manual' }), '无法保留手动时长。')}>
+        保持对白时长
+      </button>}
+    </div>
+  ) : null;
+  const voiceWindowControl = audioClip ? (
+    <details key={JSON.stringify([shot.id, dialogue.id, audioClip.id, audioClip.startMs, audioClip.endMs, audioClip.offsetMs])}>
+      <summary>配音位置与裁切</summary>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        const draft = new FormData(event.currentTarget);
+        report('audio', () => dialogueStore.editBoundAudio({
+          dialogueId: dialogue.id,
+          startMs: parseSecondsToMilliseconds(String(draft.get('start') ?? ''), '播放起点'),
+          sourceStartMs: parseSecondsToMilliseconds(String(draft.get('sourceStart') ?? ''), '源起点'),
+          sourceEndMs: parseSecondsToMilliseconds(String(draft.get('sourceEnd') ?? ''), '源终点'),
+        }), '无法调整配音位置与裁切。');
+      }}>
+        <label className="dialogue-field">播放起点（秒）
+          <input name="start" type="number" min="0" step="0.001" required defaultValue={audioClip.startMs / 1000} />
+        </label>
+        <label className="dialogue-field">源起点（秒）
+          <input name="sourceStart" type="number" min="0" step="0.001" required defaultValue={audioClip.offsetMs / 1000} />
+        </label>
+        <label className="dialogue-field">源终点（秒）
+          <input name="sourceEnd" type="number" min="0.001" step="0.001" required
+            defaultValue={(audioClip.offsetMs + audioClip.endMs - audioClip.startMs) / 1000} />
+        </label>
+        <button type="submit" className="dialogue-secondary-action">应用配音范围</button>
+      </form>
+    </details>
+  ) : null;
   const audioBindingControl = timed ? (
     <div
       className={`dialogue-audio-state${audioClip ? ' is-bound' : ' is-empty'}`}
@@ -849,6 +1028,10 @@ export function DialogueInspector({
           ) : null}
         </section>
 
+        {subtitleVisibilityControl}
+        {subtitleTimingControl}
+        {subtitlePlacement}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1020,6 +1203,7 @@ export function DialogueInspector({
               thumbnails={characterThumbnails}
             />
           </label>
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1042,6 +1226,9 @@ export function DialogueInspector({
               {audioSummary}
             </p>
           ) : null}
+          {fitVoiceControl}
+          {voiceWindowControl}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
 
@@ -1123,6 +1310,10 @@ export function DialogueInspector({
           ) : null}
         </div>
 
+        {subtitleVisibilityControl}
+        {subtitleTimingControl}
+        {subtitlePlacement}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1313,6 +1504,7 @@ export function DialogueInspector({
             testId="dialogue-inspector-speaker"
             thumbnails={characterThumbnails}
           />
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p className="dialogue-editor-error" role="alert">
               {error.message}
@@ -1328,7 +1520,11 @@ export function DialogueInspector({
             <DecorativeIcon icon={Volume2} size={18} />
             <h3>配音</h3>
           </div>
+          {preparedVoiceControl}
           {audioBindingControl}
+          {fitVoiceControl}
+          {voiceWindowControl}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </section>
 
@@ -1417,6 +1613,10 @@ export function DialogueInspector({
           ) : null}
         </div>
 
+        {subtitleVisibilityControl}
+        {subtitleTimingControl}
+        {subtitlePlacement}
+        {subtitleStyleScope}
         {subtitleStyleControls}
 
         <section
@@ -1613,6 +1813,7 @@ export function DialogueInspector({
               thumbnails={characterThumbnails}
             />
           </label>
+          {speakerInstanceControl}
           {error?.scope === 'speaker' ? (
             <p
               className="dialogue-editor-error"
@@ -1633,7 +1834,11 @@ export function DialogueInspector({
             <DecorativeIcon icon={Volume2} size={18} />
             {docked ? <strong>配音</strong> : <h3>配音</h3>}
           </SecondaryHeading>
+          {preparedVoiceControl}
           {audioBindingControl}
+          {fitVoiceControl}
+          {voiceWindowControl}
+          {autoSpeechControl}
           {mouthPoseDraftControl}
         </SecondarySection>
 
@@ -1748,6 +1953,10 @@ export function DialogueInspector({
             onBlur={commitText}
           />
         </label>
+        {subtitleVisibilityControl}
+        {subtitleTimingControl}
+        {subtitlePlacement}
+        {subtitleStyleScope}
         {subtitleStyleControls}
         {timed ? (
           <div className="dialogue-timing-fields">
@@ -1810,6 +2019,7 @@ export function DialogueInspector({
             {error.message}
           </p>
         ) : null}
+        {autoSpeechControl}
         {mouthPoseDraftControl}
         <button
           type="button"

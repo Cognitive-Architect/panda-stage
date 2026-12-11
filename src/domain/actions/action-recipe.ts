@@ -1,5 +1,6 @@
 import { ActionRecipeSchema, type ActionRecipe, type ActionRecipeStep } from '../models/actionRecipe';
 import { ProjectSchema, type Project } from '../models/project';
+import { UserMotionPresetSchema } from '../models/userMotionPreset';
 import { upsertCharacterActionEvent } from '../services/CharacterActionEventService';
 import { LayerMotionService } from '../services/LayerMotionService';
 import { snapToFrame } from '../timeline/frame-grid';
@@ -28,6 +29,40 @@ export function saveActionRecipe(project: Project, input: Omit<ActionRecipe, 'id
     : [...recipes, recipe] });
 }
 
+export function renameUserMotionPreset(project: Project, id: string, name: string): Project {
+  const presets = project.userMotionPresets ?? [];
+  const preset = presets.find((entry) => entry.id === id);
+  if (!preset) throw new Error('找不到选择的运动预设。');
+  const renamed = UserMotionPresetSchema.parse({ ...preset, name: name.trim() });
+  if (renamed.name === preset.name) return project;
+  return ProjectSchema.parse({ ...project, userMotionPresets: presets.map((entry) => entry.id === id ? renamed : entry) });
+}
+
+export function motionPresetRecipeReferences(project: Project, presetId: string) {
+  return (project.actionRecipes ?? []).flatMap((recipe) => {
+    const count = recipe.steps.filter((step) => step.kind === 'motion' && step.presetId === presetId).length;
+    return count > 0 ? [{ id: recipe.id, name: recipe.name, count, emptyAfter: count === recipe.steps.length }] : [];
+  });
+}
+
+/** Deleting a library entry never mutates animation already baked into a shot. */
+export function deleteUserMotionPreset(project: Project, presetId: string, detach = false): Project {
+  if (!project.userMotionPresets?.some(({ id }) => id === presetId)) return project;
+  const usedBy = motionPresetRecipeReferences(project, presetId);
+  if (usedBy.length && !detach) throw new Error('此预设仍被配方引用。请先确认解除引用。');
+  const affected = new Map(usedBy.map((entry) => [entry.id, entry]));
+  const actionRecipes = project.actionRecipes?.flatMap((recipe) => {
+    const impact = affected.get(recipe.id);
+    if (!impact) return [recipe];
+    if (impact.emptyAfter) return [];
+    return [{ ...recipe, steps: recipe.steps.filter((step) => step.kind !== 'motion' || step.presetId !== presetId) }];
+  });
+  return ProjectSchema.parse({
+    ...project, userMotionPresets: project.userMotionPresets.filter(({ id }) => id !== presetId),
+    ...(actionRecipes ? { actionRecipes } : {}),
+  });
+}
+
 export function actionRecipeStepLabel(project: Project, step: ActionRecipeStep): string {
   switch (step.kind) {
     case 'preset': return ACTION_PRESET_BY_ID[step.presetId].label;
@@ -47,6 +82,32 @@ export function actionRecipeBindingOptions(project: Project, target: Pick<Action
   if (step.kind === 'action') return character?.actions ?? [];
   if (character?.mode === 'adaptive-parts' && !character.faceBinding) return [];
   return character?.expressions ?? [];
+}
+
+/**
+ * Run a reusable action independently for the explicitly selected objects.
+ * The caller previews or commits the single candidate using its existing history.
+ */
+export function applyReusableActionBatch(
+  project: Project,
+  target: Pick<ActionRecipeTarget, 'shotId'>,
+  layerIds: readonly string[],
+  apply: (draft: Project, layerId: string) => Project,
+) {
+  let draft = project;
+  const skipped: string[] = [];
+  const shot = project.shots.find(({ id }) => id === target.shotId);
+  for (const layerId of new Set(layerIds)) {
+    const layer = shot?.layers.find(({ id }) => id === layerId);
+    if (!layer) { skipped.push('对象已不存在。'); continue; }
+    if (layer.locked || layer.id === shot?.backgroundLayerId) {
+      skipped.push(`${layer.name}：${layer.locked ? '已锁定' : '背景不可应用动作'}`);
+      continue;
+    }
+    try { draft = apply(draft, layerId); }
+    catch (cause) { skipped.push(`${layer.name}：${cause instanceof Error ? cause.message : '无法应用动作。'}`); }
+  }
+  return { project: draft, skipped };
 }
 
 /** Computes a complete document change. The caller commits this result to its existing History once. */
@@ -75,7 +136,7 @@ export function applyActionRecipe(
       if (step.kind === 'motion') {
         draft = motion.applyUserMotionPreset(draft,
           { shotId: shot.id, layerId: layer.id, timeMs: snapToFrame(startMs) },
-          step.presetId, { allowCharacterRoot: true });
+          step.presetId, { allowOrdinaryRoot: true });
         return;
       }
       if ((step.kind === 'expression' || step.kind === 'action') &&

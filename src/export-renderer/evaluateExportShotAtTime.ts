@@ -63,7 +63,7 @@ export function evaluateFormalExportFrame(
       project,
       shot,
       requestedTimeMs,
-      subtitle?.id ?? null,
+      undefined,
       dialogueSilence,
       outputLayerId,
     ),

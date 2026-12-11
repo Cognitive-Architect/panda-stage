@@ -19,6 +19,7 @@ import {
   snapToFrame,
   timeToPx,
 } from './timeGeometry';
+import { ASSET_DRAG_MIME, isCurrentAssetBrowserDrop, parseAssetDropPayload } from '../assets/AssetDropPayload';
 import { useClipPointerSession } from './useClipPointerSession';
 
 interface DragState {
@@ -43,6 +44,7 @@ export interface DialogueClipProps {
   projectRoot: string;
   shotId: string;
   selected: boolean;
+  laneRow?: number;
   suspended?: boolean;
 }
 
@@ -64,6 +66,7 @@ export function DialogueClip({
   projectRoot,
   shotId,
   selected,
+  laneRow = 0,
   suspended = false,
 }: DialogueClipProps): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
@@ -261,6 +264,33 @@ export function DialogueClip({
       data-timed={String(timed)}
       data-testid="dialogue-clip"
       ref={rootRef}
+      onDragOver={(event) => {
+        if (timed && !suspended && event.dataTransfer.types.includes(ASSET_DRAG_MIME)) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDrop={(event) => {
+        if (!timed || suspended || !event.dataTransfer.types.includes(ASSET_DRAG_MIME)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        try {
+          const snapshot = editorProjectStore.getSnapshot();
+          const instanceId = editorProjectStore.getProjectInstanceId();
+          if (!snapshot || instanceId === null || snapshot.projectRoot !== projectRoot ||
+            shotStore.getCurrentShotId() !== shotId ||
+            !isCurrentAssetBrowserDrop(event.dataTransfer, {
+              shotId, projectId: snapshot.project.id, projectInstanceId: instanceId,
+              projectRevision: snapshot.revision,
+            })) throw new Error('素材拖放已过期，请重新拖入。');
+          const payload = parseAssetDropPayload(event.dataTransfer.getData(ASSET_DRAG_MIME));
+          if (payload.type !== 'audio') throw new Error('请拖入音频素材。');
+          dialogueStore.bindAudio(dialogue.id, payload.assetId);
+          setError(null);
+        } catch (problem) {
+          setError(problem instanceof Error ? problem.message : '无法绑定此配音。');
+        }
+      }}
       onClick={(event) => {
         event.stopPropagation();
         // Pointer selection has already run at down/up, including a cancelled drag's trailing click.
@@ -283,7 +313,7 @@ export function DialogueClip({
       onPointerUp={finishDrag}
       role="button"
       aria-pressed={selected || groupSelected}
-      style={{ left: `${left}px`, width: `${width}px` }}
+      style={{ left: `${left}px`, width: `${width}px`, ...(laneRow > 0 ? { top: `${laneRow * 34 + 2}px`, bottom: 'auto' } : {}) }}
       tabIndex={0}
     >
       {timed ? (

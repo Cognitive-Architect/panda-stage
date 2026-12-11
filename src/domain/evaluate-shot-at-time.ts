@@ -18,7 +18,8 @@ import type {
   TimelineEvent,
   GraphicPlaybackEvent,
 } from './models';
-import type { MouthCueEvent, MouthCueState } from './models/timeline-event';
+import type { CharacterPartAttachmentEvent, MouthCueEvent, MouthCueState } from './models/timeline-event';
+import { resolveCharacterPartAttachmentsAtTime } from './character-part-instance';
 import { isFlaGraphicDefinition, type ProjectAnimationDefinition } from './models/animation';
 import {
   evaluateFlaVideoClock,
@@ -39,6 +40,7 @@ import {
 } from './character-node-animation';
 import {
   characterBonePoseMap,
+  composeCharacterBoneBasePoseValues,
   characterBoneProtectedPartIds,
   evaluateCharacterBonePose,
   evaluatedCharacterBonePoseList,
@@ -91,6 +93,8 @@ export interface EvaluatedLayer {
   animationValues?: EvaluatedAnimationValue[];
   /** Absolute Shot timestamp used for both outer motion and Graphic internal playback. */
   animationTimeMs?: number;
+  /** Formal Part source choices at this absolute Shot time, distinct from continuous keys. */
+  characterPartAttachments?: readonly CharacterPartAttachmentEvent[];
   /** Transient evaluated Composite Face pose for Character Node Clip v3. */
   faceTransform?: EvaluatedCharacterNodePose;
   /**
@@ -128,6 +132,8 @@ export interface EvaluatedLayer {
    * #1492 source-time resolver.
    */
   layeredCharacterAction?: {
+    /** Export can floor the continuous sample below the authored on-frame visibility switch. */
+    visibilityTimeMs?: number;
     action: LayeredCharacterAction;
     localTimeMs: number;
     sourceFrameTimeMs: number;
@@ -983,6 +989,11 @@ export function evaluateShotAtTime(
             return {
               action: characterAction,
               localTimeMs: sample.continuousSourceTimeMs,
+              ...(options?.graphicFrameTimeMs !== undefined && options.graphicFrameTimeMs !== timeMs &&
+                characterAction.tracks.some(track => track.property === 'appearance.visible') ? {
+                visibilityTimeMs: resolveCharacterActionSourceSample(actionEvent, characterAction, options.graphicFrameTimeMs)
+                  ?.continuousSourceTimeMs ?? sample.continuousSourceTimeMs,
+              } : {}),
               sourceFrameTimeMs: sample.sourceFrameTimeMs,
               loopIndex: sample.loopIndex,
               holding: sample.holding,
@@ -990,12 +1001,19 @@ export function evaluateShotAtTime(
             };
           })()
         : undefined;
+      const layerEvents = eventsByLayer.get(layer.id) ?? [];
+      const characterPartAttachments = character?.mode === 'adaptive-parts' &&
+        layerEvents.some(event => event.type === 'character-part-attachment')
+        // A floored Export sample (41ms) and authoring Frame 1 (42ms) are
+        // the same raster frame; use the existing visual-switch clock.
+        ? [...resolveCharacterPartAttachmentsAtTime(layerEvents, layer.id, options?.graphicFrameTimeMs ?? timeMs).values()]
+        : undefined;
       const preTrack = evaluateLayerPreTrackState(
         shot,
         layer,
         timeMs,
         project,
-        eventsByLayer.get(layer.id) ?? [],
+        layerEvents,
         options?.graphicFrameTimeMs,
       );
       // #1460: the pin-warp mesh is resolved once per frame by the single
@@ -1025,18 +1043,21 @@ export function evaluateShotAtTime(
           ? options.graphicFrameTimeMs
           : timeMs;
       const rootMotionClip = layerRootMotionClip(layer);
-      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs) : undefined;
-      const animationValues = clip?.graphicBasis ? shotMotionValues
+      const shotMotionValues = clip ? evaluateAnimationClipAtTime(clip, clipTimeMs, options?.graphicFrameTimeMs ?? clipTimeMs) : undefined;
+      const authoredAnimationValues = clip?.graphicBasis ? shotMotionValues
         : clip?.adaptiveBasis || clip?.nodeBases
           ? shotMotionValues?.filter(({ target }) => target.kind !== 'layer')
           : undefined;
+      const animationValues = character?.mode === 'adaptive-parts' && layer.characterBoneBasePose
+        ? composeCharacterBoneBasePoseValues(authoredAnimationValues ?? [], layer.id, character, layer.characterBoneBasePose)
+        : authoredAnimationValues;
       const faceTransform =
         clip?.nodeBases
           ? evaluateCompositeFacePoseAtTime(project, layer, timeMs, animationValues) ??
             undefined
           : undefined;
       const characterBonePose =
-        clip?.adaptiveBasis &&
+        (clip?.adaptiveBasis || layer.characterBoneBasePose) &&
         character?.mode === 'adaptive-parts' &&
         (character.bones?.length ?? 0) > 0
           ? evaluatedCharacterBonePoseList(
@@ -1082,6 +1103,7 @@ export function evaluateShotAtTime(
         id: layer.id,
         ...(pinWarp ? { pinWarp } : {}),
         ...(animationValues ? { animationValues, animationTimeMs: timeMs } : {}),
+        ...(characterPartAttachments?.length ? { characterPartAttachments } : {}),
         ...(faceTransform ? { faceTransform } : {}),
         ...(characterBonePose?.length ? { characterBonePose } : {}),
         assetId: actionFrame?.frame.assetId ?? mouthOpenOverride?.assetId ?? preTrack.assetId ?? '',

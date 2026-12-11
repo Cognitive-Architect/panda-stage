@@ -111,12 +111,11 @@ function makeV49Fixture(): {
 }
 
 describe('WP03 Schema v49, author metadata, search/filter & unified details (#1578)', () => {
-  it('migrates v48 and v49 projects to v52 preserving references and author metadata while keeping ProjectSchema strict', () => {
-    expect(PROJECT_SCHEMA_VERSION).toBe(52);
+  it('migrates v48 and v49 projects to current version preserving references and author metadata while keeping ProjectSchema strict', () => {
     const { project, audioId, importedGraphicId } = makeV49Fixture();
     const rawV48 = { ...JSON.parse(JSON.stringify(project)), schemaVersion: 48 };
 
-    // Migrating valid v48 produces v52 with intact IDs, references, and default empty author fields
+    // Migrating valid v48 produces the current Project with intact IDs, references, and default empty author fields
     const migratedFromV48 = migrateProject(rawV48);
     expect(migratedFromV48.schemaVersion).toBe(PROJECT_SCHEMA_VERSION);
     const migratedV48Audio = migratedFromV48.assets.find((a) => a.id === audioId);
@@ -127,7 +126,7 @@ describe('WP03 Schema v49, author metadata, search/filter & unified details (#15
     }
     expect(migratedFromV48.shots[0]?.audioClips[0]?.assetId).toBe(audioId);
 
-    // Migrating valid UI2 v49 preserves audio/animation author metadata into v52
+    // Migrating valid UI2 v49 preserves audio/animation author metadata
     const rawV49 = JSON.parse(JSON.stringify(project));
     rawV49.schemaVersion = 49;
     rawV49.assets.find((a: { id: string }) => a.id === audioId).usage = 'bgm';

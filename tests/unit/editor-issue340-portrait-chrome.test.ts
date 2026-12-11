@@ -97,8 +97,14 @@ describe('Issue #340 Cloud Touch portrait chrome', () => {
     const bar = source('src/renderer/shell/WorkbenchCommandBar.tsx');
     const canvas = source('src/renderer/features/canvas/CanvasStage.tsx');
 
-    expect(bar).not.toContain('updateProject');
-    expect(canvas).not.toContain('updateProject');
+    expect(bar).not.toMatch(/\b(?:updateProject|editProject|historyStore)\b/u);
     expect(shell).not.toContain('historyStore');
+    // Stage can submit a gesture to the shared owner; the chrome still must
+    // not instantiate a second Project/History owner or expose a direct write.
+    expect(canvas).toMatch(/import \{[^}]*\beditorProjectStore\b[^}]*\} from ['"][^'"]*\/EditorProjectStore['"]/u);
+    for (const view of [shell, bar, canvas]) {
+      expect(view).not.toMatch(/\bnew\s+(?:EditorProjectStore|HistoryStore)\b/u);
+      expect(view).not.toMatch(/\beditorProjectStore\.history\.(?:execute|push|undo|redo|clear)\s*\(/u);
+    }
   });
 });

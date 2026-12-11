@@ -338,6 +338,26 @@ export type LayerServiceErrorCode =
   | 'NATIVE_GRAPHIC_GROUP_UNSUPPORTED'
   | 'NATIVE_GRAPHIC_UNGROUP_UNSUPPORTED';
 
+/** Graphics retain their frozen basis; independent images and raster animations use live root motion. */
+export function resolveDynamicToolTemplate(
+  project: Project,
+  layer: Layer,
+): { readonly graphic?: FlaGraphicDefinition } | undefined {
+  const source = layer.source;
+  const definition = source.kind === 'animation' && layer.animationPlayback
+    ? project.animations.find(({ id }) => id === source.animationId)
+    : undefined;
+  if (definition && isFlaGraphicDefinition(definition)) return { graphic: definition };
+  // A world-space generated trajectory cannot share a parent's live local
+  // transform or be represented as an independently reusable coverage mask.
+  if (layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset ||
+      layer.cameraSpace === 'screen' || layer.depth !== undefined || layer.depthKeys?.length ||
+      layer.maskTargets || layer.pinWarp || layer.animationTimeLink) return undefined;
+  if (definition || (source.kind === 'asset' &&
+      project.assets.some(({ id, kind }) => id === source.assetId && kind === 'image'))) return {};
+  return undefined;
+}
+
 export class LayerServiceError extends Error {
   constructor(
     readonly code: LayerServiceErrorCode,
@@ -370,6 +390,8 @@ export interface GridArrayInput {
   readonly cols: number;
   readonly spacingX: number;
   readonly spacingY: number;
+  /** With a different origin, generate the full array and leave the template in place. */
+  readonly origin?: Point;
 }
 
 export interface DuplicateGridArrayResult {
@@ -3873,7 +3895,13 @@ export class LayerService {
       }
       return updatedCandidate;
     });
-    const remainingShot = { ...shot, layers: remaining };
+    const remainingShot = {
+      ...shot,
+      layers: remaining,
+      dialogues: shot.dialogues.map((dialogue) => dialogue.speakerLayerId === layerId
+        ? { ...dialogue, speakerLayerId: null }
+        : dialogue),
+    };
     return this.replaceShot(project, {
       ...remainingShot,
       layers: this.normalizeLayerOrder(
@@ -3982,26 +4010,9 @@ export class LayerService {
     layerId: string,
     input: GridArrayInput,
   ): DuplicateGridArrayResult {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-      throw new LayerServiceError(
-        'ANIMATION_LAYER_REQUIRED',
-        '只能对 FLA 图形动画图层执行排兵布阵。',
-      );
-    }
-    const animationId = layer.source.animationId;
-    const definition = project.animations.find(
-      (candidate) => candidate.id === animationId,
-    );
-    if (!definition || !isFlaGraphicDefinition(definition)) {
-      throw new LayerServiceError(
-        'FLA_GRAPHIC_REQUIRED',
-        '排兵布阵仅支持 FLA 图形（Graphic）动画图层。',
-      );
-    }
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
+    const { shot, layer } = this.assertStaticArraySource(project, shotId, layerId, '排兵布阵');
+    const origin = input.origin ? validateLayerPosition(input.origin) : layer;
+    const includesSource = origin.x === layer.x && origin.y === layer.y;
 
     const { rows, cols, spacingX, spacingY } = input;
     if (!Number.isSafeInteger(rows) || rows < 1 || !Number.isSafeInteger(cols) || cols < 1) {
@@ -4010,7 +4021,7 @@ export class LayerService {
         '行数和列数必须是大于等于 1 的整数。',
       );
     }
-    if (rows * cols > GRID_ARRAY_MAX_INSTANCES) {
+    if (rows * cols + Number(!includesSource) > GRID_ARRAY_MAX_INSTANCES) {
       throw new LayerServiceError(
         'INVALID_GRID_ARRAY',
         `排兵布阵总数不能超过 ${GRID_ARRAY_MAX_INSTANCES} 个（含源图层）。`,
@@ -4028,16 +4039,16 @@ export class LayerService {
         '多行布局时，纵向间距必须是大于 0 的有限数字。',
       );
     }
-    if (rows === 1 && cols === 1) {
+    if (rows === 1 && cols === 1 && includesSource) {
       return { project, layers: [] };
     }
 
     const targets: { readonly row: number; readonly col: number; readonly position: Point }[] = [];
     for (let row = 0; row < rows; row += 1) {
       for (let col = 0; col < cols; col += 1) {
-        if (row === 0 && col === 0) continue;
-        const x = layer.x + (col === 0 ? 0 : col * spacingX);
-        const y = layer.y + (row === 0 ? 0 : row * spacingY);
+        if (row === 0 && col === 0 && includesSource) continue;
+        const x = origin.x + (col === 0 ? 0 : col * spacingX);
+        const y = origin.y + (row === 0 ? 0 : row * spacingY);
         const clamped = clampLayerPosition({ x, y });
         if (clamped.x !== x || clamped.y !== y) {
           throw new LayerServiceError(
@@ -4093,7 +4104,7 @@ export class LayerService {
     layerId: string,
     input: RadialArrayInput,
   ): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(
+    const { shot, layer } = this.assertStaticArraySource(
       project,
       shotId,
       layerId,
@@ -4177,7 +4188,7 @@ export class LayerService {
     layerId: string,
     input: PathArrayInput,
   ): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(
+    const { shot, layer } = this.assertStaticArraySource(
       project,
       shotId,
       layerId,
@@ -4255,24 +4266,43 @@ export class LayerService {
   }
 
   planBackgroundTiles(project: Project, shotId: string, layerId: string, input: BackgroundTileInput) {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '背景铺排');
-    if (shot.layers.some((candidate) => candidate.id !== shot.backgroundLayerId && candidate.zIndex < layer.zIndex)) {
-      throw new Error('请先将模板移到普通图层的最底部。');
-    }
-    if (
-      layer.animationPlayback?.mode !== 'single-frame' ||
-      layer.animationPlayback.endBehavior !== 'hold' ||
-      layer.startTimeMs !== 0 ||
-      normalizeLayerRotation(layer.rotationDeg) !== 0 ||
-      !layer.visible ||
-      layer.opacity !== 1 ||
-      (layer.shotMotion && (!layer.shotMotion.graphicBasis || layer.shotMotion.tracks.length > 0)) ||
-      shot.timelineEvents.some((event) => event.layerId === layerId)
-    ) {
-      throw new Error('请使用从第 0 帧开始、可见且不透明的单帧保持素材，清除外部动作并将旋转设为 0°。');
-    }
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    const isImage = layer.source.kind === 'asset';
     const dimensions = resolveBackgroundSourceDimensions(project, layer);
-    if (!dimensions) throw new Error('无法读取模板画布，请选择有效的 Graphic 素材。');
+    if (isImage) {
+      // The designated background is a read-only template, not edited or unlocked.
+      if (shot.backgroundLayerId !== layer.id) this.assertEditable(shot, layer);
+      if (layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset || layer.pinWarp ||
+        layer.maskTargets?.length || layer.cameraSpace === 'screen') {
+        throw new Error('请选择不带绑定、变形或遮罩的舞台图片作为铺排模板。');
+      }
+      if (!layer.visible || layer.opacity !== 1 || normalizeLayerRotation(layer.rotationDeg) !== 0) {
+        throw new Error('请选择可见、不透明且旋转为 0° 的图片作为铺排模板。');
+      }
+    } else {
+      this.assertFlaGraphicArraySource(project, shotId, layerId, '背景铺排');
+      if (shot.layers.some((candidate) => candidate.id !== shot.backgroundLayerId && candidate.zIndex < layer.zIndex)) {
+        throw new Error('请先将模板移到普通图层的最底部。');
+      }
+      if (
+        layer.animationPlayback?.mode !== 'single-frame' ||
+        layer.animationPlayback.endBehavior !== 'hold' ||
+        layer.startTimeMs !== 0 ||
+        normalizeLayerRotation(layer.rotationDeg) !== 0 ||
+        !layer.visible ||
+        layer.opacity !== 1 ||
+        (layer.shotMotion && (!layer.shotMotion.graphicBasis || layer.shotMotion.tracks.length > 0)) ||
+        shot.timelineEvents.some((event) => event.layerId === layerId)
+      ) {
+        throw new Error('请使用从第 0 帧开始、可见且不透明的单帧保持素材，清除外部动作并将旋转设为 0°。');
+      }
+    }
+    if (input.hideTemplate && (shot.backgroundLayerId === layer.id ||
+      shot.timelineEvents.some((event) => event.layerId === layer.id && event.type === 'visibility'))) {
+      throw new Error('“从起点隐藏模板”只适用于没有显隐动画的普通图层。');
+    }
+    if (!dimensions) throw new Error('无法读取模板画布，请选择有效图片或 Graphic 素材。');
     return planBackgroundTiles(
       dimensions.width * validateLayerScale(layer.scaleX),
       dimensions.height * validateLayerScale(layer.scaleY),
@@ -4291,8 +4321,17 @@ export class LayerService {
     const shot = this.shot(project, shotId);
     const source = shot.layers[this.layerIndex(shot, layerId)]!;
     const usedIds = this.projectIds(project);
-    const basis = input.mode === 'loop' ? createLayerAnimationClip(project, shotId, layerId).graphicBasis! : null;
+    const isImage = source.source.kind === 'asset';
+    const basis = input.mode === 'loop' && !isImage
+      ? createLayerAnimationClip(project, shotId, layerId).graphicBasis
+      : undefined;
     const createdLayers: Layer[] = [];
+    const events: TimelineEvent[] = [];
+    if (input.hideTemplate) {
+      const id = this.nextUniqueId(usedIds);
+      usedIds.add(id);
+      events.push({ ...bakedVisibility(plan.startFrame, false), id, layerId: source.id });
+    }
     const reverse = input.mode === 'loop' && (input.direction === 'right' || input.direction === 'down');
 
     for (let row = 0; row < plan.rows; row += 1) {
@@ -4302,20 +4341,28 @@ export class LayerService {
           y: plan.vertical ? PROJECT_HEIGHT / 2 : PROJECT_HEIGHT / 2 + (row - (plan.rows - 1) / 2) * plan.height,
         });
         if (!center) throw new Error('铺排坐标无效，请调整素材比例。');
-        const { layer } = this.buildDuplicatedAnimationLayer(
-          source,
+        const built = this.buildDuplicatedAnimationLayer(
+          isImage ? { ...source, shotMotion: undefined, locked: false } : source,
           [],
           usedIds,
           center,
           0,
           suffixedLayerName(source.name, ` 铺排 ${createdLayers.length + 1}`),
         );
-        if (input.mode === 'static' || !basis) {
+        // A generated tile is staged at the requested start; the template's
+        // own animation, visibility events and lock state are never modified.
+        const layer = plan.startFrame > 0 ? { ...built.layer, visible: false } : built.layer;
+        if (plan.startFrame > 0) {
+          const id = this.nextUniqueId(usedIds);
+          usedIds.add(id);
+          events.push({ ...bakedVisibility(plan.startFrame, true), id, layerId: layer.id });
+        }
+        if (input.mode === 'static') {
           createdLayers.push(layer);
           continue;
         }
         const baseTransform = { ...center, scaleX: layer.scaleX, scaleY: layer.scaleY, rotationDeg: layer.rotationDeg };
-        const pivot = layerPivotLocalOffset(basis.pivot, basis.sourceCanvas);
+        const pivot = basis ? layerPivotLocalOffset(basis.pivot, basis.sourceCanvas) : { x: 0, y: 0 };
         const target = { kind: 'layer' as const, layerId: layer.id };
         const offsetX: AnimationKey[] = [];
         const offsetY: AnimationKey[] = [];
@@ -4329,15 +4376,21 @@ export class LayerService {
             !Number.isFinite(solved.offsetX) || !Number.isFinite(solved.offsetY)) {
             throw new Error('循环坐标无效，请调整素材比例。');
           }
-          const timeMs = frameTimeMs(frame);
+          const timeMs = frameTimeMs(plan.startFrame + frame);
           const interpolationToNext = sample.recycleAfter && frame < plan.lastFrame ? 'step' : 'linear';
           offsetX.push({ timeMs, value: normalizeNegativeZero(solved.offsetX), interpolationToNext });
           offsetY.push({ timeMs, value: normalizeNegativeZero(solved.offsetY), interpolationToNext });
         }
+        if (plan.startFrame > 0) {
+          // Normal root tracks always have a protected zero key, even though
+          // these tiles are hidden until the authored start.
+          offsetX.unshift({ ...offsetX[0]!, timeMs: 0, interpolationToNext: 'step' });
+          offsetY.unshift({ ...offsetY[0]!, timeMs: 0, interpolationToNext: 'step' });
+        }
         createdLayers.push({
           ...layer,
           shotMotion: {
-            graphicBasis: { ...basis, target, baseTransform },
+            ...(basis ? { graphicBasis: { ...basis, target, baseTransform } } : {}),
             tracks: [
               { target, property: 'transform.offsetX', keys: offsetX },
               { target, property: 'transform.offsetY', keys: offsetY },
@@ -4347,17 +4400,20 @@ export class LayerService {
       }
     }
     const layers = [...shot.layers].sort((a, b) => a.zIndex - b.zIndex);
-    layers.splice(layers.findIndex((layer) => layer.id === source.id) + 1, 0, ...createdLayers);
+    const insertAt = isImage
+      ? layers.findIndex((layer) => layer.id === shot.backgroundLayerId) + 1
+      : layers.findIndex((layer) => layer.id === source.id) + 1;
+    layers.splice(insertAt, 0, ...createdLayers);
     const ordered = layers.map((layer, zIndex) => ({ ...layer, zIndex }));
     const first = ordered.findIndex((layer) => layer.id === createdLayers[0]!.id);
     return {
-      project: this.replaceShot(project, { ...shot, layers: ordered }),
+      project: this.replaceShot(project, { ...shot, layers: ordered, timelineEvents: [...shot.timelineEvents, ...events] }),
       layers: ordered.slice(first, first + createdLayers.length),
     };
   }
 
   generateOrbitFlight(project: Project, shotId: string, layerId: string, input: OrbitFlightInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '环绕飞行');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '环绕飞行');
     const { count, referenceLayerIds, startFrame, durationFrames } = input;
     if (!Number.isInteger(count) || count < 1 || count > 8 ||
       !Number.isFinite(input.radiusX) || input.radiusX <= 0 ||
@@ -4368,7 +4424,7 @@ export class LayerService {
       throw new Error('请检查飞行数量、椭圆半径、起始角和朝向。');
     }
     const lastFrame = validateBakeFrames(shot, startFrame, durationFrames, 0, count, 4);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     const referenceIds = new Set(referenceLayerIds);
     const referenceLayers = shot.layers.filter((entry) => referenceIds.has(entry.id)).sort((a, b) => a.zIndex - b.zIndex);
     if (referenceIds.size < 1 || referenceIds.size > 2 || referenceIds.size !== referenceLayerIds.length ||
@@ -4415,7 +4471,7 @@ export class LayerService {
   }
 
   generateConvergingFlight(project: Project, shotId: string, layerId: string, input: ConvergingFlightInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '万剑归宗');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '万剑归宗');
     const { count, startFrame, durationFrames, staggerFrames, radius, startAngleDeg, seed } = input;
     if (!Number.isInteger(count) || count < 1 || count > 32 ||
       !Number.isFinite(radius) || radius <= 0 || !Number.isFinite(startAngleDeg) ||
@@ -4425,7 +4481,7 @@ export class LayerService {
       throw new Error('请检查数量、半径、起始角、弯曲幅度、种子及朝向。');
     }
     const lastFrame = validateBakeFrames(shot, startFrame, durationFrames, staggerFrames, count);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     const target = validateLayerPosition(input.target ?? { x: context.pose.x, y: context.pose.y });
     const distribution = sampleRadialBurstInstances({
       count, center: target, radius, startAngleDeg, seed, maxRotationDeg: 0,
@@ -4452,7 +4508,7 @@ export class LayerService {
   }
 
   generateDiffusionGhosts(project: Project, shotId: string, layerId: string, input: DiffusionGhostInput): DuplicateStaticArrayResult {
-    const { shot, layer } = this.assertFlaGraphicArraySource(project, shotId, layerId, '扩散虚影');
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '扩散虚影');
     const { count, startFrame, durationFrames, staggerFrames, maxScale, decay } = input;
     if (!Number.isInteger(count) || count < 3 || count > 8 ||
       !Number.isFinite(maxScale) || maxScale <= 1 ||
@@ -4460,7 +4516,7 @@ export class LayerService {
       throw new Error('请使用 3–8 个虚影、大于 1 的放大倍数及 0 到 1 之间的非零衰减系数。');
     }
     validateBakeFrames(shot, startFrame, durationFrames, staggerFrames, count);
-    const context = this.prepareGraphicBake(project, shot, layer, startFrame);
+    const context = this.prepareGraphicBake(project, shot, layer, startFrame, graphic);
     validateLayerScale(context.pose.scaleX * maxScale);
     validateLayerScale(context.pose.scaleY * maxScale);
     const position = { x: context.pose.x, y: context.pose.y };
@@ -4504,11 +4560,26 @@ export class LayerService {
     return this.commitGraphicBake(project, shot, layers, created, events);
   }
 
-  private prepareGraphicBake(project: Project, shot: Shot, source: Layer, startFrame: number) {
+  private assertDynamicToolSource(project: Project, shotId: string, layerId: string, featureLabel: string) {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    const template = resolveDynamicToolTemplate(project, layer);
+    if (!template) {
+      throw new LayerServiceError(
+        layer.source.kind === 'animation' ? 'FLA_GRAPHIC_REQUIRED' : 'ANIMATION_LAYER_REQUIRED',
+        `${featureLabel}需要可独立生成的图片或动画图层。`,
+      );
+    }
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    return { shot, layer, ...template };
+  }
+
+  private prepareGraphicBake(project: Project, shot: Shot, source: Layer, startFrame: number, graphic?: FlaGraphicDefinition) {
     const evaluated = evaluateShotAtTime(shot, frameTimeMs(startFrame), project);
     const pose = evaluated.layers.find((entry) => entry.id === source.id);
     if (!pose?.visible || pose.opacity <= 0) throw new Error('模板在起帧不可见，请选择可见的模板或调整起帧。');
-    const basis = createLayerAnimationClip(project, shot.id, source.id).graphicBasis!;
+    const basis = graphic ? createLayerAnimationClip(project, shot.id, source.id).graphicBasis : undefined;
     const baseTransform: LayerBasePose = {
       ...clampLayerPosition({ x: pose.x, y: pose.y }),
       rotationDeg: normalizeLayerRotation(pose.rotationDeg),
@@ -4532,7 +4603,7 @@ export class LayerService {
     const { source, usedIds, basis, baseTransform, pose } = context;
     const duplicate = this.buildDuplicatedAnimationLayer(source, context.internalEvents, usedIds, baseTransform, 0, name);
     const target = { kind: 'layer' as const, layerId: duplicate.layer.id };
-    const pivot = layerPivotLocalOffset(basis.pivot, basis.sourceCanvas);
+    const pivot = basis ? layerPivotLocalOffset(basis.pivot, basis.sourceCanvas) : { x: 0, y: 0 };
     const first = samples[0]!;
     const trackSamples = first.frame === 0 ? samples : [{ ...first, frame: 0 }, ...samples];
     const offsetX: AnimationKey[] = [];
@@ -4570,7 +4641,7 @@ export class LayerService {
     }
     const layer: Layer = {
       ...duplicate.layer, ...baseTransform, flipX: pose.flipX, opacity: pose.opacity, visible: false,
-      shotMotion: { graphicBasis: { ...basis, target, baseTransform }, tracks },
+      shotMotion: { ...(basis ? { graphicBasis: { ...basis, target, baseTransform } } : {}), tracks },
     };
     const addedEvents = events.map((event): TimelineEvent => {
       const id = this.nextUniqueId(usedIds);
@@ -4617,6 +4688,25 @@ export class LayerService {
     }
     this.assertContentLayer(shot, layer);
     this.assertEditable(shot, layer);
+    return { shot, layer };
+  }
+
+  private assertStaticArraySource(
+    project: Project, shotId: string, layerId: string, featureLabel: string,
+  ): { readonly shot: Shot; readonly layer: Layer } {
+    const shot = this.shot(project, shotId);
+    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
+    if (layer.source.kind !== 'asset') {
+      return this.assertFlaGraphicArraySource(project, shotId, layerId, featureLabel);
+    }
+    this.assertContentLayer(shot, layer);
+    this.assertEditable(shot, layer);
+    if (!resolveBackgroundSourceDimensions(project, layer)) {
+      throw new LayerServiceError('ANIMATION_LAYER_REQUIRED', '请选择有效的静态图片或 FLA 图形动画图层。');
+    }
+    if (layer.parentLayerId || layer.parentKeys?.length || layer.parentSpaceOffset || layer.cameraSpace === 'screen') {
+      throw new LayerServiceError('INVALID_POSITION', '排列舞台图片时，请使用未绑定父层的舞台图层。');
+    }
     return { shot, layer };
   }
 
@@ -4672,26 +4762,7 @@ export class LayerService {
     layerId: string,
     input: AfterimageInput,
   ): GenerateAfterimagesResult {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-      throw new LayerServiceError(
-        'ANIMATION_LAYER_REQUIRED',
-        '只能对 FLA 图形动画图层生成残影。',
-      );
-    }
-    const animationId = layer.source.animationId;
-    const definition = project.animations.find(
-      (candidate) => candidate.id === animationId,
-    );
-    if (!definition || !isFlaGraphicDefinition(definition)) {
-      throw new LayerServiceError(
-        'FLA_GRAPHIC_REQUIRED',
-        '位置残影仅支持 FLA 图形（Graphic）动画图层。',
-      );
-    }
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '位置残影');
 
     const { count, delayFrames, decay, startFrame, endFrame } = input;
     if (
@@ -4798,19 +4869,15 @@ export class LayerService {
         event.type !== 'visibility',
     );
     const baseClipTemplate: ShotMotion =
-      layer.shotMotion?.graphicBasis
-        ? structuredClone(layer.shotMotion)
-        : createLayerAnimationClip(project, shot.id, layer.id);
+      graphic && !layer.shotMotion?.graphicBasis ? createLayerAnimationClip(project, shot.id, layer.id)
+        : layer.shotMotion ? structuredClone(layer.shotMotion) : { tracks: [] };
     const nonPositionTracks = baseClipTemplate.tracks.filter(
       (track) =>
         track.property !== 'transform.offsetX' &&
         track.property !== 'transform.offsetY',
     );
-    const basisTemplate = baseClipTemplate.graphicBasis!;
-    const localPivot = layerPivotLocalOffset(
-      basisTemplate.pivot,
-      basisTemplate.sourceCanvas,
-    );
+    const basisTemplate = baseClipTemplate.graphicBasis;
+    const localPivot = basisTemplate ? layerPivotLocalOffset(basisTemplate.pivot, basisTemplate.sourceCanvas) : { x: 0, y: 0 };
 
     const nextFrameAfterEndMs = frameTimeMs(endFrame + 1);
     const hideAfterEndMs =
@@ -5075,26 +5142,7 @@ export class LayerService {
     layerId: string,
     input: RadialBurstInput,
   ): GenerateRadialBurstResult {
-    const shot = this.shot(project, shotId);
-    const layer = shot.layers[this.layerIndex(shot, layerId)]!;
-    if (layer.source.kind !== 'animation' || !layer.animationPlayback) {
-      throw new LayerServiceError(
-        'ANIMATION_LAYER_REQUIRED',
-        '只能对 FLA 图形动画图层生成径向爆炸。',
-      );
-    }
-    const animationId = layer.source.animationId;
-    const definition = project.animations.find(
-      (candidate) => candidate.id === animationId,
-    );
-    if (!definition || !isFlaGraphicDefinition(definition)) {
-      throw new LayerServiceError(
-        'FLA_GRAPHIC_REQUIRED',
-        '径向爆炸仅支持 FLA 图形（Graphic）动画图层。',
-      );
-    }
-    this.assertContentLayer(shot, layer);
-    this.assertEditable(shot, layer);
+    const { shot, layer, graphic } = this.assertDynamicToolSource(project, shotId, layerId, '径向爆炸');
 
     const {
       count,
@@ -5202,22 +5250,9 @@ export class LayerService {
     const initFlipX = evaluatedAtStart.flipX;
     const initOpacity = clampAlpha01(evaluatedAtStart.opacity);
 
-    const sourceCanvas =
-      layer.shotMotion?.graphicBasis
-        ? { ...layer.shotMotion.graphicBasis!.sourceCanvas }
-        : {
-            width: definition.source.canvas.width,
-            height: definition.source.canvas.height,
-          };
-    const pivot =
-      layer.shotMotion?.graphicBasis
-        ? { ...layer.shotMotion.graphicBasis!.pivot }
-        : {
-            space: 'target-local' as const,
-            x: sourceCanvas.width / 2,
-            y: sourceCanvas.height / 2,
-          };
-    const localPivot = layerPivotLocalOffset(pivot, sourceCanvas);
+    const graphicBasis = graphic ? createLayerAnimationClip(project, shotId, layerId).graphicBasis : undefined;
+    const localPivot = graphicBasis
+      ? layerPivotLocalOffset(graphicBasis.pivot, graphicBasis.sourceCanvas) : { x: 0, y: 0 };
     const basePose: LayerBasePose = {
       x: safeCenter.x,
       y: safeCenter.y,
@@ -5345,13 +5380,7 @@ export class LayerService {
           : []),
       ];
       const clip: ShotMotion = {
-        graphicBasis: {
-          target,
-          animationId,
-          baseTransform: { ...basePose },
-          sourceCanvas: { ...sourceCanvas },
-          pivot: { ...pivot },
-        },
+        ...(graphicBasis ? { graphicBasis: { ...graphicBasis, target, baseTransform: { ...basePose } } } : {}),
         tracks,
       };
 
@@ -5550,6 +5579,12 @@ export class LayerService {
           }
         : {}),
       ...structuredClone(remapLayerMotionOwner(layer, duplicateId)),
+      ...(layer.characterPartOverrides
+        ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
+        : {}),
+      ...(layer.characterBoneBasePose
+        ? { characterBoneBasePose: structuredClone(layer.characterBoneBasePose) }
+        : {}),
       ...(layer.flaGraphicInstanceTextOverrides
         ? { flaGraphicInstanceTextOverrides: structuredClone(layer.flaGraphicInstanceTextOverrides) } : {}),
       id: duplicateId,

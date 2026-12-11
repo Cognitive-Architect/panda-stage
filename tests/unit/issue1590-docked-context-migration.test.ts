@@ -195,6 +195,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const restXInput = boneDetails.querySelector<HTMLInputElement>('input[aria-label="静止位置 X"]')!;
       expect(restXInput).not.toBeNull();
@@ -308,6 +310,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const minDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最小角 °"]')!;
       const maxDegInput = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="最大角 °"]')!;
@@ -399,6 +403,12 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => selectionStore.selectCharacterPart(fixture.partIds[2]!));
       const partPanel = () => host.querySelector<HTMLElement>('[data-testid="character-part-transform-panel"]')!;
       expect(partPanel()).not.toBeNull();
+      expect(partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!.disabled).toBe(true);
+      // Instance-off-key edits require the explicit Stage instance scope, not a shared definition write.
+      await act(async () => {
+        selectionStore.enterCharacterInstanceEdit(fixture.layerId);
+        selectionStore.selectCharacterInstanceItem('part', fixture.partIds[2]!);
+      });
       expect([...partPanel().querySelectorAll('button')].some((b) => b.textContent?.includes('应用变换'))).toBe(false);
 
       const partX = () => partPanel().querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!;
@@ -535,6 +545,8 @@ describe('issue #1590 docked character, part, bone, and background context isola
       await act(async () => {
         boneDetails.open = true;
         boneDetails.dispatchEvent(new Event('toggle'));
+        const definition = boneDetails.querySelector<HTMLDetailsElement>('[data-testid="character-bone-definition"]');
+        if (definition) definition.open = true;
       });
       const poseX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="位移 X"]')!;
       const restX = () => boneDetails.querySelector<HTMLInputElement>('input[aria-label="静止位置 X"]')!;

@@ -3,6 +3,7 @@ import type { FlaInstanceColor } from '../../../shared/fla-instance-color';
 import { layoutFlaStaticText } from '../../../shared/fla-static-text';
 import type { FlaGraphicInstanceTextOverrides } from '../../../domain/models/flaGraphicInstanceText';
 import Konva from 'konva';
+import { selectFlaGraphicSubtreeVisual } from '../../../domain/fla-graphic-subtree';
 import {
   Circle,
   Group,
@@ -348,6 +349,8 @@ export interface FlaGraphicStructureProjectionProps {
   readonly svgTexts?: ReadonlyMap<string, string>;
   readonly assets: ReadonlyMap<string, Pick<ImageAsset, 'width' | 'height'>>;
   readonly scopePath: readonly string[];
+  readonly occurrenceRootPath?: readonly string[];
+  readonly exposureFrameOrdinal?: number;
   readonly editMode?: FlaGraphicEditMode;
   readonly timelineAuthoringActive?: boolean;
   readonly internalTimeMs?: number;
@@ -461,6 +464,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
   readonly definition: FlaGraphicDefinition;
   readonly frameOrdinal: number;
   readonly editMode: FlaGraphicEditMode;
+  readonly authoredFrameOrdinal?: number;
   readonly timelineAuthoringActive?: boolean;
   readonly internalTimeMs?: number;
   readonly instanceTransformOverrides?: FlaGraphicInstanceTransformOverrides;
@@ -480,6 +484,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
     instanceTextOverrides,
     instanceColor,
     draftMatrices,
+    authoredFrameOrdinal = frameOrdinal,
   } = input;
   const draftEntries = Object.entries(draftMatrices);
   if (editMode === 'definition') {
@@ -572,7 +577,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
 
   const evaluationOverrides = (() => {
     if (draftEntries.length === 0) return instanceTransformOverrides;
-    const frameKey = String(frameOrdinal);
+    const frameKey = String(authoredFrameOrdinal);
     return {
       ...(instanceTransformOverrides ?? {}),
       [frameKey]: {
@@ -585,6 +590,7 @@ export function evaluateFlaGraphicProjectionVisual(input: {
     definition,
     frameOrdinal,
     mode: 'instance',
+    internalTimeMs,
     instanceTransformOverrides: evaluationOverrides,
     instanceShapeOverrides,
     instanceTextOverrides,
@@ -599,6 +605,8 @@ export function FlaGraphicStructureProjection({
   svgTexts,
   assets,
   scopePath,
+  occurrenceRootPath,
+  exposureFrameOrdinal,
   editMode = 'instance',
   timelineAuthoringActive = false,
   internalTimeMs,
@@ -707,9 +715,10 @@ export function FlaGraphicStructureProjection({
     gesture.cleanup();
     return gesture.gestureId ?? undefined;
   };
-  const evaluatedVisual = evaluateFlaGraphicProjectionVisual({
+  const rawVisual = evaluateFlaGraphicProjectionVisual({
     definition,
-    frameOrdinal: frame.ordinal,
+    frameOrdinal: exposureFrameOrdinal ?? frame.ordinal,
+    authoredFrameOrdinal: frame.ordinal,
     editMode,
     timelineAuthoringActive,
     internalTimeMs,
@@ -719,6 +728,9 @@ export function FlaGraphicStructureProjection({
     instanceColor,
     draftMatrices,
   });
+  const evaluatedVisual = rawVisual && occurrenceRootPath?.length
+    ? selectFlaGraphicSubtreeVisual(rawVisual, occurrenceRootPath)
+    : rawVisual;
   const renderedCanvas = evaluatedVisual
     ? renderFlaGraphicCanvas(evaluatedVisual, images)
     : null;

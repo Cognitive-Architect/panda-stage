@@ -1,3 +1,4 @@
+import { resolveActiveSubtitleCaptions } from '../../shared/preview/dialogue-subtitle';
 /**
  * Stage 1B product preview overlay.
  *
@@ -91,6 +92,7 @@ export interface ProductPreviewOverlayProps {
   /** Starts the existing preview transport immediately when the overlay mounts. */
   autoPlay?: boolean;
   initialRange?: ProductPreviewRange;
+  initialTimeMs?: number;
   /** Session-only Camera mode shared with the persistent editor rail. */
   autoCameraEnabled: boolean;
   onAutoCameraChange(enabled: boolean): void;
@@ -113,6 +115,7 @@ export function ProductPreviewOverlay({
   shotId,
   autoPlay = false,
   initialRange = 'project',
+  initialTimeMs = 0,
   autoCameraEnabled,
   onAutoCameraChange,
   surfaceActive,
@@ -126,9 +129,11 @@ export function ProductPreviewOverlay({
     [project, shotId],
   );
   const [range, setRange] = useState<ProductPreviewRange>(initialRange);
+  const rangeShotRef = useRef(currentShot?.id);
   // Playback position and transport flag: the ONLY temporal state in the app
   // that belongs to the preview. Both die with the overlay.
-  const [timeMs, setTimeMs] = useState(0);
+  const [timeMs, setTimeMs] = useState(() => clampProductPreviewTime(initialTimeMs,
+    initialRange === 'shot' ? currentShot?.durationMs ?? 0 : projectDurationMs(project)));
   const [playing, setPlaying] = useState(false);
   const timeMsRef = useRef(timeMs);
   const initialAutoplayConsumedRef = useRef(false);
@@ -391,9 +396,12 @@ export function ProductPreviewOverlay({
   }, [commitTransportState, project.id]);
 
   useLayoutEffect(() => {
-    if (range !== 'shot') return;
-    // Current Shot is a Preview-local range. A change in editor selection
-    // starts that range over without mutating the selection itself.
+    const nextShotId = currentShot?.id;
+    const previousShotId = rangeShotRef.current;
+    rangeShotRef.current = nextShotId;
+    if (range !== 'shot' || previousShotId === nextShotId) return;
+    // Switching the shot restarts its transport; mounting a draft retains
+    // the authorized tool start. Explicit range switches already reset it.
     commitTransportState(
       { timeMs: 0, playing: false, repositionAudio: true },
       window.performance.now(),
@@ -536,7 +544,7 @@ export function ProductPreviewOverlay({
         project,
         shot,
         evaluatedShot,
-        activeCue?.id ?? null,
+        undefined,
         dialogueSilence,
       );
       recordPreviewDuration('mouth-projection', startedAt, {
@@ -544,10 +552,13 @@ export function ProductPreviewOverlay({
       });
       return projected;
     },
-    [activeCue?.id, dialogueSilence, evaluatedShot, project, shot],
+    [dialogueSilence, evaluatedShot, project, shot],
   );
   const caption = activeCue?.text ?? null;
   const captionStyle = resolveProductPreviewSubtitleStyle(project, activeCue);
+  const captions = useMemo(() => evaluatedShot ? resolveActiveSubtitleCaptions(
+    project.subtitleStyles, cues, evaluatedShot.timeMs, shot ?? undefined, project.characters,
+  ) : [], [project.subtitleStyles, project.characters, cues, evaluatedShot, shot]);
   const imagePlan = useMemo<ReturnType<typeof buildProductPreviewImagePlan>>(
     () => {
       if (!shot || !renderedShot) {
@@ -807,6 +818,7 @@ export function ProductPreviewOverlay({
     assetUrls: typeof assets.urls;
     caption: typeof caption;
     captionStyle: typeof captionStyle;
+    captions: typeof captions;
     evaluatedShot: NonNullable<typeof displayedShot>;
     degraded: boolean;
     camera?: CameraView;
@@ -822,6 +834,7 @@ export function ProductPreviewOverlay({
       assetUrls: displayAssetUrls,
       caption,
       captionStyle,
+      captions,
       evaluatedShot: displayedShot,
       degraded: previewDegraded,
       camera,
@@ -831,6 +844,7 @@ export function ProductPreviewOverlay({
     displayAssetUrls,
     caption,
     captionStyle,
+    captions,
     camera,
     displayedShot,
     previewDegraded,
@@ -994,6 +1008,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
+                      captions={captions}
                       evaluatedShot={renderedShot}
                       onDisplayReady={
                         initialReadiness === 'preparing'
@@ -1027,6 +1042,7 @@ export function ProductPreviewOverlay({
                       camera={camera}
                       caption={caption}
                       captionStyle={captionStyle}
+                      captions={captions}
                       degraded
                       evaluatedShot={displayedShot}
                       onDisplayReady={
@@ -1070,6 +1086,7 @@ export function ProductPreviewOverlay({
                     camera={heldVisual.camera}
                     caption={heldVisual.caption}
                     captionStyle={heldVisual.captionStyle}
+                    captions={heldVisual.captions}
                     degraded={heldVisual.degraded}
                     evaluatedShot={heldVisual.evaluatedShot}
                     project={project}
@@ -1089,6 +1106,7 @@ export function ProductPreviewOverlay({
                     camera={camera}
                     caption={caption}
                     captionStyle={captionStyle}
+                      captions={captions}
                     degraded={previewDegraded}
                     evaluatedShot={displayedShot}
                     project={project}

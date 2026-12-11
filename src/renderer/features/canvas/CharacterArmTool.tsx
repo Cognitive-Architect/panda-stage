@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from 'react';
+import { createContext, useCallback, useContext, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from 'react';
 import {
   DEFAULT_ARM_CHAIN_ID, type CharacterArmChain, type CharacterArmChainKind, type CharacterArmIkAddress,
   type resolveCharacterArmAssemblyParts,
@@ -63,17 +63,33 @@ const CharacterArmToolContext = createContext<{
   setTarget: (target?: CharacterArmToolTarget) => void;
   chainId: string;
   selectChain: (chainId: string) => void;
+  getLiveTarget: () => CharacterArmToolTarget | undefined;
+  getLiveChainId: () => string;
   assembly?: CharacterArmAssembly;
   setAssembly: Dispatch<SetStateAction<CharacterArmAssembly | undefined>>;
   readAssemblyParts: RefObject<ReadAssemblyParts | undefined>;
 } | null>(null);
 
 export function CharacterArmToolProvider({ children }: { children: ReactNode }): React.JSX.Element {
-  const [target, setTarget] = useState<CharacterArmToolTarget>();
-  const [chainId, selectChain] = useState<string>(DEFAULT_ARM_CHAIN_ID);
+  const [target, setTargetState] = useState<CharacterArmToolTarget>();
+  const [chainId, selectChainState] = useState<string>(DEFAULT_ARM_CHAIN_ID);
+  // Native pointerup may arrive after an intent changes but before React paints
+  // the next handle. Guard against it from the same provider that owns the tool.
+  const liveTarget = useRef<CharacterArmToolTarget | undefined>(undefined);
+  const liveChainId = useRef(DEFAULT_ARM_CHAIN_ID);
+  const setTarget = useCallback((next?: CharacterArmToolTarget) => {
+    liveTarget.current = next;
+    setTargetState(next);
+  }, []);
+  const selectChain = useCallback((next: string) => {
+    liveChainId.current = next;
+    selectChainState(next);
+  }, []);
+  const getLiveTarget = useCallback(() => liveTarget.current, []);
+  const getLiveChainId = useCallback(() => liveChainId.current, []);
   const [assembly, setAssembly] = useState<CharacterArmAssembly>();
   const readAssemblyParts = useRef<ReadAssemblyParts | undefined>(undefined);
-  return <CharacterArmToolContext.Provider value={{ target, setTarget, chainId, selectChain, assembly, setAssembly, readAssemblyParts }}>
+  return <CharacterArmToolContext.Provider value={{ target, setTarget, chainId, selectChain, getLiveTarget, getLiveChainId, assembly, setAssembly, readAssemblyParts }}>
     {children}
   </CharacterArmToolContext.Provider>;
 }
@@ -90,7 +106,9 @@ export function useCharacterArmTool(address: CharacterArmToolTarget) {
   const active = !assembly && sameTarget(tool?.target, address);
   return {
     active,
-    toggle: () => tool?.setTarget(active ? undefined : address),
+    toggle: () => tool?.setTarget(sameTarget(tool.getLiveTarget(), address) ? undefined : address),
+    isActiveCurrent: () => Boolean(tool && sameTarget(tool.getLiveTarget(), address)),
+    getLiveChainId: tool?.getLiveChainId,
     assembly,
     setAssembly: tool?.setAssembly,
     readAssemblyParts: tool?.readAssemblyParts,

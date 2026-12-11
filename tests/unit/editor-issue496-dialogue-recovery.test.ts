@@ -27,7 +27,7 @@ describe('Issue #496 New Dialogue polish and pending recovery', () => {
     expect(sheet).toContain(
       "const showInlineActions = timelineState === 'timeline-untimed-selected';",
     );
-    expect(sheet).toContain('{selected && showInlineActions ? (');
+    expect(sheet).toContain('{dialogue.id === selectedDialogueId && showInlineActions ? (');
     expect(sheet).toContain('data-testid="dialogue-untimed-action-strip"');
     expect(sheet).toContain('data-testid="dialogue-untimed-delete"');
     expect(sheet).toContain(
