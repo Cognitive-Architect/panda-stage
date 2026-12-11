@@ -145,10 +145,18 @@ export function CharacterAppearanceSwapDialog({
   const [instanceId, setInstanceId] = useState(() => occurrences.find(layer => !layer.locked && layer.id === initialLayerId)?.id ??
     occurrences.find(layer => !layer.locked)?.id ?? '');
   const occurrence = occurrences.find(layer => layer.id === instanceId);
+  const sharedAppearance = useMemo(() => resolveLayerCharacter(project, {
+    source: { kind: 'character', characterId: character.id }, characterAppearance: undefined,
+  }) ?? character, [project, character]);
+  const shotAppearances = useMemo(() => occurrences.filter(layer => !layer.locked).flatMap(layer => {
+    const appearance = resolveLayerCharacter(project, layer);
+    return appearance ? [{ appearance, layer }] : [];
+  }), [occurrences, project]);
   const currentAppearance = scopeKind === 'instance' && occurrence
     ? (structure === 'restore' && character.mode === 'adaptive-parts'
       ? projectCharacterAppearance(character, occurrence.characterAppearance ?? {})
-      : resolveLayerCharacter(project, occurrence) ?? character) : character;
+      : resolveLayerCharacter(project, occurrence) ?? sharedAppearance)
+    : scopeKind === 'shot' ? shotAppearances[0]?.appearance ?? sharedAppearance : sharedAppearance;
   const inferredWhole = character.mode === 'adaptive-parts' && structure === undefined && scopeKind === 'instance' &&
     Boolean(occurrence && activeRiglessAppearance(character, occurrence));
   const replacingRig = character.mode === 'adaptive-parts' && (structure === 'whole' || inferredWhole);
@@ -160,18 +168,33 @@ export function CharacterAppearanceSwapDialog({
       (activeRiglessAppearance(character, layer) || effectiveRigGeometry(character, layer) || layer.parkedRigPerformance)));
   const candidateProblem = (slot: Slot['slot'], asset: ImageAsset) => replacingRig
     ? asset.sha256 ? undefined : '此旧素材没有可验证的原图，请重新导入图片。'
-    : characterAppearanceCandidateProblem(sourceProject, currentAppearance, slot, asset.id);
+    : scopeKind === 'shot' && structure !== 'restore'
+      ? shotAppearances.some(({ appearance, layer }) =>
+        (slot.kind !== 'part' || !layer.characterPartOverrides?.[slot.partId]?.visual) &&
+        !characterAppearanceCandidateProblem(sourceProject, appearance, slot, asset.id))
+        ? undefined : '当前镜头没有可使用这张图片的出场。'
+      : characterAppearanceCandidateProblem(sourceProject, currentAppearance, slot, asset.id);
   const scope = useMemo<CharacterAppearanceScope>(() => scopeKind === 'instance' && originShot && occurrence
     ? { kind: 'instance', shotId: originShot.id, layerId: occurrence.id }
     : scopeKind === 'shot' && originShot ? { kind: 'shot', shotId: originShot.id } : { kind: 'project' },
   [scopeKind, originShot, occurrence]);
   const slots = useMemo<readonly Slot[]>(() => {
     const normal = characterAppearanceSlots(currentAppearance);
+    if (!replacingRig && scopeKind === 'shot' && structure !== 'restore') {
+      const bySlot = new Map(normal.map(slot => [slotKey(slot), slot]));
+      for (const { appearance, layer } of shotAppearances) {
+        for (const slot of characterAppearanceSlots(appearance)) {
+          if (slot.slot.kind === 'part' && layer.characterPartOverrides?.[slot.slot.partId]?.visual) continue;
+          if (!bySlot.has(slotKey(slot))) bySlot.set(slotKey(slot), slot);
+        }
+      }
+      return [...bySlot.values()];
+    }
     if (!replacingRig) return normal;
     const current = currentAppearance.mode === 'single-image' ? currentAppearance.baseAssetId
       : character.mode === 'adaptive-parts' ? character.riglessAppearance?.assetId : undefined;
     return [{ slot: { kind: 'whole' }, assetId: current ?? normal[0]?.assetId ?? '', label: '完整图片' }];
-  }, [currentAppearance, character, replacingRig]);
+  }, [currentAppearance, character, replacingRig, scopeKind, structure, shotAppearances]);
   const [selectedSlot, selectSlot] = useState(() => slots[0] ? slotKey(slots[0]) : '');
   const [choices, setChoices] = useState<Readonly<Record<string, CharacterAppearanceChoice>>>({});
   const [adjustment, setAdjustment] = useState<CharacterAppearanceAdjustment | undefined>(() =>
@@ -208,8 +231,13 @@ export function CharacterAppearanceSwapDialog({
     input.choices.some(({ assetId }) => externalImages.has(assetId)) ||
     Object.values(legacyFaceChoices).some(id => externalImages.has(id))
   ) ? external.sourceToken : undefined;
-  const semanticId = target.slot.kind === 'part' && currentAppearance.mode === 'adaptive-parts'
-    ? currentAppearance.parts.find(part => part.partId === (target.slot as { partId: string }).partId)?.source.sourceId : undefined;
+  const selectedPartId = target.slot.kind === 'part' ? target.slot.partId : undefined;
+  const partHosts = scopeKind === 'shot' && structure !== 'restore'
+    ? shotAppearances.map(item => item.appearance) : [currentAppearance];
+  const semanticId = selectedPartId ? partHosts.flatMap(appearance => appearance.mode === 'adaptive-parts'
+    ? appearance.parts.filter(part => part.partId === selectedPartId).map(part => part.source.sourceId) : [])[0] : undefined;
+  const editsFace = !selectedPartId || partHosts.some(appearance =>
+    appearance.mode === 'adaptive-parts' && appearance.faceBinding?.targetPartId === selectedPartId);
   const roleImages = [
     ...project.characters.filter(item => item.id !== character.id).flatMap(item => {
       if (target.slot.kind === 'whole' && item.mode === 'single-image' && item.baseAssetId) {
@@ -231,8 +259,7 @@ export function CharacterAppearanceSwapDialog({
   const chooseAsset = (assetId: string) => {
     if (busyRef.current) return;
     setRigDonor(undefined);
-    if (target.slot.kind === 'whole' ||
-      (character.mode === 'adaptive-parts' && character.faceBinding?.targetPartId === target.slot.partId)) {
+    if (editsFace) {
       if (assetId !== (choices[targetKey]?.assetId ?? target.assetId)) setLegacyFaceChoices({});
     }
     setChoices(current => {

@@ -192,7 +192,8 @@ export interface CharacterAppearancePlan {
 
 type CompatibleCharacter = Exclude<Character, { mode: 'composite' }>;
 
-function planAppearanceDefinition(project: Project, previous: CompatibleCharacter, input: CharacterAppearanceInput) {
+function planAppearanceDefinition(project: Project, previous: CompatibleCharacter, input: CharacterAppearanceInput,
+  borrowedSharedArt = false) {
   const slots = new Set<string>();
   let next = previous;
   let newDefaultFaceAssetId: string | undefined;
@@ -241,9 +242,11 @@ function planAppearanceDefinition(project: Project, previous: CompatibleCharacte
       };
       // The Genesis head's rest Pose/default Expression deliberately shares its
       // registered Art. Preserve those logical slots while replacing that Art.
-      if (next.faceBinding?.targetPartId === part.partId) newDefaultFaceAssetId = assetId;
-      const faced = next.faceBinding?.targetPartId === part.partId
-        ? replaceDefaultAndRest(next, old.assetId, assetId) : next;
+      // Shared borrowed art cannot rewrite the canonical Expression/Pose
+      // library. Its effective shipped-face fallback follows the visible head.
+      const remapFace = !borrowedSharedArt && next.faceBinding?.targetPartId === part.partId;
+      if (remapFace) newDefaultFaceAssetId = assetId;
+      const faced = remapFace ? replaceDefaultAndRest(next, old.assetId, assetId) : next;
       next = { ...faced, parts: next.parts.map(part => part.partId === updatedPart.partId ? updatedPart : part) };
     }
   }
@@ -358,7 +361,8 @@ function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
       layerIds.push(layer.id);
       return { ...layer, characterAppearance: { ...layer.characterAppearance, rigless } };
     }
-    const effect = planAppearanceDefinition(project, previous, { ...input, choices });
+    const effect = planAppearanceDefinition(project, previous, { ...input, choices,
+      wholeAdjustment: previous.mode === 'single-image' ? input.wholeAdjustment : undefined });
     for (const face of effect.legacyFaces) {
       const existing = faces.get(face.sourceAssetId);
       faces.set(face.sourceAssetId, existing ? { ...face, labels: [...new Set([...existing.labels, ...face.labels])] } : face);
@@ -396,26 +400,46 @@ export function planCharacterAppearance(
   if (previous.mode === 'adaptive-parts' && previous.riglessAppearance && input.choices.some(choice => choice.slot.kind === 'whole')) {
     return planRigAppearance(project, { ...input, rigAppearance: 'whole' }, now);
   }
-  const { next, swappedParts, legacyFaces } = planAppearanceDefinition(project, previous, input);
+  const borrowed = previous.mode === 'adaptive-parts' && previous.borrowedRig;
+  const visible = borrowed ? resolveLayerCharacter(project, {
+    source: { kind: 'character', characterId: previous.id }, characterAppearance: undefined,
+  }) : previous;
+  if (!visible || visible.mode === 'composite') throw new Error('找不到可用外观。');
+  const { next: edited, swappedParts, legacyFaces } = planAppearanceDefinition(project, visible, input, Boolean(borrowed));
+  const next = borrowed && edited.mode === 'adaptive-parts' ? edited === visible ? previous : {
+    ...previous, borrowedRig: { ...borrowed, parts: edited.parts },
+    appearanceStatus: edited.appearanceStatus,
+  } : edited;
   verifyLegacyChoices(input, legacyFaces);
   const shotIds: string[] = [], layerIds: string[] = [];
   let affectedLayers = 0, overriddenLayers = 0, retainedFrozenLayers = 0, templateCount = 0;
   const referencesTarget = (layer: Layer) =>
     layer.source.kind === 'character' && layer.source.characterId === previous.id;
+  const inheritsArt = (layer: Layer) =>
+    !(borrowed ? layer.characterAppearance?.rig !== undefined : layer.characterAppearance?.rig);
+  const receivesBorrowedChange = (layer: Layer) => !borrowed || !swappedParts.size ||
+    [...swappedParts].some(([id, pair]) => {
+      if (layer.characterAppearance?.partImages?.[id] || layer.characterPartOverrides?.[id]?.visual) return false;
+      const basis = layer.shotMotion?.adaptiveBasis;
+      if (!basis) return true;
+      const source = basis.parts.find(part => part.target.partId === id)?.visualSource;
+      return source?.kind === 'image' && source.assetId === pair.old.assetId &&
+        JSON.stringify(source.imageMapping) === JSON.stringify(pair.old.imageMapping);
+    });
   const replaceLayer = (layer: Layer, count: boolean, hasTimedOverride = false): Layer => {
     if (!referencesTarget(layer) || next === previous) return layer;
     const privateAppearance = layer.characterAppearance;
-    if (activeRiglessAppearance(previous, layer)) {
+    if (activeRiglessAppearance(previous, layer) || !inheritsArt(layer)) {
       if (count) overriddenLayers++;
       return layer;
     }
     if (layer.locked) {
       if (count) overriddenLayers++;
       const base = previous.mode === 'single-image' && previous.baseAssetId ? image(project, previous.baseAssetId) : undefined;
-      const pinned = previous.mode === 'single-image' && !previous.singleImageFraming && base ? {
-        ...previous, singleImageFraming: { width: base.width, height: base.height, ...DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT },
-      } : previous;
-      const appearance = layerAppearancePatch(layer, next, { next: pinned, legacyFaces: [],
+      const pinned = visible.mode === 'single-image' && !visible.singleImageFraming && base ? {
+        ...visible, singleImageFraming: { width: base.width, height: base.height, ...DEFAULT_CHARACTER_APPEARANCE_ADJUSTMENT },
+      } : visible;
+      const appearance = layerAppearancePatch(layer, edited, { next: pinned, legacyFaces: [],
         swappedParts: new Map([...swappedParts].map(([id, pair]) => [id, { old: pair.next, next: pair.old }])) });
       return { ...layer, characterAppearance: { ...appearance, ...privateAppearance,
         partImages: privateAppearance?.partImages ? { ...appearance.partImages, ...privateAppearance.partImages } : appearance.partImages,
@@ -439,7 +463,7 @@ export function planCharacterAppearance(
     const count = shot.layers.filter(referencesTarget).length;
     if (!count) return shot;
     const applied = next === previous ? [] : shot.layers.filter(layer =>
-      referencesTarget(layer) && !layer.locked && !activeRiglessAppearance(previous, layer));
+      referencesTarget(layer) && !layer.locked && !activeRiglessAppearance(previous, layer) && inheritsArt(layer) && receivesBorrowedChange(layer));
     if (applied.length) shotIds.push(shot.id);
     affectedLayers += applied.length;
     layerIds.push(...applied.map(layer => layer.id));

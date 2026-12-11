@@ -15,6 +15,7 @@ import { LayerService } from '../../src/domain/services/LayerService';
 import { createPresetEvents } from '../../src/domain/actions/createPresetEvents';
 import { applyPresetEvents } from '../../src/domain/actions/applyPresetEvents';
 import { ShotService } from '../../src/domain/services/ShotService';
+import { resolveLayerAttachmentTargets } from '../../src/domain/layer-attachment';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
 import { assertCharacterAppearanceConfirmed, planCharacterAppearance, type CharacterAppearanceInput } from '../../src/domain/services/CharacterAppearanceService';
@@ -894,4 +895,178 @@ it('selects a real in-project donor as a shared appearance and restores the cano
   const restored = planCharacterAppearance(borrowed.project, { characterId: rig.id, rigAppearance: 'restore', choices: [] });
   expect(restored.project.characters.find(character => character.id === rig.id)).toEqual(rig);
   expect(restored.project.characters.find(character => character.id === created.character.id)).toEqual(created.character);
+});
+
+async function sceneWithDistinctDonor() {
+  const fixture = await scene();
+  const { project, torso } = fixture;
+  const images = new Map(project.assets.flatMap(asset => asset.kind === 'image' && asset.name.startsWith('rig-')
+    ? [[asset.name.slice(4), asset] as const] : []));
+  const created = createGenesisActor(project, { name: '有背包的备选演员', template: 'rig', placeholder: false, color: 'jade' }, images);
+  if (created.character.mode !== 'adaptive-parts') throw new Error('Expected donor rig');
+  const extraId = randomUUID(), extraBoneId = randomUUID();
+  const rootBone = created.character.bones!.find(bone => bone.parentBoneId === null)!;
+  const donor = { ...created.character, parts: [...created.character.parts, {
+    ...torso, partId: extraId, displayName: '背包', source: { kind: 'manual' as const, sourceId: 'fixture:v60:pack' },
+    drawOrder: created.character.parts.length,
+    restTransform: { ...torso.restTransform, tx: torso.restTransform.tx + 40 },
+    sourceRestTransform: { ...torso.restTransform, tx: torso.restTransform.tx + 40 },
+  }], bones: [...created.character.bones!, { id: extraBoneId, parentBoneId: rootBone.id, partId: extraId,
+    restLocal: { x: 12, y: 8, rotationDeg: 0 } }] };
+  return { ...fixture, extraId, extraBoneId, donor, project: ProjectSchema.parse({
+    ...created.project, characters: created.project.characters.map(character => character.id === donor.id ? donor : character),
+  }) };
+}
+
+it('R01-A replaces the active shared borrowed Part through the desktop command, which does not pollute the original rig', async () => {
+  const { root, service, project, rig, donor, extraId, r1, newTorso } = await sceneWithDistinctDonor();
+  const adopted = planCharacterAppearance(project, { characterId: rig.id, rigDonorId: donor.id, choices: [] }).project;
+  const actor = (p: Project) => p.characters.find(character => character.id === rig.id)!;
+  const draw = (p: Project, id: string) => {
+    const shot = p.shots[0]!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, 100))
+      .find(item => item.ownerLayerId === r1)?.parts.find(part =>
+        part.source.kind === 'adaptive-part' && part.source.characterPartId === id);
+  };
+  await service.save(root, adopted);
+  const initial = (await service.openReadOnly(root)).project;
+  const { AssetCanvasImageService } = await import('../../src/main/services/AssetCanvasImageService');
+  const { DesktopAutomationRendererRequestSchema } = await import('../../src/shared/desktop-automation-api');
+  const { executeCharacterAppearanceAutomation } = await import('../../src/renderer/shell/characterAppearanceAutomation');
+  const { editorProjectStore: live } = await import('../../src/renderer/stores/EditorProjectStore');
+  live.open(root, initial);
+  const sessionId = randomUUID();
+  const session = { sessionId, projectId: initial.id, instanceId: live.getProjectInstanceId()! };
+  const reader = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => live.getSnapshot() });
+  const command = { session, characterId: rig.id, choices: [{ slot: { kind: 'part', partId: extraId }, assetId: newTorso.id }] };
+  const run = (request: unknown) => executeCharacterAppearanceAutomation(DesktopAutomationRendererRequestSchema.parse({
+    requestId: randomUUID(), sessionId, deadlineMs: Date.now() + 5000, appVersion: 'test', command: request,
+  }), () => true, data => reader.read(data));
+  try {
+    expect(await run({ ...command, name: 'character.appearance.plan' })).toMatchObject({ ok: true, data: { changed: false, hasChanges: true } });
+    const before = live.getSnapshot()!;
+    expect(await run({ ...command, name: 'character.appearance.apply', expectedRevision: before.revision })).toMatchObject({ ok: true });
+    const changed = live.getSnapshot()!.project;
+    expect(draw(changed, extraId)?.assetId).toBe(newTorso.id);
+    expect(changed.characters.find(character => character.id === donor.id)).toEqual(donor);
+    expect(actor(changed)).toMatchObject({ parts: rig.parts });
+    expect(live.history.getSnapshot().undoCount).toBe(1);
+    expect(live.undo()).toBe(true);
+    expect(draw(live.getSnapshot()!.project, extraId)?.assetId).toBe(draw(before.project, extraId)?.assetId);
+    expect(live.redo()).toBe(true);
+    await service.save(root, live.getSnapshot()!.project);
+    const reopened = (await service.openReadOnly(root)).project;
+    expect(draw(reopened, extraId)?.assetId).toBe(newTorso.id);
+    const restored = planCharacterAppearance(reopened, { characterId: rig.id, rigAppearance: 'restore', choices: [] }).project;
+    expect(actor(restored)).toEqual(rig);
+    expect(draw(restored, extraId)).toBeUndefined();
+  } finally { live.clear(); }
+});
+
+it('R02-A pins the old effective geometry of protected flat, rig, and locked occurrences during a shared structural change', async () => {
+  const { root, service, project, rig, donor, r1, r2, newWhole, realSmile, extraId } = await sceneWithDistinctDonor();
+  const shotId = project.shots[0]!.id;
+  const place = new LayerService();
+  const flatArt = place.createFromAdaptiveCharacter(project, shotId, rig.id, { x: 420, y: 490 });
+  const localRig = place.createFromAdaptiveCharacter(flatArt.project, shotId, rig.id, { x: 620, y: 490 });
+  const locked = place.createFromAdaptiveCharacter(localRig.project, shotId, rig.id, { x: 520, y: 490 });
+  const flatten = (assetId: string, scope?: CharacterAppearanceInput['scope']) => ({
+    characterId: rig.id, scope, rigAppearance: 'whole' as const, choices: [{ slot: { kind: 'whole' as const }, assetId }],
+  });
+  const global = planCharacterAppearance(locked.project, flatten(newWhole.id)).project;
+  const privateRig = planCharacterAppearance(global, { characterId: rig.id, choices: [], rigAppearance: 'restore',
+    scope: { kind: 'instance', shotId, layerId: r1 } }).project;
+  const ownFlat = planCharacterAppearance(privateRig, flatten(realSmile.id, { kind: 'instance', shotId, layerId: flatArt.layer.id })).project;
+  const ownRig = planCharacterAppearance(ownFlat, { characterId: rig.id, choices: [], rigDonorId: donor.id,
+    scope: { kind: 'instance', shotId, layerId: localRig.layer.id } }).project;
+  const base = place.setLocked(ownRig, shotId, locked.layer.id, true);
+  const before = base.shots[0]!;
+  expect(before.layers.find(layer => layer.id === r1)?.characterAppearance?.rigless).toBe(false);
+  const adopted = planCharacterAppearance(base, { characterId: rig.id, rigDonorId: donor.id, choices: [] });
+  expect(adopted.layerIds).toEqual([r2]);
+  expect(adopted.shotIds).toEqual([base.shots[1]!.id]);
+  expect(adopted.overriddenLayers).toBe(4);
+  const draw = (p: Project, shotIndex: number, id: string) => {
+    const shot = p.shots[shotIndex]!;
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, 250)).find(item => item.ownerLayerId === id);
+  };
+  for (const id of [r1, flatArt.layer.id, locked.layer.id, localRig.layer.id]) expect(draw(adopted.project, 0, id)).toEqual(draw(base, 0, id));
+  expect(draw(adopted.project, 1, r2)?.parts.some(part =>
+    part.source.kind === 'adaptive-part' && part.source.characterPartId === extraId)).toBe(true);
+  expect(adopted.project.shots[0]!.dialogues).toEqual(before.dialogues);
+  const store = new EditorProjectStore();
+  store.open(root, base); store.editProject(() => adopted.project, '共享换源');
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true); expect(store.getSnapshot()?.project).toEqual(base);
+  expect(store.redo()).toBe(true);
+  await service.save(root, store.getSnapshot()!.project);
+  const reopened = (await service.openReadOnly(root)).project;
+  expect(draw(reopened, 0, r1)).toEqual(draw(base, 0, r1));
+  expect(draw(reopened, 0, locked.layer.id)).toEqual(draw(base, 0, locked.layer.id));
+});
+
+it('R04-A binds a prop to a donor-only Part without a frozen basis, then follows its evaluated joint and keeps the old binding parked after restore', async () => {
+  const { root, service, project, rig, donor, extraId, extraBoneId, w1, newWhole } = await sceneWithDistinctDonor();
+  const shotId = project.shots[0]!.id;
+  const layers = new LayerService();
+  const owner = layers.createFromAdaptiveCharacter(project, shotId, rig.id, { x: 420, y: 490 });
+  const scope = { kind: 'instance' as const, shotId, layerId: owner.layer.id };
+  const borrowed = planCharacterAppearance(owner.project, { characterId: rig.id, rigDonorId: donor.id, choices: [], scope }).project;
+  const find = (p: Project, id: string) => p.shots[0]!.layers.find(layer => layer.id === id)!;
+  expect(find(borrowed, owner.layer.id).shotMotion?.adaptiveBasis).toBeUndefined();
+  const address = { kind: 'character-part' as const, partId: extraId };
+  const attached = layers.setParent(borrowed, shotId, w1, owner.layer.id, 0, address);
+  const keyed = layers.setParentKey(attached, shotId, w1, 250, owner.layer.id, { target: address });
+  const motion = new CharacterBoneService();
+  const start = motion.applyBonePose(keyed, { shotId, layerId: owner.layer.id, boneId: extraBoneId, timeMs: 250 }, { 'transform.offsetX': 4 });
+  const animated = motion.applyBonePose(start, { shotId, layerId: owner.layer.id, boneId: extraBoneId, timeMs: 500 }, { 'transform.offsetX': 29 });
+  const evaluated = (p: Project, time: number) => {
+    const shot = p.shots[0]!;
+    return evaluateExportShotAtTime(p, shot, time).layers.find(item => item.id === w1)!;
+  };
+  const a = evaluated(animated, 250).parentSpace!;
+  const b = evaluated(animated, 500).parentSpace!;
+  expect(b.tx - a.tx).toBeCloseTo(25, 4);
+  expect(b.ty - a.ty).toBeCloseTo(0, 4);
+  await service.save(root, animated);
+  const reopened = (await service.openReadOnly(root)).project;
+  expect(evaluated(reopened, 500).parentSpace).toEqual(b);
+  const flattened = planCharacterAppearance(reopened, { characterId: rig.id, scope, rigAppearance: 'whole',
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] }).project;
+  expect(find(flattened, w1).parentAttachment).toBeUndefined();
+  const flattenedShot = flattened.shots[0]!;
+  const ownerPose = evaluateExportShotAtTime(flattened, flattenedShot, 500).layers.find(layer => layer.id === owner.layer.id)!;
+  expect(resolveLayerAttachmentTargets(flattened, find(flattened, owner.layer.id), ownerPose)).toEqual([]);
+  expect(evaluated(flattened, 500).parentSpace).toBeDefined();
+  const restored = planCharacterAppearance(flattened, { characterId: rig.id, scope, rigAppearance: 'restore', choices: [] }).project;
+  expect(find(restored, w1).parkedRigParents?.[0]?.attachment.target).toEqual(address);
+  expect(find(restored, w1).parentAttachment).toBeUndefined();
+  const output = process.env.PANDA_G1671_FOLLOW_OUTPUT;
+  if (output) {
+    await cp(root, path.join(output, 'borrowed'), { recursive: true });
+    await service.save(root, keyed);
+    await cp(root, path.join(output, 'before'), { recursive: true });
+  }
+});
+
+it('R01-A lends a donor-only Part to one occurrence in a mixed shot and keeps the legal subset when a flat occurrence is also present', async () => {
+  const { project, rig, donor, r1, extraId, newTorso, newWhole } = await sceneWithDistinctDonor();
+  const shotId = project.shots[0]!.id;
+  const layers = new LayerService();
+  const native = layers.createFromAdaptiveCharacter(project, shotId, rig.id, { x: 420, y: 490 });
+  const flat = layers.createFromAdaptiveCharacter(native.project, shotId, rig.id, { x: 520, y: 490 });
+  const borrowed = planCharacterAppearance(flat.project, { characterId: rig.id, rigDonorId: donor.id, choices: [],
+    scope: { kind: 'instance', shotId, layerId: r1 } }).project;
+  const mixed = planCharacterAppearance(borrowed, { characterId: rig.id, rigAppearance: 'whole',
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }], scope: { kind: 'instance', shotId, layerId: flat.layer.id } }).project;
+  const edited = planCharacterAppearance(mixed, { characterId: rig.id, scope: { kind: 'shot', shotId },
+    choices: [{ slot: { kind: 'part', partId: extraId }, assetId: newTorso.id }] });
+  expect(edited.layerIds).toEqual([r1]);
+  expect(edited.skippedLayers?.map(item => item.layerId)).toEqual([native.layer.id, flat.layer.id]);
+  const shot = edited.project.shots[0]!;
+  const evaluated = resolveShotVisualParts(edited.project, shot, evaluateExportShotAtTime(edited.project, shot, 250));
+  expect(evaluated.find(item => item.ownerLayerId === r1)?.parts.find(part =>
+    part.source.kind === 'adaptive-part' && part.source.characterPartId === extraId)?.assetId).toBe(newTorso.id);
+  expect(shot.layers.find(layer => layer.id === native.layer.id)).toEqual(mixed.shots[0]!.layers.find(layer => layer.id === native.layer.id));
+  expect(shot.layers.find(layer => layer.id === flat.layer.id)).toEqual(mixed.shots[0]!.layers.find(layer => layer.id === flat.layer.id));
 });

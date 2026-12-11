@@ -53,8 +53,8 @@ export function resolveLayerCharacter(project: Pick<Project, 'characters'> & Par
     const rigless = activeRiglessAppearance(character, layer);
     if (rigless) return riglessProjection(character, rigless);
     const applied = resolveEffectiveRig(character, layer);
-    const head = applied.borrowedRig && applied.parts.find(part => part.partId === applied.faceBinding?.targetPartId);
-    const visual = head && resolveCharacterPartVisualSource(head);
+    const head = effectiveRigGeometry(character, layer) && applied.parts.find(part => part.partId === applied.faceBinding?.targetPartId);
+    const visual = head && (layer.characterAppearance?.partImages?.[head.partId] ?? resolveCharacterPartVisualSource(head));
     if (visual?.kind === 'image' && project.assets) {
       const assets = project.assets;
       const replace = (id: string | undefined) => {

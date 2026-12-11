@@ -351,12 +351,21 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
       const originalGeometry = effectiveRigGeometry(character, layer);
       const originalRig = resolveEffectiveRig(character, layer);
       originalRigs.set(layer.id, originalRig);
-      if (layer.locked || scope.kind === 'project' && (layer.characterAppearance?.rigless !== undefined || layer.characterAppearance?.rig !== undefined)) {
+      const privateGeometry = layer.characterAppearance?.rigless !== undefined || layer.characterAppearance?.rig !== undefined;
+      if (layer.locked || scope.kind === 'project' && privateGeometry) {
         if (shotId) overriddenLayers++;
-        if (layer.locked && scope.kind === 'project' && layer.characterAppearance?.rigless === undefined &&
-            (!equal(originalArt, shared.riglessAppearance) || !equal(originalGeometry, shared.borrowedRig))) {
-          changed = true;
-          return { ...layer, characterAppearance: { ...layer.characterAppearance, rigless: originalArt ?? false, rig: originalGeometry ?? false } };
+        if (scope.kind === 'project') {
+          // Each axis inherits independently. Pin only what the new shared
+          // definition would otherwise change on this protected occurrence.
+          const pinArt = !equal(originalArt, activeRiglessAppearance(shared, layer));
+          const pinRig = !equal(originalGeometry, effectiveRigGeometry(shared, layer));
+          if (pinArt || pinRig) {
+            changed = true;
+            return { ...layer, characterAppearance: { ...layer.characterAppearance,
+              ...(pinArt ? { rigless: originalArt ?? false } : {}),
+              ...(pinRig ? { rig: originalGeometry ?? false } : {}),
+            } };
+          }
         }
         return layer;
       }
@@ -495,8 +504,9 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
     return changed ? { ...content, layers, timelineEvents: events } : content;
   };
   const shots = project.shots.map(shot => {
+    const count = layerIds.length;
     const next = update(shot, shot.id);
-    if (next !== shot) shotIds.push(shot.id);
+    if (layerIds.length !== count) shotIds.push(shot.id);
     return next;
   });
   const shotTemplates = project.shotTemplates?.map(template => {
@@ -506,7 +516,7 @@ export function planRigAppearance(project: Project, input: CharacterAppearanceIn
     return { ...template, snapshot };
   });
   if (scope.kind !== 'project' && !matched) throw new Error('找不到所选镜头中的角色出场。');
-  const next = shared !== character || shotIds.length || templateCount ? ProjectSchema.parse({
+  const next = shared !== character || shots.some((shot, index) => shot !== project.shots[index]) || templateCount ? ProjectSchema.parse({
     ...project, characters: project.characters.map(entry => entry === character ? shared : entry),
     shots, ...(shotTemplates ? { shotTemplates } : {}), updatedAt: now().toISOString(),
   }) : project;

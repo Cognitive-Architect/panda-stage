@@ -1,3 +1,4 @@
+import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { hasAdaptiveBasis } from './models/animationCore';
 import { invertAffineMatrix, multiplyAffineMatrices, type AffineMatrix2D } from '../shared/affine-matrix';
 import {
@@ -254,7 +255,7 @@ export function resolveLayerAttachmentTargets(
 ): AvailableAttachment[] {
   const source = layer.source;
   if (source.kind === 'character' && !evaluated.characterAction) {
-    const character = project.characters.find(({ id }) => id === source.characterId);
+    const character = resolveLayerCharacter(project, layer);
     if (character?.mode !== 'adaptive-parts') return [];
     const protectedPartIds = characterBoneProtectedPartIds(character);
     const clip = withCharacterPartInstanceBasisAdjustments(
