@@ -6,6 +6,7 @@ import {
   type ProjectAnimationDefinition,
 } from '../models';
 import { resolveBackgroundVisualDimensions } from '../selectors/canvasLayers';
+import { resolveCharacterFaceSourceOrNull } from '../selectors/characterFaceSource';
 
 export type SceneBackgroundRef =
   | { readonly kind: 'empty' }
@@ -38,6 +39,7 @@ export interface SceneCharacterCandidate {
   readonly mode: Character['mode'];
   readonly expressionId?: string;
   readonly expressionName?: string;
+  readonly expressionFallback?: string;
   readonly usable: boolean;
   readonly reason?: string;
 }
@@ -168,6 +170,7 @@ export function listUsableBackgroundCandidates(
 export function listUsableCharacterCandidates(
   project: Project,
   requestedExpressionName?: string,
+  explicitExpressionId?: string,
 ): readonly SceneCharacterCandidate[] {
   const assetsById = new Map(project.assets.map((asset) => [asset.id, asset]));
   const normalizedExpr = requestedExpressionName
@@ -175,75 +178,40 @@ export function listUsableCharacterCandidates(
     : null;
 
   return project.characters.map((character): SceneCharacterCandidate => {
-    if (character.mode === 'adaptive-parts') {
-      const expressions = character.expressions ?? [];
-      const matchedExpr = normalizedExpr && character.faceBinding
-        ? expressions.find(
-            (expr) => normalizeSceneResourceName(expr.name) === normalizedExpr,
-          )
-        : undefined;
-      return {
-        ref: {
-          characterId: character.id,
-          ...(matchedExpr ? { expressionId: matchedExpr.id } : {}),
-          mode: character.mode,
-        },
-        characterId: character.id,
-        name: character.name,
-        mode: character.mode,
-        ...(matchedExpr
-          ? { expressionId: matchedExpr.id, expressionName: matchedExpr.name }
-          : {}),
-        usable: !normalizedExpr || matchedExpr !== undefined,
-        ...(normalizedExpr && !matchedExpr
-          ? { reason: `角色「${character.name}」无法使用表情「${requestedExpressionName}」。` }
-          : {}),
-      };
-    }
-
-    const expressions = character.expressions;
-    const matchedExpr = normalizedExpr
-      ? expressions.find(
-          (expr) => normalizeSceneResourceName(expr.name) === normalizedExpr,
-        )
+    const expressions = character.expressions ?? [];
+    const usableExpression = (entry: (typeof expressions)[number]) =>
+      entry.visualSource
+        ? Boolean(resolveCharacterFaceSourceOrNull(project, entry.visualSource))
+        : Boolean(entry.assetId && assetsById.get(entry.assetId)?.kind === 'image');
+    const facesEnabled = character.mode !== 'adaptive-parts' || Boolean(character.faceBinding);
+    const requested = facesEnabled && (explicitExpressionId || normalizedExpr)
+      ? expressions.find(entry => (explicitExpressionId ? entry.id === explicitExpressionId :
+          normalizeSceneResourceName(entry.name) === normalizedExpr) && usableExpression(entry))
       : undefined;
-    const defaultExpr =
-      matchedExpr ??
-      expressions.find((expr) => expr.id === character.defaultExpressionId) ??
-      expressions[0];
-
-    if (!defaultExpr) {
-      return {
-        ref: { characterId: character.id, mode: character.mode },
-        characterId: character.id,
-        name: character.name,
-        mode: character.mode,
-        usable: false,
-        reason: `角色「${character.name}」缺少可用表情。`,
-      };
-    }
-
-    const exprAsset = defaultExpr.assetId
-      ? assetsById.get(defaultExpr.assetId)
+    const defaultExpression = facesEnabled
+      ? expressions.find(entry => entry.id === character.defaultExpressionId && usableExpression(entry)) ??
+        expressions.find(usableExpression)
       : undefined;
-    const hasUsableImage = Boolean(
-      defaultExpr.visualSource || (exprAsset && exprAsset.kind === 'image'),
-    );
+    // Adaptive layers with no explicit resolved face inherit the current
+    // Character default rather than freezing its Expression ID at staging.
+    const picked = explicitExpressionId || character.mode === 'adaptive-parts'
+      ? requested : requested ?? defaultExpression;
+    const usable = explicitExpressionId ? Boolean(requested)
+      : character.mode === 'adaptive-parts' || Boolean(picked);
+    const expressionFallback = usable && normalizedExpr && !requested && !explicitExpressionId
+      ? `角色「${character.name}」没有可用的「${requestedExpressionName}」表情，先使用默认外观。`
+      : undefined;
     return {
-      ref: {
-        characterId: character.id,
-        expressionId: defaultExpr.id,
-        mode: character.mode,
-      },
+      ref: { characterId: character.id, ...(picked ? { expressionId: picked.id } : {}), mode: character.mode },
       characterId: character.id,
       name: character.name,
       mode: character.mode,
-      expressionId: defaultExpr.id,
-      expressionName: defaultExpr.name,
-      usable: hasUsableImage,
-      ...(!hasUsableImage
-        ? { reason: `角色「${character.name}」的默认表情图片不可用。` }
-        : {}),
+      ...(picked ? { expressionId: picked.id, expressionName: picked.name } : {}),
+      ...(expressionFallback ? { expressionFallback } : {}),
+      usable,
+      ...(!usable ? { reason: explicitExpressionId
+        ? `角色「${character.name}」无法使用所选表情。`
+        : `角色「${character.name}」缺少可用的默认外观。` } : {}),
     };
   });
 }
@@ -452,12 +420,7 @@ export function resolveCharacterMatch(
   expressionName?: string,
   override?: { readonly characterId: string; readonly expressionId?: string } | 'skip',
 ): ResolvedCharacterMatch {
-  const allCandidates = listUsableCharacterCandidates(
-    project,
-    override && override !== 'skip' && override.expressionId
-      ? undefined
-      : expressionName,
-  );
+  const allCandidates = listUsableCharacterCandidates(project, expressionName);
   const usableCandidates = allCandidates.filter((c) => c.usable);
 
   if (override === 'skip') {
@@ -475,9 +438,9 @@ export function resolveCharacterMatch(
   }
 
   if (override) {
-    const found = allCandidates.find(
-      (candidate) => candidate.characterId === override.characterId,
-    );
+    const found = (override.expressionId
+      ? listUsableCharacterCandidates(project, undefined, override.expressionId) : allCandidates)
+      .find(candidate => candidate.characterId === override.characterId);
     if (!found) {
       return {
         index,
@@ -491,13 +454,7 @@ export function resolveCharacterMatch(
         message: '手动选择的角色已不存在。',
       };
     }
-    const character = project.characters.find((entry) => entry.id === found.characterId);
-    const invalidAdaptiveOverride =
-      character?.mode === 'adaptive-parts' &&
-      override.expressionId !== undefined &&
-      (!character.faceBinding ||
-        !character.expressions?.some((expression) => expression.id === override.expressionId));
-    if (!found.usable || invalidAdaptiveOverride) {
+    if (!found.usable) {
       return {
         index,
         queryName,
@@ -510,15 +467,13 @@ export function resolveCharacterMatch(
         message: found.reason ?? `角色「${found.name}」无法使用所选表情。`,
       };
     }
-    const finalRef: SceneCharacterRef = override.expressionId
-      ? { ...found.ref, expressionId: override.expressionId }
-      : found.ref;
     return {
       index,
       queryName,
       ...(expressionName ? { expressionName } : {}),
       status: 'matched',
-      selectedRef: finalRef,
+      selectedRef: found.ref,
+      ...(found.expressionFallback ? { message: found.expressionFallback } : {}),
       selectedName: found.name,
       candidates: usableCandidates,
       manualOverride: true,
@@ -546,6 +501,7 @@ export function resolveCharacterMatch(
       selectedName: chosen.name,
       candidates: usableCandidates,
       manualOverride: false,
+      ...(chosen.expressionFallback ? { message: chosen.expressionFallback } : {}),
     };
   }
 

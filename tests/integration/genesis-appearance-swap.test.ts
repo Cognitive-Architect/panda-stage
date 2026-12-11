@@ -7,17 +7,18 @@ import { ProjectSchema, type ImageAsset, type Project } from '../../src/domain';
 import { CharacterBoneService } from '../../src/domain/services/CharacterBoneService';
 import { CharacterPartInstanceService } from '../../src/domain/services/CharacterPartInstanceService';
 import { DialogueService } from '../../src/domain/services/DialogueService';
-import { createGenesisActor } from '../../src/domain/services/GenesisActorService';
+import { createGenesisActor, GENESIS_ACTOR_COLORS, GENESIS_ACTOR_TEMPLATES } from '../../src/domain/services/GenesisActorService';
 import { LayerService } from '../../src/domain/services/LayerService';
 import { createPresetEvents } from '../../src/domain/actions/createPresetEvents';
 import { applyPresetEvents } from '../../src/domain/actions/applyPresetEvents';
 import { ShotService } from '../../src/domain/services/ShotService';
 import { createCharacterPartAnimationClip } from '../../src/domain/character-part-animation';
 import { upsertCharacterActionEvent } from '../../src/domain/services/CharacterActionEventService';
-import { planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
+import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from '../../src/domain/services/CharacterAppearanceService';
 import { resolveShotVisualParts } from '../../src/domain/selectors/visualParts';
 import { scanAssetReferences } from '../../src/domain/validators/referenceScanner';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { isBundledGenesisFace } from '../../src/domain/services/genesis-face-art';
 import { renderGenesisActorImages } from '../../src/main/services/genesis-actor-art';
 import { encodeRgbaPng } from '../../src/main/services/sprite-sheet-atlas';
 import { ProjectService } from '../../src/main/services/ProjectService';
@@ -64,6 +65,10 @@ async function scene() {
   };
   const newWhole = await createSolid('真实整图', 228, 508, [241, 119, 46, 255]);
   const newTorso = await createSolid('真实加倍躯干', 144, 138, [102, 40, 220, 255]);
+  const rigHead = rig.parts.find(p => p.source.sourceId === 'genesis:v1:head')!;
+  if (!rigHead.imageMapping) throw new Error("Expected registered head image");
+  const newHead = await createSolid('真实头部', rigHead.imageMapping.crop.width, rigHead.imageMapping.crop.height, [216, 143, 121, 255]);
+  const realSmile = await createSolid('正式微笑', 228, 508, [131, 178, 230, 255]);
   const ownTorso = await createSolid('实例私有躯干', 72, 69, [200, 150, 40, 255]);
   const torso = rig.parts.find(p => p.displayName === '躯干')!;
   const torsoBone = rig.bones!.find(b => b.partId === torso.partId)!;
@@ -114,7 +119,7 @@ async function scene() {
   ] }).project;
   project = shots.saveShotTemplate(project, first.id, { name: '同一角色模板' });
   await service.save(root, project);
-  return { folder, root, service, project, rig, whole, torso, newWhole, newTorso, ownTorso, r1, w1, r2, w2 };
+  return { folder, root, service, project, rig, whole, torso, newWhole, newTorso, ownTorso, r1, w1, r2, w2, rigHead, newHead, realSmile };
 }
 
 it('swaps compatible art across shots without rebinding, thawing keys or inserting history on preview', async () => {
@@ -129,8 +134,13 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   const model = store.getSnapshot()!;
   const rigInput = { characterId: rig.id, choices: [{ slot: { kind: 'part' as const, partId: torso.partId }, assetId: newTorso.id }] };
   const wholeInput = { characterId: whole.id, choices: [{ slot: { kind: 'whole' as const }, assetId: newWhole.id }], promote: true };
+  const unconfirmed = planCharacterAppearance(project, wholeInput);
+  expect(() => assertCharacterAppearanceConfirmed(unconfirmed)).toThrow('旧替身表情和口型');
+  const resolvedWhole = { ...wholeInput, legacyFaceChoices: Object.fromEntries(
+    unconfirmed.legacyFaces.map(row => [row.sourceAssetId, 'default'])) };
   const rigPlan = planCharacterAppearance(model.project, rigInput);
-  const candidate = planCharacterAppearance(rigPlan.project, wholeInput);
+  const candidate = planCharacterAppearance(rigPlan.project, resolvedWhole);
+  assertCharacterAppearanceConfirmed(candidate);
   expect(rigPlan).toMatchObject({ affectedLayers: 2, templateCount: 1, overriddenLayers: 1, retainedFrozenLayers: 1 });
   expect(candidate).toMatchObject({ affectedLayers: 2, templateCount: 1 });
   const template = candidate.project.shotTemplates?.[0];
@@ -202,8 +212,8 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
 
   const guard = { snapshot: model, projectInstanceId: store.getProjectInstanceId()!, onStale: () => new Error('stale') };
   store.editProject(p => planCharacterAppearance(p, rigInput).project, { guard, label: '兼容换源' });
-  expect(() => store.editProject(p => planCharacterAppearance(p, wholeInput).project, { guard })).toThrow('stale');
-  store.editProject(p => planCharacterAppearance(p, wholeInput).project, '兼容换源');
+  expect(() => store.editProject(p => planCharacterAppearance(p, resolvedWhole).project, { guard })).toThrow('stale');
+  store.editProject(p => planCharacterAppearance(p, resolvedWhole).project, '兼容换源');
   expect(store.history.getSnapshot().undoCount).toBe(2);
   expect(store.undo()).toBe(true);
   expect(store.getSnapshot()?.project.characters.find(c => c.id === whole.id)).toEqual(whole);
@@ -260,7 +270,11 @@ it('uses the same plan in the CLI and verifies actual project bytes before commi
   try {
     const plan = await execute({ ...input, name: 'character.appearance.plan' });
     expect(plan).toMatchObject({ ok: true, data: { changed: false, revision: before.revision, affectedLayers: 2 } });
-    const apply = { ...input, name: 'character.appearance.apply', expectedRevision: before.revision };
+    const firstApply = { ...input, name: 'character.appearance.apply', expectedRevision: before.revision };
+    expect(await execute(firstApply)).toMatchObject({ ok: false, message: expect.stringContaining('旧替身表情和口型') });
+    const { legacyFaces } = planCharacterAppearance(project, input as Parameters<typeof planCharacterAppearance>[1]);
+    expect(legacyFaces).toHaveLength(2);
+    const apply = { ...firstApply, legacyFaceChoices: Object.fromEntries(legacyFaces.map(row => [row.sourceAssetId, 'default'])) };
     const assetFile = path.join(root, newWhole.relativePath);
     await rename(assetFile, `${assetFile}.hold`);
     try {
@@ -277,5 +291,64 @@ it('uses the same plan in the CLI and verifies actual project bytes before commi
     expect(live.getSnapshot()?.project).toEqual(project);
   } finally {
     live.clear();
+  }
+});
+
+it('uses explicit corresponding art or default on formal mouth and expression tracks without replacing independent art', async () => {
+  const { root, service, project: base, rig, whole, rigHead, newHead, newWhole, newTorso, realSmile, r1, w1, w2 } = await scene();
+  const ownExpression = { id: randomUUID(), name: '我的笑', assetId: newTorso.id };
+  const ownMouth = { id: randomUUID(), name: '我的口型', target: { kind: 'face' as const },
+    source: { kind: 'image' as const, assetId: newTorso.id } };
+  const happy = whole.expressions.find(entry => entry.name === '高兴')!;
+  const second = base.shots[1]!;
+  const project = ProjectSchema.parse({
+    ...base,
+    characters: base.characters.map(c => c.id === whole.id ? { ...whole, expressions: [...whole.expressions, ownExpression],
+      mouthPoseSet: { ...whole.mouthPoseSet!, poses: [...whole.mouthPoseSet!.poses, ownMouth] } } : c),
+    shots: base.shots.map(shot => shot.id === second.id ? { ...shot,
+      layers: shot.layers.map(layer => layer.id === w2 ? { ...layer, source: { ...layer.source, expressionId: happy.id } } : layer),
+    } : shot),
+  });
+  const first = planCharacterAppearance(project, {
+    characterId: whole.id, choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }], promote: true,
+    legacyFaceChoices: { [happy.assetId!]: realSmile.id, [whole.mouthOpenAssetId!]: 'default' },
+  });
+  assertCharacterAppearanceConfirmed(first);
+  const face = planCharacterAppearance(first.project, {
+    characterId: rig.id, choices: [{ slot: { kind: 'part', partId: rigHead.partId }, assetId: newHead.id }],
+    legacyFaceChoices: { [rig.expressions!.find(e => e.name === '高兴')!.assetId!]: 'default',
+      [rig.mouthOpenAssetId!]: 'default' },
+  });
+  assertCharacterAppearanceConfirmed(face);
+  await service.save(root, face.project);
+  const saved = (await service.openReadOnly(root)).project;
+  const draw = (shotIndex: number, time: number, layer: string) => {
+    const shot = saved.shots[shotIndex]!;
+    return resolveShotVisualParts(saved, shot, evaluateExportShotAtTime(saved, shot, time))
+      .find(value => value.ownerLayerId === layer)!;
+  };
+  expect(draw(0, 1042, w1).activeFace).toMatchObject({ source: 'mouth' });
+  expect(draw(0, 1042, w1).parts[0]?.assetId).toBe(newWhole.id);
+  expect(draw(1, 10, w2).parts[0]?.assetId).toBe(realSmile.id);
+  expect(draw(0, 542, r1).activeFace).toMatchObject({ source: 'mouth' });
+  expect(draw(0, 542, r1).parts.some(part => part.assetId === newHead.id)).toBe(true);
+  expect(saved.characters.find(c => c.id === whole.id)?.expressions).toContainEqual(ownExpression);
+  expect(saved.characters.find(c => c.id === whole.id)?.mouthPoseSet?.poses).toContainEqual(ownMouth);
+  expect(saved.shots.map(s => s.dialogues)).toEqual(project.shots.map(s => s.dialogues));
+  expect(saved.shots.map(s => s.timelineEvents)).toEqual(project.shots.map(s => s.timelineEvents));
+  expect(saved.assets).toEqual(project.assets);
+});
+
+
+it('identifies only the shipped alternate artwork across every built-in palette', () => {
+  for (const template of GENESIS_ACTOR_TEMPLATES) for (const color of GENESIS_ACTOR_COLORS) {
+    const images = renderGenesisActorImages({ name: '校验来源', template, color, placeholder: true });
+    for (const [kind, pixels] of images) {
+      const sha256 = createHash('sha256').update(pixels).digest('hex');
+      const supplied = { id: randomUUID(), kind: 'image' as const, name: '改名后的素材',
+        relativePath: 'assets/test.png', mimeType: 'image/png', sha256,
+        width: 1, height: 1, usage: 'uncategorized' as const, keywords: [] };
+      expect(isBundledGenesisFace(supplied, template)).toBe(kind === 'open' || kind === 'happy');
+    }
   }
 });

@@ -55,6 +55,7 @@ const CharacterAppearanceShape = {
     offsetY: z.number().finite(),
   }).strict().optional(),
   promote: z.boolean().optional(),
+  legacyFaceChoices: z.record(z.uuid(), z.union([z.literal('default'), z.uuid()])).optional(),
 };
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),

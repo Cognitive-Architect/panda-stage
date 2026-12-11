@@ -375,7 +375,9 @@ function parseDialogueSectionLine(
       speakerType: DIALOGUE_SPEAKER_CHARACTER,
       parseIssue: {
         code: 'DIALOGUE_AMBIGUOUS_SPEAKER',
-        message: `第 ${line.lineNumber} 行角色「${speakerName}」匹配到多个同名角色。`,
+        message: new Set(matches.map(match => match.id)).size === 1
+          ? `第 ${line.lineNumber} 行「${speakerName}」有多个出场实例，请在出场槽中明确说话角色或调整角色别名。`
+          : `第 ${line.lineNumber} 行角色「${speakerName}」匹配到多个同名角色。`,
       },
     };
   }

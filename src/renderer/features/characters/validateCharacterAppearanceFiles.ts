@@ -10,7 +10,8 @@ export async function validateCharacterAppearanceFiles(
     request => window.pandaStage.assets.readCanvasImage(request),
 ): Promise<void> {
   assertLive();
-  for (const assetId of new Set(input.choices.map(choice => choice.assetId))) {
+  for (const assetId of new Set([...input.choices.map(choice => choice.assetId),
+    ...Object.values(input.legacyFaceChoices ?? {}).filter(value => value !== 'default')])) {
     const asset = snapshot.project.assets.find(asset => asset.kind === 'image' && asset.id === assetId);
     if (!asset?.sha256) throw new Error('候选图片已不在项目中或缺少来源校验。');
     const result = await read({ projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 });

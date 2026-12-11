@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
@@ -11,7 +11,7 @@ import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
 import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
 import { executeGenesisScriptCommand } from '../../src/renderer/shell/desktopAutomationGenesis';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
 import { GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
@@ -276,4 +276,69 @@ it('uses the real CLI script token to commit the same Main candidate through one
   } finally {
     editor.clear();
   }
+});
+
+it('keeps a default actor when a requested face is missing and binds the only surviving duplicate slot', async () => {
+  const { scripts, capture, editor, sync, root, projects } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const input = capture();
+  const script = '镜头：办公室\n背景：排练室\n出场：张三（生气）\n对白：\n张三：这个月怎么又没发工资？';
+  const planned = scripts.plan({ ...input, script, dialogueDurationByOrdinal: { 1: 900 } });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.plan.blocks[0]!.scene.cast[0]).toMatchObject({
+    layerId: expect.any(String), match: { expressionName: '生气', status: 'matched', message: expect.stringContaining('默认外观') },
+  });
+  expect(planned.plan.candidateProject?.characters).toHaveLength(1);
+  expect(planned.plan.candidateProject?.characters[0]?.expressions?.some(e => e.name === '生气')).toBe(false);
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  const save = (captureAtPlan: ReturnType<typeof capture>, token: string) => controller.startScript({
+    ...captureAtPlan, token, allowPartialConfirm: true,
+  }, sync, value => scripts.commit(value), '剧本生成', () => true);
+  const first = await save(input, planned.token);
+  if (!first.ok) throw new Error(first.message);
+  const actor = first.project.characters[0]!;
+  const firstShot = first.project.shots.at(-1)!;
+  expect(firstShot.dialogues[0]).toMatchObject({ characterId: actor.id, speakerLayerId: expect.any(String),
+    endMs: 900, audioDurationMode: 'manual' });
+  const recordingId = randomUUID();
+  const wav = Buffer.alloc(44 + 8000 * 2, 0);
+  wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+  await writeFile(path.join(root, 'assets/recording.wav'), wav);
+  editor.editProject(project => ({ ...project, assets: [...project.assets, {
+    id: recordingId, kind: 'audio', name: '台词录音', relativePath: 'assets/recording.wav',
+    durationMs: 1000, mimeType: 'audio/wav', sha256: createHash('sha256').update(wav).digest('hex'),
+  }] }), '导入录音');
+  await sync();
+  const second = capture();
+  const reused = scripts.plan({ ...second, script: '镜头：两次摆放\n背景：排练室\n出场：张三（惊讶）、张三（生气）\n对白：\n张三：终于到了。\n旁白：结束。' });
+  if (!reused.ok) throw new Error(reused.message);
+  expect(reused.plan.dialogues[0]).toMatchObject({
+    status: 'parse-issue', issueMessage: expect.stringContaining('多个出场实例'),
+  });
+  const only = scripts.plan({ ...second, script: reused.plan.rawInput,
+    scene: { 1: { cast: { 0: 'skip' } } },
+    audioByOrdinal: { 1: { audioAssetId: recordingId, sourceStartMs: 0, sourceEndMs: 1000 } },
+    dialogueDurationByOrdinal: { 1: 900 } });
+  if (!only.ok) throw new Error(only.message);
+  const [skipped, kept] = only.plan.blocks[0]!.scene.cast;
+  expect(skipped?.layerId).toBeNull();
+  expect(kept).toMatchObject({ layerId: expect.any(String), match: { expressionName: '生气',
+    selectedRef: { characterId: actor.id }, message: expect.stringContaining('默认外观') } });
+  const saved = await save(second, only.token);
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const lastShot = reopened.shots.at(-1)!;
+  expect(lastShot.dialogues).toMatchObject([
+    { characterId: actor.id, speakerLayerId: kept!.layerId, endMs: 900, audioDurationMode: 'manual' },
+    { speakerType: 'narrator' },
+  ]);
+  expect(evaluateExportShotAtTime(reopened, lastShot, 42).layers.find(l => l.id === kept!.layerId)?.mouthOverrideAssetId)
+    .toBe(actor.mouthOpenAssetId);
+  expect(lastShot.audioClips).toHaveLength(1);
+  expect(lastShot.audioClips[0]).toMatchObject({ assetId: recordingId, startMs: 0, endMs: 1000, offsetMs: 0 });
+  expect(reopened.characters.map(c => c.id)).toEqual([actor.id]);
+  expect(editor.history.getSnapshot().undoCount).toBe(3);
 });

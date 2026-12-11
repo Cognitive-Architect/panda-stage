@@ -1,4 +1,4 @@
-import { planCharacterAppearance } from '../../domain/services/CharacterAppearanceService';
+import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from '../../domain/services/CharacterAppearanceService';
 import type { DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
 import { validateCharacterAppearanceFiles } from '../features/characters/validateCharacterAppearanceFiles';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -32,11 +32,12 @@ export async function executeCharacterAppearanceAutomation(
     const summary = { command: command.name, characterId: command.characterId, shotIds: effect.shotIds,
       affectedLayers: effect.affectedLayers, templateCount: effect.templateCount,
       overriddenLayers: effect.overriddenLayers, retainedFrozenLayers: effect.retainedFrozenLayers,
-      hasChanges: effect.project !== snapshot.project };
+      legacyFaces: effect.legacyFaces, hasChanges: effect.project !== snapshot.project };
     if (command.name === 'character.appearance.plan') {
       return { ok: true, data: { ...summary, changed: false, revision: snapshot.revision, dirty: snapshot.dirty } };
     }
 
+    assertCharacterAppearanceConfirmed(effect);
     const changed = () => new Error('项目已变化，请重新规划换源。');
     const guard = { snapshot, projectInstanceId: command.session.instanceId, onStale: changed };
     await validateCharacterAppearanceFiles(snapshot, command, () => {

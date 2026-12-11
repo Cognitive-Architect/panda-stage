@@ -15,10 +15,17 @@ it('stages a whole-image choice in the real picker, cancels by Escape, then appl
   document.body.append(host);
   const root = createRoot(host);
   const model = buildProject();
+  const bundledFace = {
+    ...model.assets.find(asset => asset.id === IDS.assetChar2)!,
+    id: '10000000-0000-4000-8000-000000001677', name: '原替身高兴', relativePath: 'assets/old-genesis-happy.png',
+    sha256: '76049ac5c9ec9abe50e1559ef51460bcb1f92343ce562ae02ab99c8826b94cda',
+  };
   const project = ProjectSchema.parse({
     ...model, shots: [],
-    assets: model.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })),
-    characters: model.characters.map(character => ({ ...character, appearanceStatus: 'placeholder' })),
+    assets: [...model.assets.map(asset => ({ ...asset, sha256: 'a'.repeat(64) })), bundledFace],
+    characters: model.characters.map(character => character.mode === 'single-image'
+      ? { ...character, appearanceStatus: 'placeholder', expressions: [...character.expressions,
+        { id: '10000000-0000-4000-8000-000000001678', name: '高兴', assetId: bundledFace.id }] } : character),
   });
   const store = new EditorProjectStore();
   store.open('D:/genesis-appearance.pandastage', project);
@@ -42,7 +49,8 @@ it('stages a whole-image choice in the real picker, cancels by Escape, then appl
     act(() => root.render(createElement(TestSurface)));
     expect(confirm()?.disabled).toBe(true);
     act(() => option()?.click());
-    expect(confirm()?.disabled).toBe(false);
+    expect(confirm()?.disabled).toBe(true);
+    expect(dialog()?.textContent).toContain('旧替身表情「高兴」');
     expect(store.history.getSnapshot().undoCount).toBe(0);
     expect(store.getSnapshot()?.project.characters).toEqual(project.characters);
     act(() => dialog()?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
@@ -54,8 +62,16 @@ it('stages a whole-image choice in the real picker, cancels by Escape, then appl
     const promotion = dialog()?.querySelector<HTMLInputElement>('input[type=checkbox]');
     expect(promotion?.checked).toBe(false);
     act(() => promotion?.click());
+    expect(confirm()?.disabled).toBe(true);
+    const faceChoice = [...dialog()!.querySelectorAll<HTMLSelectElement>('select')]
+      .find(select => [...select.options].some(option => option.value === 'default'))!;
+    act(() => {
+      faceChoice.value = 'default';
+      faceChoice.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(confirm()?.disabled).toBe(false);
     await act(async () => confirm()?.click());
-    expect(apply).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ legacyFaceChoices: { [bundledFace.id]: 'default' } }));
     expect(dialog()).toBeNull();
     expect(store.getSnapshot()?.project.characters[0]).toMatchObject({ id: IDS.character, baseAssetId: IDS.assetChar2 });
     expect(store.getSnapshot()?.project.characters[0]?.appearanceStatus).toBeUndefined();

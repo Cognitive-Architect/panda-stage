@@ -5,6 +5,7 @@ import {
 import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Layer } from '../models/layer';
+import { isBundledGenesisFace } from './genesis-face-art';
 
 export type CharacterAppearanceSlot = { kind: 'whole' } | { kind: 'part'; partId: string };
 
@@ -24,6 +25,8 @@ export interface CharacterAppearanceInput {
   choices: readonly CharacterAppearanceChoice[];
   wholeAdjustment?: CharacterAppearanceAdjustment;
   promote?: boolean;
+  /** Explicit resolution per bundled source; absent choices are preview-only. */
+  legacyFaceChoices?: Readonly<Record<string, string>>;
 }
 
 type BitmapSource = Extract<CharacterPartVisualSource, { kind: 'image' }>;
@@ -110,6 +113,55 @@ function replaceDefaultAndRest<T extends Exclude<Character, { mode: 'composite' 
   return { ...character, ...(expressions ? { expressions } : {}), ...(mouthPoseSet ? { mouthPoseSet } : {}) };
 }
 
+export interface LegacyFaceReplacement {
+  sourceAssetId: string;
+  labels: readonly string[];
+  selection: string | null;
+}
+
+function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>>(
+  project: Project, character: T, defaultAssetId: string, choices: Readonly<Record<string, string>>,
+): { character: T; affected: LegacyFaceReplacement[] } {
+  const template = character.mode === 'adaptive-parts' ? 'rig' : 'image';
+  const sources = new Map<string, Set<string>>();
+  const register = (assetId: string | undefined, label: string) => {
+    if (!assetId || !isBundledGenesisFace(image(project, assetId), template)) return;
+    const labels = sources.get(assetId) ?? new Set<string>();
+    labels.add(label);
+    sources.set(assetId, labels);
+  };
+  for (const entry of character.expressions ?? []) register(entry.assetId, `表情「${entry.name}」`);
+  for (const pose of character.mouthPoseSet?.poses ?? []) {
+    if (pose.target.kind === 'face' && pose.source.kind === 'image') register(pose.source.assetId, `口型「${pose.name}」`);
+  }
+  if (character.mouthOpenAssetId && !sources.has(character.mouthOpenAssetId)) {
+    register(character.mouthOpenAssetId, '张嘴口型');
+  }
+  const affected = [...sources].map(([sourceAssetId, labels]): LegacyFaceReplacement => {
+    const selection = choices[sourceAssetId] ?? null;
+    if (selection && selection !== 'default') {
+      const asset = image(project, selection);
+      if (!asset?.sha256 || isBundledGenesisFace(asset, template)) {
+        throw new Error('请选择项目内可核验的新表情图片，或临时使用新默认外观。');
+      }
+    }
+    return { sourceAssetId, labels: [...labels], selection };
+  });
+  const replace = new Map(affected.map(({ sourceAssetId, selection }) =>
+    [sourceAssetId, !selection || selection === 'default' ? defaultAssetId : selection] as const));
+  const expressions = character.expressions?.map(entry => entry.assetId && replace.has(entry.assetId)
+    ? { ...entry, assetId: replace.get(entry.assetId)! } : entry);
+  const mouth = character.mouthOpenAssetId && replace.get(character.mouthOpenAssetId);
+  const mouthPoseSet = character.mouthPoseSet && {
+    ...character.mouthPoseSet,
+    poses: character.mouthPoseSet.poses.map(pose => pose.target.kind === 'face' &&
+      pose.source.kind === 'image' && replace.has(pose.source.assetId)
+      ? { ...pose, source: { ...pose.source, assetId: replace.get(pose.source.assetId)! } } : pose),
+  };
+  return { affected, character: { ...character, ...(expressions ? { expressions } : {}),
+    ...(mouth ? { mouthOpenAssetId: mouth } : {}), ...(mouthPoseSet ? { mouthPoseSet } : {}) } };
+}
+
 export interface CharacterAppearancePlan {
   project: Project;
   shotIds: readonly string[];
@@ -117,6 +169,7 @@ export interface CharacterAppearancePlan {
   overriddenLayers: number;
   retainedFrozenLayers: number;
   templateCount: number;
+  legacyFaces: readonly LegacyFaceReplacement[];
 }
 
 export function planCharacterAppearance(
@@ -126,6 +179,7 @@ export function planCharacterAppearance(
   if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');
   const slots = new Set<string>();
   let next = previous;
+  let newDefaultFaceAssetId: string | undefined;
   const swappedParts = new Map<string, { old: BitmapSource; next: BitmapSource }>();
 
   if (input.wholeAdjustment && previous.mode !== 'single-image') throw new Error('此调整只适用于整图角色。');
@@ -147,6 +201,7 @@ export function planCharacterAppearance(
       if (next.baseAssetId === assetId &&
         adjustment.scale === currentAdjustment.scale && adjustment.offsetX === currentAdjustment.offsetX &&
         adjustment.offsetY === currentAdjustment.offsetY) continue;
+      if (next.baseAssetId !== assetId) newDefaultFaceAssetId = assetId;
       next = {
         ...replaceDefaultAndRest(next, next.baseAssetId, assetId),
         baseAssetId: assetId,
@@ -168,10 +223,20 @@ export function planCharacterAppearance(
       };
       // The Genesis head's rest Pose/default Expression deliberately shares its
       // registered Art. Preserve those logical slots while replacing that Art.
+      if (next.faceBinding?.targetPartId === part.partId) newDefaultFaceAssetId = assetId;
       const faced = next.faceBinding?.targetPartId === part.partId
         ? replaceDefaultAndRest(next, old.assetId, assetId) : next;
       next = { ...faced, parts: next.parts.map(part => part.partId === updatedPart.partId ? updatedPart : part) };
     }
+  }
+  let legacyFaces: readonly LegacyFaceReplacement[] = [];
+  if (newDefaultFaceAssetId) {
+    const resolved = replaceBundledFaces(project, next, newDefaultFaceAssetId, input.legacyFaceChoices ?? {});
+    next = resolved.character;
+    legacyFaces = resolved.affected;
+  }
+  if (Object.keys(input.legacyFaceChoices ?? {}).some(key => !legacyFaces.some(row => row.sourceAssetId === key))) {
+    throw new Error('旧表情或口型已变化，请重新预览换源。');
   }
   if (input.promote && next.appearanceStatus === 'placeholder') {
     next = { ...next };
@@ -234,5 +299,12 @@ export function planCharacterAppearance(
     ...project, characters: project.characters.map(c => c === previous ? next : c),
     shots, ...(shotTemplates ? { shotTemplates } : {}), updatedAt: now().toISOString(),
   });
-  return { project: candidate, shotIds, affectedLayers, overriddenLayers, retainedFrozenLayers, templateCount };
+  return { project: candidate, shotIds, affectedLayers, overriddenLayers, retainedFrozenLayers, templateCount, legacyFaces };
+}
+
+
+export function assertCharacterAppearanceConfirmed(plan: CharacterAppearancePlan): void {
+  if (plan.legacyFaces.some(row => !row.selection)) {
+    throw new Error('请为旧替身表情和口型选择对应图片，或确认临时使用新默认外观。');
+  }
 }

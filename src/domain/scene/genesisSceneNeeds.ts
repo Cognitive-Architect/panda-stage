@@ -32,8 +32,7 @@ export function collectGenesisSceneNeeds(
     for (const slot of block.cast) {
       const key = normalizeSceneResourceName(slot.name);
       if (roles.has(key) || key === SCRIPT_NARRATOR_KEYWORD || choice?.cast?.[slot.index] !== undefined ||
-        slot.name.length > 100 || resolveCharacterMatch(project, slot.index, slot.name, slot.expressionName).status !== 'missing' ||
-        (slot.expressionName && !['默认', '高兴'].includes(slot.expressionName))) continue;
+        slot.name.length > 100 || resolveCharacterMatch(project, slot.index, slot.name, slot.expressionName).status !== 'missing') continue;
       roles.set(key, {
         name: slot.name, template: slot.genesisTemplate ?? 'rig',
         color: GENESIS_ACTOR_COLORS[roles.size % GENESIS_ACTOR_COLORS.length]!, placeholder: true,

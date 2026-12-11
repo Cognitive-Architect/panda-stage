@@ -6,6 +6,7 @@ import {
   planCharacterAppearance, type CharacterAppearanceAdjustment, type CharacterAppearanceChoice,
   type CharacterAppearanceInput,
 } from '../../../domain/services/CharacterAppearanceService';
+import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art';
 import { resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { NumericField } from '../../ui/NumericField';
@@ -111,6 +112,7 @@ export function CharacterAppearanceSwapDialog({
   const [choices, setChoices] = useState<Readonly<Record<string, CharacterAppearanceChoice>>>({});
   const [adjustment, setAdjustment] = useState<CharacterAppearanceAdjustment | undefined>(() =>
     character.mode === 'single-image' ? character.singleImageFraming : undefined);
+  const [legacyFaceChoices, setLegacyFaceChoices] = useState<Readonly<Record<string, string>>>({});
   const [promote, setPromote] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -122,8 +124,8 @@ export function CharacterAppearanceSwapDialog({
   }, []);
 
   const input: CharacterAppearanceInput = useMemo(() => ({
-    characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment, promote,
-  }), [adjustment, character.id, choices, promote]);
+    characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment, promote, legacyFaceChoices,
+  }), [adjustment, character.id, choices, legacyFaceChoices, promote]);
   const plan = useMemo(() => {
     if (!input.choices.length) return null;
     try { return planCharacterAppearance(project, input); }
@@ -135,8 +137,9 @@ export function CharacterAppearanceSwapDialog({
   const after = typeof plan === 'object' ? plan : null;
   const oldAsset = assets.find(asset => asset.id === target.assetId);
   const chosenAsset = assets.find(asset => asset.id === choices[selectedSlot]?.assetId);
+  const unresolvedFaces = after?.legacyFaces.some(row => !row.selection) ?? false;
   const confirm = async () => {
-    if (!after || after.project === project || busyRef.current) return;
+    if (!after || after.project === project || unresolvedFaces || busyRef.current) return;
     busyRef.current = true;
     setBusy(true);
     setError('');
@@ -162,7 +165,7 @@ export function CharacterAppearanceSwapDialog({
       onThumbnailError={onThumbnailError}
       allowSameValueConfirm
       confirmLabel={busy ? '检查素材…' : '确认换源'}
-      confirmDisabled={busy || !after || after.project === project}
+      confirmDisabled={busy || !after || after.project === project || unresolvedFaces}
       restoreFocusOnConfirm={false}
       returnFocusTo={returnFocusTo}
       onCancel={onCancel}
@@ -170,6 +173,10 @@ export function CharacterAppearanceSwapDialog({
       onSelectionChange={(value) => {
         if (busyRef.current || value.kind !== 'image' || !value.assetId) return;
         const assetId = value.assetId;
+        if (target.slot.kind === 'whole' ||
+          (character.mode === 'adaptive-parts' && character.faceBinding?.targetPartId === target.slot.partId)) {
+          if (assetId !== (choices[selectedSlot]?.assetId ?? target.assetId)) setLegacyFaceChoices({});
+        }
         setChoices(current => {
           const next = { ...current };
           if (assetId === target.assetId && target.slot.kind === 'part') delete next[selectedSlot];
@@ -194,6 +201,26 @@ export function CharacterAppearanceSwapDialog({
           {after?.overriddenLayers || after?.retainedFrozenLayers ? <small>
             已保留实例自有外观（{after.overriddenLayers} 处）及不同的冻结来源（{after.retainedFrozenLayers} 处）。
           </small> : null}
+          {after?.legacyFaces.map(row => (
+            <label key={row.sourceAssetId}>
+              旧替身{row.labels.join('、')}
+              <select disabled={busy} value={row.selection ?? ''} onChange={event => {
+                const value = event.currentTarget.value;
+                setLegacyFaceChoices(current => {
+                  const next = { ...current };
+                  if (value) next[row.sourceAssetId] = value;
+                  else delete next[row.sourceAssetId];
+                  return next;
+                });
+              }}>
+                <option value="">请选择处理方式</option>
+                <option value="default">暂用新默认外观</option>
+                {assets.filter(asset => asset.sha256 &&
+                  !isBundledGenesisFace(asset, character.mode === 'adaptive-parts' ? 'rig' : 'image'))
+                  .map(asset => <option key={asset.id} value={asset.id}>{asset.name}</option>)}
+              </select>
+            </label>
+          ))}
           {target.slot.kind === 'whole' && after ? (
             <details>
               <summary>构图微调</summary>

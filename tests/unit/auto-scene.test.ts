@@ -528,8 +528,15 @@ describe('WF-03 Auto Scene parser, resolver, and shared planner', () => {
       expect(result.shots.slice(0, -2)).toEqual(project.shots);
     }
     const unavailable = parseAndPlanAutoScenes(project, script.replace('@生气', '@失踪')).plan!;
-    expect(unavailable.blocks[0]!.cast[0]!.match.status).toBe('unusable');
+    expect(unavailable.blocks[0]!.cast[0]!.match.status).toBe('matched');
     expect(unavailable.blocks[0]!.issues[0]!.message).toContain('失踪');
+    const fallbackShot = unavailable.candidateProject!.shots.find(s => s.id === unavailable.blocks[0]!.createdShotId)!;
+    expect(fallbackShot.layers[0]!.source).toEqual({ kind: 'character', characterId: adaptive.id });
+    expect(evaluateShotAtTime(fallbackShot, 0, unavailable.candidateProject!).layers[0]!.currentExpressionId).toBe(normal.id);
+    const invalidExplicit = parseAndPlanAutoScenes(project, script, {
+      1: { cast: { 0: { characterId: adaptive.id, expressionId: crypto.randomUUID() } } },
+    }).plan!;
+    expect(invalidExplicit.blocks[0]!.cast[0]!.match.status).toBe('unusable');
     const changed = ProjectSchema.parse({
       ...project,
       characters: project.characters.map((character) =>

@@ -2,7 +2,7 @@ import { writeCharacterDrop } from '../assets/AssetDropPayload';
 import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
 import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
 import {
-  characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
+  assertCharacterAppearanceConfirmed, characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
 } from '../../../domain/services/CharacterAppearanceService';
 import { promoteGenesisActor } from '../../../domain/services/GenesisActorService';
 import type { CreateGenesisActor } from './createGenesisActor';
@@ -306,11 +306,13 @@ export function CharacterManager({
     const changed = () => new Error('项目或替换目标已变化，请重新打开兼容换源。');
     if (!attempt || attempt.characterId !== input.characterId) throw changed();
     const guard = { snapshot: attempt.snapshot, projectInstanceId: attempt.instanceId, onStale: changed };
+    const plan = planCharacterAppearance(attempt.snapshot.project, input);
+    assertCharacterAppearanceConfirmed(plan);
     await validateCharacterAppearanceFiles(attempt.snapshot, input, () => {
       if (appearanceSwapRef.current !== attempt) throw changed();
       editorProjectStore.assertSnapshotCurrent(guard);
     });
-    editorProjectStore.editProject(project => planCharacterAppearance(project, input).project, {
+    editorProjectStore.editProject(() => plan.project, {
       label: '角色兼容换源', guard,
     });
     closeAppearanceSwap();

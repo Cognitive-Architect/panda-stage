@@ -482,12 +482,22 @@ export function planScriptPerformance(
     return placedByBlock.get(blockIndex)?.cast.filter(item =>
       normalizeSceneResourceName(item.match.queryName) === role) ?? [];
   };
+  // Both parsing and scheduling see the same concrete, placed instances.
+  // Keep two placements of one Character distinct so ambiguity is not lost.
+  const validSpeakerSlots = (blockIndex: number, speakerName: string) => {
+    const namedSlots = matchingSlots(blockIndex, speakerName);
+    const role = normalizeSceneResourceName(speakerName);
+    const named = project.characters.filter(character => normalizeSceneResourceName(character.name) === role);
+    const real = named.filter(character => character.appearanceStatus !== 'placeholder');
+    const eligible = new Set((real.length ? real : named).map(character => character.id));
+    const scoped = namedSlots.length ? namedSlots : (placedByBlock.get(blockIndex)?.cast ?? [])
+      .filter(slot => slot.match.selectedRef && eligible.has(slot.match.selectedRef.characterId));
+    return scoped.flatMap(slot => slot.match.selectedRef && slot.layerId
+      ? [{ characterId: slot.match.selectedRef.characterId, layerId: slot.layerId }] : []);
+  };
   const parsed = parseScriptPerformanceScenes(parsedScenes, project.characters, (blockIndex, speakerName) => {
-    const slots = matchingSlots(blockIndex, speakerName);
-    if (!slots.length) return undefined;
-    const ids = slots.flatMap(slot => slot.match.selectedRef && slot.layerId ? [slot.match.selectedRef.characterId] : []);
-    if (!ids.length) return undefined;
-    return ids.flatMap(id => project.characters.filter(character => character.id === id));
+    const valid = validSpeakerSlots(blockIndex, speakerName);
+    return valid.length ? valid.flatMap(slot => project.characters.filter(character => character.id === slot.characterId)) : undefined;
   });
 
   // Step 1: Stable draft-row reconciliation (WF-01)
@@ -748,10 +758,8 @@ export function planScriptPerformance(
     if (readyLinesForShot.length > 0) {
       const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
         const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
-        const slots = matchingSlots(line.blockIndex, rawSpeaker);
-        const castIds = sceneBlock?.castLayerIdsByCharacterId[line.characterId ?? ''] ?? [];
-        const speakerLayerId = slots.length ? slots[0]?.layerId ?? null :
-          castIds.length === 1 ? castIds[0]! : null;
+        const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
+        const speakerLayerId = slots.length === 1 ? slots[0]!.layerId : null;
         return {
           draftRowId,
           sourceLineNumber: line.sourceLineNumber,
