@@ -1,3 +1,4 @@
+import { parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import type { z } from 'zod';
 import {
@@ -254,6 +255,9 @@ export function validateProjectReferences(
       }
     });
     if (character.mode === 'adaptive-parts') {
+      if (character.riglessAppearance && assets.get(character.riglessAppearance.assetId)?.kind !== 'image') {
+        addIssue(context, ['characters', characterIndex, 'riglessAppearance', 'assetId'], 'Alternate whole appearance must reference a project image.');
+      }
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind === 'fla-graphic') {
@@ -721,10 +725,14 @@ export function validateProjectReferences(
           }
         }
       }
+      for (const source of parkedRigVisualSources(layer)) {
+        validatePartVisualSource(source, [...pathPrefix, 'layers', layerIndex, 'parkedRigPerformance'], 'Parked Part visual');
+      }
       const appearance = layer.characterAppearance;
       if (appearance) {
         const path = [...pathPrefix, 'layers', layerIndex, 'characterAppearance'];
         const character = characters.get(layer.source.characterId);
+        if (appearance.rigless !== undefined && character?.mode !== 'adaptive-parts') addIssue(context, [...path, 'rigless'], 'Rigless appearance requires an Adaptive Parts Character.');
         if (appearance.whole && character?.mode !== 'single-image') addIssue(context, [...path, 'whole'], 'Whole appearance requires a Single Image Character.');
         for (const assetId of layerAppearanceAssetIds(appearance)) {
           if (assets.get(assetId)?.kind !== 'image') addIssue(context, path, `Appearance references unknown or non-image asset: ${assetId}`);

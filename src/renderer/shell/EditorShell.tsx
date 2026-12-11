@@ -2648,6 +2648,10 @@ export function EditorShell({
       workbench.current?.show('assets');
       resourceCommands.current?.openActionLibrary();
     },
+    openCharacterAppearance: target => {
+      workbench.current?.show('assets');
+      resourceCommands.current?.openCharacterAppearance(target);
+    },
     openPreset: openBuiltinAction,
     openTool: openCreativeTool,
     previewPreset: (presetId) => runBuiltinFromLibrary(presetId, true),

@@ -1,3 +1,4 @@
+import { activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import {
   characterBoneProtectedPartIds, evaluateCharacterBonePose, resolveCharacterBoneTree,
 } from '../character-bone-pose';
@@ -47,6 +48,7 @@ function requireTarget(project: Project, { shotId, layerId, partId }: CharacterP
   const characterId = layer.source.characterId;
   const character = project.characters.find(entry => entry.id === characterId);
   if (character?.mode !== 'adaptive-parts') throw new Error('请选择分件角色。');
+  if (activeRiglessAppearance(character, layer)) throw new Error('此出场暂用整图，恢复骨骼后可编辑部件。');
   const base = characterPartInstanceBase(project, layer, character, partId);
   if (!base) throw new Error('当前角色实例已没有此部件。');
   return { shot, layer, character, base };

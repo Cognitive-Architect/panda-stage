@@ -73,6 +73,7 @@ export type ResourceActivityPresentation = 'default' | 'landscape';
 export interface ResourceCommands {
   importAssets(kind: 'files' | 'fla' | 'project'): void;
   openActionLibrary(): void;
+  openCharacterAppearance(target: { shotId: string; layerId: string; characterId: string }): void;
 }
 
 export interface ResourceActivityDockProps {
@@ -222,6 +223,7 @@ export function ResourceActivityDock({
   }, [activeActivity]);
   const [assetView, setAssetView] =
     useState<AssetWorkspaceView>('browser');
+  const [appearanceLaunch, setAppearanceLaunch] = useState<{ shotId: string; layerId: string; characterId: string }>();
   const [characterView, setCharacterView] =
     useState<CharacterWorkspaceView>('list');
   const [flaCharacterImportAttempt, setFlaCharacterImportAttempt] =
@@ -578,6 +580,14 @@ export function ResourceActivityDock({
 
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
+    openCharacterAppearance(target) {
+      if (flaCharacterImportCommittingRef.current || !confirmLeavingCharacterActivity()) return;
+      setInternalActivity('characters');
+      onActiveActivityChange?.('characters');
+      setCharacterView('list');
+      setDrawerOpen(true);
+      setAppearanceLaunch(target);
+    },
     openActionLibrary() {
       if (flaCharacterImportCommittingRef.current ||
         (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
@@ -1011,6 +1021,8 @@ export function ResourceActivityDock({
                 onSafeFlaCharacterExit={onSafeFlaCharacterExit}
                 flaCharacterRecoveryAction={flaCharacterRecoveryAction}
                 flaCharacterRecoveryBusy={flaCharacterRecoveryBusy}
+                appearanceLaunch={appearanceLaunch}
+                onConsumeAppearanceLaunch={() => setAppearanceLaunch(undefined)}
                 externalCreatedCharacter={pendingExternalAdaptiveCharacter}
                 onConsumeExternalCreatedCharacter={() => setPendingExternalAdaptiveCharacter(null)}
                 onFlaCharacterCommitStateChange={setFlaCharacterCommitState}

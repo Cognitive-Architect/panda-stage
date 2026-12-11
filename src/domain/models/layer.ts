@@ -13,8 +13,11 @@ import { FiniteNumberSchema, IdSchema, MillisecondsSchema, NameSchema } from './
 import { FlaGraphicShapeOverridesSchema } from '../fla-shape-vector';
 import { FlaGraphicInstanceTextOverridesSchema } from './flaGraphicInstanceText';
 import { FlaGraphicInstanceTransformOverridesSchema } from './flaGraphicInstanceOverrides';
-import { CharacterPartTransformSchema, CharacterPartImageMappingSchema, CharacterPartVisualSourceCurrentSchema, SingleImageFramingSchema } from './character';
+import { CharacterPartInstanceVisualSchema, CharacterPartImageMappingSchema, SingleImageFramingSchema, RiglessCharacterAppearanceSchema } from './character';
 import { CHARACTER_PART_MIN_SCALE, CHARACTER_PART_MAX_SCALE } from '../constants';
+import { CharacterActionEventSchema, CharacterPartAttachmentEventSchema } from './character-performance-event';
+export { CharacterPartInstanceVisualSchema };
+export type { CharacterPartInstanceVisual } from './character';
 
 export const AssetLayerSourceSchema = z
   .object({
@@ -312,15 +315,6 @@ export const CharacterPartInstanceAdjustmentSchema = z.strictObject({
 });
 export type CharacterPartInstanceAdjustment = z.infer<typeof CharacterPartInstanceAdjustmentSchema>;
 
-export const CharacterPartInstanceVisualSchema = z.strictObject({
-  source: CharacterPartVisualSourceCurrentSchema,
-  /** Maps replacement source coordinates into the stable original Part source space. */
-  alignment: CharacterPartTransformSchema,
-  /** Explicit downgrade from vector skin to the existing rigid Bone binding. */
-  deformation: z.literal('rigid').optional(),
-});
-export type CharacterPartInstanceVisual = z.infer<typeof CharacterPartInstanceVisualSchema>;
-
 export const CharacterPartInstanceOverrideSchema = z.strictObject({
   visual: CharacterPartInstanceVisualSchema.optional(),
   adjustment: CharacterPartInstanceAdjustmentSchema.optional(),
@@ -338,9 +332,26 @@ const LayerCharacterAppearanceSchema = z.strictObject({
   expressionImages: z.record(IdSchema, IdSchema).optional(),
   poseImages: z.record(IdSchema, IdSchema).optional(),
   mouthOpenAssetId: IdSchema.optional(),
+  /** false explicitly returns this occurrence to its rig while the shared role is rigless. */
+  rigless: z.union([RiglessCharacterAppearanceSchema, z.literal(false)]).optional(),
 });
 
 export type LayerCharacterAppearance = z.infer<typeof LayerCharacterAppearanceSchema>;
+
+const ParkedRigPerformanceSchema = z.strictObject({
+  motion: ShotMotionSchema.optional(),
+  overrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
+  bonePose: z.record(IdSchema, CharacterBonePoseValuesSchema).optional(),
+  locks: CharacterEndEffectorLocksSchema.optional(),
+  events: z.array(z.union([CharacterActionEventSchema, CharacterPartAttachmentEventSchema])),
+  /** Basis identity by meaningful target, not by a display label. */
+  partSemantics: z.record(IdSchema, z.string()),
+  partRest: z.record(IdSchema, z.string()),
+  boneRest: z.record(IdSchema, z.string()),
+  boneParts: z.record(IdSchema, IdSchema),
+  boneParents: z.record(IdSchema, IdSchema.nullable()),
+});
+export type ParkedRigPerformance = z.infer<typeof ParkedRigPerformanceSchema>;
 
 export const LayerSchema = z
   .strictObject({
@@ -373,6 +384,13 @@ export const LayerSchema = z
     shotMotion: ShotMotionSchema.optional(),
     /** Sparse per-instance authoring data; stable Part ID keys, independent of frozen animation bases. */
     characterAppearance: LayerCharacterAppearanceSchema.optional(),
+    parkedRigPerformance: ParkedRigPerformanceSchema.optional(),
+    parkedRigParents: z.array(z.strictObject({
+      parentId: IdSchema, timeMs: MillisecondsSchema.optional(),
+      attachment: LayerParentAttachmentSchema, originalOffset: LayerSpaceMatrixSchema.optional(),
+      fallbackOffset: LayerSpaceMatrixSchema,
+    })).optional(),
+    parkedRigActionLink: LayerAnimationTimeLinkSchema.optional(),
     characterPartOverrides: z.record(IdSchema, CharacterPartInstanceOverrideSchema).optional(),
     parentLayerId: IdSchema.optional(),
     /** Maps authored local animation into the current parent's space (or world when detached). */
@@ -407,6 +425,14 @@ export const LayerSchema = z
   .superRefine((layer, context) => {
     validateAnimationLayerFields(layer, context);
     validateShotMotionOwnership(layer, context);
+    if (layer.parkedRigPerformance) {
+      if (layer.source.kind !== 'character' ||
+          layer.parkedRigPerformance.events.some(event => event.layerId !== layer.id) ||
+          layer.parkedRigPerformance.motion?.tracks.some(track => track.target.kind === 'layer' || track.target.layerId !== layer.id) ||
+          layer.parkedRigPerformance.motion?.adaptiveBasis?.parts.some(part => part.target.layerId !== layer.id)) {
+        context.addIssue({ code: 'custom', path: ['parkedRigPerformance'], message: 'Parked performance must belong to this Character layer.' });
+      }
+    }
     if (layer.characterAppearance && layer.source.kind !== 'character') {
       context.addIssue({ code: 'custom', path: ['characterAppearance'], message: 'Appearance requires a Character layer.' });
     }

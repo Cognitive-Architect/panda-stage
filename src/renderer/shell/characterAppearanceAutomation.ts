@@ -56,7 +56,7 @@ export async function executeCharacterAppearanceAutomation(
       if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', '换源命令已过期。');
       const summary = { shotIds: plan.shotIds, layerIds: plan.layerIds, affectedLayers: plan.affectedLayers,
         overriddenLayers: plan.overriddenLayers, retainedFrozenLayers: plan.retainedFrozenLayers,
-        templateCount: plan.templateCount, legacyFaces: plan.legacyFaces, hasChanges: plan.hasChanges };
+        templateCount: plan.templateCount, legacyFaces: plan.legacyFaces, hasChanges: plan.hasChanges, performance: plan.performance };
       if (name === 'character.appearance.plan') return { ok: true, data: { ...summary, changed: false,
         revision: snapshot.revision, dirty: snapshot.dirty } };
       if (!canCommit() || editorProjectStore.getSnapshot() !== snapshot) return fail('COMMAND_FAILED', '项目已变化，请重新规划换源。');
@@ -69,7 +69,7 @@ export async function executeCharacterAppearanceAutomation(
     const summary = { command: command.name, characterId: command.characterId, shotIds: effect.shotIds, layerIds: effect.layerIds, scope: command.scope?.kind ?? 'project',
       affectedLayers: effect.affectedLayers, templateCount: effect.templateCount,
       overriddenLayers: effect.overriddenLayers, retainedFrozenLayers: effect.retainedFrozenLayers,
-      legacyFaces: effect.legacyFaces, hasChanges: effect.project !== snapshot.project };
+      legacyFaces: effect.legacyFaces, hasChanges: effect.project !== snapshot.project, performance: effect.performance };
     if (command.name === 'character.appearance.plan') {
       return { ok: true, data: { ...summary, changed: false, revision: snapshot.revision, dirty: snapshot.dirty } };
     }

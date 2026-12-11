@@ -29,8 +29,8 @@ export function detectSchemaVersion(input: unknown): DetectedSchemaVersion {
 export function migrateProject(input: unknown): Project {
   const version = detectSchemaVersion(input);
   if (version === 48 || version === 49) return ProjectSchema.parse(upgradeV48ShotMotion(input));
-  // V53–V58 add optional Part overrides, attachment keys, appearance edits,
-  // Bone poses whole-image framing and Layer appearance. Older data needs no synthesized records.
+  // V53–V59 add optional Part overrides, attachment keys, appearance edits,
+  // Bone poses whole-image framing, Layer appearance and parked performance. Older data needs no synthesized records.
   return ProjectSchema.parse(version !== PROJECT_SCHEMA_VERSION
     ? { ...ProjectEnvelope.parse(input), schemaVersion: PROJECT_SCHEMA_VERSION }
     : input);

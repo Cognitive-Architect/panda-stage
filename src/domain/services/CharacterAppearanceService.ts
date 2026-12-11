@@ -6,6 +6,7 @@ import type { ImageAsset } from '../models/asset';
 import { ProjectSchema, type Project } from '../models/project';
 import type { Layer, LayerCharacterAppearance } from '../models/layer';
 import { resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
+import { planRigAppearance } from './CharacterPerformanceSwapService';
 import { isBundledGenesisFace } from './genesis-face-art';
 
 export type CharacterAppearanceSlot = { kind: 'whole' } | { kind: 'part'; partId: string };
@@ -29,6 +30,8 @@ export type CharacterAppearanceScope =
 
 export interface CharacterAppearanceInput {
   scope?: CharacterAppearanceScope;
+  rigAppearance?: 'whole' | 'restore';
+  recoveryMapping?: { parts?: Readonly<Record<string, string>>; bones?: Readonly<Record<string, string>> };
   characterId: string;
   choices: readonly CharacterAppearanceChoice[];
   wholeAdjustment?: CharacterAppearanceAdjustment;
@@ -179,6 +182,9 @@ export interface CharacterAppearancePlan {
   retainedFrozenLayers: number;
   templateCount: number;
   legacyFaces: readonly LegacyFaceReplacement[];
+  performance?: { pausedTracks: number; pausedActions: number; restoredTracks: number;
+    restoredActions: number; pausedAttachments: number; retainedAttachments: number;
+    mappedParts: number; mappedBones: number; conflicts: string[] };
 }
 
 type CompatibleCharacter = Exclude<Character, { mode: 'composite' }>;
@@ -353,6 +359,15 @@ function planScopedAppearance(project: Project, input: CharacterAppearanceInput,
 export function planCharacterAppearance(
   project: Project, input: CharacterAppearanceInput, now = () => new Date(),
 ): CharacterAppearancePlan {
+  if (input.rigAppearance === 'restore' && input.choices.length) {
+    const restored = planRigAppearance(project, { ...input, choices: [], legacyFaceChoices: undefined }, now);
+    const art = planCharacterAppearance(restored.project, { ...input, rigAppearance: undefined }, now);
+    return { ...art, performance: restored.performance,
+      shotIds: [...new Set([...restored.shotIds, ...art.shotIds])],
+      layerIds: [...new Set([...restored.layerIds, ...art.layerIds])],
+      affectedLayers: new Set([...restored.layerIds, ...art.layerIds]).size };
+  }
+  if (input.rigAppearance) return planRigAppearance(project, input, now);
   if (input.scope && input.scope.kind !== 'project') return planScopedAppearance(project, input, input.scope, now);
   const previous = project.characters.find(({ id }) => id === input.characterId);
   if (!previous || previous.mode === 'composite') throw new Error('找不到可兼容换源的角色。');

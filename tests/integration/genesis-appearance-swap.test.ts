@@ -129,9 +129,11 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   const { folder, root, service, project, rig, whole, torso, newWhole, newTorso, ownTorso, r1, w1, r2, w2 } = await scene();
   const files = await readdir(path.join(root, 'assets'));
   const projectFile = path.join(root, 'project.json');
-  await writeFile(projectFile, JSON.stringify({ ...project, schemaVersion: 56 }));
-  expect((await service.openReadOnly(root)).project).toEqual(project);
-  expect(JSON.parse(await readFile(projectFile, 'utf8')).schemaVersion).toBe(56);
+  for (const schemaVersion of [56, 57, 58]) {
+    await writeFile(projectFile, JSON.stringify({ ...project, schemaVersion }));
+    expect((await service.openReadOnly(root)).project).toEqual(project);
+    expect(JSON.parse(await readFile(projectFile, 'utf8')).schemaVersion).toBe(schemaVersion);
+  }
   const store = new EditorProjectStore();
   store.open(root, project);
   const model = store.getSnapshot()!;
@@ -225,7 +227,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   await service.save(root, store.getSnapshot()!.project);
   const moved = path.join(folder, 'moved.pandastage');
   await rename(root, moved);
-  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(58);
+  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(59);
   const reopened = (await service.openReadOnly(moved)).project;
   expect(pickWhole(reopened)?.assetId).toBe(newWhole.id);
   expect(torsoVisual(reopened, 0, r1)?.assetId).toBe(newTorso.id);
@@ -561,4 +563,161 @@ it('borrows a foreign image through a read-only candidate and one formal file/ap
   expect(await readdir(path.join(source.root, 'assets'))).toEqual(sourceFiles);
   expect((await source.service.openReadOnly(source.root)).project).toEqual(source.project);
   expect(await transfer.applyExternalAppearance(confirmed)).toEqual(result);
+});
+
+it('parks a rig during a scoped whole-image swap, preserves the root and voice, then restores after reopening', async () => {
+  const { folder, root, service, project: base, rig, newWhole, newTorso, torso, r1, r2, w1 } = await scene();
+  const shotId = base.shots[0]!.id;
+  let project = applyPresetEvents(base, shotId, createPresetEvents(base, shotId, r1, 'move-to', {
+    startMs: 0, durationMs: 500, targetX: 712, targetY: 510,
+  }));
+  project = new CharacterPartInstanceService().replace(project, {
+    shotId, layerId: r1, partId: torso.partId, source: {
+      kind: 'image', assetId: newTorso.id,
+      imageMapping: { sourceWidth: 144, sourceHeight: 138, crop: { x: 0, y: 0, width: 144, height: 138 }, exportScale: 1 },
+    },
+  });
+  project = new LayerService().setParent(project, shotId, w1, r1, 0, { kind: 'character-part', partId: torso.partId });
+  const getShot = (p: Project) => p.shots.find(shot => shot.id === shotId)!;
+  const getLayer = (p: Project, id: string) => getShot(p).layers.find(layer => layer.id === id)!;
+  const draw = (p: Project, time: number) => {
+    const shot = getShot(p);
+    return resolveShotVisualParts(p, shot, evaluateExportShotAtTime(p, shot, time)).find(part => part.ownerLayerId === r1)!;
+  };
+  const scope = { kind: 'instance' as const, shotId, layerId: r1 };
+  const pauseInput = { characterId: rig.id, scope, rigAppearance: 'whole' as const,
+    choices: [{ slot: { kind: 'whole' as const }, assetId: newWhole.id }] };
+  const paused = planCharacterAppearance(project, pauseInput);
+  expect(paused.performance).toMatchObject({ pausedActions: 1, pausedAttachments: 1, conflicts: [] });
+  expect(paused.performance!.pausedTracks).toBeGreaterThan(0);
+  expect(getLayer(paused.project, r1).shotMotion?.adaptiveBasis).toBeUndefined();
+  expect(getShot(paused.project).timelineEvents.some(event => event.type === 'character-action' && event.layerId === r1)).toBe(false);
+  expect(getLayer(paused.project, w1).parentAttachment).toBeUndefined();
+  expect(getLayer(paused.project, w1).parkedRigParents?.[0]?.parentId).toBe(r1);
+  expect(getLayer(paused.project, r1).source).toEqual(getLayer(project, r1).source);
+  expect(getShot(paused.project).dialogues).toEqual(getShot(project).dialogues);
+  expect(getShot(paused.project).camera).toEqual(getShot(project).camera);
+  expect(paused.project.shots[1]?.layers.find(layer => layer.id === r2)).toEqual(base.shots[1]?.layers.find(layer => layer.id === r2));
+  expect(draw(paused.project, 542).parts.map(part => part.assetId)).toEqual([newWhole.id]);
+  expect(draw(paused.project, 250).ownerTransform).toEqual(draw(project, 250).ownerTransform);
+  expect(scanAssetReferences(paused.project, newTorso.id).some(ref => ref.path.includes('parkedRigPerformance'))).toBe(true);
+  const repeat = planCharacterAppearance(paused.project, pauseInput);
+  expect(repeat.project).toBe(paused.project);
+  const store = new EditorProjectStore();
+  store.open(root, project);
+  store.editProject(() => paused.project, '切换整图');
+  expect(store.history.getSnapshot().undoCount).toBe(1);
+  expect(store.undo()).toBe(true);
+  expect(getLayer(store.getSnapshot()!.project, r1).parkedRigPerformance).toBeUndefined();
+  expect(store.redo()).toBe(true);
+
+  const afterRootEdit = new LayerService().updateTransform(store.getSnapshot()!.project, shotId, r1,
+    { x: 676, y: 518, scale: 1.25, rotationDeg: 0, opacity: 1, flipX: false });
+  const shotService = new ShotService();
+  const copiedTemplate = shotService.saveShotTemplate(afterRootEdit, shotId, { name: '待恢复段落' });
+  await service.save(root, copiedTemplate);
+  const reopened = (await service.openReadOnly(root)).project;
+  expect(draw(reopened, 42).parts[0]?.assetId).toBe(newWhole.id);
+  const recovery = planCharacterAppearance(reopened, { characterId: rig.id, scope, choices: [], rigAppearance: 'restore' });
+  expect(recovery.performance).toMatchObject({ restoredActions: 1, conflicts: [] });
+  expect(recovery.performance!.restoredTracks).toBe(paused.performance!.pausedTracks);
+  expect(getLayer(recovery.project, r1).x).toBe(676);
+  expect(getLayer(recovery.project, r1).parkedRigPerformance).toBeUndefined();
+  expect(getLayer(recovery.project, r1).shotMotion?.adaptiveBasis).toEqual(getLayer(project, r1).shotMotion?.adaptiveBasis);
+  expect(getLayer(recovery.project, r1).characterPartOverrides).toEqual(getLayer(project, r1).characterPartOverrides);
+  expect(getLayer(recovery.project, w1).parentAttachment).toEqual(getLayer(project, w1).parentAttachment);
+  expect(draw(recovery.project, 250).parts.some(part => part.assetId === newTorso.id)).toBe(true);
+  expect(getShot(recovery.project).dialogues).toEqual(getShot(project).dialogues);
+  const editedParent = new LayerService().setParent(reopened, shotId, w1, null, 250);
+  const withConflict = planCharacterAppearance(editedParent, { characterId: rig.id, scope, choices: [], rigAppearance: 'restore' });
+  expect(withConflict.performance?.retainedAttachments).toBe(1);
+  expect(getLayer(withConflict.project, w1).parentLayerId).toBeUndefined();
+  expect(getLayer(withConflict.project, w1).parkedRigParents).toHaveLength(1);
+  const template = reopened.shotTemplates!.find(template => template.name === '待恢复段落')!;
+  const destination = path.join(folder, 'parked-copy.pandastage');
+  const opened = await service.create(destination, { name: '恢复复制' });
+  const context = { projectRoot: destination, project: opened.project, baseRevision: 0, openInstanceId: 1 };
+  const transfer = new ProjectResourceImportService({ projectService: service, getCurrentProjectSnapshot: () =>
+    ({ project: opened.project, revision: 0, openInstanceId: 1 }) });
+  const selected = await transfer.selectSourceProject(context, root);
+  if (!selected.ok || selected.status !== 'selected') throw new Error('Expected project source');
+  const copied = await transfer.importResources({ ...context, sourceToken: selected.sourceToken,
+    resources: [{ kind: 'shot-template', id: template.id }] });
+  const copiedShot = copied.project.shots.find(shot => shot.id === copied.createdShotIds[0])!;
+  const copiedRig = copiedShot.layers.find(layer => layer.parkedRigPerformance)!;
+  if (copiedRig.source.kind !== 'character') throw new Error('Expected logical Character');
+  expect(copiedRig.id).not.toBe(r1);
+  expect(copiedRig.parkedRigPerformance?.events[0]?.layerId).toBe(copiedRig.id);
+  const recoveredCopy = planCharacterAppearance(copied.project, { characterId: copiedRig.source.characterId, choices: [],
+    scope: { kind: 'instance', shotId: copiedShot.id, layerId: copiedRig.id }, rigAppearance: 'restore' });
+  expect(recoveredCopy.performance).toMatchObject({ restoredActions: 1, conflicts: [] });
+  expect(recoveredCopy.project.shots.find(shot => shot.id === copiedShot.id)?.layers.find(layer => layer.id === copiedRig.id)
+    ?.shotMotion?.adaptiveBasis).toBeDefined();
+
+  const sample = process.env.PANDA_G2_FIXTURE_OUTPUT;
+  if (sample) {
+    await service.save(root, project);
+    await cp(root, path.join(sample, 'before.pandastage'), { recursive: true, force: false, errorOnExist: true });
+    await service.save(root, reopened);
+    await cp(root, path.join(sample, 'parked.pandastage'), { recursive: true, force: false, errorOnExist: true });
+    await service.save(root, recovery.project);
+    await cp(root, path.join(sample, 'recovered.pandastage'), { recursive: true, force: false, errorOnExist: true });
+  }
+});
+
+it('rebinds parked Part and Bone tracks to changed IDs only when semantic registration and rest still match', async () => {
+  const { project, rig, newWhole, torso, r1 } = await scene();
+  const shotId = project.shots[0]!.id;
+  const scope = { kind: 'instance' as const, shotId, layerId: r1 };
+  const freeBone = rig.bones!.find(bone => bone.partId && bone.partId !== torso.partId && bone.parentBoneId === null) ??
+    rig.bones!.find(bone => bone.partId && bone.partId !== torso.partId)!;
+  const extra = new CharacterBoneService().applyBonePose(project, { shotId, layerId: r1,
+    boneId: freeBone.id, timeMs: 250 }, { 'transform.rotationDeg': 8 });
+  const first = planCharacterAppearance(extra, { characterId: rig.id, scope, rigAppearance: 'whole',
+    choices: [{ slot: { kind: 'whole' }, assetId: newWhole.id }] }).project;
+  const oldBone = rig.bones!.find(bone => bone.partId === torso.partId)!;
+  const newPartId = randomUUID();
+  const newBoneId = randomUUID();
+  const remapPart = (id: string) => id === torso.partId ? newPartId : id;
+  const remapBone = (id: string) => id === oldBone.id ? newBoneId : id;
+  const remapped = {
+    ...rig,
+    parts: rig.parts.map(part => ({ ...part, partId: remapPart(part.partId) })),
+    bones: rig.bones!.map(bone => ({
+      ...bone, id: remapBone(bone.id), partId: bone.partId ? remapPart(bone.partId) : undefined,
+      parentBoneId: bone.parentBoneId ? remapBone(bone.parentBoneId) : null,
+    })),
+    bodyPoses: rig.bodyPoses?.map(pose => ({ ...pose,
+      parts: pose.parts.map(item => ({ ...item, partId: remapPart(item.partId) })),
+      ...(pose.bones ? { bones: pose.bones.map(item => ({ ...item, boneId: remapBone(item.boneId) })) } : {}),
+    })),
+    actions: rig.actions?.map(action => 'kind' in action ? { ...action,
+      tracks: action.tracks.map(track => ({ ...track, partId: remapPart(track.partId) })),
+    } : action),
+  };
+  const rebuilt = (changeBasis = false) => ProjectSchema.parse({ ...first, shots: [first.shots[0]], shotTemplates: [],
+    characters: first.characters.map(character => character.id !== rig.id ? character : {
+      ...remapped,
+      parts: remapped.parts.map(part => changeBasis && part.partId === newPartId ? {
+        ...part, sourceRestTransform: { ...(part.sourceRestTransform ?? part.restTransform), tx: 123 },
+      } : part),
+    }),
+  });
+  const input = { characterId: rig.id, scope, rigAppearance: 'restore' as const, choices: [] };
+  const mapped = planCharacterAppearance(rebuilt(), input);
+  expect(mapped.performance).toMatchObject({ mappedParts: 1, mappedBones: 1, conflicts: [] });
+  const layer = mapped.project.shots[0]!.layers.find(item => item.id === r1)!;
+  expect(layer.shotMotion?.adaptiveBasis?.parts.some(entry => entry.target.partId === newPartId)).toBe(true);
+  expect(layer.shotMotion?.tracks.some(entry => entry.target.kind === 'character-bone' && entry.target.boneId === newBoneId)).toBe(true);
+  const shot = mapped.project.shots[0]!;
+  expect(resolveShotVisualParts(mapped.project, shot, evaluateExportShotAtTime(mapped.project, shot, 250))
+    .find(item => item.ownerLayerId === r1)?.parts.some(part =>
+      part.source.kind === 'adaptive-part' && part.source.characterPartId === newPartId)).toBe(true);
+  const conflict = planCharacterAppearance(rebuilt(true), input);
+  expect(conflict.performance?.conflicts).toHaveLength(1);
+  expect(conflict.performance?.restoredTracks).toBeGreaterThan(0);
+  const partial = conflict.project.shots[0]!.layers.find(item => item.id === r1);
+  expect(partial?.parkedRigPerformance?.motion?.tracks.some(item => item.target.kind === 'character-bone' &&
+    item.target.boneId === oldBone.id)).toBe(true);
+  expect(partial?.shotMotion?.tracks.some(item => item.target.kind === 'character-bone' && item.target.boneId === freeBone.id)).toBe(true);
 });

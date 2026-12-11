@@ -6,7 +6,7 @@ import {
   planCharacterAppearance, type CharacterAppearanceAdjustment, type CharacterAppearanceChoice,
   type CharacterAppearanceInput, type CharacterAppearanceScope,
 } from '../../../domain/services/CharacterAppearanceService';
-import { resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
+import { activeRiglessAppearance, projectCharacterAppearance, resolveLayerCharacter } from '../../../domain/selectors/layerCharacterAppearance';
 import { isBundledGenesisFace } from '../../../domain/services/genesis-face-art';
 import { resolveActiveSubtitleCaptions } from '../../../shared/preview/dialogue-subtitle';
 import { resolveCharacterPartVisualSource } from '../../../domain/models/character';
@@ -44,6 +44,15 @@ function CharacterAppearanceFrame({
       {images.status === 'error' ? <small role="alert">当前画面有素材无法读取。</small> : null}
     </div>
   );
+}
+
+function ExternalAppearanceImagePreview({ project, root, asset, reader }: {
+  project: Project; root: string; asset: ImageAsset; reader: NonNullable<Reader>;
+}): React.JSX.Element {
+  const state = useProductPreviewImages(root, project, [asset.id], [], reader);
+  const url = state.urls[asset.id];
+  if (!url) return <small>{state.status === 'error' ? '来源图片无法读取。' : '正在读取来源图片…'}</small>;
+  return <img src={url} alt={asset.name} className="character-single-image-preview" />;
 }
 
 function CharacterAppearanceComparison({
@@ -100,13 +109,15 @@ function CharacterAppearanceComparison({
 }
 
 export function CharacterAppearanceSwapDialog({
-  snapshot, character, thumbnails, assets, initialShotId, returnFocusTo, onThumbnailError, onCancel, onApply, onChooseProject,
+  snapshot, character, thumbnails, assets, initialShotId, initialLayerId, preferInstance, returnFocusTo, onThumbnailError, onCancel, onApply, onChooseProject,
 }: {
   snapshot: EditorProjectSnapshot;
   character: Character;
   thumbnails: Readonly<Record<string, ThumbnailState>>;
   assets: readonly ImageAsset[];
   initialShotId: string | null;
+  initialLayerId?: string | null;
+  preferInstance?: boolean;
   returnFocusTo: HTMLElement | null;
   onThumbnailError: (assetId: string) => void;
   onCancel: () => void;
@@ -124,22 +135,45 @@ export function CharacterAppearanceSwapDialog({
     external && externalImages.has(request.assetId)
       ? window.pandaStage.projectResourceImport.readAppearance({ ...request, sourceToken: external.sourceToken })
       : window.pandaStage.assets.readCanvasImage(request), [external, externalImages]);
-  const [scopeKind, setScopeKind] = useState<CharacterAppearanceScope['kind']>('project');
+  const [structure, setStructure] = useState<CharacterAppearanceInput['rigAppearance']>(() =>
+    character.mode === 'adaptive-parts' && character.riglessAppearance ? 'whole' : undefined);
+  const [scopeKind, setScopeKind] = useState<CharacterAppearanceScope['kind']>(preferInstance ? 'instance' : 'project');
   const originShot = project.shots.find(shot => shot.id === initialShotId);
   const occurrences = useMemo(() => originShot?.layers.filter(layer => layer.source.kind === 'character' &&
     layer.source.characterId === character.id) ?? [], [character.id, originShot]);
-  const [instanceId, setInstanceId] = useState(() => occurrences.find(layer => !layer.locked)?.id ?? '');
+  const [instanceId, setInstanceId] = useState(() => occurrences.find(layer => !layer.locked && layer.id === initialLayerId)?.id ??
+    occurrences.find(layer => !layer.locked)?.id ?? '');
   const occurrence = occurrences.find(layer => layer.id === instanceId);
-  const currentAppearance = scopeKind === 'instance' && occurrence ? resolveLayerCharacter(project, occurrence) ?? character : character;
+  const currentAppearance = scopeKind === 'instance' && occurrence
+    ? (structure === 'restore' && character.mode === 'adaptive-parts'
+      ? projectCharacterAppearance(character, occurrence.characterAppearance ?? {})
+      : resolveLayerCharacter(project, occurrence) ?? character) : character;
+  const replacingRig = character.mode === 'adaptive-parts' && structure === 'whole';
+  const canRestore = character.mode === 'adaptive-parts' && (scopeKind === 'project'
+    ? Boolean(character.riglessAppearance) || project.shots.some(shot => shot.layers.some(layer =>
+      layer.source.kind === 'character' && layer.source.characterId === character.id && !layer.characterAppearance?.rigless &&
+      layer.parkedRigPerformance))
+    : occurrences.some(layer => (scopeKind === 'shot' || layer.id === occurrence?.id) &&
+      (activeRiglessAppearance(character, layer) || layer.parkedRigPerformance)));
+  const candidateProblem = (slot: Slot['slot'], asset: ImageAsset) => replacingRig
+    ? asset.sha256 ? undefined : '此旧素材没有可验证的原图，请重新导入图片。'
+    : characterAppearanceCandidateProblem(sourceProject, currentAppearance, slot, asset.id);
   const scope = useMemo<CharacterAppearanceScope>(() => scopeKind === 'instance' && originShot && occurrence
     ? { kind: 'instance', shotId: originShot.id, layerId: occurrence.id }
     : scopeKind === 'shot' && originShot ? { kind: 'shot', shotId: originShot.id } : { kind: 'project' },
   [scopeKind, originShot, occurrence]);
-  const slots = useMemo(() => characterAppearanceSlots(currentAppearance), [currentAppearance]);
+  const slots = useMemo<readonly Slot[]>(() => {
+    const normal = characterAppearanceSlots(currentAppearance);
+    if (!replacingRig) return normal;
+    const current = currentAppearance.mode === 'single-image' ? currentAppearance.baseAssetId
+      : character.mode === 'adaptive-parts' ? character.riglessAppearance?.assetId : undefined;
+    return [{ slot: { kind: 'whole' }, assetId: current ?? normal[0]?.assetId ?? '', label: '完整图片' }];
+  }, [currentAppearance, character, replacingRig]);
   const [selectedSlot, selectSlot] = useState(() => slots[0] ? slotKey(slots[0]) : '');
   const [choices, setChoices] = useState<Readonly<Record<string, CharacterAppearanceChoice>>>({});
   const [adjustment, setAdjustment] = useState<CharacterAppearanceAdjustment | undefined>(() =>
     character.mode === 'single-image' ? character.singleImageFraming : undefined);
+  const [mappings, setMappings] = useState<CharacterAppearanceInput['recoveryMapping']>();
   const [legacyFaceChoices, setLegacyFaceChoices] = useState<Readonly<Record<string, string>>>({});
   const [promote, setPromote] = useState(false);
   const [error, setError] = useState('');
@@ -153,19 +187,20 @@ export function CharacterAppearanceSwapDialog({
 
   const input: CharacterAppearanceInput = useMemo(() => ({
     characterId: character.id, choices: Object.values(choices), wholeAdjustment: adjustment,
-    promote: scope.kind === 'project' && promote, legacyFaceChoices, scope,
-  }), [adjustment, character.id, choices, legacyFaceChoices, promote, scope]);
+    promote: scope.kind === 'project' && promote, legacyFaceChoices, scope, rigAppearance: structure, recoveryMapping: mappings,
+  }), [adjustment, character.id, choices, legacyFaceChoices, mappings, promote, scope, structure]);
   const plan = useMemo(() => {
-    if (!input.choices.length) return null;
+    if (!input.choices.length && input.rigAppearance !== 'restore') return null;
     try { return planCharacterAppearance(sourceProject, input); }
     catch (error) { return error instanceof Error ? error.message : '无法替换此角色。'; }
   }, [input, sourceProject]);
 
-  const target = slots.find(slot => slotKey(slot) === selectedSlot);
+  const target = slots.find(slot => slotKey(slot) === selectedSlot) ?? slots[0];
   if (!target) return null;
   const after = typeof plan === 'object' ? plan : null;
   const oldAsset = allImages.find(asset => asset.id === target.assetId);
-  const chosenAsset = allImages.find(asset => asset.id === choices[selectedSlot]?.assetId);
+  const targetKey = slotKey(target);
+  const chosenAsset = allImages.find(asset => asset.id === choices[targetKey]?.assetId);
   const sourceToken = external && (
     input.choices.some(({ assetId }) => externalImages.has(assetId)) ||
     Object.values(legacyFaceChoices).some(id => externalImages.has(id))
@@ -194,12 +229,12 @@ export function CharacterAppearanceSwapDialog({
     if (busyRef.current) return;
     if (target.slot.kind === 'whole' ||
       (character.mode === 'adaptive-parts' && character.faceBinding?.targetPartId === target.slot.partId)) {
-      if (assetId !== (choices[selectedSlot]?.assetId ?? target.assetId)) setLegacyFaceChoices({});
+      if (assetId !== (choices[targetKey]?.assetId ?? target.assetId)) setLegacyFaceChoices({});
     }
     setChoices(current => {
       const next = { ...current };
-      if (assetId === target.assetId && target.slot.kind === 'part') delete next[selectedSlot];
-      else next[selectedSlot] = { slot: target.slot, assetId };
+      if (assetId === target.assetId && target.slot.kind === 'part') delete next[targetKey];
+      else next[targetKey] = { slot: target.slot, assetId };
       return next;
     });
     setError('');
@@ -221,6 +256,27 @@ export function CharacterAppearanceSwapDialog({
       if (mounted.current) setError(cause instanceof Error ? cause.message : '无法选择来源项目。');
     } finally { if (mounted.current) setChoosing(false); }
   };
+  const remapRows = structure === 'restore' && character.mode === 'adaptive-parts' ? (() => {
+    const candidates = scope.kind === 'project' ? project.shots.flatMap(shot => shot.layers) : occurrences;
+    const rows = new Map<string, { kind: 'parts' | 'bones'; id: string; label: string }>();
+    for (const layer of candidates) {
+      if (layer.source.kind !== 'character' || layer.source.characterId !== character.id ||
+          scope.kind === 'instance' && layer.id !== scope.layerId || layer.locked) continue;
+      const parked = layer.parkedRigPerformance;
+      if (!parked) continue;
+      const label = (id: string) => parked.motion?.adaptiveBasis?.parts.find(part => part.target.partId === id)?.displayName;
+      for (const [index, id] of Object.keys(parked.partSemantics).entries()) {
+        if (character.parts.some(part => part.partId === id)) continue;
+        rows.set(`parts:${id}`, { kind: 'parts', id, label: label(id) ?? `原部件 ${index + 1}` });
+      }
+      for (const [index, id] of Object.keys(parked.boneParents).entries()) {
+        if (character.bones?.some(bone => bone.id === id)) continue;
+        const partName = parked.boneParts[id] ? label(parked.boneParts[id]) : undefined;
+        rows.set(`bones:${id}`, { kind: 'bones', id, label: partName ? `${partName}骨骼` : `原骨骼 ${index + 1}` });
+      }
+    }
+    return [...rows.values()];
+  })() : [];
   const unresolvedFaces = after?.legacyFaces.some(row => !row.selection) ?? false;
   const confirm = async () => {
     if (!after || after.project === sourceProject || unresolvedFaces || busyRef.current) return;
@@ -239,16 +295,16 @@ export function CharacterAppearanceSwapDialog({
   };
   return (
     <CharacterResourceSwapDialog
-      key={selectedSlot}
+      key={targetKey}
       open
       title={`兼容换源 · ${character.name}`}
-      currentValue={{ kind: 'image', assetId: choices[selectedSlot]?.assetId ?? target.assetId }}
+      currentValue={{ kind: 'image', assetId: choices[targetKey]?.assetId ?? target.assetId }}
       imageAssets={allImages}
-      getDisabledReason={asset => characterAppearanceCandidateProblem(sourceProject, currentAppearance, target.slot, asset.id)}
+      getDisabledReason={asset => candidateProblem(target.slot, asset)}
       thumbnails={thumbnails}
       onThumbnailError={onThumbnailError}
       allowSameValueConfirm
-      confirmLabel={busy ? '检查素材…' : '确认换源'}
+      confirmLabel={busy ? '检查素材…' : structure === 'restore' ? '确认恢复' : '确认换源'}
       confirmDisabled={busy || !after || after.project === sourceProject || unresolvedFaces}
       restoreFocusOnConfirm={false}
       returnFocusTo={returnFocusTo}
@@ -265,31 +321,67 @@ export function CharacterAppearanceSwapDialog({
               if (choice) chooseAsset(choice.assetId);
             }}>
               <option value="">选择角色</option>
-              {roleImages.map(role => <option key={role.id} value={role.id} disabled={!!characterAppearanceCandidateProblem(
-                sourceProject, currentAppearance, target.slot, role.assetId)}>{role.name}</option>)}
+              {roleImages.map(role => <option key={role.id} value={role.id} disabled={allImages.some(asset =>
+                asset.id === role.assetId && !!candidateProblem(target.slot, asset))}>{role.name}</option>)}
             </select></label> : null}
           </div> : null}
           {occurrences.length ? <div className="character-appearance-controls">
             <label>替换范围 <select disabled={busy} value={scopeKind} onChange={event => {
               const next = event.currentTarget.value as CharacterAppearanceScope['kind'];
-              setScopeKind(next); setLegacyFaceChoices({}); setAdjustment(undefined);
+              setScopeKind(next); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
+              if (structure === 'restore') setStructure(undefined);
             }}>
               <option value="project">整个工程</option>
               <option value="shot">当前镜头：{originShot?.name}</option>
               <option value="instance" disabled={!occurrences.some(layer => !layer.locked)}>单个出场</option>
             </select></label>
             {scopeKind === 'instance' ? <label>出场 <select disabled={busy} value={instanceId} onChange={event => {
-              setInstanceId(event.currentTarget.value); setLegacyFaceChoices({}); setAdjustment(undefined);
+              setInstanceId(event.currentTarget.value); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
             }}>
               {occurrences.map((layer, index) => <option key={layer.id} value={layer.id} disabled={layer.locked}>
                 {index + 1}. {layer.name}
               </option>)}
             </select></label> : null}
           </div> : null}
+          {character.mode === 'adaptive-parts' ? <label>结构 <select disabled={busy} value={structure ?? 'compatible'}
+            onChange={event => {
+              const value = event.currentTarget.value;
+              setStructure(value === 'whole' || value === 'restore' ? value : undefined);
+              setChoices({}); setLegacyFaceChoices({}); setAdjustment(undefined); setMappings(undefined);
+              selectSlot(value === 'whole' ? 'whole' : '');
+            }}>
+            <option value="compatible">保留骨骼 / 替换部件</option>
+            <option value="whole">换成整图（原表演可恢复）</option>
+            {canRestore || structure === 'restore' ? <option value="restore">恢复骨骼表演</option> : null}
+          </select></label> : null}
+          {after?.performance ? <small>保留整体运动和对白。{structure === 'whole' ?
+            `暂存 ${after.performance.pausedTracks} 条骨骼／部件轨、${after.performance.pausedActions} 段动作、${after.performance.pausedAttachments} 处挂接。` :
+            `恢复 ${after.performance.restoredTracks} 条轨和 ${after.performance.restoredActions} 段动作，其中 ${after.performance.mappedParts + after.performance.mappedBones} 处已重新对应。`}</small> : null}
+          {after?.performance?.conflicts.map(message => <small key={message}>{message}</small>)}
+          {after?.performance?.conflicts.length && remapRows.length && character.mode === 'adaptive-parts' ? <details>
+            <summary>手动对应待恢复部件</summary>
+            {remapRows.map(row => <label key={`${row.kind}:${row.id}`}>{row.label}
+              <select disabled={busy} value={mappings?.[row.kind]?.[row.id] ?? ''} onChange={event => {
+                const value = event.currentTarget.value;
+                setMappings(current => {
+                  const entries = { ...current?.[row.kind] };
+                  if (value) entries[row.id] = value;
+                  else delete entries[row.id];
+                  return { ...current, [row.kind]: entries };
+                });
+              }}>
+                <option value="">自动对应；不匹配则保留</option>
+                {row.kind === 'parts' ? character.parts.map((part, index) =>
+                  <option key={part.partId} value={part.partId}>{part.displayName ?? `部件 ${index + 1}`}</option>)
+                  : character.bones?.map((bone, index) =>
+                    <option key={bone.id} value={bone.id}>{bone.name ?? `骨骼 ${index + 1}`}</option>)}
+              </select>
+            </label>)}
+          </details> : null}
           {after ? <small>{after.shotIds.length} 个镜头、{after.affectedLayers} 个出场{scope.kind === 'project' ?
             `、${after.templateCount} 个模板` : ''}</small> : null}
           {slots.length > 1 ? (
-            <label>换源部件 <select aria-label="换源部件" disabled={busy} value={selectedSlot}
+            <label>换源部件 <select aria-label="换源部件" disabled={busy} value={targetKey}
               onChange={event => selectSlot(event.currentTarget.value)}>
               {slots.map(slot => <option key={slotKey(slot)} value={slotKey(slot)}>
                 {slot.label}{choices[slotKey(slot)] ? ' · 已选' : ''}
@@ -356,8 +448,10 @@ export function CharacterAppearanceSwapDialog({
                 <CharacterSingleImagePreview asset={oldAsset} projectRoot={snapshot.projectRoot}
                   label={oldAsset.name} thumbnail={thumbnails[oldAsset.id]} /></figure>
               <figure><figcaption>选中素材</figcaption>
-                <CharacterSingleImagePreview asset={chosenAsset} projectRoot={snapshot.projectRoot}
-                  label={chosenAsset.name} thumbnail={thumbnails[chosenAsset.id]} /></figure>
+                {externalImages.has(chosenAsset.id) ? <ExternalAppearanceImagePreview project={sourceProject}
+                  root={snapshot.projectRoot} asset={chosenAsset} reader={readCanvasImage} />
+                  : <CharacterSingleImagePreview asset={chosenAsset} projectRoot={snapshot.projectRoot}
+                    label={chosenAsset.name} thumbnail={thumbnails[chosenAsset.id]} />}</figure>
             </div>
           ) : null}
           {scope.kind === 'project' && character.appearanceStatus === 'placeholder' ? <label><input checked={promote} disabled={busy} type="checkbox"

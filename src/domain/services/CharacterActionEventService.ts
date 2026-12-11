@@ -1,3 +1,4 @@
+import { activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import { ProjectSchema, type Project, type Shot } from '../models';
 import { TimelineEventSchema, type CharacterActionEvent } from '../models/timeline-event';
 import { LayeredCharacterActionSchema, type CharacterAction } from '../models/character';
@@ -72,6 +73,8 @@ export function upsertCharacterActionEvent(
 ): Project {
   const { shot, characterId } = selectedCharacterShot(project, shotId, layerId);
   const character = project.characters.find((candidate) => candidate.id === characterId);
+  const layer = shot.layers.find(entry => entry.id === layerId)!;
+  if (activeRiglessAppearance(character, layer)) throw new Error('此出场暂用整图，恢复骨骼后可添加部件动作。');
   const action: CharacterAction | undefined = character?.actions?.find(
     (candidate) => candidate.id === values.actionId,
   );

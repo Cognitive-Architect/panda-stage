@@ -174,7 +174,7 @@ import {
   parentKeyEditCreatesCycle,
   validLayerParentTargets,
 } from '../layer-parent-space';
-import { layerRootMotionClip, remapLayerMotionOwner, syncLayerAnimationClipBasis, withoutLiveLayerRootTracks } from '../layer-animation';
+import { layerRootMotionClip, remapLayerMotionOwner, remapShotMotionOwner, syncLayerAnimationClipBasis, withoutLiveLayerRootTracks } from '../layer-animation';
 
 function clampLayerDepth(depth: number): number {
   return Math.max(LAYER_DEPTH_MIN, Math.min(LAYER_DEPTH_MAX, depth));
@@ -5579,6 +5579,15 @@ export class LayerService {
           }
         : {}),
       ...structuredClone(remapLayerMotionOwner(layer, duplicateId)),
+      ...(layer.parkedRigPerformance ? { parkedRigPerformance: {
+        ...structuredClone(layer.parkedRigPerformance),
+        motion: layer.parkedRigPerformance.motion ? remapShotMotionOwner(layer.parkedRigPerformance.motion, duplicateId) : undefined,
+        events: layer.parkedRigPerformance.events.map(event => {
+          const id = this.nextUniqueId(usedIds);
+          usedIds.add(id);
+          return { ...structuredClone(event), id, layerId: duplicateId };
+        }),
+      } } : {}),
       ...(layer.characterPartOverrides
         ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
         : {}),

@@ -1117,7 +1117,31 @@ const AdaptivePartsCharacterV39Schema = AdaptivePartsCharacterV37Schema.safeExte
     new Set(entries.map(({ sourceCharacterId, sourceActionId }) => `${sourceCharacterId}:${sourceActionId}`)).size === entries.length,
   'Each source action may have one reusable mapping.').optional(),
 });
+export const CharacterPartInstanceVisualSchema = z.strictObject({
+  source: CharacterPartVisualSourceCurrentSchema,
+  /** Maps replacement source coordinates into the stable original Part source space. */
+  alignment: CharacterPartTransformV22Schema,
+  /** Explicit downgrade from vector skin to the existing rigid Bone binding. */
+  deformation: z.literal('rigid').optional(),
+});
+export type CharacterPartInstanceVisual = z.infer<typeof CharacterPartInstanceVisualSchema>;
+
+/** Formal whole-image framing preserves the registered default art's viewport. */
+export const SingleImageFramingSchema = z.object({
+  width: z.number().positive().finite(), height: z.number().positive().finite(),
+  scale: z.number().min(0.05).max(8),
+  offsetX: z.number().finite(), offsetY: z.number().finite(),
+  fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
+}).strict();
+
+export const RiglessCharacterAppearanceSchema = z.strictObject({
+  assetId: IdSchema,
+  framing: SingleImageFramingSchema,
+});
+export type RiglessCharacterAppearance = z.infer<typeof RiglessCharacterAppearanceSchema>;
+
 const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safeExtend({
+  riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
   bodyPoses: bodyPoseLibrary(CharacterBodyPoseSchema),
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),
@@ -1149,14 +1173,6 @@ function validateExpressionTalkingSources(character: {
     }
   }
 }
-
-/** Formal whole-image framing preserves the registered default art's viewport. */
-export const SingleImageFramingSchema = z.object({
-  width: z.number().positive().finite(), height: z.number().positive().finite(),
-  scale: z.number().min(0.05).max(8),
-  offsetX: z.number().finite(), offsetY: z.number().finite(),
-  fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
-}).strict();
 
 const CharacterCurrentSchema = z.discriminatedUnion('mode', [
   SingleImageCharacterV26Schema.safeExtend({

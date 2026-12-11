@@ -33,6 +33,7 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import { characterStore } from '../../stores/characterStore';
+import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
 import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
 import {
@@ -139,6 +140,8 @@ export function visibleCharacterThumbnails(
 }
 
 export interface CharacterManagerProps {
+  appearanceLaunch?: { shotId: string; layerId: string; characterId: string };
+  onConsumeAppearanceLaunch?: () => void;
   libraryBrowseState?: React.RefObject<CharacterLibraryBrowseState | null>;
   snapshot: EditorProjectSnapshot | null;
   view?: CharacterWorkspaceView;
@@ -216,6 +219,7 @@ export { placeCharacterInCurrentShot };
 export function CharacterManager({
   snapshot,
   libraryBrowseState,
+  appearanceLaunch, onConsumeAppearanceLaunch,
   view = 'legacy',
   onViewChange = () => undefined,
   hideHeading = false,
@@ -290,6 +294,7 @@ export function CharacterManager({
   const [status, setStatus] = useState('');
   const [appearanceSwap, setAppearanceSwap] = useState<{
     characterId: string; snapshot: EditorProjectSnapshot; instanceId: number; returnFocusTo: HTMLElement | null;
+    shotId: string | null; layerId: string | null; fromStage?: boolean;
   } | null>(null);
   const appearanceSwapRef = useRef(appearanceSwap);
   const closeAppearanceSwap = (): void => {
@@ -302,6 +307,21 @@ export function CharacterManager({
     }
   }, [snapshot, view]);
   useEffect(() => () => { appearanceSwapRef.current = null; }, []);
+  useEffect(() => {
+    if (!appearanceLaunch || view !== 'list') return;
+    onConsumeAppearanceLaunch?.();
+    const current = editorProjectStore.getSnapshot();
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    const { shotId, layerId, characterId } = appearanceLaunch;
+    const layer = current?.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
+    const character = current?.project.characters.find(item => item.id === characterId);
+    if (!current || current !== snapshot || instanceId === null || layer?.source.kind !== 'character' ||
+        layer.source.characterId !== characterId || layer.locked || !character || !characterAppearanceSlots(character).length) return;
+    const returnFocusTo = document.querySelector<HTMLElement>('[data-testid="canvas-object-toolbar"] [aria-label="更换角色外观"], [data-testid="canvas-object-toolbar"] [aria-label="对象操作"]');
+    const attempt = { characterId, shotId, layerId, snapshot: current, instanceId, returnFocusTo, fromStage: true };
+    appearanceSwapRef.current = attempt;
+    setAppearanceSwap(attempt);
+  }, [appearanceLaunch, onConsumeAppearanceLaunch, snapshot, view]);
   const genesis = useContext(GenesisScriptContext);
   const chooseAppearanceProject = genesis?.chooseAppearance ? async () => {
     const attempt = appearanceSwapRef.current;
@@ -983,7 +1003,8 @@ export function CharacterManager({
       {view === 'list' && appearanceSwap && appearanceCharacter && appearanceSwap.snapshot === snapshot ? (
         <CharacterAppearanceSwapDialog key={appearanceSwap.characterId} snapshot={appearanceSwap.snapshot}
           character={appearanceCharacter} thumbnails={thumbnails} assets={imageAssets}
-          initialShotId={currentShotId} returnFocusTo={appearanceSwap.returnFocusTo}
+          initialShotId={appearanceSwap.shotId} initialLayerId={appearanceSwap.layerId}
+          preferInstance={appearanceSwap.fromStage} returnFocusTo={appearanceSwap.returnFocusTo}
           onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap}
           onChooseProject={chooseAppearanceProject} />
       ) : null}
@@ -1064,7 +1085,8 @@ export function CharacterManager({
                 return false;
               }
               const returnFocusTo = document.querySelector<HTMLElement>(`[data-character-id="${characterId}"]`);
-              const attempt = { characterId, snapshot: current, instanceId, returnFocusTo };
+              const attempt = { characterId, snapshot: current, instanceId, returnFocusTo,
+                shotId: currentShotId, layerId: selectionStore.getSelectedLayerId() };
               appearanceSwapRef.current = attempt;
               setAppearanceSwap(attempt);
               return true;

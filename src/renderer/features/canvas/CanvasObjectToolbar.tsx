@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import * as Menu from '@radix-ui/react-dropdown-menu';
-import { ArrowDown, ArrowUp, Clapperboard, DiamondPlus, EyeOff, Lock, MoreHorizontal, Unlock } from 'lucide-react';
+import { ArrowDown, ArrowUp, Clapperboard, DiamondPlus, EyeOff, Lock, MoreHorizontal, Replace, Unlock } from 'lucide-react';
 import {
   ACTION_PRESETS, layerCompositeKeyTimes, LayerMotionService, resolveTimelineFrameTime, userMotionPresetRange,
   type ActionPresetDefinition, type Layer, type Shot, type VisualLocalRect,
@@ -51,6 +51,11 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
   const expressions = character && (character.mode !== 'adaptive-parts' || character.faceBinding) ? character.expressions ?? [] : [];
   const presets = layer.locked || controls ? [] : ACTION_PRESETS.filter(item =>
     (!item.requiresCharacter || Boolean(character)) && (item.id !== 'expression-switch' || expressions.length > 0));
+  const canSwapAppearance = !layer.locked && !!actionWorkbench?.openCharacterAppearance &&
+    !!character && character.mode !== 'composite';
+  const swapAppearance = () => execute(() => {
+    if (character) actionWorkbench?.openCharacterAppearance?.({ shotId: shot.id, layerId: layer.id, characterId: character.id });
+  });
   const hasActions = presets.length > 0 || motionPresets.length > 0;
   const order = shot.layers.filter(item => item.id !== shot.backgroundLayerId).sort((a, b) => a.zIndex - b.zIndex);
   const index = order.findIndex(item => item.id === layer.id);
@@ -93,7 +98,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
       })}>{item.name}</Menu.Item>;
     })}
   </>;
-  const fullWidth = 8 + 28 * (1 + Number(canKey) + Number(hasActions) + (layer.locked ? 0 : 2 + Number(!controls)));
+  const fullWidth = 8 + 28 * (1 + Number(canKey) + Number(hasActions) + Number(canSwapAppearance) + (layer.locked ? 0 : 2 + Number(!controls)));
   const fullPosition = viewport.width >= 280 ? placeCanvasObjectToolbar(viewport, fullWidth, geometry, fixedControls) : null;
   const narrow = !fullPosition;
   const width = narrow ? 34 : fullWidth;
@@ -123,6 +128,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
           <Menu.Item disabled={downDisabled} onSelect={() => reorder('backward')}>下移图层</Menu.Item>
           {!controls && <Menu.Item onSelect={hide}>隐藏图层</Menu.Item>}
         </>}
+        {canSwapAppearance && <Menu.Item onSelect={swapAppearance}>更换角色外观…</Menu.Item>}
         <Menu.Item onSelect={lock}>{lockLabel}</Menu.Item>
         {actionWorkbench?.openTool && !layer.locked && !controls &&
           <Menu.Sub>
@@ -146,6 +152,7 @@ export function CanvasObjectToolbar({ geometry, viewport, fixedControls, snapsho
         {button('下移图层', ArrowDown, () => reorder('backward'), downDisabled)}
         {!controls && button('隐藏图层', EyeOff, hide)}
       </>}
+      {canSwapAppearance && button('更换角色外观', Replace, swapAppearance)}
       {button(lockLabel, layer.locked ? Unlock : Lock, lock)}
     </>}
     {error && <div className="canvas-object-toolbar-error" role="alert">{error}</div>}

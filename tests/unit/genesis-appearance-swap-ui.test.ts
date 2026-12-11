@@ -84,3 +84,37 @@ it('stages a whole-image choice in the real picker, cancels by Escape, then appl
     delete env.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+it('opens a stage-launched appearance plan on the captured occurrence without editing the project', () => {
+  const env = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  env.IS_REACT_ACT_ENVIRONMENT = true;
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const model = buildProject();
+  const layer = model.shots[0]!.layers.find(item => item.id === IDS.layerChar)!;
+  const secondId = '60000000-0000-4000-8000-000000010069';
+  const project = ProjectSchema.parse({ ...model, shots: model.shots.map(shot => ({
+    ...shot, layers: [...shot.layers, { ...layer, id: secondId, name: '第二个出场', zIndex: layer.zIndex + 10 }],
+  })) });
+  const store = new EditorProjectStore();
+  store.open('D:/appearance.pandastage', project);
+  const apply = vi.fn();
+  try {
+    act(() => root.render(createElement(CharacterAppearanceSwapDialog, {
+      snapshot: store.getSnapshot()!, character: project.characters[0]!,
+      thumbnails: {}, assets: project.assets.filter((item): item is ImageAsset => item.kind === 'image'),
+      initialShotId: IDS.shot, initialLayerId: secondId, preferInstance: true,
+      returnFocusTo: null, onThumbnailError: vi.fn(), onCancel: vi.fn(), onApply: apply,
+    })));
+    const dialog = document.querySelector('[data-testid=character-resource-swap-dialog]');
+    const selects = [...dialog!.querySelectorAll('select')];
+    expect(selects.map(select => select.value)).toEqual(expect.arrayContaining(['instance', secondId]));
+    expect(apply).not.toHaveBeenCalled();
+    expect(store.history.getSnapshot().undoCount).toBe(0);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    delete env.IS_REACT_ACT_ENVIRONMENT;
+  }
+});

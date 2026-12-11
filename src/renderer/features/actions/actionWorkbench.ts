@@ -41,6 +41,7 @@ export function readActionPresetDrag(data: DataTransfer): ActionPresetId | undef
 
 export interface ActionWorkbench {
   openLibrary(): void;
+  openCharacterAppearance?(target: { shotId: string; layerId: string; characterId: string }): void;
   openTool?(tool: CreativeToolId, layerId?: string): boolean;
   openPreset(presetId: ActionPresetId, layerId?: string, startMs?: number): boolean;
   previewPreset(presetId: ActionPresetId): string | undefined;

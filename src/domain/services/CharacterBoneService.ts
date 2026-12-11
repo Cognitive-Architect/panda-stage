@@ -1,3 +1,4 @@
+import { activeRiglessAppearance } from '../selectors/layerCharacterAppearance';
 import { replaceLayerAnimation } from './replaceLayerAnimation';
 import { mapProjectShotLayers } from './mapProjectShotLayers';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../../shared/affine-matrix';
@@ -293,6 +294,7 @@ export function characterBonePoseValues(
   const layer = shot?.layers.find((candidate) => candidate.id === input.layerId);
   if (!shot || !layer || layer.source.kind !== 'character') throw new Error('请选择角色图层。');
   const character = adaptiveCharacter(project, layer.source.characterId);
+  if (activeRiglessAppearance(character, layer)) throw new Error('此出场暂用整图，恢复骨骼后可编辑。');
   requireBone(character, input.boneId);
   if (input.autoKey === false) return characterBonePoseTrackValues(
     layer.characterBoneBasePose?.[input.boneId] ?? NEUTRAL_CHARACTER_BONE_POSE,
@@ -327,6 +329,7 @@ function requireEditableBonePoseContext(project: Project, input: CharacterBonePo
   if (!shot || !layer || layer.source.kind !== 'character') throw new Error('请选择角色图层。');
   if (layer.locked) throw new Error('角色图层已锁定。');
   const character = adaptiveCharacter(project, layer.source.characterId);
+  if (activeRiglessAppearance(character, layer)) throw new Error('此出场暂用整图，恢复骨骼后可编辑。');
   requireBone(character, input.boneId);
   if (!isValidFrameTime(input.timeMs) || input.timeMs > shot.durationMs) {
     throw new Error('请选择镜头内的有效帧。');

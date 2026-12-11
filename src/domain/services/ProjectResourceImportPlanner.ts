@@ -1,3 +1,4 @@
+import { parkedRigVisualSources } from '../selectors/parkedRigResources';
 import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
   isFlaGraphicDefinition,
@@ -282,6 +283,7 @@ export function findProvablyReusableTargetAsset(
 /** All Layer-owned visual sources, not just those reachable from its definition. */
 function* layerPartVisualSources(layer: Shot['layers'][number]) {
   for (const basis of layer.shotMotion?.adaptiveBasis?.parts ?? []) yield basis.visualSource;
+  yield* parkedRigVisualSources(layer);
   for (const { visual } of Object.values(layer.characterPartOverrides ?? {})) {
     if (visual) yield visual.source;
   }
@@ -496,6 +498,7 @@ export function collectProjectResourceClosure(
           collectAsset(expression.assetId, 'image', charLabel);
         }
       }
+      if (character.mode === 'adaptive-parts' && character.riglessAppearance) collectAsset(character.riglessAppearance.assetId, 'image', charLabel);
       if (character.mouthOpenAssetId) {
         collectAsset(character.mouthOpenAssetId, 'image', charLabel);
       }
@@ -755,6 +758,7 @@ function collectCharacterDirectAssetIds(
         out.add(expression.assetId);
       }
     }
+    if (character.mode === 'adaptive-parts' && character.riglessAppearance) out.add(character.riglessAppearance.assetId);
     if (character.mouthOpenAssetId) out.add(character.mouthOpenAssetId);
   } else {
     if (character.baseAssetId) out.add(character.baseAssetId);
@@ -1916,6 +1920,8 @@ export function buildImportedProjectCandidate(options: {
           : {}),
         ...(expressions ? { expressions } : {}),
         ...(defaultExpressionId ? { defaultExpressionId } : {}),
+        ...(character.riglessAppearance ? { riglessAppearance: { ...character.riglessAppearance,
+          assetId: remapAsset(character.riglessAppearance.assetId) } } : {}),
         ...(character.mouthOpenAssetId
           ? { mouthOpenAssetId: remapAsset(character.mouthOpenAssetId) }
           : {}),
@@ -2135,7 +2141,12 @@ export function buildImportedProjectCandidate(options: {
       if (layer.source.kind !== 'character') continue;
       const sourceId = layer.source.characterId;
       const livePartIds = characterPartIdMaps.get(sourceId);
-      for (const { target: { partId } } of layer.shotMotion?.adaptiveBasis?.parts ?? []) {
+      const partIds = [
+        ...(layer.shotMotion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId),
+        ...(layer.parkedRigPerformance?.motion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId),
+        ...Object.keys(layer.parkedRigPerformance?.partSemantics ?? {}),
+      ];
+      for (const partId of partIds) {
         if (livePartIds?.has(partId)) continue;
         const frozenIds = frozenOnlyPartIdMaps.get(sourceId) ?? new Map<string, string>();
         if (!frozenIds.has(partId)) frozenIds.set(partId, allocateId());

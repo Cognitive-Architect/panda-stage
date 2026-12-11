@@ -3,6 +3,9 @@ import { ProjectSchema } from '../domain/models/project';
 
 export const CharacterAppearanceShape = {
   characterId: z.uuid(),
+  rigAppearance: z.enum(['whole', 'restore']).optional(),
+  recoveryMapping: z.strictObject({ parts: z.record(z.uuid(), z.uuid()).optional(),
+    bones: z.record(z.uuid(), z.uuid()).optional() }).optional(),
   scope: z.discriminatedUnion('kind', [
     z.strictObject({ kind: z.literal('project') }),
     z.strictObject({ kind: z.literal('shot'), shotId: z.uuid() }),
@@ -14,7 +17,7 @@ export const CharacterAppearanceShape = {
       z.object({ kind: z.literal('part'), partId: z.uuid() }).strict(),
     ]),
     assetId: z.uuid(),
-  }).strict()).min(1).max(128),
+  }).strict()).max(128),
   wholeAdjustment: z.object({
     scale: z.number().min(0.05).max(8),
     offsetX: z.number().finite(),
@@ -48,6 +51,9 @@ export const ExternalAppearancePlanResponseSchema = z.union([failure, z.strictOb
   affectedLayers: z.number(), overriddenLayers: z.number(), retainedFrozenLayers: z.number(), templateCount: z.number(),
   legacyFaces: z.array(z.strictObject({ sourceAssetId: z.uuid(), labels: z.array(z.string()), selection: z.string().nullable() })),
   hasChanges: z.boolean(),
+  performance: z.strictObject({ pausedTracks: z.number(), pausedActions: z.number(), restoredTracks: z.number(),
+    restoredActions: z.number(), pausedAttachments: z.number(), retainedAttachments: z.number(),
+    mappedParts: z.number(), mappedBones: z.number(), conflicts: z.array(z.string()) }).optional(),
 })]);
 export const ExternalAppearanceApplyResponseSchema = z.union([failure, z.strictObject({
   ok: z.literal(true), project: ProjectSchema, operationId: z.uuid(), savedRevision: z.number().int().nonnegative(),

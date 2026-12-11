@@ -1358,6 +1358,11 @@ function adaptiveCharacterSourceBounds(
   return visualPartBounds(measuredParts, null, true);
 }
 
+/** Source geometry used by composition fitting; independent of the Stage zoom. */
+export function adaptiveCharacterViewport(project: Project, character: AdaptivePartsCharacter): VisualLocalRect {
+  return adaptiveCharacterSourceBounds(project, character, adaptivePartVisuals(project, character, character.id, 0));
+}
+
 /** Returns the source-stage visual center used by a center-anchored Shot Layer. */
 export function adaptiveCharacterSourceAnchor(
   project: Project,
