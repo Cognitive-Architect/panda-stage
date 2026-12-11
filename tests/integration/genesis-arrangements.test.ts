@@ -314,6 +314,17 @@ it('uses the real reusable motion planner and safe preset recipes, refusing segm
   const motion = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'motion', presetId: motionId });
   const picked = evaluateExportShotAtTime(motion.result, motion.result.shots[0]!, 750).layers.find(item => item.id === f.layerId);
   expect(picked?.rotationDeg).toBe(25);
+  const guarded = ProjectSchema.parse({ ...intent.project, shots: intent.project.shots.map(shot => ({
+    ...shot, creativeIntents: shot.creativeIntents?.map(row =>
+      row.id === intent.intentId ? { ...row, startMs: 0 } : row),
+    layers: shot.layers.map(layer => layer.id === f.layerId ? { ...layer, shotMotion: { ...layer.shotMotion,
+      tracks: [{ target: { kind: 'layer', layerId: layer.id }, property: 'transform.rotationDeg',
+        keys: [{ timeMs: 0, value: 12, interpolationToNext: 'step' }] }],
+    } } : layer),
+  })) });
+  expect(() => planCreativeIntentBinding(guarded, f.shotId, intent.intentId, { kind: 'motion', presetId: motionId })).toThrow('手工关键帧');
+  expect(guarded.shots[0]?.layers.find(layer => layer.id === f.layerId)?.shotMotion?.tracks[0]?.keys[0]?.value).toBe(12);
+
   const recipe = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'recipe', recipeId });
   expect(recipe.result.shots[0]?.timelineEvents.find(event => event.id === intent.intentId)).toMatchObject({ type: 'opacity', startMs: 500, endMs: 750 });
   expect(() => planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'segment', segmentId })).toThrow('独立元件图层');

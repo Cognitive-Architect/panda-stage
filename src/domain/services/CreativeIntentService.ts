@@ -204,6 +204,13 @@ function applyCreativeActionResource(
     const range = userMotionPresetRange(preset, startMs, shot.durationMs);
     if ((range.restoreAtMs ?? range.endMs) > intent.endMs) throw new Error('预设与还原关键帧超出安排时长。');
     const activeShot = getShot(draft, shot.id);
+    const activeLayer = activeShot.layers.find(item => item.id === layer.id);
+    const properties = new Set<string>(preset.tracks.map(track => track.property));
+    if (activeLayer?.shotMotion?.tracks.some(track =>
+      track.target.kind === 'layer' && track.target.layerId === layer.id && properties.has(track.property) &&
+      track.keys.some(key => key.timeMs >= startMs))) {
+      throw new Error('该运动与已有手工关键帧重叠；原安排和关键帧均保留。');
+    }
     const geometric = preset.tracks.some(({ property }) => property === 'transform.offsetX' || property === 'transform.offsetY'
       || property === 'transform.scaleX' || property === 'transform.scaleY');
     if (geometric && activeShot.timelineEvents.some(event => event.layerId === layer.id && event.endMs >= startMs &&
