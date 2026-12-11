@@ -1,3 +1,4 @@
+import { DialogueAnchors } from './DialogueAnchors';
 import { MouthPoseDraftControl } from './MouthPoseDraftControl';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Clock3, MessageSquareText, Trash2, UserRound, Volume2 } from 'lucide-react';
@@ -1232,6 +1233,7 @@ export function DialogueInspector({
           {mouthPoseDraftControl}
         </section>
 
+        {timed && snapshot && shot && !readOnly && <DialogueAnchors key={dialogue.id} project={snapshot.project} shot={shot} dialogueId={dialogue.id} />}
         <div className="dialogue-inspector-actions dialogue-timed-actions">
           {timed && <button type="button" onClick={() => dialogueStore.duplicate(dialogue.id)}>复制对白</button>}
           <button
@@ -1528,6 +1530,7 @@ export function DialogueInspector({
           {mouthPoseDraftControl}
         </section>
 
+        {timed && snapshot && shot && !readOnly && <DialogueAnchors key={dialogue.id} project={snapshot.project} shot={shot} dialogueId={dialogue.id} />}
         <div className="dialogue-properties-actions">
           <button
             aria-label={`删除字幕：${speakerName}：${dialogue.text}`}
@@ -1842,6 +1845,7 @@ export function DialogueInspector({
           {mouthPoseDraftControl}
         </SecondarySection>
 
+        {timed && snapshot && shot && !readOnly && <DialogueAnchors key={dialogue.id} project={snapshot.project} shot={shot} dialogueId={dialogue.id} />}
         <div className="dialogue-properties-actions dialogue-landscape-properties-actions">
           <button
             aria-label={`删除字幕：${speakerName}：${dialogue.text}`}

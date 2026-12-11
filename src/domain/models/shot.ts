@@ -1,5 +1,6 @@
 import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
 import { z } from 'zod';
+import { DialogueAnchorSchema, normalizeDialogueAnchors } from './dialogueAnchor';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { AudioClipSchema } from './audio';
 import { IdSchema, NameSchema } from './common';
@@ -97,13 +98,14 @@ function validateShotParentKeys(
   }));
 }
 
-export const ShotSchema = z
+const ShotDataSchema = z
   .strictObject({
     id: IdSchema,
     name: NameSchema,
     durationMs: z.number().int().min(SHOT_MIN_DURATION_MS),
     defaultSubtitleStyleId: IdSchema,
     dialogues: z.array(DialogueSchema),
+    dialogueAnchors: z.array(DialogueAnchorSchema).optional(),
     audioClips: z.array(AudioClipSchema),
     creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema).default([]),
@@ -119,4 +121,5 @@ export const ShotSchema = z
   .superRefine(validateShotParentKeys)
   .superRefine(validateCreativeIntents);
 
-export type Shot = z.infer<typeof ShotSchema>;
+export type Shot = z.infer<typeof ShotDataSchema>;
+export const ShotSchema = ShotDataSchema.transform(normalizeDialogueAnchors);

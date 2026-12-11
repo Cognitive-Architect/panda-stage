@@ -1,3 +1,4 @@
+import { followDialogueAnchors } from './DialogueAnchorService';
 import type { PrepareDialogueAudioInput, PreparedDialogueAudio } from '../models/dialogue';
 import { SubtitleStyleOverrideSchema, type SubtitleStyleOverride } from '../models/subtitle';
 import { dialogueSpeakerCandidates } from '../selectors/dialogue-speaker';
@@ -203,6 +204,8 @@ export interface MoveManyDialoguesInput {
   readonly shotId: string;
   readonly dialogueIds: readonly string[];
   readonly deltaMs: number;
+  /** Explicit action targets already moved by the cross-type transaction. */
+  readonly alreadyMovedAnchorIds?: ReadonlySet<string>;
   /**
    * How to handle an AudioClip shared with an unselected Dialogue:
    * - `'split'` (default): keep the original clip untouched for unselected
@@ -1246,7 +1249,7 @@ export class DialogueService {
         ],
         dialogues: nextDialogues,
       },
-      movedDeltas,
+      movedDeltas, undefined, input.alreadyMovedAnchorIds,
     );
   }
 
@@ -1666,12 +1669,15 @@ export class DialogueService {
     replacement: Shot,
     moved?: DialogueMouthPoseMove,
     preserveManualDialogueId?: string,
+    alreadyMovedAnchorIds?: ReadonlySet<string>,
   ): Project {
-    const timelineEvents = reconcileDialogueMouthPoses(this.shot(project, shotId), replacement, moved, preserveManualDialogueId);
+    const previous = this.shot(project, shotId);
+    const timelineEvents = reconcileDialogueMouthPoses(previous, replacement, moved, preserveManualDialogueId);
+    const next = followDialogueAnchors(project, previous, { ...replacement, timelineEvents }, alreadyMovedAnchorIds);
     return this.finish(project, {
       ...project,
       shots: project.shots.map((shot) =>
-        shot.id === shotId ? { ...replacement, timelineEvents } : shot,
+        shot.id === shotId ? next : shot,
       ),
     });
   }

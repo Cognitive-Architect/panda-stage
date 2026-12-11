@@ -1,3 +1,4 @@
+import { dialogueAnchorTargetTimes } from '../models/dialogueAnchor';
 import { applyTargetKeyMoves, planTargetKeySpanDuration } from '../animation-track-ops';
 import { assertLayerClipFinalScalesInBounds } from '../evaluate-shot-at-time';
 import {
@@ -1322,7 +1323,16 @@ export class TimelineEventBatchService {
   ): Project {
     if (plan.changedCount === 0) return project;
 
-    let candidate = project;
+    const shot = this.shot(project, plan.shotId);
+    const alreadyMovedAnchorIds = new Set((shot.dialogueAnchors ?? []).flatMap(anchor => {
+      const target = anchor.target;
+      const action = plan.actionPlan;
+      const moved = target.kind === 'event' ? action?.entries.some(entry => entry.eventId === target.eventId)
+        : target.kind === 'motion' && action?.motionSpanEntries.some(entry => entry.layerId === target.layerId &&
+          dialogueAnchorTargetTimes(shot, anchor).some(time => entry.keyTimesMs.includes(time)));
+      return moved ? [anchor.id] : [];
+    }));
+    let candidate = plan.actionPlan ? this.applyActionPlan(project, plan.actionPlan) : project;
     if (plan.dialoguePlan && plan.dialoguePlan.deltaMs !== 0) {
       candidate = this.dialogueService.moveMany(candidate, {
         shotId: plan.shotId,
@@ -1330,10 +1340,10 @@ export class TimelineEventBatchService {
         deltaMs: plan.deltaMs,
         sharedClipPolicy: input.sharedClipPolicy,
         boundaryMode: 'reject',
+        alreadyMovedAnchorIds,
       });
     }
-    // Dialogue moves affect bound mouth poses, a channel excluded from action batches.
-    return plan.actionPlan ? this.applyActionPlan(candidate, plan.actionPlan) : candidate;
+    return candidate;
   }
 
   /**

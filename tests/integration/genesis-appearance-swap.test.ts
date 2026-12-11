@@ -130,7 +130,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   const { folder, root, service, project, rig, whole, torso, newWhole, newTorso, ownTorso, r1, w1, r2, w2 } = await scene();
   const files = await readdir(path.join(root, 'assets'));
   const projectFile = path.join(root, 'project.json');
-  for (const schemaVersion of [56, 57, 58, 59]) {
+  for (const schemaVersion of [56, 57, 58, 59, 60]) {
     await writeFile(projectFile, JSON.stringify({ ...project, schemaVersion }));
     expect((await service.openReadOnly(root)).project).toEqual(project);
     expect(JSON.parse(await readFile(projectFile, 'utf8')).schemaVersion).toBe(schemaVersion);
@@ -228,7 +228,7 @@ it('swaps compatible art across shots without rebinding, thawing keys or inserti
   await service.save(root, store.getSnapshot()!.project);
   const moved = path.join(folder, 'moved.pandastage');
   await rename(root, moved);
-  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(60);
+  expect(JSON.parse(await readFile(path.join(moved, 'project.json'), 'utf8')).schemaVersion).toBe(project.schemaVersion);
   const reopened = (await service.openReadOnly(moved)).project;
   expect(pickWhole(reopened)?.assetId).toBe(newWhole.id);
   expect(torsoVisual(reopened, 0, r1)?.assetId).toBe(newTorso.id);

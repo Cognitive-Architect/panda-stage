@@ -342,3 +342,65 @@ it('keeps a default actor when a requested face is missing and binds the only su
   expect(reopened.characters.map(c => c.id)).toEqual([actor.id]);
   expect(editor.history.getSnapshot().undoCount).toBe(3);
 });
+
+it('keeps script-authored dialogue anchors through save, editable timing, and independent Shot duplication', async () => {
+  const { root, projects, scripts, capture, sync, editor } = await harness();
+  const { DialogueService, ShotService, LayerService } = await import('../../src/domain');
+  const { editDialogueAnchor, removeDialogueAnchor } = await import('../../src/domain/services/DialogueAnchorService');
+  const { TimelineEventBatchService } = await import('../../src/domain/services/TimelineEventBatchService');
+  const context = capture();
+  const planned = scripts.plan({ ...context, script: TWO_SHOTS.replaceAll('时长：1s', '时长：2s'), dialogueDurationByOrdinal: { '1': 600, '2': 600 } });
+  if (!planned.ok) throw new Error(planned.message);
+  const controller = new GenesisActorCreationController(editor);
+  const result = await controller.startScript({ ...context, token: planned.token, allowPartialConfirm: false },
+    sync, value => scripts.commit(value), '生成剧本', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const shot = reopened.shots.find(row => row.id === result.firstShotId)!;
+  const line = shot.dialogues[0]!;
+  const link = shot.dialogueAnchors![0]!;
+  if (link.target.kind !== 'event') throw new Error('Expected event anchor');
+  const eventId = link.target.eventId;
+  const event = shot.timelineEvents.find(row => row.id === eventId)!;
+  expect(link).toMatchObject({ dialogueId: line.id, edge: 'start', offsetMs: event.startMs - line.startMs });
+  const times = new DialogueService();
+  const eventAt = (project: typeof reopened) => project.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === eventId)!;
+  const moving = (project: typeof reopened) => times.move(project, { shotId: shot.id, dialogueId: line.id, deltaMs: 83 });
+  editor.open(root, reopened);
+  editor.editProject(moving, '移动关联对白');
+  const moved = editor.getSnapshot()!.project;
+  expect(eventAt(moved).startMs).toBe(event.startMs + 83);
+  expect(eventAt(moved).endMs - eventAt(moved).startMs).toBe(event.endMs - event.startMs);
+  const outputShot = moved.shots.find(row => row.id === shot.id)!;
+  const actorAt = (p: typeof reopened, timeMs: number) =>
+    evaluateExportShotAtTime(p, p.shots.find(row => row.id === shot.id)!, timeMs).layers.find(row => row.id === event.layerId)!;
+  expect(actorAt(moved, event.startMs)).not.toEqual(actorAt(reopened, event.startMs));
+  expect(actorAt(moved, eventAt(moved).startMs).id).toBe(event.layerId);
+  expect(outputShot.dialogues[0]?.startMs).toBe(line.startMs + 83);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(reopened);
+  expect(editor.redo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(moved);
+
+  const anchoredEnd = editDialogueAnchor(moved, { shotId: shot.id, dialogueId: line.id, anchorId: link.id, edge: 'end' });
+  const manual = new TimelineEventBatchService().apply(anchoredEnd, {
+    shotId: shot.id, eventIds: [eventId], edit: { action: 'shift', deltaMs: 42 },
+  });
+  const manualShot = manual.shots.find(row => row.id === shot.id)!;
+  expect(manualShot.dialogueAnchors![0]).toMatchObject({ edge: 'end', offsetMs: eventAt(manual).startMs - manualShot.dialogues[0]!.endMs });
+  const end = manualShot.dialogues[0]!.endMs;
+  const resized = times.resize(manual, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 42 });
+  expect(eventAt(resized).startMs).toBe(eventAt(manual).startMs + 42);
+  const locked = new LayerService().setLocked(resized, shot.id, event.layerId, true);
+  expect(() => times.resize(locked, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 84 })).toThrow('关联表演');
+  const duplicate = new ShotService().duplicate(resized, shot.id);
+  const copy = duplicate.shots[duplicate.shots.findIndex(row => row.id === shot.id) + 1]!;
+  expect(copy.dialogueAnchors![0]).toMatchObject({ dialogueId: copy.dialogues[0]!.id, edge: 'end',
+    target: { kind: 'event', eventId: copy.timelineEvents.find(row => row.type === event.type)!.id } });
+  expect(copy.dialogueAnchors![0]!.id).not.toBe(link.id);
+  const removed = times.remove(resized, shot.id, line.id);
+  expect(removed.shots.find(row => row.id === shot.id)?.dialogueAnchors).toBeUndefined();
+  expect(eventAt(removed)).toEqual(eventAt(resized));
+  const free = removeDialogueAnchor(resized, shot.id, link.id);
+  expect(eventAt(times.resize(free, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 84 }))).toEqual(eventAt(resized));
+});

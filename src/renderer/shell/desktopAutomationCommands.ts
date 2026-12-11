@@ -1,3 +1,4 @@
+import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
   ACTION_PRESETS, DialogueService, applyActionRecipe,
   applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
@@ -37,6 +38,8 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
       ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),
+      ...(shot.dialogueAnchors?.length ? { dialogueAnchors: shot.dialogueAnchors } : {}),
+      timelineEvents: shot.timelineEvents.map(({ id, layerId, type, startMs, endMs }) => ({ id, layerId, type, startMs, endMs })),
       dialogues: shot.dialogues.map(({ id, text, startMs, endMs }) => ({ id, text, startMs, endMs })),
       layers: shot.layers.map(({ id, name, locked, source, creativeActionBindings }) => ({ id, name, locked,
         ...(creativeActionBindings?.length ? { creativeActionBindings } : {}),
@@ -64,6 +67,21 @@ function editProject(project: Project, operation: DesktopAutomationEdit): { proj
     const before = project.shots.find(({ id }) => id === shotId)?.dialogues.find(({ id }) => id === dialogueId);
     const next = before?.text === text ? project : dialogue.update(project, { shotId, dialogueId, text });
     return { project: next, label: 'Edit dialogue', target: { shotId, dialogueId, text } };
+  }
+  if (operation.name === 'dialogue.timing') {
+    const { dialogueId, startMs, endMs } = operation;
+    return { project: dialogue.setTiming(project, { shotId, dialogueId, startMs, endMs }),
+      label: '调整对白时间', target: { shotId, dialogueId, startMs, endMs } };
+  }
+  if (operation.name === 'dialogue.anchor') {
+    const { dialogueId, edit } = operation;
+    if (edit.kind === 'remove' && !project.shots.find(shot => shot.id === shotId)?.dialogueAnchors?.some(anchor =>
+      anchor.id === edit.anchorId && anchor.dialogueId === dialogueId)) throw new Error('当前对白没有这个锚点。');
+    return {
+      project: edit.kind === 'remove' ? removeDialogueAnchor(project, shotId, edit.anchorId)
+        : editDialogueAnchor(project, { shotId, dialogueId, ...edit }),
+      label: '编辑对白锚点', target: { shotId, dialogueId },
+    };
   }
   const { layerId } = operation;
   if (operation.name === 'preset.apply') {

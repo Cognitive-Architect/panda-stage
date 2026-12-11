@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  LayerMotionService,
+  DialogueService, LayerMotionService,
   ProjectSchema,
   applyScriptPerformancePlan,
   createDraftRowIdGenerator,
@@ -878,6 +878,19 @@ describe('WF-04 shared script & performance planner and applier', () => {
     expect(
       [...(shot.camera?.keys ?? [])].map((key) => key.timeMs).sort((a, b) => a - b),
     ).toEqual([83, 583]);
+    const link = shot.dialogueAnchors![0]!;
+    expect(link.target.kind).toBe('camera');
+    const moved = new DialogueService().move(applied.project, {
+      shotId: shot.id, dialogueId: shot.dialogues[0]!.id, deltaMs: 42,
+    });
+    const next = moved.shots.at(-1)!;
+    expect(next.camera?.keys.map(key => key.timeMs)).toEqual([125, 625]);
+    expect(next.dialogueAnchors![0]!.offsetMs).toBe(125 - next.dialogues[0]!.startMs);
+    const detached = ProjectSchema.parse({ ...moved, shots: moved.shots.map(item => item.id === next.id
+      ? { ...item, camera: { ...next.camera!, keys: next.camera!.keys.slice(1) } } : item) });
+    expect(detached.shots.at(-1)!.dialogueAnchors).toBeUndefined();
+    expect(detached.shots.at(-1)!.camera?.keys[0]?.dialogueAnchorId).toBeUndefined();
+
   });
 
   it('refuses an overflowing camera directive without authorization and keeps the shot intact', () => {

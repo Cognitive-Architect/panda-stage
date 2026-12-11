@@ -106,3 +106,6 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 只有显式传 `acceptActionChanges: true` 给 `arrangement.apply`／`completion.apply` 才会消耗原安排。
 确认时的信息重开后仍可从 `state.data.shot.layers[].creativeActionBindings` 读取；这是历史回执，
 不是额外动作段，不随之后对实际事件和关键帧的编辑变化。
+
+### 持久对白锚点（Genesis）
+`state.data.shot.dialogueAnchors` 列出当前镜头的关联，`timelineEvents` 提供已有表演的正式 ID。用 `dialogue.anchor` 的 `edit` 选择 `bind`（`eventId`）、`adjust`（`anchorId`）或 `remove`（`anchorId`）。关联与调整接受 `edge: "start" | "end"` 及可选整数 `offsetMs`；未指定偏移则保留动作当前时间。解绑不会删除表演。`dialogue.timing` 接受 `shotId`、`dialogueId`、`startMs`、`endMs`，与时间轴共享联动和冲突保护。两条命令均使用当前 `session`，也能放进已支持的原子 `batch`。

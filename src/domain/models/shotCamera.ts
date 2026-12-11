@@ -11,6 +11,7 @@ export const ManualCameraPoseSchema = z.object({
 
 export const ShotCameraKeySchema = ManualCameraPoseSchema.extend({
   timeMs: AnimationKeySchema.shape.timeMs,
+  dialogueAnchorId: IdSchema.optional(),
   interpolationToNext: AnimationInterpolationSchema,
   curveToNext: AnimationCurveSchema.optional(),
 });

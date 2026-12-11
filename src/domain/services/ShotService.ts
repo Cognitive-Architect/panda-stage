@@ -1,3 +1,4 @@
+import { withoutDialogueAnchorKey } from '../models/dialogueAnchor';
 import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
 import { parkedRigRecords } from '../selectors/parkedRigResources';
 import type { ParkedRigPerformance } from '../models/layer';
@@ -90,6 +91,7 @@ interface ShotContent {
   audioClips: Shot['audioClips'];
   creativeIntents?: Shot['creativeIntents'];
   dialogues: Shot['dialogues'];
+  dialogueAnchors?: Shot['dialogueAnchors'];
   timelineEvents: Shot['timelineEvents'];
   camera?: Shot['camera'];
 }
@@ -172,6 +174,7 @@ function retainShotContent(
     audioClips: retainedAudioClips,
     ...(retainedIntents?.length ? { creativeIntents: retainedIntents } : {}),
     dialogues: retainedDialogues,
+    ...(!structureOnly && source.dialogueAnchors?.length ? { dialogueAnchors: source.dialogueAnchors } : {}),
     timelineEvents: retainedTimelineEvents,
     ...(source.camera !== undefined ? { camera: source.camera } : {}),
   };
@@ -219,9 +222,26 @@ function cloneShotContent(
     }
   }
 
+  const anchorIds = new Map((content.dialogueAnchors ?? []).map(anchor => [anchor.id, allocateId()]));
+  const remapAnchorKey = <K extends { dialogueAnchorId?: string }>(key: K): K => {
+    const id = key.dialogueAnchorId && anchorIds.get(key.dialogueAnchorId);
+    return id ? { ...key, dialogueAnchorId: id } : withoutDialogueAnchorKey(key);
+  };
+  const dialogueAnchors = (content.dialogueAnchors ?? []).flatMap(anchor => {
+    const dialogueId = dialogueIds.get(anchor.dialogueId);
+    if (!dialogueId) return [];
+    const target = anchor.target;
+    if (target.kind === 'event' && !eventIds.has(target.eventId)) return [];
+    if (target.kind === 'motion' && !layerIds.has(target.layerId)) return [];
+    return [{ ...anchor, id: anchorIds.get(anchor.id)!, dialogueId, target: target.kind === 'event'
+      ? { ...target, eventId: eventIds.get(target.eventId)! }
+      : target.kind === 'motion' ? { ...target, layerId: layerIds.get(target.layerId)! } : target }];
+  });
+
   const camera = content.camera
     ? (() => {
         const clonedCamera = structuredClone(content.camera);
+        clonedCamera.keys = clonedCamera.keys.map(remapAnchorKey);
         if (clonedCamera.overrides) {
           clonedCamera.overrides = clonedCamera.overrides.map((override) => ({
             ...override,
@@ -238,6 +258,9 @@ function cloneShotContent(
     layers: content.layers.map((layer) => {
       const cloned = structuredClone(layer);
       delete cloned.creativeActionBindings;
+      if (cloned.shotMotion) cloned.shotMotion.tracks = cloned.shotMotion.tracks.map(track => ({
+        ...track, keys: track.keys.map(remapAnchorKey),
+      }));
       const layerId = layerIds.get(layer.id)!;
       if (cloned.parentLayerId !== undefined) {
         const remappedParentId = layerIds.get(cloned.parentLayerId);
@@ -327,6 +350,7 @@ function cloneShotContent(
     ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
       ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
     })) } : {}),
+    ...(dialogueAnchors.length ? { dialogueAnchors } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
       id: dialogueIds.get(dialogue.id)!,

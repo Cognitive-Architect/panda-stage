@@ -1,3 +1,4 @@
+import { captureScriptDialogueAnchors } from '../services/DialogueAnchorService';
 import {
   actionRecipeBindingOptions,
   applyActionRecipe,
@@ -1611,9 +1612,12 @@ export function planScriptPerformance(
     });
   }
 
+  const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
   const finalCandidate =
     candidate && scenePlan.applicableCount > 0
-      ? ProjectSchema.parse(candidate)
+      ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
+        ...row, anchor: anchors.get(row.directiveId) ?? 'start',
+      })), createId))
       : null;
 
   const blockSummaries: ScriptPerformanceBlockSummary[] = scenePlan.blocks.map(

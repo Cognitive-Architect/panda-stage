@@ -104,7 +104,8 @@ export class DialoguePerformanceLinkStore {
   ): void {
     this.ensureProject(projectId);
     const readyRows = rows.filter(
-      (row) => row.status === 'ready' && row.dialogueId && row.shotId,
+      (row) => row.status === 'ready' && row.dialogueId && row.shotId &&
+        !project?.shots.find(shot => shot.id === row.shotId)?.dialogueAnchors?.some(anchor => anchor.dialogueId === row.dialogueId),
     );
     const touchedShots = new Set(readyRows.map((row) => row.shotId!));
     // Replace only the regenerated shots; other shots keep their links.
