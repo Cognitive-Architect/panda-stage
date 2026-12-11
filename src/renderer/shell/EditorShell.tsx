@@ -2508,6 +2508,17 @@ export function EditorShell({
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
       },
+      async planVisual(request) {
+        return window.pandaStage.assets.planGenesisVisual(request);
+      },
+      async commitVisual(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startVisual(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
+      },
       preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
     } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {

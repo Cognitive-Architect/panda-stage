@@ -362,6 +362,8 @@ export const LayerSchema = z
     id: IdSchema,
     name: NameSchema,
     source: LayerSourceSchema,
+    /** Explicit unfinished visual, independent of file availability. */
+    visualPlaceholder: z.literal(true).optional(),
     /** x/y are always the visual center of the layer on the 1920×1080 canvas. */
     anchor: z.literal(LAYER_ANCHOR),
     x: FiniteNumberSchema,

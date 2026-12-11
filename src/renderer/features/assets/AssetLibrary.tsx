@@ -1,3 +1,4 @@
+import { GenesisVisualControls } from '../properties/GenesisVisualControls';
 import { PROJECT_HEIGHT, PROJECT_WIDTH } from '../../../domain';
 import { ActionPresetPanel } from '../actions/ActionPresetPanel';
 import { layerStore } from '../../stores/layerStore';
@@ -1553,6 +1554,7 @@ export function AssetLibrary({
         snapshot={snapshot}
       />
       ) : null}
+      {snapshot && view === 'browser' && !flaReviewOpen && <GenesisVisualControls key={snapshot.projectRoot} />}
       {flaReviewOpen && flaInspection ? (
         <FlaCompatibilityReviewSession
           inspection={flaInspection}

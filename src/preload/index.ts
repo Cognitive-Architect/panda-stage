@@ -98,6 +98,8 @@ const pandaStageApi = {
   },
   assets: {
     createGenesisActor: invokeContract(assetsInvoke.createGenesisActor),
+    planGenesisVisual: invokeContract(assetsInvoke.planGenesisVisual),
+    commitGenesisVisual: invokeContract(assetsInvoke.commitGenesisVisual),
     planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
     commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
     choose: invokeContract(assetsInvoke.choose),

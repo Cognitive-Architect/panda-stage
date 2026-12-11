@@ -125,3 +125,23 @@ export function renderGenesisScenery(name: import('../../domain/scene/genesisSce
   }
   return encodeRgbaPng({ width, height, data });
 }
+
+/** G3 shares the existing artwork for named scenery; generated variants use
+ * the same bounded PNG pipeline and are ordinary editable image layers. */
+export function renderGenesisVisual(art: import('../../shared/genesis-visual-api').GenesisVisualArt): Uint8Array {
+  const { style } = art;
+  if (style !== 'solid' && style !== 'rectangle' && style !== 'circle' && style !== 'glow') {
+    return renderGenesisScenery(style);
+  }
+  const size = art.size ?? 128;
+  const rgb = colorOf(art.color ?? (style === 'glow' ? '#ffdb79' : '#609ca5'));
+  if (style === 'solid') {
+    // Match G1-C background coordinates and keep PNGs small.
+    return encodeRgbaPng(rasterize(480, 270, [box(0, 0, 480, 270, 0, rgb)]));
+  }
+  const padding = style === 'glow' ? Math.round(size / 4) : 1;
+  const side = size - padding * 2;
+  return encodeRgbaPng(rasterize(size, size, [
+    box(padding, padding, side, side, style === 'rectangle' ? 0 : side / 2, rgb),
+  ]));
+}

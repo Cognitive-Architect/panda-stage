@@ -1,3 +1,4 @@
+import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
@@ -43,7 +44,9 @@ export function useDesktopAutomation(state: EditorState): void {
         const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
           ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
           : genesisScript && (name === 'script.plan' || name === 'script.apply')
-            ? executeGenesisScriptCommand(request, genesisScript, canCommit) : undefined;
+            ? executeGenesisScriptCommand(request, genesisScript, canCommit)
+            : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
+              ? executeGenesisVisualCommand(request, genesisScript, canCommit) : undefined;
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {

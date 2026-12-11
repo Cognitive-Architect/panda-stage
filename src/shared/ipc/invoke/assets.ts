@@ -1,3 +1,4 @@
+import { GenesisVisualPlanRequestSchema, GenesisVisualPlanResponseSchema, GenesisVisualCommitRequestSchema, GenesisVisualCommitResponseSchema } from '../../genesis-visual-api';
 import { z } from 'zod';
 import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
 import { GenesisScriptCommitRequestSchema, GenesisScriptCommitResponseSchema, GenesisScriptPlanRequestSchema, GenesisScriptPlanResponseSchema } from '../../genesis-script-api';
@@ -49,6 +50,8 @@ export const assetsInvoke = {
     request: GenesisActorRequestSchema,
     response: GenesisActorResponseSchema,
   },
+  planGenesisVisual: { channel: IPC_CHANNELS.GENESIS_PLAN_VISUAL, request: GenesisVisualPlanRequestSchema, response: GenesisVisualPlanResponseSchema },
+  commitGenesisVisual: { channel: IPC_CHANNELS.GENESIS_COMMIT_VISUAL, request: GenesisVisualCommitRequestSchema, response: GenesisVisualCommitResponseSchema },
   planGenesisScript: {
     channel: IPC_CHANNELS.GENESIS_PLAN_SCRIPT,
     request: GenesisScriptPlanRequestSchema,

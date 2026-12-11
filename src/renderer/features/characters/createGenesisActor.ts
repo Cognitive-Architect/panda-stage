@@ -1,3 +1,4 @@
+import type { GenesisVisualCommitRequest, GenesisVisualCommitResponse } from '../../../shared/genesis-visual-api';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
 import type { GenesisActorInput } from '../../../domain/services/GenesisActorService';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../../shared/genesis-actor-api';
@@ -7,7 +8,7 @@ import {
 } from '../../stores/EditorProjectStore';
 
 type Invoke = (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
-type Reply = GenesisActorResponse | GenesisScriptCommitResponse | ExternalAppearanceApplyResponse;
+type Reply = GenesisActorResponse | GenesisScriptCommitResponse | ExternalAppearanceApplyResponse | GenesisVisualCommitResponse;
 type Capture = Pick<GenesisActorRequest, 'projectRoot' | 'project' | 'baseRevision' | 'openInstanceId'>;
 type Sync = (snapshot: EditorProjectSnapshot) => Promise<unknown>;
 
@@ -92,6 +93,27 @@ export class GenesisActorCreationController {
     return { ok: false, uncertain: true, message: '无法确认作品是否已保存，请查询同一操作。' };
   }
 
+  async startVisual(
+    request: GenesisVisualCommitRequest, sync: Sync,
+    invoke: (request: GenesisVisualCommitRequest) => Promise<GenesisVisualCommitResponse>,
+  ): Promise<GenesisVisualCommitResponse> {
+    if (this.pending) return { ok: false, message: '另一次操作尚未结算。' };
+    const snapshot = this.store.getSnapshot();
+    if (!snapshot || snapshot.project !== request.project || snapshot.revision !== request.baseRevision ||
+      snapshot.projectRoot !== request.projectRoot || this.store.getProjectInstanceId() !== request.openInstanceId) {
+      return { ok: false, message: '工程已变化，请重新预演。' };
+    }
+    const reply = await this.startOperation({ request, operationId: request.token, label: '完善视觉图层',
+      createdMessage: '视觉图层已保存。',
+      invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
+      verify: result => 'visualLayerId' in result &&
+        (result.project.shots.find(shot => shot.id === result.shotId)?.layers.some(layer => layer.id === result.visualLayerId) ?? false),
+      present: () => true,
+    }, snapshot, sync, '正在保存视觉图层…');
+    return !reply.ok || 'visualLayerId' in reply ? reply
+      : { ok: false, uncertain: true, message: '无法确认是否保存，请查询同一操作。' };
+  }
+
   async startAppearance(
     request: ExternalAppearanceApplyRequest, sync: Sync, invoke: (request: ExternalAppearanceApplyRequest) => Promise<ExternalAppearanceApplyResponse>,
   ): Promise<ExternalAppearanceApplyResponse> {
@@ -101,10 +123,12 @@ export class GenesisActorCreationController {
       snapshot.projectRoot !== request.projectRoot || this.store.getProjectInstanceId() !== request.openInstanceId) {
       return { ok: false, message: '工程已变化，请重新预演换源。' };
     }
-    return this.startOperation({ request, operationId: request.operationId, label: '跨项目换源',
+    const reply = await this.startOperation({ request, operationId: request.operationId, label: '跨项目换源',
       createdMessage: '换源结果已保存。', invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
-      verify: reply => !("characterId" in reply) && !("firstShotId" in reply), present: () => true,
+      verify: reply => !("characterId" in reply) && !("firstShotId" in reply) && !("visualLayerId" in reply), present: () => true,
     }, snapshot, sync, '正在保存换源…');
+    return !reply.ok || !('visualLayerId' in reply) ? reply
+      : { ok: false, uncertain: true, message: '无法确认换源是否保存，请查询同一操作。' };
   }
 
   private async startOperation(

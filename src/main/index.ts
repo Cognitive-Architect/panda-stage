@@ -40,6 +40,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { GenesisVisualService } from './services/GenesisVisualService';
 import { GenesisScriptService } from './services/GenesisScriptService';
 import { commitGenesisActor } from './services/GenesisActorCreation';
 import { declaredMimeTypeForPath } from './services/MediaInspectionService';
@@ -610,16 +611,18 @@ async function initialize(): Promise<void> {
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
-  const genesisScript = new GenesisScriptService({
+  const genesisOptions: ConstructorParameters<typeof GenesisScriptService>[0] = {
     projects: projectService,
     importer: assetImportService,
-    getSnapshot: root => autosaveService?.getProjectSnapshot(root) ?? null,
+    getSnapshot: (root: string) => autosaveService?.getProjectSnapshot(root) ?? null,
     getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
     settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
       autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
-  });
+  };
+  const genesisScript = new GenesisScriptService(genesisOptions);
+  const genesisVisual = new GenesisVisualService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
-    genesisScript,
+    genesisScript, genesisVisual,
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
@@ -665,7 +668,7 @@ async function initialize(): Promise<void> {
     assetMetadataService,
   });
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
-    readCandidateImage: request => genesisScript.readCandidateImage(request),
+    readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
     assetDeleteService: new AssetDeleteService({
       projectService,

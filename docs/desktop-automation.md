@@ -63,3 +63,11 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 `character.appearance.plan` / `character.appearance.apply` 接受 `rigAppearance: "whole"`（指定一张 `whole` 图片）以停用并保存骨骼分件表演，保留整体运动和对白。`rigAppearance: "restore"` 可用空 `choices` 恢复；也可在同次确认选用兼容分件图片。可选 `recoveryMapping: { parts, bones }` 按旧 ID → 新 ID 明确对应，仍须匹配已保存的几何和骨骼约束。候选 `performance` 分开报告暂存、恢复和冲突；未安全匹配的记录不会丢失。
 
 使用 `rigDonorId` 和空 `choices` 可以借用另一角色的图片分件骨骼。项目内使用原角色 ID；跨工程先调用 `character.appearance.source`，在返回的 `roles` 中选择具有图片骨骼的角色并传入该次 `sourceToken`。原角色身份、对白和根运动不变；能核验基准的表演继承，其余记录暂存，不把向量蒙皮或 Graphic 骨骼当作图片骨骼处理。普通换源计划返回被保留出场的 `skippedLayers`。
+
+### Genesis 视觉图层
+
+`visual.plan` 接收 `session` 与 `edit`，返回只读候选的 `token`、`revision` 与 `layerId`。编辑类型为
+`create`（`shotId`、`art`、`placeholder`）、`restyle`（`shotId`、`layerId`、`art`）、
+`replace`（`shotId`、`layerId`、`assetId`）或 `finish`（`shotId`、`layerId`）。
+`art` 由 `style` 和可选的十六进制颜色 `color`、像素 `size` 组成。确认时调用 `visual.apply`，
+提交同一 `session`、`planToken` 与 `expectedRevision`。这些调用与素材库生成和图层属性换源使用同一事务。
