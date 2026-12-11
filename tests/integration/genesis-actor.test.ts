@@ -327,7 +327,10 @@ it.each([[false, false], [true, false], [false, true]])(
       beforeRollbackRemove: () => { if (blocked) throw new Error('still locked'); },
     }),
   });
-  const known = await commit(request('已有替身', 'image'));
+  // Two differently colored rigs share the neutral art, leaving two real
+  // copies (sleeves and torso) to inject faults into without rasterizing the
+  // larger whole-body sprites. This test is about the filesystem transaction.
+  const known = await commit(request('已有替身', 'rig', 'jade'));
   if (!known.ok) throw new Error(known.message);
   const assetDir = path.join(root, 'assets');
   const originalFiles = await readdir(assetDir);
@@ -340,12 +343,13 @@ it.each([[false, false], [true, false], [false, true]])(
   let operation: GenesisActorRequest | undefined;
   let creates = 0;
   blocked = true;
-  await controller.start(request('等解除占用').actor,
+  await controller.start(request('等解除占用', 'rig', 'coral').actor,
     async snapshot => { sync(snapshot.project, snapshot.revision, false, store.getProjectInstanceId()!); },
     value => {
       if (!value.checkOnly) { creates++; operation = value; }
       return commit(value);
     }, () => false);
+  expect(attempt).toBe(2);
   expect(controller.getSnapshot().kind).toBe('unknown');
   expect(await readdir(assetDir)).toHaveLength(originalFiles.length + (beforeLink ? 2 : 3));
   expect((await projects.openReadOnly(root)).project).toEqual(known.project);
@@ -363,7 +367,7 @@ it.each([[false, false], [true, false], [false, true]])(
   expect(await commit({ ...operation!, checkOnly: true })).toMatchObject({ ok: false });
   expect(store.undo()).toBe(false);
   expect(autosave.getSavedProjectForRoot(root)).toEqual(known.project);
-  await controller.start(request('合法后续创建', 'image', 'coral').actor, async () => undefined,
+  await controller.start(request('合法后续创建', 'rig', 'coral').actor, async () => undefined,
     value => { if (!value.checkOnly) creates++; return commit(value); }, () => false);
   expect(creates).toBe(2);
   expect(controller.getSnapshot().kind).toBe('created');
