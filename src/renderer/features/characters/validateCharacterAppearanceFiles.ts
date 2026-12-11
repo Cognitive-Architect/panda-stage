@@ -1,0 +1,20 @@
+import type { AssetCanvasImageReadRequest, AssetCanvasImageReadResponse } from '../../../shared/asset-canvas-image-api';
+import type { CharacterAppearanceInput } from '../../../domain/services/CharacterAppearanceService';
+import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+
+export async function validateCharacterAppearanceFiles(
+  snapshot: EditorProjectSnapshot,
+  input: CharacterAppearanceInput,
+  assertLive: () => void,
+  read: (request: AssetCanvasImageReadRequest) => Promise<AssetCanvasImageReadResponse> =
+    request => window.pandaStage.assets.readCanvasImage(request),
+): Promise<void> {
+  assertLive();
+  for (const assetId of new Set(input.choices.map(choice => choice.assetId))) {
+    const asset = snapshot.project.assets.find(asset => asset.kind === 'image' && asset.id === assetId);
+    if (!asset?.sha256) throw new Error('候选图片已不在项目中或缺少来源校验。');
+    const result = await read({ projectRoot: snapshot.projectRoot, assetId, sha256: asset.sha256 });
+    assertLive();
+    if (!result.ok) throw new Error(`无法读取“${asset.name}”。请检查素材是否仍在项目中。`);
+  }
+}

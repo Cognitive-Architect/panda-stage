@@ -1150,9 +1150,17 @@ function validateExpressionTalkingSources(character: {
   }
 }
 
+/** Formal whole-image framing preserves the registered default art's viewport. */
+export const SingleImageFramingSchema = z.object({
+  width: z.number().positive().finite(), height: z.number().positive().finite(),
+  scale: z.number().min(0.05).max(8),
+  offsetX: z.number().finite(), offsetY: z.number().finite(),
+}).strict();
+
 const CharacterCurrentSchema = z.discriminatedUnion('mode', [
   SingleImageCharacterV26Schema.safeExtend({
     ...CurrentCharacterFields,
+    singleImageFraming: SingleImageFramingSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
   }),
   CompositeCharacterV26Schema.safeExtend({

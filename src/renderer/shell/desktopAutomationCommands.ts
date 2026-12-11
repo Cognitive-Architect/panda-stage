@@ -4,6 +4,7 @@ import {
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
 import type { DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -43,9 +44,11 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
-    characters: project.characters.map(({ id, name, actions, expressions }) => ({ id, name,
-      actions: actions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
-      expressions: expressions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
+    imageAssets: project.assets.filter(asset => asset.kind === 'image').map(({ id, name, width, height }) => ({ id, name, width, height })),
+    characters: project.characters.map(character => ({
+      id: character.id, name: character.name, appearanceSlots: characterAppearanceSlots(character),
+      actions: character.actions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
+      expressions: character.expressions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
     })),
   } };
 }
@@ -210,6 +213,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply') {
+    return fail('UNAVAILABLE', 'Character appearance commands require the guarded desktop dispatch.');
+  }
   const current = editorProjectStore.getSnapshot();
   if (!current || command.session.sessionId !== request.sessionId || command.session.projectId !== current.project.id ||
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {

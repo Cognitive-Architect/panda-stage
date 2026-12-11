@@ -2233,7 +2233,18 @@ export function resolveLayerVisualParts(
     if (resolved.face.fallbackAssetId) {
       fallbackAssetIds.add(resolved.face.fallbackAssetId);
     }
-    const part = faceVisualPart(project, resolved, evaluated, 'single', { offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, flipX: false }, 0);
+    const framing = character.singleImageFraming;
+    const defaultArt = resolved.visualSource.kind === 'image' && resolved.visualSource.assetId === character.baseAssetId;
+    // Fitting is specific to the new default Art. Deliberate whole-character
+    // adjustments stay active through expressions, mouth poses and speaking.
+    const fit = framing && defaultArt
+      ? Math.min(framing.width / resolved.asset.width, framing.height / resolved.asset.height)
+      : 1;
+    const factor = fit * (framing?.scale ?? 1);
+    const part = faceVisualPart(project, resolved, evaluated, 'single', {
+      offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,
+      scaleX: factor, scaleY: factor, rotationDeg: 0, flipX: false,
+    }, 0);
     return baseResult(
       evaluated,
       'single-image-character',

@@ -1286,6 +1286,14 @@ function evaluateCharacterCompatibility(options: {
     sourceChar.mode !== 'adaptive-parts' &&
     targetChar.mode !== 'adaptive-parts'
   ) {
+    if (sourceChar.mode === 'single-image' && targetChar.mode === 'single-image' &&
+      JSON.stringify(sourceChar.singleImageFraming) !== JSON.stringify(targetChar.singleImageFraming)) {
+      return {
+        ok: false,
+        code: 'SOURCE_OR_DEPENDENCY_CHANGED',
+        reason: '整图角色的外观构图已变化，将复制为独立定义。',
+      };
+    }
     if (Boolean(sourceChar.baseAssetId) !== Boolean(targetChar.baseAssetId)) {
       return {
         ok: false,

@@ -1,4 +1,9 @@
 import { writeCharacterDrop } from '../assets/AssetDropPayload';
+import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
+import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
+import {
+  characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
+} from '../../../domain/services/CharacterAppearanceService';
 import { promoteGenesisActor } from '../../../domain/services/GenesisActorService';
 import type { CreateGenesisActor } from './createGenesisActor';
 import {
@@ -282,6 +287,39 @@ export function CharacterManager({
     shotStore.getCurrentShotId,
   );
   const [status, setStatus] = useState('');
+  const [appearanceSwap, setAppearanceSwap] = useState<{
+    characterId: string; snapshot: EditorProjectSnapshot; instanceId: number; returnFocusTo: HTMLElement | null;
+  } | null>(null);
+  const appearanceSwapRef = useRef(appearanceSwap);
+  const closeAppearanceSwap = (): void => {
+    appearanceSwapRef.current = null;
+    setAppearanceSwap(null);
+  };
+  useEffect(() => {
+    if (appearanceSwapRef.current && (view !== 'list' || snapshot !== appearanceSwapRef.current.snapshot)) {
+      closeAppearanceSwap();
+    }
+  }, [snapshot, view]);
+  useEffect(() => () => { appearanceSwapRef.current = null; }, []);
+  const confirmAppearanceSwap = async (input: CharacterAppearanceInput): Promise<void> => {
+    const attempt = appearanceSwapRef.current;
+    const changed = () => new Error('项目或替换目标已变化，请重新打开兼容换源。');
+    if (!attempt || attempt.characterId !== input.characterId) throw changed();
+    const guard = { snapshot: attempt.snapshot, projectInstanceId: attempt.instanceId, onStale: changed };
+    await validateCharacterAppearanceFiles(attempt.snapshot, input, () => {
+      if (appearanceSwapRef.current !== attempt) throw changed();
+      editorProjectStore.assertSnapshotCurrent(guard);
+    });
+    editorProjectStore.editProject(project => planCharacterAppearance(project, input).project, {
+      label: '角色兼容换源', guard,
+    });
+    closeAppearanceSwap();
+    if (attempt.returnFocusTo?.isConnected) attempt.returnFocusTo.focus({ preventScroll: true });
+  };
+  const appearanceCharacter = appearanceSwap?.snapshot.project.characters.find(
+    character => character.id === appearanceSwap.characterId,
+  );
+
   const [pendingImportedCharacterId, setPendingImportedCharacterId] = useState<string | null>(null);
   const [bindingReminderCount, setBindingReminderCount] = useState<
     number | null
@@ -920,6 +958,12 @@ export function CharacterManager({
           </div>
         </div>
       ) : null}
+      {view === 'list' && appearanceSwap && appearanceCharacter && appearanceSwap.snapshot === snapshot ? (
+        <CharacterAppearanceSwapDialog key={appearanceSwap.characterId} snapshot={appearanceSwap.snapshot}
+          character={appearanceCharacter} thumbnails={thumbnails} assets={imageAssets}
+          initialShotId={currentShotId} returnFocusTo={appearanceSwap.returnFocusTo}
+          onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap} />
+      ) : null}
       {view === 'list' &&
       flaCharacterImportAttempt &&
       onCreateFlaCharacter &&
@@ -986,6 +1030,21 @@ export function CharacterManager({
               } catch (error) {
                 setStatus(describeError(error));
               }
+            }}
+            onReplaceAppearance={(characterId) => {
+              const current = editorProjectStore.getSnapshot();
+              const instanceId = editorProjectStore.getProjectInstanceId();
+              if (!current || current !== snapshot || instanceId === null) return false;
+              const character = current.project.characters.find(character => character.id === characterId);
+              if (!character || !characterAppearanceSlots(character).length) {
+                setStatus('此角色没有可直接兼容替换的图片部件。');
+                return false;
+              }
+              const returnFocusTo = document.querySelector<HTMLElement>(`[data-character-id="${characterId}"]`);
+              const attempt = { characterId, snapshot: current, instanceId, returnFocusTo };
+              appearanceSwapRef.current = attempt;
+              setAppearanceSwap(attempt);
+              return true;
             }}
             onDelete={(characterId) => {
               const target = characters.find((character) => character.id === characterId);
