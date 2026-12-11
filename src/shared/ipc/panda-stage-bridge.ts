@@ -59,6 +59,8 @@ export interface PandaStageBridge {
   };
   readonly assets: {
     createGenesisActor: ContractInvoke<typeof assetsInvoke.createGenesisActor>;
+    genesisHealth: ContractInvoke<typeof assetsInvoke.genesisHealth>;
+    genesisRestore: ContractInvoke<typeof assetsInvoke.genesisRestore>;
     planGenesisVisual: ContractInvoke<typeof assetsInvoke.planGenesisVisual>;
     commitGenesisVisual: ContractInvoke<typeof assetsInvoke.commitGenesisVisual>;
     planGenesisScript: ContractInvoke<typeof assetsInvoke.planGenesisScript>;

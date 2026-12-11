@@ -76,3 +76,12 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 `state.data.shot.arrangements` 展示已有的 BGM、音效、动作安排，`state.data.audioAssets` 提供已导入音频的 ID。`arrangement.edit` 接收 `session`、`expectedRevision`、`shotId`、`edit`。例如 `edit: { kind: "create", intent: { kind: "sfx", name: "脚步", startMs: 300, endMs: 700 } }`；`action` 还需目标角色图层的 `layerId`。用 `{kind:"update",intentId,name,startMs,endMs}` 编辑起点和长度，也可用 `duplicate` 或 `remove` 配合 `intentId`。尚未绑定的声音静音，动作不自动执行。
 
 `arrangement.plan` 接收 `session`、`shotId`、`intentId` 及 `source`。声音来源为 `{kind:"audio",assetId}`，可选 `offsetMs` 裁入；素材过短时需明确 `shorten: true`，只缩短该条安排。预演计划不创建文件或片段。动作来源为同一出场可兼容的 `{kind:"action",actionId}`。`arrangement.apply` 提交同样参数和计划返回的 `expectedRevision`（即计划中的 `revision`）。音频原件检查通过后，正式片段保留同一安排 ID，写入一次撤销历史。
+
+### Genesis 集中完善
+
+`completion.plan` 接收 `session` 和 `choices`，返回可确认的候选索引、跳过原因及 `revision`。
+候选可以是 `{kind:"visual",shotId,layerId,assetId?}`（省略素材即保留外观转正）、
+`{kind:"character",characterId,assetId?}`（整图换源或保留外观转正），或
+`{kind:"arrangement",shotId,intentId,source}`（与 `arrangement.plan` 同形）。
+`completion.apply` 还需要 `expectedRevision`；有跳过项时，必须明确 `allowPartial: true` 才能应用合法子集。
+文件恢复在素材库「完善素材」中选择原文件，校验匹配后保持素材 ID 与所有引用。

@@ -1,0 +1,133 @@
+import './genesis-completion.css';
+import { inspectGenesisFiles } from './inspectGenesisFiles';
+import { useContext, useRef, useState, useSyncExternalStore } from 'react';
+import { completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
+import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
+import { Button } from '../../ui';
+import { GenesisScriptContext } from '../shots/GenesisScriptContext';
+
+const names = { placeholder: '主动占位', pending: '待绑定', missing: '文件问题', completed: '正式素材' };
+type Batch = ReturnType<typeof planGenesisCompletion>;
+
+export function GenesisCompletionPanel() {
+  const actions = useContext(GenesisScriptContext);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const [expanded, setExpanded] = useState(false);
+  const [filter, setFilter] = useState<CompletionRow['state'] | 'all'>('all');
+  const [checked, setChecked] = useState<{ base: EditorProjectSnapshot; health: CompletionHealth }>();
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  const [preview, setPreview] = useState<{ base: EditorProjectSnapshot; instance: number; batch: Batch; issues: string[] }>();
+  const [status, setStatus] = useState('');
+  const busyRef = useRef(false);
+  const [busy, setBusy] = useState(false);
+  if (!actions || !snapshot) return null;
+  const current = snapshot;
+  const health = checked?.base === snapshot ? checked.health : undefined;
+  const rows = expanded ? listGenesisCompletion(snapshot.project, health, filter === 'completed') : [];
+  const visible = rows.filter(row => filter === 'all' || row.state === filter);
+  const resolved = preview?.base === snapshot ? preview : undefined;
+
+  const exclusive = async (operation: (instance: number) => Promise<void>) => {
+    const instance = editorProjectStore.getProjectInstanceId();
+    if (busyRef.current || instance === null) return;
+    busyRef.current = true; setBusy(true); setStatus('');
+    try { await operation(instance); }
+    catch (error) { setStatus(error instanceof Error ? error.message : '操作失败，工程未修改。'); }
+    finally { busyRef.current = false; setBusy(false); }
+  };
+  function choose(row: CompletionRow, value: string) {
+    setPreview(undefined);
+    setChoices(currentChoices => ({ ...currentChoices, [row.key]: value }));
+  }
+  function exactMatch() {
+    setPreview(undefined);
+    let ambiguous = 0;
+    const next = { ...choices };
+    for (const row of visible) {
+      if (next[row.key]) continue;
+      const normalize = (text: string) => text.trim().normalize('NFKC').toLowerCase();
+      const exact = row.options.filter(option => normalize(option.label) === normalize(row.name));
+      if (exact.length === 1) next[row.key] = JSON.stringify(exact[0]!.choice);
+      else if (exact.length > 1) ambiguous += 1;
+    }
+    setChoices(next);
+    setStatus(ambiguous ? `${ambiguous} 项有多个同名来源，请手动选择。` : '已匹配唯一同名项；未匹配的保持原样。');
+  }
+  async function prepare(instance: number) {
+    const selected = rows.flatMap(row => {
+      const found = row.options.find(option => JSON.stringify(option.choice) === choices[row.key]);
+      return found ? [{ row, choice: found.choice }] : [];
+    });
+    if (!selected.length) throw new Error('请选择需要完善的项目和来源。');
+    const needed = (choice: Parameters<typeof completionSourceAssetIds>[1]) => completionSourceAssetIds(current.project, choice);
+    const ids = [...new Set(selected.flatMap(({ choice }) => needed(choice)))];
+    const { ready } = await inspectGenesisFiles(current, instance, ids);
+    const legal = selected.filter(({ choice }) => needed(choice).every(id => ready.has(id)));
+    const unavailable = selected.filter(item => !legal.includes(item));
+    const batch = planGenesisCompletion(current.project, legal.map(item => item.choice));
+    setPreview({ base: current, instance, batch, issues: [
+      ...unavailable.map(item => `${item.row.name}：来源文件不可用`),
+      ...batch.skipped.map(item => `${legal[item.index]?.row.name}：${item.message}`),
+    ] });
+  }
+  async function apply(instance: number) {
+    if (!resolved || !resolved.batch.included.length || editorProjectStore.getSnapshot() !== resolved.base || instance !== resolved.instance) return;
+    const ids = [...new Set(resolved.batch.included.flatMap(item => completionSourceAssetIds(current.project, item.choice)))];
+    const { ready } = await inspectGenesisFiles(current, instance, ids);
+    if (ids.some(id => !ready.has(id))) throw new Error('候选文件已变化，请重新检查。');
+    if (editorProjectStore.getSnapshot() !== resolved.base || editorProjectStore.getProjectInstanceId() !== instance) {
+      throw new Error('工程已变化，请重新检查。');
+    }
+    editorProjectStore.updateProject(resolved.batch.project, '批量完善创作素材');
+    setChoices({}); setPreview(undefined); setStatus('');
+  }
+
+  return <section aria-label="完善素材">
+    <Button variant="secondary" aria-expanded={expanded} onClick={() => { setExpanded(!expanded); setPreview(undefined); }}>完善素材</Button>
+    {expanded && <>
+      <label>状态 <select value={filter} disabled={busy} onChange={event => setFilter(event.target.value as typeof filter)}>
+        <option value="all">需要完善</option>
+        {Object.entries(names).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+      </select></label>
+      <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
+        const result = await inspectGenesisFiles(current, instance, current.project.assets.map(asset => asset.id));
+        setChecked({ base: current, health: result.health });
+        setStatus(Object.keys(result.health).length ? '' : '未发现不可用文件。');
+      })}>检查文件</Button>
+      {!visible.length && <p>此状态没有项目。</p>}
+      {visible.length > 0 && <ul className="genesis-completion-items">
+        {visible.map(row => <li key={row.key}><strong>{row.name}</strong> <small>{row.context} · {names[row.state]}</small>
+          {row.options.length > 0 && <select aria-label={`${row.name}的来源`} disabled={busy} value={choices[row.key] ?? ''}
+            onChange={event => choose(row, event.target.value)}>
+            <option value="">保留原样</option>
+            {row.options.map(option => <option key={JSON.stringify(option.choice)} value={JSON.stringify(option.choice)}>{option.label}</option>)}
+          </select>}
+          {row.state === 'missing' && row.key.startsWith('file:') && actions.restoreAsset &&
+            <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
+              const result = await actions.restoreAsset!({ project: current.project, projectRoot: current.projectRoot,
+                baseRevision: current.revision, openInstanceId: instance, assetId: row.key.slice(5), operationId: crypto.randomUUID() });
+              if (!result.ok) throw new Error(result.message);
+              setChecked(undefined); setPreview(undefined); setStatus('已恢复原素材，引用未改动。');
+            })}>选择原文件</Button>}
+        </li>)}
+      </ul>}
+      <Button variant="secondary" disabled={busy || !visible.length} onClick={exactMatch}>匹配同名来源</Button>
+      <Button variant="secondary" disabled={busy || !rows.some(row => Boolean(choices[row.key]))}
+        onClick={() => void exclusive(prepare)}>检查并预演所选</Button>
+      {resolved && <>
+        <p>可确认 {resolved.batch.included.length} 项，保留 {resolved.issues.length} 项。</p>
+        {!!resolved.issues.length && <ul>{resolved.issues.map((message, index) => <li key={index}>{message}</li>)}</ul>}
+        {resolved.batch.included.length > 0 && <>
+          <Button variant="secondary" disabled={busy} onClick={() => {
+            const choice = resolved.batch.included.find(item => item.choice.kind !== 'character')?.choice;
+            const shot = choice && choice.kind !== 'character' ? choice.shotId : current.project.shots[0]?.id;
+            if (shot && !actions.preview(resolved.batch.project, shot)) setStatus('请先关闭正在打开的预演。');
+          }}>播放候选</Button>
+          <Button disabled={busy} onClick={() => void exclusive(apply)}>确认合法项</Button>
+        </>}
+        <Button variant="secondary" disabled={busy} onClick={() => setPreview(undefined)}>取消</Button>
+      </>}
+      {status && <p role="status">{status}</p>}
+    </>}
+  </section>;
+}

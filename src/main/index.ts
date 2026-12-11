@@ -40,6 +40,7 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { GenesisCompletionService } from './services/GenesisCompletionService';
 import { GenesisVisualService } from './services/GenesisVisualService';
 import { GenesisScriptService } from './services/GenesisScriptService';
 import { commitGenesisActor } from './services/GenesisActorCreation';
@@ -621,8 +622,9 @@ async function initialize(): Promise<void> {
   };
   const genesisScript = new GenesisScriptService(genesisOptions);
   const genesisVisual = new GenesisVisualService(genesisOptions);
+  const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
-    genesisScript, genesisVisual,
+    genesisScript, genesisVisual, genesisCompletion,
     getMainWindow: () => mainWindow,
     assetImportService,
     createGenesisActor: (request) => commitGenesisActor(request, assetImportService,

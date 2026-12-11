@@ -1,3 +1,4 @@
+import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
 import { executeGenesisVisualCommand } from './desktopAutomationVisual';
 import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
 import { useEffect, useRef } from 'react';
@@ -49,7 +50,9 @@ export function useDesktopAutomation(state: EditorState): void {
             : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
               ? executeGenesisVisualCommand(request, genesisScript, canCommit)
             : request.command.name === 'arrangement.apply' && request.command.source.kind === 'audio'
-              ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft) : undefined;
+              ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)
+              : name === 'completion.plan' || name === 'completion.apply'
+                ? executeGenesisCompletionCommand(request, canCommit) : undefined;
         if (asynchronous) {
           dispatching = true;
           void asynchronous.then(result => {

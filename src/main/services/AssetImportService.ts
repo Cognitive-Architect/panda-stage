@@ -1,3 +1,4 @@
+import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
@@ -70,6 +71,7 @@ export interface AssetImportCompletion {
   operationId: string;
   hasCommitted?: (project: Project) => boolean;
   imageHashes: ReadonlySet<string>;
+  restoreAssetId?: string;
   settleRecoveredSave(project: Project): boolean;
   apply(project: Project, results: readonly AssetImportResult[]): Project | Promise<Project>;
 }
@@ -305,8 +307,15 @@ export class AssetImportService {
                 continue;
               }
 
+              const restoreTarget = completion?.restoreAssetId
+                ? baseProject.assets.find(asset => asset.id === completion.restoreAssetId) : undefined;
+              if (completion?.restoreAssetId && (!restoreTarget || restoreTarget.sha256 !== sha256 ||
+                restoreTarget.kind !== inspected.kind ||
+                !['missing', 'damaged'].includes(await inspectGenesisAsset(transaction.projectRoot, restoreTarget)))) {
+                throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
+              }
               const duplicate = hashToAsset.get(sha256);
-              if (duplicate) {
+              if (duplicate && !restoreTarget) {
                 results.push({
                   sourceName,
                   status: 'duplicate',

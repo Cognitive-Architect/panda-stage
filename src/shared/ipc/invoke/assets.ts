@@ -1,3 +1,4 @@
+import { GenesisHealthRequestSchema, GenesisHealthResponseSchema, GenesisRestoreRequestSchema, GenesisRestoreResponseSchema } from '../../genesis-completion-api';
 import { GenesisVisualPlanRequestSchema, GenesisVisualPlanResponseSchema, GenesisVisualCommitRequestSchema, GenesisVisualCommitResponseSchema } from '../../genesis-visual-api';
 import { z } from 'zod';
 import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
@@ -50,6 +51,8 @@ export const assetsInvoke = {
     request: GenesisActorRequestSchema,
     response: GenesisActorResponseSchema,
   },
+  genesisHealth: { channel: IPC_CHANNELS.GENESIS_HEALTH, request: GenesisHealthRequestSchema, response: GenesisHealthResponseSchema },
+  genesisRestore: { channel: IPC_CHANNELS.GENESIS_RESTORE_ASSET, request: GenesisRestoreRequestSchema, response: GenesisRestoreResponseSchema },
   planGenesisVisual: { channel: IPC_CHANNELS.GENESIS_PLAN_VISUAL, request: GenesisVisualPlanRequestSchema, response: GenesisVisualPlanResponseSchema },
   commitGenesisVisual: { channel: IPC_CHANNELS.GENESIS_COMMIT_VISUAL, request: GenesisVisualCommitRequestSchema, response: GenesisVisualCommitResponseSchema },
   planGenesisScript: {

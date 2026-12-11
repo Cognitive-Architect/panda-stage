@@ -2508,6 +2508,14 @@ export function EditorShell({
           session.assertNoControllerTransition();
         }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
       },
+      async restoreAsset(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startAppearance(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.genesisRestore(payload), '恢复项目素材', '素材已恢复。');
+      },
       async planVisual(request) {
         return window.pandaStage.assets.planGenesisVisual(request);
       },

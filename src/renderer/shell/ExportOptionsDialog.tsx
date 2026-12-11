@@ -1,3 +1,4 @@
+import { genesisExportSummary } from '../../domain/services/GenesisCompletionService';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { Project, Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
@@ -37,6 +38,12 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
   const png = preferences.format === 'png-sequence' || spriteSheet;
   const videoOutput = preferences.videoOutput ?? DEFAULT_EXPORT_VIDEO_OPTIONS;
   const ranged = preferences.rangeMode === 'range';
+  const genesis = genesisExportSummary(project, png && shot ? new Set([shot.id]) : undefined);
+  const remainder = [
+    ...(genesis.visual + genesis.roles ? [`${genesis.visual + genesis.roles} 个占位将按当前外观输出`] : []),
+    ...(genesis.audio ? [`${genesis.audio} 条待绑定声音保持静音`] : []),
+    ...(genesis.actions ? [`${genesis.actions} 条待绑定动作暂不执行`] : []),
+  ];
 
   useLayoutEffect(() => {
     const node = dialog.current;
@@ -157,6 +164,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {gif ? <label className="export-options-alpha"><input type="checkbox" checked={preferences.gifLoop ?? true}
           onChange={event => setPreferences(value => ({ ...value, gifLoop: event.target.checked }))} />循环播放</label> : null}
       </>}
+      {remainder.length > 0 && <p>本次可正常导出：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
       {error ? <p role="alert">{error}</p> : null}
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>

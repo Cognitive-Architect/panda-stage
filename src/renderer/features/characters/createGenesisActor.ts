@@ -1,5 +1,5 @@
 import type { GenesisVisualCommitRequest, GenesisVisualCommitResponse } from '../../../shared/genesis-visual-api';
-import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
+import type { ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
 import type { GenesisActorInput } from '../../../domain/services/GenesisActorService';
 import type { GenesisActorRequest, GenesisActorResponse } from '../../../shared/genesis-actor-api';
 import type { GenesisScriptCommitRequest, GenesisScriptCommitResponse } from '../../../shared/genesis-script-api';
@@ -10,6 +10,7 @@ import {
 type Invoke = (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
 type Reply = GenesisActorResponse | GenesisScriptCommitResponse | ExternalAppearanceApplyResponse | GenesisVisualCommitResponse;
 type Capture = Pick<GenesisActorRequest, 'projectRoot' | 'project' | 'baseRevision' | 'openInstanceId'>;
+type DurableEdit = Capture & { operationId: string; checkOnly?: boolean };
 type Sync = (snapshot: EditorProjectSnapshot) => Promise<unknown>;
 
 interface PendingCreate {
@@ -114,8 +115,9 @@ export class GenesisActorCreationController {
       : { ok: false, uncertain: true, message: '无法确认是否保存，请查询同一操作。' };
   }
 
-  async startAppearance(
-    request: ExternalAppearanceApplyRequest, sync: Sync, invoke: (request: ExternalAppearanceApplyRequest) => Promise<ExternalAppearanceApplyResponse>,
+  async startAppearance<T extends DurableEdit>(
+    request: T, sync: Sync, invoke: (request: T) => Promise<ExternalAppearanceApplyResponse>, label = '跨项目换源',
+    createdMessage = '换源结果已保存。',
   ): Promise<ExternalAppearanceApplyResponse> {
     if (this.pending) return { ok: false, message: '另一次操作尚未结算。' };
     const snapshot = this.store.getSnapshot();
@@ -123,8 +125,8 @@ export class GenesisActorCreationController {
       snapshot.projectRoot !== request.projectRoot || this.store.getProjectInstanceId() !== request.openInstanceId) {
       return { ok: false, message: '工程已变化，请重新预演换源。' };
     }
-    const reply = await this.startOperation({ request, operationId: request.operationId, label: '跨项目换源',
-      createdMessage: '换源结果已保存。', invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
+    const reply = await this.startOperation({ request, operationId: request.operationId, label,
+      createdMessage, invoke: checkOnly => invoke({ ...request, ...(checkOnly ? { checkOnly } : {}) }),
       verify: reply => !("characterId" in reply) && !("firstShotId" in reply) && !("visualLayerId" in reply), present: () => true,
     }, snapshot, sync, '正在保存换源…');
     return !reply.ok || !('visualLayerId' in reply) ? reply

@@ -1,3 +1,4 @@
+import type { GenesisCompletionService } from '../services/GenesisCompletionService';
 import type { GenesisVisualService } from '../services/GenesisVisualService';
 import {
   type BrowserWindow,
@@ -22,6 +23,7 @@ export interface AssetImportIpcHandlerDependencies {
   getMainWindow: () => BrowserWindow | null;
   assetImportService: AssetImportService;
   createGenesisActor?: (request: GenesisActorRequest) => Promise<GenesisActorResponse>;
+  genesisCompletion?: Pick<GenesisCompletionService, 'health' | 'restore'>;
   genesisVisual?: Pick<GenesisVisualService, 'plan' | 'commit'>;
   genesisScript?: Pick<GenesisScriptService, 'plan' | 'commit'>;
   selectAssetCandidates: (
@@ -96,6 +98,27 @@ export function registerAssetImportIpcHandlers(
       } catch {
         // If a handler/response failed, do not infer that its write did not run.
         return contract.response.parse({ ok: false, uncertain: true, message: '无法确认替身是否保存，请查询结果。' });
+      }
+    });
+  }
+
+  const completion = dependencies.genesisCompletion;
+  if (completion) {
+    const health = assetsInvoke.genesisHealth;
+    ipc.handle(health, async (event, raw: unknown) => {
+      assertChannelTrustedSender(event, dependencies.getMainWindow(), health.channel);
+      const request = health.request.safeParse(raw);
+      return health.response.parse(request.success ? await completion.health(request.data) : { ok: false, message: '文件检查请求无效。' });
+    });
+    const restore = assetsInvoke.genesisRestore;
+    ipc.handle(restore, async (event, raw: unknown) => {
+      const window = assertChannelTrustedSender(event, dependencies.getMainWindow(), restore.channel);
+      const request = restore.request.safeParse(raw);
+      if (!request.success) return { ok: false, message: '恢复请求无效。' };
+      try {
+        return restore.response.parse(await completion.restore(request.data, () => dependencies.selectAssetCandidates(window)));
+      } catch {
+        return { ok: false, uncertain: true, message: '暂时不能确认素材是否恢复，请查询同一操作。' };
       }
     });
   }

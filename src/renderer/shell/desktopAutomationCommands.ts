@@ -216,6 +216,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'completion.plan' || command.name === 'completion.apply') {
+    return fail('UNAVAILABLE', '批量完善需要正式桌面会话。');
+  }
   if (command.name === 'visual.plan' || command.name === 'visual.apply') {
     return { ok: false, code: 'UNAVAILABLE', message: '视觉编辑需要正式桌面会话。' };
   }

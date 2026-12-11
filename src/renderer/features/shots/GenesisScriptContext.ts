@@ -1,3 +1,4 @@
+import type { GenesisRestoreRequest, GenesisRestoreResponse } from '../../../shared/genesis-completion-api';
 import type { GenesisVisualCommitRequest, GenesisVisualCommitResponse, GenesisVisualPlanRequest, GenesisVisualPlanResponse } from '../../../shared/genesis-visual-api';
 import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse } from '../../../shared/character-appearance-api';
 import type { ProjectResourceImportChooseRequest, ProjectResourceImportChooseResponse } from '../../../shared/project-resource-import-api';
@@ -13,6 +14,7 @@ export interface GenesisScriptActions {
     present: (shotId: string, project: Project) => boolean): Promise<GenesisScriptCommitResponse>;
   chooseAppearance?(request: ProjectResourceImportChooseRequest): Promise<ProjectResourceImportChooseResponse>;
   applyAppearance?(request: ExternalAppearanceApplyRequest): Promise<ExternalAppearanceApplyResponse>;
+  restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;
   planVisual?(request: GenesisVisualPlanRequest): Promise<GenesisVisualPlanResponse>;
   commitVisual?(request: GenesisVisualCommitRequest): Promise<GenesisVisualCommitResponse>;
   preview(project: Project, shotId: string): boolean;
