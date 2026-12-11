@@ -267,6 +267,8 @@ export interface BindDialogueAudioInput {
   sourceEndMs?: number;
   /** Keep the requested recording independent of manual subtitles. */
   preserveRecordingLength?: boolean;
+  /** Replacement of an unavailable source, not a new audio edit. */
+  preserveClipSettings?: boolean;
 }
 
 export interface EditBoundDialogueAudioInput {
@@ -830,8 +832,9 @@ export class DialogueService {
     const offsetMs = crop?.sourceStartMs ?? 0;
     const assetEnd = crop?.sourceEndMs ?? asset.durationMs!;
     const sourceLength = assetEnd - offsetMs;
-    const volume = sameAsset ? existingClip.volume : 1;
-    const name = sameAsset ? existingClip.name : asset.name;
+    const previousSettings = input.preserveClipSettings ? existingClip : null;
+    const volume = previousSettings?.volume ?? 1;
+    const name = previousSettings?.name ?? asset.name;
     const startMs = existingClip?.startMs ?? dialogue.startMs;
     if (dialogue.audioDurationMode === 'auto' && startMs + sourceLength > shot.durationMs) {
       throw new DialogueServiceError('AUDIO_DIALOGUE_NO_ROOM', '镜头放不下新配音的完整时长。请延长镜头或保留手动对白时长。');

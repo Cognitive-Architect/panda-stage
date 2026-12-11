@@ -242,3 +242,80 @@ it.skipIf(!ffmpeg || !ffprobe)('mixes real overlapping voice and newly bound BGM
   expect(strength(750, 1000)).toBeLessThan(200);
   expect(strength(750, 1540)).toBeGreaterThan(800);
 }, 12000);
+
+it('binds an actual built-in action on the exact arranged interval without changing root motion or other actors', async () => {
+  const f = await fixture();
+  const shot = f.project.shots[0]!;
+  const sourceLayer = shot.layers.find(layer => layer.id === f.layerId)!;
+  if (sourceLayer.source.kind !== 'character') throw new Error('fixture requires actor');
+  const characterId = sourceLayer.source.characterId;
+  const withoutActions = ProjectSchema.parse({
+    ...f.project,
+    characters: f.project.characters.map(role => role.id === characterId ? { ...role, actions: [] } : role),
+    shots: [{ ...shot, timelineEvents: shot.timelineEvents.filter(event => event.type !== 'character-action') }],
+  });
+  const { creativeIntentSources } = await import('../../src/domain/services/CreativeIntentService');
+  const pending = editCreativeIntent(withoutActions, f.shotId, { kind: 'create', intent: {
+    kind: 'action', name: '入场前淡入', layerId: f.layerId, startMs: 500, endMs: 1000,
+  } });
+  const source = { kind: 'preset' as const, presetId: 'fade-in' as const };
+  expect(creativeIntentSources(pending.project, f.shotId, pending.intentId).map(item => item.source)).toContainEqual(source);
+  const plan = planCreativeIntentBinding(pending.project, f.shotId, pending.intentId, source);
+  expect(plan.mediaAssetIds).toEqual([]);
+  const result = plan.result.shots[0]!;
+  expect(result.timelineEvents.find(event => event.id === pending.intentId)).toMatchObject({
+    type: 'opacity', layerId: f.layerId, startMs: 500, endMs: 1000,
+  });
+  const prior = evaluateExportShotAtTime(pending.project, pending.project.shots[0]!, 750);
+  const frame = evaluateExportShotAtTime(plan.result, result, 750);
+  expect(frame.layers.find(layer => layer.id === f.layerId)?.opacity).toBeLessThan(1);
+  expect(frame.layers.find(layer => layer.id === f.layerId)?.x).toBe(prior.layers.find(layer => layer.id === f.layerId)?.x);
+  expect(frame.layers.find(layer => layer.id === f.otherLayerId)).toEqual(prior.layers.find(layer => layer.id === f.otherLayerId));
+  expect(result.dialogues).toEqual(shot.dialogues);
+});
+
+it('shows damaged dialogue separately from ordinary silent dialogue, and preserves authored timing when replacing audio', async () => {
+  const f = await fixture();
+  const { listGenesisCompletion, planGenesisCompletion, genesisExportMedia } = await import('../../src/domain/services/GenesisCompletionService');
+  const shot = f.project.shots[0]!;
+  const voiced = shot.dialogues.find(row => row.audioClipId)!;
+  const clip = shot.audioClips.find(row => row.id === voiced.audioClipId)!;
+  expect(listGenesisCompletion(f.project).filter(item => item.dialogue)).toEqual([]);
+  const entries = listGenesisCompletion(f.project, { [clip.assetId]: 'missing' }).filter(item => item.dialogue);
+  expect(entries).toHaveLength(1);
+  expect(entries[0]?.dialogue?.dialogueId).toBe(voiced.id);
+  const selection = entries[0]!.options.find(item => item.choice.kind === 'voice' && item.choice.assetId === f.music);
+  expect(selection).toBeDefined();
+  const batch = planGenesisCompletion(f.project, [selection!.choice]);
+  expect(batch.skipped).toEqual([]);
+  const next = batch.project.shots[0]!;
+  expect(next.dialogues.map(row => [row.id, row.audioClipId, row.startMs, row.endMs])).toEqual(
+    shot.dialogues.map(row => [row.id, row.audioClipId, row.startMs, row.endMs]));
+  expect(next.audioClips.find(item => item.id === clip.id)).toMatchObject({ assetId: f.music });
+  expect(genesisExportMedia(batch.project).map(row => row.asset.id)).not.toContain(clip.assetId);
+  expect(genesisExportMedia(batch.project).map(row => row.asset.id)).toContain(f.music);
+});
+
+it('uses the real reusable motion planner and safe preset recipes, refusing segments that would add another layer', async () => {
+  const f = await fixture();
+  const motionId = randomUUID(), recipeId = randomUUID(), segmentId = randomUUID();
+  const project = ProjectSchema.parse({
+    ...f.project,
+    userMotionPresets: [{ id: motionId, name: '回转', durationFrames: 6, tracks: [{
+      property: 'transform.rotationDeg', keys: [{ frameOffset: 0, value: 0, interpolationToNext: 'linear' },
+        { frameOffset: 6, value: 25, interpolationToNext: 'step' }],
+    }] }],
+    actionRecipes: [{ id: recipeId, name: '亮相', steps: [{ id: randomUUID(), kind: 'preset', presetId: 'fade-in',
+      offsetMs: 0, durationMs: 250 }] }],
+  });
+  const intent = editCreativeIntent(project, f.shotId, { kind: 'create', intent: {
+    kind: 'action', name: '复用动作', layerId: f.layerId, startMs: 500, endMs: 1500,
+  } });
+  const motion = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'motion', presetId: motionId });
+  const picked = evaluateExportShotAtTime(motion.result, motion.result.shots[0]!, 750).layers.find(item => item.id === f.layerId);
+  expect(picked?.rotationDeg).toBe(25);
+  const recipe = planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'recipe', recipeId });
+  expect(recipe.result.shots[0]?.timelineEvents.find(event => event.id === intent.intentId)).toMatchObject({ type: 'opacity', startMs: 500, endMs: 750 });
+  expect(() => planCreativeIntentBinding(intent.project, f.shotId, intent.intentId, { kind: 'segment', segmentId })).toThrow('独立元件图层');
+  expect(intent.project.shots[0]?.creativeIntents?.map(item => item.id)).toEqual([intent.intentId]);
+});

@@ -1,3 +1,5 @@
+import { CharacterAppearanceInputSchema } from './character-appearance-api';
+import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { z } from 'zod';
 import { AssetImportProjectRequestSchema } from './asset-import-api';
 import { ExternalAppearanceApplyResponseSchema } from './character-appearance-api';
@@ -22,9 +24,10 @@ export type GenesisHealthResponse = z.infer<typeof GenesisHealthResponseSchema>;
 
 export const GenesisCompletionChoiceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('visual'), shotId: z.uuid(), layerId: z.uuid(), assetId: z.uuid().optional() }),
-  z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), assetId: z.uuid().optional() }),
-  z.strictObject({ kind: z.literal('arrangement'), shotId: z.uuid(), intentId: z.uuid(), source: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('audio'), assetId: z.uuid(), offsetMs: z.number().int().nonnegative().optional(), shorten: z.boolean().optional() }),
-    z.strictObject({ kind: z.literal('action'), actionId: z.uuid() }),
-  ]) }),
+  z.strictObject({ kind: z.literal('character'), characterId: z.uuid(), assetId: z.uuid().optional(),
+    legacyFaceChoices: z.record(z.uuid(), z.union([z.literal('default'), z.uuid()])).optional(),
+    appearance: CharacterAppearanceInputSchema.optional() }),
+  z.strictObject({ kind: z.literal('face'), characterId: z.uuid(), sourceAssetId: z.uuid(), assetId: z.uuid() }),
+  z.strictObject({ kind: z.literal('voice'), shotId: z.uuid(), dialogueId: z.uuid(), assetId: z.uuid() }),
+  z.strictObject({ kind: z.literal('arrangement'), shotId: z.uuid(), intentId: z.uuid(), source: CreativeIntentSourceSchema }),
 ]);

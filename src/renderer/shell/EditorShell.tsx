@@ -4030,6 +4030,11 @@ export function EditorShell({
             initial={projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             playheadMs={timelineUiStore.getSnapshot().currentTimeMs}
             onCancel={() => setExportOptionsOpen(false)} onExport={confirmExportOptions}
+            onOpenCompletion={() => {
+              setExportOptionsOpen(false);
+              workbench.current?.show('assets');
+              resourceCommands.current?.openAssetLibrary?.();
+            }}
           /> : null}
           {closeConfirmOpen ? (
             <CloseConfirmDialog

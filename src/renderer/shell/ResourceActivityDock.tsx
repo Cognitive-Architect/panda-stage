@@ -71,6 +71,7 @@ export type ResourceActivity = 'shots' | 'assets' | 'characters';
 export type ResourceActivityPresentation = 'default' | 'landscape';
 
 export interface ResourceCommands {
+  openAssetLibrary?(): void;
   importAssets(kind: 'files' | 'fla' | 'project'): void;
   openActionLibrary(): void;
   openCharacterAppearance(target: { shotId: string; layerId: string; characterId: string }): void;
@@ -580,6 +581,14 @@ export function ResourceActivityDock({
 
   const [actionLibraryRequest, setActionLibraryRequest] = useState(0);
   useImperativeHandle(commandsRef, () => ({
+    openAssetLibrary() {
+      if (flaCharacterImportCommittingRef.current ||
+        (activeActivity !== 'assets' && !confirmLeavingCharacterActivity())) return;
+      setInternalActivity('assets');
+      onActiveActivityChange?.('assets');
+      setAssetView('browser');
+      setDrawerOpen(true);
+    },
     openCharacterAppearance(target) {
       if (flaCharacterImportCommittingRef.current || !confirmLeavingCharacterActivity()) return;
       setInternalActivity('characters');

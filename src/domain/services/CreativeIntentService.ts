@@ -1,3 +1,12 @@
+import type { CreativeIntentSource } from '../../shared/creative-intent-source';
+import { transformActionPresetBatchApplication } from '../actions/action-preset-batch';
+import { ACTION_PRESET_BY_ID } from '../actions/ActionPreset';
+import type { CreatePresetEventsParams } from '../actions/createPresetEvents';
+import { listCharacterActionVisualAssetIds } from '../selectors/temporalRender';
+import { userMotionPresetRange } from '../user-motion-presets';
+import { snapToFrame } from '../timeline/frame-grid';
+import { LayerMotionService } from './LayerMotionService';
+export type { CreativeIntentSource } from '../../shared/creative-intent-source';
 import { ProjectSchema, type CreativeIntent, type LayeredCharacterAction, type Project, type Shot } from '../models';
 import { activeRiglessAppearance, effectiveRigGeometry, resolveLayerCharacter } from '../selectors/layerCharacterAppearance';
 import { captureCharacterPartAnimationBasis, characterFaceAndMouthPartIds } from '../character-part-animation';
@@ -10,10 +19,6 @@ export type CreativeIntentEdit =
   | { kind: 'duplicate'; intentId: string }
   | { kind: 'remove'; intentId: string };
 
-export type CreativeIntentSource =
-  | { kind: 'audio'; assetId: string; offsetMs?: number; shorten?: boolean }
-  | { kind: 'action'; actionId: string };
-
 export interface CreativeIntentPlan {
   /** Captures the exact in-memory Project snapshot, not a caller-supplied revision. */
   readonly project: Project;
@@ -21,6 +26,7 @@ export interface CreativeIntentPlan {
   readonly shotId: string;
   readonly intent: CreativeIntent;
   readonly endMs: number;
+  readonly mediaAssetIds: readonly string[];
 }
 
 function getShot(project: Project, shotId: string): Shot {
@@ -117,9 +123,13 @@ export function planCreativeIntentBinding(project: Project, shotId: string, inte
     if (!source.shorten && endMs !== intent.endMs) {
       throw new Error('素材不足以覆盖安排时长。请换用更长的素材，或明确允许缩短该安排。');
     }
-    return { project, result, shotId, intent, endMs };
+    return { project, result, shotId, intent, endMs, mediaAssetIds: [source.assetId] };
   }
-  if (source.kind !== 'action' || !layer) throw new Error('该安排需要兼容的角色动作。');
+  if (source.kind === 'audio' || !layer) throw new Error('该安排需要兼容的角色动作。');
+  if (source.kind !== 'action') {
+    const result = applyCreativeActionResource(base, shot, layer, intent, source);
+    return { project, result, shotId, intent, endMs: intent.endMs, mediaAssetIds: [] };
+  }
   const ownerId = layer.source.kind === 'character' ? layer.source.characterId : undefined;
   const raw = project.characters.find(candidate => candidate.id === ownerId);
   const character = resolveLayerCharacter(project, layer);
@@ -156,7 +166,63 @@ export function planCreativeIntentBinding(project: Project, shotId: string, inte
   const result = upsertCharacterActionEvent(base, shotId, intent.layerId, {
     actionId: source.actionId, startMs: intent.startMs, endMs: intent.endMs, name: intent.name,
   }, () => intent.id);
-  return { project, result, shotId, intent, endMs: intent.endMs };
+  const applied = getShot(result, shotId);
+  const mediaAssetIds = listCharacterActionVisualAssetIds(result, {
+    ...applied, timelineEvents: applied.timelineEvents.filter(event => event.id === intent.id),
+  });
+  return { project, result, shotId, intent, endMs: intent.endMs, mediaAssetIds };
+
+}
+
+const builtinIntentPresets = ['enter-left', 'enter-right', 'scale-emphasis', 'shake', 'fade-in', 'fade-out'] as const;
+
+function applyCreativeActionResource(
+  project: Project, shot: Shot, layer: Shot['layers'][number], intent: Extract<CreativeIntent, { kind: 'action' }>,
+  source: Exclude<CreativeIntentSource, { kind: 'audio' } | { kind: 'action' }>,
+): Project {
+  if (source.kind === 'segment') throw new Error('动画片段只能作为独立元件图层放置；不能替换此角色的现有出场。');
+  let firstEvent = true;
+  const applyPreset = (draft: Project, presetId: keyof typeof ACTION_PRESET_BY_ID, startMs: number, endMs: number,
+    params?: CreatePresetEventsParams): Project => {
+    if (endMs > intent.endMs || endMs <= startMs) throw new Error('步骤超出所安排的时间。');
+    const result = transformActionPresetBatchApplication(draft, {
+      shotId: shot.id, layerIds: [layer.id], presetId, conflict: 'preserve',
+      params: { ...params, startMs, durationMs: endMs - startMs },
+    });
+    if (!result.ok) throw new Error(result.errors.join('；'));
+    if (!firstEvent) return result.project;
+    firstEvent = false;
+    const id = result.eventIds[0];
+    return editShot(result.project, { ...getShot(result.project, shot.id),
+      timelineEvents: getShot(result.project, shot.id).timelineEvents.map(event =>
+        event.id === id ? { ...event, id: intent.id } : event) });
+  };
+  const applyMotion = (draft: Project, presetId: string, startMs: number) => {
+    const preset = draft.userMotionPresets?.find(entry => entry.id === presetId);
+    if (!preset) throw new Error('运动预设已不存在。');
+    if (startMs !== snapToFrame(startMs)) throw new Error('该运动需要在帧边界开始，原安排没有移动。');
+    const range = userMotionPresetRange(preset, startMs, shot.durationMs);
+    if ((range.restoreAtMs ?? range.endMs) > intent.endMs) throw new Error('预设与还原关键帧超出安排时长。');
+    const activeShot = getShot(draft, shot.id);
+    const geometric = preset.tracks.some(({ property }) => property === 'transform.offsetX' || property === 'transform.offsetY'
+      || property === 'transform.scaleX' || property === 'transform.scaleY');
+    if (geometric && activeShot.timelineEvents.some(event => event.layerId === layer.id && event.endMs >= startMs &&
+      event.startMs <= intent.endMs && ['move', 'shake', 'scale'].includes(event.type))) {
+      throw new Error('与现有根运动重叠，原安排及运动均保留。');
+    }
+    return new LayerMotionService().applyUserMotionPreset(draft, { shotId: shot.id, layerId: layer.id, timeMs: startMs },
+      presetId, { allowOrdinaryRoot: true });
+  };
+  if (source.kind === 'preset') return applyPreset(project, source.presetId, intent.startMs, intent.endMs);
+  if (source.kind === 'motion') return applyMotion(project, source.presetId, intent.startMs);
+  const recipe = project.actionRecipes?.find(entry => entry.id === source.recipeId);
+  if (!recipe) throw new Error('配方已不存在。');
+  return recipe.steps.reduce((draft, step, index) => {
+    const start = intent.startMs + step.offsetMs;
+    if (step.kind === 'motion') return applyMotion(draft, step.presetId, start);
+    if (step.kind === 'preset') return applyPreset(draft, step.presetId, start, start + step.durationMs, step.parameters);
+    throw new Error(`第 ${index + 1} 步需要单独指定角色动作或表情，请从动作工具箱选择对应项；原安排保留。`);
+  }, project);
 }
 
 export function applyCreativeIntentBinding(project: Project, plan: CreativeIntentPlan): Project {
@@ -173,8 +239,14 @@ export function creativeIntentSources(project: Project, shotId: string, intentId
       ? [{ source: { kind: 'audio', assetId: asset.id }, name: asset.name }] : []);
   const layer = shot.layers.find(candidate => candidate.id === intent.layerId);
   if (!layer || layer.locked) return [];
-  return (resolveLayerCharacter(project, layer)?.actions ?? []).flatMap(action => {
+  const sources: Array<{ source: CreativeIntentSource; name: string }> = (resolveLayerCharacter(project, layer)?.actions ?? []).flatMap(action => {
     const owner = 'instanceScope' in action ? (action as LayeredCharacterAction).instanceScope?.layerId : undefined;
     return owner && owner !== layer.id ? [] : [{ source: { kind: 'action', actionId: action.id }, name: action.name }];
   });
+  return [...sources,
+    ...builtinIntentPresets.map(presetId => ({ source: { kind: 'preset' as const, presetId }, name: '内置 · ' + ACTION_PRESET_BY_ID[presetId].label })),
+    ...(project.userMotionPresets ?? []).map(preset => ({ source: { kind: 'motion' as const, presetId: preset.id }, name: '运动 · ' + preset.name })),
+    ...(project.actionRecipes ?? []).map(recipe => ({ source: { kind: 'recipe' as const, recipeId: recipe.id }, name: '配方 · ' + recipe.name })),
+    ...(project.animationSegments ?? []).map(segment => ({ source: { kind: 'segment' as const, segmentId: segment.id }, name: '片段 · ' + segment.name })),
+  ];
 }

@@ -85,3 +85,13 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 `{kind:"arrangement",shotId,intentId,source}`（与 `arrangement.plan` 同形）。
 `completion.apply` 还需要 `expectedRevision`；有跳过项时，必须明确 `allowPartial: true` 才能应用合法子集。
 文件恢复在素材库「完善素材」中选择原文件，校验匹配后保持素材 ID 与所有引用。
+
+动作安排的 `source` 也接受 `{kind:"preset",presetId}`（无需另外指定坐标/表情的内置动作）、
+`{kind:"motion",presetId}`（已有运动预设），以及 `{kind:"recipe",recipeId}`（可直接应用到目标的步骤）。
+运动预设保留作者原有帧对齐要求；超出安排、与手工轨冲突或需要额外角色/表情选择时不修改待绑定记录。
+整帧角色动作的预演与确认会检查实际所需图片，不会扫描无关素材。
+
+`completion.plan/apply` 的角色选项可传 `legacyFaceChoices`，或用 `appearance` 传与
+`character.appearance.plan` 一致的兼容换源参数。保留现状转正不触碰有效骨骼。
+`{kind:"face",characterId,sourceAssetId,assetId}` 只替换指定的内置表情／口型来源；
+`{kind:"voice",shotId,dialogueId,assetId}` 替换已排轴录音并保护原对白时序。

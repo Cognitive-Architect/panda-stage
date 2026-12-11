@@ -49,7 +49,7 @@ export function useDesktopAutomation(state: EditorState): void {
             ? executeGenesisScriptCommand(request, genesisScript, canCommit)
             : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
               ? executeGenesisVisualCommand(request, genesisScript, canCommit)
-            : request.command.name === 'arrangement.apply' && request.command.source.kind === 'audio'
+            : (name === 'arrangement.apply' || name === 'arrangement.plan')
               ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)
               : name === 'completion.plan' || name === 'completion.apply'
                 ? executeGenesisCompletionCommand(request, canCommit) : undefined;

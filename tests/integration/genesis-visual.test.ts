@@ -7,7 +7,7 @@ import { editCreativeIntent } from '../../src/domain/services/CreativeIntentServ
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { LayerService, ShotService, evaluateShotAtTime } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { GenesisVisualService } from '../../src/main/services/GenesisVisualService';
@@ -16,12 +16,12 @@ import { AssetImportService } from '../../src/main/services/AssetImportService';
 import { AutosaveService } from '../../src/main/services/AutosaveService';
 import { RecoveryService } from '../../src/main/services/RecoveryService';
 import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
-import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { EditorProjectStore, editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import type { GenesisVisualEdit } from '../../src/shared/genesis-visual-api';
 import { renderGenesisVisual } from '../../src/main/services/genesis-actor-art';
 
 const folders: string[] = [];
-afterEach(async () => { await Promise.all(folders.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+afterEach(async () => { vi.unstubAllGlobals(); editorProjectStore.clear(); await Promise.all(folders.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
 
 async function workspace() {
   const directory = await mkdtemp(path.join(tmpdir(), 'panda-genesis-visual-test-'));
@@ -204,4 +204,88 @@ it('keeps missing files distinct, restores exact media without changing referenc
   const reopened = (await projects.open(root)).project;
   expect(genesisExportSummary(reopened)).toMatchObject({ visual: 1, audio: 1 });
   expect(evaluateExportShotAtTime(reopened, reopened.shots[0]!, 400).layers).toHaveLength(3);
+});
+
+it('uses the same renderable glow for fresh generation and restyling', async () => {
+  const { commit, shotId, projects, root } = await workspace();
+  const prop = await commit({ kind: 'create', shotId, art: { style: 'rectangle' }, placeholder: false });
+  const art = { style: 'glow' as const, size: 68, color: '#aaffbb' };
+  const fresh = await commit({ kind: 'create', shotId, art, placeholder: false });
+  await commit({ kind: 'restyle', shotId, art, layerId: prop.visualLayerId });
+  const saved = (await projects.open(root)).project;
+  const frame = evaluateExportShotAtTime(saved, saved.shots[0]!, 0);
+  const original = frame.layers.find(layer => layer.id === fresh.visualLayerId);
+  const restyled = frame.layers.find(layer => layer.id === prop.visualLayerId);
+  expect(restyled?.assetId).toBe(original?.assetId);
+  expect(restyled?.visualEffects).toEqual(original?.visualEffects);
+  expect(restyled?.visualEffects).toMatchObject({ blend: 'add', glow: { radius: 18, color: '#aaffbb' } });
+});
+
+it('rejects binding with a missing action-frame file, then binds the same arrangement once the file is restored', async () => {
+  const { buildProjectWithAnimation } = await import('../unit/domain/testProject');
+  const { ProjectSchema } = await import('../../src/domain');
+  const { planCreativeIntentBinding } = await import('../../src/domain/services/CreativeIntentService');
+  const { completionSourceAssetIds } = await import('../../src/domain/services/GenesisCompletionService');
+  const { root, directory, shotId, editor, completion, controller, capture, sync, commit } = await workspace();
+  const prop = await commit({ kind: 'create', shotId, art: { style: 'circle', size: 56 }, placeholder: false });
+  const { project } = prop;
+  const asset = project.assets.find(item => item.kind === 'image')!;
+  const prefab = buildProjectWithAnimation().animations[0]!;
+  const actionId = randomUUID();
+  const roleId = randomUUID(), expressionId = randomUUID(), layerId = randomUUID(), voiceId = randomUUID();
+  const prep = ProjectSchema.parse({
+    ...project,
+    animations: [{ ...prefab, frames: prefab.frames.map(frame => ({ ...frame, assetId: asset.id, sha256: asset.sha256 })) }],
+    characters: [{ id: roleId, name: '整帧角色', mode: 'single-image', baseAssetId: asset.id, defaultVoiceProfileId: voiceId,
+      expressions: [{ id: expressionId, name: '默认', assetId: asset.id }], defaultExpressionId: expressionId,
+      defaultScale: 1, defaultFlipX: false, actions: [{ id: actionId, name: '整帧动作', animationId: prefab.id,
+        placement: { offsetX: 0, offsetY: 0, scale: 1 } }] }],
+    voiceProfiles: [{ id: voiceId, name: '默认', characterId: roleId, locale: 'zh-CN', rate: 1, pitch: 0 }],
+    shots: project.shots.map(shot => ({ ...shot, layers: [...shot.layers, {
+      ...shot.layers[0], id: layerId, name: '角色出场', zIndex: 1,
+      source: { kind: 'character', characterId: roleId, expressionId },
+    }] })),
+  });
+  const arranged = editCreativeIntent(prep, shotId, { kind: 'create', intent: {
+    kind: 'action', layerId, name: '安排的整帧动作', startMs: 200, endMs: 900,
+  } });
+  const source = { kind: 'action', actionId } as const;
+  const choice = { kind: 'arrangement', shotId, intentId: arranged.intentId, source } as const;
+  editor.updateProject(arranged.project, '安排动作');
+  await sync();
+  const selectedIds = completionSourceAssetIds(capture().project, choice);
+  expect(selectedIds).toEqual([asset.id]);
+  const backup = path.join(directory, 'original.png');
+  await writeFile(backup, await readFile(path.join(root, asset.relativePath)));
+  await rm(path.join(root, asset.relativePath));
+  const healthRequest = { projectRoot: root, projectId: prep.id, openInstanceId: capture().openInstanceId, assetIds: selectedIds };
+  const check = () => completion.health(healthRequest);
+  expect(await check()).toEqual({ ok: true, health: { [asset.id]: 'missing' } });
+  expect(capture().project.shots[0]?.creativeIntents?.map(intent => intent.id)).toEqual([arranged.intentId]);
+  const { executeVerifiedCreativeIntentBinding } = await import('../../src/renderer/shell/desktopAutomationCreativeIntent');
+  editorProjectStore.open(root, capture().project);
+  const sessionId = randomUUID();
+  const session = { sessionId, projectId: prep.id, instanceId: editorProjectStore.getProjectInstanceId()! };
+  vi.stubGlobal('window', { pandaStage: { assets: { genesisHealth: check } } });
+  const dispatch = (name: 'arrangement.plan' | 'arrangement.apply') => executeVerifiedCreativeIntentBinding({
+    requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10_000,
+    command: name === 'arrangement.plan' ? { name, session, shotId, intentId: arranged.intentId, source }
+      : { name, session, shotId, intentId: arranged.intentId, source, expectedRevision: editorProjectStore.getSnapshot()!.revision },
+  }, () => true, () => false);
+  expect(await dispatch('arrangement.plan')).toMatchObject({ ok: false, message: expect.stringContaining('动作所需素材') });
+  expect(await dispatch('arrangement.apply')).toMatchObject({ ok: false, message: expect.stringContaining('待绑定安排保留') });
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.creativeIntents).toHaveLength(1);
+  const restored = await controller.startAppearance({ ...capture(), assetId: asset.id, operationId: randomUUID() }, sync,
+    request => completion.restore(request, async () => [{ sourcePath: backup, declaredMimeType: 'image/png' }]), '恢复原画');
+  if (!restored.ok) throw new Error(restored.message);
+  expect(await check()).toEqual({ ok: true, health: { [asset.id]: 'ready' } });
+  expect(await dispatch('arrangement.apply')).toMatchObject({ ok: true, data: { changed: true, intentId: arranged.intentId } });
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.creativeIntents).toBeUndefined();
+  const plan = planCreativeIntentBinding(capture().project, shotId, arranged.intentId, source);
+  expect(plan.mediaAssetIds).toEqual([asset.id]);
+  editor.updateProject(plan.result, '确认绑定');
+  const frame = evaluateExportShotAtTime(plan.result, plan.result.shots[0]!, 400);
+  expect(frame.layers.find(item => item.id === layerId)?.characterAction?.animationId).toBe(prefab.id);
+  expect(editor.undo()).toBe(true);
+  expect(capture().project.shots[0]?.creativeIntents?.map(intent => intent.id)).toEqual([arranged.intentId]);
 });

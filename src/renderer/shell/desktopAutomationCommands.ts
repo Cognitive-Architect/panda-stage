@@ -212,7 +212,7 @@ export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string,
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentAudio?: string): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
@@ -246,10 +246,9 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
       }
       const plan = planCreativeIntentBinding(current.project, command.shotId, command.intentId, command.source);
       if (command.name === 'arrangement.apply') {
-        if (command.source.kind === 'audio') {
-          if (command.source.assetId !== verifiedIntentAudio) return fail('UNAVAILABLE', '该音频需要通过桌面原件检查。');
-          editorProjectStore.assertAssetNotDeleting(command.source.assetId);
-        }
+        const verified = typeof verifiedIntentMedia === 'string' ? new Set([verifiedIntentMedia]) : verifiedIntentMedia;
+        if (plan.mediaAssetIds.some(id => !verified?.has(id))) return fail('UNAVAILABLE', '所需媒体需通过桌面原件检查。');
+        plan.mediaAssetIds.forEach(id => editorProjectStore.assertAssetNotDeleting(id));
         editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan), '原位绑定安排');
       }
       return outcome(current.revision, { command: command.name, shotId: plan.shotId, intentId: plan.intent.id,

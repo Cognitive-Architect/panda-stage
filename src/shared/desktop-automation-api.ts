@@ -1,3 +1,4 @@
+import { CreativeIntentSourceSchema } from './creative-intent-source';
 import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
 import { GenesisVisualEditSchema } from './genesis-visual-api';
 import { CharacterAppearanceShape } from './character-appearance-api';
@@ -56,10 +57,7 @@ const IntentEditSchema = z.discriminatedUnion('kind', [
 ]);
 const IntentBindingShape = {
   shotId: z.uuid(), intentId: z.uuid(),
-  source: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('audio'), assetId: z.uuid(), offsetMs: TimeMsSchema.optional(), shorten: z.boolean().optional() }),
-    z.strictObject({ kind: z.literal('action'), actionId: z.uuid() }),
-  ]),
+  source: CreativeIntentSourceSchema,
 };
 
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [

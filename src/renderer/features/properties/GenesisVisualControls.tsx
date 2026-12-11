@@ -10,8 +10,8 @@ import { GenesisScriptContext } from '../shots/GenesisScriptContext';
 
 export function GenesisVisualControls({ layer }: { layer?: Layer }) {
   const actions = useContext(GenesisScriptContext);
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
-  const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId);
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
+  const shotId = useSyncExternalStore(shotStore.subscribe, shotStore.getCurrentShotId, shotStore.getCurrentShotId);
   const [open, setOpen] = useState(false);
   const [style, setStyle] = useState<GenesisVisualArt['style']>(layer ? 'rectangle' : 'solid');
   const [color, setColor] = useState('#609ca5');

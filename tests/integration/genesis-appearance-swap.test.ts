@@ -1070,3 +1070,42 @@ it('R01-A lends a donor-only Part to one occurrence in a mixed shot and keeps th
   expect(shot.layers.find(layer => layer.id === native.layer.id)).toEqual(mixed.shots[0]!.layers.find(layer => layer.id === native.layer.id));
   expect(shot.layers.find(layer => layer.id === flat.layer.id)).toEqual(mixed.shots[0]!.layers.find(layer => layer.id === flat.layer.id));
 });
+
+it('promotes the borrowed appearance in the completion service without looking up canonical part slots', async () => {
+  const { project, rig, donor, extraId } = await sceneWithDistinctDonor();
+  const { planGenesisCompletion } = await import('../../src/domain/services/GenesisCompletionService');
+  const owner = { ...rig, appearanceStatus: 'placeholder' as const };
+  const base = ProjectSchema.parse({ ...project, characters: project.characters.map(role => role.id === rig.id ? owner : role) });
+  const borrowed = planCharacterAppearance(base, { characterId: rig.id, rigDonorId: donor.id, choices: [] }).project;
+  const plan = planGenesisCompletion(borrowed, [{ kind: 'character', characterId: rig.id }]);
+  expect(plan.skipped).toEqual([]);
+  expect(plan.project.characters.find(role => role.id === rig.id)).toMatchObject({
+    borrowedRig: { parts: expect.arrayContaining([expect.objectContaining({ partId: extraId })]) },
+  });
+  expect(plan.project.characters.find(role => role.id === rig.id)?.appearanceStatus).toBeUndefined();
+  expect(plan.project.characters.find(role => role.id === donor.id)).toEqual(donor);
+  expect(plan.project.shots).toEqual(borrowed.shots);
+});
+
+it('requires explicit old face choices in completion, then updates real face art without clearing independent roles', async () => {
+  const { project, whole, rig, newWhole, realSmile, service, root } = await scene();
+  const { completionLegacyFaces, planGenesisCompletion } = await import('../../src/domain/services/GenesisCompletionService');
+  const choice = { kind: 'character' as const, characterId: whole.id, assetId: newWhole.id };
+  const faces = completionLegacyFaces(project, choice);
+  expect(faces.length).toBeGreaterThan(0);
+  const provisional = planGenesisCompletion(project, [choice]);
+  expect(provisional.project).toBe(project);
+  expect(provisional.skipped[0]?.message).toContain('表情');
+  const legacyFaceChoices = Object.fromEntries(faces.map((face, i) => [face.sourceAssetId, i === 0 ? realSmile.id : 'default']));
+  const confirmed = planGenesisCompletion(project, [{ ...choice, legacyFaceChoices }]);
+  expect(confirmed.skipped).toEqual([]);
+  const next = confirmed.project.characters.find(role => role.id === whole.id)!;
+  expect(next).toMatchObject({ baseAssetId: newWhole.id });
+  expect(next.appearanceStatus).toBeUndefined();
+  expect(next.expressions?.some(expression => expression.assetId === realSmile.id) ||
+    next.mouthPoseSet?.poses.some(pose => pose.source.kind === 'image' && pose.source.assetId === realSmile.id) ||
+    next.mouthOpenAssetId === realSmile.id).toBe(true);
+  expect(confirmed.project.characters.find(role => role.id === rig.id)).toEqual(rig);
+  await service.save(root, confirmed.project);
+  expect((await service.openReadOnly(root)).project.characters.find(role => role.id === whole.id)).toEqual(next);
+});

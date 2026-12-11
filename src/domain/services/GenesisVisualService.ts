@@ -19,6 +19,14 @@ export function genesisVisualUsage(style: GenesisVisualArt['style']): ImageAsset
   return isBackgroundArt(style) ? 'background' : 'prop';
 }
 
+function generatedGlow(art: GenesisVisualArt, previous?: Layer['visualEffects']): Layer['visualEffects'] {
+  return {
+    ...(previous ?? defaultLayerVisualEffects),
+    blend: previous?.blend ?? 'add',
+    glow: previous?.glow.radius ? previous.glow : { radius: 18, color: art.color ?? '#ffdb79' },
+  };
+}
+
 export function planGenesisVisual(
   project: Project, edit: GenesisVisualEdit, image?: ImageAsset, id?: string,
 ): { project: Project; layer: Layer; note?: string } {
@@ -36,8 +44,7 @@ export function planGenesisVisual(
     const layer = next.shots.find(entry => entry.id === shot.id)!.layers.find(entry => entry.id === created.layer.id)!;
     const named = { ...layer, name: genesisVisualNames[edit.art.style],
       ...(edit.placeholder ? { visualPlaceholder: true as const } : {}),
-      ...(edit.art.style === 'glow' ? { visualEffects: { ...defaultLayerVisualEffects, blend: 'add' as const,
-        glow: { radius: 18, color: edit.art.color ?? '#ffdb79' } } } : {}),
+      ...(edit.art.style === 'glow' ? { visualEffects: generatedGlow(edit.art) } : {}),
     };
     return replaceLayer(next, shot.id, named);
   }
@@ -62,9 +69,11 @@ export function planGenesisVisual(
   const sameSize = old?.kind === 'image' && old.width === replacement.width && old.height === replacement.height;
   if (layer.pinWarp && !sameSize) throw new Error('图钉网格需要同尺寸图片；现有图层未改动。');
   const placeholder = edit.kind === 'restyle' || edit.keepPlaceholder ? layer.visualPlaceholder : undefined;
-  if (newId === oldId && placeholder === layer.visualPlaceholder) throw new Error('没有需要保存的改动。');
+  const effects = edit.kind === 'restyle' && edit.art.style === 'glow' ? generatedGlow(edit.art, layer.visualEffects) : layer.visualEffects;
+  if (newId === oldId && placeholder === layer.visualPlaceholder && JSON.stringify(effects) === JSON.stringify(layer.visualEffects)) throw new Error('没有需要保存的改动。');
   const result = replaceLayer(project, shot.id, {
     ...layer, source: { kind: 'asset', assetId: replacement.id }, visualPlaceholder: placeholder,
+    ...(effects ? { visualEffects: effects } : {}),
   });
   return sameSize ? result : { ...result, note: '保留原定位、缩放和动画。来源尺寸不同，可预演后用现有变换调整构图。' };
 }

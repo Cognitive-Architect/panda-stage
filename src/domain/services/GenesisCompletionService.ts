@@ -1,16 +1,22 @@
+import { promoteGenesisActor } from './GenesisActorService';
+import { DialogueService } from './DialogueService';
+import { collectExportPreparationMedia } from '../export-preparation';
 import type { Project } from '../models/project';
 import { scanAssetReferences } from '../validators/referenceScanner';
-import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem, characterAppearanceSlots, planCharacterAppearance } from './CharacterAppearanceService';
+import { assertCharacterAppearanceConfirmed, characterAppearanceCandidateProblem, characterAppearanceSlots, listGenesisFaceResources, planCharacterAppearance, replaceGenesisFaceResource, type CharacterAppearanceInput } from './CharacterAppearanceService';
 import { creativeIntentSources, planCreativeIntentBinding, type CreativeIntentSource } from './CreativeIntentService';
 import { planGenesisVisual } from './GenesisVisualService';
 
 export type CompletionChoice =
   | { kind: 'visual'; shotId: string; layerId: string; assetId?: string }
-  | { kind: 'character'; characterId: string; assetId?: string }
+  | { kind: 'character'; characterId: string; assetId?: string; legacyFaceChoices?: Record<string, string>; appearance?: CharacterAppearanceInput }
+  | { kind: 'face'; characterId: string; sourceAssetId: string; assetId: string }
+  | { kind: 'voice'; shotId: string; dialogueId: string; assetId: string }
   | { kind: 'arrangement'; shotId: string; intentId: string; source: CreativeIntentSource };
 export type CompletionRow = {
   key: string; name: string; context: string; state: 'placeholder' | 'pending' | 'missing' | 'completed';
   options: Array<{ label: string; choice: CompletionChoice }>;
+  dialogue?: { shotId: string; dialogueId: string };
 };
 export type CompletionHealth = Record<string, 'missing' | 'damaged' | 'unavailable'>;
 
@@ -19,15 +25,20 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
   const rows: CompletionRow[] = [];
   const images = project.assets.filter(asset => asset.kind === 'image' && !health[asset.id]);
   for (const character of project.characters) {
+    for (const face of listGenesisFaceResources(project, character)) {
+      rows.push({ key: 'face:' + character.id + ':' + face.sourceAssetId, name: face.labels.join(' / '), context: character.name,
+        state: health[face.sourceAssetId] ? 'missing' : 'pending', options: images.filter(asset => asset.id !== face.sourceAssetId && !!asset.sha256)
+          .map(asset => ({ label: asset.name, choice: { kind: 'face', characterId: character.id, sourceAssetId: face.sourceAssetId, assetId: asset.id } })) });
+    }
     if (character.appearanceStatus !== 'placeholder') continue;
     const slots = characterAppearanceSlots(character).filter(slot => slot.assetId);
     rows.push({ key: 'role:' + character.id, name: character.name, context: '角色外观', state: 'placeholder',
-      options: slots.length ? [
+      options: [
         { label: '保留外观并转正', choice: { kind: 'character', characterId: character.id } },
         ...(character.mode === 'single-image' && slots[0] ? images.flatMap(asset =>
           asset.id === slots[0]!.assetId || characterAppearanceCandidateProblem(project, character, slots[0]!.slot, asset.id)
             ? [] : [{ label: asset.name, choice: { kind: 'character' as const, characterId: character.id, assetId: asset.id } }]) : []),
-      ] : [] });
+      ] });
   }
   for (const shot of project.shots) {
     for (const layer of shot.layers) {
@@ -41,6 +52,17 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
           ...(!missing && layer.visualPlaceholder ? [{ label: '保留外观并转正', choice: ref }] : []),
           ...images.filter(asset => asset.id !== oldId).map(asset => ({ label: asset.name, choice: { ...ref, assetId: asset.id } })),
         ] });
+    }
+    for (const dialogue of shot.dialogues) {
+      const clip = shot.audioClips.find(item => item.id === dialogue.audioClipId);
+      const source = clip?.assetId ?? dialogue.preparedAudio?.assetId;
+      if (!source || (!health[source] && !dialogue.preparedAudio)) continue;
+      rows.push({ key: 'voice:' + shot.id + ':' + dialogue.id, name: dialogue.text, context: shot.name + ' · 配音',
+        state: health[source] ? 'missing' : 'pending', dialogue: { shotId: shot.id, dialogueId: dialogue.id },
+        options: clip ? project.assets.flatMap(asset => asset.kind === 'audio' && !health[asset.id] && asset.id !== source &&
+          asset.durationMs !== undefined && asset.durationMs >= clip.offsetMs + clip.endMs - clip.startMs && asset.metadata?.status !== 'error'
+            ? [{ label: asset.name, choice: { kind: 'voice', shotId: shot.id, dialogueId: dialogue.id, assetId: asset.id } }] : []) : [],
+      });
     }
     for (const intent of shot.creativeIntents ?? []) {
       const choices = creativeIntentSources(project, shot.id, intent.id);
@@ -62,12 +84,18 @@ export function listGenesisCompletion(project: Project, health: CompletionHealth
 }
 
 export function completionSourceAssetIds(project: Project, choice: CompletionChoice): string[] {
-  if (choice.kind === 'arrangement') return choice.source.kind === 'audio' ? [choice.source.assetId] : [];
-  if (choice.assetId) return [choice.assetId];
-  if (choice.kind === 'character') {
-    const role = project.characters.find(item => item.id === choice.characterId);
-    return role ? characterAppearanceSlots(role).map(slot => slot.assetId) : [];
+  if (choice.kind === 'arrangement') {
+    if (choice.source.kind === 'audio') return [choice.source.assetId];
+    try { return [...planCreativeIntentBinding(project, choice.shotId, choice.intentId, choice.source).mediaAssetIds]; }
+    catch { return []; } // Planner reports the actual incompatibility for this row.
   }
+  if (choice.kind === 'face' || choice.kind === 'voice') return [choice.assetId];
+  if (choice.kind === 'character') {
+    const face = choice.appearance?.legacyFaceChoices ?? choice.legacyFaceChoices ?? {};
+    return [...new Set([...(choice.assetId ? [choice.assetId] : []), ...(choice.appearance?.choices.map(item => item.assetId) ?? []),
+      ...Object.values(face).filter(id => id !== 'default')])];
+  }
+  if (choice.assetId) return [choice.assetId];
   const layer = project.shots.find(entry => entry.id === choice.shotId)?.layers.find(entry => entry.id === choice.layerId);
   return layer?.source.kind === 'asset' ? [layer.source.assetId] : [];
 }
@@ -80,6 +108,8 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
   for (const [index, choice] of choices.entries()) {
     try {
       const key = choice.kind === 'character' ? 'role:' + choice.characterId
+        : choice.kind === 'face' ? 'face:' + choice.characterId + ':' + choice.sourceAssetId
+        : choice.kind === 'voice' ? 'voice:' + choice.shotId + ':' + choice.dialogueId
         : choice.kind === 'visual' ? 'visual:' + choice.shotId + ':' + choice.layerId
         : 'intent:' + choice.shotId + ':' + choice.intentId;
       if (consumed.has(key)) throw new Error('同一对象不能重复选择。');
@@ -93,11 +123,30 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
         const { characterId } = choice;
         const role = candidate.characters.find(entry => entry.id === characterId);
         if (role?.appearanceStatus !== 'placeholder') throw new Error('角色已不是主动占位。');
-        const values = characterAppearanceSlots(role).flatMap(slot => slot.assetId ? [{ slot: slot.slot, assetId: choice.assetId ?? slot.assetId }] : []);
-        if (choice.assetId && role.mode !== 'single-image') throw new Error('分件角色请在角色属性的具体部件上换源。');
-        const appearance = planCharacterAppearance(candidate, { characterId, choices: values, promote: true });
-        assertCharacterAppearanceConfirmed(appearance);
-        next = appearance.project;
+        if (!choice.assetId && !choice.appearance) {
+          next = promoteGenesisActor(candidate, characterId);
+        } else {
+          if (choice.appearance?.characterId && choice.appearance.characterId !== characterId) throw new Error('角色来源和目标不一致。');
+          if (!choice.appearance && role.mode !== 'single-image') throw new Error('分件换源需要明确指定有效部件。');
+          const input = choice.appearance ?? { characterId, choices: [{ slot: { kind: 'whole' as const }, assetId: choice.assetId! }],
+            legacyFaceChoices: choice.legacyFaceChoices, promote: true };
+          const appearance = planCharacterAppearance(candidate, input);
+          assertCharacterAppearanceConfirmed(appearance);
+          next = appearance.project;
+        }
+      } else if (choice.kind === 'face') {
+        next = replaceGenesisFaceResource(candidate, choice.characterId, choice.sourceAssetId, choice.assetId);
+      } else if (choice.kind === 'voice') {
+        const shot = candidate.shots.find(shot => shot.id === choice.shotId);
+        const line = shot?.dialogues.find(line => line.id === choice.dialogueId);
+        const clip = shot?.audioClips.find(clip => clip.id === line?.audioClipId);
+        if (!shot || !line || !clip) throw new Error('请先在对白时间轴安排配音区间。');
+        const bound = new DialogueService().bindAudio(candidate, { ...choice, sourceStartMs: clip.offsetMs, sourceEndMs: clip.offsetMs + clip.endMs - clip.startMs, preserveClipSettings: true });
+        const nextLine = bound.shots.find(shot => shot.id === choice.shotId)?.dialogues.find(line => line.id === choice.dialogueId);
+        if (!nextLine?.audioClipId || nextLine.startMs !== line.startMs || nextLine.endMs !== line.endMs) {
+          throw new Error('新配音会改变现有对白时间，请在对白面板明确调整。');
+        }
+        next = bound;
       } else {
         next = planCreativeIntentBinding(candidate, choice.shotId, choice.intentId, choice.source).result;
       }
@@ -112,13 +161,35 @@ export function planGenesisCompletion(project: Project, choices: readonly Comple
   return { base: project, project: candidate, included, skipped };
 }
 
-export function genesisExportSummary(project: Project, shotIds?: ReadonlySet<string>) {
+export function completionLegacyFaces(project: Project, choice: CompletionChoice) {
+  if (choice.kind !== 'character' || !choice.assetId) return [];
+  try {
+    return planCharacterAppearance(project, { characterId: choice.characterId,
+      choices: [{ slot: { kind: 'whole' }, assetId: choice.assetId }], promote: true }).legacyFaces;
+  } catch { return []; }
+}
+
+export function genesisExportMedia(project: Project, shotIds?: ReadonlySet<string>, layerId?: string, imagesOnly = false) {
+  const scope = shotIds ? { ...project, shots: project.shots.filter(shot => shotIds.has(shot.id)) } : project;
+  return collectExportPreparationMedia(scope, layerId).filter(row => !imagesOnly || row.asset.kind === 'image' || row.asset.kind === 'video');
+}
+
+export function genesisExportSummary(project: Project, shotIds?: ReadonlySet<string>,
+  options?: { layerId?: string; imagesOnly?: boolean; range?: { startMs: number; endMs: number } }) {
   const shots = shotIds ? project.shots.filter(shot => shotIds.has(shot.id)) : project.shots;
-  const visual = shots.flatMap(shot => shot.layers.filter(layer => layer.visible && layer.visualPlaceholder));
+  const inScope = (layer: { id: string; visible: boolean }) => layer.visible && (!options?.layerId || options.layerId === layer.id);
+  const visual = shots.flatMap(shot => shot.layers.filter(layer => inScope(layer) && layer.visualPlaceholder));
   const characters = new Set(shots.flatMap(shot => shot.layers.flatMap(layer =>
-    layer.visible && layer.source.kind === 'character' ? [layer.source.characterId] : [])));
+    inScope(layer) && layer.source.kind === 'character' ? [layer.source.characterId] : [])));
   const roles = project.characters.filter(role => characters.has(role.id) && role.appearanceStatus === 'placeholder');
-  const arrangements = shots.flatMap(shot => shot.creativeIntents ?? []);
-  return { visual: visual.length, roles: roles.length, audio: arrangements.filter(row => row.kind !== 'action').length,
+  const range = options?.range;
+  const faces = project.characters.filter(role => characters.has(role.id))
+    .reduce((count, role) => count + listGenesisFaceResources(project, role).length, 0);
+  const preparedVoices = options?.imagesOnly ? 0 : shots.reduce((count, shot) =>
+    count + shot.dialogues.filter(row => !!row.preparedAudio).length, 0);
+  const arrangements = shots.flatMap(shot => (shot.creativeIntents ?? []).filter(row =>
+    (!range || row.startMs < range.endMs && row.endMs > range.startMs) &&
+    (row.kind === 'action' ? !options?.layerId || row.layerId === options.layerId : !options?.imagesOnly)));
+  return { visual: visual.length, roles: roles.length, faces, preparedVoices, audio: arrangements.filter(row => row.kind !== 'action').length,
     actions: arrangements.filter(row => row.kind === 'action').length };
 }

@@ -1,7 +1,10 @@
+import { useActionWorkbench } from '../actions/actionWorkbench';
+import { shotStore } from '../../stores/shotStore';
+import { dialogueSelectionStore } from '../../stores/dialogueSelectionStore';
 import './genesis-completion.css';
 import { inspectGenesisFiles } from './inspectGenesisFiles';
 import { useContext, useRef, useState, useSyncExternalStore } from 'react';
-import { completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
+import { completionLegacyFaces, completionSourceAssetIds, listGenesisCompletion, planGenesisCompletion, type CompletionChoice, type CompletionHealth, type CompletionRow } from '../../../domain/services/GenesisCompletionService';
 import { editorProjectStore, type EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { Button } from '../../ui';
 import { GenesisScriptContext } from '../shots/GenesisScriptContext';
@@ -11,10 +14,12 @@ type Batch = ReturnType<typeof planGenesisCompletion>;
 
 export function GenesisCompletionPanel() {
   const actions = useContext(GenesisScriptContext);
-  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot);
+  const workbench = useActionWorkbench();
+  const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot, editorProjectStore.getSnapshot);
   const [expanded, setExpanded] = useState(false);
   const [filter, setFilter] = useState<CompletionRow['state'] | 'all'>('all');
   const [checked, setChecked] = useState<{ base: EditorProjectSnapshot; health: CompletionHealth }>();
+  const [faceChoices, setFaceChoices] = useState<Record<string, Record<string, string>>>({});
   const [choices, setChoices] = useState<Record<string, string>>({});
   const [preview, setPreview] = useState<{ base: EditorProjectSnapshot; instance: number; batch: Batch; issues: string[] }>();
   const [status, setStatus] = useState('');
@@ -38,6 +43,7 @@ export function GenesisCompletionPanel() {
   function choose(row: CompletionRow, value: string) {
     setPreview(undefined);
     setChoices(currentChoices => ({ ...currentChoices, [row.key]: value }));
+    setFaceChoices(previous => ({ ...previous, [row.key]: {} }));
   }
   function exactMatch() {
     setPreview(undefined);
@@ -56,7 +62,10 @@ export function GenesisCompletionPanel() {
   async function prepare(instance: number) {
     const selected = rows.flatMap(row => {
       const found = row.options.find(option => JSON.stringify(option.choice) === choices[row.key]);
-      return found ? [{ row, choice: found.choice }] : [];
+      if (!found) return [];
+      const choice: CompletionChoice = found.choice.kind === 'character' && found.choice.assetId
+        ? { ...found.choice, legacyFaceChoices: faceChoices[row.key] ?? {} } : found.choice;
+      return [{ row, choice }];
     });
     if (!selected.length) throw new Error('请选择需要完善的项目和来源。');
     const needed = (choice: Parameters<typeof completionSourceAssetIds>[1]) => completionSourceAssetIds(current.project, choice);
@@ -96,12 +105,48 @@ export function GenesisCompletionPanel() {
       })}>检查文件</Button>
       {!visible.length && <p>此状态没有项目。</p>}
       {visible.length > 0 && <ul className="genesis-completion-items">
-        {visible.map(row => <li key={row.key}><strong>{row.name}</strong> <small>{row.context} · {names[row.state]}</small>
+        {visible.map(row => {
+          const picked = row.options.find(option => JSON.stringify(option.choice) === choices[row.key]);
+          const faces = picked ? completionLegacyFaces(current.project, picked.choice) : [];
+          const characterId = row.key.startsWith('role:') ? row.key.slice(5)
+            : row.key.startsWith('face:') ? row.key.split(':')[1] : undefined;
+          const targetShot = characterId ? current.project.shots.find(shot => shot.layers.some(layer =>
+            layer.source.kind === 'character' && layer.source.characterId === characterId && !layer.locked)) : undefined;
+          const targetLayer = targetShot?.layers.find(layer => layer.source.kind === 'character' &&
+            layer.source.characterId === characterId && !layer.locked);
+          return <li key={row.key}><strong>{row.name}</strong> <small>{row.context} · {names[row.state]}</small>
           {row.options.length > 0 && <select aria-label={`${row.name}的来源`} disabled={busy} value={choices[row.key] ?? ''}
             onChange={event => choose(row, event.target.value)}>
             <option value="">保留原样</option>
             {row.options.map(option => <option key={JSON.stringify(option.choice)} value={JSON.stringify(option.choice)}>{option.label}</option>)}
           </select>}
+          {faces.map(face => <label key={face.sourceAssetId}>{face.labels.join(' / ')}
+            <select disabled={busy} value={faceChoices[row.key]?.[face.sourceAssetId] ?? ''}
+              onChange={event => {
+                const selection = event.target.value;
+                setPreview(undefined);
+                setFaceChoices(previous => {
+                  const values = { ...previous[row.key] };
+                  if (selection) values[face.sourceAssetId] = selection;
+                  else delete values[face.sourceAssetId];
+                  return { ...previous, [row.key]: values };
+                });
+              }}>
+              <option value="">选择如何处理旧外观</option>
+              <option value="default">临时用新默认外观</option>
+              {current.project.assets.flatMap(asset => asset.kind === 'image' && asset.sha256 && !health?.[asset.id]
+                ? [<option key={asset.id} value={asset.id}>{asset.name}</option>] : [])}
+            </select>
+          </label>)}
+          {characterId && targetShot && targetLayer && workbench?.openCharacterAppearance &&
+            <Button variant="secondary" disabled={busy} onClick={() => {
+              shotStore.select(targetShot.id);
+              workbench.openCharacterAppearance?.({ shotId: targetShot.id, layerId: targetLayer.id, characterId });
+            }}>打开角色外观</Button>}
+          {row.dialogue && <Button variant="secondary" disabled={busy} onClick={() => {
+            shotStore.select(row.dialogue!.shotId);
+            dialogueSelectionStore.select(row.dialogue!.dialogueId);
+          }}>定位对白</Button>}
           {row.state === 'missing' && row.key.startsWith('file:') && actions.restoreAsset &&
             <Button variant="secondary" disabled={busy} onClick={() => void exclusive(async instance => {
               const result = await actions.restoreAsset!({ project: current.project, projectRoot: current.projectRoot,
@@ -109,7 +154,7 @@ export function GenesisCompletionPanel() {
               if (!result.ok) throw new Error(result.message);
               setChecked(undefined); setPreview(undefined); setStatus('已恢复原素材，引用未改动。');
             })}>选择原文件</Button>}
-        </li>)}
+        </li>; })}
       </ul>}
       <Button variant="secondary" disabled={busy || !visible.length} onClick={exactMatch}>匹配同名来源</Button>
       <Button variant="secondary" disabled={busy || !rows.some(row => Boolean(choices[row.key]))}
@@ -119,8 +164,8 @@ export function GenesisCompletionPanel() {
         {!!resolved.issues.length && <ul>{resolved.issues.map((message, index) => <li key={index}>{message}</li>)}</ul>}
         {resolved.batch.included.length > 0 && <>
           <Button variant="secondary" disabled={busy} onClick={() => {
-            const choice = resolved.batch.included.find(item => item.choice.kind !== 'character')?.choice;
-            const shot = choice && choice.kind !== 'character' ? choice.shotId : current.project.shots[0]?.id;
+            const choice = resolved.batch.included.find(item => 'shotId' in item.choice)?.choice;
+            const shot = choice && 'shotId' in choice ? choice.shotId : current.project.shots[0]?.id;
             if (shot && !actions.preview(resolved.batch.project, shot)) setStatus('请先关闭正在打开的预演。');
           }}>播放候选</Button>
           <Button disabled={busy} onClick={() => void exclusive(apply)}>确认合法项</Button>

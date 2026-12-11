@@ -133,12 +133,12 @@ export interface LegacyFaceReplacement {
 }
 
 function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>>(
-  project: Project, character: T, defaultAssetId: string, choices: Readonly<Record<string, string>>,
+  project: Project, character: T, defaultAssetId: string, choices: Readonly<Record<string, string>>, onlyAssetId?: string,
 ): { character: T; affected: LegacyFaceReplacement[] } {
   const template = character.mode === 'adaptive-parts' ? 'rig' : 'image';
   const sources = new Map<string, Set<string>>();
   const register = (assetId: string | undefined, label: string) => {
-    if (!assetId || assetId === defaultAssetId || !isBundledGenesisFace(image(project, assetId), template)) return;
+    if (!assetId || assetId === defaultAssetId || (onlyAssetId && onlyAssetId !== assetId) || !isBundledGenesisFace(image(project, assetId), template)) return;
     const labels = sources.get(assetId) ?? new Set<string>();
     labels.add(label);
     sources.set(assetId, labels);
@@ -173,6 +173,34 @@ function replaceBundledFaces<T extends Exclude<Character, { mode: 'composite' }>
   };
   return { affected, character: { ...character, ...(expressions ? { expressions } : {}),
     ...(mouth ? { mouthOpenAssetId: mouth } : {}), ...(mouthPoseSet ? { mouthPoseSet } : {}) } };
+}
+
+function genesisFaceDefault(character: CompatibleCharacter): string | undefined {
+  if (character.mode === 'single-image') return character.baseAssetId;
+  const head = character.parts.find(item => item.partId === character.faceBinding?.targetPartId);
+  const source = head && resolveCharacterPartVisualSource(head);
+  return source?.kind === 'image' ? source.assetId : undefined;
+}
+
+export function listGenesisFaceResources(project: Project, character: Character): readonly LegacyFaceReplacement[] {
+  if (character.mode === 'composite') return [];
+  const base = genesisFaceDefault(character);
+  return base ? replaceBundledFaces(project, character, base, {}).affected : [];
+}
+
+export function replaceGenesisFaceResource(project: Project, characterId: string, sourceAssetId: string, assetId: string): Project {
+  const role = project.characters.find(entry => entry.id === characterId);
+  if (!role || role.mode === 'composite') throw new Error('角色不存在或不支持此表情换源。');
+  const base = genesisFaceDefault(role);
+  if (!base) throw new Error('找不到角色的默认脸。');
+  const layers = [...project.shots.flatMap(shot => shot.layers), ...(project.shotTemplates ?? []).flatMap(item => item.snapshot.layers)];
+  if (layers.some(layer => layer.source.kind === 'character' && layer.source.characterId === role.id &&
+    (layer.locked || layer.characterAppearance || layer.characterPartOverrides || layer.shotMotion?.adaptiveBasis))) {
+    throw new Error('存在锁定、私有或冻结的出场，请在角色外观中检查，不会批量覆盖。');
+  }
+  const next = replaceBundledFaces(project, role, base, { [sourceAssetId]: assetId }, sourceAssetId);
+  if (!next.affected.length) throw new Error('原内置表情或口型已变化，请重新检查。');
+  return ProjectSchema.parse({ ...project, characters: project.characters.map(entry => entry.id === role.id ? next.character : entry) });
 }
 
 export interface CharacterAppearancePlan {

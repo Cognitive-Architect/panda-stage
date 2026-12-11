@@ -1,4 +1,4 @@
-import { verifyCreativeIntentAudio } from './verifyCreativeIntentAudio';
+import { verifyCreativeIntentMedia } from './verifyCreativeIntentMedia';
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CircleDashed, Copy, Plus, Trash2, X } from 'lucide-react';
 import {
@@ -42,7 +42,14 @@ export function CreativeIntentMarker({ intent, disabled, pixelsPerMs, onClick }:
 }
 
 function sourceId(source: CreativeIntentSource) {
-  return source.kind === 'audio' ? source.assetId : source.actionId;
+  switch (source.kind) {
+    case 'audio': return source.assetId;
+    case 'action': return source.actionId;
+    case 'motion':
+    case 'preset': return source.kind + ':' + source.presetId;
+    case 'segment': return 'segment:' + source.segmentId;
+    case 'recipe': return 'recipe:' + source.recipeId;
+  }
 }
 
 export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, suspended, onClose, onPreview }: {
@@ -114,13 +121,14 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
     try {
       guard();
       if (!binding?.plan || !selectedSource || checking) return;
-      if (selectedSource.kind === 'audio') {
-        setChecking(true);
-        await verifyCreativeIntentAudio(snapshot, selectedSource.assetId);
-        guard();
-        editorProjectStore.assertAssetNotDeleting(selectedSource.assetId);
-      }
       const plan = binding.plan;
+      if (instance === null) return;
+      if (plan.mediaAssetIds.length) {
+        setChecking(true);
+        await verifyCreativeIntentMedia(snapshot, instance, plan);
+        guard();
+        plan.mediaAssetIds.forEach(id => editorProjectStore.assertAssetNotDeleting(id));
+      }
       editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan), { label: '原位绑定安排' });
       onClose();
     } catch (reason) {
@@ -167,12 +175,21 @@ export function CreativeIntentEditor({ snapshot, shot, target, initialStartMs, s
           onChange={event => setOffset(event.target.value)} /></label>
         <label><input type="checkbox" disabled={checking} checked={shorten} onChange={event => setShorten(event.target.checked)} />允许缩短</label>
       </> : null}
-      {onPreview && binding?.plan ? <button type="button" disabled={!permitted || checking} onClick={() => {
-        try { guard(); onPreview(binding.plan.result, intent.startMs); }
-        catch (reason) { setError(reason instanceof Error ? reason.message : '无法预演。'); }
-      }}>预演</button> : null}
+      {onPreview && binding?.plan ? <button type="button" disabled={!permitted || checking} onClick={() => void (async () => {
+        try {
+          guard();
+          if (instance !== null && binding.plan.intent.kind === 'action' && binding.plan.mediaAssetIds.length) {
+            setChecking(true);
+            await verifyCreativeIntentMedia(snapshot, instance, binding.plan);
+            guard();
+          }
+          onPreview(binding.plan.result, intent.startMs);
+        } catch (reason) {
+          if (live.current) setError(reason instanceof Error ? reason.message : '无法预演。');
+        } finally { if (live.current) setChecking(false); }
+      })()}>预演</button> : null}
       <button type="button" disabled={!permitted || checking || !binding?.plan} onClick={() => void bind()}>
-        {checking ? '检查音频…' : binding?.plan && binding.plan.endMs !== intent.endMs ? `绑定 · 缩短至 ${binding.plan.endMs - intent.startMs}ms` : '确认绑定'}
+        {checking ? '检查来源…' : binding?.plan && binding.plan.endMs !== intent.endMs ? `绑定 · 缩短至 ${binding.plan.endMs - intent.startMs}ms` : '确认绑定'}
       </button>
     </div> : null}
     {!current ? <span role="alert">工程已变化，请重新打开该安排。</span> :
