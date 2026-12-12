@@ -47,7 +47,8 @@
           "src/domain/export-preparation.ts",
           "tests/integration/asset-import.test.ts",
           "tests/unit/export-preparation.test.ts",
-          "scripts/verify-issue827-dl04.cjs"
+          "scripts/verify-r06-export.cjs",
+          "https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/scripts/verify-issue827-dl04.cjs"
         ],
         "note": "静态图像可作背景或图层；支持范围不代表任意尺寸、颜色配置或损坏文件均可用。"
       },
@@ -112,7 +113,9 @@
           "src/domain/export-preparation.ts",
           "tests/integration/asset-import.test.ts",
           "tests/unit/asset-preview-audio-service.test.ts",
-          "scripts/verify-issue823-dl03.cjs"
+          "tests/unit/ffmpeg-audio-mux.test.ts",
+          "scripts/verify-r06-export.cjs",
+          "https://github.com/Cognitive-Architect/panda-stage/blob/9ae1a883ecd45c73aa78a0f6d57c7e71425c1c15/scripts/verify-issue823-dl03.cjs"
         ],
         "note": "镜头时间范围、源偏移和音量仍按 Project / 音频混合契约校验；本状态不代表扬声器音量或所有编码器变体均经人工验收。"
       },
