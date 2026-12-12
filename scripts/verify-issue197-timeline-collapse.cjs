@@ -14,7 +14,7 @@ const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue-197-timeline-collapse';
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-197',
+  'dist/verification/issue-197',
 );
 const projectRoot = path.join(
   acceptanceRoot,

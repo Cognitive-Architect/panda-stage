@@ -23,7 +23,7 @@ const {
 const repositoryRoot = path.resolve(__dirname, '..');
 const evidenceDirectory = path.join(
   repositoryRoot,
-  'docs/evidence/day-23',
+  'dist/verification/issue-47',
 );
 const rendererPath = path.join(
   repositoryRoot,
@@ -215,8 +215,8 @@ async function verifyIssue47() {
         unflipped.character.scaleY === flipped.character.scaleY,
       mirror,
       screenshots: [
-        'docs/evidence/day-23/production-unflipped.png',
-        'docs/evidence/day-23/production-flipped.png',
+        'dist/verification/issue-47/production-unflipped.png',
+        'dist/verification/issue-47/production-flipped.png',
       ],
     };
 

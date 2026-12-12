@@ -19,7 +19,7 @@ const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue-199-timeline-seek';
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-199',
+  'dist/verification/issue-199',
 );
 const projectRoot = path.join(
   acceptanceRoot,

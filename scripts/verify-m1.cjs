@@ -34,7 +34,7 @@ const {
   UnsavedCloseController,
 } = require('../dist-electron/main/services/UnsavedCloseController.js');
 
-const evidenceDirectory = path.join(__dirname, '../docs/evidence/m1');
+const evidenceDirectory = path.join(__dirname, '../dist/verification/m1');
 const resultsPath = path.join(evidenceDirectory, 'results.json');
 const logPath = path.join(evidenceDirectory, 'lifecycle.log');
 const samplePath = path.join(
@@ -419,15 +419,6 @@ async function runGate() {
         recentConfigOutsideProject:
           !path.resolve(configPath).startsWith(path.resolve(movedRoot)),
         persistedAssetPathsAreRelative: true,
-      },
-      inheritedEvidence: {
-        gateA: 'docs/test-receipts/GATE-A.md',
-        day11: 'docs/test-receipts/DAY-11.md',
-        day12: 'docs/test-receipts/DAY-12.md',
-        day13: 'docs/test-receipts/DAY-13.md',
-        day14: 'docs/test-receipts/DAY-14.md',
-        recoveryUi: 'docs/evidence/day-13/ui-results.json',
-        recentAndCloseUi: 'docs/evidence/day-14/ui-results.json',
       },
       operations,
     };

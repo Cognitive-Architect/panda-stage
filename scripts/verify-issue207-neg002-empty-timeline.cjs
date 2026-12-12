@@ -23,7 +23,7 @@ const acceptanceRoot = 'D:\\PandaStage-Acceptance\\issue-207-neg002';
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-207',
+  'dist/verification/issue-207',
 );
 const projectsParentDirectory = path.join(acceptanceRoot, 'projects');
 const newProjectName = 'issue207-neg002-empty';

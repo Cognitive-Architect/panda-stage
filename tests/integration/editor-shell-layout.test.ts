@@ -50,12 +50,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(styles).toMatch(/\.workbench-timeline \.timeline-ruler\s*\{[^}]*position: sticky;/u);
   });
 
-  it('lets the retained Day24 Electron diagnostic exit explicitly', () => {
-    const day24Receipt = readSource('scripts/verify-day24.cjs');
-    expect(day24Receipt).toContain('.then(() => app.exit(0))');
-    expect(day24Receipt).not.toContain('.then(() => app.quit())');
-  });
-
   it('keeps CanvasWorkspace central and retires the left compatibility entry', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
     const left = readSource('src/renderer/shell/LeftWorkspace.tsx');
