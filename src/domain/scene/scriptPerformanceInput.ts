@@ -444,6 +444,10 @@ function parsePerformanceDirectiveLine(
     );
   }
 
+  if (/^已移除对白 \d+$/u.test(parts[0])) {
+    return makeIssue('PERFORMANCE_MALFORMED', `第 ${line.lineNumber} 行的原对白已移除，请重新指定对白或使用镜头时间。`,
+      null, parts[1], ACTION_BY_LABEL[parts[1]!] ?? null);
+  }
   const independent = /^镜头时间\s*=\s*(.+)$/u.exec(parts[0]);
   const shotTimeMs = independent ? parseSignedMs(independent[1]!) : null;
   const dialogueOrdinal = /^\d+$/u.test(parts[0]) ? Number(parts[0]) : null;
@@ -482,6 +486,8 @@ function parsePerformanceDirectiveLine(
       const val = token.slice(eqIndex + 1).trim();
       if (key === '目标') {
         targetSlot = parsePerformanceTarget(val);
+        if (/^已移除(?:角色|道具)\d+$/u.test(val))
+          return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行的原对象已移除或无法确认，请重新选择目标。`);
         if (!targetSlot) return makeIssue('PERFORMANCE_EMPTY_TARGET', `第 ${line.lineNumber} 行目标须为「角色1」或「道具1」等镜头对象。`);
         continue;
       }

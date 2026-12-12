@@ -17,9 +17,34 @@ function assetRef(layer: Layer | undefined): ScenePropRef | undefined {
   return undefined;
 }
 
+export function templateSceneSlots(shot: Pick<Shot, 'layers' | 'backgroundLayerId'>) {
+  return {
+    cast: shot.layers.filter(layer => layer.source.kind === 'character'),
+    props: shot.layers.filter(layer => layer.id !== shot.backgroundLayerId && assetRef(layer) !== undefined),
+  };
+}
+
 function resourceName(project: Project, ref: ScenePropRef | undefined, fallback: string) {
   return (ref?.kind === 'image' ? project.assets.find(item => item.id === ref.assetId)?.name :
     ref?.kind === 'animation' ? project.animations.find(item => item.id === ref.animationId)?.name : undefined) ?? fallback;
+}
+
+const templateRoleId = (layer: Layer) => layer.source.kind === 'character' ? layer.source.characterId : undefined;
+
+export function describeTemplateScene(project: Project, shot: Pick<Shot, 'layers' | 'backgroundLayerId'>, draft: SceneDraftBlock) {
+  const slots = templateSceneSlots(shot);
+  const cast = slots.cast.map((layer, index) => ({
+    index,
+    name: project.characters.find(item => item.id === templateRoleId(layer))?.name ?? layer.name,
+    expressionName: undefined, explicitPosition: undefined,
+  }));
+  const props = slots.props.map((layer, index) => ({
+    index, name: resourceName(project, assetRef(layer), layer.name), explicitPosition: undefined,
+  }));
+  return { ...draft,
+    cast: [...cast, ...draft.cast.map((item, index) => ({ ...item, index: index + cast.length }))],
+    props: [...props, ...draft.props.map((item, index) => ({ ...item, index: index + props.length }))],
+  };
 }
 
 export function findSceneTemplate(project: Project, draft: SceneDraftBlock, choice?: SceneBlockOverrides): ShotTemplate | undefined {
@@ -93,25 +118,16 @@ export function planTemplateScene(
     project = layerService.setBackground(added.project, shotId, added.layer.id);
   });
 
-  const inheritedCast = created.layers.filter(layer => layer.source.kind === 'character');
-  const inheritedProps = created.layers.filter(layer => layer.id !== created.backgroundLayerId && assetRef(layer) !== undefined);
-  const names = (layer: Layer) => layer.source.kind === 'character' ? layer.source.characterId : undefined;
+  const { cast: inheritedCast, props: inheritedProps } = templateSceneSlots(created);
   const cast: PlannedSceneCastItem[] = [];
   const props: PlannedScenePropItem[] = [];
   const castLayerIdsByCharacterId: Record<string, string[]> = {};
-  const templateCast = inheritedCast.map((layer, index) => ({
-    index, name: project.characters.find(item => item.id === names(layer))?.name ?? layer.name,
-    expressionName: undefined, explicitPosition: undefined,
-  }));
-  const templateProps = inheritedProps.map((layer, index) => ({ index, name: resourceName(project, assetRef(layer), layer.name), explicitPosition: undefined }));
-  const castSpecs = [...templateCast, ...draft.cast.map((item, index) => ({ ...item, index: index + templateCast.length }))];
-  const propSpecs = [...templateProps, ...draft.props.map((item, index) => ({ ...item, index: index + templateProps.length }))];
-  const editedDraft = { ...draft, backgroundName: draft.backgroundName ??
-    (inheritedBackground && originalBackground ? resourceName(project, oldBackgroundRef, originalBackground.name) : null), cast: castSpecs, props: propSpecs };
+  const editedDraft = { ...describeTemplateScene(project, created, draft), backgroundName: draft.backgroundName ??
+    (inheritedBackground && originalBackground ? resourceName(project, oldBackgroundRef, originalBackground.name) : null) };
   const stagePoint = { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT * 0.72 };
-  for (const slot of castSpecs) {
+  for (const slot of editedDraft.cast) {
     const refLayer = inheritedCast[slot.index];
-    const originalActorId = refLayer && names(refLayer);
+    const originalActorId = refLayer && templateRoleId(refLayer);
     const override = choice?.cast?.[slot.index];
     let match = resolveCharacterMatch(project, slot.index, slot.name, slot.expressionName,
       override ?? (originalActorId ? { characterId: originalActorId } : undefined));
@@ -174,7 +190,7 @@ export function planTemplateScene(
     cast.push({ index: slot.index, match, layerId, ...(point ? { explicitPosition: point } : {}) });
   }
 
-  for (const slot of propSpecs) {
+  for (const slot of editedDraft.props) {
     const refLayer = inheritedProps[slot.index];
     const inherited = assetRef(refLayer);
     const override = choice?.props?.[slot.index];

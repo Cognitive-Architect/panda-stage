@@ -1,6 +1,7 @@
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import type { Project } from '../models/project';
 import { type GenesisActorInput, GENESIS_ACTOR_COLORS } from '../services/GenesisActorService';
+import { findSceneTemplate, templateSceneSlots } from './templateScene';
 import type { ScenePlanOverrides } from './scenePlanner';
 import { normalizeSceneResourceName, resolveBackgroundMatch, resolveCharacterMatch, resolvePropMatch } from './sceneResolver';
 import { parseScriptSceneInput, SCRIPT_NARRATOR_KEYWORD } from './scriptPerformanceInput';
@@ -25,13 +26,16 @@ export function collectGenesisSceneNeeds(
   for (const block of blocks) {
     const choice = overrides[block.index];
     const name = normalizeSceneResourceName(choice?.shotName ?? block.shotName);
-    const duration = choice?.durationMs ?? block.durationMs;
+    const template = findSceneTemplate(project, block, choice);
+    if ((block.templateName || choice?.templateId) && !template) continue;
+    const inheritedSlots = template && templateSceneSlots(template.snapshot);
+    const duration = choice?.durationMs ?? (template && !block.durationExplicit ? template.snapshot.durationMs : block.durationMs);
     if (choice?.included === false || !name || names.has(name) ||
       !Number.isSafeInteger(duration) || duration < SHOT_MIN_DURATION_MS) continue;
     names.add(name);
     for (const slot of block.cast) {
       const key = normalizeSceneResourceName(slot.name);
-      if (roles.has(key) || key === SCRIPT_NARRATOR_KEYWORD || choice?.cast?.[slot.index] !== undefined ||
+      if (roles.has(key) || key === SCRIPT_NARRATOR_KEYWORD || choice?.cast?.[slot.index + (inheritedSlots?.cast.length ?? 0)] !== undefined ||
         slot.name.length > 100 || resolveCharacterMatch(project, slot.index, slot.name, slot.expressionName).status !== 'missing') continue;
       roles.set(key, {
         name: slot.name, template: slot.genesisTemplate ?? 'rig',
@@ -45,7 +49,7 @@ export function collectGenesisSceneNeeds(
     }
     for (const slot of block.props) {
       const prop = GENESIS_PROPS.find(entry => normalizeSceneResourceName(slot.name) === entry);
-      if (prop && choice?.props?.[slot.index] === undefined &&
+      if (prop && choice?.props?.[slot.index + (inheritedSlots?.props.length ?? 0)] === undefined &&
         resolvePropMatch(project, slot.index, slot.name).status === 'missing') {
         scenery.set(prop, { kind: 'prop', name: prop });
       }

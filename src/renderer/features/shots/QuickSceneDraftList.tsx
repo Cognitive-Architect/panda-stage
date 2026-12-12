@@ -1,7 +1,7 @@
 import { useMemo, useRef } from 'react';
 import { ArrowDown, ArrowUp, Copy, Plus, Trash2 } from 'lucide-react';
 import { parseScriptSceneInput, SHOT_MIN_DURATION_MS } from '../../../domain';
-import { changeQuickSceneField, moveQuickSceneDraft, rebaseQuickSceneDirectives, suggestQuickSceneName, type QuickSceneDraft } from './quickSceneDraft';
+import { changeQuickSceneField, moveQuickSceneDraft, suggestQuickSceneName, type QuickSceneDraft } from './quickSceneDraft';
 
 interface Props {
   readonly rows: readonly QuickSceneDraft[];
@@ -25,7 +25,7 @@ export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, i
   const insert = (text: string, index: number, sourceId?: string) => {
     const row = { id: createId(), text };
     const clone = sourceId ? { sourceId, draftId: row.id } : undefined;
-    onChange(rebaseQuickSceneDirectives(rows, [...rows.slice(0, index), row, ...rows.slice(index)], clone), clone);
+    onChange([...rows.slice(0, index), row, ...rows.slice(index)], clone);
     onSelect(row.id);
   };
 
@@ -50,7 +50,7 @@ export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, i
             if (!dragged.current || disabled) return;
             event.preventDefault();
             const rect = event.currentTarget.getBoundingClientRect();
-            onChange(rebaseQuickSceneDirectives(rows, moveQuickSceneDraft(rows, dragged.current, row.id, event.clientY >= rect.top + rect.height / 2)));
+            onChange(moveQuickSceneDraft(rows, dragged.current, row.id, event.clientY >= rect.top + rect.height / 2));
             dragged.current = null;
           }}>
           <input type="checkbox" aria-label={`纳入 ${name}`} checked={included(index + 1)}
@@ -58,13 +58,13 @@ export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, i
           <button type="button" className="auto-scene-preview-trigger" onClick={() => onSelect(row.id)}>{name}{drafts[index]?.templateName && <small> · 模板</small>}</button>
           {row.id === selectedId && <>
             <button type="button" aria-label="上移草稿" disabled={disabled || index === 0}
-              onClick={() => onChange(rebaseQuickSceneDirectives(rows, moveQuickSceneDraft(rows, row.id, rows[index - 1]!.id, false)))}><ArrowUp aria-hidden size={14} /></button>
+              onClick={() => onChange(moveQuickSceneDraft(rows, row.id, rows[index - 1]!.id, false))}><ArrowUp aria-hidden size={14} /></button>
             <button type="button" aria-label="下移草稿" disabled={disabled || index + 1 === rows.length}
-              onClick={() => onChange(rebaseQuickSceneDirectives(rows, moveQuickSceneDraft(rows, row.id, rows[index + 1]!.id, true)))}><ArrowDown aria-hidden size={14} /></button>
+              onClick={() => onChange(moveQuickSceneDraft(rows, row.id, rows[index + 1]!.id, true))}><ArrowDown aria-hidden size={14} /></button>
             <button type="button" aria-label="复制草稿" disabled={disabled || !draft}
               onClick={() => insert(changeQuickSceneField(row.text, '镜头', suggestQuickSceneName(`${name} 副本`, names)), index + 1, row.id)}><Copy aria-hidden size={14} /></button>
             <button type="button" aria-label="删除草稿" disabled={disabled}
-              onClick={() => onChange(rebaseQuickSceneDirectives(rows, rows.filter(other => other.id !== row.id)))}><Trash2 aria-hidden size={14} /></button>
+              onClick={() => onChange(rows.filter(other => other.id !== row.id))}><Trash2 aria-hidden size={14} /></button>
           </>}
         </li>;
       })}

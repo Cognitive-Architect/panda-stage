@@ -11,7 +11,8 @@ import type {
 export interface GenesisScriptActions {
   plan(request: GenesisScriptPlanRequest): Promise<GenesisScriptPlanResponse>;
   commit(request: GenesisScriptCommitRequest, label: string,
-    present: (shotId: string, project: Project) => boolean): Promise<GenesisScriptCommitResponse>;
+    present: (shotId: string, project: Project) => boolean,
+    settled?: (response: GenesisScriptCommitResponse) => void): Promise<GenesisScriptCommitResponse>;
   chooseAppearance?(request: ProjectResourceImportChooseRequest): Promise<ProjectResourceImportChooseResponse>;
   applyAppearance?(request: ExternalAppearanceApplyRequest): Promise<ExternalAppearanceApplyResponse>;
   restoreAsset?(request: GenesisRestoreRequest): Promise<GenesisRestoreResponse>;

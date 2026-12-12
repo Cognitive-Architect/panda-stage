@@ -78,6 +78,7 @@ export const GenesisScriptPlanRequestSchema = AssetImportProjectRequestSchema.ex
   dialogueDurationByOrdinal: z.record(RowIndex, Ms.min(1)).optional(),
   excludedDirectiveIds: z.array(RowId).max(1024).optional(),
   previousDialogueRows: z.array(DraftRow).max(4000).optional(),
+  previousDialogueRowsAreMapped: z.boolean().optional(),
   update: GenesisScriptUpdateRequestSchema.optional(),
 }).strict();
 

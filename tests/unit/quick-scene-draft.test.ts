@@ -31,3 +31,13 @@ it('keeps each action attached to its dialogue when drafts are reordered', () =>
   expect(reorderedSecond?.text).toContain('表演：1｜抖动');
   expect(reorderedFirst?.text).toContain('表演：2｜抖动');
 });
+
+it('preserves the original second cue on insertion elsewhere and makes deleted cues explicit', () => {
+  const a = { id: 'a', text: '镜头：甲\n对白：旁白：甲。' };
+  const b = { id: 'b', text: '镜头：乙\n对白：\n旁白：第一句。\n旁白：第二句。\n表演：3｜抖动' };
+  const withLine = { ...a, text: a.text + '\n旁白：新的一句。' };
+  const expanded = rebaseQuickSceneDirectives([a, b], [withLine, b]);
+  expect(expanded[1]?.text).toContain('表演：4｜抖动');
+  const reduced = rebaseQuickSceneDirectives(expanded, [withLine, { ...expanded[1]!, text: expanded[1]!.text.replace('旁白：第二句。\n', '') }]);
+  expect(reduced[1]?.text).toContain('已移除对白 4｜抖动');
+});

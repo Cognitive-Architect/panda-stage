@@ -1,4 +1,4 @@
-import { findSceneTemplate, planTemplateScene } from './templateScene';
+import { describeTemplateScene, findSceneTemplate, planTemplateScene } from './templateScene';
 import { PROJECT_HEIGHT, PROJECT_WIDTH, SHOT_MIN_DURATION_MS } from '../constants';
 import {
   applyStandingPlacement,
@@ -481,11 +481,12 @@ export function planAutoScenes(
       });
     }
 
+    const displayDraft = template ? describeTemplateScene(project, template.snapshot, draft) : draft;
     const castDrafts: {
       index: number;
       match: ResolvedCharacterMatch;
       explicitPosition?: SceneManualPoint;
-    }[] = draft.cast.map((entry, idx) => {
+    }[] = displayDraft.cast.map((entry, idx) => {
       const match = resolveCharacterMatch(
         project,
         entry.index,
@@ -495,7 +496,7 @@ export function planAutoScenes(
       );
       const explicitPosition =
         blockOverride?.castPositions?.[entry.index] ?? entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
-      if (match.message && match.status !== 'skipped') {
+      if (!template && match.message && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
           scope: 'cast',
@@ -514,14 +515,14 @@ export function planAutoScenes(
       index: number;
       match: ResolvedPropMatch;
       explicitPosition?: SceneManualPoint;
-    }[] = draft.props.map((entry) => {
+    }[] = displayDraft.props.map((entry) => {
       const match = resolvePropMatch(
         project,
         entry.index,
         entry.name,
         blockOverride?.props?.[entry.index],
       );
-      if (match.message && match.status !== 'matched' && match.status !== 'skipped') {
+      if (!template && match.message && match.status !== 'matched' && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
           scope: 'prop',
@@ -537,7 +538,7 @@ export function planAutoScenes(
       skippedCount += 1;
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: false,
         applicable: false,
         shotName,
@@ -589,7 +590,7 @@ export function planAutoScenes(
       blockedCount += 1;
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: true,
         applicable: false,
         shotName,
@@ -848,7 +849,7 @@ export function planAutoScenes(
       });
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: true,
         applicable: false,
         shotName,

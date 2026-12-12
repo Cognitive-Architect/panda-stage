@@ -100,6 +100,7 @@ export interface ScriptPerformanceOverrides {
 export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
   /** Previous session dialogue draft rows so `draftRowId` stays stable across edits. */
   readonly previousDialogueRows?: readonly StableDialogueDraftRow[];
+  readonly previousDialogueRowsAreMapped?: boolean;
   readonly overrides?: ScriptPerformanceOverrides;
   /**
    * When true, shots are extended via `ShotService.setDuration` if a performance
@@ -517,6 +518,7 @@ export function planScriptPerformance(
     options.previousDialogueRows ?? [],
     dialogueSeeds,
     options.createDraftRowId,
+    options.previousDialogueRowsAreMapped,
   );
   const draftRowIdByOrdinal = new Map<number, string>();
   parsed.dialogues.forEach((line, index) => {
@@ -1796,6 +1798,7 @@ export function applyScriptPerformancePlan(
   const replanned = planScriptPerformance(currentProject, plan.rawInput, {
     ...options,
     previousDialogueRows: plan.dialogueDraftRows,
+    previousDialogueRowsAreMapped: true,
     overrides: plan.overrides,
     extendShotForPerformance: plan.extendShotForPerformance,
     speechPace: plan.speechPace,

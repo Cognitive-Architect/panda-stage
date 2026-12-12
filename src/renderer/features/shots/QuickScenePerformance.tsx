@@ -68,7 +68,11 @@ export function QuickScenePerformance({ block, project, disabled, onAppend }: Pr
         if (anchored && time) parts.push(`偏移=${time}ms`);
         if (!camera && target) parts.push(`目标=${target}`);
         if (duration) parts.push(`时长=${duration}ms`);
-        if (action === 'move') parts.push(safeText(data.get('x')), safeText(data.get('y')));
+        if (action === 'move') {
+          const x = safeText(data.get('x')), y = safeText(data.get('y'));
+          if (!x || !y) return;
+          parts.push(`x=${x}`, `y=${y}`);
+        }
         if (action === 'scale') parts.push(safeText(data.get('scale')));
         if (action === 'shake') {
           for (const key of ['幅度X', '幅度Y', '频率']) {

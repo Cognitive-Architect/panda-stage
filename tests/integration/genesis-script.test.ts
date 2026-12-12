@@ -553,3 +553,38 @@ it('persists a mixed quick batch with independent template copies and a real pen
   expect(editor.undo()).toBe(true);
   expect(editor.getSnapshot()?.project.shots).toHaveLength(before.project.shots.length);
 });
+
+it('provisions new template cast and props using the combined planned slots rather than inherited overrides', async () => {
+  const { root, editor, projects, scripts, sync, capture } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const create = async (input: Parameters<typeof scripts.plan>[0]) => {
+    const plan = scripts.plan(input);
+    if (!plan.ok) throw new Error(plan.message);
+    const placed = await controller.startScript({ ...capture(), token: plan.token, allowPartialConfirm: false },
+      sync, request => scripts.commit(request), '验证模板对象', () => true);
+    if (!placed.ok) throw new Error(placed.message);
+    return placed;
+  };
+  const initial = await create({ ...capture(), script: '镜头：原咖啡店\n出场：老板[整图]\n道具：圆凳' });
+  editor.updateProject(new ShotService().saveShotTemplate(initial.project, initial.firstShotId, { name: '店面布局' }), '保存模板');
+  await sync();
+  const before = capture();
+  const template = before.project.shotTemplates![0]!;
+  const history = editor.history.getSnapshot().undoCount;
+  const placed = await create({ ...before, pendingUnvoiced: true,
+    script: '镜头：新店面\n模板：店面布局\n出场：主角[整图]、不建此角色[整图]\n道具：方箱\n对白：主角：开始营业。\n表演：镜头时间=100ms｜移动｜目标=道具2｜x=202.5｜y=300',
+    scene: { 1: { templateId: template.id, cast: { 0: 'skip', 2: 'skip' }, props: { 0: 'skip' }, propPositions: { 1: { x: 123, y: 420 } } } },
+  });
+  const reopened = (await projects.openReadOnly(root)).project;
+  const shot = reopened.shots.find(row => row.id === placed.firstShotId)!;
+  const actor = reopened.characters.find(row => row.name === '主角');
+  expect(shot.dialogues).toEqual([expect.objectContaining({ characterId: actor?.id, startMs: 0, endMs: 0 })]);
+  expect(reopened.characters.some(row => row.name === '不建此角色')).toBe(false);
+  const moved = shot.layers.find(row => row.id === shot.timelineEvents[0]?.layerId);
+  expect(moved?.source).toEqual({ kind: 'asset', assetId: reopened.assets.find(row => row.name === '方箱')?.id });
+  expect(moved).toMatchObject({ x: 123, y: 420 });
+  expect(reopened.shotTemplates).toEqual(before.project.shotTemplates);
+  expect(editor.history.getSnapshot().undoCount).toBe(history + 1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project.shots).toEqual(before.project.shots);
+});

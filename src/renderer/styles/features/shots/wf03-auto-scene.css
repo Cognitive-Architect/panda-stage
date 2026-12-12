@@ -228,3 +228,6 @@
 }
 .quick-scene-template-grid button { min-width: 0; overflow-wrap: anywhere; }
 .quick-scene-template-grid .shot-thumbnail { width: 100%; }
+
+/* Keep the normal panel layout while locking all native draft inputs on save. */
+.auto-scene-draft-controls { display: contents; }

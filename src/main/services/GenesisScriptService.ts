@@ -121,6 +121,7 @@ export class GenesisScriptService {
       const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
       const baseOptions = {
         previousDialogueRows: request.previousDialogueRows,
+        previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         extendShotForPerformance: request.extendShotForPerformance,
