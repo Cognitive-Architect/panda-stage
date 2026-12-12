@@ -97,6 +97,13 @@ const pandaStageApi = {
     saveTemplate: invokeContract(projectInvoke.saveTemplate),
   },
   assets: {
+    createGenesisActor: invokeContract(assetsInvoke.createGenesisActor),
+    genesisHealth: invokeContract(assetsInvoke.genesisHealth),
+    genesisRestore: invokeContract(assetsInvoke.genesisRestore),
+    planGenesisVisual: invokeContract(assetsInvoke.planGenesisVisual),
+    commitGenesisVisual: invokeContract(assetsInvoke.commitGenesisVisual),
+    planGenesisScript: invokeContract(assetsInvoke.planGenesisScript),
+    commitGenesisScript: invokeContract(assetsInvoke.commitGenesisScript),
     choose: invokeContract(assetsInvoke.choose),
     /**
      * The only method that accepts `File` objects: the trusted preload turns
@@ -144,6 +151,9 @@ const pandaStageApi = {
     chooseSource: invokeContract(projectResourceImportInvoke.chooseSource),
     preview: invokeContract(projectResourceImportInvoke.preview),
     apply: invokeContract(projectResourceImportInvoke.apply),
+    readAppearance: invokeContract(projectResourceImportInvoke.readAppearance),
+    planAppearance: invokeContract(projectResourceImportInvoke.planAppearance),
+    applyAppearance: invokeContract(projectResourceImportInvoke.applyAppearance),
   },
   recentProjects: {
     list: () => invokeContract(recentProjectsInvoke.list)({}),

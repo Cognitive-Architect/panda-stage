@@ -1,0 +1,59 @@
+// @vitest-environment happy-dom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ProjectSchema, editCreativeIntent } from '../../src/domain';
+import { GenesisCompletionPanel } from '../../src/renderer/features/assets/GenesisCompletionPanel';
+import { GenesisScriptContext } from '../../src/renderer/features/shots/GenesisScriptContext';
+import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { IDS, buildProject } from './domain/testProject';
+
+let detach: (() => void) | undefined;
+afterEach(() => {
+  detach?.();
+  editorProjectStore.clear();
+  vi.unstubAllGlobals();
+});
+
+it('previews an explicitly selected visual without a write and confirms it alone from the resource panel', async () => {
+  const seed = buildProject();
+  const project = ProjectSchema.parse({ ...seed, shots: seed.shots.map(shot => ({
+    ...shot, layers: shot.layers.map(layer => layer.id === IDS.layerAsset
+      ? { ...layer, locked: false, name: '待完善道具', visualPlaceholder: true } : layer),
+  })) });
+  const b = editCreativeIntent(project, IDS.shot, { kind: 'create', intent: { kind: 'sfx', name: '待绑定音效', startMs: 0, endMs: 250 } });
+  editorProjectStore.open('/test/genesis-completion', b.project);
+  const initial = editorProjectStore.getSnapshot()!;
+  const genesisHealth = vi.fn(async ({ assetIds }: { assetIds: string[] }) =>
+    ({ ok: true, health: Object.fromEntries(assetIds.map(id => [id, 'ready'])) }));
+  const preview = vi.fn(() => true);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('pandaStage', { assets: { genesisHealth } });
+  const element = document.createElement('div');
+  document.body.append(element);
+  const root = createRoot(element);
+  detach = () => { act(() => root.unmount()); element.remove(); detach = undefined; };
+  act(() => root.render(createElement(GenesisScriptContext.Provider, {
+    value: { plan: vi.fn(), commit: vi.fn(), preview },
+  }, createElement(GenesisCompletionPanel))));
+  const click = (name: string) => act(async () => {
+    const button = [...element.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === name);
+    expect(button).toBeDefined();
+    button!.click();
+  });
+  await click('完善素材');
+  const select = element.querySelector<HTMLSelectElement>('select[aria-label="待完善道具的来源"]')!;
+  expect(select).toBeDefined();
+  act(() => { select.selectedIndex = 1; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  await click('检查并预演所选');
+  await click('播放候选');
+  expect(preview).toHaveBeenCalledOnce();
+  expect(editorProjectStore.getSnapshot()).toBe(initial);
+  await click('确认合法项');
+  const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+  expect(after.layers.find(layer => layer.id === IDS.layerAsset)?.visualPlaceholder).toBeUndefined();
+  expect(after.creativeIntents).toMatchObject([{ id: b.intentId }]);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  act(() => editorProjectStore.undo());
+  expect(editorProjectStore.getSnapshot()!.project).toEqual(initial.project);
+});

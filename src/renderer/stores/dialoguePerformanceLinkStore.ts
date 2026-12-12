@@ -99,12 +99,15 @@ export class DialoguePerformanceLinkStore {
 
   capture(
     projectId: string,
-    rows: readonly PlannedPerformanceRow[],
+    rows: readonly Pick<PlannedPerformanceRow, 'status' | 'shotId' | 'dialogueId' | 'layerId' | 'eventIds' | 'motionKeys' | 'motionKeyTimes' | 'anchorCoverage'>[],
     project?: Project,
   ): void {
     this.ensureProject(projectId);
     const readyRows = rows.filter(
-      (row) => row.status === 'ready' && row.dialogueId && row.shotId,
+      // Skipped persistent targets (including zero safe keys) must not regain
+      // transient ownership until reload.
+      (row) => row.status === 'ready' && row.dialogueId && row.shotId && !row.anchorCoverage &&
+        !project?.shots.find(shot => shot.id === row.shotId)?.dialogueAnchors?.some(anchor => anchor.dialogueId === row.dialogueId),
     );
     const touchedShots = new Set(readyRows.map((row) => row.shotId!));
     // Replace only the regenerated shots; other shots keep their links.

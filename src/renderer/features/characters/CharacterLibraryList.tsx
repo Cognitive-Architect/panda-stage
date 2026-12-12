@@ -21,6 +21,7 @@ export interface CharacterLibraryBrowseState {
   query: string;
   rename: CharacterNameDraft | null;
   selectedId: string | null;
+  placeholderOnly?: boolean;
   scrollTop: number;
 }
 
@@ -43,13 +44,17 @@ interface CharacterLibraryListProps {
   onPlace(id: string): void;
   onRename(id: string, name: string): void;
   onDelete(id: string): void;
+  onPromote?(id: string): void;
+  onReplaceAppearance?(id: string): boolean;
+  onDragCharacter?(id: string, dataTransfer: DataTransfer): boolean;
 }
 
 export function CharacterLibraryList({
   characters, projectKey, browseState, selectedId, visible, hasCurrentShot, thumbnails, onThumbnailError,
-  onSelect, onEdit, onPlace, onRename, onDelete,
+  onSelect, onEdit, onPlace, onRename, onDelete, onPromote, onReplaceAppearance, onDragCharacter,
 }: CharacterLibraryListProps): React.JSX.Element {
   const saved = browseState?.current?.projectKey === projectKey ? browseState.current : null;
+  const [placeholderOnly, setPlaceholderOnly] = useState(saved?.placeholderOnly ?? false);
   const [query, setQuery] = useState(saved?.query ?? '');
   const [storedRename, setRename] = useState(saved?.rename ?? null);
   const rename = characters.some((character) => character.id === storedRename?.id) ? storedRename : null;
@@ -61,11 +66,12 @@ export function CharacterLibraryList({
   const returnFocusId = useRef<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const scrollTopRef = useRef<number>(saved ? Math.max(0, saved.scrollTop) : 0);
-  const latestBrowseRef = useRef({ query, rename, selectedId: validSelectedId });
-  latestBrowseRef.current = { query, rename, selectedId: validSelectedId };
+  const latestBrowseRef = useRef({ query, rename, selectedId: validSelectedId, placeholderOnly });
+  latestBrowseRef.current = { query, rename, selectedId: validSelectedId, placeholderOnly };
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const visibleCharacters = characters.filter((character) =>
-    character.name.toLocaleLowerCase().includes(normalizedQuery) || character.id === rename?.id,
+    ((!placeholderOnly || character.appearanceStatus === 'placeholder') &&
+      character.name.toLocaleLowerCase().includes(normalizedQuery)) || character.id === rename?.id,
   );
 
   const focusRow = (id: string): void => {
@@ -86,10 +92,11 @@ export function CharacterLibraryList({
         query,
         rename,
         selectedId: validSelectedId,
+        placeholderOnly,
         scrollTop: scrollTopRef.current,
       };
     }
-  }, [browseState, projectKey, query, rename, storedRename, validSelectedId]);
+  }, [browseState, projectKey, query, rename, storedRename, validSelectedId, placeholderOnly]);
 
   useLayoutEffect(() => {
     if (!visible) return undefined;
@@ -126,9 +133,13 @@ export function CharacterLibraryList({
     <aside aria-label="角色列表" className="character-library-list" data-testid={visible ? 'character-list-view' : undefined} hidden={!visible} ref={listRef}>
       <input aria-label="搜索角色" className="character-library-search" onChange={(event) => setQuery(event.currentTarget.value)}
         placeholder="搜索角色" ref={searchRef} type="search" value={query} />
+      {(placeholderOnly || characters.some(c => c.appearanceStatus === 'placeholder')) && (
+        <label className="character-library-empty"><input type="checkbox" checked={placeholderOnly}
+          onChange={event => setPlaceholderOnly(event.target.checked)} /> 只看替身</label>
+      )}
       {visibleCharacters.length === 0 && (
         <p className="character-library-empty" data-testid="character-empty-state">
-          {normalizedQuery ? '没有匹配的角色' : '暂无角色，点击 + 新建'}
+          {placeholderOnly || normalizedQuery ? '没有匹配的角色' : '暂无角色，点击 + 新建'}
         </p>
       )}
       {visibleCharacters.map((character) => {
@@ -154,6 +165,12 @@ export function CharacterLibraryList({
         const commands: AssetObjectCommand[] = [
           { id: 'edit', label: '编辑', run: edit },
           { id: 'place', label: '加入当前镜头', reason: hasCurrentShot ? undefined : '请先选择镜头', run: () => onPlace(id) },
+          ...(onReplaceAppearance && character.appearanceStatus === 'placeholder' && character.mode !== 'composite' ? [
+            { id: 'replace-appearance', label: '兼容换源', run: () => onReplaceAppearance(id) },
+          ] : []),
+          ...(onPromote && character.appearanceStatus === 'placeholder' ? [
+            { id: 'promote', label: '转为正式角色', run: () => onPromote(id) },
+          ] : []),
           { id: 'rename', label: '重命名', run: beginRename },
           { id: 'delete', label: '删除', danger: true, run: () => onDelete(id) },
         ];
@@ -169,6 +186,8 @@ export function CharacterLibraryList({
                 className="character-library-row"
                 data-asset-browser-target=""
                 data-character-id={id}
+                draggable={Boolean(hasCurrentShot && onDragCharacter)}
+                onDragStart={(event) => { if (!onDragCharacter?.(id, event.dataTransfer)) event.preventDefault(); }}
                 onClick={() => onSelect(id)}
                 onDoubleClick={edit}
                 onKeyDown={(event) => {
@@ -186,7 +205,7 @@ export function CharacterLibraryList({
                 <CharacterAvatar character={character} className="character-library-avatar" fallbackAssetId={fallbackAssetId}
                   onThumbnailError={onThumbnailError} thumbnail={avatarAssetId ? thumbnails[avatarAssetId] : undefined} />
                 <strong>{name}</strong>
-                <small>{character.mode === 'adaptive-parts' ? `${character.parts.length} 零件` : `${character.expressions.length} 表情`}</small>
+                <small>{character.appearanceStatus === 'placeholder' ? '替身 · ' : ''}{character.mode === 'adaptive-parts' ? `${character.parts.length} 零件` : `${character.expressions.length} 表情`}</small>
               </button>
             </AssetObjectMenu>
             {rename?.id === id && visible && <div ref={renameInput}>

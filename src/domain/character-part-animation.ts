@@ -1,3 +1,4 @@
+import { resolveEffectiveRig } from './selectors/layerCharacterAppearance';
 import { invertAffineMatrix, multiplyAffineMatrices } from '../shared/affine-matrix';
 import { characterPartSourceBounds } from './geometry/characterPartLayout';
 import {
@@ -36,7 +37,7 @@ export function createCharacterPartAnimationClip(project: Project, shotId: strin
   if (!character || character.mode !== 'adaptive-parts') throw new Error('Animation requires an Adaptive Parts Character.');
   // Re-entering animation must not silently recapture Library changes.
   if (hasAdaptiveBasis(layer.shotMotion)) return structuredClone(layer.shotMotion);
-  return { ...captureCharacterPartAnimationBasis(project, character, layerId), tracks: layer.shotMotion?.tracks ?? [] };
+  return { ...captureCharacterPartAnimationBasis(project, resolveEffectiveRig(character, layer), layerId), tracks: layer.shotMotion?.tracks ?? [] };
 }
 
 export function captureCharacterPartAnimationBasis(project: Project, character: AdaptivePartsCharacter, layerId: string): AdaptiveShotMotion {

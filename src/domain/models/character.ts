@@ -1097,7 +1097,7 @@ const ExpressionTalkingShape = {
 const CurrentCharacterActionsShape = {
   actions: z.array(CharacterActionV37Schema).max(64).optional(),
 };
-const CurrentCharacterFields = { ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
+const CurrentCharacterFields = { appearanceStatus: z.literal('placeholder').optional(), ...MouthPoseShape, ...ExpressionTalkingShape, ...CurrentCharacterActionsShape };
 const AdaptivePartsCharacterV35Schema = AdaptivePartsCharacterV26Schema.safeExtend(CurrentCharacterFields);
 function bodyPoseLibrary<Schema extends typeof CharacterBodyPoseV39Schema>(schema: Schema) {
   return z.array(schema).max(64).refine((poses) =>
@@ -1117,7 +1117,41 @@ const AdaptivePartsCharacterV39Schema = AdaptivePartsCharacterV37Schema.safeExte
     new Set(entries.map(({ sourceCharacterId, sourceActionId }) => `${sourceCharacterId}:${sourceActionId}`)).size === entries.length,
   'Each source action may have one reusable mapping.').optional(),
 });
+export const CharacterPartInstanceVisualSchema = z.strictObject({
+  source: CharacterPartVisualSourceCurrentSchema,
+  /** Maps replacement source coordinates into the stable original Part source space. */
+  alignment: CharacterPartTransformV22Schema,
+  /** Explicit downgrade from vector skin to the existing rigid Bone binding. */
+  deformation: z.literal('rigid').optional(),
+});
+export type CharacterPartInstanceVisual = z.infer<typeof CharacterPartInstanceVisualSchema>;
+
+/** Formal whole-image framing preserves the registered default art's viewport. */
+export const SingleImageFramingSchema = z.object({
+  width: z.number().positive().finite(), height: z.number().positive().finite(),
+  scale: z.number().min(0.05).max(8),
+  offsetX: z.number().finite(), offsetY: z.number().finite(),
+  fit: z.enum(['contain', 'native', 'height', 'width']).optional(),
+}).strict();
+
+export const RiglessCharacterAppearanceSchema = z.strictObject({
+  assetId: IdSchema,
+  framing: SingleImageFramingSchema,
+});
+export type RiglessCharacterAppearance = z.infer<typeof RiglessCharacterAppearanceSchema>;
+
+/** Raster rig structure used by appearance replacement, without the donor's
+ * logical identity, voice, expressions, or performance library. */
+export const BorrowedRigSchema = z.strictObject({
+  parts: z.array(CharacterPartCurrentSchema).min(1),
+  bones: CharacterBonesSchema,
+  sourceRootTransform: CharacterPartTransformV22Schema,
+}).superRefine(validateCharacterBoneTree);
+export type BorrowedRig = z.infer<typeof BorrowedRigSchema>;
+
 const AdaptivePartsCharacterCurrentSchema = AdaptivePartsCharacterV39Schema.safeExtend({
+  riglessAppearance: RiglessCharacterAppearanceSchema.optional(),
+  borrowedRig: BorrowedRigSchema.optional(),
   bodyPoses: bodyPoseLibrary(CharacterBodyPoseSchema),
   importProvenance: ResourceImportProvenanceSchema.optional(),
   armChains: CharacterArmChainsSchema.optional(),
@@ -1153,6 +1187,7 @@ function validateExpressionTalkingSources(character: {
 const CharacterCurrentSchema = z.discriminatedUnion('mode', [
   SingleImageCharacterV26Schema.safeExtend({
     ...CurrentCharacterFields,
+    singleImageFraming: SingleImageFramingSchema.optional(),
     importProvenance: ResourceImportProvenanceSchema.optional(),
   }),
   CompositeCharacterV26Schema.safeExtend({

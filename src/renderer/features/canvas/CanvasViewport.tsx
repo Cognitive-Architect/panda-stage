@@ -39,6 +39,7 @@ export interface CanvasViewportProps {
   dropDisabled?: boolean;
   dropInteractionDisabled?: boolean;
   animationDropTarget?: AnimationDropTarget | null;
+  onCharacterDrop?: (characterId: string, point: Point) => void;
   onAssetDrop?: (payload: AssetDropPayload, point: Point) => void;
   onDropError?: (message: string) => void;
   onActionDrop?: (presetId: ActionPresetId, point: Point) => void;
@@ -71,6 +72,7 @@ export function CanvasViewport({
   dropDisabled = false,
   dropInteractionDisabled = false,
   animationDropTarget = null,
+  onCharacterDrop,
   onAssetDrop = () => undefined,
   onDropError = () => undefined,
   onActionDrop,
@@ -101,6 +103,7 @@ export function CanvasViewport({
     animationDropTarget,
     onPreview: onDropPreview,
     onDropAsset: onAssetDrop,
+    onCharacterDrop,
     onActionDrop,
     onError: onDropError,
   });

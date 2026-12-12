@@ -1,3 +1,5 @@
+import { CreativeIntentEditor } from '../timeline/CreativeIntentEditor';
+import { useTimelineUi } from '../timeline/timelineUiStore';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type Ref, type UIEventHandler } from 'react';
 import { ArrowLeftToLine, ArrowRightToLine, Eye, EyeOff, Move, ScanFace, Vibrate, ZoomIn } from 'lucide-react';
 import {
@@ -48,6 +50,8 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
   onScroll?: UIEventHandler<HTMLDivElement>;
 }): React.JSX.Element {
   const workbench = useActionWorkbench();
+  const [intentTarget, setIntentTarget] = useState<string | null>(null);
+  const { currentTimeMs } = useTimelineUi();
   const [catalogSelectionId, setCatalogSelectionId] = useState('');
   const [resourceKind, setResourceKind] = useState<'built-in'|'motion'|'segment'|'recipe'>('built-in');
   const snapshot = useSyncExternalStore(
@@ -218,6 +222,14 @@ export function ActionPresetPanel({ onPreview, compact = false, query = '', name
         {([['built-in', '内置动作'], ['motion', '我的运动预设'], ['segment', '动画片段'], ['recipe', '动作配方']] as const).map(([id, label]) =>
           <button type="button" key={id} aria-pressed={resourceKind === id} onClick={() => { setResourceKind(id); setCatalogSelectionId(''); }}>{label}</button>)}
       </div>}
+      {isCharacter && !isLocked ? <button type="button" onClick={() => setIntentTarget(intentTarget === target ? null : target)}>
+        安排待绑定动作
+      </button> : null}
+      {intentTarget === target && shot && layer?.source.kind === 'character' && snapshot ? (
+        <CreativeIntentEditor key={target} snapshot={snapshot} shot={shot}
+          target={{ kind: 'action', layerId: layer.id }} initialStartMs={currentTimeMs}
+          onClose={() => setIntentTarget(null)} onPreview={onPreview} />
+      ) : null}
       {resourceKind === 'built-in' && presets.length === 0 && <span>没有匹配的动作</span>}
       <div className="action-preset-content" ref={contentRef} onScroll={onScroll}
         onClick={compact ? event => {

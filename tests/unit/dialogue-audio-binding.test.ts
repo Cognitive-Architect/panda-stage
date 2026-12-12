@@ -462,6 +462,15 @@ describe('Dialogue audio binding', () => {
     );
     editor.open('D:\\dialogue-audio.pandastage', project);
     shots.select(IDS.shot);
+    const tooShort = editor.getSnapshot()!;
+    expectDialogueError(() => store.bindAudio(dialogueId, AUDIO_A), 'AUDIO_DIALOGUE_NO_ROOM');
+    expect(editor.getSnapshot()).toBe(tooShort);
+    expect(editor.history.getSnapshot().undoCount).toBe(0);
+
+    editor.open('D:\\dialogue-audio-room.pandastage', {
+      ...project, shots: [{ ...project.shots[0]!, durationMs: 4000 }],
+    });
+    shots.select(IDS.shot);
     const before = editor.getSnapshot()!;
     store.bindAudio(dialogueId, AUDIO_A);
     const after = editor.getSnapshot()!;
@@ -472,6 +481,9 @@ describe('Dialogue audio binding', () => {
       nextUndoLabel: 'Bind dialogue audio',
     });
     expect(after.project.shots[0]!.audioClips).toHaveLength(1);
+    expect(after.project.shots[0]!.dialogues[0]).toMatchObject({ id: dialogueId, startMs: 500, endMs: 1500, audioDurationMode: 'manual' });
+    // Picker and timeline drop both use this path without a source crop.
+    expect(after.project.shots[0]!.audioClips[0]).toMatchObject({ startMs: 500, endMs: 3500, offsetMs: 0 });
     expect(editor.undo()).toBe(true);
     expect(editor.getSnapshot()!.project.shots[0]!.audioClips).toHaveLength(0);
   });

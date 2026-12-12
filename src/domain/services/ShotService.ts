@@ -1,3 +1,7 @@
+import { withoutDialogueAnchorKey } from '../models/dialogueAnchor';
+import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
+import { parkedRigRecords } from '../selectors/parkedRigResources';
+import type { ParkedRigPerformance } from '../models/layer';
 import type { CharacterNodeId } from '../models/animationCore';
 import {
   ProjectSchema,
@@ -9,7 +13,7 @@ import {
   type ShotTemplateSnapshot,
 } from '../models';
 import { SHOT_MIN_DURATION_MS } from '../constants';
-import { remapLayerMotionOwner } from '../layer-animation';
+import { remapLayerMotionOwner, remapShotMotionOwner } from '../layer-animation';
 import { resolveCharacterActionSourceMapping } from '../character-action-source-time';
 import { resolveSharedActionForImport } from './ProjectResourceImportReuse';
 import { setShotCameraAutoFraming } from '../shot-camera';
@@ -85,7 +89,9 @@ interface ShotContent {
   layers: Shot['layers'];
   backgroundLayerId: string | null;
   audioClips: Shot['audioClips'];
+  creativeIntents?: Shot['creativeIntents'];
   dialogues: Shot['dialogues'];
+  dialogueAnchors?: Shot['dialogueAnchors'];
   timelineEvents: Shot['timelineEvents'];
   camera?: Shot['camera'];
 }
@@ -97,12 +103,13 @@ function normalizedName(name: string): string {
 function maximumContentEndMs(
   content: Pick<
     Shot,
-    'audioClips' | 'dialogues' | 'timelineEvents' | 'layers' | 'camera'
+    'audioClips' | 'creativeIntents' | 'dialogues' | 'timelineEvents' | 'layers' | 'camera'
   >,
 ): number {
   return Math.max(
     0,
     ...content.audioClips.map((clip) => clip.endMs),
+    ...(content.creativeIntents?.map(intent => intent.endMs) ?? []),
     ...content.dialogues.map((dialogue) => Math.max(dialogue.endMs, dialogue.subtitleWindow?.endMs ?? 0)),
     ...content.timelineEvents.map((event) =>
       event.type === 'character-part-attachment' ? event.startMs + 1 : event.endMs),
@@ -158,13 +165,16 @@ function retainShotContent(
       )
     : source.timelineEvents;
 
+  const retainedIntents = source.creativeIntents?.filter(intent => !structureOnly || includeNonDialogueAudio || intent.kind === 'action');
   return {
     durationMs: source.durationMs,
     defaultSubtitleStyleId: source.defaultSubtitleStyleId,
     layers: source.layers,
     backgroundLayerId: source.backgroundLayerId,
     audioClips: retainedAudioClips,
+    ...(retainedIntents?.length ? { creativeIntents: retainedIntents } : {}),
     dialogues: retainedDialogues,
+    ...(!structureOnly && source.dialogueAnchors?.length ? { dialogueAnchors: source.dialogueAnchors } : {}),
     timelineEvents: retainedTimelineEvents,
     ...(source.camera !== undefined ? { camera: source.camera } : {}),
   };
@@ -190,7 +200,8 @@ function cloneShotContent(
     content.dialogues.map((dialogue) => [dialogue.id, allocateId()]),
   );
   const eventIds = new Map(
-    content.timelineEvents.map((event) => [event.id, allocateId()]),
+    [...content.timelineEvents, ...content.layers.flatMap(layer => parkedRigRecords(layer).flatMap(record => record.events))]
+      .map(event => [event.id, allocateId()]),
   );
   const cameraOverrideIds = new Map(
     (content.camera?.overrides ?? []).map((override) => [
@@ -211,9 +222,26 @@ function cloneShotContent(
     }
   }
 
+  const anchorIds = new Map((content.dialogueAnchors ?? []).map(anchor => [anchor.id, allocateId()]));
+  const remapAnchorKey = <K extends { dialogueAnchorId?: string }>(key: K): K => {
+    const id = key.dialogueAnchorId && anchorIds.get(key.dialogueAnchorId);
+    return id ? { ...key, dialogueAnchorId: id } : withoutDialogueAnchorKey(key);
+  };
+  const dialogueAnchors = (content.dialogueAnchors ?? []).flatMap(anchor => {
+    const dialogueId = dialogueIds.get(anchor.dialogueId);
+    if (!dialogueId) return [];
+    const target = anchor.target;
+    if (target.kind === 'event' && !eventIds.has(target.eventId)) return [];
+    if (target.kind === 'motion' && !layerIds.has(target.layerId)) return [];
+    return [{ ...anchor, id: anchorIds.get(anchor.id)!, dialogueId, target: target.kind === 'event'
+      ? { ...target, eventId: eventIds.get(target.eventId)! }
+      : target.kind === 'motion' ? { ...target, layerId: layerIds.get(target.layerId)! } : target }];
+  });
+
   const camera = content.camera
     ? (() => {
         const clonedCamera = structuredClone(content.camera);
+        clonedCamera.keys = clonedCamera.keys.map(remapAnchorKey);
         if (clonedCamera.overrides) {
           clonedCamera.overrides = clonedCamera.overrides.map((override) => ({
             ...override,
@@ -229,6 +257,10 @@ function cloneShotContent(
     defaultSubtitleStyleId: content.defaultSubtitleStyleId,
     layers: content.layers.map((layer) => {
       const cloned = structuredClone(layer);
+      delete cloned.creativeActionBindings;
+      if (cloned.shotMotion) cloned.shotMotion.tracks = cloned.shotMotion.tracks.map(track => ({
+        ...track, keys: track.keys.map(remapAnchorKey),
+      }));
       const layerId = layerIds.get(layer.id)!;
       if (cloned.parentLayerId !== undefined) {
         const remappedParentId = layerIds.get(cloned.parentLayerId);
@@ -275,6 +307,20 @@ function cloneShotContent(
           delete cloned.animationTimeLink;
         }
       }
+      if (cloned.parkedRigParents) {
+        const entries = cloned.parkedRigParents.flatMap(entry => {
+          const parentId = layerIds.get(entry.parentId);
+          return parentId ? [{ ...entry, parentId }] : [];
+        });
+        if (entries.length) cloned.parkedRigParents = entries;
+        else delete cloned.parkedRigParents;
+      }
+      if (cloned.parkedRigActionLink) {
+        const link = cloned.parkedRigActionLink;
+        const sourceLayerId = layerIds.get(link.sourceLayerId), eventId = eventIds.get(link.eventId);
+        if (sourceLayerId && eventId) cloned.parkedRigActionLink = { ...link, sourceLayerId, eventId };
+        else delete cloned.parkedRigActionLink;
+      }
       if (cloned.maskTargets) {
         cloned.maskTargets = cloned.maskTargets
           .map((id) => layerIds.get(id))
@@ -284,6 +330,13 @@ function cloneShotContent(
         ...cloned,
         id: layerId,
         ...remapLayerMotionOwner(cloned, layerId),
+        ...(() => {
+          const [parkedRigPerformance, ...rest] = parkedRigRecords(cloned).map(record => ({ ...record,
+            motion: record.motion ? remapShotMotionOwner(record.motion, layerId) : undefined,
+            events: record.events.map(event => ({ ...event, id: eventIds.get(event.id)!, layerId })),
+          }));
+          return { ...(parkedRigPerformance ? { parkedRigPerformance } : {}), ...(rest.length ? { parkedRigBacklog: rest } : {}) };
+        })(),
       };
     }),
     backgroundLayerId:
@@ -294,6 +347,10 @@ function cloneShotContent(
       ...structuredClone(clip),
       id: audioClipIds.get(clip.id)!,
     })),
+    ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents.map(intent => ({
+      ...intent, id: allocateId(), ...(intent.kind === 'action' ? { layerId: layerIds.get(intent.layerId)! } : {}),
+    })) } : {}),
+    ...(dialogueAnchors.length ? { dialogueAnchors } : {}),
     dialogues: content.dialogues.map((dialogue) => ({
       ...structuredClone(dialogue),
       id: dialogueIds.get(dialogue.id)!,
@@ -583,9 +640,59 @@ export function buildShotFromTemplateSnapshot(
             ];
           }))
         : undefined;
+      const scoped = layer.characterAppearance;
+      const assetId = (id: string) => remap.assetId?.(id) ?? id;
+      const borrowed = scoped?.rig && remapBorrowedRigAssets(scoped.rig, assetId);
+      const characterAppearance = scoped && characterSourceId ? {
+        ...scoped,
+        ...(scoped.whole ? { whole: { ...scoped.whole, assetId: assetId(scoped.whole.assetId) } } : {}),
+        ...(scoped.rigless ? { rigless: { ...scoped.rigless, assetId: assetId(scoped.rigless.assetId) } } : {}),
+        ...(borrowed ? { rig: {
+          ...borrowed,
+          parts: borrowed.parts.map(part => ({ ...part,
+            partId: remap.partId?.(characterSourceId, part.partId) ?? part.partId })),
+          bones: borrowed.bones?.map(bone => ({
+            ...bone, ...(bone.partId ? { partId: remap.partId?.(characterSourceId, bone.partId) ?? bone.partId } : {}),
+          })),
+        } } : {}),
+        ...(scoped.mouthOpenAssetId ? { mouthOpenAssetId: assetId(scoped.mouthOpenAssetId) } : {}),
+        ...(scoped.expressionImages ? { expressionImages: Object.fromEntries(Object.entries(scoped.expressionImages)
+          .map(([id, image]) => [remap.expressionId?.(characterSourceId, id) ?? id, assetId(image)])) } : {}),
+        ...(scoped.poseImages ? { poseImages: Object.fromEntries(Object.entries(scoped.poseImages)
+          .map(([id, image]) => [remap.poseId?.(characterSourceId, id) ?? id, assetId(image)])) } : {}),
+        ...(scoped.partImages ? { partImages: Object.fromEntries(Object.entries(scoped.partImages)
+          .map(([id, visual]) => [remap.partId?.(characterSourceId, id) ?? id, { ...visual, assetId: assetId(visual.assetId) }])) } : {}),
+      } : undefined;
+      const partId = (id: string) => characterSourceId && remap.partId ? remap.partId(characterSourceId, id) : id;
+      const mapParked = (parked: ParkedRigPerformance) => characterSourceId ? {
+        ...parked,
+        ...(parked.motion ? { motion: remapMotionDefinitions(parked.motion, characterSourceId, remap) } : {}),
+        partSemantics: Object.fromEntries(Object.entries(parked.partSemantics).map(([id, value]) => [partId(id), value])),
+        ...(parked.registeredPartImages ? { registeredPartImages: Object.fromEntries(Object.entries(parked.registeredPartImages).map(([id, value]) => [partId(id), assetId(value)])) } : {}),
+        partRest: Object.fromEntries(Object.entries(parked.partRest).map(([id, value]) => [partId(id), value])),
+        boneParts: Object.fromEntries(Object.entries(parked.boneParts).map(([id, value]) => [id, partId(value)])),
+        ...(parked.appearancePartImages ? { appearancePartImages: Object.fromEntries(
+          Object.entries(parked.appearancePartImages).map(([id, visual]) => [partId(id), { ...visual, assetId: assetId(visual.assetId) }])) } : {}),
+        ...(parked.overrides ? { overrides: Object.fromEntries(Object.entries(parked.overrides).map(([id, override]) =>
+          [partId(id), override.visual ? { ...override, visual: { ...override.visual,
+            source: remapPartVisualSource(override.visual.source, remap) } } : override])) } : {}),
+        events: parked.events.map(event => event.type === 'character-action'
+          ? { ...event, actionId: remap.actionId?.(characterSourceId, event.actionId) ?? event.actionId }
+          : { ...event, partId: partId(event.partId), attachment: event.attachment.kind === 'source'
+            ? { ...event.attachment, visual: { ...event.attachment.visual,
+              source: remapPartVisualSource(event.attachment.visual.source, remap) } } : event.attachment }),
+      } : parked;
+      const [parkedRigPerformance, ...parkedRigBacklog] = parkedRigRecords(layer).map(mapParked);
       return {
         ...layer,
         source: remapShotLayerSourceDefinition(layer.source, remap),
+        ...(parkedRigPerformance ? { parkedRigPerformance } : {}),
+        ...(parkedRigBacklog.length ? { parkedRigBacklog } : {}),
+        ...(layer.parkedRigParents ? { parkedRigParents: layer.parkedRigParents.map(entry => ({
+          ...entry, attachment: { ...entry.attachment, target: remapAttachmentTargetDefinition(
+            entry.attachment.target, parentCharacterSourceId(entry.parentId), remap) },
+        })) } : {}),
+        ...(characterAppearance ? { characterAppearance } : {}),
         ...(characterPartOverrides ? { characterPartOverrides } : {}),
         ...(parentAttachment ? { parentAttachment } : {}),
         ...(parentKeys ? { parentKeys } : {}),
@@ -593,6 +700,7 @@ export function buildShotFromTemplateSnapshot(
       };
     }),
     backgroundLayerId: snapshot.backgroundLayerId,
+    ...(snapshot.creativeIntents?.length ? { creativeIntents: snapshot.creativeIntents } : {}),
     audioClips: snapshot.audioClips.map((clip) =>
       remap.assetId ? { ...clip, assetId: remap.assetId(clip.assetId) } : clip,
     ),
@@ -734,6 +842,7 @@ export class ShotService {
         layers: content.layers,
         backgroundLayerId: content.backgroundLayerId,
         audioClips: content.audioClips,
+        ...(content.creativeIntents?.length ? { creativeIntents: content.creativeIntents } : {}),
         timelineEvents: content.timelineEvents,
         ...(content.camera !== undefined ? { camera: content.camera } : {}),
       },
@@ -1026,6 +1135,7 @@ export class ShotService {
       ids.add(shot.id);
       shot.layers.forEach((layer) => ids.add(layer.id));
       shot.audioClips.forEach((clip) => ids.add(clip.id));
+      shot.creativeIntents?.forEach(intent => ids.add(intent.id));
       shot.dialogues.forEach((dialogue) => ids.add(dialogue.id));
       shot.timelineEvents.forEach((event) => ids.add(event.id));
       shot.camera?.overrides?.forEach((override) => ids.add(override.id));
@@ -1034,6 +1144,7 @@ export class ShotService {
       ids.add(template.id);
       template.snapshot.layers.forEach((layer) => ids.add(layer.id));
       template.snapshot.audioClips.forEach((clip) => ids.add(clip.id));
+      template.snapshot.creativeIntents?.forEach(intent => ids.add(intent.id));
       template.snapshot.timelineEvents.forEach((event) => ids.add(event.id));
       template.snapshot.camera?.overrides?.forEach((override) =>
         ids.add(override.id),

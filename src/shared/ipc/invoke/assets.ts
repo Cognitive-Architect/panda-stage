@@ -1,4 +1,8 @@
+import { GenesisHealthRequestSchema, GenesisHealthResponseSchema, GenesisRestoreRequestSchema, GenesisRestoreResponseSchema } from '../../genesis-completion-api';
+import { GenesisVisualPlanRequestSchema, GenesisVisualPlanResponseSchema, GenesisVisualCommitRequestSchema, GenesisVisualCommitResponseSchema } from '../../genesis-visual-api';
 import { z } from 'zod';
+import { GenesisActorRequestSchema, GenesisActorResponseSchema } from '../../genesis-actor-api';
+import { GenesisScriptCommitRequestSchema, GenesisScriptCommitResponseSchema, GenesisScriptPlanRequestSchema, GenesisScriptPlanResponseSchema } from '../../genesis-script-api';
 import { IPC_CHANNELS } from '../channels';
 import {
   AssetImportDroppedRequestSchema,
@@ -42,6 +46,25 @@ import type { InvokeContract } from '../invoke-contract';
  * Main answers `null` for an unusable request instead of failing the invoke.
  */
 export const assetsInvoke = {
+  createGenesisActor: {
+    channel: IPC_CHANNELS.GENESIS_CREATE_ACTOR,
+    request: GenesisActorRequestSchema,
+    response: GenesisActorResponseSchema,
+  },
+  genesisHealth: { channel: IPC_CHANNELS.GENESIS_HEALTH, request: GenesisHealthRequestSchema, response: GenesisHealthResponseSchema },
+  genesisRestore: { channel: IPC_CHANNELS.GENESIS_RESTORE_ASSET, request: GenesisRestoreRequestSchema, response: GenesisRestoreResponseSchema },
+  planGenesisVisual: { channel: IPC_CHANNELS.GENESIS_PLAN_VISUAL, request: GenesisVisualPlanRequestSchema, response: GenesisVisualPlanResponseSchema },
+  commitGenesisVisual: { channel: IPC_CHANNELS.GENESIS_COMMIT_VISUAL, request: GenesisVisualCommitRequestSchema, response: GenesisVisualCommitResponseSchema },
+  planGenesisScript: {
+    channel: IPC_CHANNELS.GENESIS_PLAN_SCRIPT,
+    request: GenesisScriptPlanRequestSchema,
+    response: GenesisScriptPlanResponseSchema,
+  },
+  commitGenesisScript: {
+    channel: IPC_CHANNELS.GENESIS_COMMIT_SCRIPT,
+    request: GenesisScriptCommitRequestSchema,
+    response: GenesisScriptCommitResponseSchema,
+  },
   choose: {
     channel: IPC_CHANNELS.ASSET_IMPORT_CHOOSE,
     request: AssetImportProjectRequestSchema,

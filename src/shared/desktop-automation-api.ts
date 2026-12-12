@@ -1,3 +1,8 @@
+import { CreativeIntentSourceSchema } from './creative-intent-source';
+import { GenesisCompletionChoiceSchema } from './genesis-completion-api';
+import { GenesisVisualEditSchema } from './genesis-visual-api';
+import { CharacterAppearanceShape } from './character-appearance-api';
+import { GenesisSceneOverridesSchema, GenesisScriptUpdateRequestSchema } from './genesis-script-api';
 import { z } from 'zod';
 
 export const DESKTOP_AUTOMATION_PROTOCOL = 1 as const;
@@ -13,6 +18,17 @@ const PresetParametersSchema = z.object({
 }).strict();
 const DialogueEditSchema = z.object({ name: z.literal('dialogue.update'), shotId: z.uuid(), dialogueId: z.uuid(),
   text: z.string().trim().min(1).max(8_000) }).strict();
+const DialogueAnchorEditSchema = z.strictObject({
+  name: z.literal('dialogue.anchor'), shotId: z.uuid(), dialogueId: z.uuid(),
+  edit: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('bind'), eventId: z.uuid(), edge: z.enum(['start', 'end']), offsetMs: z.number().int().safe().optional() }),
+    z.strictObject({ kind: z.literal('adjust'), anchorId: z.uuid(), edge: z.enum(['start', 'end']), offsetMs: z.number().int().safe().optional() }),
+    z.strictObject({ kind: z.literal('remove'), anchorId: z.uuid() }),
+  ]),
+});
+const DialogueTimingEditSchema = z.strictObject({
+  name: z.literal('dialogue.timing'), shotId: z.uuid(), dialogueId: z.uuid(), startMs: TimeMsSchema, endMs: TimeMsSchema,
+});
 const PresetEditSchema = z.object({ name: z.literal('preset.apply'), shotId: z.uuid(), layerId: z.uuid(),
   presetId: z.enum(['enter-left', 'enter-right', 'move-to', 'scale-emphasis', 'shake', 'expression-switch', 'fade-in', 'fade-out']),
   parameters: PresetParametersSchema.optional(),
@@ -21,7 +37,7 @@ const RecipeShape = { shotId: z.uuid(), layerId: z.uuid(), recipeId: z.uuid(), s
   bindings: z.record(z.uuid(), z.uuid().nullable()) };
 const RecipeEditSchema = z.object({ name: z.literal('recipe.apply'), ...RecipeShape }).strict();
 const UndoSchema = z.object({ name: z.literal('undo') }).strict();
-const EditSchema = z.discriminatedUnion('name', [DialogueEditSchema, PresetEditSchema, RecipeEditSchema]);
+const EditSchema = z.discriminatedUnion('name', [DialogueEditSchema, DialogueAnchorEditSchema, DialogueTimingEditSchema, PresetEditSchema, RecipeEditSchema]);
 const ScriptAudioOverrideSchema = z.object({
   audioAssetId: z.uuid().nullable().optional(),
   sourceStartMs: TimeMsSchema.optional(),
@@ -30,18 +46,49 @@ const ScriptAudioOverrideSchema = z.object({
 const ScriptCommandShape = {
   script: z.string().trim().min(1).max(32_000),
   extendShotForPerformance: z.boolean().optional(),
+  speechPace: z.number().min(0.5).max(2).optional(),
+  dialogueDurationByOrdinal: z.record(z.string().regex(/^[1-9]\d*$/u), TimeMsSchema.min(1)).optional(),
   excludedDirectiveIds: z.array(z.string().min(1).max(128)).max(128).optional(),
   audioByOrdinal: z.record(z.string().regex(/^\d+$/u), ScriptAudioOverrideSchema).optional(),
   defaultDurationMs: z.number().int().positive().optional(),
+  scene: GenesisSceneOverridesSchema.optional(),
+  update: GenesisScriptUpdateRequestSchema.optional(),
 };
 const SessionSchema = z.object({ sessionId: z.uuid(), projectId: z.uuid(), instanceId: z.number().int().nonnegative() }).strict();
 const Scene = { session: SessionSchema };
+const IntentTime = { name: z.string().trim().min(1).max(200), startMs: TimeMsSchema, endMs: TimeMsSchema };
+const IntentCreateSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ ...IntentTime, kind: z.enum(['bgm', 'sfx']) }),
+  z.strictObject({ ...IntentTime, kind: z.literal('action'), layerId: z.uuid() }),
+]);
+const IntentEditSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('create'), intent: IntentCreateSchema }),
+  z.strictObject({ kind: z.literal('update'), intentId: z.uuid(), ...IntentTime }),
+  z.strictObject({ kind: z.literal('duplicate'), intentId: z.uuid() }),
+  z.strictObject({ kind: z.literal('remove'), intentId: z.uuid() }),
+]);
+const IntentBindingShape = {
+  shotId: z.uuid(), intentId: z.uuid(),
+  source: CreativeIntentSourceSchema,
+};
+
 export const DesktopAutomationCommandSchema = z.discriminatedUnion('name', [
   z.object({ name: z.literal('state') }).strict(),
-  DialogueEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
+  DialogueEditSchema.extend(Scene), DialogueAnchorEditSchema.extend(Scene), DialogueTimingEditSchema.extend(Scene), PresetEditSchema.extend(Scene), RecipeEditSchema.extend(Scene), UndoSchema.extend(Scene),
   z.object({ name: z.literal('recipe.preview'), ...RecipeShape, ...Scene }).strict(),
+  z.strictObject({ name: z.literal('arrangement.edit'), ...Scene, shotId: z.uuid(), expectedRevision: TimeMsSchema, edit: IntentEditSchema }),
+  z.strictObject({ name: z.literal('arrangement.plan'), ...Scene, ...IntentBindingShape }),
+  z.strictObject({ name: z.literal('arrangement.apply'), ...Scene, ...IntentBindingShape, expectedRevision: TimeMsSchema, acceptActionChanges: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('character.appearance.source'), ...Scene }),
+  z.object({ name: z.literal('character.appearance.plan'), ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('character.appearance.apply'), expectedRevision: TimeMsSchema, ...CharacterAppearanceShape, sourceToken: z.uuid().optional(), ...Scene }).strict(),
+  z.strictObject({ name: z.literal('completion.plan'), ...Scene, choices: z.array(GenesisCompletionChoiceSchema).min(1).max(40) }),
+  z.strictObject({ name: z.literal('completion.apply'), ...Scene, choices: z.array(GenesisCompletionChoiceSchema).min(1).max(40),
+    expectedRevision: TimeMsSchema, allowPartial: z.boolean().optional(), acceptActionChanges: z.boolean().optional() }),
+  z.strictObject({ name: z.literal('visual.plan'), edit: GenesisVisualEditSchema, ...Scene }),
+  z.strictObject({ name: z.literal('visual.apply'), planToken: z.uuid(), expectedRevision: TimeMsSchema, ...Scene }),
   z.object({ name: z.literal('script.plan'), ...ScriptCommandShape, ...Scene }).strict(),
-  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
+  z.object({ name: z.literal('script.apply'), ...ScriptCommandShape, planToken: z.uuid().optional(), allowPartialConfirm: z.boolean().optional(), ...Scene }).strict(),
   z.object({ name: z.literal('batch'), ...Scene, operations: z.array(EditSchema).min(1).max(32) }).strict(),
   z.object({ name: z.literal('sequence'), ...Scene, operations: z.array(z.union([EditSchema, UndoSchema])).min(1).max(32) }).strict(),
 ]);

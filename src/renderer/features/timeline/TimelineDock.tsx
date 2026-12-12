@@ -1,3 +1,4 @@
+import { CreativeIntentEditor, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { TimelineLayerTracks } from './TimelineLayerTracks';
 import { TimelineGraphEditor } from './TimelineGraphEditor';
 import { MouthPoseLane } from './MouthPoseLane';
@@ -42,7 +43,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch } from '../../../domain';
+import { discretePropertyKeyId, frameIndexForTimeMs, frameTimeMs, getBoundAudioEndRange, type AudioClip as ProjectAudioClip, type DialogueTextMatch, type Project } from '../../../domain';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
@@ -142,6 +143,7 @@ export interface TimelineDockProps {
   panelVisible?: boolean;
   auditionStopRef?: RefObject<(() => void) | null>;
   presentation?: 'desktop' | 'landscape' | 'portrait';
+  onPreviewCreativeIntent?: (project: Project, startMs: number) => void;
 }
 
 /** Mirror Timeline UI scroll state into its one real horizontal viewport. */
@@ -186,6 +188,7 @@ export function TimelineDock({
   panelVisible = true,
   auditionStopRef,
   presentation = 'landscape',
+  onPreviewCreativeIntent,
 }: TimelineDockProps = {}): React.JSX.Element {
   const currentShotId = useSyncExternalStore(
     shotStore.subscribe,
@@ -241,6 +244,15 @@ export function TimelineDock({
   const playbackLabel = playbackStatus === 'preparing' ? '取消播放' : playbackStatus === 'playing' ? '暂停' : '播放';
   const PlaybackIcon = playbackStatus === 'preparing' ? LoaderCircle : playbackStatus === 'playing' ? Pause : Play;
   const projectInstance = editorProjectStore.getProjectInstanceId();
+  const intentEditorSerial = useRef(0);
+  const [intentEditor, setIntentEditor] = useState<{
+    instance: number | null; shotId: string; target: CreativeIntentTarget; startMs: number; serial: number;
+  } | null>(null);
+  const openIntentEditor = (target: CreativeIntentTarget) => {
+    if (!shot || clipGesturesSuspended) return;
+    setIntentEditor({ instance: projectInstance, shotId: shot.id, target, startMs: ui.currentTimeMs, serial: ++intentEditorSerial.current });
+  };
+
 
   const audioClipName = (assetId: string, clipName: string): string =>
     snapshot?.project.assets.find((asset) => asset.id === assetId)?.name ??
@@ -1359,6 +1371,11 @@ export function TimelineDock({
           </button>
         </div>
       </header>
+      {intentEditor && shot && snapshot && intentEditor.shotId === shot.id && intentEditor.instance === projectInstance ? (
+        <CreativeIntentEditor key={intentEditor.serial} snapshot={snapshot} shot={shot}
+          target={intentEditor.target} initialStartMs={intentEditor.startMs} suspended={clipGesturesSuspended}
+          onClose={() => setIntentEditor(null)} onPreview={onPreviewCreativeIntent} />
+      ) : null}
       {attachmentError && <div className="timeline-group-error" role="alert">{attachmentError}</div>}
       {desktop && !clipGesturesSuspended && ui.viewMode === 'dopesheet' &&
           !isFlaGraphicInternalTimelineInteractive(ui.flaGraphicInternalContext) &&
@@ -1687,6 +1704,7 @@ export function TimelineDock({
                       authoringSuspended={!panelVisible || !ui.expanded}
                       motionToolbarHost={motionToolbarHost}
                       openInspector={onOpenInspector}
+                      openIntentEditor={openIntentEditor}
                       openCurve={onOpenCurve}
                       openGraph={() => timelineUiStore.setViewMode('graph')}
                     />
@@ -1876,7 +1894,7 @@ export function TimelineDock({
                   {shot && snapshot ? (['sfx', 'bgm'] as const).map(role => (
                     <StandaloneAudioLane key={`${editorProjectStore.getProjectInstanceId()}:${shot.id}:${role}`} role={role} project={snapshot.project} shotId={shot.id}
                       trackWidth={trackWidth} pixelsPerMs={pixelsPerMs} selectedClipId={selectedAudioClipId} waveformFor={waveformFor}
-                      suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} />
+                      suspended={clipGesturesSuspended} onOpenInspector={onOpenInspector} openIntentEditor={openIntentEditor} />
                   )) : null}
                   </div> : characterMotionTrack}
                 </div>

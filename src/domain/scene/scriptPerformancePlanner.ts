@@ -1,3 +1,4 @@
+import { captureScriptDialogueAnchors, type ScriptAnchorCoverage } from '../services/DialogueAnchorService';
 import {
   actionRecipeBindingOptions,
   applyActionRecipe,
@@ -19,6 +20,7 @@ import {
 import type { ActionRecipe } from '../models/actionRecipe';
 import {
   AutoSubtitleAudioService,
+  canScheduleUnvoicedDialogue,
   dialogueDraftSpeakerKey,
   matchDialogueAudioRows,
   reconcileDialogueDraftRows,
@@ -37,6 +39,7 @@ import { upsertCharacterActionEvent } from '../services/CharacterActionEventServ
 import { DialogueService } from '../services/DialogueService';
 import { layerCompositeKeyPropertiesAtTime, layerCompositeKeyTimes } from '../services/LayerMotionService';
 import { ShotService } from '../services/ShotService';
+import { normalizeSceneResourceName } from './sceneResolver';
 import { frameDurationMs, snapToFrame } from '../timeline/frame-grid';
 import { userMotionPresetRange } from '../user-motion-presets';
 import { validatePresetApplication } from '../validators';
@@ -52,7 +55,8 @@ import {
 import {
   BASIC_PERFORMANCE_PRESET_IDS,
   PERFORMANCE_ACTION_LABELS,
-  parseScriptPerformanceInput,
+  parseScriptPerformanceScenes,
+  parseScriptSceneInput,
   type ParsedPerformanceDirective,
   type ParseScriptPerformanceResult,
   type ScriptDialogueDraftLine,
@@ -82,6 +86,8 @@ export interface ScriptDialogueAudioOverride {
 
 export interface ScriptPerformanceOverrides {
   readonly scene?: ScenePlanOverrides;
+  /** Explicit subtitle duration in ms, only for rows without audio. */
+  readonly dialogueDurationByDraftRowId?: Readonly<Record<string, number>>;
   /** Per stable `draftRowId` manual audio pick / source range. */
   readonly audioByDraftRowId?: Readonly<Record<string, ScriptDialogueAudioOverride>>;
   /** Explicit directive IDs excluded by the user/CLI to confirm a valid subset. */
@@ -100,8 +106,11 @@ export interface PlanScriptPerformanceOptions extends PlanAutoScenesOptions {
    * surface as explicit row-level feedback until confirmed.
    */
   readonly extendShotForPerformance?: boolean;
+  readonly speechPace?: number;
   readonly defaultDurationMs?: number;
   readonly createDraftRowId?: () => string;
+  /** Pin audition and offstage dialogue to the staged occurrences. */
+  readonly bindSpeakerInstances?: boolean;
 }
 
 export type PlannedScriptDialogueStatus =
@@ -173,6 +182,7 @@ export interface PlannedPerformanceRow {
   /** Real camera key times written by a camera-motion directive (not TimelineEvents). */
   readonly cameraKeyTimes?: readonly number[];
   readonly cameraPreset?: string;
+  readonly recipeId?: string;
   /** Real root-motion key times written by a recipe motion step. */
   readonly motionKeyTimes?: readonly number[];
   /** Per-property identities actually created at those times. */
@@ -180,6 +190,7 @@ export interface PlannedPerformanceRow {
     readonly timeMs: number;
     readonly properties: readonly string[];
   }[];
+  readonly anchorCoverage?: ScriptAnchorCoverage;
   readonly issueCode: PlannedPerformanceIssueCode | null;
   readonly issueMessage: string | null;
 }
@@ -233,6 +244,7 @@ export interface ScriptPerformancePlan {
   readonly hasIssues: boolean;
   readonly overrides: ScriptPerformanceOverrides;
   readonly extendShotForPerformance: boolean;
+  readonly speechPace: number;
   readonly staleToken: ScriptPerformanceStaleCheckToken;
 }
 
@@ -334,7 +346,7 @@ function motionPresetSnapshot(project: Project, id: string): string {
   return preset ? JSON.stringify([preset.durationFrames, preset.tracks]) : '';
 }
 
-function resolveRecipeBindings(
+export function resolveRecipeBindings(
   project: Project,
   shotId: string,
   layerId: string,
@@ -458,12 +470,37 @@ export function planScriptPerformance(
 ): ScriptPerformancePlan {
   const overrides = options.overrides ?? {};
   const extendShotForPerformance = options.extendShotForPerformance ?? false;
+  const speechPace = options.speechPace ?? 1;
   const createId = options.createId ?? (() => crypto.randomUUID());
 
-  const parsed = parseScriptPerformanceInput(rawInput, project.characters, {
-    ...(options.defaultDurationMs !== undefined
-      ? { defaultDurationMs: options.defaultDurationMs }
-      : {}),
+  const parsedScenes = parseScriptSceneInput(rawInput, {
+    ...(options.defaultDurationMs !== undefined ? { defaultDurationMs: options.defaultDurationMs } : {}),
+  });
+  // Stage first: explicit cast remaps must carry the same logical identity
+  // into dialogue reconciliation, audio matching, and the formal actor layer.
+  const scenePlan = planAutoScenes(project, parsedScenes.blocks, overrides.scene ?? {}, options);
+  const placedByBlock = new Map(scenePlan.blocks.map(block => [block.blockIndex, block]));
+  const matchingSlots = (blockIndex: number, speakerName: string) => {
+    const role = normalizeSceneResourceName(speakerName);
+    return placedByBlock.get(blockIndex)?.cast.filter(item =>
+      normalizeSceneResourceName(item.match.queryName) === role) ?? [];
+  };
+  // Both parsing and scheduling see the same concrete, placed instances.
+  // Keep two placements of one Character distinct so ambiguity is not lost.
+  const validSpeakerSlots = (blockIndex: number, speakerName: string) => {
+    const namedSlots = matchingSlots(blockIndex, speakerName);
+    const role = normalizeSceneResourceName(speakerName);
+    const named = project.characters.filter(character => normalizeSceneResourceName(character.name) === role);
+    const real = named.filter(character => character.appearanceStatus !== 'placeholder');
+    const eligible = new Set((real.length ? real : named).map(character => character.id));
+    const scoped = namedSlots.length ? namedSlots : (placedByBlock.get(blockIndex)?.cast ?? [])
+      .filter(slot => slot.match.selectedRef && eligible.has(slot.match.selectedRef.characterId));
+    return scoped.flatMap(slot => slot.match.selectedRef && slot.layerId
+      ? [{ characterId: slot.match.selectedRef.characterId, layerId: slot.layerId }] : []);
+  };
+  const parsed = parseScriptPerformanceScenes(parsedScenes, project.characters, (blockIndex, speakerName) => {
+    const valid = validSpeakerSlots(blockIndex, speakerName);
+    return valid.length ? valid.flatMap(slot => project.characters.filter(character => character.id === slot.characterId)) : undefined;
   });
 
   // Step 1: Stable draft-row reconciliation (WF-01)
@@ -594,14 +631,6 @@ export function planScriptPerformance(
     },
   );
 
-  // Step 3: Scene staging (WF-03)
-  const scenePlan = planAutoScenes(
-    project,
-    parsed.sceneBlocks,
-    overrides.scene ?? {},
-    options,
-  );
-
   const shotService = new ShotService({
     createId,
     ...(options.now ? { now: options.now } : {}),
@@ -667,7 +696,7 @@ export function planScriptPerformance(
     const readyLinesForShot: {
       line: ScriptDialogueDraftLine;
       draftRowId: string;
-      match: DialogueAudioMatchRow;
+      match: DialogueAudioMatchRow | null;
     }[] = [];
 
     for (const line of parsedBlock.dialogues) {
@@ -698,7 +727,7 @@ export function planScriptPerformance(
       }
 
       const match = audioMatchByDraftRowId.get(draftRowId) ?? null;
-      if (!match || !match.ready || !match.audioAssetId) {
+      if (!match?.ready && !canScheduleUnvoicedDialogue(match)) {
         const row: PlannedScriptDialogueRow = {
           draftRowId,
           ordinal: line.ordinal,
@@ -725,25 +754,35 @@ export function planScriptPerformance(
         continue;
       }
 
-      referencedAudioIds.add(match.audioAssetId);
+      if (match?.audioAssetId) referencedAudioIds.add(match.audioAssetId);
       readyLinesForShot.push({ line, draftRowId, match });
     }
 
     if (readyLinesForShot.length > 0) {
-      const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => ({
-        draftRowId,
-        sourceLineNumber: line.sourceLineNumber,
-        text: line.text,
-        speakerType: line.speakerType,
-        ...(line.characterId ? { characterId: line.characterId } : {}),
-        audioAssetId: match.audioAssetId!,
-        ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
-        ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
-      }));
+      const scheduleRows = readyLinesForShot.map(({ line, draftRowId, match }) => {
+        const rawSpeaker = line.raw.split(/[:：]/u, 1)[0] ?? line.speakerName;
+        const slots = validSpeakerSlots(line.blockIndex, rawSpeaker).filter(slot => slot.characterId === line.characterId);
+        const speakerLayerId = slots.length === 1 ? slots[0]!.layerId : null;
+        return {
+          draftRowId,
+          sourceLineNumber: line.sourceLineNumber,
+          text: line.text,
+          speakerType: line.speakerType,
+          ...(line.characterId ? { characterId: line.characterId } : {}),
+          ...(options.bindSpeakerInstances && line.characterId ? { speakerLayerId } : {}),
+          ...(match?.ready && match.audioAssetId ? {
+            audioAssetId: match.audioAssetId,
+            ...(match.sourceStartMs !== null ? { sourceStartMs: match.sourceStartMs } : {}),
+            ...(match.sourceEndMs !== null ? { sourceEndMs: match.sourceEndMs } : {}),
+          } : {}),
+          durationMs: overrides.dialogueDurationByDraftRowId?.[draftRowId],
+        };
+      });
 
       const schedulePlan = autoSubtitleAudio.plan(candidate, {
         shotId,
         startMs: 0,
+        speechPace,
         rows: scheduleRows,
       });
 
@@ -751,6 +790,7 @@ export function planScriptPerformance(
         const applied = autoSubtitleAudio.apply(candidate, {
           shotId,
           startMs: 0,
+          speechPace,
           rows: scheduleRows,
           ...(schedulePlan.needsShotExtension && schedulePlan.extensionToMs !== null
             ? { extendShotToMs: schedulePlan.extensionToMs }
@@ -763,7 +803,7 @@ export function planScriptPerformance(
 
         readyLinesForShot.forEach(({ line, draftRowId, match }, idx) => {
           const formalDialogueId = applied.dialogueIds[idx]!;
-          const formalAudioClipId = applied.audioClipIds[idx]!;
+          const formalAudioClipId = applied.audioClipIds[idx] ?? null;
           const plannedRow = applied.plan.rows[idx]!;
           dialogueIdByDraftRowId[draftRowId] = formalDialogueId;
           const row: PlannedScriptDialogueRow = {
@@ -1122,7 +1162,10 @@ export function planScriptPerformance(
 
     const characterId = targetDialogue.characterId;
     const layerIds = sceneBlock.castLayerIdsByCharacterId[characterId] ?? [];
-    const layerId = layerIds[0] ?? null;
+    const shot = candidate.shots.find((s) => s.id === targetDialogue.shotId);
+    const formalSpeaker = shot?.dialogues.find(dialogue => dialogue.id === targetDialogue.dialogueId);
+    const layerId = formalSpeaker?.speakerLayerId !== undefined
+      ? formalSpeaker.speakerLayerId : layerIds[0] ?? null;
     if (!layerId) {
       pushIssue(
         'TARGET_LAYER_UNRESOLVED',
@@ -1131,7 +1174,6 @@ export function planScriptPerformance(
       continue;
     }
 
-    const shot = candidate.shots.find((s) => s.id === targetDialogue.shotId);
     const character = candidate.characters.find((c) => c.id === characterId);
     if (!shot || !character) {
       pushIssue(
@@ -1391,6 +1433,7 @@ export function planScriptPerformance(
           speakerName: character.name,
           action: directive.action,
           actionLabel: `${PERFORMANCE_ACTION_LABELS[directive.action]}：${matchedRecipe.name}`,
+          recipeId: matchedRecipe.id,
           property: 'action-recipe',
           startMs: rangeStartMs,
           endMs,
@@ -1572,10 +1615,18 @@ export function planScriptPerformance(
     });
   }
 
+  const anchors = new Map(parsed.performances.map(row => [row.directiveId, row.anchor]));
+  const anchorCoverage = new Map<string, ScriptAnchorCoverage>();
   const finalCandidate =
     candidate && scenePlan.applicableCount > 0
-      ? ProjectSchema.parse(candidate)
+      ? ProjectSchema.parse(captureScriptDialogueAnchors(candidate, plannedPerformances.map(row => ({
+        ...row, anchor: anchors.get(row.directiveId) ?? 'start',
+      })), createId, (row, coverage) => anchorCoverage.set(row.directiveId, coverage)))
       : null;
+  for (const [index, row] of plannedPerformances.entries()) {
+    const coverage = anchorCoverage.get(row.directiveId);
+    if (coverage) plannedPerformances[index] = { ...row, anchorCoverage: coverage };
+  }
 
   const blockSummaries: ScriptPerformanceBlockSummary[] = scenePlan.blocks.map(
     (sceneBlock) => {
@@ -1651,6 +1702,7 @@ export function planScriptPerformance(
   const hasIssues =
     parsed.sceneParseIssues.length > 0 ||
     scenePlan.blockedCount > 0 ||
+    (options.bindSpeakerInstances === true && scenePlan.blocks.some(block => block.included && block.issues.length > 0)) ||
     unreadyDialogueCount > 0 ||
     issuePerformanceCount > 0;
 
@@ -1676,6 +1728,7 @@ export function planScriptPerformance(
     hasIssues,
     overrides,
     extendShotForPerformance,
+    speechPace,
     staleToken,
   };
 }
@@ -1751,6 +1804,7 @@ export function applyScriptPerformancePlan(
     previousDialogueRows: plan.dialogueDraftRows,
     overrides: plan.overrides,
     extendShotForPerformance: plan.extendShotForPerformance,
+    speechPace: plan.speechPace,
   });
 
   if (

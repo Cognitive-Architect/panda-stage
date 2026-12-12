@@ -1017,6 +1017,14 @@ function evaluateCharacterCompatibility(options: {
   let partIdMap = new Map<string, string>();
 
   if (sourceChar.mode === 'adaptive-parts' && targetChar.mode === 'adaptive-parts') {
+    if (sourceChar.borrowedRig || targetChar.borrowedRig) {
+      return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED', reason: '采用借用骨骼的角色需要复制其正式外观。' };
+    }
+    const sourceArt = sourceChar.riglessAppearance, targetArt = targetChar.riglessAppearance;
+    if (!stableJsonEqual(sourceArt?.framing, targetArt?.framing) ||
+        (sourceArt && targetArt && !checkAsset(sourceArt.assetId, targetArt.assetId))) {
+      return { ok: false, code: 'SOURCE_OR_DEPENDENCY_CHANGED', reason: '角色替换整图已变化，将复制为独立定义。' };
+    }
     const validatedParts = validateBijectiveIdMap(
       sourceChar.parts.map((p) => p.partId),
       targetChar.parts.map((p) => p.partId),
@@ -1286,6 +1294,14 @@ function evaluateCharacterCompatibility(options: {
     sourceChar.mode !== 'adaptive-parts' &&
     targetChar.mode !== 'adaptive-parts'
   ) {
+    if (sourceChar.mode === 'single-image' && targetChar.mode === 'single-image' &&
+      JSON.stringify(sourceChar.singleImageFraming) !== JSON.stringify(targetChar.singleImageFraming)) {
+      return {
+        ok: false,
+        code: 'SOURCE_OR_DEPENDENCY_CHANGED',
+        reason: '整图角色的外观构图已变化，将复制为独立定义。',
+      };
+    }
     if (Boolean(sourceChar.baseAssetId) !== Boolean(targetChar.baseAssetId)) {
       return {
         ok: false,

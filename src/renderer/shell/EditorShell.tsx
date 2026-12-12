@@ -12,6 +12,7 @@ import type { CurveMotionStageDraft } from '../features/canvas/CurveMotionStageO
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -114,8 +115,12 @@ import type { ResourceCommands } from './ResourceActivityDock';
 import { canvasViewportStore } from '../stores/canvasViewportStore';
 import { LeftWorkspace } from './LeftWorkspace';
 import { NewProjectDialog } from './NewProjectDialog';
+import { GenesisActorCreationController, type CreateGenesisActor } from '../features/characters/createGenesisActor';
+import { GenesisActorCreationFeedback } from '../features/characters/GenesisActorCreationFeedback';
 import { useDialogueSilence } from './useDialogueSilence';
 import { useDesktopAutomation } from './useDesktopAutomation';
+import { dialoguePerformanceLinkStore } from '../stores/dialoguePerformanceLinkStore';
+import { GenesisScriptContext, type GenesisScriptActions } from '../features/shots/GenesisScriptContext';
 import { ProductPreviewOverlay } from './ProductPreviewOverlay';
 import { ProjectCenterScreen } from './ProjectCenterScreen';
 import { RecoveryCandidateBanner } from './RecoveryCandidateBanner';
@@ -886,6 +891,17 @@ export function EditorShell({
     shotStore.getCurrentShotId,
   );
   const [session] = useState(createBrowserSession);
+  const [genesisCreate] = useState(() => new GenesisActorCreationController());
+  const createGenesisActor = useCallback<CreateGenesisActor>(async (input, present) => {
+    session.assertNoControllerTransition();
+    return genesisCreate.start(input, async snapshot => {
+      const response = await session.syncAutosave(snapshot);
+      if (response && !response.ok) throw new Error(response.error.message);
+      session.assertNoControllerTransition();
+    }, request => window.pandaStage.assets.createGenesisActor(request),
+    characterId => !productPreviewOpenRef.current && present(characterId));
+  }, [genesisCreate, session]);
+  const genesisTaskFeedback = <GenesisActorCreationFeedback controller={genesisCreate} openInstanceId={openInstanceId} />;
   const createFlaCharacter = useCallback<CreateFlaCharacter>(
     async (preview, name, operationId) => {
       session.assertNoControllerTransition();
@@ -1005,6 +1021,7 @@ export function EditorShell({
   const [newProjectStatus, setNewProjectStatus] = useState('');
   const [productPreviewOpen, setProductPreviewOpen] = useState(false);
   const [productPreviewDraft, setProductPreviewDraft] = useState<Project | null>(null);
+  const genesisPreviewShotRef = useRef<string | null>(null);
   const draftPreviewTime = useRef(0);
   const actionDraftSerial = useRef(0);
   const [dynamicToolGuide, setDynamicToolGuide] = useState<DynamicToolGuide>();
@@ -1062,6 +1079,7 @@ export function EditorShell({
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    genesisPreviewShotRef.current = null;
   };
   useEffect(
     () => () => {
@@ -2447,6 +2465,70 @@ export function EditorShell({
     openProductPreview();
   };
 
+  const openGenesisPreview = useRef<GenesisScriptActions['preview']>(() => false);
+  openGenesisPreview.current = (draft, shotId) => {
+    if (productPreviewOpenRef.current || !draft.shots.some(shot => shot.id === shotId)) return false;
+    draftPreviewTime.current = 0;
+    genesisPreviewShotRef.current = shotId;
+    setProductPreviewDraft(draft);
+    openProductPreview();
+    return true;
+  };
+  const genesisScriptActions = useMemo<GenesisScriptActions | null>(() =>
+    typeof window.pandaStage?.assets?.planGenesisScript === 'function' ? {
+      async plan(request) {
+        return window.pandaStage.assets.planGenesisScript(request);
+      },
+      async commit(request, label, present) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startScript(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.commitGenesisScript(payload),
+        label, (id, project) => !productPreviewOpenRef.current && present(id, project),
+        result => dialoguePerformanceLinkStore.capture(result.project.id, result.performanceLinks, result.project));
+      },
+      async chooseAppearance(request) {
+        session.assertNoControllerTransition();
+        const snapshot = editorProjectStore.getSnapshot();
+        if (!snapshot || snapshot.project !== request.project || snapshot.revision !== request.baseRevision) {
+          throw new Error('工程已变化，请重新打开换源。');
+        }
+        const response = await session.syncAutosave(snapshot);
+        if (response && !response.ok) throw new Error(response.error.message);
+        session.assertNoControllerTransition();
+        return window.pandaStage.projectResourceImport.chooseSource(request);
+      },
+      async applyAppearance(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startAppearance(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.projectResourceImport.applyAppearance(payload));
+      },
+      async restoreAsset(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startAppearance(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.genesisRestore(payload), '恢复项目素材', '素材已恢复。');
+      },
+      async planVisual(request) {
+        return window.pandaStage.assets.planGenesisVisual(request);
+      },
+      async commitVisual(request) {
+        session.assertNoControllerTransition();
+        return genesisCreate.startVisual(request, async snapshot => {
+          const response = await session.syncAutosave(snapshot);
+          if (response && !response.ok) throw new Error(response.error.message);
+          session.assertNoControllerTransition();
+        }, payload => window.pandaStage.assets.commitGenesisVisual(payload));
+      },
+      preview: (draft, shotId) => openGenesisPreview.current(draft, shotId),
+    } : null, [genesisCreate, session]);
   const closeCreativeDraft = () => {
     clearCreativeStagePick();
     setBuiltinActionDraft(null);
@@ -2584,6 +2666,10 @@ export function EditorShell({
     openLibrary: () => {
       workbench.current?.show('assets');
       resourceCommands.current?.openActionLibrary();
+    },
+    openCharacterAppearance: target => {
+      workbench.current?.show('assets');
+      resourceCommands.current?.openCharacterAppearance(target);
     },
     openPreset: openBuiltinAction,
     openTool: openCreativeTool,
@@ -3226,6 +3312,7 @@ export function EditorShell({
     setProductPreviewSurfaceActive(false);
     setProductPreviewOpen(false);
     setProductPreviewDraft(null);
+    genesisPreviewShotRef.current = null;
     if (!opener) return;
     productPreviewFocusRestoreFrameRef.current = window.requestAnimationFrame(() => {
       productPreviewFocusRestoreFrameRef.current = null;
@@ -3601,6 +3688,7 @@ export function EditorShell({
 
   useDesktopAutomation({
     isBusy: () => busy || closeConfirmOpen || flaCharacterCommitActiveRef.current,
+    genesisScript: genesisScriptActions,
     previewDraft: (project, shotId) => {
       if (productPreviewOpenRef.current || shotId !== shotStore.getCurrentShotId()) return false;
       openDraftPreview(project);
@@ -3665,6 +3753,7 @@ export function EditorShell({
                   onRestore={() => restoreRecovery(false)}
                 />
               ) : null}
+              {genesisTaskFeedback}
               {flaCharacterRecoveryRecord.kind === 'valid' ? (
                 <FlaCharacterCreateRecoveryPanel
                   credential={flaCharacterRecoveryRecord.credential}
@@ -3720,6 +3809,7 @@ export function EditorShell({
                 onRestore={() => restoreRecovery(false)}
               />
             ) : null}
+            {genesisTaskFeedback}
             <ExportTaskSurface
               onCancel={() => void cancelExportTask()}
               onRetryCurrentContent={retryCurrentExportContent}
@@ -3787,6 +3877,7 @@ export function EditorShell({
                           adaptivePartsActionsRef={adaptivePartsActionsRef}
                           onCreateFlaCharacter={createFlaCharacter}
                           onCreateCharacterFromGraphic={createFlaCharacterFromGraphic}
+                          onCreateGenesisActor={typeof window.pandaStage?.assets?.createGenesisActor === 'function' ? createGenesisActor : undefined}
                           onImportGraphicInstance={importFlaGraphicInstance}
                           onQueryFlaCharacterCreateStatus={queryFlaCreateStatus}
                           flaCharacterRecoveryRecord={flaCharacterRecoveryRecord}
@@ -3899,6 +3990,7 @@ export function EditorShell({
                         panelVisible={panelVisibility.timeline} auditionStopRef={timelineAuditionStop}
                         playbackStatus={editorPlayback.status} playbackWarning={editorPlayback.warning} playbackAvailable={editorPlaybackAvailable}
                         onPlaybackToggle={editorPlayback.toggle} onPlaybackStep={editorPlayback.step}
+                        onPreviewCreativeIntent={openDraftPreview}
                         onOpenInspector={() => workbench.current?.show('props')}
                         onOpenCurve={() => workbench.current?.show('curve')} />
                     </div>,
@@ -3926,7 +4018,7 @@ export function EditorShell({
                 layerEffectPreview?.revision === projectSnapshot.revision
                 ? layerEffectPreview : undefined}
               projectRoot={projectSnapshot.projectRoot}
-              shotId={currentShotId}
+              shotId={genesisPreviewShotRef.current ?? currentShotId}
               surfaceActive={productPreviewSurfaceActive}
             />
           ) : null}
@@ -3938,6 +4030,11 @@ export function EditorShell({
             initial={projectSnapshot.project.exportPreferences ?? DEFAULT_EXPORT_PREFERENCES}
             playheadMs={timelineUiStore.getSnapshot().currentTimeMs}
             onCancel={() => setExportOptionsOpen(false)} onExport={confirmExportOptions}
+            onOpenCompletion={() => {
+              setExportOptionsOpen(false);
+              workbench.current?.show('assets');
+              resourceCommands.current?.openAssetLibrary?.();
+            }}
           /> : null}
           {closeConfirmOpen ? (
             <CloseConfirmDialog
@@ -3997,7 +4094,7 @@ export function EditorShell({
     <LayerEffectPreviewDispatch.Provider value={setLayerEffectPreview}>
       <LayerEffectPreviewContext.Provider value={layerEffectPreview}>
         <AnimationCurveDraftDispatch.Provider value={setAnimationCurveDraft}>
-          <CharacterArmToolProvider>{surface}</CharacterArmToolProvider>
+          <CharacterArmToolProvider><GenesisScriptContext.Provider value={genesisScriptActions}>{surface}</GenesisScriptContext.Provider></CharacterArmToolProvider>
         </AnimationCurveDraftDispatch.Provider>
       </LayerEffectPreviewContext.Provider>
     </LayerEffectPreviewDispatch.Provider>

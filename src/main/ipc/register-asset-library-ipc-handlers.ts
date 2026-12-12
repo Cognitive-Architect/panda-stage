@@ -8,6 +8,7 @@ import {
 import {
   AssetCanvasImageReadResponseSchema,
   type AssetCanvasImageReadResponse,
+  type AssetCanvasImageReadRequest,
 } from '../../shared/asset-canvas-image-api';
 import {
   AssetPreviewAudioInfoResponseSchema,
@@ -32,6 +33,7 @@ export interface AssetLibraryIpcHandlerDependencies {
   assetThumbnailService: AssetThumbnailService;
   assetCanvasImageService: AssetCanvasImageService;
   assetPreviewAudioService: AssetPreviewAudioService;
+  readCandidateImage?: (request: AssetCanvasImageReadRequest) => AssetCanvasImageReadResponse | undefined;
 }
 
 function deleteFailure(
@@ -216,9 +218,8 @@ export function registerAssetLibraryIpcHandlers(
         });
       }
       try {
-        const response = await dependencies.assetCanvasImageService.read(
-          request,
-        );
+        const response = dependencies.readCandidateImage?.(request)
+          ?? await dependencies.assetCanvasImageService.read(request);
         return assetsInvoke.readCanvasImage.response.parse(response);
       } catch (error) {
         return canvasImageFailure(error, request.assetId);

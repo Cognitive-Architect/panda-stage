@@ -1,9 +1,12 @@
+import { editDialogueAnchor, removeDialogueAnchor } from '../../domain/services/DialogueAnchorService';
 import {
   ACTION_PRESETS, DialogueService, applyActionRecipe,
+  applyCreativeIntentBinding, editCreativeIntent, planCreativeIntentBinding, summarizeCreativeActionBinding,
   applyScriptPerformancePlan, planScriptPerformance,
   type Project, type ScriptDialogueAudioOverride, type ScriptPerformancePlan,
 } from '../../domain';
 import type { DesktopAutomationEdit, DesktopAutomationRendererRequest, DesktopAutomationResult } from '../../shared/desktop-automation-api';
+import { characterAppearanceSlots } from '../../domain/services/CharacterAppearanceService';
 import { transformActionPresetApplication } from '../features/actions/actionPresetStore';
 import { timelineUiStore } from '../features/timeline/timelineUiStore';
 import { editorProjectStore } from '../stores/EditorProjectStore';
@@ -34,8 +37,12 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     shots: project.shots.map(({ id, name, durationMs }) => ({ id, name, durationMs })),
     shot: shot ? { id: shot.id, name: shot.name, durationMs: shot.durationMs,
       playheadMs: timelineUiStore.getSnapshot().currentTimeMs,
+      ...(shot.creativeIntents?.length ? { arrangements: shot.creativeIntents } : {}),
+      ...(shot.dialogueAnchors?.length ? { dialogueAnchors: shot.dialogueAnchors } : {}),
+      timelineEvents: shot.timelineEvents.map(({ id, layerId, type, startMs, endMs }) => ({ id, layerId, type, startMs, endMs })),
       dialogues: shot.dialogues.map(({ id, text, startMs, endMs }) => ({ id, text, startMs, endMs })),
-      layers: shot.layers.map(({ id, name, locked, source }) => ({ id, name, locked,
+      layers: shot.layers.map(({ id, name, locked, source, creativeActionBindings }) => ({ id, name, locked,
+        ...(creativeActionBindings?.length ? { creativeActionBindings } : {}),
         ...(source.kind === 'character' ? { characterId: source.characterId } : {}),
       })),
     } : null,
@@ -43,9 +50,18 @@ function readState(request: DesktopAutomationRendererRequest): DesktopAutomation
     history: editorProjectStore.history.getSnapshot(),
     presets: ACTION_PRESETS.map(({ id, label }) => ({ id, label })),
     recipes: project.actionRecipes ?? [],
-    characters: project.characters.map(({ id, name, actions, expressions }) => ({ id, name,
-      actions: actions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
-      expressions: expressions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
+    scriptSources: project.genesisScriptSources?.map(source => ({ id: source.id, name: source.name,
+      shots: source.shots.map(shot => ({ id: shot.shotId, name: shot.name,
+        dialogues: shot.dialogues.map(line => ({ id: line.dialogueId, text: line.text })),
+        performances: shot.performances.map(row => ({ id: row.id, dialogueId: row.dialogueId, layerId: row.layerId })),
+      })),
+    })) ?? [],
+    audioAssets: project.assets.flatMap(asset => asset.kind === 'audio' ? [{ id: asset.id, name: asset.name, durationMs: asset.durationMs }] : []),
+    imageAssets: project.assets.filter(asset => asset.kind === 'image').map(({ id, name, width, height }) => ({ id, name, width, height })),
+    characters: project.characters.map(character => ({
+      id: character.id, name: character.name, appearanceSlots: characterAppearanceSlots(character),
+      actions: character.actions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
+      expressions: character.expressions?.map(entry => ({ id: entry.id, name: entry.name })) ?? [],
     })),
   } };
 }
@@ -57,6 +73,21 @@ function editProject(project: Project, operation: DesktopAutomationEdit): { proj
     const before = project.shots.find(({ id }) => id === shotId)?.dialogues.find(({ id }) => id === dialogueId);
     const next = before?.text === text ? project : dialogue.update(project, { shotId, dialogueId, text });
     return { project: next, label: 'Edit dialogue', target: { shotId, dialogueId, text } };
+  }
+  if (operation.name === 'dialogue.timing') {
+    const { dialogueId, startMs, endMs } = operation;
+    return { project: dialogue.setTiming(project, { shotId, dialogueId, startMs, endMs }),
+      label: '调整对白时间', target: { shotId, dialogueId, startMs, endMs } };
+  }
+  if (operation.name === 'dialogue.anchor') {
+    const { dialogueId, edit } = operation;
+    if (edit.kind === 'remove' && !project.shots.find(shot => shot.id === shotId)?.dialogueAnchors?.some(anchor =>
+      anchor.id === edit.anchorId && anchor.dialogueId === dialogueId)) throw new Error('当前对白没有这个锚点。');
+    return {
+      project: edit.kind === 'remove' ? removeDialogueAnchor(project, shotId, edit.anchorId)
+        : editDialogueAnchor(project, { shotId, dialogueId, ...edit }),
+      label: '编辑对白锚点', target: { shotId, dialogueId },
+    };
   }
   const { layerId } = operation;
   if (operation.name === 'preset.apply') {
@@ -105,9 +136,10 @@ function buildScriptPlanFromCommand(
 ): ScriptPerformancePlan {
   const baseOptions = {
     ...(command.defaultDurationMs !== undefined ? { defaultDurationMs: command.defaultDurationMs } : {}),
+    ...(command.speechPace !== undefined ? { speechPace: command.speechPace } : {}),
     ...(command.extendShotForPerformance !== undefined ? { extendShotForPerformance: command.extendShotForPerformance } : {}),
   };
-  if (!command.audioByOrdinal || Object.keys(command.audioByOrdinal).length === 0) {
+  if (!Object.keys(command.audioByOrdinal ?? {}).length && !Object.keys(command.dialogueDurationByOrdinal ?? {}).length) {
     return planScriptPerformance(project, command.script, {
       ...baseOptions,
       ...(command.excludedDirectiveIds
@@ -118,8 +150,12 @@ function buildScriptPlanFromCommand(
   // Map 1-based ordinal overrides to stable draftRowIds via the same shared planner.
   const initial = planScriptPerformance(project, command.script, baseOptions);
   const audioByDraftRowId: Record<string, ScriptDialogueAudioOverride> = {};
+  const dialogueDurationByDraftRowId: Record<string, number> = {};
   for (const row of initial.dialogues) {
-    const override = command.audioByOrdinal[String(row.ordinal)];
+    const ordinal = String(row.ordinal);
+    const duration = command.dialogueDurationByOrdinal?.[ordinal];
+    if (duration !== undefined) dialogueDurationByDraftRowId[row.draftRowId] = duration;
+    const override = command.audioByOrdinal?.[ordinal];
     if (override) {
       audioByDraftRowId[row.draftRowId] = {
         ...(override.audioAssetId !== undefined ? { audioAssetId: override.audioAssetId } : {}),
@@ -133,12 +169,13 @@ function buildScriptPlanFromCommand(
     previousDialogueRows: initial.dialogueDraftRows,
     overrides: {
       audioByDraftRowId,
+      dialogueDurationByDraftRowId,
       ...(command.excludedDirectiveIds ? { excludedDirectiveIds: command.excludedDirectiveIds } : {}),
     },
   });
 }
 
-function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
+export function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknown> {
   return {
     applicableBlockCount: plan.applicableBlockCount,
     scheduledDialogueCount: plan.scheduledDialogueCount,
@@ -193,6 +230,7 @@ function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknow
       ...(row.motionKeyTimes ? { motionKeyTimes: row.motionKeyTimes } : {}),
       ...(row.motionKeys ? { motionKeys: row.motionKeys } : {}),
       ...(row.cameraKeyTimes ? { cameraKeyTimes: row.cameraKeyTimes } : {}),
+      ...(row.anchorCoverage ? { anchorCoverage: row.anchorCoverage } : {}),
       issueCode: row.issueCode,
       issueMessage: row.issueMessage,
     })),
@@ -200,10 +238,19 @@ function summarizeScriptPlan(plan: ScriptPerformancePlan): Record<string, unknow
 }
 
 export function executeDesktopAutomation(request: DesktopAutomationRendererRequest,
-  previewDraft: (project: Project, shotId: string) => boolean): DesktopAutomationResult {
+  previewDraft: (project: Project, shotId: string) => boolean, verifiedIntentMedia?: string | ReadonlySet<string>): DesktopAutomationResult {
   if (Date.now() >= request.deadlineMs) return fail('TIMEOUT', 'The desktop command expired.');
   const command = request.command;
   if (command.name === 'state') return readState(request);
+  if (command.name === 'completion.plan' || command.name === 'completion.apply') {
+    return fail('UNAVAILABLE', '批量完善需要正式桌面会话。');
+  }
+  if (command.name === 'visual.plan' || command.name === 'visual.apply') {
+    return { ok: false, code: 'UNAVAILABLE', message: '视觉编辑需要正式桌面会话。' };
+  }
+  if (command.name === 'character.appearance.plan' || command.name === 'character.appearance.apply' || command.name === 'character.appearance.source') {
+    return fail('UNAVAILABLE', 'Character appearance commands require the guarded desktop dispatch.');
+  }
   const current = editorProjectStore.getSnapshot();
   if (!current || command.session.sessionId !== request.sessionId || command.session.projectId !== current.project.id ||
     command.session.instanceId !== editorProjectStore.getProjectInstanceId()) {
@@ -211,6 +258,32 @@ export function executeDesktopAutomation(request: DesktopAutomationRendererReque
   }
   try {
     editorProjectStore.assertProjectOperationIdle();
+    if (command.name === 'arrangement.edit') {
+      if (command.expectedRevision !== current.revision) return fail('COMMAND_FAILED', '工程已变化，请重新读取。');
+      const { value: intentId } = editorProjectStore.editProjectWithResult(project => {
+        const edit = editCreativeIntent(project, command.shotId, command.edit);
+        return { project: edit.project, value: edit.intentId };
+      }, '编辑待绑定安排');
+      return outcome(current.revision, { command: command.name, shotId: command.shotId, intentId });
+    }
+    if (command.name === 'arrangement.plan' || command.name === 'arrangement.apply') {
+      if (command.name === 'arrangement.apply' && command.expectedRevision !== current.revision) {
+        return fail('COMMAND_FAILED', '工程已变化，请重新预览绑定。');
+      }
+      const plan = planCreativeIntentBinding(current.project, command.shotId, command.intentId, command.source);
+      const actionOutcome = plan.actionBinding && summarizeCreativeActionBinding(plan.actionBinding);
+      if (command.name === 'arrangement.apply') {
+        const verified = typeof verifiedIntentMedia === 'string' ? new Set([verifiedIntentMedia]) : verifiedIntentMedia;
+        if (plan.mediaAssetIds.some(id => !verified?.has(id))) return fail('UNAVAILABLE', '所需媒体需通过桌面原件检查。');
+        plan.mediaAssetIds.forEach(id => editorProjectStore.assertAssetNotDeleting(id));
+        editorProjectStore.editProject(project => applyCreativeIntentBinding(project, plan, command.acceptActionChanges),
+          actionOutcome?.converted ? '将安排转换为关键帧' : '原位绑定安排');
+      }
+      return outcome(current.revision, { command: command.name, shotId: plan.shotId, intentId: plan.intent.id,
+        name: plan.intent.name, kind: plan.intent.kind, startMs: plan.startMs, endMs: plan.endMs,
+        shortened: (actionOutcome?.coveredDurationMs ?? (plan.endMs - plan.startMs)) < plan.intent.endMs - plan.intent.startMs,
+        ...(plan.actionBinding ? { actionBinding: plan.actionBinding, actionOutcome } : {}) });
+    }
     if (command.name === 'script.plan') {
       const plan = buildScriptPlanFromCommand(current.project, command);
       return outcome(current.revision, { command: command.name, ...summarizeScriptPlan(plan) });

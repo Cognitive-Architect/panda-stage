@@ -1,3 +1,4 @@
+import { resolveEffectiveRig, resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import { applyLayerParenting } from './layer-parent-space';
 import { resolveLayerAnimationTimeLink } from './animation-time-link';
 import {
@@ -235,11 +236,8 @@ function resolveLayerVisualState(
   if (layer.source.kind === 'animation' || layer.source.kind === 'control') {
     return { assetId: null, currentExpressionId: null };
   }
-  const characterId = layer.source.characterId;
   const expressionId = layer.source.expressionId;
-  const character = project.characters.find(
-    (candidate) => candidate.id === characterId,
-  );
+  const character = resolveLayerCharacter(project, layer);
   if (!character) {
     return { assetId: null, currentExpressionId: null };
   }
@@ -505,13 +503,11 @@ export function findGraphicPlaybackAtTime(
 
 function resolveExpressionState(
   project: Project,
-  characterId: string,
+  layer: Layer,
   expressionId: string,
   fallbackExpressionId: string | undefined,
 ): ResolvedLayerVisualState {
-  const character = project.characters.find(
-    (candidate) => candidate.id === characterId,
-  );
+  const character = resolveLayerCharacter(project, layer);
   if (!character) {
     return { assetId: null, currentExpressionId: null };
   }
@@ -685,7 +681,7 @@ export function evaluateLayerPreTrackState(
         if (layer.source.kind === 'character') {
           const resolved = resolveExpressionState(
             project,
-            layer.source.characterId,
+            layer,
             event.expressionId,
             layer.source.expressionId,
           );
@@ -864,10 +860,7 @@ function resolveAuthoredMouthOpenOverride(
   mouthOpen?: boolean;
 } | null {
   if (layer.source.kind !== 'character') return null;
-  const characterId = layer.source.characterId;
-  const character = project.characters.find(
-    (candidate) => candidate.id === characterId,
-  );
+  const character = resolveLayerCharacter(project, layer);
   if (
     !character ||
     (character.mode === 'adaptive-parts' && !character.faceBinding) ||
@@ -928,9 +921,8 @@ export function evaluateShotAtTime(
       const characterId = layer.source.kind === 'character'
         ? layer.source.characterId
         : undefined;
-      const character = characterId
-        ? project.characters.find((candidate) => candidate.id === characterId)
-        : undefined;
+      const rawCharacter = characterId ? project.characters.find(candidate => candidate.id === characterId) : undefined;
+      const character = rawCharacter?.mode === 'adaptive-parts' ? resolveEffectiveRig(rawCharacter, layer) : rawCharacter;
       // #1449: an instance-scoped action copy is only playable by the Layer
       // that owns it. A foreign reference degrades to the shared origin action
       // and never silently shares the private copy.
@@ -1206,8 +1198,9 @@ function applyEndEffectorLocks(
     if (source.kind !== 'character') continue;
     const adaptiveBasis = layer.shotMotion?.adaptiveBasis;
     if (!adaptiveBasis) continue;
-    const character = project.characters.find(({ id }) => id === source.characterId);
-    if (character?.mode !== 'adaptive-parts' || !character.bones?.length) continue;
+    const raw = project.characters.find(({ id }) => id === source.characterId);
+    const character = raw?.mode === 'adaptive-parts' ? resolveEffectiveRig(raw, layer) : undefined;
+    if (!character?.bones?.length) continue;
     candidates.set(layer.id, {
       character,
       locks: activeLocks,

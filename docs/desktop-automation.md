@@ -52,5 +52,65 @@ $read = node $PandaCli --session-file $PandaSessionFile state | ConvertFrom-Json
 - 编辑会等活动拖动结束，再检查工程和目标。等待超过命令期限会返回 `TIMEOUT`。
 - `batch` 接收 `session` 和 `operations`。每项带 `name` 及该编辑的参数，整组使用一次提交和撤销。某一步失败时返回失败步骤，项目保持批次开始前的状态。
 - `sequence` 也接收 `session` 和 `operations`，每项独立执行并按顺序返回结果，支持把 `undo` 作为一步。已经成功的编辑仍记录在对应历史中。
-- `script.plan` 与 `script.apply` 共用与界面一致的多镜头剧本/表演规划与提交服务。输入 `session`、`script`（含 `镜头`、`背景`、`出场`、`站位`、`对白`、`表演` 块），可选 `audioByOrdinal`、`excludedDirectiveIds`、`extendShotForPerformance`，以及 `script.apply` 的 `allowPartialConfirm`（默认 `false`，存在行级问题时拒绝提交而不修改工程）。`script.plan` 仅返回行级预览结果，`script.apply` 一次提交进入撤销历史。
+- `script.plan` 与 `script.apply` 共用与界面一致的多镜头剧本/表演规划与提交服务。输入 `session`、`script`（含 `镜头`、`背景`、`出场`、`站位`、`对白`、`表演` 块），可选 `audioByOrdinal`、`dialogueDurationByOrdinal`、`speechPace`、`scene`（按镜头序号覆盖包含、背景及角色/道具匹配）、`excludedDirectiveIds`、`extendShotForPerformance`，以及 `script.apply` 的 `allowPartialConfirm`（默认 `false`，存在行级问题时拒绝提交而不修改工程）。`script.plan` 返回只读行级预览和 `planToken`，可把它和原 `script` 交给 `script.apply` 确认这一版（会话或修订变化后重新规划）。未传 token 时先规划再应用。一次成功提交进入一次撤销历史。
+- 空工程可在 `出场` 指定角色（默认分件替身，`李四[整图]` 选轻量替身）；仅在对白里出现的人名不会新建角色。可直接使用背景 `排练室`、`草地`、`夜色` 和道具 `圆凳`、`方箱`。正式预览不写文件；确认时只保存有效镜头用到的内置素材。
 - 调用返回一行 JSON。`changed`、`revision` 和 `dirty` 反映当前桌面工程状态，`undo` 返回实际撤销的标签。会话凭据文件位于本机应用数据目录，由当前窗口的工具面板提供调用路径。
+
+## 角色兼容换源
+
+`character.appearance.plan` / `character.appearance.apply` 使用角色库「兼容换源」的同一正式计划。以 `state.data.characters[].appearanceSlots` 的 `slot` 及 `state.data.imageAssets` 的图片 ID 组成 `choices: [{ slot, assetId }]`，传入 `session` 和 `characterId`。可附整图 `wholeAdjustment: { scale, offsetX, offsetY }`、明确的 `promote: true`。计划返回 `legacyFaces`（受影响的内置旧表情／口型）：应用时按每项 `sourceAssetId` 在 `legacyFaceChoices` 中指定项目图片 ID 或 `"default"`（暂用新默认外观），不影响表情／口型的轨道身份。计划还返回受影响的镜头、保留的私有外观和冻结来源数量，以及基线 `revision`；应用时以 `expectedRevision` 提交这个版本。应用核对项目内的图片原件，失败不写工程，成功换源进入一次撤销记录。不能将外部路径作为换源候选。可选 `scope`：`{ kind: "project" }`（默认）、`{ kind: "shot", shotId }` 或 `{ kind: "instance", shotId, layerId }`。整图可在 `wholeAdjustment.fit` 指定 `contain`、`native`、`height` 或 `width`。跨项目时先在运行中的桌面调用 `character.appearance.source` 并在原生文件夹窗口选择来源，再把返回的 `sourceToken` 与对应候选图片 ID 交给 plan/apply；预览不复制文件，正式确认才导入实际引用的素材。
+
+`character.appearance.plan` / `character.appearance.apply` 接受 `rigAppearance: "whole"`（指定一张 `whole` 图片）以停用并保存骨骼分件表演，保留整体运动和对白。`rigAppearance: "restore"` 可用空 `choices` 恢复；也可在同次确认选用兼容分件图片。可选 `recoveryMapping: { parts, bones }` 按旧 ID → 新 ID 明确对应，仍须匹配已保存的几何和骨骼约束。候选 `performance` 分开报告暂存、恢复和冲突；未安全匹配的记录不会丢失。
+
+使用 `rigDonorId` 和空 `choices` 可以借用另一角色的图片分件骨骼。项目内使用原角色 ID；跨工程先调用 `character.appearance.source`，在返回的 `roles` 中选择具有图片骨骼的角色并传入该次 `sourceToken`。原角色身份、对白和根运动不变；能核验基准的表演继承，其余记录暂存，不把向量蒙皮或 Graphic 骨骼当作图片骨骼处理。普通换源计划返回被保留出场的 `skippedLayers`。
+
+### Genesis 视觉图层
+
+`visual.plan` 接收 `session` 与 `edit`，返回只读候选的 `token`、`revision` 与 `layerId`。编辑类型为
+`create`（`shotId`、`art`、`placeholder`）、`restyle`（`shotId`、`layerId`、`art`）、
+`replace`（`shotId`、`layerId`、`assetId`）或 `finish`（`shotId`、`layerId`）。
+`art` 由 `style` 和可选的十六进制颜色 `color`、像素 `size` 组成。确认时调用 `visual.apply`，
+提交同一 `session`、`planToken` 与 `expectedRevision`。这些调用与素材库生成和图层属性换源使用同一事务。
+## 安排待绑定声音和动作
+
+`state.data.shot.arrangements` 展示已有的 BGM、音效、动作安排，`state.data.audioAssets` 提供已导入音频的 ID。`arrangement.edit` 接收 `session`、`expectedRevision`、`shotId`、`edit`。例如 `edit: { kind: "create", intent: { kind: "sfx", name: "脚步", startMs: 300, endMs: 700 } }`；`action` 还需目标角色图层的 `layerId`。用 `{kind:"update",intentId,name,startMs,endMs}` 编辑起点和长度，也可用 `duplicate` 或 `remove` 配合 `intentId`。尚未绑定的声音静音，动作不自动执行。
+
+`arrangement.plan` 接收 `session`、`shotId`、`intentId` 及 `source`。声音来源为 `{kind:"audio",assetId}`，可选 `offsetMs` 裁入；素材过短时需明确 `shorten: true`，只缩短该条安排。预演计划不创建文件或片段。动作来源为同一出场可兼容的 `{kind:"action",actionId}`。`arrangement.apply` 提交同样参数和计划返回的 `expectedRevision`（即计划中的 `revision`）。音频原件检查通过后，正式片段保留同一安排 ID，写入一次撤销历史。
+
+### Genesis 集中完善
+
+`completion.plan` 接收 `session` 和 `choices`，返回可确认的候选索引、跳过原因及 `revision`。
+候选可以是 `{kind:"visual",shotId,layerId,assetId?}`（省略素材即保留外观转正）、
+`{kind:"character",characterId,assetId?}`（整图换源或保留外观转正），或
+`{kind:"arrangement",shotId,intentId,source}`（与 `arrangement.plan` 同形）。
+`completion.apply` 还需要 `expectedRevision`；有跳过项时，必须明确 `allowPartial: true` 才能应用合法子集。
+文件恢复在素材库「完善素材」中选择原文件，校验匹配后保持素材 ID 与所有引用。
+
+动作安排的 `source` 也接受 `{kind:"preset",presetId}`（无需另外指定坐标/表情的内置动作）、
+`{kind:"motion",presetId}`（已有运动预设），以及 `{kind:"recipe",recipeId}`（可直接应用到目标的步骤）。
+运动预设保留作者原有帧对齐要求；超出安排、与手工轨冲突或需要额外角色/表情选择时不修改待绑定记录。
+整帧角色动作的预演与确认会检查实际所需图片，不会扫描无关素材。
+
+`completion.plan/apply` 的角色选项可传 `legacyFaceChoices`，或用 `appearance` 传与
+`character.appearance.plan` 一致的兼容换源参数。保留现状转正不触碰有效骨骼。
+`{kind:"face",characterId,sourceAssetId,assetId}` 只替换指定的内置表情／口型来源；
+`{kind:"voice",shotId,dialogueId,assetId}` 替换已排轴录音并保护原对白时序。
+
+集中完善的 `face` 改用当前有效出场的独立表情／口型槽，不覆盖角色共享定义、已保护出场或镜头模板。
+`completion.plan/apply` 返回 `retained` 原因；存在保留项时，CLI 应明确传 `allowPartial: true` 确认合法子集。
+输出提示只跟本次实际求值可见的内置脸／口型有关，不把暂存、借用或整图背后的旧结构当作本次问题。
+
+运动预设和配方的安排计划另返回 `actionBinding`／`actionOutcome`，集中计划的同类结果在
+`actionBindings`（按输入索引）。它们报告安排区间、每步实际区间、还原键及不覆盖的区间。
+动作开始/结束是实际内容边界，不把还原点当成完整动作。存在未覆盖区间或会转为关键帧时，
+只有显式传 `acceptActionChanges: true` 给 `arrangement.apply`／`completion.apply` 才会消耗原安排。
+确认时的信息重开后仍可从 `state.data.shot.layers[].creativeActionBindings` 读取；这是历史回执，
+不是额外动作段，不随之后对实际事件和关键帧的编辑变化。
+
+### 持久对白锚点（Genesis）
+`state.data.shot.dialogueAnchors` 列出当前镜头的关联，`timelineEvents` 提供已有表演的正式 ID。用 `dialogue.anchor` 的 `edit` 选择 `bind`（`eventId`）、`adjust`（`anchorId`）或 `remove`（`anchorId`）。关联与调整接受 `edge: "start" | "end"` 及可选整数 `offsetMs`；未指定偏移则保留动作当前时间。解绑不会删除表演。`dialogue.timing` 接受 `shotId`、`dialogueId`、`startMs`、`endMs`，与时间轴共享联动和冲突保护。两条命令均使用当前 `session`，也能放进已支持的原子 `batch`。
+
+### 增量更新剧本（Genesis）
+先在 `state.data.scriptSources` 选择一个已经生成的作品。用 `script.plan` 传入新剧本及 `update.sourceId`；`update.rows` 给出实际差异、冲突和可选对象。发生歧义时用 `update.blocks`（本次镜头索引）、`update.dialogues`（本次对白序号或预览草稿 ID）、`update.performances`（本次表演指令 ID）明确对应已持久化的正式 ID，或传 `null` 明确新增。序号只定位本次输入，不替代正式对象身份。可用 `removals` 明确纳入删除、`selected` 限制差异项，再预览获得新令牌。`script.apply` 传入同一剧本、来源和 `planToken` 确认；存在冲突时须显式 `allowPartialConfirm: true` 才能提交合法子集。无差异不会重复保存或产生撤销记录。
+
+已有对白默认保留正式时间、时长模式和已裁切的录音。要调整已有对白时间，明确传入 `dialogueDurationByOrdinal`，或用 `update.reestimateDialogueTiming: true` 重估未配音、非手动时长的对白；冲突行仍会保留原结果。`update.rows` 中的 `timing` 是实际差异候选的时间，不是草稿估时。生成表演的 `anchorCoverage` 区分已随动项和仍原位保留的基础帧或共享关键帧。

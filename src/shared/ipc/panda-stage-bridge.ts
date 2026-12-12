@@ -58,6 +58,13 @@ export interface PandaStageBridge {
     saveTemplate: ContractInvoke<typeof projectInvoke.saveTemplate>;
   };
   readonly assets: {
+    createGenesisActor: ContractInvoke<typeof assetsInvoke.createGenesisActor>;
+    genesisHealth: ContractInvoke<typeof assetsInvoke.genesisHealth>;
+    genesisRestore: ContractInvoke<typeof assetsInvoke.genesisRestore>;
+    planGenesisVisual: ContractInvoke<typeof assetsInvoke.planGenesisVisual>;
+    commitGenesisVisual: ContractInvoke<typeof assetsInvoke.commitGenesisVisual>;
+    planGenesisScript: ContractInvoke<typeof assetsInvoke.planGenesisScript>;
+    commitGenesisScript: ContractInvoke<typeof assetsInvoke.commitGenesisScript>;
     choose: ContractInvoke<typeof assetsInvoke.choose>;
     /**
      * The only method that accepts `File` objects: the trusted preload turns
@@ -84,6 +91,9 @@ export interface PandaStageBridge {
     chooseSource: ContractInvoke<typeof projectResourceImportInvoke.chooseSource>;
     preview: ContractInvoke<typeof projectResourceImportInvoke.preview>;
     apply: ContractInvoke<typeof projectResourceImportInvoke.apply>;
+    readAppearance: ContractInvoke<typeof projectResourceImportInvoke.readAppearance>;
+    planAppearance: ContractInvoke<typeof projectResourceImportInvoke.planAppearance>;
+    applyAppearance: ContractInvoke<typeof projectResourceImportInvoke.applyAppearance>;
   };
   readonly recentProjects: {
     list(): Promise<ContractResponse<typeof recentProjectsInvoke.list>>;

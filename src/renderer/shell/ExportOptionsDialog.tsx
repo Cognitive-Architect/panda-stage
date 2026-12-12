@@ -1,19 +1,23 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { inspectGenesisFiles } from '../features/assets/inspectGenesisFiles';
+import { editorProjectStore } from '../stores/EditorProjectStore';
+import { genesisExportMedia, genesisExportSummary } from '../../domain/services/GenesisCompletionService';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Shot } from '../../domain';
 import type { ExportPreferences } from '../../domain/models/exportPreferences';
 import { EXPORT_PREPARATION_RENDER_SETTINGS, type PngSequenceOptions } from '../../shared/export-preparation-types';
-import { planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
-import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema } from '../../shared/export-output-profile';
+import { EXPORT_FPS, planPngSequenceFrames, planSpriteSheetPages } from '../../shared/export-types';
+import { DEFAULT_EXPORT_VIDEO_OPTIONS, ExportOutputFpsSchema, ExportVideoOptionsSchema, freezeVideoOutputProfile } from '../../shared/export-output-profile';
 import { Button } from '../ui/Button';
 import './export-options-dialog.css';
 
-export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, onCancel, onExport }: {
+export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, playheadMs, onCancel, onExport, onOpenCompletion }: {
   project: Project;
   shot: Shot | undefined;
   selectedLayerId?: string | null;
   initial: Readonly<ExportPreferences>;
   playheadMs: number;
   onCancel: () => void;
+  onOpenCompletion?: () => void;
   onExport: (preferences: ExportPreferences, png?: PngSequenceOptions) => void;
 }): React.JSX.Element {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -32,11 +36,44 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
       : '';
   const [targetLayerId, setTargetLayerId] = useState<string>('');
   const [error, setError] = useState('');
+  const [health, setHealth] = useState<{ key: string; project: Project; missing: string[] }>();
+  const [checking, setChecking] = useState(false);
   const spriteSheet = preferences.format === 'sprite-sheet';
   const gif = preferences.format === 'gif';
   const png = preferences.format === 'png-sequence' || spriteSheet;
   const videoOutput = preferences.videoOutput ?? DEFAULT_EXPORT_VIDEO_OPTIONS;
   const ranged = preferences.rangeMode === 'range';
+  const shotIds = png && shot ? new Set([shot.id]) : undefined;
+  const layerId = spriteSheet && targetLayerId ? targetLayerId : undefined;
+  const range = ranged && png ? { startMs, endMs } : undefined;
+  const fps = png ? EXPORT_FPS : gif ? freezeVideoOutputProfile('gif', videoOutput).fps : videoOutput.fps;
+  const scopeKey = JSON.stringify([preferences.format, shot?.id, layerId, range, project.updatedAt]);
+  const shotId = shot?.id;
+  const genesis = useMemo(() => genesisExportSummary(project, png && shotId ? new Set([shotId]) : undefined, {
+    imagesOnly: png || gif, layerId, range: ranged && png ? { startMs, endMs } : undefined, fps,
+  }), [project, shotId, png, gif, layerId, ranged, startMs, endMs, fps]);
+  async function checkMedia() {
+    const snapshot = editorProjectStore.getSnapshot();
+    const instance = editorProjectStore.getProjectInstanceId();
+    if (!snapshot || snapshot.project !== project || instance === null) return;
+    setChecking(true);
+    try {
+      const media = genesisExportMedia(project, shotIds, layerId, png || gif);
+      const { ready } = await inspectGenesisFiles(snapshot, instance, media.map(entry => entry.asset.id));
+      setHealth({ key: scopeKey, project, missing: media.filter(entry => !ready.has(entry.asset.id))
+        .map(entry => `${entry.asset.name}（${entry.optionalExpression ? '可用替代显示' : '正式导出会继续检查'}）`) });
+      setError('');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '无法检查导出素材。');
+    } finally { setChecking(false); }
+  }
+  const remainder = [
+    ...(genesis.visual + genesis.roles ? [`${genesis.visual + genesis.roles} 个占位将按当前外观输出`] : []),
+    ...(genesis.faces ? [`${genesis.faces} 组内置表情／口型按当前外观输出`] : []),
+    ...(genesis.preparedVoices ? [`${genesis.preparedVoices} 条未排轴的配音不进入成片`] : []),
+    ...(genesis.audio ? [`${genesis.audio} 条待绑定声音保持静音`] : []),
+    ...(genesis.actions ? [`${genesis.actions} 条待绑定动作暂不执行`] : []),
+  ];
 
   useLayoutEffect(() => {
     const node = dialog.current;
@@ -146,7 +183,7 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
           <option value="1920">1920 × 1080</option>
           <option value="1280">1280 × 720</option>
         </select></label>
-        <label>帧率<select value={gif && videoOutput.fps === 60 ? 30 : videoOutput.fps} onChange={event => {
+        <label>帧率<select value={fps} onChange={event => {
           const fps = ExportOutputFpsSchema.parse(Number(event.target.value));
           setPreferences(value => ({ ...value, videoOutput: { ...videoOutput, fps } })); setError('');
         }}>
@@ -157,6 +194,13 @@ export function ExportOptionsDialog({ project, shot, selectedLayerId, initial, p
         {gif ? <label className="export-options-alpha"><input type="checkbox" checked={preferences.gifLoop ?? true}
           onChange={event => setPreferences(value => ({ ...value, gifLoop: event.target.checked }))} />循环播放</label> : null}
       </>}
+      {remainder.length > 0 && <p>本次输出的处理方式：{remainder.join('；')}。可在素材库「完善素材」中检查。</p>}
+      {onOpenCompletion && <div>
+        <Button type="button" variant="secondary" disabled={checking} onClick={() => void checkMedia()}>{checking ? '检查中…' : '检查本次输出的素材'}</Button>
+        {health?.key === scopeKey && health.project === project && <p role="status">{health.missing.length ? '文件不可用：' + health.missing.join('、') : '本次使用的文件均可读取。'}</p>}
+        {(remainder.length > 0 || (health?.key === scopeKey && health.project === project && health.missing.length > 0)) &&
+          <Button type="button" variant="secondary" onClick={onOpenCompletion}>前往素材库</Button>}
+      </div>}
       {error ? <p role="alert">{error}</p> : null}
       <div className="export-options-actions">
         <Button type="button" onClick={onCancel} variant="secondary">取消</Button>

@@ -1,3 +1,4 @@
+import { resolveLayerCharacter } from './layerCharacterAppearance';
 import { hasAdaptiveBasis } from '../models/animationCore';
 import {
   hasFlaGraphicTemporalPlayback,
@@ -1357,6 +1358,11 @@ function adaptiveCharacterSourceBounds(
   return visualPartBounds(measuredParts, null, true);
 }
 
+/** Source geometry used by composition fitting; independent of the Stage zoom. */
+export function adaptiveCharacterViewport(project: Project, character: AdaptivePartsCharacter): VisualLocalRect {
+  return adaptiveCharacterSourceBounds(project, character, adaptivePartVisuals(project, character, character.id, 0));
+}
+
 /** Returns the source-stage visual center used by a center-anchored Shot Layer. */
 export function adaptiveCharacterSourceAnchor(
   project: Project,
@@ -1845,9 +1851,7 @@ export function resolveLayerVisualParts(
     };
   }
 
-  const character = project.characters.find(
-    (candidate) => candidate.id === source.characterId,
-  );
+  const character = resolveLayerCharacter(project, layer);
   if (!character) {
     throw new Error(`Cannot resolve Character ${source.characterId}.`);
   }
@@ -2233,7 +2237,20 @@ export function resolveLayerVisualParts(
     if (resolved.face.fallbackAssetId) {
       fallbackAssetIds.add(resolved.face.fallbackAssetId);
     }
-    const part = faceVisualPart(project, resolved, evaluated, 'single', { offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1, rotationDeg: 0, flipX: false }, 0);
+    const framing = character.singleImageFraming;
+    const defaultArt = resolved.visualSource.kind === 'image' && resolved.visualSource.assetId === character.baseAssetId;
+    // Fitting is specific to the new default Art. Deliberate whole-character
+    // adjustments stay active through expressions, mouth poses and speaking.
+    const widthFit = framing ? framing.width / resolved.asset.width : 1;
+    const heightFit = framing ? framing.height / resolved.asset.height : 1;
+    const fit = !framing || !defaultArt || framing.fit === 'native' ? 1
+      : framing.fit === 'height' ? heightFit
+        : framing.fit === 'width' ? widthFit : Math.min(widthFit, heightFit);
+    const factor = fit * (framing?.scale ?? 1);
+    const part = faceVisualPart(project, resolved, evaluated, 'single', {
+      offsetX: framing?.offsetX ?? 0, offsetY: framing?.offsetY ?? 0,
+      scaleX: factor, scaleY: factor, rotationDeg: 0, flipX: false,
+    }, 0);
     return baseResult(
       evaluated,
       'single-image-character',

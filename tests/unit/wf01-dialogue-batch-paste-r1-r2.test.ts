@@ -131,6 +131,37 @@ async function changeSelect(testId: string, value: string): Promise<void> {
 }
 
 describe('WF-01 DialogueBatchPaste R1 & R2 UI regressions', () => {
+  it('#1663 arranges a recording and an unvoiced line together in one reversible edit', async () => {
+    const recorded = makeAudio(1, '1_熊猫', 1000);
+    const projectRoot = 'D:/genesis-silent-dialogue.pandastage';
+    const project = makeProject([recorded]);
+    editorProjectStore.open(projectRoot, project);
+    shotStore.select(IDS.shot);
+    const draft = new DialogueAuthoringDraft();
+    draft.bindIdentity({ projectRoot, shotId: IDS.shot });
+    draft.setBatchRaw('熊猫：第一条有录音。\n旁白：此时下起了雨。');
+    const onSuccess = vi.fn();
+    await act(async () => { root.render(createElement(DialogueBatchPaste, { draft, onSuccess })); });
+    const mixed = [...container.querySelectorAll('label')].find(({ textContent }) =>
+      textContent?.includes('同时安排未配音对白'))!.querySelector('input')!;
+    await act(async () => { mixed.click(); });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual([]);
+    expect(buttonByTestId('dialogue-batch-audio-commit').textContent).toContain('安排 2 条定时对白');
+    await act(async () => buttonByTestId('dialogue-batch-audio-commit').click());
+    expect(onSuccess).toHaveBeenCalledOnce();
+    const after = editorProjectStore.getSnapshot()!.project.shots[0]!;
+    expect(after.dialogues[0]).toMatchObject({ startMs: 0, endMs: 1000, audioClipId: after.audioClips[0]!.id });
+    expect(after.dialogues[1]).toMatchObject({ startMs: 1000, speakerType: 'narrator' });
+    expect(after.dialogues[1]!.endMs).toBeGreaterThan(1000);
+    expect(after.dialogues[1]!.audioClipId).toBeUndefined();
+    expect(after.audioClips).toHaveLength(1);
+    expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+    await act(async () => { editorProjectStore.undo(); });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual([]);
+    await act(async () => { editorProjectStore.redo(); });
+    expect(editorProjectStore.getSnapshot()!.project.shots[0]!.dialogues).toEqual(after.dialogues);
+  });
+
   it.each(['automatic', 'manual'])('F1: retains the second duplicate after a partial commit with %s audio', async (binding) => {
     const first = makeAudio(1, binding === 'manual' ? 'manual_voice' : '1_熊猫');
     const second = makeAudio(2, '2_熊猫');

@@ -38,6 +38,31 @@
   border-color: var(--ui-color-selected-border);
 }
 
+.dialogue-scheduled-clock {
+  display: grid;
+  justify-items: end;
+}
+
+.dialogue-scheduled-clock small,
+.dialogue-batch-silent-duration {
+  color: var(--ui-color-text-muted);
+  font-size: 0.75rem;
+}
+
+.dialogue-batch-silent-duration {
+  grid-column: 2 / -1;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.dialogue-batch-silent-duration input,
+.auto-scene-option-row input[type='number'] {
+  width: 9ch;
+  max-width: 100%;
+}
+
 .dialogue-scheduled-speaker,
 .dialogue-scheduled-copy {
   min-width: 0;
@@ -120,7 +145,8 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .dialogue-batch-row-resolution {
+  .dialogue-batch-row-resolution,
+  .dialogue-batch-silent-duration {
     grid-column: auto;
   }
 }

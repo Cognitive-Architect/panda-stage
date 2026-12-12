@@ -60,7 +60,7 @@ export function remapLayerMotionOwner(layer: Layer, layerId: string): Pick<Layer
   return motion ? { shotMotion: remapShotMotionOwner(motion, layerId) } : {};
 }
 
-function remapShotMotionOwner(motion: ShotMotion, layerId: string): ShotMotion {
+export function remapShotMotionOwner(motion: ShotMotion, layerId: string): ShotMotion {
   const remap = <T extends { target: { layerId: string } }>(entry: T): T => ({
     ...entry, target: { ...entry.target, layerId },
   });

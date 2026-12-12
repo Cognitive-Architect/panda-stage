@@ -1,6 +1,16 @@
+import { GenesisScriptContext } from '../shots/GenesisScriptContext';
+import { writeCharacterDrop } from '../assets/AssetDropPayload';
+import { validateCharacterAppearanceFiles } from './validateCharacterAppearanceFiles';
+import { CharacterAppearanceSwapDialog } from './CharacterAppearanceSwapDialog';
+import {
+  assertCharacterAppearanceConfirmed, characterAppearanceSlots, planCharacterAppearance, type CharacterAppearanceInput,
+} from '../../../domain/services/CharacterAppearanceService';
+import { promoteGenesisActor } from '../../../domain/services/GenesisActorService';
+import type { CreateGenesisActor } from './createGenesisActor';
 import {
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,9 +19,6 @@ import {
 import {
   CharacterService,
   CharacterServiceError,
-  PROJECT_HEIGHT,
-  PROJECT_WIDTH,
-  adaptiveCharacterSourceAnchor,
   countLegacyCharacterImageLayers,
   type CreateCharacterInput,
   type CreateCompositeCharacterInput,
@@ -26,10 +33,9 @@ import {
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
 import { characterStore } from '../../stores/characterStore';
-import { layerStore } from '../../stores/layerStore';
 import { selectionStore } from '../../stores/selectionStore';
 import { shotStore } from '../../stores/shotStore';
-import { timelineUiStore } from '../timeline/timelineUiStore';
+import { placeCharacterInCurrentShot } from './placeCharacterInCurrentShot';
 import {
   characterAssemblySessionStore,
   type CharacterAssemblySessionHandle,
@@ -134,6 +140,8 @@ export function visibleCharacterThumbnails(
 }
 
 export interface CharacterManagerProps {
+  appearanceLaunch?: { shotId: string; layerId: string; characterId: string };
+  onConsumeAppearanceLaunch?: () => void;
   libraryBrowseState?: React.RefObject<CharacterLibraryBrowseState | null>;
   snapshot: EditorProjectSnapshot | null;
   view?: CharacterWorkspaceView;
@@ -150,6 +158,7 @@ export interface CharacterManagerProps {
   floatEnabled?: boolean;
   flaCharacterImportAttempt?: FlaCharacterImportAttempt | null;
   onCloseFlaCharacterImport?: () => void;
+  onCreateGenesisActor?: CreateGenesisActor;
   onCreateFlaCharacter?: CreateFlaCharacter;
   onCreateCharacterFromGraphic?: CreateAdaptiveCharacterFromGraphic;
   onQueryFlaCharacterCreateStatus?: QueryFlaCharacterCreateStatus;
@@ -205,119 +214,12 @@ export interface AdaptivePartsAssemblyActionsRef {
   current: AdaptivePartsAssemblyActions | null;
 }
 
-/** Character detail bridge into the existing 0:00 LayerStore creation path. */
-export function placeCharacterInCurrentShot({
-  characterId,
-  getCurrentCharacterId,
-  defaultTransformPending,
-  leaveAssembly,
-  reportStatus,
-}: {
-  characterId: string | null;
-  getCurrentCharacterId: () => string | null;
-  defaultTransformPending: boolean;
-  leaveAssembly: () => boolean;
-  reportStatus: (message: string) => void;
-}): boolean {
-  const before = editorProjectStore.getSnapshot();
-  const shotId = shotStore.getCurrentShotId();
-  const shot = before?.project.shots.find((candidate) => candidate.id === shotId);
-  const character = before?.project.characters.find(
-    (candidate) => candidate.id === characterId,
-  );
-  if (!before || !shot || !character || !characterId) {
-    reportStatus('请先打开项目、选择镜头和角色。');
-    return false;
-  }
-  if (defaultTransformPending) {
-    reportStatus('先应用角色大小设置。');
-    return false;
-  }
-  if (character.mode !== 'adaptive-parts') {
-    const initialExpression = character.expressions.find(
-      (candidate) => candidate.id === character.defaultExpressionId,
-    );
-    if (!initialExpression || (!initialExpression.visualSource && !before.project.assets.some(
-      (asset) => asset.kind === 'image' && asset.id === initialExpression.assetId,
-    ))) {
-      reportStatus('默认表情素材不可用，请先设置默认表情。');
-      return false;
-    }
-  }
-  if (!leaveAssembly()) return false;
-
-  const currentContext = (): {
-    snapshot: EditorProjectSnapshot;
-    character: NonNullable<typeof character>;
-    shotDurationMs: number;
-  } | null => {
-    const snapshot = editorProjectStore.getSnapshot();
-    if (
-      snapshot !== before ||
-      shotStore.getCurrentShotId() !== shotId ||
-      getCurrentCharacterId() !== characterId
-    ) return null;
-    const liveShot = snapshot.project.shots.find((candidate) => candidate.id === shotId);
-    const liveCharacter = snapshot.project.characters.find(
-      (candidate) => candidate.id === characterId,
-    );
-    if (!liveShot || !liveCharacter) return null;
-    return { snapshot, character: liveCharacter, shotDurationMs: liveShot.durationMs };
-  };
-
-  let live = currentContext();
-  if (!live) {
-    reportStatus('项目、镜头或角色已变化，请重试。');
-    return false;
-  }
-  const timeline = timelineUiStore.getSnapshot();
-  if (timeline.currentTimeMs !== 0 || timeline.scrollPx !== 0) {
-    timelineUiStore.returnToStart(live.shotDurationMs);
-  }
-  live = currentContext();
-  if (!live || timelineUiStore.getSnapshot().currentTimeMs !== 0) {
-    reportStatus('项目、镜头或角色已变化，请重试。');
-    return false;
-  }
-  try {
-    const position = live.character.mode === 'adaptive-parts'
-      ? adaptiveCharacterSourceAnchor(live.snapshot.project, live.character)
-      : { x: PROJECT_WIDTH / 2, y: PROJECT_HEIGHT / 2 };
-    let layer: ReturnType<typeof layerStore.createAdaptiveCharacter>;
-    if (live.character.mode === 'adaptive-parts') {
-      layer = layerStore.createAdaptiveCharacter(live.character.id, position);
-    } else {
-      const liveCharacter = live.character;
-      const expression = liveCharacter.expressions.find(
-        (candidate) => candidate.id === liveCharacter.defaultExpressionId,
-      );
-      if (!expression || (!expression.visualSource && !live.snapshot.project.assets.some(
-        (asset) => asset.kind === 'image' && asset.id === expression.assetId,
-      ))) {
-        reportStatus('默认表情素材不可用，请先设置默认表情。');
-        return false;
-      }
-      layer = layerStore.createFromAsset({
-        version: 2,
-        type: 'character-expression',
-        assetId: expression.assetId,
-        characterId: liveCharacter.id,
-        expressionId: expression.id,
-        position,
-      });
-    }
-    selectionStore.select(layer.id);
-    reportStatus('');
-    return true;
-  } catch (error) {
-    reportStatus(error instanceof Error ? error.message : '角色加入镜头失败。');
-    return false;
-  }
-}
+export { placeCharacterInCurrentShot };
 
 export function CharacterManager({
   snapshot,
   libraryBrowseState,
+  appearanceLaunch, onConsumeAppearanceLaunch,
   view = 'legacy',
   onViewChange = () => undefined,
   hideHeading = false,
@@ -329,6 +231,7 @@ export function CharacterManager({
   flaCharacterImportAttempt = null,
   onCloseFlaCharacterImport = () => undefined,
   onCreateFlaCharacter,
+  onCreateGenesisActor,
   onCreateCharacterFromGraphic,
   onQueryFlaCharacterCreateStatus,
   flaCharacterRecoveryRecord = { kind: 'none' },
@@ -389,6 +292,76 @@ export function CharacterManager({
     shotStore.getCurrentShotId,
   );
   const [status, setStatus] = useState('');
+  const [appearanceSwap, setAppearanceSwap] = useState<{
+    characterId: string; snapshot: EditorProjectSnapshot; instanceId: number; returnFocusTo: HTMLElement | null;
+    shotId: string | null; layerId: string | null; fromStage?: boolean;
+  } | null>(null);
+  const appearanceSwapRef = useRef(appearanceSwap);
+  const closeAppearanceSwap = (): void => {
+    appearanceSwapRef.current = null;
+    setAppearanceSwap(null);
+  };
+  useEffect(() => {
+    if (appearanceSwapRef.current && (view !== 'list' || snapshot !== appearanceSwapRef.current.snapshot)) {
+      closeAppearanceSwap();
+    }
+  }, [snapshot, view]);
+  useEffect(() => () => { appearanceSwapRef.current = null; }, []);
+  useEffect(() => {
+    if (!appearanceLaunch || view !== 'list') return;
+    onConsumeAppearanceLaunch?.();
+    const current = editorProjectStore.getSnapshot();
+    const instanceId = editorProjectStore.getProjectInstanceId();
+    const { shotId, layerId, characterId } = appearanceLaunch;
+    const layer = current?.project.shots.find(shot => shot.id === shotId)?.layers.find(layer => layer.id === layerId);
+    const character = current?.project.characters.find(item => item.id === characterId);
+    if (!current || current !== snapshot || instanceId === null || layer?.source.kind !== 'character' ||
+        layer.source.characterId !== characterId || layer.locked || !character || !characterAppearanceSlots(character).length) return;
+    const returnFocusTo = document.querySelector<HTMLElement>('[data-testid="canvas-object-toolbar"] [aria-label="更换角色外观"], [data-testid="canvas-object-toolbar"] [aria-label="对象操作"]');
+    const attempt = { characterId, shotId, layerId, snapshot: current, instanceId, returnFocusTo, fromStage: true };
+    appearanceSwapRef.current = attempt;
+    setAppearanceSwap(attempt);
+  }, [appearanceLaunch, onConsumeAppearanceLaunch, snapshot, view]);
+  const genesis = useContext(GenesisScriptContext);
+  const chooseAppearanceProject = genesis?.chooseAppearance ? async () => {
+    const attempt = appearanceSwapRef.current;
+    if (!attempt) throw new Error('换源窗口已关闭。');
+    return genesis.chooseAppearance!({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
+      openInstanceId: attempt.instanceId, baseRevision: attempt.snapshot.revision, forAppearance: true });
+  } : undefined;
+  const confirmAppearanceSwap = async (input: CharacterAppearanceInput, sourceToken?: string): Promise<void> => {
+    const attempt = appearanceSwapRef.current;
+    const changed = () => new Error('项目或替换目标已变化，请重新打开兼容换源。');
+    if (!attempt || attempt.characterId !== input.characterId) throw changed();
+    const guard = { snapshot: attempt.snapshot, projectInstanceId: attempt.instanceId, onStale: changed };
+    if (sourceToken) {
+      if (!genesis?.applyAppearance) throw new Error('此环境不支持跨项目换源。');
+      const reply = await genesis.applyAppearance({ projectRoot: attempt.snapshot.projectRoot, project: attempt.snapshot.project,
+        openInstanceId: attempt.instanceId, baseRevision: attempt.snapshot.revision, operationId: crypto.randomUUID(), sourceToken,
+        input: { ...input, choices: [...input.choices] },
+      });
+      if (!reply.ok && !reply.uncertain) throw new Error(reply.message);
+      // Unknown outcomes retain the shared Genesis lease and query button.
+      closeAppearanceSwap();
+      if (attempt.returnFocusTo?.isConnected) attempt.returnFocusTo.focus({ preventScroll: true });
+      return;
+    }
+    const plan = planCharacterAppearance(attempt.snapshot.project, input);
+    assertCharacterAppearanceConfirmed(plan);
+    await validateCharacterAppearanceFiles(attempt.snapshot, input, () => {
+      if (appearanceSwapRef.current !== attempt) throw changed();
+      editorProjectStore.assertSnapshotCurrent(guard);
+    });
+    editorProjectStore.editProject(() => plan.project, {
+      label: '角色兼容换源', guard,
+    });
+    closeAppearanceSwap();
+    if (attempt.returnFocusTo?.isConnected) attempt.returnFocusTo.focus({ preventScroll: true });
+  };
+  const appearanceCharacter = appearanceSwap?.snapshot.project.characters.find(
+    character => character.id === appearanceSwap.characterId,
+  );
+
   const [pendingImportedCharacterId, setPendingImportedCharacterId] = useState<string | null>(null);
   const [bindingReminderCount, setBindingReminderCount] = useState<
     number | null
@@ -826,6 +799,12 @@ export function CharacterManager({
     return true;
   };
 
+  const genesisPresentation = useRef<symbol | null>(null);
+  useLayoutEffect(() => {
+    genesisPresentation.current = view === 'create' && floatEnabled !== false ? Symbol('genesis-create-view') : null;
+    return () => { genesisPresentation.current = null; };
+  }, [view, floatEnabled]);
+
   const pendingImportedNoticeRef = useRef<string | undefined>(undefined);
 
   const openImportedCharacter = (
@@ -1021,6 +1000,14 @@ export function CharacterManager({
           </div>
         </div>
       ) : null}
+      {view === 'list' && appearanceSwap && appearanceCharacter && appearanceSwap.snapshot === snapshot ? (
+        <CharacterAppearanceSwapDialog key={appearanceSwap.characterId} snapshot={appearanceSwap.snapshot}
+          character={appearanceCharacter} thumbnails={thumbnails} assets={imageAssets}
+          initialShotId={appearanceSwap.shotId} initialLayerId={appearanceSwap.layerId}
+          preferInstance={appearanceSwap.fromStage} returnFocusTo={appearanceSwap.returnFocusTo}
+          onThumbnailError={markThumbnailError} onCancel={closeAppearanceSwap} onApply={confirmAppearanceSwap}
+          onChooseProject={chooseAppearanceProject} />
+      ) : null}
       {view === 'list' &&
       flaCharacterImportAttempt &&
       onCreateFlaCharacter &&
@@ -1068,6 +1055,42 @@ export function CharacterManager({
             browseState={libraryBrowseState}
             characters={characters}
             hasCurrentShot={Boolean(currentShotId && project?.shots.some((shot) => shot.id === currentShotId))}
+            onDragCharacter={(characterId, dataTransfer) => {
+              const live = editorProjectStore.getSnapshot();
+              const projectInstanceId = editorProjectStore.getProjectInstanceId();
+              const shotId = shotStore.getCurrentShotId();
+              if (live !== snapshot || !live || projectInstanceId === null || !shotId ||
+                !live.project.characters.some(character => character.id === characterId)) return false;
+              writeCharacterDrop(dataTransfer, characterId, { projectId: live.project.id,
+                projectInstanceId, projectRevision: live.revision, shotId });
+              return true;
+            }}
+            onPromote={(characterId) => {
+              const current = editorProjectStore.getSnapshot();
+              if (!current) return;
+              try {
+                editorProjectStore.updateProject(promoteGenesisActor(current.project, characterId), '将替身转为正式角色');
+                setStatus('');
+              } catch (error) {
+                setStatus(describeError(error));
+              }
+            }}
+            onReplaceAppearance={(characterId) => {
+              const current = editorProjectStore.getSnapshot();
+              const instanceId = editorProjectStore.getProjectInstanceId();
+              if (!current || current !== snapshot || instanceId === null) return false;
+              const character = current.project.characters.find(character => character.id === characterId);
+              if (!character || !characterAppearanceSlots(character).length) {
+                setStatus('此角色没有可直接兼容替换的图片部件。');
+                return false;
+              }
+              const returnFocusTo = document.querySelector<HTMLElement>(`[data-character-id="${characterId}"]`);
+              const attempt = { characterId, snapshot: current, instanceId, returnFocusTo,
+                shotId: currentShotId, layerId: selectionStore.getSelectedLayerId() };
+              appearanceSwapRef.current = attempt;
+              setAppearanceSwap(attempt);
+              return true;
+            }}
             onDelete={(characterId) => {
               const target = characters.find((character) => character.id === characterId);
               if (!target || !window.confirm(`确认删除角色“${target.name}”？被镜头或对白引用时会阻止删除。`)) return;
@@ -1128,6 +1151,16 @@ export function CharacterManager({
             disabled={!snapshot}
             imageAssets={imageAssets}
             mode="create"
+            onCreateGenesisActor={onCreateGenesisActor ? async (input) => {
+              const projectInstance = editorProjectStore.getProjectInstanceId();
+              const opener = genesisPresentation.current;
+              await onCreateGenesisActor(input, (characterId) => {
+                if (opener === null || genesisPresentation.current !== opener ||
+                  editorProjectStore.getProjectInstanceId() !== projectInstance) return false;
+                openImportedCharacter(characterId);
+                return true; // The character workspace owns any assembly fallback notice.
+              });
+            } : undefined}
             compositeDraft={createAssemblySnapshot?.draft ?? null}
             modeSwitchTarget={modeSwitchTarget}
             onBack={() => {

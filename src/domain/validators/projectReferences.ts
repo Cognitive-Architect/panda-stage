@@ -1,3 +1,6 @@
+import { resolveEffectiveRig } from '../selectors/layerCharacterAppearance';
+import { parkedRigVisualSources } from '../selectors/parkedRigResources';
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import type { z } from 'zod';
 import {
   resolveFlaGraphicStructureFrame,
@@ -253,6 +256,15 @@ export function validateProjectReferences(
       }
     });
     if (character.mode === 'adaptive-parts') {
+      for (const part of character.borrowedRig?.parts ?? []) {
+        const visual = resolveCharacterPartVisualSource(part);
+        if (visual.kind !== 'image' || assets.get(visual.assetId)?.kind !== 'image') {
+          addIssue(context, ['characters', characterIndex, 'borrowedRig'], 'Borrowed rig requires a verified project image for every Part.');
+        }
+      }
+      if (character.riglessAppearance && assets.get(character.riglessAppearance.assetId)?.kind !== 'image') {
+        addIssue(context, ['characters', characterIndex, 'riglessAppearance', 'assetId'], 'Alternate whole appearance must reference a project image.');
+      }
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind === 'fla-graphic') {
@@ -677,7 +689,7 @@ export function validateProjectReferences(
       const basis = layer.shotMotion?.adaptiveBasis;
       const ids = new Set(basis
         ? basis.parts.map(({ target }) => target.partId)
-        : character.parts.map(({ partId }) => partId));
+        : resolveEffectiveRig(character, layer).parts.map(({ partId }) => partId));
       partIdsByLayer.set(layer.id, ids);
       return ids;
     };
@@ -712,12 +724,29 @@ export function validateProjectReferences(
         if (character?.mode !== 'adaptive-parts') {
           addIssue(context, path, 'Bone base poses require an Adaptive Parts Character.');
         } else {
-          const boneIds = new Set(character.bones?.map(({ id }) => id));
+          const boneIds = new Set(resolveEffectiveRig(character, layer).bones?.map(({ id }) => id));
           for (const boneId of Object.keys(layer.characterBoneBasePose)) {
             if (!boneIds.has(boneId)) {
               addIssue(context, [...path, boneId], `Bone base pose refers to an unknown Bone: ${boneId}`);
             }
           }
+        }
+      }
+      for (const source of parkedRigVisualSources(layer)) {
+        validatePartVisualSource(source, [...pathPrefix, 'layers', layerIndex, 'parkedRigPerformance'], 'Parked Part visual');
+      }
+      const appearance = layer.characterAppearance;
+      if (appearance) {
+        const path = [...pathPrefix, 'layers', layerIndex, 'characterAppearance'];
+        const character = characters.get(layer.source.characterId);
+        if ((appearance.rigless !== undefined || appearance.rig !== undefined) && character?.mode !== 'adaptive-parts') addIssue(context, [...path, 'rigless'], 'Rigless appearance requires an Adaptive Parts Character.');
+        if (appearance.whole && character?.mode !== 'single-image') addIssue(context, [...path, 'whole'], 'Whole appearance requires a Single Image Character.');
+        for (const assetId of layerAppearanceAssetIds(appearance)) {
+          if (assets.get(assetId)?.kind !== 'image') addIssue(context, path, `Appearance references unknown or non-image asset: ${assetId}`);
+        }
+        for (const [partId, source] of Object.entries(appearance.partImages ?? {})) {
+          if (!adaptivePartIds(layer)?.has(partId)) addIssue(context, [...path, 'partImages', partId], 'Appearance requires a known Part.');
+          validatePartVisualSource(source, [...path, 'partImages', partId], 'Appearance Part');
         }
       }
       if (!layer.characterPartOverrides) return;

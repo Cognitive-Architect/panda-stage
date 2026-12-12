@@ -114,7 +114,7 @@ export function CharacterActionLane({ layer, shot, snapshot, events, selectedAct
     {events.map(event => {
       const range = draft?.id === event.id ? draft.range : event;
       const groupSelected = timeItems.some((item) => item.kind === 'clip' && item.clipKind === 'character-action' && item.clipId === event.id);
-      const title = actions?.find(action => action.id === event.actionId)?.name ?? '动作';
+      const title = event.name ?? actions?.find(action => action.id === event.actionId)?.name ?? '动作';
       const remove = () => {
         if (layer.locked || disabled) return;
         activate(event, false);

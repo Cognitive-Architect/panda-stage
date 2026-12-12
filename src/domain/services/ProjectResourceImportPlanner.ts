@@ -1,3 +1,6 @@
+import { remapBorrowedRigAssets } from '../selectors/layerCharacterAppearance';
+import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import {
   isFlaGraphicDefinition,
   ProjectSchema,
@@ -281,6 +284,7 @@ export function findProvablyReusableTargetAsset(
 /** All Layer-owned visual sources, not just those reachable from its definition. */
 function* layerPartVisualSources(layer: Shot['layers'][number]) {
   for (const basis of layer.shotMotion?.adaptiveBasis?.parts ?? []) yield basis.visualSource;
+  yield* parkedRigVisualSources(layer);
   for (const { visual } of Object.values(layer.characterPartOverrides ?? {})) {
     if (visual) yield visual.source;
   }
@@ -495,6 +499,11 @@ export function collectProjectResourceClosure(
           collectAsset(expression.assetId, 'image', charLabel);
         }
       }
+      for (const part of character.borrowedRig?.parts ?? []) {
+        const visual = resolveCharacterPartVisualSource(part);
+        if (visual.kind === 'image') collectAsset(visual.assetId, 'image', charLabel);
+      }
+      if (character.mode === 'adaptive-parts' && character.riglessAppearance) collectAsset(character.riglessAppearance.assetId, 'image', charLabel);
       if (character.mouthOpenAssetId) {
         collectAsset(character.mouthOpenAssetId, 'image', charLabel);
       }
@@ -559,6 +568,7 @@ export function collectProjectResourceClosure(
         if (visual.kind === 'image') collectAsset(visual.assetId, 'image', templateLabel);
         else collectAnimation(visual.animationId, templateLabel);
       }
+      for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) collectAsset(assetId, 'image', templateLabel);
       if (layer.shotMotion?.graphicBasis) collectAnimation(layer.shotMotion.graphicBasis.animationId, templateLabel);
     }
     for (const event of snapshot.timelineEvents) {
@@ -753,6 +763,11 @@ function collectCharacterDirectAssetIds(
         out.add(expression.assetId);
       }
     }
+    if (character.mode === 'adaptive-parts' && character.riglessAppearance) out.add(character.riglessAppearance.assetId);
+    for (const part of character.borrowedRig?.parts ?? []) {
+      const visual = resolveCharacterPartVisualSource(part);
+      if (visual.kind === 'image') out.add(visual.assetId);
+    }
     if (character.mouthOpenAssetId) out.add(character.mouthOpenAssetId);
   } else {
     if (character.baseAssetId) out.add(character.baseAssetId);
@@ -838,6 +853,7 @@ function collectTemplateDirectDependencyIds(
       } else if (source.kind === 'animation') {
         animationIds.add(source.animationId);
       }
+      for (const assetId of layerAppearanceAssetIds(layer.characterAppearance)) assetIds.add(assetId);
       for (const visual of layerPartVisualSources(layer)) {
         if (visual.kind === 'image') assetIds.add(visual.assetId);
         else animationIds.add(visual.animationId);
@@ -1697,6 +1713,7 @@ export function buildImportedProjectCandidate(options: {
       };
     });
 
+  const borrowedOnlyPartIdMaps = new Map<string, Map<string, string>>();
   const importedCharacters: Character[] =
     effectiveScope.charactersToCreate.map((character) => {
     const targetCharacterId = characterIdMap.get(character.id)!;
@@ -1894,6 +1911,20 @@ export function buildImportedProjectCandidate(options: {
           ];
         }) ?? [];
       const motionMappings = dedupeImportedMotionMappings(mappingCandidates);
+      const borrowedIds = new Map<string, string>();
+      const borrowedPartId = (id: string) => {
+        const known = partIdMap.get(id) ?? borrowedIds.get(id);
+        if (known) return known;
+        const fresh = allocateId();
+        borrowedIds.set(id, fresh);
+        return fresh;
+      };
+      const rawBorrowed = character.borrowedRig && remapBorrowedRigAssets(character.borrowedRig, remapAsset);
+      const borrowedRig = rawBorrowed && { ...rawBorrowed,
+        parts: rawBorrowed.parts.map(part => ({ ...part, partId: borrowedPartId(part.partId) })),
+        bones: rawBorrowed.bones?.map(bone => ({ ...bone, ...(bone.partId ? { partId: borrowedPartId(bone.partId) } : {}) })),
+      };
+      if (borrowedIds.size) borrowedOnlyPartIdMaps.set(character.id, borrowedIds);
 
       return {
         ...character,
@@ -1913,6 +1944,9 @@ export function buildImportedProjectCandidate(options: {
           : {}),
         ...(expressions ? { expressions } : {}),
         ...(defaultExpressionId ? { defaultExpressionId } : {}),
+        ...(borrowedRig ? { borrowedRig } : {}),
+        ...(character.riglessAppearance ? { riglessAppearance: { ...character.riglessAppearance,
+          assetId: remapAsset(character.riglessAppearance.assetId) } } : {}),
         ...(character.mouthOpenAssetId
           ? { mouthOpenAssetId: remapAsset(character.mouthOpenAssetId) }
           : {}),
@@ -2132,8 +2166,15 @@ export function buildImportedProjectCandidate(options: {
       if (layer.source.kind !== 'character') continue;
       const sourceId = layer.source.characterId;
       const livePartIds = characterPartIdMaps.get(sourceId);
-      for (const { target: { partId } } of layer.shotMotion?.adaptiveBasis?.parts ?? []) {
-        if (livePartIds?.has(partId)) continue;
+      const partIds = [
+        ...(layer.characterAppearance?.rig ? layer.characterAppearance.rig.parts.map(part => part.partId) : []),
+        ...(layer.shotMotion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId),
+        ...parkedRigRecords(layer).flatMap(record => [
+          ...(record.motion?.adaptiveBasis?.parts ?? []).map(part => part.target.partId), ...Object.keys(record.partSemantics),
+        ]),
+      ];
+      for (const partId of partIds) {
+        if (livePartIds?.has(partId) || borrowedOnlyPartIdMaps.get(sourceId)?.has(partId)) continue;
         const frozenIds = frozenOnlyPartIdMaps.get(sourceId) ?? new Map<string, string>();
         if (!frozenIds.has(partId)) frozenIds.set(partId, allocateId());
         frozenOnlyPartIdMaps.set(sourceId, frozenIds);
@@ -2146,6 +2187,7 @@ export function buildImportedProjectCandidate(options: {
     partSourceId: string,
   ): string => {
     const targetId = characterPartIdMaps.get(characterSourceId)?.get(partSourceId)
+      ?? borrowedOnlyPartIdMaps.get(characterSourceId)?.get(partSourceId)
       ?? frozenOnlyPartIdMaps.get(characterSourceId)?.get(partSourceId);
     if (!targetId) {
       throw new Error(`Missing remapped part ID for ${partSourceId}.`);

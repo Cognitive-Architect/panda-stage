@@ -130,6 +130,7 @@ export class DialogueStore {
   applyAudioBatch(input: {
     startMs?: number;
     gapMs?: number;
+    speechPace?: number;
     overlap?: boolean;
     rows: readonly DialogueAudioScheduleRowInput[];
     extendShotToMs?: number;
@@ -140,6 +141,7 @@ export class DialogueStore {
         shotId,
         startMs,
         gapMs: input.gapMs,
+        speechPace: input.speechPace,
         overlap: input.overlap,
         rows: input.rows,
         ...(input.extendShotToMs !== undefined ? { extendShotToMs: input.extendShotToMs } : {}),
@@ -181,7 +183,7 @@ export class DialogueStore {
               const line = candidate.shots.find(({ id }) => id === shotId)?.dialogues.find(({ id }) => id === row.dialogueId);
               if (!line) throw new Error('已有对白不存在。');
               candidate = line.endMs > line.startMs
-                ? this.service.bindAudio(candidate, { ...row.voice, dialogueId: line.id, shotId })
+                ? this.service.bindAudio(candidate, { ...row.voice, dialogueId: line.id, shotId, preserveRecordingLength: true })
                 : this.service.prepareDialogueAudio(candidate, shotId, line.id, row.voice);
             }
           }
@@ -261,7 +263,7 @@ export class DialogueStore {
   bindAudio(dialogueId: string, assetId: string): void {
     this.editShot(
       (project, shotId) =>
-        this.service.bindAudio(project, { shotId, dialogueId, assetId } satisfies BindDialogueAudioInput),
+        this.service.bindAudio(project, { shotId, dialogueId, assetId, preserveRecordingLength: true } satisfies BindDialogueAudioInput),
       'Bind dialogue audio',
     );
   }
@@ -327,6 +329,13 @@ export class DialogueStore {
       (project, shotId) =>
         this.service.move(project, { shotId, dialogueId, deltaMs } satisfies MoveDialogueInput),
       'Move dialogue',
+    );
+  }
+
+  reflowTimed(dialogueIds: readonly string[], startMs: number): void {
+    this.editShot(
+      (project, shotId) => this.service.reflowTimed(project, { shotId, dialogueIds, startMs }),
+      '重排所选对白',
     );
   }
 

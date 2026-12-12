@@ -19,3 +19,5 @@ export * from './subtitle';
 export * from './timeline-event';
 
 export * from './animationCore';
+
+export * from './creativeIntent';

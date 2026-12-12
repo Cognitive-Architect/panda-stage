@@ -420,6 +420,26 @@ export class AutosaveService {
     };
   }
 
+  /** The last authoritative disk baseline, never the unsaved edit buffer. */
+  getSavedProjectForRoot(rawProjectRoot: string): Project | null {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    return session ? structuredClone(session.savedProject) : null;
+  }
+
+  /** Adopt a transaction's verified on-disk result when its save callback
+   * did not run. The caller holds the project transaction lock. */
+  settleRecoveredFormalSave(rawProjectRoot: string, project: Project, baseRevision: number, openInstanceId: number): boolean {
+    const session = this.sessions.get(path.resolve(rawProjectRoot));
+    const revision = baseRevision + 1;
+    if (!session || session.openInstanceId !== openInstanceId || session.project.id !== project.id ||
+      (session.revision !== baseRevision && session.revision !== revision) ||
+      (session.revision === revision && !projectsEqual(session.project, project)) ||
+      session.savedRevision > revision) return false;
+    if (session.savedRevision === revision) return projectsEqual(session.savedProject, project);
+    this.markFormalSaved(rawProjectRoot, project, revision);
+    return true;
+  }
+
   markFormalSaved(
     rawProjectRoot: string,
     rawProject: Project,

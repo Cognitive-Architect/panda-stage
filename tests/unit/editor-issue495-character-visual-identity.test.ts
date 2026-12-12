@@ -166,10 +166,11 @@ describe('Issue #495 Character visual identity parity', () => {
     expect(batch).toContain(
       'draft.setBatchMapping(line.lineNumber, characterId)',
     );
-    // The native select controls only arrangement mode; role resolution
-    // still goes through CharacterIdentityPicker with thumbnails.
-    expect(batch.match(/<select\b/gu)).toHaveLength(1);
-    expect(batch).toContain('<select value={scheduleMode}');
+    // Native selects belong to scheduling; speaker identity uses the
+    // thumbnail picker and must not gain another native select.
+    expect([...batch.matchAll(/<select\b\s+value=\{(\w+)\}/gu)].map((match) => match[1]).sort())
+      .toEqual(['scheduleMode', 'speechPace']);
+    expect(batch.match(/<select\b/gu)).toHaveLength(2);
 
     // VOICE-01: every Inspector speaker field now routes through the single
     // DialogueSpeakerControl owner, which itself renders the existing

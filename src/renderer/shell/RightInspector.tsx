@@ -1,3 +1,4 @@
+import { GenesisVisualControls } from '../features/properties/GenesisVisualControls';
 import { characterPartInstanceBaseVisualSource } from '../../domain/services/CharacterPartInstanceService';
 import { hasAdaptiveBasis } from '../../domain/models/animationCore';
 import { ShotCameraControls } from '../features/canvas/ShotCameraControls';
@@ -980,6 +981,8 @@ export function RightInspector({
       {objectMenuError?.scope === objectMenuScope ? (
         <p className="right-inspector-selection-error" role="alert">{objectMenuError.message}</p>
       ) : null}
+      {snapshot && currentShot && selection.layer?.source.kind === 'asset' &&
+        <GenesisVisualControls key={`${snapshot.projectRoot}:${currentShot.id}:${selection.layer.id}`} layer={selection.layer} />}
       {legacyCharacterLayerSelected ? (
         <aside
           aria-label="角色表情提示"

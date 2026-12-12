@@ -1,3 +1,4 @@
+import { resolveLayerCharacter } from './selectors/layerCharacterAppearance';
 import type { Project } from './models/project';
 import type { Asset } from './models/asset';
 import type { FlaGraphicDefinition } from './models/animation';
@@ -243,7 +244,7 @@ function addShotVisualAssets(
   outputLayerId?: string,
 ): void {
   const fallbackUsage = ['镜头“' + shot.name + '”的图像素材'];
-  const restResourcesByCharacter = new Set<string>();
+  const restResourcesByOccurrence = new Set<string>();
   const outputLayers = outputLayerId ? shot.layers.filter(({ id }) => id === outputLayerId) : shot.layers;
   for (const assetId of listCharacterActionVisualAssetIds(project, { ...shot, layers: outputLayers })) {
     const asset = project.assets.find((candidate) => candidate.id === assetId);
@@ -266,10 +267,10 @@ function addShotVisualAssets(
       const poseLayer = projected.layers[layerIndex];
       const evaluatedLayer = poseLayer?.mouthPose ? poseLayer : baseLayer;
       if (!evaluatedLayer.visible || evaluatedLayer.control || (outputLayerId && evaluatedLayer.id !== outputLayerId)) continue;
-      const source = shot.layers.find(layer => layer.id === evaluatedLayer.id)?.source;
-      if (source?.kind === 'character' && !restResourcesByCharacter.has(source.characterId)) {
-        restResourcesByCharacter.add(source.characterId);
-        const character = project.characters.find(candidate => candidate.id === source.characterId);
+      const owner = shot.layers.find(layer => layer.id === evaluatedLayer.id);
+      if (owner?.source.kind === 'character' && !restResourcesByOccurrence.has(owner.id)) {
+        restResourcesByOccurrence.add(owner.id);
+        const character = resolveLayerCharacter(project, owner);
         if (character &&
           (character.mode !== 'adaptive-parts' || character.faceBinding)) {
           for (const { animationId, playback } of listCharacterTalkingSources(character)) {
@@ -319,9 +320,7 @@ function addShotVisualAssets(
     if (!voice || dialogue.autoSpeechDisabled) continue;
     const speaker = resolveDialogueSpeakerLayer(shot, dialogue);
     if (!speaker || (outputLayerId && speaker.id !== outputLayerId)) continue;
-    const character = project.characters.find(
-      (candidate) => candidate.id === dialogue.characterId,
-    );
+    const character = resolveLayerCharacter(project, speaker);
     if (
       !character ||
       (character.mode === 'adaptive-parts' && !character.faceBinding) ||
@@ -408,10 +407,8 @@ function addShotAnimationMedia(
       const layerSource = layer?.source;
       if (layerSource?.kind === 'animation') {
         fullAnimationIds.add(layerSource.animationId);
-      } else if (layerSource?.kind === 'character') {
-        const character = project.characters.find(
-          (candidate) => candidate.id === layerSource.characterId,
-        );
+      } else if (layer?.source.kind === 'character') {
+        const character = resolveLayerCharacter(project, layer);
         if (character?.mode === 'adaptive-parts') {
           const activeAttachments = evaluatedLayer.characterPartAttachments ?? [];
           const protectedParts = layer?.characterPartOverrides || activeAttachments.length
@@ -420,7 +417,10 @@ function addShotAnimationMedia(
             entry.visual && !protectedParts?.has(partId) ? [entry.visual.source] : []);
           const attachmentSources = activeAttachments.flatMap(({ partId, attachment }) =>
             attachment.kind === 'source' && !protectedParts?.has(partId) ? [attachment.visual.source] : []);
-          for (const visualSource of [...character.parts.map(resolveCharacterPartVisualSource), ...overrideSources, ...attachmentSources]) {
+          const formalParts = layer.shotMotion?.adaptiveBasis
+            ? layer.shotMotion.adaptiveBasis.parts.filter(part => part.visible).map(part => part.visualSource)
+            : character.parts.filter(part => part.visible).map(resolveCharacterPartVisualSource);
+          for (const visualSource of [...formalParts, ...overrideSources, ...attachmentSources]) {
             if (visualSource.kind === 'fla-graphic') {
               if (!visualSource.nodePath) {
                 if (!visualSource.regionRef && !visualSource.regionVector) {

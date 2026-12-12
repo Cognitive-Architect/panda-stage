@@ -1,3 +1,4 @@
+import { CreativeIntentMarker, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { hasActionPresetDrag, readActionPresetDrag, useActionWorkbench } from '../actions/actionWorkbench';
 import './timelineLayerTracks.css';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
@@ -156,6 +157,7 @@ export interface TimelineLayerTracksProps {
   authoringSuspended?: boolean;
   motionToolbarHost?: HTMLDivElement | null;
   openInspector?: () => void;
+  openIntentEditor?: (target: CreativeIntentTarget) => void;
   openCurve?: () => void;
   openGraph?: () => void;
 }
@@ -177,6 +179,7 @@ export function TimelineLayerTracks({
   authoringSuspended = false,
   motionToolbarHost = null,
   openInspector,
+  openIntentEditor,
   openCurve,
   openGraph,
 }: TimelineLayerTracksProps): React.JSX.Element {
@@ -722,6 +725,8 @@ export function TimelineLayerTracks({
           timelineUiStore.toggleTrackExpanded(scopeKey, layer.id);
         };
 
+        const intentions = shot.creativeIntents?.filter(intent => intent.kind === 'action' && intent.layerId === layer.id) ?? [];
+
         return (
           <div className="timeline-layer-track" key={layer.id} data-layer-group={layer.id}>
             <div
@@ -902,6 +907,11 @@ export function TimelineLayerTracks({
                         )}
                         {layer.locked ? '解锁图层' : '锁定图层'}
                       </Menu.Item>
+                      {openIntentEditor && layer.source.kind === 'character' ? (
+                        <Menu.Item disabled={layer.locked} onSelect={() => openIntentEditor({ kind: 'action', layerId: layer.id })}>
+                          安排待绑定动作
+                        </Menu.Item>
+                      ) : null}
                       {canAddKey ? (
                         <Menu.Item
                           disabled={layerCompositeKeyTimes(layer).includes(frame)}
@@ -1016,6 +1026,13 @@ export function TimelineLayerTracks({
               </div>
             </div>
 
+            {openIntentEditor && intentions.length ? <div className="timeline-lane creative-intent-lane">
+              <span className="timeline-lane-label"><span className="timeline-lane-label-text">待绑定动作</span></span>
+              <div className="timeline-lane-content" style={{ width: trackWidth }}>
+                {intentions.map(intent => <CreativeIntentMarker key={intent.id} intent={intent} disabled={disabled}
+                  pixelsPerMs={pixelsPerMs} onClick={() => openIntentEditor({ id: intent.id })} />)}
+              </div>
+            </div> : null}
             {open ? (
               <div
                 className="timeline-layer-children"

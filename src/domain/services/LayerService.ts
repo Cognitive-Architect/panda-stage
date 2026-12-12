@@ -1,3 +1,4 @@
+import { parkedRigRecords } from '../selectors/parkedRigResources';
 import { resolveLayerAnimationTimeLink } from '../animation-time-link';
 import { layerAttachmentTargetKey, resolveLayerAttachmentLocalMatrix } from '../layer-attachment';
 import { layerAttachmentWorldMatrix } from '../layer-parent-space';
@@ -174,7 +175,7 @@ import {
   parentKeyEditCreatesCycle,
   validLayerParentTargets,
 } from '../layer-parent-space';
-import { layerRootMotionClip, remapLayerMotionOwner, syncLayerAnimationClipBasis, withoutLiveLayerRootTracks } from '../layer-animation';
+import { layerRootMotionClip, remapLayerMotionOwner, remapShotMotionOwner, syncLayerAnimationClipBasis, withoutLiveLayerRootTracks } from '../layer-animation';
 
 function clampLayerDepth(depth: number): number {
   return Math.max(LAYER_DEPTH_MIN, Math.min(LAYER_DEPTH_MAX, depth));
@@ -3897,6 +3898,9 @@ export class LayerService {
     });
     const remainingShot = {
       ...shot,
+      ...(shot.creativeIntents?.some(intent => intent.kind === 'action' && intent.layerId === layerId) ? {
+        creativeIntents: shot.creativeIntents.filter(intent => intent.kind !== 'action' || intent.layerId !== layerId),
+      } : {}),
       layers: remaining,
       dialogues: shot.dialogues.map((dialogue) => dialogue.speakerLayerId === layerId
         ? { ...dialogue, speakerLayerId: null }
@@ -3990,8 +3994,12 @@ export class LayerService {
       copySource, sourceEvents, usedIds, position, Math.max(-1, ...destination.layers.map(({ zIndex }) => zIndex)) + 1,
       suffixedLayerName(layer.name, ' 副本'),
     );
+    const intentCopies = shot.creativeIntents?.flatMap(intent =>
+      intent.kind === 'action' && intent.layerId === layer.id && intent.endMs <= destination.durationMs
+        ? [{ ...intent, id: this.nextUniqueId(usedIds), layerId: duplicate.id }] : []);
     const nextShot = {
       ...destination,
+      ...(intentCopies?.length ? { creativeIntents: [...(destination.creativeIntents ?? []), ...intentCopies] } : {}),
       layers: [...destination.layers, duplicate],
       timelineEvents: [
         ...destination.timelineEvents,
@@ -5579,6 +5587,17 @@ export class LayerService {
           }
         : {}),
       ...structuredClone(remapLayerMotionOwner(layer, duplicateId)),
+      ...(() => {
+        const [parkedRigPerformance, ...parkedRigBacklog] = parkedRigRecords(layer).map(record => ({
+          ...structuredClone(record), motion: record.motion ? remapShotMotionOwner(record.motion, duplicateId) : undefined,
+          events: record.events.map(event => {
+            const id = this.nextUniqueId(usedIds);
+            usedIds.add(id);
+            return { ...structuredClone(event), id, layerId: duplicateId };
+          }),
+        }));
+        return { ...(parkedRigPerformance ? { parkedRigPerformance } : {}), ...(parkedRigBacklog.length ? { parkedRigBacklog } : {}) };
+      })(),
       ...(layer.characterPartOverrides
         ? { characterPartOverrides: structuredClone(layer.characterPartOverrides) }
         : {}),
@@ -5597,6 +5616,8 @@ export class LayerService {
     // A duplicated/copied Layer is an ordinary Layer: copying the authored mask
     // relationship would give one target several masks and change output.
     if (duplicate.maskTargets !== undefined) delete duplicate.maskTargets;
+    // The copy receives its own editable motion, not the source's arrangement receipt.
+    delete duplicate.creativeActionBindings;
     const motionBasis = { x: position.x, y: position.y, rotationDeg, scaleX: layer.scaleX, scaleY: layer.scaleY };
     if (duplicate.shotMotion?.graphicBasis) {
       duplicate.shotMotion = syncLayerAnimationClipBasis(duplicate.shotMotion, duplicateId, motionBasis);
@@ -5785,6 +5806,7 @@ export class LayerService {
         shot.id,
         ...shot.layers.map((layer) => layer.id),
         ...shot.audioClips.map((clip) => clip.id),
+        ...(shot.creativeIntents?.map(intent => intent.id) ?? []),
         ...shot.dialogues.map((dialogue) => dialogue.id),
         ...shot.timelineEvents.map((event) => event.id),
       ]),

@@ -12,6 +12,7 @@ import {
 import {
   parseStructuredSceneBlocks,
   type ParseStructuredSceneOptions,
+  type ParseStructuredSceneResult,
   type SceneDraftBlock,
   type SceneParseIssue,
 } from './sceneInput';
@@ -202,7 +203,7 @@ function findFirstColon(line: string): number {
 }
 
 function normalizeName(name: string): string {
-  return name.trim().toLocaleLowerCase();
+  return name.trim().normalize('NFKC').toLocaleLowerCase();
 }
 
 function parseFiniteNumber(raw: string): number | null {
@@ -255,6 +256,7 @@ function parseDialogueSectionLine(
   blockIndex: number,
   lineIndexInBlock: number,
   characters: readonly Character[],
+  resolveAlias?: (speakerName: string) => readonly Character[] | undefined,
 ): ScriptDialogueDraftLine {
   const trimmed = line.text.trim();
   const colonIndex = findFirstColon(trimmed);
@@ -311,9 +313,10 @@ function parseDialogueSectionLine(
   }
 
   const key = normalizeName(speakerName);
-  const matches = characters.filter(
-    (character) => normalizeName(character.name) === key,
-  );
+  const named = characters.filter(character => normalizeName(character.name) === key);
+  const real = named.filter(character => character.appearanceStatus !== 'placeholder');
+  const matches = key === SCRIPT_NARRATOR_KEYWORD ? named :
+    resolveAlias?.(speakerName) ?? (real.length ? real : named);
   if (key === normalizeName(SCRIPT_NARRATOR_KEYWORD)) {
     if (matches.length > 0) {
       return {
@@ -372,7 +375,9 @@ function parseDialogueSectionLine(
       speakerType: DIALOGUE_SPEAKER_CHARACTER,
       parseIssue: {
         code: 'DIALOGUE_AMBIGUOUS_SPEAKER',
-        message: `第 ${line.lineNumber} 行角色「${speakerName}」匹配到多个同名角色。`,
+        message: new Set(matches.map(match => match.id)).size === 1
+          ? `第 ${line.lineNumber} 行「${speakerName}」有多个出场实例，请在出场槽中明确说话角色或调整角色别名。`
+          : `第 ${line.lineNumber} 行角色「${speakerName}」匹配到多个同名角色。`,
       },
     };
   }
@@ -879,11 +884,21 @@ export function parseScriptPerformanceInput(
   characters: readonly Character[],
   options: Omit<ParseStructuredSceneOptions, 'allowExtraSections'> = {},
 ): ParseScriptPerformanceResult {
-  const parsedScenes = parseStructuredSceneBlocks(rawInput, {
+  return parseScriptPerformanceScenes(parseScriptSceneInput(rawInput, options), characters);
+}
+
+export function parseScriptSceneInput(rawInput: string, options: Omit<ParseStructuredSceneOptions, 'allowExtraSections'> = {}) {
+  return parseStructuredSceneBlocks(rawInput, {
     ...options,
     allowExtraSections: [SCRIPT_DIALOGUE_SECTION, SCRIPT_PERFORMANCE_SECTION],
   });
+}
 
+export function parseScriptPerformanceScenes(
+  parsedScenes: ParseStructuredSceneResult,
+  characters: readonly Character[],
+  resolveAlias?: (blockIndex: number, speakerName: string) => readonly Character[] | undefined,
+): ParseScriptPerformanceResult {
   const blocks: ParsedScriptBlock[] = [];
   const allDialogues: ScriptDialogueDraftLine[] = [];
   const allPerformances: ParsedPerformanceDirective[] = [];
@@ -900,6 +915,7 @@ export function parseScriptPerformanceInput(
         sceneBlock.index,
         idx,
         characters,
+        name => resolveAlias?.(sceneBlock.index, name),
       );
       blockDialogues.push(parsedLine);
       allDialogues.push(parsedLine);

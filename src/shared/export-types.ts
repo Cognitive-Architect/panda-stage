@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Layer, Project, Shot } from '../domain';
 import { mapProjectTime } from '../domain/selectors/projectTime';
 import { projectDurationMs } from '../domain/selectors/projectDuration';
-import { exportFrameTimeMs } from '../domain/timeline/frame-grid';
+import { exportFrameIndexAtOrAfter, exportFrameTimeMs } from '../domain/timeline/frame-grid';
 import { ExportPreparationCameraModeSchema, type PngSequenceOptions } from './export-preparation-types';
 import { DialogueSilenceSchema } from './dialogue-silence';
 import { ExportAudioClipInputSchema } from './audio-mix-types';
@@ -353,7 +353,7 @@ export function createFrameSchedule(
 export function formalFrameCount(durationMs: number, fps: number = EXPORT_FPS): number {
   const parsedDuration = FormalDurationSchema.parse(durationMs);
   const parsedFps = ExportOutputFpsSchema.parse(fps);
-  const count = Math.ceil(parsedDuration * parsedFps / 1_000);
+  const count = exportFrameIndexAtOrAfter(parsedDuration, parsedFps);
   if (!Number.isSafeInteger(count) || count > MAX_FORMAL_EXPORT_FRAMES) {
     throw new Error('Formal export duration exceeds the frame budget.');
   }

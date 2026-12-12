@@ -1,3 +1,4 @@
+import { GENESIS_ACTOR_COLORS, GENESIS_ACTOR_SWATCHES, type GenesisActorInput } from '../../../domain/services/GenesisActorService';
 import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type {
@@ -23,6 +24,7 @@ export interface CharacterListProps {
   selectedCharacterId: string | null;
   disabled?: boolean;
   onCreate: (input: CreateCharacterInput) => void;
+  onCreateGenesisActor?: (input: GenesisActorInput) => Promise<void>;
   compositeDraft?: CreateCompositeCharacterInput | null;
   onBeginCompositeCreate?: (
     initialDraft: CreateCompositeCharacterInput,
@@ -50,7 +52,7 @@ export interface CharacterListProps {
 
 export type CharacterListMode = 'legacy' | 'list' | 'create';
 export type CharacterListPresentation = 'default' | 'landscape';
-export type CharacterCreationMode = 'single-image' | 'composite' | 'fla-import';
+export type CharacterCreationMode = 'single-image' | 'composite' | 'fla-import' | 'genesis';
 
 function isUsableImageAsset(
   imageAssets: readonly ImageAsset[],
@@ -101,6 +103,7 @@ export function CharacterList({
   selectedCharacterId,
   disabled = false,
   onCreate,
+  onCreateGenesisActor,
   compositeDraft = null,
   onBeginCompositeCreate = () => false,
   onCommitCompositeCreate = () => undefined,
@@ -126,8 +129,15 @@ export function CharacterList({
     imageAssets[1]?.id ?? imageAssets[0]?.id ?? '',
   );
   const [mouthAssetId, setMouthAssetId] = useState('');
+  const [genesisTemplate, setGenesisTemplate] = useState<GenesisActorInput['template']>('rig');
+  const [genesisColor, setGenesisColor] = useState<GenesisActorInput['color']>(
+    GENESIS_ACTOR_COLORS[characters.length % GENESIS_ACTOR_COLORS.length]!,
+  );
+  const [placeholder, setPlaceholder] = useState(true);
+  const [genesisBusy, setGenesisBusy] = useState(false);
+  const [genesisError, setGenesisError] = useState('');
   const [creationMode, setCreationMode] = useState<CharacterCreationMode>(
-    'single-image',
+    onCreateGenesisActor && imageAssets.length === 0 ? 'genesis' : 'single-image',
   );
   /**
    * Issue #1031 F03: composite creation starts from an empty, explicit choice.
@@ -141,7 +151,9 @@ export function CharacterList({
   const canCreate = useMemo(
     () =>
       !disabled &&
-      (creationMode === 'composite'
+      (creationMode === 'genesis'
+        ? Boolean(onCreateGenesisActor && !genesisBusy && name.trim().length > 0 && name.trim().length <= 100)
+        : creationMode === 'composite'
         ? Boolean(activeCompositeDraft?.name.trim()) &&
           isCompositeDraftReady(activeCompositeDraft, imageAssets)
         : name.trim().length > 0 &&
@@ -154,6 +166,8 @@ export function CharacterList({
       angryAssetId,
       creationMode,
       disabled,
+      genesisBusy,
+      onCreateGenesisActor,
       imageAssets,
       mouthAssetId,
       name,
@@ -188,10 +202,10 @@ export function CharacterList({
       return;
     }
     if (nextMode === creationMode) return;
-    if (nextMode === 'single-image') {
+    if (nextMode === 'single-image' || nextMode === 'genesis') {
       onCancelCompositeCreate();
       setPendingCompositeDraft(null);
-      setCreationMode('single-image');
+      setCreationMode(nextMode);
       return;
     }
 
@@ -200,13 +214,13 @@ export function CharacterList({
     setCreationMode('composite');
   };
 
-  const creationModeCount = onStartFlaCharacterImport ? 3 : 2;
+  const creationModeCount = 2 + Number(Boolean(onStartFlaCharacterImport)) + Number(Boolean(onCreateGenesisActor));
   const modeSwitch = (
     <fieldset
       aria-label="角色类型"
       className="character-create-mode-switch"
       data-creation-mode-count={creationModeCount}
-      disabled={disabled}
+      disabled={disabled || genesisBusy}
       data-testid="character-create-mode-switch"
     >
       <label>
@@ -229,6 +243,12 @@ export function CharacterList({
         />
         <span>{compactLandscapeCreate ? '身体+脸' : '身体 + 脸'}</span>
       </label>
+      {onCreateGenesisActor ? (
+        <label>
+          <input checked={creationMode === 'genesis'} name="character-create-mode" onChange={() => changeCreationMode('genesis')} type="radio" />
+          <span>内置角色</span>
+        </label>
+      ) : null}
       {onStartFlaCharacterImport ? (
         <label>
           <input
@@ -393,6 +413,14 @@ export function CharacterList({
           onSubmit={(event) => {
             event.preventDefault();
             if (!canCreate) return;
+            if (creationMode === 'genesis' && onCreateGenesisActor) {
+              setGenesisBusy(true);
+              setGenesisError('');
+              void onCreateGenesisActor({ name: name.trim(), template: genesisTemplate, color: genesisColor, placeholder })
+                .catch((error: unknown) => setGenesisError(error instanceof Error ? error.message : '无法创建内置角色。'))
+                .finally(() => setGenesisBusy(false));
+              return;
+            }
             if (creationMode === 'composite') {
               onCommitCompositeCreate();
               return;
@@ -420,9 +448,9 @@ export function CharacterList({
           >
             <span>角色名称</span>
             <input
-              disabled={disabled}
+              disabled={disabled || genesisBusy}
               data-testid="character-create-name"
-              maxLength={200}
+              maxLength={creationMode === 'genesis' ? 100 : 200}
               onChange={(event) => {
                 const nextName = event.target.value;
                 setName(nextName);
@@ -441,7 +469,28 @@ export function CharacterList({
             />
           </label>
           {!compactLandscapeCreate ? modeSwitchContent : null}
-          {creationMode === 'composite' ? (
+          {creationMode === 'genesis' ? (
+            <fieldset className="character-genesis-picker" disabled={disabled || genesisBusy}>
+              <div className="character-create-mode-switch" role="group" aria-label="内置角色类型">
+                <label><input name="genesis-template" type="radio" checked={genesisTemplate === 'rig'}
+                  onChange={() => setGenesisTemplate('rig')} />标准骨骼</label>
+                <label><input name="genesis-template" type="radio" checked={genesisTemplate === 'image'}
+                  onChange={() => setGenesisTemplate('image')} />轻量整图</label>
+              </div>
+              <div className="character-genesis-colors" role="group" aria-label="角色配色">
+                {GENESIS_ACTOR_COLORS.map((color, index) => (
+                  <button key={color} aria-label={['青绿', '珊瑚', '鸢尾'][index]} aria-pressed={genesisColor === color}
+                    style={{ backgroundColor: GENESIS_ACTOR_SWATCHES[color] }} type="button"
+                    onClick={() => setGenesisColor(color)} />
+                ))}
+              </div>
+              <label><input type="checkbox" checked={placeholder} onChange={event => setPlaceholder(event.target.checked)} /> 标记为替身</label>
+              {genesisError ? <p role="alert">{genesisError}</p> : null}
+              <Button disabled={!canCreate} type="submit" variant="primary">
+                {genesisBusy ? '创建中…' : '创建角色'}
+              </Button>
+            </fieldset>
+          ) : creationMode === 'composite' ? (
             <>
               <ImageAssetPicker
                 assets={imageAssets}

@@ -29,6 +29,10 @@ export interface CharacterResourceSwapDialogProps {
   getDisabledReason?: (asset: ImageAsset) => string | undefined;
   graphicDefinitions?: readonly FlaGraphicDefinition[];
   confirmLabel?: string;
+  context?: React.ReactNode;
+  confirmDisabled?: boolean;
+  restoreFocusOnConfirm?: boolean;
+  onSelectionChange?: (value: ResourceSwapValue) => void;
   graphicSelectionMode?: 'frame' | 'definition';
   currentValue: ResourceSwapValue;
   /** A stage instance can recompute alignment on the same selected source. */
@@ -149,6 +153,10 @@ export function CharacterResourceSwapDialog({
   getDisabledReason,
   graphicDefinitions = [],
   confirmLabel = '确认替换',
+  context,
+  confirmDisabled = false,
+  restoreFocusOnConfirm = true,
+  onSelectionChange,
   graphicSelectionMode = 'frame',
   currentValue,
   allowSameValueConfirm = false,
@@ -258,13 +266,18 @@ export function CharacterResourceSwapDialog({
   }, [emptyOption?.label, graphicSelectionMode, imageAssets, pending, selectedGraphicDef]);
 
   const handleConfirm = (): void => {
-    if (!canConfirm) return;
+    if (!canConfirm || confirmDisabled) return;
     if (!allowSameValueConfirm && isSameResourceSwapValue(pending, currentValue, graphicSelectionMode)) {
       handleClose();
       return;
     }
     onConfirm(pending);
-    restoreFocus();
+    if (restoreFocusOnConfirm) restoreFocus();
+  };
+
+  const select = (value: ResourceSwapValue): void => {
+    setPending(value);
+    onSelectionChange?.(value);
   };
 
   const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
@@ -278,9 +291,9 @@ export function CharacterResourceSwapDialog({
     if (event.key === 'Tab' && dialogRef.current) {
       const focusable = Array.from(
         dialogRef.current.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"]):not(:disabled)',
+          'button:not(:disabled), input:not(:disabled), select:not(:disabled), summary, [tabindex]:not([tabindex="-1"]):not(:disabled)',
         ),
-      ).filter((el) => el.offsetParent !== null || dialogRef.current?.contains(el));
+      ).filter(el => !el.closest('details:not([open])') || el.tagName === 'SUMMARY');
       if (focusable.length > 0) {
         const first = focusable[0]!;
         const last = focusable[focusable.length - 1]!;
@@ -420,6 +433,7 @@ export function CharacterResourceSwapDialog({
         </div>
 
         <div className="character-swap-body">
+          {context}
           {activeTab === 'image' ? (
             isImageEmpty ? (
               <div className="character-swap-empty" data-testid="character-swap-empty-state">
@@ -452,7 +466,7 @@ export function CharacterResourceSwapDialog({
                       aria-selected={pending.kind === 'image' && pending.assetId === null}
                       className="character-swap-card"
                       data-testid="character-swap-empty-option"
-                      onClick={() => setPending({ kind: 'image', assetId: null })}
+                      onClick={() => select({ kind: 'image', assetId: null })}
                       role="option"
                       type="button"
                     >
@@ -479,7 +493,7 @@ export function CharacterResourceSwapDialog({
                         data-testid={`character-swap-candidate-image-${asset.id}`}
                         disabled={Boolean(disabledReason)}
                         key={asset.id}
-                        onClick={() => setPending({ kind: 'image', assetId: asset.id })}
+                        onClick={() => select({ kind: 'image', assetId: asset.id })}
                         role="option"
                         title={disabledReason ?? `${asset.name} (${asset.width}×${asset.height})`}
                         type="button"
@@ -561,7 +575,7 @@ export function CharacterResourceSwapDialog({
                       key={def.id}
                       onClick={() => {
                         setFramePage(0);
-                        setPending({
+                        select({
                           kind: 'fla-graphic',
                           animationId: def.id,
                           ...(graphicSelectionMode === 'frame' ? { firstFrame: 0 } : {}),
@@ -635,7 +649,7 @@ export function CharacterResourceSwapDialog({
                           data-testid={`character-swap-frame-${firstFrame}`}
                           key={frame.ordinal}
                           onClick={() =>
-                            setPending({
+                            select({
                               kind: 'fla-graphic',
                               animationId: selectedGraphicDef.id,
                               firstFrame,
@@ -686,7 +700,7 @@ export function CharacterResourceSwapDialog({
             </Button>
             <Button
               data-testid="character-swap-confirm"
-              disabled={!canConfirm}
+              disabled={!canConfirm || confirmDisabled}
               onClick={handleConfirm}
               variant="primary"
             >

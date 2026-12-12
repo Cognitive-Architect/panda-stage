@@ -68,10 +68,12 @@ export function DialogueBatchAudioRow({
         value={matchRow.audioAssetId ?? ''}
         onChange={(event) => {
           const value = event.target.value;
-          onSelectAudio(value === '' ? null : value);
+          onSelectAudio(value === '' || value === 'silent' ? null : value);
         }}
       >
-        <option value="">未选择配音（留草稿）</option>
+        <option value="">未选择配音</option>
+        {matchRow.issue !== null && matchRow.issue !== 'AUDIO_UNSELECTED' && matchRow.issue !== 'AUDIO_NOT_FOUND' &&
+          <option value="silent">忽略匹配，暂不配音</option>}
         {audioAssets.map((asset) => (
           <option key={asset.id} value={asset.id}>
             {formatAudioOptionLabel(asset)}
@@ -104,7 +106,7 @@ export function DialogueBatchAudioRow({
             ? `${formatAudioDurationMs(plannedRow.startMs)}–${formatAudioDurationMs(plannedRow.endMs)} · ${formatAudioDurationMs(matchRow.durationMs)}`
             : formatAudioDurationMs(matchRow.durationMs)}
         </span>
-      ) : matchRow.issueMessage ? (
+      ) : matchRow.issueMessage && plannedRow?.audioAssetId !== null ? (
         <span
           className="dialogue-batch-audio-issue"
           data-testid={`dialogue-batch-audio-issue-${lineNumber}`}

@@ -70,3 +70,41 @@ it('previews and applies a rebound recipe without adding a separate History entr
   expect(command({ name: 'undo', session })).toMatchObject({ ok: true, data: { undone: '应用操作配方' } });
   expect(editorProjectStore.getSnapshot()!.project).toEqual(project);
 });
+
+it('plans a pending sound read-only and checks desktop source and revision before keeping the same interval ID', () => {
+  const source = buildProject();
+  const assetId = '12900000-0000-4000-8000-000000000061';
+  editorProjectStore.open('C:/tmp/cli-arrangement.pandastage', { ...source, assets: [...source.assets, {
+    id: assetId, kind: 'audio', name: '脚步原件', mimeType: 'audio/wav', durationMs: 1000, relativePath: 'assets/steps.wav',
+  }] });
+  shotStore.select(IDS.shot);
+  const initial = command({ name: 'state' });
+  if (!initial.ok) throw new Error(initial.message);
+  const session = initial.data.session;
+  const create = { name: 'arrangement.edit', session, expectedRevision: editorProjectStore.getSnapshot()!.revision, shotId: IDS.shot,
+    edit: { kind: 'create', intent: { kind: 'sfx', name: '脚步', startMs: 400, endMs: 1000 } } };
+  const edited = command(create);
+  if (!edited.ok) throw new Error(edited.message);
+  const { intentId, revision } = edited.data;
+  const parameters = { session, shotId: IDS.shot, intentId, source: { kind: 'audio', assetId } };
+  const before = editorProjectStore.getSnapshot();
+  expect(command({ ...parameters, name: 'arrangement.plan' })).toMatchObject({
+    ok: true, data: { changed: false, revision, intentId, startMs: 400, endMs: 1000 },
+  });
+  expect(command({ ...parameters, name: 'arrangement.apply', expectedRevision: create.expectedRevision })).toMatchObject({
+    ok: false, code: 'COMMAND_FAILED',
+  });
+  expect(command({ ...parameters, name: 'arrangement.apply', expectedRevision: revision })).toMatchObject({
+    ok: false, code: 'UNAVAILABLE',
+  });
+  expect(editorProjectStore.getSnapshot()).toBe(before);
+  expect(editorProjectStore.history.getSnapshot().undoCount).toBe(1);
+  const request = DesktopAutomationRendererRequestSchema.parse({
+    requestId, sessionId, deadlineMs: Date.now() + 5_000, appVersion: '0.1.0',
+    command: { ...parameters, name: 'arrangement.apply', expectedRevision: revision },
+  });
+  expect(executeDesktopAutomation(request, preview, assetId)).toMatchObject({ ok: true, data: { intentId, changed: true } });
+  expect(editorProjectStore.getSnapshot()?.project.shots[0]?.audioClips).toMatchObject([{ id: intentId, assetId }]);
+  expect(command({ name: 'undo', session })).toMatchObject({ ok: true, data: { undone: '原位绑定安排' } });
+  expect(editorProjectStore.getSnapshot()?.project).toEqual(before?.project);
+});

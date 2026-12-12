@@ -1,3 +1,4 @@
+import { CreativeIntentAddButton, CreativeIntentMarker, type CreativeIntentTarget } from './CreativeIntentEditor';
 import { useState, type ReactNode } from 'react';
 import { Music2, Volume2 } from 'lucide-react';
 import type { AudioClip, Project, StandaloneAudioRole } from '../../../domain';
@@ -71,6 +72,7 @@ export function StandaloneAudioLane({
   waveformFor,
   suspended = false,
   onOpenInspector,
+  openIntentEditor,
 }: {
   role: StandaloneAudioRole;
   project: Project;
@@ -81,12 +83,14 @@ export function StandaloneAudioLane({
   waveformFor?: (clip: AudioClip) => ReactNode;
   suspended?: boolean;
   onOpenInspector?: () => void;
+  openIntentEditor?: (target: CreativeIntentTarget) => void;
 }): React.JSX.Element {
   const [hover, setHover] = useState(false);
   const [dropPreview, setDropPreview] = useState<{ startMs: number; widthMs: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const shot = project.shots.find((candidate) => candidate.id === shotId)!;
   const clips = shot.audioClips.filter((clip) => clip.role === role);
+  const intents = shot.creativeIntents?.filter(intent => intent.kind === role) ?? [];
   const title = role === 'sfx' ? '音效' : 'BGM';
   const Icon = role === 'sfx' ? Volume2 : Music2;
 
@@ -97,6 +101,7 @@ export function StandaloneAudioLane({
   };
 
   return (
+    <>
     <div
       className="timeline-lane timeline-audio-lane standalone-audio-lane"
       data-testid={`timeline-${role}-track`}
@@ -105,6 +110,7 @@ export function StandaloneAudioLane({
       <span className="timeline-lane-label" data-track-label={role}>
         <Icon aria-hidden="true" className="timeline-lane-icon" size={16} />
         <span className="timeline-lane-label-text">{title}</span>
+        {openIntentEditor ? <CreativeIntentAddButton kind={role} disabled={suspended} onClick={() => openIntentEditor({ kind: role })} /> : null}
       </span>
       <div
         className="timeline-lane-content"
@@ -227,5 +233,13 @@ export function StandaloneAudioLane({
         ) : null}
       </div>
     </div>
+    {openIntentEditor && intents.length ? <div className="timeline-lane creative-intent-lane">
+      <span className="timeline-lane-label"><span className="timeline-lane-label-text">待绑定{title}</span></span>
+      <div className="timeline-lane-content" style={{ width: trackWidth }}>
+        {intents.map(intent => <CreativeIntentMarker key={intent.id} intent={intent} disabled={suspended}
+          pixelsPerMs={pixelsPerMs} onClick={() => openIntentEditor({ id: intent.id })} />)}
+      </div>
+    </div> : null}
+    </>
   );
 }

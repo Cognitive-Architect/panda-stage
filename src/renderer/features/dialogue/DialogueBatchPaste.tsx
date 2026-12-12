@@ -3,6 +3,7 @@ import {
   AutoSubtitleAudioService,
   attachDialogueManifestIdentities,
   buildAudioAssetFileNameIndex,
+  canScheduleUnvoicedDialogue,
   createDraftRowIdGenerator,
   dialogueAudioManifestTextHash,
   dialogueDraftSpeakerKey,
@@ -104,6 +105,9 @@ interface BatchDraftSession {
   readonly manifestLineBreak: string | null;
   readonly manualAudioEntries: Record<string, ManualAudioOverride>;
   readonly speakerLayers?: Record<string, string>;
+  readonly speechPace?: number;
+  readonly includeUnvoiced?: boolean;
+  readonly silentDurationByRow?: Readonly<Record<string, number>>;
   readonly formalSnapshot?: ReturnType<typeof editorProjectStore.getSnapshot>;
 }
 
@@ -257,6 +261,10 @@ function DialogueBatchTask({
   );
   const [scheduleMode, setScheduleMode] = useState<'sequence' | 'overlap'>('sequence');
   const [scheduleGap, setScheduleGap] = useState(0);
+  const [speechPace, setSpeechPace] = useState(restored?.speechPace ?? 1);
+  const [includeUnvoiced, setIncludeUnvoiced] = useState(restored?.includeUnvoiced ?? false);
+  const [silentDurationByRow, setSilentDurationByRow] = useState<Readonly<Record<string, number>>>(restored?.silentDurationByRow ?? {});
+
   const [confirmedExtensionToMs, setConfirmedExtensionToMs] = useState<number | null>(null);
   const previousStableRowsRef = useRef<readonly StableDialogueDraftRow[]>(restored?.stableRows ?? []);
   const confirmedAudioByRowIdRef = useRef({ ...restored?.confirmedAudio });
@@ -415,7 +423,7 @@ function DialogueBatchTask({
   }, [stableDraftRows]);
 
   const matchReport = useMemo(() => {
-    if (!snapshot || audioAssets.length === 0 || stableDraftRows.length === 0) {
+    if (!snapshot || stableDraftRows.length === 0) {
       return null;
     }
     const requests: DialogueAudioMatchRequest[] = stableDraftRows.map(
@@ -527,6 +535,7 @@ function DialogueBatchTask({
       manifestLineBreak: manifestLineBreakRef.current,
       manualAudioEntries: manualAudioByRowId,
       speakerLayers,
+      speechPace, includeUnvoiced, silentDurationByRow,
       formalSnapshot: formalBase.current,
     } satisfies BatchDraftSession);
   });
@@ -544,7 +553,11 @@ function DialogueBatchTask({
 
   const readyScheduleRows: readonly DialogueAudioScheduleRowInput[] = useMemo(
     () =>
-      (matchReport?.readyRows ?? []).map((row) => ({
+      (matchReport?.rows ?? []).filter((row) => {
+        const existing = currentShot?.dialogues.find(({ id }) => id === row.existingDialogueId);
+        return row.ready || ((includeUnvoiced || audioAssets.length === 0) && !existing?.audioClipId &&
+          !existing?.preparedAudio && canScheduleUnvoicedDialogue(row));
+      }).map((row) => ({
         draftRowId: row.draftRowId,
         sourceLineNumber: row.sourceLineNumber,
         text: row.text,
@@ -556,11 +569,13 @@ function DialogueBatchTask({
         ...(row.existingDialogueId
           ? { existingDialogueId: row.existingDialogueId }
           : {}),
-        audioAssetId: row.audioAssetId!,
-        sourceStartMs: row.sourceStartMs ?? 0,
-        sourceEndMs: row.sourceEndMs ?? row.durationMs!,
+        ...(row.ready && row.audioAssetId ? {
+          audioAssetId: row.audioAssetId,
+          sourceStartMs: row.sourceStartMs ?? 0,
+          sourceEndMs: row.sourceEndMs ?? row.durationMs!,
+        } : { durationMs: silentDurationByRow[row.draftRowId] }),
       })),
-    [currentShot, matchReport, speakerLayers],
+    [audioAssets.length, currentShot, includeUnvoiced, matchReport, silentDurationByRow, speakerLayers],
   );
 
   const schedulePlan = useMemo(() => {
@@ -571,10 +586,11 @@ function DialogueBatchTask({
       shotId: currentShotId,
       startMs: timelineUi.currentTimeMs,
       gapMs: scheduleGap,
+      speechPace,
       overlap: scheduleMode === 'overlap',
       rows: readyScheduleRows,
     });
-  }, [currentShotId, readyScheduleRows, scheduleGap, scheduleMode, snapshot, timelineUi.currentTimeMs]);
+  }, [currentShotId, readyScheduleRows, scheduleGap, scheduleMode, snapshot, speechPace, timelineUi.currentTimeMs]);
 
   const plannedRowByDraftId = useMemo(() => {
     const map = new Map<
@@ -658,6 +674,12 @@ function DialogueBatchTask({
 
   const handleAudioCommit = (): void => {
     if (!schedulePlan || !schedulePlan.ready || !matchReport) return;
+    if (editorProjectStore.getProjectInstanceId() !== projectInstanceId ||
+        editorProjectStore.getSnapshot() !== snapshot || shotStore.getCurrentShotId() !== currentShotId ||
+        timelineUi.currentTimeMs !== schedulePlan.startMs) {
+      setCommitError('镜头或工程已变化，请重新确认当前排轴。');
+      return;
+    }
     if (
       schedulePlan.needsShotExtension &&
       confirmedExtensionToMs !== schedulePlan.extensionToMs
@@ -668,6 +690,7 @@ function DialogueBatchTask({
       const { plan: committedPlan } = dialogueStore.applyAudioBatch({
         startMs: schedulePlan.startMs,
         gapMs: scheduleGap,
+        speechPace,
         overlap: scheduleMode === 'overlap',
         rows: readyScheduleRows,
         ...(schedulePlan.needsShotExtension &&
@@ -953,6 +976,19 @@ function DialogueBatchTask({
     }
     executeFormalEdits(voices);
   };
+  const reflowFormalRows = (): void => {
+    if (!scopeIsLive() || !currentShot) return;
+    const ids = scopedRows.map(({ existingDialogueId }) => existingDialogueId!).filter((id) =>
+      currentShot.dialogues.some((line) => line.id === id && line.endMs > line.startMs));
+    if (!ids.length) return;
+    try {
+      dialogueStore.reflowTimed(ids, timelineUi.currentTimeMs);
+      formalBase.current = editorProjectStore.getSnapshot();
+      setCommitError(null);
+    } catch (error) {
+      setCommitError(error instanceof Error ? error.message : '无法重排所选对白。');
+    }
+  };
   const shiftFormalRows = (deltaMs: number): void => {
     if (!scopeIsLive() || !currentShot) return;
     const ids = scopedRows.map((row) => row.existingDialogueId!).filter((id) =>
@@ -1181,6 +1217,10 @@ function DialogueBatchTask({
     readyScheduleRows.length > 0 &&
     extensionConfirmed;
   const hasAudioMode = audioAssets.length > 0;
+  const hasUnvoiced = Boolean(matchReport?.rows.some((row) => canScheduleUnvoicedDialogue(row)));
+  const uncommittedCount = Math.max(0, parsed.lines.length - readyScheduleRows.length);
+  const hasTimedMode = hasAudioMode || hasUnvoiced;
+
   const auditionSource = auditionEnabled && audition
     ? audioAssets.find(({ id }) => id === audition.assetId)
     : undefined;
@@ -1278,7 +1318,7 @@ function DialogueBatchTask({
       {initialFormalIds && (
         <DialogueFormalBatchActions count={scopedRows.length} characters={characters}
           styles={snapshot?.project.subtitleStyles ?? []} disabled={!scopedRows.length || !auditionEnabled}
-          apply={applyFormalRows} match={matchFormalVoices} shift={shiftFormalRows} remove={() => executeFormalEdits(
+          apply={applyFormalRows} match={matchFormalVoices} reflow={reflowFormalRows} shift={shiftFormalRows} remove={() => executeFormalEdits(
             scopedRows.map(({ existingDialogueId }) => ({ dialogueId: existingDialogueId!, remove: true })),
           )} />
       )}
@@ -1504,6 +1544,25 @@ function DialogueBatchTask({
                       }}
                     />
                   ) : null}
+                  {!initialFormalIds && plannedRow?.audioAssetId === null && draftRow && (
+                    <label className="dialogue-batch-silent-duration">
+                      {formatAudioDurationMs(plannedRow.startMs)}–{formatAudioDurationMs(plannedRow.endMs)} · 待配音
+                      <input type="number" min={1} step={1}
+                        aria-label={`第 ${line.lineNumber} 行对白时长（毫秒）`}
+                        placeholder={String(plannedRow.durationMs)}
+                        value={silentDurationByRow[draftRow.draftRowId] ?? ''}
+                        onChange={({ currentTarget }) => {
+                          const value = currentTarget.valueAsNumber;
+                          setSilentDurationByRow((prev) => {
+                            const next = { ...prev };
+                            if (Number.isSafeInteger(value) && value > 0) next[draftRow.draftRowId] = value;
+                            else delete next[draftRow.draftRowId];
+                            return next;
+                          });
+                          setConfirmedExtensionToMs(null);
+                        }} />
+                    </label>
+                  )}
 
                   {needsMapping && !resolvedRow ? (
                     <div className="dialogue-batch-row-resolution">
@@ -1541,8 +1600,20 @@ function DialogueBatchTask({
           </ol>
           </div>
 
-          {!initialFormalIds && hasAudioMode && readyScheduleRows.length > 0 && (
+          {!initialFormalIds && hasTimedMode && (readyScheduleRows.length > 0 || hasUnvoiced) && (
             <div className="dialogue-batch-schedule-options">
+              {hasAudioMode && hasUnvoiced && <label><input type="checkbox" checked={includeUnvoiced}
+                onChange={({ currentTarget }) => {
+                  setIncludeUnvoiced(currentTarget.checked);
+                  setConfirmedExtensionToMs(null);
+                }} /> 同时安排未配音对白</label>}
+              {hasUnvoiced && (includeUnvoiced || !hasAudioMode) && <label>估时语速 <select value={speechPace}
+                onChange={({ currentTarget }) => {
+                  setSpeechPace(Number(currentTarget.value));
+                  setConfirmedExtensionToMs(null);
+                }}>
+                <option value={0.75}>慢</option><option value={1}>正常</option><option value={1.25}>快</option>
+              </select></label>}
               <label>排轴方式 <select value={scheduleMode} onChange={({ currentTarget }) => {
                 setScheduleMode(currentTarget.value === 'overlap' ? 'overlap' : 'sequence');
                 setConfirmedExtensionToMs(null);
@@ -1592,14 +1663,12 @@ function DialogueBatchTask({
             </label>
           ) : null}
 
-          {matchReport &&
-          matchReport.hasCommitableSubset &&
-          matchReport.draftCount > 0 ? (
+          {readyScheduleRows.length > 0 && uncommittedCount > 0 ? (
             <p
               className="dialogue-batch-subset-note"
               data-testid="dialogue-batch-subset-note"
             >
-              {`可先生成 ${matchReport.readyCount} 条就绪配音，其余 ${matchReport.draftCount} 条将保留在草稿。`}
+              {`可先安排 ${readyScheduleRows.length} 条对白，其余 ${uncommittedCount} 条保留在草稿。`}
             </p>
           ) : null}
 
@@ -1614,7 +1683,7 @@ function DialogueBatchTask({
             data-testid="dialogue-authoring-footer"
             hidden={Boolean(initialFormalIds)}
           >
-            {hasAudioMode ? (
+            {hasTimedMode ? (
               <button
                 className="dialogue-authoring-submit dialogue-batch-submit dialogue-batch-audio-submit"
                 data-testid="dialogue-batch-audio-commit"
@@ -1629,17 +1698,19 @@ function DialogueBatchTask({
                   size={18}
                 />
                 <span>
-                  {matchReport && matchReport.readyCount > 0
-                    ? matchReport.draftCount > 0
-                      ? `生成 ${matchReport.readyCount} 条有效字幕与配音`
-                      : `生成 ${matchReport.readyCount} 条字幕与配音`
-                    : '生成字幕与配音'}
+                  {readyScheduleRows.some(({ audioAssetId }) => !audioAssetId)
+                    ? `安排 ${readyScheduleRows.length} 条定时对白`
+                    : matchReport && matchReport.readyCount > 0
+                      ? uncommittedCount > 0
+                        ? `生成 ${matchReport.readyCount} 条有效字幕与配音`
+                        : `生成 ${matchReport.readyCount} 条字幕与配音`
+                      : '生成字幕与配音'}
                 </span>
               </button>
             ) : null}
             <button
               className={`dialogue-authoring-submit dialogue-batch-submit${
-                hasAudioMode ? ' dialogue-batch-plain-submit' : ''
+                hasTimedMode ? ' dialogue-batch-plain-submit' : ''
               }`}
               data-testid="dialogue-batch-commit"
               disabled={plainRows.length === 0}

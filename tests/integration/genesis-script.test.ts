@@ -1,0 +1,513 @@
+import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach, expect, it } from 'vitest';
+import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
+import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
+import { ProjectService } from '../../src/main/services/ProjectService';
+import { AssetImportService } from '../../src/main/services/AssetImportService';
+import { AutosaveService } from '../../src/main/services/AutosaveService';
+import { RecoveryService } from '../../src/main/services/RecoveryService';
+import { GenesisScriptService } from '../../src/main/services/GenesisScriptService';
+import { ProjectFileSystemService } from '../../src/main/services/ProjectFileSystemService';
+import { executeGenesisScriptCommand } from '../../src/renderer/shell/desktopAutomationGenesis';
+import { createHash, randomUUID } from 'node:crypto';
+import { editorProjectStore, EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
+import { GenesisActorCreationController } from '../../src/renderer/features/characters/createGenesisActor';
+import { GenesisScriptPlanRequestSchema } from '../../src/shared/genesis-script-api';
+
+const TWO_SHOTS = `镜头：排练开场
+背景：排练室
+道具：圆凳
+出场：张三、李四[整图]
+时长：1s
+对白：
+张三：来练习。
+表演：
+1｜角色动作｜挥手
+---
+镜头：夜色告别
+背景：夜色
+出场：李四、张三
+时长：1s
+对白：
+李四：再见。
+表演：
+2｜淡入`;
+
+const folders: string[] = [];
+afterEach(async () => { await Promise.all(folders.splice(0).map(dir => rm(dir, { recursive: true, force: true }))); });
+
+async function harness(fileSystem?: ProjectFileSystemService, keep = false, editor = new EditorProjectStore()) {
+  const directory = await mkdtemp(path.join(keep ? process.env.GENESIS_SCRIPT_FIXTURE! : tmpdir(), 'genesis-script-'));
+  if (!keep) folders.push(directory);
+  const root = path.join(directory, '双角色.pandastage');
+  const autosave = new AutosaveService({ recoveryService: new RecoveryService(),
+    clock: { setInterval: () => 0 as unknown as ReturnType<typeof setInterval>, clearInterval: () => undefined },
+  });
+  const projects = new ProjectService({ fileSystem, onProjectSaved: (savedRoot, project, revision) => {
+    if (revision !== undefined) autosave.markFormalSaved(savedRoot, project, revision);
+  } });
+  const document = await projects.create(root, { name: '从空白开始' });
+  editor.open(root, document.project);
+  const sessionId = editor.getProjectInstanceId()!;
+  const sync = async () => {
+    const snapshot = editor.getSnapshot()!;
+    autosave.track({ projectRoot: root, project: snapshot.project,
+      revision: snapshot.revision, dirty: snapshot.dirty, openInstanceId: sessionId });
+  };
+  await sync();
+  const snapshot = () => autosave.getProjectSnapshot(root);
+  const importer = new AssetImportService({ projectService: projects, getCurrentProjectSnapshot: snapshot });
+  const scripts = new GenesisScriptService({ projects, importer, getSnapshot: snapshot,
+    getSavedProject: projectRoot => autosave.getSavedProjectForRoot(projectRoot),
+    settleRecoveredSave: (projectRoot, project, baseRevision, openInstanceId) =>
+      autosave.settleRecoveredFormalSave(projectRoot, project, baseRevision, openInstanceId),
+  });
+  return { root, directory, editor, projects, autosave, scripts, sync,
+    capture: () => ({ projectRoot: root, project: editor.getSnapshot()!.project,
+      baseRevision: editor.getSnapshot()!.revision, openInstanceId: sessionId }) };
+}
+
+it('plans from an empty project without writes, then creates two editable shots and one History entry', async () => {
+  const keep = Boolean(process.env.GENESIS_SCRIPT_FIXTURE);
+  const { root, directory, editor, projects, autosave, scripts, sync, capture } = await harness(undefined, keep);
+  const input = capture();
+  expect(input.project.characters).toEqual([]);
+  expect(input.project.assets).toEqual([]);
+  const controller = new GenesisActorCreationController(editor);
+  const { script, ...request } = GenesisScriptPlanRequestSchema.parse({ ...input,
+    script: TWO_SHOTS, dialogueDurationByOrdinal: { '1': 800, '2': 800 } });
+  expect(collectGenesisSceneNeeds(input.project, script).map(need => need.kind)).toEqual(['actor', 'actor', 'background', 'prop', 'background']);
+  const planned = scripts.plan({ ...request, script });
+  if (!planned.ok) throw new Error(planned.message);
+  const candidate = planned.plan.candidateProject!;
+  expect(planned.plan.createdShotIds).toHaveLength(2);
+  expect(planned.plan.scheduledDialogueCount).toBe(2);
+  expect(planned.plan.readyPerformanceCount).toBe(2);
+  expect(candidate.characters.map(character => character.mode)).toEqual(['adaptive-parts', 'single-image']);
+  const provisional = candidate.assets.find(asset => asset.kind === 'image')!;
+  expect(scripts.readCandidateImage({ projectRoot: root, assetId: provisional.id, sha256: provisional.sha256! }))
+    .toMatchObject({ ok: true, assetId: provisional.id, mimeType: 'image/png' });
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  expect(editor.getSnapshot()?.project).toEqual(input.project);
+  expect(editor.undo()).toBe(false);
+
+  const result = await controller.startScript({ ...input, token: planned.token, allowPartialConfirm: false },
+    sync, value => scripts.commit(value), '自动布景', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const saved = ProjectSchema.parse(result.project);
+  expect(saved.shots).toHaveLength(input.project.shots.length + 2);
+  expect(result.createdShotIds).toEqual(planned.plan.createdShotIds);
+  expect(saved.shots.slice(-2).map(shot => shot.audioClips.length)).toEqual([0, 0]);
+  expect(saved.shots.slice(-2).map(shot => shot.dialogues[0]?.endMs)).toEqual([800, 800]);
+  expect(saved.shots.slice(-2).map(shot => shot.dialogues[0]?.audioDurationMode)).toEqual(['manual', 'manual']);
+  for (const shot of saved.shots.slice(-2)) {
+    const dialogue = shot.dialogues[0]!;
+    const layer = shot.layers.find(item => item.id === dialogue.speakerLayerId);
+    expect(layer?.source).toMatchObject({ kind: 'character', characterId: dialogue.characterId });
+    expect(shot.layers).toHaveLength(shot.name === '排练开场' ? 4 : 3);
+    expect(evaluateShotAtTime(shot, 400, saved).layers.length).toBeGreaterThanOrEqual(3);
+    expect(evaluateExportShotAtTime(saved, shot, 400).layers.length).toBeGreaterThanOrEqual(3);
+  }
+  expect(saved.assets.every(asset => scanAssetReferences(saved, asset.id).length > 0)).toBe(true);
+  expect(new Set(saved.assets.map(asset => asset.sha256)).size).toBe(saved.assets.length);
+  expect((await readdir(path.join(root, 'assets'))).length).toBe(saved.assets.length);
+  expect((await projects.openReadOnly(root)).project).toEqual(saved);
+  expect(autosave.getSavedProjectForRoot(root)).toEqual(saved);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()?.project).toEqual(input.project);
+  expect(editor.undo()).toBe(false);
+  expect(editor.redo()).toBe(true);
+  expect(editor.getSnapshot()?.project).toEqual(saved);
+  if (!keep) {
+    const moved = path.join(directory, '更换目录.pandastage');
+    await rename(root, moved);
+    expect((await projects.openReadOnly(moved)).project).toEqual(saved);
+  } else {
+    console.info('GENESIS_SCRIPT_PROJECT', root);
+  }
+});
+
+it('respects revision and legal-subset confirmation and never invents actors from dialogue alone', async () => {
+  const { editor, scripts, sync, projects, root, capture } = await harness();
+  const script = '镜头：备选\n背景：不存在的布景\n出场：阿甲\n对白：\n旁白：开始。\n场外无素材：不要创造我。\n阿甲：你好。';
+  const input = capture();
+  const planned = scripts.plan({ ...input, script });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.plan.candidateProject?.characters.map(actor => actor.name)).toEqual(['阿甲']);
+  expect(planned.plan.dialogues.map(line => line.status)).toEqual(['scheduled', 'parse-issue', 'scheduled']);
+  expect(planned.plan.hasIssues).toBe(true);
+  const command = { ...input, token: planned.token, allowPartialConfirm: false };
+  expect(await scripts.commit(command)).toMatchObject({ ok: false });
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  editor.editProject(project => ({ ...project, name: '更新后' }), '改名');
+  await sync();
+  expect(await scripts.commit({ ...command, ...capture(), allowPartialConfirm: true })).toMatchObject({ ok: false });
+  expect((await projects.openReadOnly(root)).project.shots).toEqual(input.project.shots);
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+});
+
+it('recovers the same saved two-shot candidate after a real write acknowledgement and first read are lost', async () => {
+  class LostAck extends ProjectFileSystemService {
+    writeLost = false;
+    failRead = false;
+
+    override async writeProjectFileAtomically(root: string, contents: string, guard?: () => void): Promise<void> {
+      await super.writeProjectFileAtomically(root, contents, guard);
+      if (this.writeLost) {
+        this.writeLost = false;
+        this.failRead = true;
+        throw new Error('保存后回执丢失');
+      }
+    }
+
+    override async readProjectFile(root: string): Promise<string> {
+      if (this.failRead) {
+        this.failRead = false;
+        throw new Error('首次读回失败');
+      }
+      return super.readProjectFile(root);
+    }
+  }
+  const fileSystem = new LostAck();
+  const { scripts, autosave, projects, root, capture } = await harness(fileSystem);
+  const input = capture();
+  const planned = scripts.plan({ ...input, script: TWO_SHOTS, dialogueDurationByOrdinal: { '1': 800, '2': 800 } });
+  if (!planned.ok) throw new Error(planned.message);
+  const command = { ...input, token: planned.token, allowPartialConfirm: true };
+  fileSystem.writeLost = true;
+  expect(await scripts.commit(command)).toMatchObject({ ok: false, uncertain: true });
+  const settled = await scripts.commit({ ...command, checkOnly: true });
+  if (!settled.ok) throw new Error(settled.message);
+  expect(settled.createdShotIds).toEqual(planned.plan.createdShotIds);
+  expect((await projects.openReadOnly(root)).project).toEqual(settled.project);
+  expect(autosave.getSavedProjectForRoot(root)).toEqual(settled.project);
+  expect(await scripts.commit({ ...command, checkOnly: true })).toEqual(settled);
+  expect(await readdir(path.join(root, 'assets'))).toHaveLength(settled.project.assets.length);
+});
+
+it('keeps draft actor identity while changing manual durations and resolves the same formal actor across later scripts', async () => {
+  const { scripts, capture, sync, editor, root } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const request = capture();
+  const firstPlan = scripts.plan({ ...request, script: TWO_SHOTS });
+  if (!firstPlan.ok) throw new Error(firstPlan.message);
+  const firstRow = firstPlan.plan.dialogueDraftRows[0]!;
+  const edited = scripts.plan({ ...request, script: TWO_SHOTS,
+    previousDialogueRows: [...firstPlan.plan.dialogueDraftRows],
+    dialogueDurationByDraftRowId: { [firstRow.draftRowId]: 600 } });
+  if (!edited.ok) throw new Error(edited.message);
+  expect(edited.plan.dialogueDraftRows[0]).toMatchObject({
+    draftRowId: firstRow.draftRowId, characterId: firstRow.characterId,
+  });
+  expect(edited.plan.dialogues[0]?.endMs).toBe(600);
+  const seed = await controller.startScript({ ...request, token: edited.token, allowPartialConfirm: true },
+    sync, value => scripts.commit(value), '第一段', () => true);
+  if (!seed.ok) throw new Error(seed.message);
+
+  const [establishedActor, voiceOnly] = seed.project.characters;
+  const laterRequest = capture();
+  const later = scripts.plan({ ...laterRequest,
+    script: '镜头：正式人物再入场\n背景：排练室\n道具：圆凳\n出场：师父\n对白：\n师父：先听我讲。\n李四：我在门外。',
+    scene: { 1: { cast: { 0: { characterId: establishedActor!.id } } } },
+  });
+  if (!later.ok) throw new Error(later.message);
+  expect(later.plan.candidateProject?.assets).toEqual(seed.project.assets);
+  expect(later.plan.candidateProject?.characters).toEqual(seed.project.characters);
+  const commit = { ...laterRequest, token: later.token, allowPartialConfirm: false };
+  const result = await controller.startScript(commit, sync, value => scripts.commit(value), '第二段', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const shot = result.project.shots.at(-1)!;
+  expect(shot.dialogues).toMatchObject([
+    { characterId: establishedActor!.id, speakerLayerId: expect.any(String) },
+    { characterId: voiceOnly!.id, speakerLayerId: null },
+  ]);
+  expect(shot.layers.filter(({ source }) => source.kind === 'character')).toHaveLength(1);
+  expect(await scripts.commit({ ...commit, checkOnly: true })).toEqual(result);
+  expect(await readdir(path.join(root, 'assets'))).toHaveLength(seed.project.assets.length);
+  expect(editor.history.getSnapshot().undoCount).toBe(2);
+});
+
+it('requires real selected assets at confirmation and rolls back newly staged scenery if an existing source disappears', async () => {
+  const { scripts, capture, sync, editor, projects, root } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const seedPlan = scripts.plan({ ...initial, script: '镜头：素材就绪\n背景：排练室' });
+  if (!seedPlan.ok) throw new Error(seedPlan.message);
+  const seed = await controller.startScript({ ...initial, token: seedPlan.token, allowPartialConfirm: false },
+    sync, value => scripts.commit(value), '布景', () => true);
+  if (!seed.ok) throw new Error(seed.message);
+  const next = capture();
+  const intended = scripts.plan({ ...next, script: '镜头：新场景\n背景：排练室\n道具：圆凳' });
+  if (!intended.ok) throw new Error(intended.message);
+  await rm(path.join(root, seed.project.assets[0]!.relativePath));
+  expect(await scripts.commit({ ...next, token: intended.token, allowPartialConfirm: false }))
+    .toMatchObject({ ok: false, message: expect.stringContaining('镜头引用的素材') });
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  expect((await projects.openReadOnly(root)).project).toEqual(seed.project);
+});
+
+it('uses the real CLI script token to commit the same Main candidate through one editor command', async () => {
+  const { root, scripts, sync, editor } = await harness(undefined, false, editorProjectStore);
+  try {
+    const controller = new GenesisActorCreationController(editor);
+    const actions = {
+      plan: async (request: Parameters<GenesisScriptService['plan']>[0]) => scripts.plan(request),
+      commit: (...[request, label, present]: Parameters<import('../../src/renderer/features/shots/GenesisScriptContext').GenesisScriptActions['commit']>) =>
+        controller.startScript(request, sync, value => scripts.commit(value), label, present),
+      preview: () => false,
+    };
+    const sessionId = randomUUID();
+    const session = { sessionId, projectId: editor.getSnapshot()!.project.id, instanceId: editor.getProjectInstanceId()! };
+    const requestBase = { requestId: randomUUID(), sessionId, appVersion: 'test', deadlineMs: Date.now() + 10000 };
+    const planned = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.plan', session, script: TWO_SHOTS, speechPace: 0.7, dialogueDurationByOrdinal: { '1': 800, '2': 800 } },
+    }, actions);
+    if (!planned.ok) throw new Error(planned.message);
+    expect(planned.data).toMatchObject({ changed: false, applicableBlockCount: 2, scheduledDialogueCount: 2 });
+    expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+    const result = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.apply', session, script: TWO_SHOTS, planToken: String(planned.data.planToken) },
+    }, actions);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.data).toMatchObject({ changed: true, revision: 1, createdShotIds: planned.data.createdShotIds });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const sourceId = editor.getSnapshot()!.project.genesisScriptSources![0]!.id;
+    expect(editor.getSnapshot()!.project.genesisScriptSources![0]!.speechPace).toBe(0.7);
+    const replayPlan = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.plan', session, script: TWO_SHOTS, dialogueDurationByOrdinal: { '1': 800, '2': 800 }, update: { sourceId } },
+    }, actions);
+    if (!replayPlan.ok) throw new Error(replayPlan.message);
+    expect(replayPlan.data.update).toMatchObject({ changed: false, hasIssues: false });
+    const replay = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.apply', session, script: TWO_SHOTS, planToken: String(replayPlan.data.planToken), update: { sourceId } },
+    }, actions);
+    if (!replay.ok) throw new Error(replay.message);
+    expect(replay.data).toMatchObject({ changed: false, revision: 1 });
+    expect(editor.history.getSnapshot().undoCount).toBe(1);
+    const [left, right] = editor.getSnapshot()!.project.shots;
+    const modified = TWO_SHOTS.replace('再见。', '下次再见。');
+    const update = { sourceId, blocks: { '1': left!.id, '2': right!.id },
+      dialogues: { '1': left!.dialogues[0]!.id, '2': right!.dialogues[0]!.id } };
+    const preview = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.plan', session, script: modified, update },
+    }, actions);
+    if (!preview.ok) throw new Error(preview.message);
+    expect(preview.data.update).toMatchObject({ changed: true, rows: expect.arrayContaining([
+      expect.objectContaining({ targetId: left!.dialogues[0]!.id, status: 'noop', timing: { startMs: 0, endMs: 800 } }),
+      expect.objectContaining({ targetId: right!.dialogues[0]!.id, status: 'update', timing: { startMs: 0, endMs: 800 } }),
+    ]) });
+    const updated = await executeGenesisScriptCommand({ ...requestBase,
+      command: { name: 'script.apply', session, script: modified, planToken: String(preview.data.planToken),
+        allowPartialConfirm: true, update },
+    }, actions);
+    if (!updated.ok) throw new Error(updated.message);
+    expect(editor.getSnapshot()!.project.shots[0]).toEqual(left);
+    expect(editor.getSnapshot()!.project.shots[1]!.dialogues[0]).toMatchObject({
+      id: right!.dialogues[0]!.id, text: '下次再见。', endMs: 800, audioDurationMode: 'manual',
+    });
+  } finally {
+    editor.clear();
+  }
+});
+
+it('keeps a default actor when a requested face is missing and binds the only surviving duplicate slot', async () => {
+  const { scripts, capture, editor, sync, root, projects } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const input = capture();
+  const script = '镜头：办公室\n背景：排练室\n出场：张三（生气）\n对白：\n张三：这个月怎么又没发工资？';
+  const planned = scripts.plan({ ...input, script, dialogueDurationByOrdinal: { 1: 900 } });
+  if (!planned.ok) throw new Error(planned.message);
+  expect(planned.plan.blocks[0]!.scene.cast[0]).toMatchObject({
+    layerId: expect.any(String), match: { expressionName: '生气', status: 'matched', message: expect.stringContaining('默认外观') },
+  });
+  expect(planned.plan.candidateProject?.characters).toHaveLength(1);
+  expect(planned.plan.candidateProject?.characters[0]?.expressions?.some(e => e.name === '生气')).toBe(false);
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  const save = (captureAtPlan: ReturnType<typeof capture>, token: string) => controller.startScript({
+    ...captureAtPlan, token, allowPartialConfirm: true,
+  }, sync, value => scripts.commit(value), '剧本生成', () => true);
+  const first = await save(input, planned.token);
+  if (!first.ok) throw new Error(first.message);
+  const actor = first.project.characters[0]!;
+  const firstShot = first.project.shots.at(-1)!;
+  expect(firstShot.dialogues[0]).toMatchObject({ characterId: actor.id, speakerLayerId: expect.any(String),
+    endMs: 900, audioDurationMode: 'manual' });
+  const recordingId = randomUUID();
+  const wav = Buffer.alloc(44 + 8000 * 2, 0);
+  wav.write('RIFF', 0); wav.writeUInt32LE(wav.length - 8, 4); wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
+  wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+  await writeFile(path.join(root, 'assets/recording.wav'), wav);
+  editor.editProject(project => ({ ...project, assets: [...project.assets, {
+    id: recordingId, kind: 'audio', name: '台词录音', relativePath: 'assets/recording.wav',
+    durationMs: 1000, mimeType: 'audio/wav', sha256: createHash('sha256').update(wav).digest('hex'),
+  }] }), '导入录音');
+  await sync();
+  const second = capture();
+  const reused = scripts.plan({ ...second, script: '镜头：两次摆放\n背景：排练室\n出场：张三（惊讶）、张三（生气）\n对白：\n张三：终于到了。\n旁白：结束。' });
+  if (!reused.ok) throw new Error(reused.message);
+  expect(reused.plan.dialogues[0]).toMatchObject({
+    status: 'parse-issue', issueMessage: expect.stringContaining('多个出场实例'),
+  });
+  const only = scripts.plan({ ...second, script: reused.plan.rawInput,
+    scene: { 1: { cast: { 0: 'skip' } } },
+    audioByOrdinal: { 1: { audioAssetId: recordingId, sourceStartMs: 0, sourceEndMs: 1000 } },
+    dialogueDurationByOrdinal: { 1: 900 } });
+  if (!only.ok) throw new Error(only.message);
+  const [skipped, kept] = only.plan.blocks[0]!.scene.cast;
+  expect(skipped?.layerId).toBeNull();
+  expect(kept).toMatchObject({ layerId: expect.any(String), match: { expressionName: '生气',
+    selectedRef: { characterId: actor.id }, message: expect.stringContaining('默认外观') } });
+  const saved = await save(second, only.token);
+  if (!saved.ok) throw new Error(saved.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const lastShot = reopened.shots.at(-1)!;
+  expect(lastShot.dialogues).toMatchObject([
+    { characterId: actor.id, speakerLayerId: kept!.layerId, endMs: 900, audioDurationMode: 'manual' },
+    { speakerType: 'narrator' },
+  ]);
+  expect(evaluateExportShotAtTime(reopened, lastShot, 42).layers.find(l => l.id === kept!.layerId)?.mouthOverrideAssetId)
+    .toBe(actor.mouthOpenAssetId);
+  expect(lastShot.audioClips).toHaveLength(1);
+  expect(lastShot.audioClips[0]).toMatchObject({ assetId: recordingId, startMs: 0, endMs: 1000, offsetMs: 0 });
+  expect(reopened.characters.map(c => c.id)).toEqual([actor.id]);
+  expect(editor.history.getSnapshot().undoCount).toBe(3);
+});
+
+it('keeps script-authored dialogue anchors through save, editable timing, and independent Shot duplication', async () => {
+  const { root, projects, scripts, capture, sync, editor } = await harness();
+  const { DialogueService, ShotService, LayerService } = await import('../../src/domain');
+  const { editDialogueAnchor, removeDialogueAnchor } = await import('../../src/domain/services/DialogueAnchorService');
+  const { TimelineEventBatchService } = await import('../../src/domain/services/TimelineEventBatchService');
+  const context = capture();
+  const planned = scripts.plan({ ...context, script: TWO_SHOTS.replaceAll('时长：1s', '时长：2s'), dialogueDurationByOrdinal: { '1': 600, '2': 600 } });
+  if (!planned.ok) throw new Error(planned.message);
+  const controller = new GenesisActorCreationController(editor);
+  const result = await controller.startScript({ ...context, token: planned.token, allowPartialConfirm: false },
+    sync, value => scripts.commit(value), '生成剧本', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const shot = reopened.shots.find(row => row.id === result.firstShotId)!;
+  const line = shot.dialogues[0]!;
+  const link = shot.dialogueAnchors![0]!;
+  if (link.target.kind !== 'event') throw new Error('Expected event anchor');
+  const eventId = link.target.eventId;
+  const event = shot.timelineEvents.find(row => row.id === eventId)!;
+  expect(link).toMatchObject({ dialogueId: line.id, edge: 'start', offsetMs: event.startMs - line.startMs });
+  const times = new DialogueService();
+  const eventAt = (project: typeof reopened) => project.shots.find(row => row.id === shot.id)!.timelineEvents.find(row => row.id === eventId)!;
+  const moving = (project: typeof reopened) => times.move(project, { shotId: shot.id, dialogueId: line.id, deltaMs: 83 });
+  editor.open(root, reopened);
+  editor.editProject(moving, '移动关联对白');
+  const moved = editor.getSnapshot()!.project;
+  expect(eventAt(moved).startMs).toBe(event.startMs + 83);
+  expect(eventAt(moved).endMs - eventAt(moved).startMs).toBe(event.endMs - event.startMs);
+  const outputShot = moved.shots.find(row => row.id === shot.id)!;
+  const actorAt = (p: typeof reopened, timeMs: number) =>
+    evaluateExportShotAtTime(p, p.shots.find(row => row.id === shot.id)!, timeMs).layers.find(row => row.id === event.layerId)!;
+  expect(actorAt(moved, event.startMs)).not.toEqual(actorAt(reopened, event.startMs));
+  expect(actorAt(moved, eventAt(moved).startMs).id).toBe(event.layerId);
+  expect(outputShot.dialogues[0]?.startMs).toBe(line.startMs + 83);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(reopened);
+  expect(editor.redo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(moved);
+
+  const anchoredEnd = editDialogueAnchor(moved, { shotId: shot.id, dialogueId: line.id, anchorId: link.id, edge: 'end' });
+  const manual = new TimelineEventBatchService().apply(anchoredEnd, {
+    shotId: shot.id, eventIds: [eventId], edit: { action: 'shift', deltaMs: 42 },
+  });
+  const manualShot = manual.shots.find(row => row.id === shot.id)!;
+  expect(manualShot.dialogueAnchors![0]).toMatchObject({ edge: 'end', offsetMs: eventAt(manual).startMs - manualShot.dialogues[0]!.endMs });
+  const end = manualShot.dialogues[0]!.endMs;
+  const resized = times.resize(manual, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 42 });
+  expect(eventAt(resized).startMs).toBe(eventAt(manual).startMs + 42);
+  const locked = new LayerService().setLocked(resized, shot.id, event.layerId, true);
+  expect(() => times.resize(locked, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 84 })).toThrow('关联表演');
+  const duplicate = new ShotService().duplicate(resized, shot.id);
+  const copy = duplicate.shots[duplicate.shots.findIndex(row => row.id === shot.id) + 1]!;
+  expect(copy.dialogueAnchors![0]).toMatchObject({ dialogueId: copy.dialogues[0]!.id, edge: 'end',
+    target: { kind: 'event', eventId: copy.timelineEvents.find(row => row.type === event.type)!.id } });
+  expect(copy.dialogueAnchors![0]!.id).not.toBe(link.id);
+  const removed = times.remove(resized, shot.id, line.id);
+  expect(removed.shots.find(row => row.id === shot.id)?.dialogueAnchors).toBeUndefined();
+  expect(eventAt(removed)).toEqual(eventAt(resized));
+  const free = removeDialogueAnchor(resized, shot.id, link.id);
+  expect(eventAt(times.resize(free, { shotId: shot.id, dialogueId: line.id, edge: 'end', timeMs: end + 84 }))).toEqual(eventAt(resized));
+});
+
+it('previews and saves a bounded script update without rebuilding or taking over hand-edited work', async () => {
+  const { root, projects, scripts, capture, sync, editor } = await harness();
+  const { DialogueService, createPresetEvents, applyPresetEvents } = await import('../../src/domain');
+  const script = TWO_SHOTS.replaceAll('时长：1s', '时长：3s').replace('挥手', '挥手｜锚点=结尾');
+  const controller = new GenesisActorCreationController(editor);
+  const initial = capture();
+  const generate = scripts.plan({ ...initial, script, dialogueDurationByOrdinal: { '1': 600, '2': 600 } });
+  if (!generate.ok) throw new Error(generate.message);
+  const created = await controller.startScript({ ...initial, token: generate.token, allowPartialConfirm: false },
+    sync, request => scripts.commit(request), '生成', () => true);
+  if (!created.ok) throw new Error(created.message);
+  const source = created.project.genesisScriptSources![0]!;
+  const [first, second] = created.project.shots;
+  const firstLine = first!.dialogues[0]!;
+  const secondLine = second!.dialogues[0]!;
+  const action = first!.timelineEvents.find(row => row.type === 'character-action')!;
+  const preset = createPresetEvents(created.project, first!.id, action.layerId, 'shake', { startMs: 2000, durationMs: 250, amplitudeX: 5 });
+  editor.editProject(project => applyPresetEvents(new DialogueService().update(project, {
+    shotId: second!.id, dialogueId: secondLine.id, text: '我手工改的结尾。',
+  }), first!.id, preset), '手工修改');
+  const handmade = editor.getSnapshot()!.project;
+  await projects.save(root, handmade);
+  const reopened = (await projects.openReadOnly(root)).project;
+  // Use the same Editor session/instance from the trusted harness.
+  expect(reopened).toEqual(handmade);
+  await sync();
+  const request = capture();
+  const modified = script.replace('背景：排练室', '背景：草地').replace('来练习。', '先走位。\n张三：然后打招呼。').replace('再见。', '脚本里的新结尾。').replace('2｜淡入', '3｜淡入');
+  const update = {
+    sourceId: source.id, blocks: { '1': first!.id, '2': second!.id },
+    dialogues: { '1': firstLine.id, '2': null, '3': secondLine.id },
+  };
+  const fileList = await readdir(path.join(root, 'assets'));
+  const plan = scripts.plan({ ...request, script: modified, update, dialogueDurationByOrdinal: { '1': 800, '2': 600, '3': 600 } });
+  if (!plan.ok || !plan.update) throw new Error(!plan.ok ? plan.message : 'Missing diff');
+  expect(plan.update.rows).toEqual(expect.arrayContaining([
+    expect.objectContaining({ status: 'update', targetId: firstLine.id }),
+    expect.objectContaining({ status: 'add', kind: 'dialogue' }),
+    expect.objectContaining({ status: 'conflict', targetId: secondLine.id }),
+  ]));
+  expect(await readdir(path.join(root, 'assets'))).toEqual(fileList);
+  expect(editor.getSnapshot()!.project).toBe(request.project);
+  const result = await controller.startScript({ ...request, token: plan.token, updateSourceId: source.id, allowPartialConfirm: true },
+    sync, commit => scripts.commit(commit), '更新剧本', () => true);
+  if (!result.ok) throw new Error(result.message);
+  const [updated, protectedShot] = result.project.shots;
+  expect(updated?.id).toBe(first!.id);
+  const background = updated?.layers.find(layer => layer.id === first!.backgroundLayerId);
+  if (background?.source.kind !== 'asset') throw new Error('Expected stable generated background layer');
+  const meadowAssetId = background.source.assetId;
+  const meadow = result.project.assets.find(asset => asset.id === meadowAssetId)!;
+  expect(meadow.name).toContain('草地');
+  expect(await readdir(path.join(root, 'assets'))).toEqual(expect.arrayContaining([...fileList, path.basename(meadow.relativePath)]));
+  expect(updated?.dialogues.map(row => row.text)).toEqual(['先走位。', '然后打招呼。']);
+  expect(updated?.dialogues[0]?.id).toBe(firstLine.id);
+  expect(updated?.timelineEvents.find(row => row.id === action.id)?.startMs).toBe(action.startMs + 200);
+  const atNewStart = (project: typeof result.project) =>
+    evaluateExportShotAtTime(project, project.shots[0]!, action.startMs + 100).layers.find(layer => layer.id === action.layerId);
+  expect(atNewStart(handmade)?.layeredCharacterAction).toBeDefined();
+  expect(atNewStart(result.project)?.layeredCharacterAction).toBeUndefined();
+  expect(updated?.timelineEvents.find(row => row.id === preset[0]!.id)).toEqual(preset[0]);
+  expect(protectedShot).toEqual(handmade.shots[1]);
+  expect((await projects.openReadOnly(root)).project).toEqual(result.project);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(handmade);
+  expect(editor.redo()).toBe(true);
+  expect(editor.getSnapshot()!.project).toEqual(result.project);
+  const again = scripts.plan({ ...capture(), script: modified, update, dialogueDurationByOrdinal: { '1': 800, '2': 600, '3': 600 } });
+  if (!again.ok || !again.update) throw new Error(!again.ok ? again.message : 'Missing replay diff');
+  expect(again.update.rows.some(row => row.status === 'add')).toBe(false);
+  expect(again.update.changed).toBe(false);
+});

@@ -40,6 +40,10 @@ import {
 } from './windows/unsaved-close-guard';
 import { confirmPendingExportWork } from './windows/export-close-confirmation';
 import { AssetImportService } from './services/AssetImportService';
+import { GenesisCompletionService } from './services/GenesisCompletionService';
+import { GenesisVisualService } from './services/GenesisVisualService';
+import { GenesisScriptService } from './services/GenesisScriptService';
+import { commitGenesisActor } from './services/GenesisActorCreation';
 import { declaredMimeTypeForPath } from './services/MediaInspectionService';
 import { registerAssetImportIpcHandlers } from './ipc/register-asset-import-ipc-handlers';
 import { ProjectResourceImportService } from './services/ProjectResourceImportService';
@@ -583,6 +587,7 @@ async function initialize(): Promise<void> {
     selectProjectDirectory: (window) =>
       selectProjectDirectory(window, '重新定位 Panda Stage 项目'),
   });
+  const assetProjectService = projectService;
   const assetImportService = new AssetImportService({
     projectService,
     getCurrentProjectSnapshot: (projectRoot) =>
@@ -590,6 +595,12 @@ async function initialize(): Promise<void> {
   });
   const projectResourceImportService = new ProjectResourceImportService({
     projectService,
+    appearanceTransactions: {
+      importer: assetImportService,
+      getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
+      settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+        autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
+    },
     getCurrentProjectSnapshot: (projectRoot) =>
       autosaveService?.getProjectSnapshot(projectRoot) ?? null,
     pathService,
@@ -601,9 +612,26 @@ async function initialize(): Promise<void> {
       selectSourceProjectDirectory: (window) =>
         selectProjectDirectory(window, '选择来源 Panda Stage 项目文件夹'),
     });
+  const genesisOptions: ConstructorParameters<typeof GenesisScriptService>[0] = {
+    projects: projectService,
+    importer: assetImportService,
+    getSnapshot: (root: string) => autosaveService?.getProjectSnapshot(root) ?? null,
+    getSavedProject: root => autosaveService?.getSavedProjectForRoot(root) ?? null,
+    settleRecoveredSave: (root, saved, baseRevision, openInstanceId) =>
+      autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false,
+  };
+  const genesisScript = new GenesisScriptService(genesisOptions);
+  const genesisVisual = new GenesisVisualService(genesisOptions);
+  const genesisCompletion = new GenesisCompletionService(genesisOptions);
   removeAssetImportIpcHandlers = registerAssetImportIpcHandlers({
+    genesisScript, genesisVisual, genesisCompletion,
     getMainWindow: () => mainWindow,
     assetImportService,
+    createGenesisActor: (request) => commitGenesisActor(request, assetImportService,
+      assetProjectService, (root) => autosaveService?.getProjectSnapshot(root) ?? null,
+      (root) => autosaveService?.getSavedProjectForRoot(root) ?? null,
+      (root, saved, baseRevision, openInstanceId) =>
+        autosaveService?.settleRecoveredFormalSave(root, saved, baseRevision, openInstanceId) ?? false),
     selectAssetCandidates: async (window) => {
       const selection = await dialog.showOpenDialog(window, {
         title: '导入素材到 Panda Stage 项目',
@@ -642,6 +670,7 @@ async function initialize(): Promise<void> {
     assetMetadataService,
   });
   removeAssetLibraryIpcHandlers = registerAssetLibraryIpcHandlers({
+    readCandidateImage: request => genesisVisual.readCandidateImage(request) ?? genesisScript.readCandidateImage(request),
     getMainWindow: () => mainWindow,
     assetDeleteService: new AssetDeleteService({
       projectService,

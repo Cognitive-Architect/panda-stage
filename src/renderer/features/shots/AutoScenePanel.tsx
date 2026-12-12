@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { GenesisScriptUpdatePanel } from './GenesisScriptUpdatePanel';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import '../../styles/features/shots/wf03-auto-scene.css';
 import {
   applyScriptPerformancePlan,
@@ -27,6 +28,7 @@ import {
   editorProjectStore,
   type EditorProjectSnapshot,
 } from '../../stores/EditorProjectStore';
+import { GenesisScriptContext } from './GenesisScriptContext';
 import { scenePreviewStore } from '../../stores/scenePreviewStore';
 import { shotStore } from '../../stores/shotStore';
 import { dialoguePerformanceLinkStore } from '../../stores/dialoguePerformanceLinkStore';
@@ -95,13 +97,14 @@ function buildScriptPerformanceExample(project: Project | null): string {
         .map((c) => c.name)
     : [];
   const c1 = chars[0] ?? '师兄';
-  const c2 = chars[1] ?? c1;
-  const bgLine = bg ? `背景：${bg}` : '背景：无';
-  const castLine = chars.length >= 2 ? `出场：${c1}、${c2}\n站位：双人对话` : `出场：${c1}\n站位：居中`;
+  const c2 = chars[1] ?? '小师妹';
+  const bgLine = bg ? `背景：${bg}` : '背景：排练室';
+  const castLine = `出场：${c1}、${c2}\n站位：双人对话`;
 
   return [
     '镜头：第一幕',
     bgLine,
+    ...(bg ? [] : ['道具：圆凳']),
     castLine,
     '对白：',
     `${c1}：听我解释。`,
@@ -156,6 +159,13 @@ function decodePropRef(value: string): ScenePropRef | 'skip' {
   return 'skip';
 }
 
+function withChoice<T>(choices: Readonly<Record<number, T>> | undefined, index: number, choice: T | undefined): Record<number, T> {
+  const next = { ...choices };
+  if (choice === undefined) delete next[index];
+  else next[index] = choice;
+  return next;
+}
+
 export function AutoScenePanel({
   snapshot,
   onBack,
@@ -164,6 +174,11 @@ export function AutoScenePanel({
   playbackActive = false,
 }: AutoScenePanelProps): React.JSX.Element {
   const project = snapshot?.project ?? null;
+  const genesis = useContext(GenesisScriptContext);
+  const [submitting, setSubmitting] = useState(false);
+  const [updateMode, setUpdateMode] = useState(false);
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   const [rawInput, setRawInput] = useState('');
   const [sceneOverrides, setSceneOverrides] = useState<ScenePlanOverrides>({});
   const [audioOverrideState, setAudioOverrideState] = useState<{
@@ -172,6 +187,11 @@ export function AutoScenePanel({
   }>({ sessionKey: '', entries: {} });
   const [excludedDirectiveIds, setExcludedDirectiveIds] = useState<readonly string[]>([]);
   const [extendShotForPerformance, setExtendShotForPerformance] = useState(false);
+  const [speechOptions, setSpeechOptions] = useState<{
+    sessionKey: string;
+    pace: number;
+    durations: Readonly<Record<string, number>>;
+  } | null>(null);
   const [selectedPreviewIndex, setSelectedPreviewIndex] = useState<number | null>(
     null,
   );
@@ -179,6 +199,7 @@ export function AutoScenePanel({
     readonly key: string;
     readonly plan: ScriptPerformancePlan | null;
     readonly revision: number;
+    readonly token?: string;
   } | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [errorMessage, setErrorMessage] = useState('');
@@ -210,10 +231,12 @@ export function AutoScenePanel({
     setErrorMessage('');
   }, [projectSessionKey]);
 
+  const activeSpeechOptions = speechOptions?.sessionKey === projectSessionKey ? speechOptions : null;
   const inputKey = useMemo(
     () =>
-      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}`,
+      `${projectSessionKey}::${refreshNonce}::${extendShotForPerformance ? '1' : '0'}::${rawInput}::${JSON.stringify(sceneOverrides)}::${JSON.stringify(audioOverrides)}::${JSON.stringify(excludedDirectiveIds)}::${JSON.stringify(activeSpeechOptions)}`,
     [
+      activeSpeechOptions,
       audioOverrides,
       excludedDirectiveIds,
       extendShotForPerformance,
@@ -227,31 +250,36 @@ export function AutoScenePanel({
   // Plan once per inputKey, pinning the plan to the project snapshot that
   // generated it so external project/reference mutations trigger stale-plan guard.
   const activePlan: ScriptPerformancePlan | null = useMemo(() => {
-    if (!project || !rawInput.trim()) {
+    if (updateMode || !project || !rawInput.trim()) {
       return null;
     }
     if (pinnedEntry && pinnedEntry.key === inputKey) {
       return pinnedEntry.plan;
     }
+    if (genesis) return null;
     return planScriptPerformance(project, rawInput, {
       previousDialogueRows: previousDialogueRowsRef.current,
       createDraftRowId: nextDraftRowIdRef.current,
       overrides: {
         scene: sceneOverrides,
         audioByDraftRowId: audioOverrides,
+        dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
         excludedDirectiveIds,
       },
       extendShotForPerformance,
+      speechPace: activeSpeechOptions?.pace,
     });
   }, [
+    activeSpeechOptions,
     audioOverrides,
     excludedDirectiveIds,
     extendShotForPerformance,
+    genesis,
     inputKey,
     pinnedEntry,
     project,
     rawInput,
-    sceneOverrides,
+    sceneOverrides, updateMode,
   ]);
 
   useEffect(() => {
@@ -282,7 +310,7 @@ export function AutoScenePanel({
         return { sessionKey: projectSessionKey, entries: pruned };
       });
     }
-    if (pinnedEntry?.key !== inputKey) {
+    if (!genesis && pinnedEntry?.key !== inputKey) {
       setPinnedEntry({
         key: inputKey,
         plan: activePlan,
@@ -291,6 +319,7 @@ export function AutoScenePanel({
     }
   }, [
     activePlan,
+    genesis,
     inputKey,
     pinnedEntry,
     project,
@@ -299,9 +328,33 @@ export function AutoScenePanel({
     snapshot?.revision,
   ]);
 
+  useEffect(() => {
+    if (updateMode || !genesis || !snapshot || projectInstanceId === null || !rawInput.trim() || pinnedEntry?.key === inputKey) return;
+    let live = true;
+    const timer = window.setTimeout(() => {
+      void genesis.plan({
+        projectRoot: snapshot.projectRoot, project: snapshot.project, baseRevision: snapshot.revision,
+        openInstanceId: projectInstanceId, script: rawInput, scene: sceneOverrides,
+        previousDialogueRows: [...previousDialogueRowsRef.current],
+        audioByDraftRowId: { ...audioOverrides }, dialogueDurationByDraftRowId: activeSpeechOptions?.durations,
+        speechPace: activeSpeechOptions?.pace, extendShotForPerformance,
+        excludedDirectiveIds: [...excludedDirectiveIds],
+      }).then(result => {
+        if (!live) return;
+        if (result.ok) {
+          setErrorMessage('');
+          setPinnedEntry({ key: inputKey, revision: snapshot.revision, token: result.token, plan: result.plan });
+        }
+        else setErrorMessage(result.message);
+      }).catch(() => { if (live) setErrorMessage('无法解析，检查工程是否仍然打开。'); });
+    }, 120);
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [activeSpeechOptions, audioOverrides, excludedDirectiveIds, extendShotForPerformance, genesis, inputKey,
+    pinnedEntry?.key, projectInstanceId, rawInput, sceneOverrides, snapshot, updateMode]);
+
   const staleCheck = useMemo(() => {
     if (!project || !activePlan) return { stale: false };
-    const referenceCheck = isScriptPerformancePlanStale(project, activePlan);
+    const referenceCheck = pinnedEntry?.token ? { stale: false } : isScriptPerformancePlanStale(project, activePlan);
     if (referenceCheck.stale) return referenceCheck;
     // A plan is only confirmable for the revision it was planned against. A
     // same-name or same-reference edit elsewhere still invalidates the plan.
@@ -488,14 +541,37 @@ export function AutoScenePanel({
     onBack();
   };
 
-  const handleConfirm = (): void => {
+  const handleConfirm = async (): Promise<void> => {
     const currentSnapshot = editorProjectStore.getSnapshot();
     if (!currentSnapshot || !activePlan) return;
     // The button is disabled in these states; the handler repeats the check so
     // a queued click or a programmatic invocation can never write while the
     // workspace is hidden, playback owns the canvas, or the plan is stale. The
     // visible suspend note / stale banner already owns the explanation.
-    if (workspaceSuspended || staleCheck.stale) return;
+    if (workspaceSuspended || staleCheck.stale || submitting) return;
+    if (genesis) {
+      if (!pinnedEntry?.token || projectInstanceId === null || currentSnapshot.revision !== pinnedEntry.revision) return;
+      setSubmitting(true);
+      try {
+        const response = await genesis.commit({
+          projectRoot: currentSnapshot.projectRoot, project: currentSnapshot.project,
+          baseRevision: currentSnapshot.revision, openInstanceId: projectInstanceId,
+          token: pinnedEntry.token, allowPartialConfirm: true,
+        }, `剧本布景生成（${activePlan.createdShotIds.length} 镜头）`, shotId => {
+          if (!mounted.current) return false;
+          scenePreviewStore.clear();
+          shotStore.select(shotId);
+          onBack();
+          return true;
+        });
+        if (!response.ok && !response.uncertain && mounted.current) setErrorMessage(response.message);
+      } catch (error) {
+        if (mounted.current) setErrorMessage(error instanceof Error ? error.message : '无法生成作品。');
+      } finally {
+        if (mounted.current) setSubmitting(false);
+      }
+      return;
+    }
     const result = applyScriptPerformancePlan(currentSnapshot.project, activePlan, {
       allowPartialConfirm: true,
     });
@@ -537,8 +613,12 @@ export function AutoScenePanel({
       activePlan &&
       activePlan.applicableBlockCount > 0 &&
       !staleCheck.stale &&
-      !workspaceSuspended,
+      !workspaceSuspended && !submitting,
   );
+
+  if (updateMode && snapshot && genesis) return <GenesisScriptUpdatePanel key={projectSessionKey} snapshot={snapshot}
+    actions={genesis} script={rawInput} setScript={setRawInput} disabled={workspaceSuspended}
+    back={() => setUpdateMode(false)} done={onBack} />;
 
   return (
     <section
@@ -548,6 +628,8 @@ export function AutoScenePanel({
     >
       <div className="auto-scene-toolbar">
         <div className="auto-scene-toolbar-actions">
+          {genesis && Boolean(project?.genesisScriptSources?.length) && <button className="auto-scene-secondary-btn" type="button"
+            disabled={workspaceSuspended || submitting} onClick={() => setUpdateMode(true)}>更新已有剧本</button>}
           <button
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-example"
@@ -574,7 +656,7 @@ export function AutoScenePanel({
             可生成 {activePlan.applicableBlockCount} / {activePlan.blocks.length}{' '}
             个镜头
             {activePlan.parsed.hasDialogueOrPerformance
-              ? ` · ${activePlan.scheduledDialogueCount} 配音 · ${activePlan.readyPerformanceCount} 动作`
+              ? ` · ${activePlan.scheduledDialogueCount} 对白 · ${activePlan.readyPerformanceCount} 动作`
               : ''}
           </span>
         ) : null}
@@ -587,7 +669,7 @@ export function AutoScenePanel({
         disabled={!snapshot}
         onChange={(event) => handleInputChange(event.target.value)}
         placeholder={
-          '镜头：客厅开场\n背景：客厅\n出场：小明、小红\n站位：双人对话\n对白：\n小明：你好。\n表演：\n1｜抖动\n---\n镜头：第二镜头\n...'
+          '镜头：排练室开场\n背景：排练室\n道具：圆凳\n出场：小明、小红[整图]\n站位：双人对话\n对白：\n小明：你好。\n表演：\n1｜抖动\n---\n镜头：第二镜头\n...'
         }
         rows={8}
         value={rawInput}
@@ -628,13 +710,24 @@ export function AutoScenePanel({
         </label>
       ) : null}
 
+      {activePlan?.dialogues.some((line) => line.status === 'scheduled' && !line.audioClipId) && (
+        <label className="auto-scene-option-row">对白估时语速
+          <select value={activeSpeechOptions?.pace ?? 1}
+            onChange={({ currentTarget }) => setSpeechOptions({
+              sessionKey: projectSessionKey, pace: Number(currentTarget.value),
+              durations: activeSpeechOptions?.durations ?? {},
+            })}>
+            <option value={0.75}>慢</option><option value={1}>正常</option><option value={1.25}>快</option>
+          </select>
+        </label>
+      )}
       {activePlan && activePlan.blocks.length > 0 ? (
         <div className="auto-scene-blocks" data-testid="auto-scene-blocks">
           {activePlan.blocks.map((blockSummary) => {
             const block = blockSummary.scene;
             const isPreviewing =
               effectivePreviewBlock?.scene.blockIndex === block.blockIndex;
-            const bgNeedsPick =
+            const bgNeedsPick = Boolean(genesis) ||
               block.background.status === 'ambiguous' ||
               block.background.status === 'missing' ||
               block.background.status === 'unusable';
@@ -670,7 +763,7 @@ export function AutoScenePanel({
                     <strong>{block.shotName || `镜头 ${block.blockIndex}`}</strong>
                     <span>
                       {(blockSummary.finalDurationMs / 1000).toFixed(1)}s
-                      {blockSummary.extendedForAudio ? ' · 配音延长' : ''}
+                      {blockSummary.extendedForAudio ? ' · 对白排轴延长' : ''}
                       {blockSummary.extendedForPerformance ? ' · 动作延长' : ''}
                     </span>
                   </button>
@@ -685,11 +778,13 @@ export function AutoScenePanel({
                       onChange={(event) =>
                         updateBlockOverride(block.blockIndex, (cur) => ({
                           ...cur,
-                          background: decodeBackgroundRef(event.target.value),
+                          background: event.target.value === 'auto' ? undefined : decodeBackgroundRef(event.target.value),
                         }))
                       }
-                      value={encodeBackgroundRef(block.background.selectedRef)}
+                      value={genesis && sceneOverrides[block.blockIndex]?.background === undefined
+                        ? 'auto' : encodeBackgroundRef(block.background.selectedRef)}
                     >
+                      {genesis && <option value="auto">自动（{block.background.selectedName ?? '空背景'}）</option>}
                       <option value="empty">空背景</option>
                       {(block.background.status === 'ambiguous'
                         ? block.background.candidates
@@ -716,7 +811,7 @@ export function AutoScenePanel({
                     <span className="auto-scene-row-label">出场</span>
                     <div className="auto-scene-item-list">
                       {block.cast.map((castItem) => {
-                        const needsPick =
+                        const needsPick = Boolean(genesis) ||
                           castItem.match.status === 'ambiguous' ||
                           castItem.match.status === 'missing' ||
                           castItem.match.status === 'unusable';
@@ -731,32 +826,32 @@ export function AutoScenePanel({
                                   const val = event.target.value;
                                   updateBlockOverride(block.blockIndex, (cur) => ({
                                     ...cur,
-                                    cast: {
-                                      ...cur?.cast,
-                                      [castItem.index]:
-                                        val === 'skip'
-                                          ? 'skip'
-                                          : { characterId: val },
-                                    },
+                                    cast: withChoice(cur?.cast, castItem.index, val === 'auto' ? undefined :
+                                      val === 'skip' ? 'skip' : { characterId: val }),
                                   }));
                                 }}
                                 value={
-                                  castItem.match.selectedRef?.characterId ?? 'skip'
+                                  genesis && sceneOverrides[block.blockIndex]?.cast?.[castItem.index] === undefined
+                                    ? 'auto' : castItem.match.selectedRef?.characterId ?? 'skip'
                                 }
                               >
+                                {genesis && <option value="auto">自动（{
+                                  castItem.match.selectedRef?.characterId &&
+                                  !project?.characters.some(actor => actor.id === castItem.match.selectedRef?.characterId)
+                                    ? '内置替身' : castItem.match.selectedName ?? '待选择'
+                                }）</option>}
                                 <option value="skip">跳过此角色</option>
                                 {(castItem.match.status === 'ambiguous'
                                   ? castItem.match.candidates
                                   : usableCharacters
-                                ).map((candidate) => (
+                                ).map((candidate, index, options) => (
                                   <option
                                     key={candidate.characterId}
                                     value={candidate.characterId}
                                   >
                                     {candidate.name}
-                                    {candidate.mode === 'adaptive-parts'
-                                      ? '（分件）'
-                                      : ''}
+                                    {candidate.mode === 'adaptive-parts' ? '（分件）' : ''}
+                                    {options.filter(item => item.name === candidate.name).length > 1 ? ` · 选项 ${index + 1}` : ''}
                                   </option>
                                 ))}
                               </select>
@@ -779,7 +874,7 @@ export function AutoScenePanel({
                     <span className="auto-scene-row-label">道具</span>
                     <div className="auto-scene-item-list">
                       {block.props.map((propItem) => {
-                        const needsPick =
+                        const needsPick = Boolean(genesis) ||
                           propItem.match.status === 'ambiguous' ||
                           propItem.match.status === 'missing' ||
                           propItem.match.status === 'unusable';
@@ -793,16 +888,14 @@ export function AutoScenePanel({
                                 onChange={(event) =>
                                   updateBlockOverride(block.blockIndex, (cur) => ({
                                     ...cur,
-                                    props: {
-                                      ...cur?.props,
-                                      [propItem.index]: decodePropRef(
-                                        event.target.value,
-                                      ),
-                                    },
+                                    props: withChoice(cur?.props, propItem.index, event.target.value === 'auto'
+                                      ? undefined : decodePropRef(event.target.value)),
                                   }))
                                 }
-                                value={encodePropRef(propItem.match.selectedRef)}
+                                value={genesis && sceneOverrides[block.blockIndex]?.props?.[propItem.index] === undefined
+                                  ? 'auto' : encodePropRef(propItem.match.selectedRef)}
                               >
+                                {genesis && <option value="auto">自动（{propItem.match.selectedName ?? '未匹配'}）</option>}
                                 <option value="skip">跳过此道具</option>
                                 {(propItem.match.status === 'ambiguous'
                                   ? propItem.match.candidates
@@ -867,7 +960,7 @@ export function AutoScenePanel({
                                     onChange={(event) =>
                                       updateAudioOverride(
                                         dialogueRow.draftRowId,
-                                        event.target.value === 'none'
+                                        ['none', 'silent'].includes(event.target.value)
                                           ? null
                                           : event.target.value,
                                         rowSpeakerKey,
@@ -877,7 +970,10 @@ export function AutoScenePanel({
                                       dialogueRow.audioMatch?.audioAssetId ?? 'none'
                                     }
                                   >
-                                    <option value="none">留作草稿</option>
+                                    <option value="none">暂不配音</option>
+                                    {dialogueRow.issueMessage && dialogueRow.audioMatch?.audioAssetId == null && (
+                                      <option value="silent">忽略匹配，暂不配音</option>
+                                    )}
                                     {readyAudioAssets.map((asset) => (
                                       <option key={asset.id} value={asset.id}>
                                         {asset.name}
@@ -889,10 +985,27 @@ export function AutoScenePanel({
                                   {dialogueRow.status === 'scheduled' &&
                                   dialogueRow.startMs !== null &&
                                   dialogueRow.endMs !== null
-                                    ? `${(dialogueRow.startMs / 1000).toFixed(2)}–${(dialogueRow.endMs / 1000).toFixed(2)}s`
+                                    ? `${(dialogueRow.startMs / 1000).toFixed(2)}–${(dialogueRow.endMs / 1000).toFixed(2)}s${dialogueRow.audioClipId ? '' : ' · 待配音'}`
                                     : '未就绪'}
                                 </span>
                               </div>
+                              {dialogueRow.status === 'scheduled' && !dialogueRow.audioClipId &&
+                                dialogueRow.startMs !== null && dialogueRow.endMs !== null && (
+                                  <label className="auto-scene-option-row">对白时长（ms）
+                                    <input type="number" min={1} step={1}
+                                      aria-label={`第 ${dialogueRow.ordinal} 句对白时长（毫秒）`}
+                                      placeholder={String(dialogueRow.endMs - dialogueRow.startMs)}
+                                      value={activeSpeechOptions?.durations[dialogueRow.draftRowId] ?? ''}
+                                      onChange={({ currentTarget }) => {
+                                        const durations = { ...activeSpeechOptions?.durations };
+                                        const value = currentTarget.valueAsNumber;
+                                        if (Number.isSafeInteger(value) && value > 0) durations[dialogueRow.draftRowId] = value;
+                                        else delete durations[dialogueRow.draftRowId];
+                                        setSpeechOptions({ sessionKey: projectSessionKey,
+                                          pace: activeSpeechOptions?.pace ?? 1, durations });
+                                      }} />
+                                  </label>
+                              )}
                               {dialogueRow.issueMessage ? (
                                 <span className="auto-scene-row-issue">
                                   {dialogueRow.issueMessage}
@@ -947,6 +1060,13 @@ export function AutoScenePanel({
                                     : '需处理'}
                               </span>
                             </div>
+                            {perfRow.anchorCoverage && perfRow.anchorCoverage.linked < perfRow.anchorCoverage.total ? (
+                              <span className="auto-scene-row-issue">
+                                已生成，随对白移动 {perfRow.anchorCoverage.linked}/{perfRow.anchorCoverage.total} 项；
+                                {perfRow.anchorCoverage.total - perfRow.anchorCoverage.linked === perfRow.anchorCoverage.protectedBase
+                                  ? '基础关键帧保留原位。' : '基础帧或与已有关键帧共用的位置保留原位。'}
+                              </span>
+                            ) : null}
                             {perfRow.issueMessage ? (
                               <span className="auto-scene-row-issue">
                                 {perfRow.issueMessage}
@@ -994,11 +1114,20 @@ export function AutoScenePanel({
       ) : null}
 
       <div className="auto-scene-actions">
+        {genesis && activePlan?.candidateProject && effectivePreviewBlock?.scene.createdShotId ? (
+          <button className="auto-scene-secondary-btn" type="button" disabled={!canConfirm}
+            onClick={() => {
+              const draft = activePlan.candidateProject;
+              const shotId = effectivePreviewBlock.scene.createdShotId;
+              if (draft && shotId) genesis.preview(
+                { ...draft, shots: draft.shots.filter(shot => activePlan.createdShotIds.includes(shot.id)) }, shotId);
+            }}>播放候选</button>
+        ) : null}
         <button
           className="auto-scene-primary-btn"
           data-testid="auto-scene-confirm"
           disabled={!canConfirm}
-          onClick={handleConfirm}
+          onClick={() => void handleConfirm()}
           type="button"
         >
           {activePlan?.hasIssues ? '确认生成合法子集' : '确认生成'}
@@ -1009,6 +1138,7 @@ export function AutoScenePanel({
         <button
           className="auto-scene-secondary-btn"
           data-testid="auto-scene-cancel"
+          disabled={submitting}
           onClick={handleCancel}
           type="button"
         >

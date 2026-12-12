@@ -1,13 +1,14 @@
 import type { Character, SubtitleStyle } from '../../../domain';
 import { useState } from 'react';
 
-export function DialogueFormalBatchActions({ count, characters, styles, disabled, apply, match, shift, remove }: {
+export function DialogueFormalBatchActions({ count, characters, styles, disabled, apply, match, reflow, shift, remove }: {
   count: number;
   characters: readonly Character[];
   styles: readonly SubtitleStyle[];
   disabled: boolean;
   apply(speaker: string, style: string, caption: string, automatic: string): void;
   match(): void;
+  reflow(): void;
   shift(deltaMs: number): void;
   remove(): void;
 }) {
@@ -31,6 +32,7 @@ export function DialogueFormalBatchActions({ count, characters, styles, disabled
         <button type="submit" disabled={disabled}>应用行编辑</button>
       </form>
       <button type="button" disabled={disabled} onClick={match}>应用配音匹配</button>
+      <button type="button" disabled={disabled} onClick={reflow}>从播放头重排</button>
       <form onSubmit={(event) => {
         event.preventDefault();
         const value = Number(new FormData(event.currentTarget).get('delta'));

@@ -39,6 +39,11 @@ export function exportFrameTimeMs(frameIndex: number, fps: number = TIMELINE_FPS
   return Math.floor((frameIndex / safeFps(fps)) * 1_000);
 }
 
+/** First frame index on the formal export grid at or after an integer millisecond. */
+export function exportFrameIndexAtOrAfter(timeMs: number, fps: number = TIMELINE_FPS): number {
+  return Math.ceil(timeMs * safeFps(fps) / 1_000);
+}
+
 /** Match an output sample to its authoring frame, leaving off-grid samples intact. */
 export function resolveExportFrameAuthoringTime(timeMs: number, durationMs: number): number {
   const frameIndex = Math.round(timeMs * TIMELINE_FPS / 1_000);

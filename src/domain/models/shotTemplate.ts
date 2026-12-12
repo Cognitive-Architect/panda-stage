@@ -1,3 +1,4 @@
+import { CreativeIntentSchema, validateCreativeIntents } from './creativeIntent';
 import { z } from 'zod';
 import { SHOT_MIN_DURATION_MS } from '../constants';
 import { AudioClipSchema } from './audio';
@@ -26,9 +27,10 @@ export const ShotTemplateSnapshotSchema = z
     layers: z.array(LayerSchema),
     backgroundLayerId: IdSchema.nullable(),
     audioClips: z.array(AudioClipSchema),
+    creativeIntents: z.array(CreativeIntentSchema).optional(),
     timelineEvents: z.array(TimelineEventSchema),
     camera: ShotCameraSchema.optional(),
-  });
+  }).superRefine(validateCreativeIntents);
 
 export const ShotTemplateSchema = z
   .strictObject({

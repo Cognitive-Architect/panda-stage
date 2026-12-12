@@ -131,7 +131,11 @@ describe('Issue #641 feedback hierarchy', () => {
     expect(shot).not.toContain('项目尚未保存');
     expect(character).toContain('reportError(error);');
     expect(character).toContain('角色组装草稿已失效');
-    expect(character).toContain('默认表情素材不可用');
+    const placement = readFileSync(
+      'src/renderer/features/characters/placeCharacterInCurrentShot.ts',
+      'utf8',
+    );
+    expect(placement).toContain("reportStatus('默认表情素材不可用，请先设置默认表情。');");
     expect(character).toContain('<output aria-live="polite" className="character-manager-status">');
     expect(shot).toContain("error instanceof ShotServiceError || error instanceof Error");
     expect(shot).toContain('镜头修改失败。');

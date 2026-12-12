@@ -1,3 +1,4 @@
+import { inspectGenesisAsset } from './genesis-asset-health';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
@@ -8,6 +9,7 @@ import {
 } from '../../domain';
 import {
   AssetImportDroppedRequestSchema,
+  AssetImportProjectRequestSchema,
   type AssetImportDroppedRequest,
   type AssetImportResult,
 } from '../../shared/asset-import-api';
@@ -19,6 +21,7 @@ import {
 import {
   AssetImportFileSystemCleanupError,
   AssetImportFileSystemService,
+  type AssetCopyFileIdentity,
 } from './AssetImportFileSystemService';
 import { HashService } from './HashService';
 import {
@@ -29,6 +32,7 @@ import {
 import { ProjectService } from './ProjectService';
 
 export interface AssetImportRevisionSnapshot {
+  openInstanceId?: number | null;
   project: Project;
   revision: number;
 }
@@ -59,6 +63,17 @@ export interface AssetImportServiceOptions {
   faults?: AssetImportFaultInjector;
   createId?: () => string;
   now?: () => Date;
+}
+
+/** Internal composition only. IPC cannot supply a function or file path. */
+export interface AssetImportCompletion {
+  openInstanceId: number;
+  operationId: string;
+  hasCommitted?: (project: Project) => boolean;
+  imageHashes: ReadonlySet<string>;
+  restoreAssetId?: string;
+  settleRecoveredSave(project: Project): boolean;
+  apply(project: Project, results: readonly AssetImportResult[]): Project | Promise<Project>;
 }
 
 export interface AssetImportOperation {
@@ -99,6 +114,17 @@ export class AssetImportServiceError extends Error {
   }
 }
 
+/** Returned only to the trusted Main-side composite operation. The caller
+ * must reconcile against a fresh Project document under its transaction lock. */
+export class AssetImportSaveUncertain extends Error {
+  constructor(
+    readonly reconcile: (saved: Project) => Promise<'committed' | 'not-committed' | 'not-committed-preserved' | 'unknown'>,
+    cause: unknown,
+  ) {
+    super('无法确认替身是否保存，已保留本次操作以供核对。', { cause });
+  }
+}
+
 interface PendingFile extends RegisteredAssetFile {
   asset: Asset | null;
   resultIndex: number | null;
@@ -132,10 +158,15 @@ export class AssetImportService {
 
   async importCandidates(
     rawRequest: AssetImportDroppedRequest,
+    completion?: AssetImportCompletion,
   ): Promise<AssetImportOperation> {
     let request: AssetImportDroppedRequest;
     try {
-      request = AssetImportDroppedRequestSchema.parse(rawRequest);
+      request = completion && rawRequest.candidates.length === 0
+        ? { ...AssetImportProjectRequestSchema.parse({
+          project: rawRequest.project, projectRoot: rawRequest.projectRoot, baseRevision: rawRequest.baseRevision,
+        }), candidates: [] }
+        : AssetImportDroppedRequestSchema.parse(rawRequest);
     } catch (error) {
       throw new AssetImportServiceError(
         'ASSET_IMPORT_PROJECT_INVALID',
@@ -150,9 +181,55 @@ export class AssetImportService {
         request.projectRoot,
         async (transaction) => {
           const pendingFiles: PendingFile[] = [];
+          const diskProject = transaction.existingDocument.project;
+          const ownedCopies = new Map<string, AssetCopyFileIdentity>();
+          const copyResidues = new Set<string>();
+          const referencedPaths = new Set<string>();
+          const pathKey = (value: string) => {
+            const resolved = path.resolve(transaction.projectRoot, value);
+            return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+          };
+          // A failed copy can leave files before it has an Asset result.
+          // Keep their actual file identities alongside the registered copies.
+          const rollbackCompositeFiles = async () => {
+            let preserved = false;
+            const files = new Map(pendingFiles.map(file => [file.filePath, file.sha256]));
+            for (const residue of copyResidues) if (!files.has(residue)) files.set(residue, '');
+            for (const [filePath, hash] of files) {
+              if (referencedPaths.has(pathKey(filePath))) {
+                preserved = true;
+                continue;
+              }
+              const ownership = () => this.fileSystem.inspectImportFileOwnership(filePath, ownedCopies.get(filePath));
+              const match = await ownership();
+              if (match === 'missing') continue;
+              if (match !== 'owned') {
+                preserved = true;
+                continue;
+              }
+              const removed = await this.fileSystem.rollbackImportedFile(filePath, async () => {
+                try {
+                  if (await ownership() === 'unverified') return false;
+                  if (hash && (await this.hashService.hashFile(filePath)).hex !== hash) return false;
+                  return await ownership() !== 'unverified';
+                } catch (error) {
+                  if ((error as NodeJS.ErrnoException).code === 'ENOENT') return await ownership() === 'missing';
+                  throw error;
+                }
+              });
+              if (!removed) preserved = true;
+            }
+            return preserved;
+          };
+          const deferRecovery = (error: unknown, committedProject?: Project): AssetImportSaveUncertain => {
+            return new AssetImportSaveUncertain(async (saved) => {
+              if (committedProject && projectsEqual(saved, committedProject)) return 'committed';
+              if (!projectsEqual(saved, diskProject)) return 'unknown';
+              return await rollbackCompositeFiles() ? 'not-committed-preserved' : 'not-committed';
+            }, error);
+          };
           try {
             const requestProject = ProjectSchema.parse(request.project);
-            const diskProject = transaction.existingDocument.project;
             if (diskProject.id !== requestProject.id) {
               throw new AssetImportServiceError(
                 'ASSET_IMPORT_PROJECT_MISMATCH',
@@ -168,12 +245,32 @@ export class AssetImportService {
             );
 
             const baseProject = current.project;
+            if (completion) {
+              for (const asset of [...diskProject.assets, ...baseProject.assets]) {
+                referencedPaths.add(pathKey(asset.relativePath));
+              }
+            }
+            const assertActive = () => {
+              const active = this.assertCurrentRevision(transaction.projectRoot, baseProject, request.baseRevision);
+              if (completion && active.openInstanceId !== completion.openInstanceId) {
+                throw new Error('打开的项目会话已变化，请重试。');
+              }
+            };
+            if (completion) {
+              assertActive();
+              if (completion.hasCommitted?.(diskProject) ?? diskProject.characters.some(character => character.id === completion.operationId)) {
+                throw new Error('该创建操作已写入项目，请重新打开项目核对。');
+              }
+            }
             const hashToAsset = await this.hashExistingAssets(
               transaction.projectRoot,
-              baseProject.assets,
+              completion
+                ? baseProject.assets.filter(asset => asset.kind === 'image' &&
+                    (!asset.sha256 || completion.imageHashes.has(asset.sha256)))
+                : baseProject.assets,
             );
             const occupiedNames = new Set(
-              baseProject.assets.map((asset) =>
+              (completion ? [...diskProject.assets, ...baseProject.assets] : baseProject.assets).map((asset) =>
                 path.basename(asset.relativePath).toLowerCase(),
               ),
             );
@@ -210,8 +307,15 @@ export class AssetImportService {
                 continue;
               }
 
+              const restoreTarget = completion?.restoreAssetId
+                ? baseProject.assets.find(asset => asset.id === completion.restoreAssetId) : undefined;
+              if (completion?.restoreAssetId && (!restoreTarget || restoreTarget.sha256 !== sha256 ||
+                restoreTarget.kind !== inspected.kind ||
+                !['missing', 'damaged'].includes(await inspectGenesisAsset(transaction.projectRoot, restoreTarget)))) {
+                throw new Error('所选文件不匹配，或原素材已可用；原引用未变。');
+              }
               const duplicate = hashToAsset.get(sha256);
-              if (duplicate) {
+              if (duplicate && !restoreTarget) {
                 results.push({
                   sourceName,
                   status: 'duplicate',
@@ -241,9 +345,11 @@ export class AssetImportService {
                     transaction.projectRoot,
                     candidate.sourcePath,
                     targetFileName,
+                    completion ? (filePath, identity) => { ownedCopies.set(filePath, identity); } : undefined,
                   );
               } catch (error) {
                 if (error instanceof AssetImportFileSystemCleanupError) {
+                  if (completion) for (const residue of error.residualPaths) copyResidues.add(residue);
                   throw new AssetImportServiceError(
                     'ASSET_IMPORT_ROLLBACK_FAILED',
                     transaction.projectRoot,
@@ -290,6 +396,9 @@ export class AssetImportService {
                   );
                 }
               } catch {
+                // The atomic Genesis operation must verify ownership and clear
+                // all its files together, including a failed post-copy check.
+                if (completion) throw new Error('替身图片复制后校验失败。');
                 await this.fileSystem.rollbackImportedFile(targetPath);
                 removePendingFile(pendingFiles, targetPath);
                 results.push({
@@ -331,7 +440,7 @@ export class AssetImportService {
               baseProject,
               request.baseRevision,
             );
-            if (pendingFiles.length === 0) {
+            if (pendingFiles.length === 0 && !completion) {
               return {
                 project: baseProject,
                 baseRevision: request.baseRevision,
@@ -350,11 +459,14 @@ export class AssetImportService {
               }
               return asset;
             });
-            const nextProject = ProjectSchema.parse({
+            const withAssets = ProjectSchema.parse({
               ...baseProject,
               assets: [...baseProject.assets, ...importedAssets],
               updatedAt: this.now().toISOString(),
             });
+            const nextProject = completion
+              ? ProjectSchema.parse(await completion.apply(withAssets, results))
+              : withAssets;
             const savedRevision = request.baseRevision + 1;
             this.assertCurrentRevision(
               transaction.projectRoot,
@@ -365,6 +477,7 @@ export class AssetImportService {
               const savedDocument = await transaction.save(
                 nextProject,
                 savedRevision,
+                completion ? assertActive : undefined,
               );
               pendingFiles.length = 0;
               return {
@@ -375,11 +488,27 @@ export class AssetImportService {
                 results,
               };
             } catch (error) {
-              await this.rollbackPendingFiles(
-                transaction.projectRoot,
-                pendingFiles,
-                error,
-              );
+              // The owning Project service may have saved successfully before
+              // throwing (e.g. during an after-save notification). Never unlink
+              // a confirmed commit's media in the composite path.
+              if (completion) {
+                const onDisk = await this.projectService.openReadOnly(transaction.projectRoot).catch(() => null);
+                if (onDisk && projectsEqual(onDisk.project, nextProject)) {
+                  if (!completion.settleRecoveredSave(onDisk.project)) {
+                    throw deferRecovery(error, nextProject);
+                  }
+                  pendingFiles.length = 0;
+                  return { project: onDisk.project, baseRevision: request.baseRevision, savedRevision, projectChanged: true, results };
+                }
+                if (!onDisk || !projectsEqual(onDisk.project, diskProject)) {
+                  throw deferRecovery(error, nextProject);
+                }
+                const preserved = await rollbackCompositeFiles()
+                  .catch(cleanupError => { throw deferRecovery(cleanupError, nextProject); });
+                if (preserved) throw deferRecovery(error, nextProject);
+              } else {
+                await this.rollbackPendingFiles(transaction.projectRoot, pendingFiles, error);
+              }
               for (const pending of pendingFiles) {
                 if (pending.resultIndex === null) continue;
                 results[pending.resultIndex] = {
@@ -403,25 +532,24 @@ export class AssetImportService {
               };
             }
           } catch (error) {
-            if (
-              error instanceof AssetImportServiceError &&
-              error.code === 'ASSET_IMPORT_ROLLBACK_FAILED'
-            ) {
+            if (error instanceof AssetImportSaveUncertain) throw error;
+            if (completion && (pendingFiles.length > 0 || copyResidues.size > 0)) {
+              // Retry even when the failed copy never reached pendingFiles.
+              // Reconciliation retains the operation and re-reads the disk.
+              if (copyResidues.size > 0) throw deferRecovery(error);
+              const preserved = await rollbackCompositeFiles().catch(cleanupError => { throw deferRecovery(cleanupError); });
+              if (preserved) throw deferRecovery(error);
+            } else if (error instanceof AssetImportServiceError && error.code === 'ASSET_IMPORT_ROLLBACK_FAILED') {
               throw error;
-            }
-            if (pendingFiles.length > 0) {
-              await this.rollbackPendingFiles(
-                transaction.projectRoot,
-                pendingFiles,
-                error,
-              );
+            } else if (pendingFiles.length > 0) {
+              await this.rollbackPendingFiles(transaction.projectRoot, pendingFiles, error);
             }
             throw error;
           }
         },
       );
     } catch (error) {
-      if (error instanceof AssetImportServiceError) throw error;
+      if (error instanceof AssetImportServiceError || error instanceof AssetImportSaveUncertain) throw error;
       throw new AssetImportServiceError(
         'ASSET_IMPORT_OPERATION_FAILED',
         request.projectRoot,
@@ -450,7 +578,7 @@ export class AssetImportService {
         `Main has an invalid project revision for ${projectRoot}.`,
       );
     }
-    return { project, revision: snapshot.revision };
+    return { project, revision: snapshot.revision, openInstanceId: snapshot.openInstanceId };
   }
 
   private assertCurrentRevision(

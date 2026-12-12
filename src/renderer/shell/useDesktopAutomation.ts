@@ -1,9 +1,15 @@
+import { executeGenesisCompletionCommand } from './desktopAutomationCompletion';
+import { executeGenesisVisualCommand } from './desktopAutomationVisual';
+import { executeVerifiedCreativeIntentBinding } from './desktopAutomationCreativeIntent';
 import { useEffect, useRef } from 'react';
 import type { Project } from '../../domain';
 import type { DesktopAutomationRendererRequest } from '../../shared/desktop-automation-api';
+import type { GenesisScriptActions } from '../features/shots/GenesisScriptContext';
+import { executeCharacterAppearanceAutomation } from './characterAppearanceAutomation';
+import { executeGenesisScriptCommand } from './desktopAutomationGenesis';
 import { executeDesktopAutomation } from './desktopAutomationCommands';
 
-type EditorState = { isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
+type EditorState = { genesisScript?: GenesisScriptActions | null; isBusy: () => boolean; previewDraft: (project: Project, shotId: string) => boolean };
 
 /** Commands share the live editor and wait for locally started gestures to finish. */
 export function useDesktopAutomation(state: EditorState): void {
@@ -16,6 +22,9 @@ export function useDesktopAutomation(state: EditorState): void {
     const queue: DesktopAutomationRendererRequest[] = [];
     const pointers = new Set<number>();
     let htmlDrag = false;
+    let dispatching = false;
+    let disposed = false;
+    const canCommit = () => !disposed && !pointers.size && !htmlDrag && !latest.current.isBusy();
     let timer: number | undefined;
 
     function schedule(delay = 0): void {
@@ -24,7 +33,7 @@ export function useDesktopAutomation(state: EditorState): void {
 
     function flush(): void {
       timer = undefined;
-      while (queue.length) {
+      while (!disposed && !dispatching && queue.length) {
         const request = queue[0]!;
         const expired = Date.now() >= request.deadlineMs;
         if (!expired && (pointers.size || htmlDrag || latest.current.isBusy())) {
@@ -32,6 +41,28 @@ export function useDesktopAutomation(state: EditorState): void {
           return;
         }
         queue.shift();
+        const { genesisScript } = latest.current;
+        const name = request.command.name;
+        const asynchronous = name === 'character.appearance.plan' || name === 'character.appearance.apply' || name === 'character.appearance.source'
+          ? executeCharacterAppearanceAutomation(request, canCommit, undefined, genesisScript ?? undefined)
+          : genesisScript && (name === 'script.plan' || name === 'script.apply')
+            ? executeGenesisScriptCommand(request, genesisScript, canCommit)
+            : genesisScript && (name === 'visual.plan' || name === 'visual.apply')
+              ? executeGenesisVisualCommand(request, genesisScript, canCommit)
+            : (name === 'arrangement.apply' || name === 'arrangement.plan')
+              ? executeVerifiedCreativeIntentBinding(request, canCommit, latest.current.previewDraft)
+              : name === 'completion.plan' || name === 'completion.apply'
+                ? executeGenesisCompletionCommand(request, canCommit) : undefined;
+        if (asynchronous) {
+          dispatching = true;
+          void asynchronous.then(result => {
+            if (!disposed) bridge?.respond({ requestId: request.requestId, result });
+          }).finally(() => {
+            dispatching = false;
+            if (!disposed) schedule();
+          });
+          return;
+        }
         bridge?.respond({ requestId: request.requestId, result: executeDesktopAutomation(request, latest.current.previewDraft) });
       }
     }
@@ -65,6 +96,7 @@ export function useDesktopAutomation(state: EditorState): void {
     });
 
     return () => {
+      disposed = true;
       unsubscribe();
       if (timer !== undefined) window.clearTimeout(timer);
       window.removeEventListener('pointerdown', onDown, true);

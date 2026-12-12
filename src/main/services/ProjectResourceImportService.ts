@@ -1,3 +1,13 @@
+import { remapBorrowedRigAssets, resolveEffectiveRig } from '../../domain/selectors/layerCharacterAppearance';
+import type { BorrowedRig } from '../../domain/models/character';
+import type { ExternalAppearanceApplyRequest, ExternalAppearanceApplyResponse, ExternalAppearanceImageRequest,
+  ExternalAppearancePlanRequest, ExternalAppearancePlanResponse } from '../../shared/character-appearance-api';
+import type { AssetCanvasImageReadResponse } from '../../shared/asset-canvas-image-api';
+import { assertCharacterAppearanceConfirmed, planCharacterAppearance } from '../../domain/services/CharacterAppearanceService';
+import { resolveCharacterPartVisualSource } from '../../domain/models/character';
+import { scanAssetReferences, type ImageAsset } from '../../domain';
+import { AssetCanvasImageService } from './AssetCanvasImageService';
+import { commitTrackedGenesisProject } from './GenesisActorCreation';
 import { randomUUID } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
@@ -36,6 +46,7 @@ import {
   type ProjectResourceImportSelection,
 } from '../../shared/project-resource-import-api';
 import {
+  type AssetImportService,
   allocateAssetTargetName,
   sanitizeAssetFileName,
 } from './AssetImportService';
@@ -68,6 +79,11 @@ export interface ProjectResourceImportServiceOptions {
   getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => ProjectResourceImportSnapshot | null;
+  appearanceTransactions?: {
+    importer: AssetImportService;
+    getSavedProject: (root: string) => Project | null;
+    settleRecoveredSave: (root: string, project: Project, revision: number, instance: number) => boolean;
+  };
   fileSystem?: AssetImportFileSystemService;
   hashService?: HashService;
   inspectionService?: MediaInspectionService;
@@ -110,6 +126,8 @@ interface SelectionSession {
   sourceProject: Project;
   sourceProjectName: string;
   options: ProjectResourceImportOption[];
+  appearanceImages?: ReadonlyMap<string, { preview: ImageAsset; original: ImageAsset }>;
+  appearanceRigs?: ReadonlyMap<string, BorrowedRig>;
 }
 
 interface PreflightSourceAsset {
@@ -146,6 +164,7 @@ export class ProjectResourceImportServiceError extends Error {
 
 export class ProjectResourceImportService {
   private readonly projectService: ProjectService;
+  private readonly appearanceTransactions: ProjectResourceImportServiceOptions['appearanceTransactions'];
   private readonly getCurrentProjectSnapshot: (
     projectRoot: string,
   ) => ProjectResourceImportSnapshot | null;
@@ -156,9 +175,12 @@ export class ProjectResourceImportService {
   private readonly createId: () => string;
   private readonly now: () => Date;
   private readonly selections = new Map<string, SelectionSession>();
+  /** Keep the trusted selection through uncertain disk settlement, even if its picker token expires. */
+  private settlingAppearance: { operationId: string; session: SelectionSession } | undefined;
 
   constructor(options: ProjectResourceImportServiceOptions) {
     this.projectService = options.projectService;
+    this.appearanceTransactions = options.appearanceTransactions;
     this.getCurrentProjectSnapshot = options.getCurrentProjectSnapshot;
     this.fileSystem = options.fileSystem ?? new AssetImportFileSystemService();
     this.hashService = options.hashService ?? new HashService();
@@ -229,6 +251,30 @@ export class ProjectResourceImportService {
       this.selections.delete(oldest);
     }
     const sourceToken = this.createUniqueId(new Set());
+    const used = request.forAppearance ? collectProjectUuidValues(target.project) : new Set<string>();
+    const appearanceImages = new Map<string, { preview: ImageAsset; original: ImageAsset }>();
+    const byOriginal = new Map<string, string>();
+    if (request.forAppearance) for (const original of sourceProject.assets) {
+      if (original.kind !== 'image' || !original.sha256 ||
+        (original.mimeType !== 'image/png' && original.mimeType !== 'image/jpeg')) continue;
+      const id = this.createUniqueId(used);
+      used.add(id);
+      byOriginal.set(original.id, id);
+      appearanceImages.set(id, { original, preview: { ...original, id,
+        relativePath: `assets/appearance-${id}.${original.mimeType === 'image/png' ? 'png' : 'jpg'}` } });
+    }
+    const appearanceRigs = new Map<string, BorrowedRig>();
+    if (request.forAppearance) for (const original of sourceProject.characters) {
+      if (original.mode !== 'adaptive-parts') continue;
+      const donor = resolveEffectiveRig(original, {});
+      if (donor.vectorSkins?.length || donor.parts.some(part => {
+        const visual = resolveCharacterPartVisualSource(part);
+        return visual.kind !== 'image' || !byOriginal.has(visual.assetId);
+      })) continue;
+      appearanceRigs.set(original.id, remapBorrowedRigAssets({
+        parts: donor.parts, bones: donor.bones, sourceRootTransform: donor.sourceRootTransform,
+      }, id => byOriginal.get(id)!));
+    }
     const session: SelectionSession = {
       sourceToken,
       createdAt: this.now().getTime(),
@@ -240,6 +286,7 @@ export class ProjectResourceImportService {
       sourceProject,
       sourceProjectName: sourceProject.name,
       options,
+      ...(request.forAppearance ? { appearanceImages, appearanceRigs } : {}),
     };
     this.selections.set(sourceToken, session);
 
@@ -249,7 +296,159 @@ export class ProjectResourceImportService {
       sourceToken,
       sourceProjectName: session.sourceProjectName,
       items: options,
+      ...(request.forAppearance ? {
+        appearanceImages: [...appearanceImages.values()].map(row => row.preview),
+        appearanceRoles: sourceProject.characters.flatMap(character => {
+          if (character.mode === 'composite') return [];
+          const whole = character.mode === 'single-image' && character.baseAssetId ? byOriginal.get(character.baseAssetId) : undefined;
+          const parts = character.mode === 'adaptive-parts' ? character.parts.flatMap(part => {
+            const visual = resolveCharacterPartVisualSource(part);
+            const id = visual.kind === 'image' ? byOriginal.get(visual.assetId) : undefined;
+            return id ? [{ semanticId: part.source.sourceId, imageId: id }] : [];
+          }) : [];
+          const rig = appearanceRigs.get(character.id);
+          return whole || parts.length || rig ? [{ id: character.id, name: character.name, ...(whole ? { whole } : {}),
+            ...(rig ? { rig } : {}), parts }] : [];
+        }),
+      } : {}),
     });
+  }
+
+  private appearanceSession(projectRoot: string, sourceToken: string): SelectionSession {
+    const targetRoot = this.pathService.resolve(projectRoot);
+    const session = this.getSelection(sourceToken);
+    if (!session?.appearanceImages || !this.pathService.same(session.targetRoot, targetRoot)) {
+      throw new Error('换源来源已过期，请重新选择项目。');
+    }
+    return session;
+  }
+
+  async readAppearanceImage(request: ExternalAppearanceImageRequest): Promise<AssetCanvasImageReadResponse> {
+    const session = this.appearanceSession(request.projectRoot, request.sourceToken);
+    this.assertTargetSnapshot(session.targetRoot, session.targetProject, session.targetRevision, session.targetOpenInstanceId ?? undefined);
+    const row = session.appearanceImages?.get(request.assetId);
+    if (!row || request.sha256 !== row.original.sha256) {
+      return { ok: false, error: { code: 'ASSET_CANVAS_IMAGE_ASSET_NOT_FOUND', message: '来源图像不在此次选择中。', assetId: request.assetId } };
+    }
+    const reader = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => ({ project: session.sourceProject }),
+      inspectionService: this.inspectionService });
+    const result = await reader.read({ projectRoot: session.sourceRoot, assetId: row.original.id, sha256: request.sha256 });
+    return result.ok ? { ...result, assetId: request.assetId } : { ...result, error: { ...result.error, assetId: request.assetId } };
+  }
+
+  private appearanceCandidate(session: SelectionSession, request: ExternalAppearancePlanRequest) {
+    const rowIds = new Set([
+      ...request.input.choices.map(({ assetId }) => assetId),
+      ...Object.values(request.input.legacyFaceChoices ?? {}).filter(id => id !== 'default'),
+    ]);
+    const rig = request.input.rigDonorId ? session.appearanceRigs?.get(request.input.rigDonorId) : undefined;
+    if (request.input.rigDonorId && !rig) throw new Error('此来源没有可借用的完整图片骨骼。');
+    for (const part of rig?.parts ?? []) {
+      const visual = resolveCharacterPartVisualSource(part);
+      if (visual.kind === 'image') rowIds.add(visual.assetId);
+    }
+    const rows = [...(session.appearanceImages?.values() ?? [])].filter(row => rowIds.has(row.preview.id));
+    if (!rows.length) throw new Error('没有选择来源工程的图片。');
+    const project = { ...request.project, assets: [...request.project.assets, ...rows.map(row => row.preview)] };
+    return { rows, rig, project, plan: planCharacterAppearance(project, request.input, undefined, rig) };
+  }
+
+  planExternalAppearance(request: ExternalAppearancePlanRequest): ExternalAppearancePlanResponse {
+    try {
+      const session = this.appearanceSession(request.projectRoot, request.sourceToken);
+      this.assertTargetSnapshot(session.targetRoot, request.project, request.baseRevision, request.openInstanceId);
+      const { project: candidateBase, plan } = this.appearanceCandidate(session, request);
+      const { project, skippedLayers, ...summary } = plan;
+      return { ok: true, ...summary, legacyFaces: summary.legacyFaces.map(face => ({ ...face, labels: [...face.labels] })),
+        shotIds: [...summary.shotIds], layerIds: [...summary.layerIds],
+        ...(skippedLayers ? { skippedLayers: [...skippedLayers] } : {}), hasChanges: project !== candidateBase };
+    } catch (error) { return { ok: false, message: error instanceof Error ? error.message : '无法预演跨项目换源。' }; }
+  }
+
+  async applyExternalAppearance(request: ExternalAppearanceApplyRequest): Promise<ExternalAppearanceApplyResponse> {
+    const transactions = this.appearanceTransactions;
+    if (!transactions) return { ok: false, message: '此环境不支持跨项目换源。' };
+    try {
+      const pending = this.settlingAppearance;
+      if (pending && (pending.operationId !== request.operationId || pending.session.sourceToken !== request.sourceToken)) {
+        return { ok: false, message: '另一次换源正在结算，请先查询它的结果。' };
+      }
+      const session = pending?.session ?? this.appearanceSession(request.projectRoot, request.sourceToken);
+      if (!this.pathService.same(session.targetRoot, this.pathService.resolve(request.projectRoot))) {
+        throw new Error('换源工程会话不匹配。');
+      }
+      const { plan, project: candidateBase, rows, rig } = this.appearanceCandidate(session, request);
+      assertCharacterAppearanceConfirmed(plan);
+      const current = (root: string) => {
+        const snapshot = this.getCurrentProjectSnapshot(root);
+        if (!snapshot || snapshot.openInstanceId == null) return null;
+        return { ...snapshot, openInstanceId: snapshot.openInstanceId };
+      };
+      let expected: Project | undefined;
+      const hasCommit = (project: Project) => !!expected && projectsEqual(project, expected);
+      this.settlingAppearance = { session, operationId: request.operationId };
+      const response = await commitTrackedGenesisProject(request, this.projectService, current,
+        transactions.getSavedProject, transactions.settleRecoveredSave, {
+          identity: [request.sourceToken, request.input],
+          hasCommit,
+          success: project => ({ ok: true as const, project, savedRevision: request.baseRevision + 1, operationId: request.operationId }),
+          create: async settleRecoveredSave => {
+            this.assertTargetSnapshot(session.targetRoot, request.project, request.baseRevision, request.openInstanceId);
+            if (candidateBase === plan.project) return { ok: false, message: '所选出场没有可更新的外观。' };
+            const fresh = (await this.projectService.openReadOnly(session.sourceRoot)).project;
+            if (!projectsEqual(fresh, session.sourceProject)) throw new Error('来源工程已改变，请重新选择。');
+            const selected = rows.filter(row => scanAssetReferences(plan.project, row.preview.id).length > 0);
+            const files = await this.preflightSourceAssets(session.sourceRoot, selected.map(row => row.original), session.targetRoot);
+            if (files.some((file, index) => file.sha256 !== selected[index]?.original.sha256)) {
+              throw new Error('来源图片已变化，请重新选择。');
+            }
+            // Existing project choices and target hashes are verified before staging.
+            const local = new Set([...request.input.choices.map(({ assetId }) => assetId),
+              ...Object.values(request.input.legacyFaceChoices ?? {}).filter(id => id !== 'default')]);
+            for (const row of rows) local.delete(row.preview.id);
+            const localReader = new AssetCanvasImageService({ getCurrentProjectSnapshot: () => ({ project: request.project }),
+              inspectionService: this.inspectionService });
+            for (const id of local) {
+              const source = request.project.assets.find(asset => asset.id === id);
+              if (source?.kind !== 'image' || !source.sha256 ||
+                !(await localReader.read({ projectRoot: session.targetRoot, assetId: id, sha256: source.sha256 })).ok) {
+                throw new Error('无法读取当前项目的替换图片，请重新选择。');
+              }
+            }
+            const result = await transactions.importer.importCandidates({
+              projectRoot: session.targetRoot, project: request.project, baseRevision: request.baseRevision,
+              candidates: files.map((file, index) => ({ sourcePath: file.sourcePath, declaredMimeType: selected[index]!.original.mimeType })),
+            }, {
+              openInstanceId: request.openInstanceId, operationId: request.operationId,
+              imageHashes: new Set(files.map(file => file.sha256)), hasCommitted: hasCommit, settleRecoveredSave,
+              apply: (project, imports) => {
+                const remap = new Map<string, string>();
+                selected.forEach(({ preview, original }, index) => {
+                  const result = imports[index];
+                  if ((result?.status !== 'imported' && result?.status !== 'duplicate') || result.asset?.kind !== 'image' ||
+                      result.asset.sha256 !== original.sha256 || result.asset.width !== original.width || result.asset.height !== original.height) {
+                    throw new Error('来源图片的实际内容与预演不符，未换源。');
+                  }
+                  remap.set(preview.id, result.asset.id);
+                });
+                const input = request.input;
+                const converted = { ...input, choices: input.choices.map(choice => ({ ...choice, assetId: remap.get(choice.assetId) ?? choice.assetId })),
+                  legacyFaceChoices: Object.fromEntries(Object.entries(input.legacyFaceChoices ?? {}).map(([id, asset]) => [id, remap.get(asset) ?? asset])) };
+                const final = planCharacterAppearance(project, converted, undefined, rig && remapBorrowedRigAssets(rig, id => remap.get(id) ?? id));
+                assertCharacterAppearanceConfirmed(final);
+                expected = final.project;
+                return final.project;
+              },
+            });
+            return result.projectChanged ? result.project : { ok: false, message: '未产生需要保存的换源。' };
+          },
+        });
+      if (response.ok || !response.uncertain) this.settlingAppearance = undefined;
+      return response;
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : '跨项目换源未完成。',
+        ...(request.checkOnly ? { uncertain: true } : {}) };
+    }
   }
 
   /**

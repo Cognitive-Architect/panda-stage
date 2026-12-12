@@ -112,6 +112,16 @@ function stripLayerKeys(project: Project): Project {
 }
 
 describe('WF-EXT D dialogue -> performance session links', () => {
+  it('does not turn an explicitly unlinked generated key into a temporary link', () => {
+    const project = buildLinkedProject();
+    const store = new DialoguePerformanceLinkStore();
+    store.capture(project.id, [row({
+      eventIds: [],
+      anchorCoverage: { linked: 0, total: 1, protectedBase: 0 },
+    })], project);
+    expect(store.resolve(project.id, project.shots[0]!, [DIALOGUE_ID]).layerMotionSpans).toEqual([]);
+  });
+
   it('resolves generated event and root-motion key references for selected dialogues', () => {
     const project = buildLinkedProject();
     const store = new DialoguePerformanceLinkStore();

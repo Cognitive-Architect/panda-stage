@@ -472,7 +472,7 @@ export function planAutoScenes(
       );
       const explicitPosition =
         entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
-      if (match.message && match.status !== 'matched' && match.status !== 'skipped') {
+      if (match.message && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
           scope: 'cast',

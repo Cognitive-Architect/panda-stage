@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { FiniteNumberSchema } from './common';
+import { FiniteNumberSchema, IdSchema } from './common';
 import { isValidFrameTime } from '../timeline/frame-grid';
 
 export const TransformAnimationPropertySchema = z.enum([
@@ -52,4 +52,4 @@ export const AnimationCurveSchema = z.object({
 }).strict().refine(({ bezier, window }) => !!bezier || !!window, 'A curve requires handles or a time window.')
   .refine(({ window }) => !window || window[0] < window[1], 'A curve time window must have positive duration.');
 
-export const AnimationKeySchema = AnimationKeyV32Schema.extend({ curveToNext: AnimationCurveSchema.optional() });
+export const AnimationKeySchema = AnimationKeyV32Schema.extend({ curveToNext: AnimationCurveSchema.optional(), dialogueAnchorId: IdSchema.optional() });

@@ -1,3 +1,5 @@
+import { parkedRigRecords, parkedRigVisualSources } from '../selectors/parkedRigResources';
+import { layerAppearanceAssetIds } from '../selectors/layerCharacterAppearance';
 import { resolveCharacterPartVisualSource } from '../models/character';
 import type { Project } from '../models/project';
 import type { ProjectAnimationDefinition } from '../models/animation';
@@ -132,6 +134,14 @@ export function scanAssetReferences(
       });
     }
     if (character.mode === 'adaptive-parts') {
+      if (character.borrowedRig?.parts.some(part => {
+        const visual = resolveCharacterPartVisualSource(part);
+        return visual.kind === 'image' && visual.assetId === assetId;
+      })) references.push({ kind: 'character-base', path: `characters[${characterIndex}].borrowedRig`,
+        label: `角色“${character.name}”的借用骨骼外观` });
+      if (character.riglessAppearance?.assetId === assetId) references.push({
+        kind: 'character-base', path: `characters[${characterIndex}].riglessAppearance.assetId`, label: `角色“${character.name}”的替换整图`,
+      });
       character.parts.forEach((part, partIndex) => {
         const visualSource = resolveCharacterPartVisualSource(part);
         if (visualSource.kind !== 'image' || visualSource.assetId !== assetId) {
@@ -219,6 +229,13 @@ export function scanAssetReferences(
   const scanPartInstance = (
     layer: Project['shots'][number]['layers'][number], layerPath: string, label: string,
   ): void => {
+    if ([...parkedRigVisualSources(layer)].some(source => source.kind === 'image' && source.assetId === assetId)) {
+      references.push({ kind: 'character-part-instance', path: `${layerPath}.parkedRigPerformance`, label: `${label}的待恢复部件素材` });
+    }
+    if ([...layerAppearanceAssetIds(layer.characterAppearance)].includes(assetId)) {
+      references.push({ kind: 'character-part-instance', path: `${layerPath}.characterAppearance`,
+        label: `${label}的角色实例“${layer.name}”外观` });
+    }
     for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
       if (visual?.source.kind === 'image' && visual.source.assetId === assetId) {
         references.push({
@@ -432,6 +449,9 @@ export function scanAnimationDefinitionReferences(
           path: `${path}.layers[${layerIndex}].source.animationId`,
           label: `${label}的${isBackground ? '背景' : '动画'}图层“${layer.name}”`,
         });
+      }
+      if ([...parkedRigVisualSources(layer)].some(source => source.kind === 'fla-graphic' && source.animationId === animationId)) {
+        references.push({ kind: 'character-part-instance', path: `${path}.layers[${layerIndex}].parkedRigPerformance`, label: `${label}的待恢复元件` });
       }
       for (const [partId, { visual }] of Object.entries(layer.characterPartOverrides ?? {})) {
         if (visual?.source.kind === 'fla-graphic' && visual.source.animationId === animationId) {
@@ -707,6 +727,13 @@ export function scanCharacterActionReferences(
 ): CharacterActionReference[] {
   const references: CharacterActionReference[] = [];
   project.shots.forEach((shot, shotIndex) => {
+    for (const [layerIndex, layer] of shot.layers.entries()) {
+      if (layer.source.kind === 'character' && layer.source.characterId === characterId &&
+          parkedRigRecords(layer).some(record => record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
+        references.push({ kind: 'timeline-character-action-event', path: `shots[${shotIndex}].layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头“${shot.name}”中的待恢复动作` });
+      }
+    }
     const characterLayerIds = new Set(shot.layers.flatMap((layer) =>
       layer.source.kind === 'character' && layer.source.characterId === characterId
         ? [layer.id]
@@ -739,6 +766,13 @@ export function scanCharacterActionReferences(
     });
   });
   project.shotTemplates?.forEach((template, templateIndex) => {
+    for (const [layerIndex, layer] of template.snapshot.layers.entries()) {
+      if (layer.source.kind === 'character' && layer.source.characterId === characterId &&
+          parkedRigRecords(layer).some(record => record.events.some(event => event.type === 'character-action' && event.actionId === actionId))) {
+        references.push({ kind: 'shot-template-character-action-event', path: `shotTemplates[${templateIndex}].snapshot.layers[${layerIndex}].parkedRigPerformance`,
+          label: `镜头模板“${template.name}”中的待恢复动作` });
+      }
+    }
     const characterLayerIds = new Set(template.snapshot.layers.flatMap((layer) =>
       layer.source.kind === 'character' && layer.source.characterId === characterId
         ? [layer.id]

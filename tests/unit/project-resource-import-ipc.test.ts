@@ -54,6 +54,15 @@ describe('registerProjectResourceImportIpcHandlers security', () => {
       await expect(chooseHandler(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
       expect(() => previewHandler(untrustedEvent, {})).toThrow(/untrusted sender/i);
       await expect(applyHandler(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
+      const appearanceRead = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_READ)!;
+      const appearancePlan = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_PLAN)!;
+      const appearanceApply = handlers.get(IPC_CHANNELS.EXTERNAL_APPEARANCE_APPLY)!;
+      await expect(appearanceRead(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
+      expect(() => appearancePlan(untrustedEvent, {})).toThrow(/untrusted sender/i);
+      await expect(appearanceApply(untrustedEvent, {})).rejects.toThrow(/untrusted sender/i);
+      await expect(appearanceRead(trustedEvent, {})).rejects.toThrow();
+      expect(() => appearancePlan(trustedEvent, {})).toThrow();
+      await expect(appearanceApply(trustedEvent, {})).rejects.toThrow();
 
       // Trusted sender with invalid Zod payload must be rejected
       await expect(
