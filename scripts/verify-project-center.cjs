@@ -32,7 +32,11 @@ const editLayerId = demo.shots[0].layers.find(layer => layer.id !== demo.shots[0
 const lockButton = '[data-layer-id="' + editLayerId + '"] [aria-label="锁定图层"]';
 const test = id => `[data-testid="${id}"]`;
 let choose = runRoot;
-dialog.showOpenDialog = async () => ({ canceled: !choose, filePaths: choose ? [choose] : [] });
+let chooserCalls = 0;
+dialog.showOpenDialog = async () => {
+  chooserCalls++;
+  return { canceled: !choose, filePaths: choose ? [choose] : [] };
+};
 require('../dist-electron/main/index.js');
 
 let win;
@@ -52,7 +56,7 @@ async function click(selector, label) {
   const point = await wait((selector, label) => {
     const element = [...document.querySelectorAll(selector)].find(node =>
       !node.disabled && node.getAttribute('aria-disabled') !== 'true' &&
-      (label === undefined || node.textContent.trim() === label) && node.getClientRects().length);
+      (label == null || node.textContent.trim() === label) && node.getClientRects().length);
     if (!element) return null;
     const rect = element.getBoundingClientRect();
     return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
@@ -101,8 +105,11 @@ async function run() {
   // Cancelling the chooser preserves the new project; accepting a different
   // folder switches the actual Main/Renderer session instead of rebuilding it in a stub.
   choose = null;
+  const beforeCancel = chooserCalls;
   await file();
   await click('[role="menuitem"]', '打开项目…');
+  for (let i = 0; i < 100 && chooserCalls === beforeCancel; i++) await delay(20);
+  assert.equal(chooserCalls, beforeCancel + 1);
   await namedEditor(newName);
   choose = fixture;
   await file();
@@ -124,6 +131,7 @@ async function run() {
   await file();
   await click(test('quick-action-close'));
   await click(test('close-confirm-cancel'));
+  await wait(() => !document.querySelector('[data-testid="close-confirm-dialog"]'), 'cancel close');
   assert.deepEqual(await dirtyState(), edit, 'cancelling close keeps the edit');
   await file();
   await click(test('quick-action-close'));
