@@ -105,7 +105,7 @@ describe('Issue #343 portrait Assets media library', () => {
     expect(markup).not.toContain('asset-details-disclosure');
   });
 
-  it('keeps the portrait browser controls and optional FLA placement on existing owners', () => {
+  it('keeps the browser controls and optional FLA placement on existing owners', () => {
     const project = migrateProject(exampleProject);
     const markup = renderToStaticMarkup(
       createElement(AssetLibrary, {
@@ -133,8 +133,6 @@ describe('Issue #343 portrait Assets media library', () => {
     expect(library).not.toContain('data-testid="asset-selected-summary"');
     expect(library).toContain('data-testid="asset-details-overlay"');
     expect(library).toContain('flaReviewRequestToken');
-    expect(dock).toContain('Upload');
-    expect(dock).toContain('FileArchive');
-    expect(dock).toContain('resource-activity-fla-action');
+    expect(dock).toContain('data-testid="resource-asset-import-fla"');
   });
 });

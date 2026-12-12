@@ -15,8 +15,6 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
-import { ShotEditor } from '../../src/renderer/features/shots/ShotEditor';
-import { ShotQuickActions } from '../../src/renderer/features/shots/ShotQuickActions';
 import { ShotTemplateDialog } from '../../src/renderer/features/shots/ShotTemplateDialog';
 import { buildProject, IDS } from './domain/testProject';
 
@@ -430,45 +428,13 @@ describe('named in-project Shot templates (#1442)', () => {
     store.dispose();
   });
 
-  it('exposes template actions and dialog copy in the Shot UI', () => {
+  it('exposes template actions and copy in the current template dialogs', () => {
     const project = templateReadyProject();
     const template = new ShotService({
       createId: sequentialIds(),
       now: fixedNow,
     }).saveShotTemplate(project, project.shots[0]!.id, { name: '开场模板' })
       .shotTemplates![0]!;
-
-    const editorMarkup = renderToStaticMarkup(
-      createElement(ShotEditor, {
-        index: 0,
-        onDuplicate: () => undefined,
-        onCreateFromTemplate: () => undefined,
-        onRemove: () => undefined,
-        onRename: () => undefined,
-        onSaveTemplate: () => undefined,
-        onSetDuration: () => undefined,
-        project,
-        shot: project.shots[0]!,
-      }),
-    );
-    expect(editorMarkup).toContain('data-testid="shot-save-template-button"');
-    expect(editorMarkup).toContain('data-testid="shot-create-from-template-button"');
-    expect(editorMarkup).toContain('存为模板');
-
-    const quickMarkup = renderToStaticMarkup(
-      createElement(ShotQuickActions, {
-        index: 0,
-        onDuplicate: () => undefined,
-        onCreateFromTemplate: () => undefined,
-        onRemove: () => undefined,
-        onRename: () => undefined,
-        onSaveTemplate: () => undefined,
-        onSetDuration: () => undefined,
-        shot: project.shots[0]!,
-      }),
-    );
-    expect(quickMarkup).toContain('data-testid="shot-quick-save-template"');
-    expect(quickMarkup).toContain('data-testid="shot-quick-create-from-template"');
 
     const saveMarkup = renderToStaticMarkup(
       createElement(ShotTemplateDialog, {

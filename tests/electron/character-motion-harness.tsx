@@ -48,7 +48,7 @@ Object.defineProperty(window, 'pandaStage', { value: { assets: { readCanvasImage
 editorProjectStore.open('D:/PandaStage-Acceptance/issue1126', fixture.project);
 shotStore.select(IDS.shot); selectionStore.select(fixture.layerId);
 createRoot(document.getElementById('root')!).render(<PendingDialoguePlacementProvider><div className="editor-shell" data-editor-device-mode="cloud-touch" data-editor-shell-layout="landscape" style={{ height: 850, display: 'grid', gridTemplateRows: '650px 190px', gridTemplateColumns: 'minmax(0, 1fr) 280px' }}>
-  <CanvasStage showHeading={false} /><RightInspector embedded shellMode="landscape" /><div style={{ gridColumn: '1 / -1' }}><TimelineDock /></div>
+  <CanvasStage showHeading={false} /><RightInspector /><div style={{ gridColumn: '1 / -1' }}><TimelineDock /></div>
 </div></PendingDialoguePlacementProvider>);
 Object.assign(window, { motionAcceptance: {
   fixture,

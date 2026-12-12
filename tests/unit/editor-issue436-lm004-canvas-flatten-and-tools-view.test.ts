@@ -64,14 +64,13 @@ describe('Issue #436 LM-004 — Canvas visual flattening + viewport mode relocat
     expect(tools).not.toContain('project-tools-view-mode-card');
     expect(styles).not.toContain('.project-tools-view-mode-segmented');
   });
-  it('preserves the R1-R3 contracts (no Timeline geometry change, single right rail)', () => {
+  it('keeps Timeline independent and attributes the unified right host to its active surface', () => {
     const styles = readOrderedStylesheetSource();
     const right = source('src/renderer/shell/RightWorkspace.tsx');
 
     expect(styles).not.toContain('.bottom-workspace');
-    // R1-R3 right rail: only 字幕 / 属性 / 工具 activities.
     expect(right).toContain("{ id: 'subtitles', label: '对白'");
-    expect(right).toContain("{ id: 'properties', label: '属性'");
+    expect(right).toContain("activeActivity === 'properties' ? '属性'");
     expect(right).toContain("{ id: 'tools', label: '工具'");
     expect(right.match(/className="right-workspace-surface"/gu)).toHaveLength(
       1,

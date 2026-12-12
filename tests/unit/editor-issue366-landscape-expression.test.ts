@@ -251,11 +251,8 @@ describe('Issue #366 Cloud Touch landscape Expression Management', () => {
     const editor = source(
       'src/renderer/features/characters/CharacterEditor.tsx',
     );
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     expect(editor).toContain('landscapeExpression');
     expect(editor).toContain('landscapeExpression ? onBackToDetail : onBackToList');
-    expect(dock).toContain(
-      "(characterView === 'detail' || characterView === 'expression')",
-    );
+
   });
 });

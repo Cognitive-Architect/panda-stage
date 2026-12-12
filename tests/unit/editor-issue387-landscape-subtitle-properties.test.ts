@@ -30,8 +30,7 @@ describe('Issue #387 landscape subtitle Properties polish', () => {
     expect(inspector).toContain('dialogueSelectionStore.getSelectedDialogueId');
     expect(inspector).toContain('const dialogueMode');
     expect(inspector).toContain('data-inspector-mode={dialogueMode');
-    expect(inspector).toContain('<DialogueInspector');
-    expect(inspector).toContain("? 'landscape'");
+    expect(inspector).toMatch(/<DialogueInspector[\s\S]*?dialogueId=\{selectedDialogueId!/u);
     expect(dialogue).toContain(
       "export type DialogueInspectorLandscapePresentation = 'landscape'",
     );

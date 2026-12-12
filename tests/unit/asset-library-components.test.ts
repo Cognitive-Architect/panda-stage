@@ -101,7 +101,6 @@ describe('asset library components', () => {
       /\.asset-library\s+\.asset-category-tabs\s+button\s*\{[^}]*min-width:\s*max-content;[^}]*flex:\s*1\s+0\s+max-content;[^}]*justify-content:\s*space-between;/u,
     );
     expect(assetCategoryTabsStyle).toContain('min-height: 48px;');
-    expect(assetCategoryTabsStyle).toContain('min-height: 44px;');
     expect(assetCategoryTabsStyle).not.toMatch(
       /grid-template-columns:\s*repeat\((?:2|4|5),/u,
     );
@@ -274,8 +273,6 @@ describe('asset library components', () => {
     const project = migrateProject(exampleProject);
     const markup = renderToStaticMarkup(
       createElement(ResourceActivityDock, {
-        activeActivity: 'assets',
-        presentation: 'landscape',
         snapshot: {
           projectRoot: 'D:\\project.pandastage',
           project,

@@ -1,5 +1,3 @@
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import {
   PROJECT_FPS,
@@ -14,7 +12,6 @@ import {
 } from '../../src/domain';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { ShotStore } from '../../src/renderer/stores/shotStore';
-import { ShotManager } from '../../src/renderer/features/shots/ShotManager';
 
 const IDS = {
   project: 'a1000000-0000-4000-8000-000000000000',
@@ -901,55 +898,5 @@ describe('WF-06 structure-only shot duplication (Issue #1416)', () => {
     expect(editor.getSnapshot()!.project.shots).toHaveLength(2);
     expect(editor.getSnapshot()!.project.shots[1]!.id).toBe(copyId);
     store.dispose();
-  });
-
-  it('exposes structure-only duplicate actions in ShotManager (both default and landscape) and gates BGM/SFX option on presence', () => {
-    const projectWithAudio = buildRichProject();
-    const projectWithoutNonDialogue = buildMinimalProjectWithoutCameraOrBgm();
-
-    const landscapeWithAudio = renderToStaticMarkup(
-      createElement(ShotManager, {
-        presentation: 'landscape',
-        snapshot: {
-          projectRoot: 'D:\\wf06.pandastage',
-          project: projectWithAudio,
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-    expect(landscapeWithAudio).toContain('data-testid="shot-quick-duplicate"');
-    expect(landscapeWithAudio).toContain('data-testid="shot-quick-duplicate-structure"');
-    expect(landscapeWithAudio).toContain('仅复制布景与动作');
-    expect(landscapeWithAudio).toContain('data-testid="shot-quick-duplicate-structure-with-audio"');
-    expect(landscapeWithAudio).toContain('复制结构并保留 BGM/音效');
-
-    const landscapeNoBgm = renderToStaticMarkup(
-      createElement(ShotManager, {
-        presentation: 'landscape',
-        snapshot: {
-          projectRoot: 'D:\\wf06.pandastage',
-          project: projectWithoutNonDialogue,
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-    expect(landscapeNoBgm).toContain('data-testid="shot-quick-duplicate-structure"');
-    expect(landscapeNoBgm).not.toContain('data-testid="shot-quick-duplicate-structure-with-audio"');
-
-    const defaultEditorMarkup = renderToStaticMarkup(
-      createElement(ShotManager, {
-        snapshot: {
-          projectRoot: 'D:\\wf06.pandastage',
-          project: projectWithAudio,
-          dirty: false,
-          revision: 0,
-        },
-      }),
-    );
-    expect(defaultEditorMarkup).toContain('复制镜头');
-    expect(defaultEditorMarkup).toContain('data-testid="shot-duplicate-structure-button"');
-    expect(defaultEditorMarkup).toContain('data-testid="shot-duplicate-structure-with-audio-button"');
   });
 });

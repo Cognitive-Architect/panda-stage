@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, type ComponentType } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -19,7 +19,7 @@ import { shotStore } from '../../../../src/renderer/stores/shotStore';
 import { selectionStore } from '../../../../src/renderer/stores/selectionStore';
 import { layerStore } from '../../../../src/renderer/stores/layerStore';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
-import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
 import {
   buildSourceGraphicFixture,
@@ -146,9 +146,7 @@ function openGraphicTimeline(fixture: ReturnType<typeof buildNativeGraphicTwoIns
       createElement(
         PendingDialoguePlacementProvider,
         null,
-        createElement(TimelineDock as ComponentType<TimelineDockProps>, {
-          docked: true,
-          presentation: 'desktop',
+        createElement(TimelineDock, {
           panelVisible,
         }),
       ),
@@ -307,9 +305,7 @@ describe('P5-S05 TimelineDock mutually-exclusive Graphic workspace & History (#1
         createElement(
           PendingDialoguePlacementProvider,
           null,
-          createElement(TimelineDock as ComponentType<TimelineDockProps>, {
-            docked: true,
-            presentation: 'desktop',
+          createElement(TimelineDock, {
             panelVisible: true,
           }),
         ),

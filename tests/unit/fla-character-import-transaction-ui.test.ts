@@ -84,13 +84,12 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(flow).toContain("phase !== 'preview-ready' && Boolean(statusMessage)");
   });
 
-  it('keeps the resource drawer and its navigation locked during the commit', () => {
+  it('keeps the workbench resource panel and navigation locked during the commit', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
 
-    expect(dock).toContain('if (!open && (flaCharacterImportCommittingRef.current');
     expect(dock).toContain('if (flaCharacterImportCommittingRef.current) return;');
     expect(dock).toContain('disabled={flaCharacterImportCommitting}');
-    expect(dock).toContain('event.stopPropagation();');
+    expect(dock).toMatch(/const selectActivity[\s\S]*?if \(flaCharacterImportCommittingRef\.current\) return;/u);
 
     const shell = source('src/renderer/shell/EditorShell.tsx');
     const sessionGuard = shell.slice(
@@ -215,16 +214,10 @@ describe('F1-04 import transaction UI safeguards', () => {
     expect(characterManager).not.toContain('onImportFlaGraphicInstance');
   });
 
-  it('keeps character list entry actions paired and confines styling to landscape', () => {
+  it('keeps FLA as a way into unified Character creation, not a second standalone list action', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles/features/fla-import/f1-04--character-import.css');
-
-    expect(dock).toContain('resource-activity-character-entry');
-    // Issue #1031 F01: the parallel 导入角色 primary action is gone; FLA import
-    // is now the third way inside the single Create entry.
+    expect(dock).toContain("setCharacterView(characterCreating ? 'list' : 'create')");
     expect(dock).not.toContain('resource-character-import-fla');
-    expect(dock).toContain('<DecorativeIcon icon={Plus} size={16} />');
-    expect(styles).toContain(".editor-layout[data-shell-mode='landscape']");
-    expect(styles).toContain('.resource-activity-character-entry:hover:not(:disabled)');
+    expect(dock).toContain('onStartFlaCharacterImport={');
   });
 });

@@ -1,85 +1,50 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
-describe('Issue #331 landscape resource drawers', () => {
-  it('uses one ResourceActivityDock with a landscape rail and no nested activity tabs', () => {
+describe('Docked resource activity ownership', () => {
+  it('uses a single accessible activity navigator and one owner per resource', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const left = source('src/renderer/shell/LeftWorkspace.tsx');
 
-    expect(dock).toContain(
-      "export type ResourceActivityPresentation = 'default' | 'landscape';",
-    );
-    expect(dock).toContain('presentation?: ResourceActivityPresentation');
-    expect(dock).toContain('resource-activity-rail');
-    expect(dock).toContain('data-testid="resource-activity-rail"');
-    expect(dock).toContain('const hideLocalActivityTabs = landscapePresentation;');
-    expect(dock).toContain('{hideLocalActivityTabs ? null : (');
-    expect(dock).not.toContain('auxiliaryContent');
-    expect(dock).not.toContain('showCompatibility');
-    expect(dock).not.toContain('resource-activity-auxiliary');
-    expect(dock).not.toContain('resource-activity-secondary-tools');
-    expect(left).not.toContain('shellMode');
+    expect(dock.match(/aria-label="编辑资源活动"/gu)).toHaveLength(1);
+    expect(dock).toContain('aria-pressed={activeActivity === id}');
+    expect(dock).toContain('aria-controls="resource-activity-panel"');
+    for (const owner of ['ShotManager', 'AssetLibrary', 'CharacterManager']) {
+      expect(dock.match(new RegExp(`<${owner}\\b`, 'gu'))).toHaveLength(1);
+    }
+    expect(dock).toContain("hidden={activeActivity !== 'assets'}");
+    expect(dock).toContain("hidden={activeActivity !== 'shots'}");
   });
 
   it('keeps Shot, Asset and Character behavior on their existing owners', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
     const shots = source('src/renderer/features/shots/ShotManager.tsx');
     const assets = source('src/renderer/features/assets/AssetLibrary.tsx');
-    const characters = source(
-      'src/renderer/features/characters/CharacterManager.tsx',
-    );
-    const characterList = source(
-      'src/renderer/features/characters/CharacterList.tsx',
-    );
+    const characters = source('src/renderer/features/characters/CharacterManager.tsx');
 
-    expect(dock).toContain('<ShotManager');
-    expect(dock).toContain('<AssetLibrary');
-    expect(dock).toContain('<CharacterManager');
-    expect(dock).toContain(
-      "landscapePresentation ? 'landscape' : 'default'",
-    );
     expect(shots).toContain('shotStore.getCurrentShotId');
     expect(shots).toContain('shotStore.create');
     expect(shots).toContain('shotStore.select');
-    expect(shots).toContain('presentation?: ShotManagerPresentation');
-    expect(shots).toContain("const compactList = presentation === 'landscape' || presentation === 'docked'");
-    expect(shots).toContain('{compactList ? null : (');
     expect(assets).toContain('selectAssetLibraryEntries');
     expect(assets).toContain('filterAssetLibraryItems');
     expect(assets).toContain('onImportFla={openFlaReview}');
-    expect(assets).toContain("if (compactImport || !hideHeading) onViewChange('details');");
     expect(characters).toContain('characterStore.create');
-    expect(characters).toContain('hideHeading?: boolean');
-    expect(characterList).toContain('showHeading?: boolean');
   });
 
-  it('limits landscape changes to presentation and keeps navigation project-neutral', () => {
+  it('protects busy imports and unconfirmed pending edits during activity changes without writing Project', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const left = source('src/renderer/shell/LeftWorkspace.tsx');
-    expect(dock).not.toContain('updateProject');
-    expect(left).not.toContain('editorProjectStore.updateProject');
-  });
+    const start = dock.indexOf('const selectActivity');
+    const end = dock.indexOf('const [actionLibraryRequest', start);
+    const changeActivity = dock.slice(start, end);
 
-  it('preserves the drawer state when a temporary shell override is released', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-
-    expect(dock).toContain('previousRequestedDrawerOpen.current !== undefined');
-    expect(dock).toContain(
-      'if (wasDrawerOpenControlled && requestedDrawerOpen === undefined) return;',
+    expect(changeActivity.indexOf('flaCharacterImportCommittingRef.current')).toBeGreaterThanOrEqual(0);
+    expect(changeActivity.indexOf('!confirmLeavingCharacterActivity()')).toBeGreaterThanOrEqual(0);
+    expect(changeActivity.indexOf('!confirmLeavingCharacterActivity()')).toBeLessThan(
+      changeActivity.indexOf('setActiveActivity(activity)'),
     );
-  });
-
-  it('routes Escape through the latest controlled drawer state', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-
-    expect(dock).toContain('const setDrawerOpenRef = useRef(setDrawerOpen);');
-    expect(dock).toContain('setDrawerOpenRef.current = setDrawerOpen;');
-    expect(dock).toContain('setDrawerOpenRef.current(false);');
+    expect(dock).not.toContain('updateProject');
+    expect(dock).not.toContain('new HistoryStore');
   });
 });

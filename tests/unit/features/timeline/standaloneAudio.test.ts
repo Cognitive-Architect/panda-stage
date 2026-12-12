@@ -59,9 +59,13 @@ describe('A02 standalone audio Timeline', () => {
   it.each([{ projectInstanceId: 2 }, { revision: 3 }, { shotId: 'another' }, { clipId: 'another' }, { selectedClipId: null }])('rejects stale/cancelled context %j', patch => {
     expect(canCommitStandaloneAudioGesture(identity, { ...identity, selectedClipId: clipId, ...patch })).toBe(false);
   });
-  it.each([false, true])('renders ordered role lanes with Position=%s without touching editing state', position => {
+  it.each([false, true])('renders ordered role lanes with the object Position track expanded=%s without editing data', position => {
     editorProjectStore.open('D:/acceptance', fixture());
-    if (position) selectionStore.select(IDS.layerChar);
+    shotStore.select(IDS.shot);
+    if (position) {
+      selectionStore.select(IDS.layerChar);
+      timelineUiStore.setTrackExpanded(`${editorProjectStore.getProjectInstanceId()}:${IDS.shot}`, IDS.layerChar, true);
+    }
     const snapshot = editorProjectStore.getSnapshot();
     const html = renderToStaticMarkup(createElement(TimelineDock));
     const ordered = ['timeline-subtitle-track', 'timeline-audio-track', 'timeline-sfx-track', 'timeline-bgm-track'];
@@ -113,11 +117,13 @@ describe('A02 standalone audio Timeline', () => {
     else editorProjectStore.open('D:/acceptance', project);
     expect(renderToStaticMarkup(createElement(TimelineDock))).not.toContain('data-testid="standalone-audio-controls"');
   });
-  it.each(['collapsed', 'preview'] as const)('isolates contextual controls when %s', mode => {
+  it.each(['preview', 'preparing', 'playing'] as const)('isolates contextual controls during %s', mode => {
     editorProjectStore.open('D:/acceptance', fixture());
     audioClipSelectionStore.select(clipId);
-    if (mode === 'collapsed') timelineUiStore.setExpanded(false);
-    expect(renderToStaticMarkup(createElement<TimelineDockProps>(TimelineDock, { productPreviewOpen: mode === 'preview' }))).not.toContain('data-testid="standalone-audio-controls"');
+    const props: TimelineDockProps = mode === 'preview'
+      ? { productPreviewOpen: true }
+      : { playbackStatus: mode };
+    expect(renderToStaticMarkup(createElement(TimelineDock, props))).not.toContain('data-testid="standalone-audio-controls"');
   });
   it('does not retain any selected-audio portal placement and truncates names locally', () => {
     const source = readFileSync('src/renderer/features/timeline/StandaloneAudioControls.tsx', 'utf8');

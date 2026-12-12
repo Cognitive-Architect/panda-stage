@@ -7,7 +7,7 @@ import {
   type CharacterPartAttachmentEvent,
 } from '../../src/domain';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock, type TimelineDockProps } from '../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { clearDopeSheetClipboard } from '../../src/renderer/features/timeline/dopeSheetEditing';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { applyMixedTimelineShift, planMixedTimelineShift } from '../../src/renderer/features/timeline/timelineMixedShift';
@@ -71,7 +71,7 @@ it('uses the mounted formal lane, keeps stable selection, pastes a new ID, and d
   const root = createRoot(host);
   unmount = () => { act(() => root.unmount()); host.remove(); };
   act(() => root.render(createElement(PendingDialoguePlacementProvider, null,
-    createElement<TimelineDockProps>(TimelineDock, { presentation: 'desktop' }))));
+    createElement(TimelineDock))));
   const marker = () => [...host.querySelectorAll<HTMLButtonElement>('[data-testid="timeline-part-attachment-point"]')];
   expect(host.querySelectorAll('[data-testid="timeline-part-attachment-row"]')).toHaveLength(2);
   expect(host.querySelector(`[data-track-content="layer-summary"][data-layer-id="${layerId}"] [data-time-ms="500"]`)).toBeNull();

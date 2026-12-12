@@ -550,10 +550,9 @@ describe('#1609 R01–R05 regression coverage', () => {
   });
 
   it.each([
-    { surface: 'drawer', mode: 'single-image', characterId: IDS.singleGraphicChar, docked: false },
-    { surface: 'drawer', mode: 'composite', characterId: IDS.compositeChar, docked: false },
-    { surface: 'docked', mode: 'single-image', characterId: IDS.singleGraphicChar, docked: true },
-  ])('R02-A: closing the mounted $surface stops $mode talking preview without writing', async ({ mode, characterId, docked }) => {
+    { mode: 'single-image', characterId: IDS.singleGraphicChar },
+    { mode: 'composite', characterId: IDS.compositeChar },
+  ])('R02-A: closing the character workbench stops $mode talking preview without writing', async ({ mode, characterId }) => {
     const base = buildReviewProject();
     const project = ProjectSchema.parse({
       ...base,
@@ -569,14 +568,10 @@ describe('#1609 R01–R05 regression coverage', () => {
     portal.setAttribute('data-r01-portal', '');
     document.body.appendChild(portal);
     const setMode = vi.fn();
-    const onDrawerOpenChange = vi.fn();
     function ResourceHarness() {
       const snapshot = useSyncExternalStore(editorProjectStore.subscribe, editorProjectStore.getSnapshot)!;
       return createElement(CharacterFloatHost.Provider, { value: { target: portal, setMode } },
-        createElement(ResourceActivityDock, {
-          snapshot, activeActivity: 'characters', compact: false, presentation: 'landscape',
-          ...(docked ? { docked: true, drawerOpen: true, onDrawerOpenChange } : {}),
-        }),
+        createElement(ResourceActivityDock, { snapshot }),
       );
     }
     const activeRafs = new Map<number, FrameRequestCallback>();
@@ -588,6 +583,7 @@ describe('#1609 R01–R05 regression coverage', () => {
     vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { activeRafs.delete(id); });
     await act(async () => root.render(createElement(ResourceHarness)));
 
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-activity="characters"]')!.click());
     const manager = container.querySelector('[data-testid="character-manager"]');
     const openCharacter = async () => {
       const row = container.querySelector<HTMLButtonElement>(`[data-character-id="${characterId}"]`)!;
@@ -630,23 +626,17 @@ describe('#1609 R01–R05 regression coverage', () => {
     await act(async () => close().click());
     expect(canvas()).toBeNull();
     expect(container.querySelector('[data-testid="character-manager"]')).toBe(manager);
-    expect(container.querySelector('[data-testid="resource-activity-dock"]')?.getAttribute('data-resource-drawer-open')).toBe(String(docked));
-    expect(onDrawerOpenChange).not.toHaveBeenCalled();
+    expect(container.querySelector('[data-activity="characters"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(activeRafs.size).toBe(0);
     act(() => stale(performance.now() + 500));
     expect(activeRafs.size).toBe(0);
 
-    if (docked) {
-      // The character workbench closes, but the docked Resources panel must
-      // stay open and offer the character list again.
-      const row = container.querySelector<HTMLButtonElement>(`[data-testid="character-list-view"] [data-character-id="${characterId}"]`);
-      expect(row).not.toBeNull();
-      expect(row?.closest('[hidden], [inert]')).toBeNull();
-      await openCharacter();
-      act(() => portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')[2]!.click());
-    } else {
-      await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="resource-activity-rail-characters"]')!.click());
-    }
+    // Closing the floating editor doesn't close the dock or lose access to the character.
+    const row = container.querySelector<HTMLButtonElement>(`[data-testid="character-list-view"] [data-character-id="${characterId}"]`);
+    expect(row).not.toBeNull();
+    expect(row?.closest('[hidden], [inert]')).toBeNull();
+    await openCharacter();
+    act(() => portal.querySelectorAll<HTMLButtonElement>('.character-float-left-nav button')[2]!.click());
     expect(canvas()).not.toBeNull();
     expect(activeRafs.size).toBe(0);
     expect(preview().getAttribute('aria-pressed')).toBe('false');
@@ -675,7 +665,7 @@ describe('#1609 R01–R05 regression coverage', () => {
       const session = useSyncExternalStore(characterAssemblySessionStore.subscribe, characterAssemblySessionStore.getSnapshot);
       const actions = useRef<AdaptivePartsAssemblyActionsRef['current']>(null);
       return createElement(Fragment, null,
-        createElement(ResourceActivityDock, { snapshot, activeActivity: 'characters', compact: false, adaptivePartsActionsRef: actions, presentation: 'landscape' }),
+        createElement(ResourceActivityDock, { snapshot, adaptivePartsActionsRef: actions }),
         session && createElement(CharacterAssemblyWorkbench, { projectSnapshot: snapshot, session, adaptivePartsActionsRef: actions }),
       );
     }
@@ -687,6 +677,7 @@ describe('#1609 R01–R05 regression coverage', () => {
     });
     vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(id => { activeRafs.delete(id); });
     await act(async () => root.render(createElement(ResourceHarness)));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-activity="characters"]')!.click());
     const open = async () => {
       const row = container.querySelector<HTMLButtonElement>(`[data-character-id="${IDS.adaptiveGraphicChar}"]`)!;
       await act(async () => { row.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })); });
@@ -802,8 +793,6 @@ describe('#1609 R01–R05 regression coverage', () => {
       if (!snapshot) return null;
       return createElement(ResourceActivityDock, {
         snapshot,
-        docked: true,
-        drawerOpen: true,
       });
     }
 

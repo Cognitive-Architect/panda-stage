@@ -20,7 +20,7 @@ import {
   worldHandleToBezier,
 } from '../../../../src/renderer/features/timeline/graphEditorMath';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { getDopeSheetClipboard } from '../../../../src/renderer/features/timeline/dopeSheetEditing';
 import { timelineUiStore } from '../../../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../../../src/renderer/stores/EditorProjectStore';
@@ -198,10 +198,7 @@ describe('P5-S03 TimelineGraphEditor & Docked Easing Editor consumers (#1599)', 
           createElement(
             PendingDialoguePlacementProvider,
             null,
-            createElement(
-              TimelineDock as React.ComponentType<{ docked?: boolean; presentation?: 'desktop' }>,
-              { docked: true, presentation: 'desktop' },
-            ),
+            createElement(TimelineDock),
           ),
         );
       });
@@ -309,7 +306,7 @@ describe('P5 timeline visible selection safety (#1636 R01)', () => {
     try {
       await act(async () =>
         root.render(createElement(PendingDialoguePlacementProvider, null,
-          createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' }))),
+          createElement(TimelineDock))),
       );
       await run(container);
     } finally {

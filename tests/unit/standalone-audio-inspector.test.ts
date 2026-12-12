@@ -28,7 +28,7 @@ it('trims the selected audio clip through the docked inspector and undoes it', a
     editorProjectStore.open('D:/test-audio-properties', project);
     shotStore.select(IDS.shot);
     audioClipSelectionStore.select(clipId);
-    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' })));
+    await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {  })));
     const input = container.querySelector<HTMLInputElement>('[aria-label="裁剪入点（ms）"]')!;
     await act(async () => {
       input.closest('details')!.open = true;

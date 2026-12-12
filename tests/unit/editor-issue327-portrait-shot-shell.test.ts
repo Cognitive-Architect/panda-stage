@@ -7,21 +7,7 @@ function source(path: string): string {
   return readFileSync(path, 'utf8').replaceAll('\r\n', '\n');
 }
 
-describe('Issue #327 portrait shell and Shot header cleanup', () => {
-  it('keeps the local Shot tabs out of the portrait Canvas Shot surface', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const shotManager = source(
-      'src/renderer/features/shots/ShotManager.tsx',
-    );
-
-    expect(dock).toContain('const hideLocalActivityTabs =');
-    expect(dock).toContain("activeActivity === 'shots'");
-    expect(dock).toContain('{hideLocalActivityTabs ? null : (');
-    expect(dock).toContain('data-active-activity={activeActivity}');
-    expect(dock).toContain('hideHeading={hideLocalActivityTabs}');
-    expect(shotManager).toContain('hideHeading?: boolean');
-    expect(shotManager).toContain('showHeading={!hideHeading}');
-  });
+describe('Docked Shot list accessibility', () => {
 
   it('preserves the Shot primary action and accessible list semantics', () => {
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
@@ -29,6 +15,7 @@ describe('Issue #327 portrait shell and Shot header cleanup', () => {
 
     expect(dock).toContain('data-testid="resource-primary-action"');
     expect(dock).toContain("label: '新建镜头'");
+    expect(dock).toContain('aria-label={shotAction.label}');
     expect(list).toContain('showHeading?: boolean');
     expect(list).toContain("aria-label={showHeading ? undefined : '镜头列表'}");
   });

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { act, createElement, type ComponentType } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -22,7 +22,7 @@ import {
   applyMixedTimelineShift,
   planMixedTimelineShift,
 } from '../../../../src/renderer/features/timeline/timelineMixedShift';
-import { TimelineDock, type TimelineDockProps } from '../../../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../../../src/renderer/features/timeline/TimelineDock';
 import { PendingDialoguePlacementProvider } from '../../../../src/renderer/features/timeline/PendingDialoguePlacement';
 import { TimelineKeyframeInspector } from '../../../../src/renderer/features/properties/TimelineKeyframeInspector';
 import { buildProjectWithAnimation, IDS } from '../../domain/testProject';
@@ -390,7 +390,7 @@ describe('#1636 mounted timeline group gestures', () => {
     document.body.appendChild(container);
     mountedRoot = createRoot(container);
     act(() => mountedRoot!.render(createElement(PendingDialoguePlacementProvider, null,
-      createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop' }))));
+      createElement(TimelineDock))));
     width.mockRestore();
     const stack = container.querySelector<HTMLDivElement>('[data-timeline-layer="track-stack"]')!;
     expect(stack).not.toBeNull();
@@ -618,9 +618,7 @@ describe('P5-S06 Visual Spacer tool inside TimelineDock (#1602)', () => {
         createElement(
           PendingDialoguePlacementProvider,
           null,
-          createElement(TimelineDock as ComponentType<TimelineDockProps>, {
-            docked: true,
-            presentation: 'desktop',
+          createElement(TimelineDock, {
             panelVisible: true,
           }),
         ),

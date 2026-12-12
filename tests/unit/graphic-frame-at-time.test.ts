@@ -91,7 +91,7 @@ async function mountInspector(options: { failFirstFrame?: boolean } = {}) {
   timelineUiStore.seek(0, 3_000);
 
   const render = (showInspector = true) => act(async () => root.render(createElement(GraphicFrameTargetProvider, {
-    children: showInspector ? createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }) : null,
+    children: showInspector ? createElement<RightInspectorProps>(RightInspector, {  }) : null,
   })));
   await render();
 

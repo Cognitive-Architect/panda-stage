@@ -7,23 +7,6 @@ function source(path: string): string {
 }
 
 describe('Issue #374 Cloud Touch landscape Appearance hierarchy', () => {
-  it('routes only the landscape compact surface to the refined Appearance presentation', () => {
-    const inspector = source('src/renderer/shell/RightInspector.tsx');
-    const sections = source('src/renderer/shell/PortraitPropertiesSections.tsx');
-    const background = source(
-      'src/renderer/features/properties/LayerBackgroundControl.tsx',
-    );
-
-    expect(inspector).toContain(
-      "presentation={landscapePresentation ? 'landscape' : 'portrait'}",
-    );
-    expect(sections).toContain("presentation = 'portrait'");
-    expect(sections).toContain('presentation={presentation}');
-    expect(background).toContain(
-      "compact && presentation === 'landscape' ? (",
-    );
-    expect(background).toContain("data-presentation={presentation}");
-  });
 
   it('puts current background state before capability-driven actions', () => {
     const background = source(

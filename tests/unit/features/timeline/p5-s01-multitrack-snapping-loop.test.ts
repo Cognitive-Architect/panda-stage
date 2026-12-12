@@ -277,10 +277,7 @@ describe('P5-S01 multi-track TimelineDock workspace (#1597)', () => {
           createElement(
             PendingDialoguePlacementProvider,
             null,
-            createElement(
-              TimelineDock as React.ComponentType<{ docked?: boolean; presentation?: 'desktop' }>,
-              { docked: true, presentation: 'desktop' },
-            ),
+            createElement(TimelineDock),
           ),
         );
       });

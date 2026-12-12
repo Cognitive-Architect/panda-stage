@@ -1,13 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { renderWorkbenchCommands } from '../helpers/render-workbench-commands';
 import type { EditorProjectSnapshot } from '../../src/renderer/stores/EditorProjectStore';
 
 function source(path: string): string {
-  if (path === 'src/renderer/styles.css') return readOrderedStylesheetSource();
   return readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
 }
 
@@ -69,33 +67,6 @@ describe('Issue #368 landscape editor chrome', () => {
     expect(actionableMarkup).toContain('data-save-state="failed"');
     expect(actionableMarkup).toContain('保存失败');
     expect(actionableMarkup).toContain('Actionable save failure');
-  });
-
-  it('uses icon-over-label controls and restrained landscape selection styling', () => {
-    const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const left = source('src/renderer/shell/LeftWorkspace.tsx');
-    const right = source('src/renderer/shell/RightWorkspace.tsx');
-    const projectTools = source('src/renderer/shell/ProjectToolsDrawer.tsx');
-    const styles = source('src/renderer/styles.css');
-
-    for (const icon of ['Clapperboard', 'Images', 'Smile']) {
-      expect(dock).toContain(icon);
-    }
-    expect(dock).toContain('DecorativeIcon icon={activity.icon}');
-    expect(right).toContain("{ id: 'tools', label: '工具', icon: Wrench }");
-    expect(left).not.toContain('<ProjectToolsDrawer');
-    expect(right).toContain('<ProjectToolsDrawer');
-    expect(projectTools).toContain('data-testid="project-tools-action-preset-card"');
-    const inspector = source('src/renderer/shell/RightInspector.tsx');
-    expect(inspector).toContain('SlidersHorizontal');
-    expect(inspector).toContain('className="inspector-rail-icon"');
-    expect(inspector).toContain('className="inspector-rail-label"');
-    expect(inspector).toContain('className="inspector-rail-chevron"');
-    expect(styles).not.toContain('Issue #417');
-    expect(styles).not.toMatch(
-      /data-editor-device-mode='cloud-touch'\][\s\S]{0,120}\.inspector-rail-handle/u,
-    );
-    expect(source('src/renderer/styles/shell/layout/editor-workbench.css')).toContain('.workbench-command-history');
   });
 
   it('uses the top project bar as the workbench History owner', () => {

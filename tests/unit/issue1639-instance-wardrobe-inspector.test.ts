@@ -41,7 +41,7 @@ describe('#1639 stage instance wardrobe', () => {
     const initial = editorProjectStore.getSnapshot()!.project;
     const partId = fixture.partIds[0]!;
     try {
-      await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { embedded: true, layerListDocked: true, shellMode: 'landscape' })));
+      await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, { layerListDocked: true })));
       expect(button('character-instance-edit-enter')).not.toBeNull();
       act(() => selectionStore.selectCharacterPart(partId));
       const unscopedPosition = host.querySelector<HTMLInputElement>('input[aria-label="位置 X"]')!;

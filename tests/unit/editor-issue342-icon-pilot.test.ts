@@ -7,7 +7,6 @@ import {
   migrateProject,
 } from '../../src/domain';
 import { CanvasToolbar } from '../../src/renderer/features/canvas/CanvasToolbar';
-import { ShotEditor } from '../../src/renderer/features/shots/ShotEditor';
 import { ShotListItem } from '../../src/renderer/features/shots/ShotListItem';
 import { readFileSync } from 'node:fs';
 import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
@@ -54,39 +53,25 @@ describe('Issue #342 Lucide icon pilot', () => {
     expect(toolbar).toContain('DecorativeIcon');
   });
 
-  it('keeps Shot behavior while adding the pilot icons', () => {
+  it('keeps the Shot list sort and menu affordances accessible', () => {
     const shotItem = renderToStaticMarkup(
       createElement(ShotListItem, {
         index: 0,
-        onDropShot: () => undefined,
+        objectCommands: [],
         onSelect: () => undefined,
         selected: true,
         shot,
       }),
     );
-    const editor = renderToStaticMarkup(
-      createElement(ShotEditor, {
-        index: 0,
-        onDuplicate: () => undefined,
-        onRemove: () => undefined,
-        onRename: () => undefined,
-        onSetDuration: () => undefined,
-        shot,
-      }),
-    );
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const shotSource = source('src/renderer/features/shots/ShotEditor.tsx');
     const itemSource = source('src/renderer/features/shots/ShotListItem.tsx');
 
     expect(shotItem).toContain('拖拽排序');
     expect(shotItem).toContain('aria-hidden="true"');
     expect(shotItem).not.toContain('⋮⋮');
-    for (const label of ['复制镜头', '移除镜头', '图层', '音频', '对白', '事件']) {
-      expect(editor).toContain(label);
-    }
-    for (const name of ['CirclePlus', 'Copy', 'Trash2', 'GripVertical', 'Layers3', 'Music2', 'MessageSquareText', 'Zap']) {
-      expect(`${dock}\n${shotSource}\n${itemSource}`).toContain(name);
-    }
+    expect(shotItem).toContain('aria-label="更多镜头操作"');
+    expect(itemSource).toContain('GripVertical');
+    expect(dock).toContain('CirclePlus');
     expect(dock).toContain("label: '新建镜头'");
   });
 

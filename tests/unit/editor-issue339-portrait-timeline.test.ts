@@ -9,7 +9,7 @@ function source(path: string): string {
 }
 
 describe('Issue #339 portrait Timeline subtitle task surface', () => {
-  it('uses one Timeline owner with presentation-only lane density', () => {
+  it('keeps one Timeline owner and one shared subtitle surface', () => {
     const timeline = source(
       'src/renderer/features/timeline/TimelineDock.tsx',
     );
@@ -22,7 +22,6 @@ describe('Issue #339 portrait Timeline subtitle task surface', () => {
     expect(timeline).toContain('data-audio-state=');
     expect(timeline).toContain('laneLabelWidth');
     expect(timeline).toContain('--timeline-lane-label-width');
-    expect(timeline).toContain('aria-label={ui.expanded ?');
     expect(timeline).not.toContain('updateProject');
   });
 

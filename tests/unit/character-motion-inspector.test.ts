@@ -79,7 +79,7 @@ function Harness() {
   const layerId = useSyncExternalStore(selectionStore.subscribe, selectionStore.getSelectedLayerId);
   return createElement(Fragment, null,
     createElement(CharacterMotionLane, { project: snapshot.project, shot: snapshot.project.shots[0]!, layerId, currentTimeMs: ui.currentTimeMs, pixelsPerMs: 1 }),
-    createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+    createElement<RightInspectorProps>(RightInspector, {  }),
   );
 }
 
@@ -179,8 +179,8 @@ it('puts root and part transforms before optional actions and retains the select
   const root = createRoot(element);
   try {
     await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true,
-      shellMode: 'landscape',
+
+
     })));
     const actions = () => element.querySelector<HTMLDetailsElement>('[data-testid="character-action-at-time"]')!;
     const transform = () => element.querySelector<HTMLDetailsElement>('[data-testid="right-inspector-transform-section"]')!;
@@ -421,7 +421,7 @@ it('follows the formal Part and Bone targets and returns to the same Character',
   const onPreview = vi.fn();
   try {
     await act(async () => root.render(createElement(AnimationCurveDraftDispatch.Provider, {
-      value: onPreview, children: createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+      value: onPreview, children: createElement<RightInspectorProps>(RightInspector, {  }),
     })));
     const bonePanel = element.querySelector<HTMLDetailsElement>('[data-testid="character-bone"]')!;
     expect(element.querySelector('[data-testid="character-part-transform-panel"]')).not.toBeNull();

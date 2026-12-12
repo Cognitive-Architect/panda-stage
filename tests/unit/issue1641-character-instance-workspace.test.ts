@@ -6,7 +6,7 @@ import { CharacterMotionService, CharacterPartAttachmentEventService, ProjectSch
 import { characterPartGroupPointerIssue } from '../../src/renderer/features/canvas/CanvasStage';
 import { ShotLayerListPanel } from '../../src/renderer/features/properties/ShotLayerListPanel';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock, type TimelineDockProps } from '../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import { selectionStore } from '../../src/renderer/stores/selectionStore';
@@ -58,7 +58,7 @@ it('shares Part and Bone sets across the mounted structure and formal timeline, 
   teardown = () => { act(() => root.unmount()); host.remove(); };
   act(() => root.render(createElement(Fragment, null,
     createElement(ShotLayerListPanel),
-    createElement(PendingDialoguePlacementProvider, null, createElement<TimelineDockProps>(TimelineDock, { presentation: 'desktop' })),
+    createElement(PendingDialoguePlacementProvider, null, createElement(TimelineDock)),
   )));
   const baseline = editorProjectStore.getSnapshot();
   const trackStack = () => host.querySelector('[data-testid=timeline-track-stack]')!;

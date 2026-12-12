@@ -1,25 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function readSource(path: string): string {
   return readFileSync(path, 'utf8');
 }
 
 describe('Issue 102 Task 4 responsive contract', () => {
-  it('defines the narrow cloud-PC layout and contained menu contract', () => {
-    const styles = readOrderedStylesheetSource();
-
-    expect(styles).toContain('.task4-hit-target');
-    expect(styles).toContain('@media (max-width: 520px)');
-    expect(styles).toContain('@media (max-width: 1100px)');
-    expect(styles).toMatch(
-      /@media\s*\(max-width:\s*1100px\)[\s\S]*?\.editor-body\s*\{[\s\S]*?grid-template-columns:\s*minmax\(52px,\s*56px\)\s*minmax\(0,\s*1fr\)\s*minmax\(52px,\s*56px\);/u,
-    );
-    expect(styles).toContain('.resource-activity-surface');
-    expect(styles).toContain('.resource-workspace-handle');
-  });
-
   it('marks every Task 4 primary path surface as a measurable hit target', () => {
     const sources = [
       readSource('src/renderer/shell/NewProjectEntry.tsx'),

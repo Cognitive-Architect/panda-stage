@@ -44,7 +44,7 @@ it('creates a real silent BGM arrangement from the Timeline and never applies a 
   detach = () => { act(() => root.unmount()); host.remove(); detach = undefined; };
   const preview = vi.fn();
   act(() => root.render(createElement(PendingDialoguePlacementProvider, null,
-    createElement<TimelineDockProps>(TimelineDock, { presentation: 'desktop', onPreviewCreativeIntent: preview }))));
+    createElement<TimelineDockProps>(TimelineDock, { onPreviewCreativeIntent: preview }))));
   const click = (selector: string) => act(() => host.querySelector<HTMLElement>(selector)!.click());
   const button = (text: string) => [...host.querySelectorAll<HTMLButtonElement>('form button')].find(el => el.textContent === text)!;
   click('[aria-label="安排待绑定BGM"]');

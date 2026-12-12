@@ -73,7 +73,7 @@ const open = (project: Project) => {
   act(() => {
     root.render(createElement(
       PendingDialoguePlacementProvider, null,
-      createElement<TimelineDockProps>(TimelineDock, { docked: true, presentation: 'desktop', panelVisible: true }),
+      createElement<TimelineDockProps>(TimelineDock, { panelVisible: true }),
     ));
   });
   click('timeline-spacer-toggle');

@@ -19,7 +19,7 @@ describe('Workbench command bar geometry contract', () => {
       shell.indexOf('data-testid="editor-body"'),
     );
     expect(shell.indexOf('<WorkbenchCommandBar')).toBeLessThan(
-      shell.indexOf('<LeftWorkspace'),
+      shell.indexOf('<ResourceActivityDock'),
     );
     expect(shell).toContain('<RecoveryCandidateBanner');
     expect(shell).toContain('<EditorWorkbench');

@@ -49,7 +49,7 @@ it('filters available actions, auditions on the formal Stage candidate without w
   const requirePreview = () => preview ?? (() => { throw new Error('Stage did not receive audition'); })();
   try {
     await act(async () => root.render(createElement(CanvasPropertyPreviewProvider, { children: [
-      createElement<RightInspectorProps>(RightInspector, { key: 'props', embedded: true, layerListDocked: true, shellMode: 'landscape' }),
+      createElement<RightInspectorProps>(RightInspector, { key: 'props', layerListDocked: true }),
       createElement(PreviewProbe, { key: 'preview' }),
     ] })));
     const details = host.querySelector<HTMLDetailsElement>('[data-testid="character-action-at-time"]')!;

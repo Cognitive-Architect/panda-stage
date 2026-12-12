@@ -266,7 +266,7 @@ it('registers the first action from the character list and protects a pending as
     shotStore.select(IDS.shot);
     selectionStore.select(layerId);
     timelineUiStore.seek(1_000, 3_000);
-    root.render(createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }));
+    root.render(createElement<RightInspectorProps>(RightInspector, {  }));
   });
   const inspectorAction = container.querySelector('[data-testid="character-action-at-time"]')!;
   expect(inspectorAction.querySelector('select')?.selectedOptions[0]?.textContent).toBe('挥手');

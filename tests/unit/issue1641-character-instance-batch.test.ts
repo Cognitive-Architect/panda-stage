@@ -53,7 +53,7 @@ it('shows a true mixed Part selection and previews and commits relative changes 
     .layers.find(l => l.id === fixture.layerId)!.characterPartOverrides?.[id]?.adjustment?.offsetX);
   try {
     await act(async () => root.render(createElement(CanvasPropertyPreviewProvider, { children: [
-      createElement<RightInspectorProps>(RightInspector, { key: 'inspector', embedded: true, layerListDocked: true, shellMode: 'landscape' }),
+      createElement<RightInspectorProps>(RightInspector, { key: 'inspector', layerListDocked: true }),
       createElement(PreviewProbe, { key: 'preview' }),
     ] })));
     const input = host.querySelector<HTMLInputElement>('[data-testid="character-instance-property-transform.offsetX"]')!;
@@ -133,7 +133,7 @@ it('keeps staged Bone tools at hand during multi-selection and respects base-rel
   const snapshot = editorProjectStore.getSnapshot();
   try {
     await act(async () => root.render(createElement<RightInspectorProps>(RightInspector, {
-      embedded: true, layerListDocked: true, shellMode: 'landscape',
+      layerListDocked: true,
     })));
     expect(host.querySelector('[data-testid="character-instance-property-transform.rotationDeg"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="character-professional-assembly-entry"]')).not.toBeNull();

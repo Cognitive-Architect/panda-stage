@@ -21,9 +21,7 @@ describe('Issue #328 portrait Assets cleanup', () => {
       'src/renderer/features/assets/AssetImportPanel.tsx',
     );
 
-    expect(dock).toContain('<AssetLibrary');
-    expect(dock).toContain('compactImport={docked}');
-    expect(dock).toContain('hideHeading={hideLocalActivityTabs}');
+    expect(dock).toMatch(/<AssetLibrary\b[\s\S]*?\bcompactImport\b/u);
     expect(assets).toContain('searchQuery');
     expect(assets).toContain('filterAssetLibraryItems');
     expect(assets).toContain('ASSET_LIBRARY_FILTERS');

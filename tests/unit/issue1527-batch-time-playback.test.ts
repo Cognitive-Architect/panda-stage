@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
-import { act, createElement, type ComponentType } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LayerMotionService, ProjectSchema, layerCompositeKeyTimes } from '../../src/domain';
 import { PendingDialoguePlacementProvider } from '../../src/renderer/features/timeline/PendingDialoguePlacement';
-import { TimelineDock, type TimelineDockProps } from '../../src/renderer/features/timeline/TimelineDock';
+import { TimelineDock } from '../../src/renderer/features/timeline/TimelineDock';
 import { timelineUiStore } from '../../src/renderer/features/timeline/timelineUiStore';
 import { dialogueSelectionStore } from '../../src/renderer/stores/dialogueSelectionStore';
 import { editorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
@@ -42,8 +42,8 @@ function fixture() {
 
 function render(status: 'idle' | 'preparing' | 'playing', panelVisible = true) {
   act(() => root!.render(createElement(PendingDialoguePlacementProvider, null,
-    createElement(TimelineDock as ComponentType<TimelineDockProps>,
-      { playbackStatus: status, presentation: 'desktop', panelVisible }))));
+    createElement(TimelineDock,
+      { playbackStatus: status, panelVisible }))));
 }
 
 function mount() {

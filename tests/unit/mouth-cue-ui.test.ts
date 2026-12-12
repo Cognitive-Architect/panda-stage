@@ -124,7 +124,7 @@ function Harness() {
       currentTimeMs: ui.currentTimeMs,
       pixelsPerMs: 0.2,
     }),
-    createElement<RightInspectorProps>(RightInspector, { embedded: true, shellMode: 'landscape' }),
+    createElement<RightInspectorProps>(RightInspector, {  }),
   );
 }
 

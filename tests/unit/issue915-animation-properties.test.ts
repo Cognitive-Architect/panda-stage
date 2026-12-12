@@ -208,7 +208,7 @@ describe('Issue #915 animation Properties', () => {
       timelineUiStore.seek(0, 3000);
       selectionStore.select(IDS.animationLayer);
       root.render(createElement<RightInspectorProps>(RightInspector, {
-        embedded: true, shellMode: 'landscape', layerListDocked: true,
+        layerListDocked: true,
       }));
     });
     const before = editorProjectStore.getSnapshot()!;
