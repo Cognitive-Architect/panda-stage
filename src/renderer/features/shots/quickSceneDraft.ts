@@ -27,12 +27,20 @@ export function readQuickSceneDrafts(
   const matches = new Map<number, QuickSceneDraft>();
   const used = new Set<string>();
   for (const keyOf of [(value: string) => value.trim() || null, identities]) {
-    const before = previous.map(row => keyOf(row.text));
-    const after = parts.map(keyOf);
-    for (const [index, key] of after.entries()) {
-      if (!key || matches.has(index) || after.indexOf(key) !== after.lastIndexOf(key)) continue;
-      const oldIndex = before.indexOf(key);
-      if (oldIndex < 0 || oldIndex !== before.lastIndexOf(key)) continue;
+    const unique = (values: readonly string[]) => {
+      const result = new Map<string, number | null>();
+      for (const [index, value] of values.entries()) {
+        const key = keyOf(value);
+        if (key) result.set(key, result.has(key) ? null : index);
+      }
+      return result;
+    };
+    const before = unique(previous.map(row => row.text));
+    const after = unique(parts);
+    for (const [key, index] of after) {
+      if (index === null || matches.has(index)) continue;
+      const oldIndex = before.get(key);
+      if (oldIndex == null) continue;
       const row = previous[oldIndex]!;
       if (!used.has(row.id)) {
         matches.set(index, row);

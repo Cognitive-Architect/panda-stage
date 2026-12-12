@@ -1,3 +1,4 @@
+import { findSceneTemplate, planTemplateScene } from './templateScene';
 import { PROJECT_HEIGHT, PROJECT_WIDTH, SHOT_MIN_DURATION_MS } from '../constants';
 import {
   applyStandingPlacement,
@@ -34,6 +35,7 @@ import {
 
 export interface SceneBlockOverrides {
   readonly included?: boolean;
+  readonly templateId?: string;
   readonly shotName?: string;
   readonly durationMs?: number;
   readonly background?: SceneBackgroundRef | 'skip';
@@ -83,6 +85,7 @@ export interface PlannedSceneBlock {
   readonly shotName: string;
   readonly durationMs: number;
   readonly createdShotId: string | null;
+  readonly templateId?: string;
   readonly background: ResolvedBackgroundMatch;
   readonly backgroundLayerId: string | null;
   readonly cast: readonly PlannedSceneCastItem[];
@@ -332,6 +335,14 @@ export function isAutoScenePlanStale(
     };
   }
 
+  if (currentProject !== plan.baseProject && plan.blocks.some(block => block.templateId)) {
+    const templates = currentProject.shotTemplates ?? [];
+    if (plan.blocks.some(block => block.templateId && !templates.some(template =>
+      template.id === block.templateId &&
+      JSON.stringify(template.snapshot) === JSON.stringify(plan.baseProject.shotTemplates?.find(original => original.id === template.id)?.snapshot)))) {
+      return { stale: true, reason: '镜头模板已变更，请刷新候选。' };
+    }
+  }
   const currentShotNames = new Set(
     currentProject.shots.map((shot) => normalizeSceneResourceName(shot.name)),
   );
@@ -452,7 +463,9 @@ export function planAutoScenes(
     };
     const included = blockOverride?.included ?? true;
     const shotName = (blockOverride?.shotName ?? draft.shotName).trim();
-    const durationMs = blockOverride?.durationMs ?? draft.durationMs;
+    const isTemplate = Boolean(draft.templateName || blockOverride?.templateId);
+    const template = isTemplate ? findSceneTemplate(project, draft, blockOverride) : undefined;
+    const durationMs = blockOverride?.durationMs ?? (template && !draft.durationExplicit ? template.snapshot.durationMs : draft.durationMs);
     const issues: AutoScenePlanIssue[] = [];
 
     const background = resolveBackgroundMatch(
@@ -596,6 +609,18 @@ export function planAutoScenes(
     // Execute official domain services on the candidate Project for this valid block.
     const previousCandidate = candidate;
     try {
+      if (isTemplate) {
+        if (!template) throw new Error('找不到所选模板，请重新选择；其他镜头可以继续生成。');
+        const serviceOptions = { createId: options.createId, now: options.now };
+        const planned = planTemplateScene(candidate, template, draft, blockOverride,
+          new ShotService(serviceOptions), new LayerService(serviceOptions), shotName);
+        candidate = planned.project;
+        createdShotIds.push(planned.block.createdShotId!);
+        batchShotNames.add(normalizedShotName);
+        applicableCount += 1;
+        plannedBlocks.push(planned.block);
+        continue;
+      }
       candidate = shotService.create(candidate, { name: shotName, durationMs });
       const createdShot = candidate.shots.at(-1)!;
       const shotId = createdShot.id;
@@ -917,6 +942,10 @@ export function applyAutoScenePlan(
       firstShotId: plan.createdShotIds[0]!,
       blocks: plan.blocks,
     };
+  }
+
+  if (plan.blocks.some(block => block.templateId)) {
+    return { ok: false, errorCode: 'STALE_PLAN', message: '工程已变更，请刷新含模板的候选。' };
   }
 
   // Re-apply resolved official IDs onto the updated currentProject (e.g. after

@@ -223,3 +223,8 @@
 .quick-scene-resource-options { max-height: 200px; overflow: auto; list-style: none; padding: 0; margin: 4px 0; }
 .quick-scene-resource-options button { display: flex; gap: 6px; align-items: center; }
 .quick-scene-resource-options img { object-fit: contain; }
+.quick-scene-template-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px;
+}
+.quick-scene-template-grid button { min-width: 0; overflow-wrap: anywhere; }
+.quick-scene-template-grid .shot-thumbnail { width: 100%; }

@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { ArrowDown, ArrowUp, Copy, Plus, Trash2 } from 'lucide-react';
 import { parseScriptSceneInput, SHOT_MIN_DURATION_MS } from '../../../domain';
 import { changeQuickSceneField, moveQuickSceneDraft, rebaseQuickSceneDirectives, suggestQuickSceneName, type QuickSceneDraft } from './quickSceneDraft';
@@ -17,7 +17,7 @@ interface Props {
 
 export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, included, onInclude, onSelect, onChange, createId }: Props) {
   const dragged = useRef<string | null>(null);
-  const drafts = rows.map(row => parseScriptSceneInput(row.text).blocks[0]);
+  const drafts = useMemo(() => rows.map(row => parseScriptSceneInput(row.text).blocks[0]), [rows]);
   const names = [...formalNames, ...drafts.flatMap(draft => draft ? [draft.shotName] : [])];
   const selectedIndex = rows.findIndex(row => row.id === selectedId);
   const selected = rows[selectedIndex];
@@ -54,7 +54,7 @@ export function QuickSceneDraftList({ rows, selectedId, disabled, formalNames, i
           }}>
           <input type="checkbox" aria-label={`纳入 ${name}`} checked={included(index + 1)}
             disabled={disabled} onChange={event => onInclude(index + 1, event.currentTarget.checked)} />
-          <button type="button" className="auto-scene-preview-trigger" onClick={() => onSelect(row.id)}>{name}</button>
+          <button type="button" className="auto-scene-preview-trigger" onClick={() => onSelect(row.id)}>{name}{drafts[index]?.templateName && <small> · 模板</small>}</button>
           {row.id === selectedId && <>
             <button type="button" aria-label="上移草稿" disabled={disabled || index === 0}
               onClick={() => onChange(rebaseQuickSceneDirectives(rows, moveQuickSceneDraft(rows, row.id, rows[index - 1]!.id, false)))}><ArrowUp aria-hidden size={14} /></button>

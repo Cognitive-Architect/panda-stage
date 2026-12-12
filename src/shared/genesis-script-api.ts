@@ -31,6 +31,7 @@ const SceneProp = z.discriminatedUnion('kind', [
 const ScenePoint = z.object({ x: z.number().finite(), y: z.number().finite() }).strict();
 export const GenesisSceneOverridesSchema = z.record(RowIndex, z.object({
   included: z.boolean().optional(),
+  templateId: Id.optional(),
   shotName: Name.optional(),
   durationMs: Ms.optional(),
   background: z.union([z.literal('skip'), SceneBackground]).optional(),

@@ -2,7 +2,7 @@ import { mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
-import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences } from '../../src/domain';
+import { collectGenesisSceneNeeds, evaluateShotAtTime, ProjectSchema, scanAssetReferences, ShotService } from '../../src/domain';
 import { evaluateExportShotAtTime } from '../../src/export-renderer/evaluateExportShotAtTime';
 import { ProjectService } from '../../src/main/services/ProjectService';
 import { AssetImportService } from '../../src/main/services/AssetImportService';
@@ -510,4 +510,46 @@ it('previews and saves a bounded script update without rebuilding or taking over
   if (!again.ok || !again.update) throw new Error(!again.ok ? again.message : 'Missing replay diff');
   expect(again.update.rows.some(row => row.status === 'add')).toBe(false);
   expect(again.update.changed).toBe(false);
+});
+
+it('persists a mixed quick batch with independent template copies and a real pending dialogue', async () => {
+  const { root, editor, projects, scripts, sync, capture } = await harness();
+  const controller = new GenesisActorCreationController(editor);
+  const service = new ShotService();
+  const existing = editor.getSnapshot()!.project.shots[0];
+  const withShot = existing ? editor.getSnapshot()!.project :
+    service.create(editor.getSnapshot()!.project, { name: '正式参考', durationMs: 2000 });
+  const source = withShot.shots[0]!;
+  editor.updateProject(service.saveShotTemplate(withShot, source.id, { name: '正式结构' }), '存为模板');
+  await sync();
+  const before = capture();
+  const template = before.project.shotTemplates!.at(-1)!;
+  const request = GenesisScriptPlanRequestSchema.parse({ ...before, pendingUnvoiced: true, scene: {
+    1: { templateId: template.id }, 3: { templateId: template.id }, 4: { included: false },
+  }, script: [
+    '镜头：甲\n模板：正式结构',
+    '镜头：排练\n背景：排练室\n出场：李四[整图]\n对白：李四：还没配音。\n表演：镜头时间=200ms｜淡入｜目标=角色1',
+    '镜头：乙\n模板：正式结构',
+    '镜头：留在草稿',
+  ].join('\n---\n') });
+  const plan = scripts.plan(request);
+  if (!plan.ok) throw new Error(plan.message);
+  expect(plan.plan.applicableBlockCount).toBe(3);
+  expect(await readdir(path.join(root, 'assets'))).toEqual([]);
+  expect(editor.getSnapshot()?.revision).toBe(before.baseRevision);
+  const history = editor.history.getSnapshot().undoCount;
+  const committed = await controller.startScript({ ...before, token: plan.token, allowPartialConfirm: true },
+    sync, args => scripts.commit(args), '快速创作混合批次', () => true);
+  if (!committed.ok) throw new Error(committed.message);
+  const reopened = (await projects.openReadOnly(root)).project;
+  const [first, second, third] = reopened.shots.slice(-3);
+  expect([first?.name, second?.name, third?.name]).toEqual(['甲', '排练', '乙']);
+  expect(first?.id).not.toBe(third?.id);
+  expect(second?.dialogues[0]).toMatchObject({ text: '还没配音。', startMs: 0, endMs: 0 });
+  expect(second?.dialogues[0]?.speakerLayerId).toBe(second?.timelineEvents[0]?.layerId);
+  expect(second?.audioClips).toHaveLength(0);
+  expect((await readdir(path.join(root, 'assets'))).length).toBeGreaterThan(0);
+  expect(editor.history.getSnapshot().undoCount).toBe(history + 1);
+  expect(editor.undo()).toBe(true);
+  expect(editor.getSnapshot()?.project.shots).toHaveLength(before.project.shots.length);
 });

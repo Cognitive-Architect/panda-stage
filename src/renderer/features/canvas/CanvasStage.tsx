@@ -3481,7 +3481,7 @@ export function CanvasStage({
                             const delta = event.currentTarget.position();
                             event.currentTarget.position({ x: 0, y: 0 });
                             if (scenePreviewStore.getSnapshot() !== activeScenePreview) return;
-                            activeScenePreview.placeLayer?.(layer.id, stageLayer.evaluated.x + delta.x, stageLayer.evaluated.y + delta.y);
+                            activeScenePreview.placeLayer?.(layer.id, layer.x + delta.x, layer.y + delta.y);
                           }}>{content}</Group>;
                         }
                         if (maskLayerEditing) {

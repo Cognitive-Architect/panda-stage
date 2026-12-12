@@ -1,3 +1,4 @@
+import { QuickSceneTemplates } from './QuickSceneTemplates';
 import { AssetAudioPreview } from '../assets/AssetAudioPreview';
 import { QuickScenePerformance } from './QuickScenePerformance';
 import { QuickSceneResourcePicker } from './QuickSceneResourcePicker';
@@ -16,6 +17,7 @@ import {
   listUsableBackgroundCandidates,
   listUsableCharacterCandidates,
   listUsablePropCandidates,
+  normalizeSceneResourceName,
   parseScriptPerformanceInput,
   parseScriptSceneInput,
   type SceneBlockOverrides,
@@ -27,6 +29,8 @@ import {
   type SceneDraftBlock,
   type ScenePlanOverrides,
   type ScenePropRef,
+  type ShotTemplate,
+  type Shot,
   type ScriptDialogueAudioOverride,
   type ScriptPerformanceBlockSummary,
   type ScriptPerformancePlan,
@@ -64,13 +68,16 @@ function retainQuickSceneChoices(before: string, after: string, choice: SceneBlo
         ? overrides?.[matches[0]!.index] : undefined;
       return selected === undefined ? [] : [[item.index, selected]];
     }));
+  const sameTemplateSlots = (old: readonly { name: string }[], current: readonly { name: string }[] | undefined) =>
+    previous?.templateName === next?.templateName && old.every((item, index) => item.name === current?.[index]?.name);
   return {
     included: choice.included,
+    templateId: previous?.templateName === next?.templateName ? choice.templateId : undefined,
     background: previous?.backgroundName === next?.backgroundName ? choice.background : undefined,
-    cast: remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
-    props: remap(previous?.props ?? [], next?.props ?? [], choice.props),
-    castPositions: remap(previous?.cast ?? [], next?.cast ?? [], choice.castPositions),
-    propPositions: remap(previous?.props ?? [], next?.props ?? [], choice.propPositions),
+    cast: previous?.templateName && sameTemplateSlots(previous.cast, next?.cast) ? choice.cast : remap(previous?.cast ?? [], next?.cast ?? [], choice.cast),
+    props: previous?.templateName && sameTemplateSlots(previous.props, next?.props) ? choice.props : remap(previous?.props ?? [], next?.props ?? [], choice.props),
+    castPositions: previous?.templateName && sameTemplateSlots(previous.cast, next?.cast) ? choice.castPositions : remap(previous?.cast ?? [], next?.cast ?? [], choice.castPositions),
+    propPositions: previous?.templateName && sameTemplateSlots(previous.props, next?.props) ? choice.propPositions : remap(previous?.props ?? [], next?.props ?? [], choice.propPositions),
     stance: previous?.stance.raw === next?.stance.raw ? choice.stance : undefined,
   };
 }
@@ -216,6 +223,7 @@ export function AutoScenePanel({
   const [drafts, setDrafts] = useState<readonly QuickSceneDraft[]>([]);
   const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [textMode, setTextMode] = useState(false);
+  const [templateBrowse, setTemplateBrowse] = useState(false);
   const [auditionRow, setAuditionRow] = useState<string | null>(null);
   const closeAudition = useCallback(() => setAuditionRow(null), []);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -418,6 +426,9 @@ export function AutoScenePanel({
   // read-only canvas preview. The script, configuration and selected preview
   // shot stay as a legal draft and are re-validated when the workspace returns.
   const workspaceSuspended = !active || !panelVisible || playbackActive;
+  useEffect(() => {
+    if (workspaceSuspended || submitting) closeAudition();
+  }, [closeAudition, submitting, workspaceSuspended]);
   const suspendReason = playbackActive
     ? '播放中暂不能生成，暂停后会恢复预览。'
     : '资源面板未显示，展开后会自动恢复预览。';
@@ -438,6 +449,11 @@ export function AutoScenePanel({
     setExcludedDirectiveIds([]);
     setSelectedPreviewIndex(null);
     setErrorMessage('');
+  };
+
+  const appendIncomingScript = (input: string) => {
+    const added = readQuickSceneDrafts(input, [], createQuickId);
+    changeDrafts(rebaseQuickSceneDirectives(added, [...drafts, ...added]));
   };
 
   const handleInputChange = (nextText: string): void => {
@@ -723,6 +739,55 @@ export function AutoScenePanel({
     changeDrafts(drafts.map(item => item.id === row.id ? { ...item, text: `${item.text.trimEnd()}\n${section}：\n${text}` } : item));
   };
 
+  const replaceQuickSectionLine = (blockIndex: number, section: '对白' | '表演', index: number, text: string) => {
+    const row = drafts[blockIndex - 1];
+    const local = row && parseScriptSceneInput(row.text).blocks[0]?.extraSections?.[section]?.[index];
+    if (!row || !local) return;
+    const lines = row.text.split('\n');
+    const lineIndex = local.lineNumber - 1;
+    const inline = lines[lineIndex]?.match(new RegExp(`^\\s*${section}\\s*[:：]\\s*`, 'u'))?.[0] ?? '';
+    lines[lineIndex] = inline + text;
+    changeDrafts(drafts.map(item => item.id === row.id ? { ...item, text: lines.join('\n') } : item));
+  };
+
+  const addTemplateDrafts = (template: ShotTemplate, baseName: string, count: number) => {
+    if (workspaceSuspended || submitting) return;
+    const names = new Set([...project?.shots.map(shot => shot.name) ?? [], ...drafts.flatMap(row =>
+      parseScriptSceneInput(row.text).blocks.map(block => block.shotName))].map(normalizeSceneResourceName));
+    const appended: QuickSceneDraft[] = [];
+    let charCount = rawInput.length;
+    let nextSuffix = 2;
+    let name = baseName;
+    for (let index = 0; index < count; index++) {
+      while (names.has(normalizeSceneResourceName(name))) name = `${baseName} ${nextSuffix++}`;
+      names.add(normalizeSceneResourceName(name));
+      const text = `镜头：${name}\n模板：${template.name}\n时长：${template.snapshot.durationMs}ms`;
+      charCount += text.length + 5;
+      if (genesis && charCount > 32_000) throw new Error('超出当前剧本文本容量，请分批添加镜头。');
+      appended.push({ id: createQuickId(), text });
+    }
+    changeDrafts([...drafts, ...appended]);
+    setSceneOverrides(current => ({ ...current, ...Object.fromEntries(appended.map((_, index) =>
+      [drafts.length + index + 1, { templateId: template.id }])) }));
+    setActiveDraftId(appended[0]?.id ?? null);
+    setTemplateBrowse(false);
+  };
+
+  const templateOperation = (operation: () => void) => {
+    if (workspaceSuspended || submitting || editorProjectStore.getProjectInstanceId() !== projectInstanceId) {
+      throw new Error('工程已切换或工作台已挂起。');
+    }
+    operation();
+  };
+
+  const previewTemplate = (shot: Shot) => {
+    if (!project || workspaceSuspended || submitting) return false;
+    const candidate = { ...project, shots: [shot] };
+    return genesis ? genesis.preview(candidate, shot.id) : scenePreviewStore.setPreview({
+      previewProject: candidate, previewShotId: shot.id, previewShotName: shot.name, shotIndex: 0, shotCount: 1,
+    });
+  };
+
   const handleRefreshStale = (): void => {
     setPinnedEntry(null);
     setRefreshNonce((n) => n + 1);
@@ -755,6 +820,19 @@ export function AutoScenePanel({
         <button type="button" className="auto-scene-secondary-btn" aria-pressed={!textMode} onClick={() => setTextMode(false)}>可视化</button>
         <button type="button" className="auto-scene-secondary-btn" aria-pressed={textMode} onClick={() => setTextMode(true)}>剧本文本</button>
       </div>}
+      {quick && !textMode && project && snapshot && <>
+        <button className="auto-scene-secondary-btn" type="button" aria-expanded={templateBrowse} disabled={workspaceSuspended || submitting}
+          onClick={() => {
+            if (templateBrowse && !genesis) scenePreviewStore.clear();
+            setTemplateBrowse(value => !value);
+          }}>镜头模板</button>
+        {templateBrowse && <QuickSceneTemplates project={project} projectRoot={snapshot.projectRoot}
+          currentShot={project.shots.find(shot => shot.id === shotStore.getCurrentShotId())}
+          disabled={workspaceSuspended || submitting} onPreview={previewTemplate} onAdd={addTemplateDrafts}
+          onSave={(shotId, name, audio) => templateOperation(() => { shotStore.saveShotTemplate(shotId, name, audio); })}
+          onRename={(templateId, name) => templateOperation(() => { shotStore.renameShotTemplate(templateId, name); })}
+          onDelete={templateId => templateOperation(() => { shotStore.deleteShotTemplate(templateId); })} />}
+      </>}
       {quick && !textMode && <QuickSceneDraftList rows={drafts} selectedId={selectedDraftId}
         disabled={!snapshot || submitting || workspaceSuspended} formalNames={project?.shots.map(shot => shot.name) ?? []}
         included={index => sceneOverrides[index]?.included !== false} createId={createQuickId}
@@ -768,7 +846,7 @@ export function AutoScenePanel({
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-example"
             disabled={!snapshot}
-            onClick={() => { setTextMode(true); handleInputChange(quick && rawInput.trim() ? `${rawInput}\n---\n${buildExampleTemplate(project)}` : buildExampleTemplate(project)); }}
+            onClick={() => { setTextMode(true); if (quick) appendIncomingScript(buildExampleTemplate(project)); else handleInputChange(buildExampleTemplate(project)); }}
             type="button"
           >
             填入示例
@@ -777,7 +855,7 @@ export function AutoScenePanel({
             className="auto-scene-secondary-btn"
             data-testid="auto-scene-fill-script-example"
             disabled={!snapshot}
-            onClick={() => { setTextMode(true); handleInputChange(quick && rawInput.trim() ? `${rawInput}\n---\n${buildScriptPerformanceExample(project)}` : buildScriptPerformanceExample(project)); }}
+            onClick={() => { setTextMode(true); if (quick) appendIncomingScript(buildScriptPerformanceExample(project)); else handleInputChange(buildScriptPerformanceExample(project)); }}
             type="button"
           >
             剧本示例
@@ -809,10 +887,10 @@ export function AutoScenePanel({
           const field = event.currentTarget;
           const replace = field.selectionStart === 0 && field.selectionEnd === rawInput.length;
           if (replace && rawInput.trim() && !window.confirm('以粘贴的剧本替换所有草稿？取消则追加。')) {
-            handleInputChange(`${rawInput}\n---\n${pasted}`);
+            appendIncomingScript(pasted);
             return;
           }
-          handleInputChange(!replace && rawInput.trim() ? `${rawInput}\n---\n${pasted}` : pasted);
+          if (replace) handleInputChange(pasted); else appendIncomingScript(pasted);
         }}
         placeholder={
           '镜头：排练室开场\n背景：排练室\n道具：圆凳\n出场：小明、小红[整图]\n站位：双人对话\n对白：\n小明：你好。\n表演：\n1｜抖动\n---\n镜头：第二镜头\n...'
@@ -881,7 +959,7 @@ export function AutoScenePanel({
             const selectedShot = activePlan.candidateProject?.shots.find(shot => shot.id === block.createdShotId);
             const thumbId = (kind: string, id: string) => kind === 'image' ? id : project?.animations.find(animation => animation.id === id)?.frames[0]?.assetId ?? undefined;
             const bind = (slot: 'background' | 'cast' | 'props', index = 0) =>
-              setSceneOverrides(current => applyQuickSceneBatch(drafts, current, block.blockIndex, slot, index));
+              setSceneOverrides(current => applyQuickSceneBatch(drafts, current, block.blockIndex, slot, index, activePlan.blocks.map(entry => entry.scene.draft)));
             const placement = (slot: 'castPositions' | 'propPositions', index: number, layerId: string | null) => {
               const layer = selectedShot?.layers.find(item => item.id === layerId);
               if (!quick || !layer) return null;
@@ -1179,6 +1257,8 @@ export function AutoScenePanel({
                               : {}),
                           });
                           const audio = readyAudioAssets.find(asset => asset.id === dialogueRow.audioMatch?.audioAssetId);
+                          const audioDuration = audio?.durationMs ?? 0;
+                          const audioHash = audio?.sha256;
                           const rangeStart = dialogueRow.audioMatch?.sourceStartMs ?? 0;
                           const rangeEnd = dialogueRow.audioMatch?.sourceEndMs ?? audio?.durationMs ?? 0;
                           return (
@@ -1228,6 +1308,25 @@ export function AutoScenePanel({
                                     : dialogueRow.dialogueId ? '待安排' : '未就绪'}
                                 </span>
                               </div>
+                              {quick && <details>
+                                <summary>编辑台词</summary>
+                                <form className="quick-scene-fields" onSubmit={event => {
+                                  event.preventDefault();
+                                  const data = new FormData(event.currentTarget);
+                                  const text = String(data.get('text') ?? '').replace(/[\r\n]+/gu, ' ').trim();
+                                  const speaker = String(data.get('speaker') ?? '');
+                                  if (!text || !speaker) return;
+                                  replaceQuickSectionLine(block.blockIndex, '对白',
+                                    blockSummary.dialogues.findIndex(row => row.draftRowId === dialogueRow.draftRowId), `${speaker}：${text}`);
+                                }}>
+                                  <label>说话人 <select name="speaker" disabled={workspaceSuspended || submitting} defaultValue={dialogueRow.speakerName}>
+                                    {[...new Set(['旁白', dialogueRow.speakerName, ...block.cast.filter(item => item.layerId).map(item => item.match.queryName)])].map(name =>
+                                      <option key={name}>{name}</option>)}
+                                  </select></label>
+                                  <input name="text" aria-label="台词内容" defaultValue={dialogueRow.text} required disabled={workspaceSuspended || submitting} />
+                                  <button type="submit" className="auto-scene-secondary-btn" disabled={workspaceSuspended || submitting}>更新台词</button>
+                                </form>
+                              </details>}
                               {quick && audio && snapshot && <details>
                                 <summary>配音范围与试听</summary>
                                 <div className="quick-scene-fields">
@@ -1240,7 +1339,7 @@ export function AutoScenePanel({
                                         const value = event.currentTarget.valueAsNumber;
                                         const start = field === 'sourceStartMs' ? value : rangeStart;
                                         const end = field === 'sourceEndMs' ? value : rangeEnd;
-                                        if (!Number.isSafeInteger(value) || start < 0 || end <= start || end > audio.durationMs) {
+                                        if (!Number.isSafeInteger(value) || start < 0 || end <= start || end > audioDuration) {
                                           event.currentTarget.value = String(field === 'sourceStartMs' ? rangeStart : rangeEnd);
                                           return;
                                         }
@@ -1252,9 +1351,9 @@ export function AutoScenePanel({
                                   <button type="button" className="auto-scene-secondary-btn" disabled={workspaceSuspended || submitting}
                                     onClick={() => setAuditionRow(dialogueRow.draftRowId)}>试听该段</button>
                                 </div>
-                                {!workspaceSuspended && auditionRow === dialogueRow.draftRowId &&
+                                {!workspaceSuspended && auditionRow === dialogueRow.draftRowId && audioHash &&
                                   <AssetAudioPreview key={`${audio.id}:${rangeStart}:${rangeEnd}`}
-                                    projectRoot={snapshot.projectRoot} assetId={audio.id} name={audio.name} sha256={audio.sha256}
+                                    projectRoot={snapshot.projectRoot} assetId={audio.id} name={audio.name} sha256={audioHash}
                                     startMs={rangeStart} endMs={rangeEnd} onClose={closeAudition} />}
                               </details>}
                               {!dialogueRow.audioClipId && (dialogueRow.status === 'scheduled' || (quick && dialogueRow.dialogueId)) && (
@@ -1340,6 +1439,29 @@ export function AutoScenePanel({
                                   ? '基础关键帧保留原位。' : '基础帧或与已有关键帧共用的位置保留原位。'}
                               </span>
                             ) : null}
+                            {quick && perfRow.issueCode === 'DIALOGUE_UNRESOLVED' && <details>
+                              <summary>改用镜头时间</summary>
+                              <form className="quick-scene-fields" onSubmit={event => {
+                                event.preventDefault();
+                                const data = new FormData(event.currentTarget);
+                                const time = Number(data.get('time'));
+                                const slot = String(data.get('target') ?? '');
+                                const parts = perfRow.raw.replace(/｜/gu, '|').split('|');
+                                if (!Number.isSafeInteger(time) || time < 0) return;
+                                const rest = parts.slice(1).filter(value => !/^\s*(锚点|偏移|anchor|offset|目标)\s*=/iu.test(value));
+                                replaceQuickSectionLine(block.blockIndex, '表演', blockSummary.performances.findIndex(row => row.directiveId === perfRow.directiveId),
+                                  [`镜头时间=${time}ms`, ...rest, ...(slot ? [`目标=${slot}`] : [])].join('｜'));
+                              }}>
+                                <label>开始（ms） <input name="time" type="number" min={0} step={1} required disabled={workspaceSuspended || submitting} /></label>
+                                <label>目标 <select name="target" disabled={workspaceSuspended || submitting}
+                                  required={perfRow.action !== 'camera-motion'}>
+                                  <option value="">{perfRow.action === 'camera-motion' ? '相机' : '选择舞台对象'}</option>
+                                  {block.cast.filter(item => item.layerId).map(item => <option key={`cast-${item.index}`} value={`角色${item.index + 1}`}>{item.match.queryName}</option>)}
+                                  {block.props.filter(item => item.layerId).map(item => <option key={`prop-${item.index}`} value={`道具${item.index + 1}`}>{item.match.queryName}</option>)}
+                                </select></label>
+                                <button type="submit" className="auto-scene-secondary-btn" disabled={workspaceSuspended || submitting}>使用镜头时间</button>
+                              </form>
+                            </details>}
                             {quick && overlaps.length > 0 && <button type="button" className="auto-scene-secondary-btn"
                               disabled={workspaceSuspended || submitting}
                               onClick={() => setExcludedDirectiveIds(current => [...new Set([...current, ...overlaps.map(row => row.directiveId)])])}
@@ -1419,7 +1541,8 @@ export function AutoScenePanel({
           onClick={() => void handleConfirm()}
           type="button"
         >
-          {activePlan?.hasIssues ? '确认生成合法子集' : '确认生成'}
+          {quick && activePlan?.performances.some(row => row.status === 'issue')
+            ? '生成并跳过未就绪动作' : activePlan?.hasIssues ? '确认生成合法子集' : '确认生成'}
           {activePlan && activePlan.applicableBlockCount > 0
             ? `（${activePlan.applicableBlockCount}）`
             : ''}

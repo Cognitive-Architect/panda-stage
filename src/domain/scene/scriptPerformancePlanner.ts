@@ -1068,8 +1068,11 @@ export function planScriptPerformance(
         // Apply the **snapped** span, never the raw request: re-planning 2800ms
         // +600ms against a shot that was only grown to the snapped 3375ms end
         // would look out of bounds even though the real keys fit.
-        const existingKeys = new Set(cameraShot.camera?.keys.map(key => key.timeMs));
-        if (presetPlan.keysToWrite.some(key => key.timeMs !== 0 && existingKeys.has(key.timeMs))) {
+        const existingKeys = new Map(cameraShot.camera?.keys.map(key => [key.timeMs, key]));
+        if (overrides.pendingUnvoiced && presetPlan.keysToWrite.some(key => {
+          const previous = existingKeys.get(key.timeMs);
+          return previous && JSON.stringify(previous) !== JSON.stringify(key);
+        })) {
           pushIssue('PROPERTY_CONFLICT', '运镜关键帧与已有动作重叠，保留已有动作。',
             { shotId: cameraShot.id, startMs: presetPlan.startTimeMs, endMs: presetPlan.rangeEndMs, property: 'camera' });
           continue;
@@ -1362,20 +1365,29 @@ export function planScriptPerformance(
           ? shotService.setDuration(candidate, shot.id, requiredEndMs)
           : candidate;
         const beforeShot = recipeProject.shots.find((s) => s.id === shot.id)!;
-        const beforeIds = new Set(beforeShot.timelineEvents.map((e) => e.id));
-        candidate = applyActionRecipe(
-          recipeProject,
-          matchedRecipe.id,
-          { shotId: shot.id, layerId, startMs },
-          bindings,
-        );
+        const beforeIds = new Set(beforeShot.timelineEvents.map(event => event.id));
+        const beforeLayer = beforeShot.layers.find(entry => entry.id === layerId);
+        const motionSteps = matchedRecipe.steps.some(step => step.kind === 'motion' && bindings[step.id] !== null);
+        const conflictingKey = beforeLayer && motionSteps && layerCompositeKeyTimes(beforeLayer)
+          .some(time => time > 0 && time >= rangeStartMs && time <= endMs);
+        if (overrides.pendingUnvoiced && conflictingKey) {
+          pushIssue('PROPERTY_CONFLICT', '配方会覆盖已有运动关键帧，已保留原表演。', { layerId, property: 'action-recipe', startMs: rangeStartMs, endMs });
+          continue;
+        }
+        const appliedRecipe = applyActionRecipe(recipeProject, matchedRecipe.id, { shotId: shot.id, layerId, startMs }, bindings);
+        const afterShot = appliedRecipe.shots.find(entry => entry.id === shot.id)!;
+        const added = afterShot.timelineEvents.filter(event => !beforeIds.has(event.id));
+        const afterById = new Map(afterShot.timelineEvents.map(event => [event.id, event]));
+        if (overrides.pendingUnvoiced && (beforeShot.timelineEvents.some(event =>
+          JSON.stringify(event) !== JSON.stringify(afterById.get(event.id))) || added.some(event =>
+          findPropertyOverlap(beforeShot.timelineEvents, event.layerId, propertyOfType(event.type), event.startMs, event.endMs)))) {
+          pushIssue('PROPERTY_CONFLICT', '配方与已有动作重叠，已保留原表演。', { layerId, property: 'action-recipe', startMs: rangeStartMs, endMs });
+          continue;
+        }
+        candidate = appliedRecipe;
         if (needsExtension) extendedForPerformanceByBlock.add(directive.blockIndex);
-        const afterShot = candidate.shots.find((s) => s.id === shot.id)!;
-        const createdIds = afterShot.timelineEvents
-          .filter((e) => !beforeIds.has(e.id))
-          .map((e) => e.id);
-        const beforeLayer = beforeShot.layers.find((entry) => entry.id === layerId);
-        const afterLayer = afterShot.layers.find((entry) => entry.id === layerId);
+        const createdIds = added.map(event => event.id);
+        const afterLayer = afterShot.layers.find(entry => entry.id === layerId);
         // Real per-property artifacts: a property key created at a timestamp
         // that already owned another property must still be claimed.
         const motionKeys = afterLayer

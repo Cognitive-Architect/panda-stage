@@ -3,7 +3,7 @@ import { SHOT_MIN_DURATION_MS } from '../constants';
 export const DEFAULT_AUTO_SCENE_DURATION_MS = 3_000;
 export const AUTO_SCENE_BLOCK_SEPARATOR = '---';
 
-const CORE_SCENE_FIELDS = ['镜头', '背景', '出场', '站位', '时长', '道具'] as const;
+const CORE_SCENE_FIELDS = ['镜头', '背景', '出场', '站位', '时长', '道具', '模板'] as const;
 export type AutoSceneField = (typeof CORE_SCENE_FIELDS)[number];
 
 export type AutoSceneStancePreset =
@@ -50,6 +50,7 @@ export interface SceneDraftBlock {
   /** 1-based block index in the structured input. */
   readonly index: number;
   readonly shotName: string;
+  readonly templateName?: string;
   readonly durationMs: number;
   readonly durationExplicit: boolean;
   /** Empty string or undefined means intentionally empty background. */
@@ -556,6 +557,7 @@ export function parseStructuredSceneBlocks(
     blocks.push({
       index: blockIndex,
       shotName: shotField.value,
+      ...(fields.get('模板')?.value ? { templateName: fields.get('模板')!.value } : {}),
       durationMs,
       durationExplicit,
       backgroundName,

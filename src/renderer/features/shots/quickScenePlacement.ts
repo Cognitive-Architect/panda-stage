@@ -1,4 +1,4 @@
-import { normalizeSceneResourceName, parseScriptSceneInput, type SceneBlockOverrides, type ScenePlanOverrides } from '../../../domain';
+import { normalizeSceneResourceName, parseScriptSceneInput, type SceneBlockOverrides, type SceneDraftBlock, type ScenePlanOverrides } from '../../../domain';
 import type { QuickSceneDraft } from './quickSceneDraft';
 
 type Slot = 'background' | 'cast' | 'props';
@@ -9,8 +9,10 @@ export function applyQuickSceneBatch<S extends Slot>(
   sourceBlock: number,
   slot: S,
   sourceIndex: number,
+  planned: readonly SceneDraftBlock[] = [],
 ): ScenePlanOverrides {
-  const blocks = drafts.map(row => parseScriptSceneInput(row.text).blocks[0]);
+  const byIndex = new Map(planned.map(block => [block.index, block]));
+  const blocks = drafts.map((row, index) => byIndex.get(index + 1) ?? parseScriptSceneInput(row.text).blocks[0]);
   const scene = blocks[sourceBlock - 1];
   const choice = overrides[sourceBlock];
   if (!scene || !choice) return overrides;
