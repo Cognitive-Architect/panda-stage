@@ -111,7 +111,7 @@ import { layerStore } from '../../stores/layerStore';
 import { useOpacityPreview } from '../../stores/opacityPreviewStore';
 import { useDepthPreview } from '../../stores/depthPreviewStore';
 import { useLayoutPreview } from '../../stores/layoutPreviewStore';
-import { useScenePreview } from '../../stores/scenePreviewStore';
+import { scenePreviewStore, useScenePreview } from '../../stores/scenePreviewStore';
 import {
   usePositionAuthoringSession,
   positionAuthoringSessionStore,
@@ -2636,6 +2636,7 @@ export function CanvasStage({
 
   const clearCanvasSelection = () => {
     if (armAssembly) return;
+    if (activeScenePreview) return;
     if (activeCharacterInstanceScope) selectionStore.selectCharacterPart(null);
     else selectionStore.clear();
   };
@@ -2839,7 +2840,7 @@ export function CanvasStage({
                   pointerEvents: 'none',
                 }}
               >
-                自动布景只读预览 · {activeScenePreview.previewShotName}（
+                {activeScenePreview.placeLayer ? '草稿布景' : '自动布景只读预览'} · {activeScenePreview.previewShotName}（
                 {activeScenePreview.shotIndex + 1}/{activeScenePreview.shotCount}）
               </div>
             ) : null}
@@ -3062,7 +3063,7 @@ export function CanvasStage({
                     onTap={clearCanvasSelection}
                     width={PROJECT_WIDTH}
                   />
-                  <Group listening={!cameraTool && !activeScenePreview}>
+                  <Group listening={!cameraTool && (!activeScenePreview || Boolean(activeScenePreview.placeLayer && !displayCamera))}>
                   {stageModel
                     ? [...stageModel.layers].sort((a, b) => compareCameraDrawingLayers(a.evaluated, b.evaluated)).map((stageLayer) => {
                         const { layer, render, visual } = stageLayer;
@@ -3197,6 +3198,8 @@ export function CanvasStage({
                                 onError: setInteractionStatus,
                               }
                             : undefined;
+                        const canPlaceDraft = Boolean(activeScenePreview?.placeLayer && !displayCamera &&
+                          !layer.locked && !render.isBackground && !stageLayer.evaluated.parentSpace);
                         const content = (
                           <StageLayerSpace key={render.id} space={stageLayer.evaluated.parentSpace} projection={displayCamera ? projection : undefined}>
                           <InteractiveSelectableLayer
@@ -3208,8 +3211,8 @@ export function CanvasStage({
                             selectedCharacterNodeId={selectedLayerId === layer.id ? selectedCharacterNodeId : null}
                             directEditingEnabled={!(pinWarpToolActive && selectedLayerId === layer.id) && !armAssembly && !cameraTool && !pickingParent && directEditingEnabledForStageLayer(stageLayer)}
                             inheritedSpace={Boolean(stageLayer.evaluated.parentSpace)}
-                            interactionDisabled={outsideInstance}
-                            onEnterCharacterInstance={instanceHasParts && !layer.locked ? enterCharacterInstance : undefined}
+                            interactionDisabled={outsideInstance || Boolean(activeScenePreview && !canPlaceDraft)}
+                            onEnterCharacterInstance={!activeScenePreview && instanceHasParts && !layer.locked ? enterCharacterInstance : undefined}
                             image={image}
                             images={currentReadyImages}
                             imagesByResourceKey={imageState.imagesByResourceKey}
@@ -3402,6 +3405,7 @@ export function CanvasStage({
                             }}
                             onError={setInteractionStatus}
                             onSelect={(layerId, nodeId) => {
+                              if (activeScenePreview) return;
                               if (pickingParent) {
                                 try {
                                   layerStore.setParent(pickingParent.childId, layerId, timelineUiStore.getSnapshot().currentTimeMs);
@@ -3472,6 +3476,15 @@ export function CanvasStage({
                           />
                           </StageLayerSpace>
                         );
+                        if (canPlaceDraft && activeScenePreview) {
+                          return <Group key={render.id} draggable onDragEnd={event => {
+                            if (event.target !== event.currentTarget) return;
+                            const delta = event.currentTarget.position();
+                            event.currentTarget.position({ x: 0, y: 0 });
+                            if (scenePreviewStore.getSnapshot() !== activeScenePreview) return;
+                            activeScenePreview.placeLayer?.(layer.id, layer.x + delta.x, layer.y + delta.y);
+                          }}>{content}</Group>;
+                        }
                         if (maskLayerEditing) {
                           // The mask Layer is authoring-only output, but stays
                           // selectable/editable on the Canvas as a dimmed aid.

@@ -17,6 +17,7 @@ export interface ScenePreviewSnapshot {
   readonly previewShotName: string;
   readonly shotIndex: number;
   readonly shotCount: number;
+  readonly placeLayer?: (layerId: string, x: number, y: number) => void;
 }
 
 export interface ScenePreviewDependencies {
@@ -55,6 +56,7 @@ export class ScenePreviewStore {
     readonly previewShotName: string;
     readonly shotIndex: number;
     readonly shotCount: number;
+    readonly placeLayer?: (layerId: string, x: number, y: number) => void;
   }): boolean {
     const editor = this.dependencies.editorStore.getSnapshot();
     const projectInstanceId =
@@ -80,6 +82,8 @@ export class ScenePreviewStore {
       previewShotName: input.previewShotName,
       shotIndex: input.shotIndex,
       shotCount: input.shotCount,
+      placeLayer: input.placeLayer,
+
     };
     this.emit();
     return true;

@@ -89,7 +89,8 @@ export class GenesisScriptService {
         candidateBase = { ...candidateBase, assets: [...candidateBase.assets, asset] };
         return asset;
       };
-      const needs = collectGenesisSceneNeeds(candidateBase, request.script, request.scene, request.defaultDurationMs);
+      const needs = collectGenesisSceneNeeds(candidateBase, request.script, request.scene,
+        request.defaultDurationMs, request.retainInvalidHeaderDrafts);
       for (const need of needs) {
         if (need.kind === 'actor') {
           const key = `${need.actor.template}:${need.actor.color}`;
@@ -121,12 +122,14 @@ export class GenesisScriptService {
       const scriptSource = request.update && request.project.genesisScriptSources?.find(item => item.id === request.update?.sourceId);
       const baseOptions = {
         previousDialogueRows: request.previousDialogueRows,
+        previousDialogueRowsAreMapped: request.previousDialogueRowsAreMapped,
         defaultDurationMs: request.defaultDurationMs,
         speechPace: request.speechPace ?? scriptSource?.speechPace,
         extendShotForPerformance: request.extendShotForPerformance,
         bindSpeakerInstances: true,
         createDraftRowId: randomUUID,
-        overrides: { scene: request.scene, audioByDraftRowId: request.audioByDraftRowId,
+        overrides: { scene: request.scene, pendingUnvoiced: request.pendingUnvoiced,
+          retainInvalidHeaderDrafts: request.retainInvalidHeaderDrafts, audioByDraftRowId: request.audioByDraftRowId,
           dialogueDurationByDraftRowId: request.dialogueDurationByDraftRowId, excludedDirectiveIds: request.excludedDirectiveIds },
       };
       // Both CLI ordinal options and UI stable row options feed the same planning seam.

@@ -1,3 +1,4 @@
+import { describeTemplateScene, findSceneTemplate, planTemplateScene } from './templateScene';
 import { PROJECT_HEIGHT, PROJECT_WIDTH, SHOT_MIN_DURATION_MS } from '../constants';
 import {
   applyStandingPlacement,
@@ -14,6 +15,7 @@ import { LayerService } from '../services/LayerService';
 import { ShotService } from '../services/ShotService';
 import {
   parseStructuredSceneBlocks,
+  parseSceneStance,
   type ParseStructuredSceneOptions,
   type SceneDraftBlock,
   type SceneManualPoint,
@@ -33,6 +35,7 @@ import {
 
 export interface SceneBlockOverrides {
   readonly included?: boolean;
+  readonly templateId?: string;
   readonly shotName?: string;
   readonly durationMs?: number;
   readonly background?: SceneBackgroundRef | 'skip';
@@ -43,6 +46,10 @@ export interface SceneBlockOverrides {
     >
   >;
   readonly props?: Readonly<Record<number, ScenePropRef | 'skip'>>;
+  readonly castPositions?: Readonly<Record<number, SceneManualPoint>>;
+  readonly propPositions?: Readonly<Record<number, SceneManualPoint>>;
+  /** Explicit GUI preset choice; when present it replaces textual coordinates. */
+  readonly stance?: string;
 }
 
 /** Overrides are indexed against the scene input of this planning request. */
@@ -78,6 +85,7 @@ export interface PlannedSceneBlock {
   readonly shotName: string;
   readonly durationMs: number;
   readonly createdShotId: string | null;
+  readonly templateId?: string;
   readonly background: ResolvedBackgroundMatch;
   readonly backgroundLayerId: string | null;
   readonly cast: readonly PlannedSceneCastItem[];
@@ -327,6 +335,14 @@ export function isAutoScenePlanStale(
     };
   }
 
+  if (currentProject !== plan.baseProject && plan.blocks.some(block => block.templateId)) {
+    const templates = currentProject.shotTemplates ?? [];
+    if (plan.blocks.some(block => block.templateId && !templates.some(template =>
+      template.id === block.templateId &&
+      JSON.stringify(template.snapshot) === JSON.stringify(plan.baseProject.shotTemplates?.find(original => original.id === template.id)?.snapshot)))) {
+      return { stale: true, reason: '镜头模板已变更，请刷新候选。' };
+    }
+  }
   const currentShotNames = new Set(
     currentProject.shots.map((shot) => normalizeSceneResourceName(shot.name)),
   );
@@ -438,11 +454,18 @@ export function planAutoScenes(
   let skippedCount = 0;
   let blockedCount = 0;
 
-  for (const draft of draftBlocks) {
-    const blockOverride = overrides[draft.index];
+  for (const sourceDraft of draftBlocks) {
+    const blockOverride = overrides[sourceDraft.index];
+    const draft = blockOverride?.stance === undefined ? sourceDraft : {
+      ...sourceDraft, stance: parseSceneStance(blockOverride.stance),
+      cast: sourceDraft.cast.map(entry => ({ ...entry, explicitPosition: undefined })),
+      props: sourceDraft.props.map(entry => ({ ...entry, explicitPosition: undefined })),
+    };
     const included = blockOverride?.included ?? true;
     const shotName = (blockOverride?.shotName ?? draft.shotName).trim();
-    const durationMs = blockOverride?.durationMs ?? draft.durationMs;
+    const isTemplate = Boolean(draft.templateName || blockOverride?.templateId);
+    const template = isTemplate ? findSceneTemplate(project, draft, blockOverride) : undefined;
+    const durationMs = blockOverride?.durationMs ?? (template && !draft.durationExplicit ? template.snapshot.durationMs : draft.durationMs);
     const issues: AutoScenePlanIssue[] = [];
 
     const background = resolveBackgroundMatch(
@@ -458,11 +481,12 @@ export function planAutoScenes(
       });
     }
 
+    const displayDraft = template ? describeTemplateScene(project, template.snapshot, draft) : draft;
     const castDrafts: {
       index: number;
       match: ResolvedCharacterMatch;
       explicitPosition?: SceneManualPoint;
-    }[] = draft.cast.map((entry, idx) => {
+    }[] = displayDraft.cast.map((entry, idx) => {
       const match = resolveCharacterMatch(
         project,
         entry.index,
@@ -471,8 +495,8 @@ export function planAutoScenes(
         blockOverride?.cast?.[entry.index],
       );
       const explicitPosition =
-        entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
-      if (match.message && match.status !== 'skipped') {
+        blockOverride?.castPositions?.[entry.index] ?? entry.explicitPosition ?? draft.stance.explicitPositions?.[idx];
+      if (!template && match.message && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
           scope: 'cast',
@@ -491,14 +515,14 @@ export function planAutoScenes(
       index: number;
       match: ResolvedPropMatch;
       explicitPosition?: SceneManualPoint;
-    }[] = draft.props.map((entry) => {
+    }[] = displayDraft.props.map((entry) => {
       const match = resolvePropMatch(
         project,
         entry.index,
         entry.name,
         blockOverride?.props?.[entry.index],
       );
-      if (match.message && match.status !== 'matched' && match.status !== 'skipped') {
+      if (!template && match.message && match.status !== 'matched' && match.status !== 'skipped') {
         issues.push({
           severity: 'warning',
           scope: 'prop',
@@ -506,18 +530,15 @@ export function planAutoScenes(
           message: match.message,
         });
       }
-      return {
-        index: entry.index,
-        match,
-        ...(entry.explicitPosition ? { explicitPosition: entry.explicitPosition } : {}),
-      };
+      const explicitPosition = blockOverride?.propPositions?.[entry.index] ?? entry.explicitPosition;
+      return { index: entry.index, match, ...(explicitPosition ? { explicitPosition } : {}) };
     });
 
     if (!included) {
       skippedCount += 1;
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: false,
         applicable: false,
         shotName,
@@ -535,19 +556,16 @@ export function planAutoScenes(
     }
 
     // Block-level fatal checks: empty/conflicting shot name or invalid duration.
-    let blockBlocked = false;
+    let blockBlocked = Boolean(draft.invalidHeader);
     const normalizedShotName = normalizeSceneResourceName(shotName);
-    if (!shotName) {
+    if (!blockBlocked && !shotName) {
       issues.push({
         severity: 'error',
         scope: 'block',
         message: `镜头 ${draft.index} 名称不能为空。`,
       });
       blockBlocked = true;
-    } else if (
-      existingShotNames.has(normalizedShotName) ||
-      batchShotNames.has(normalizedShotName)
-    ) {
+    } else if (!blockBlocked && (existingShotNames.has(normalizedShotName) || batchShotNames.has(normalizedShotName))) {
       issues.push({
         severity: 'error',
         scope: 'block',
@@ -569,7 +587,7 @@ export function planAutoScenes(
       blockedCount += 1;
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: true,
         applicable: false,
         shotName,
@@ -589,6 +607,18 @@ export function planAutoScenes(
     // Execute official domain services on the candidate Project for this valid block.
     const previousCandidate = candidate;
     try {
+      if (isTemplate) {
+        if (!template) throw new Error('找不到所选模板，请重新选择；其他镜头可以继续生成。');
+        const serviceOptions = { createId: options.createId, now: options.now };
+        const planned = planTemplateScene(candidate, template, draft, blockOverride,
+          new ShotService(serviceOptions), new LayerService(serviceOptions), shotName);
+        candidate = planned.project;
+        createdShotIds.push(planned.block.createdShotId!);
+        batchShotNames.add(normalizedShotName);
+        applicableCount += 1;
+        plannedBlocks.push(planned.block);
+        continue;
+      }
       candidate = shotService.create(candidate, { name: shotName, durationMs });
       const createdShot = candidate.shots.at(-1)!;
       const shotId = createdShot.id;
@@ -816,7 +846,7 @@ export function planAutoScenes(
       });
       plannedBlocks.push({
         blockIndex: draft.index,
-        draft,
+        draft: displayDraft,
         included: true,
         applicable: false,
         shotName,
@@ -912,6 +942,10 @@ export function applyAutoScenePlan(
     };
   }
 
+  if (plan.blocks.some(block => block.templateId)) {
+    return { ok: false, errorCode: 'STALE_PLAN', message: '工程已变更，请刷新含模板的候选。' };
+  }
+
   // Re-apply resolved official IDs onto the updated currentProject (e.g. after
   // an unrelated non-conflicting edit) while preserving identical placement.
   const resolvedOverrides: Record<number, SceneBlockOverrides> = {};
@@ -943,6 +977,8 @@ export function applyAutoScenePlan(
       background: block.background.selectedRef,
       cast: castOverrides,
       props: propOverrides,
+      castPositions: Object.fromEntries(block.cast.flatMap(item => item.explicitPosition ? [[item.index, item.explicitPosition]] : [])),
+      propPositions: Object.fromEntries(block.props.flatMap(item => item.explicitPosition ? [[item.index, item.explicitPosition]] : [])),
     };
   }
 

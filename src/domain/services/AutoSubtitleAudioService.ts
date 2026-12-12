@@ -441,6 +441,7 @@ export function reconcileDialogueDraftRows(
   previousRows: readonly StableDialogueDraftRow[],
   nextSeeds: readonly DialogueDraftRowSeed[],
   createDraftRowId?: () => string,
+  explicitLineMapping = false,
 ): StableDialogueDraftRow[] {
   const existingIds = new Set(previousRows.map((row) => row.draftRowId));
   let maxNumericSuffix = previousRows.length;
@@ -472,10 +473,21 @@ export function reconcileDialogueDraftRows(
     return id;
   };
 
-  const available = new Set<number>(previousRows.map((_, index) => index));
+  const available = new Set<number>(explicitLineMapping ? [] : previousRows.map((_, index) => index));
   const matchedPrevious: Array<StableDialogueDraftRow | null> = nextSeeds.map(
     () => null,
   );
+
+  if (explicitLineMapping) {
+    // Quick creation has already reconciled identities within stable drafts.
+    // Matching again by global speaker/text would steal identical cues from another shot.
+    const byLine = new Map(previousRows.map(row => [row.sourceLineNumber, row]));
+    nextSeeds.forEach((seed, index) => {
+      const previous = byLine.get(seed.sourceLineNumber);
+      if (previous && previous.logicalOrdinal === seed.logicalOrdinal && previous.text === seed.text &&
+          dialogueDraftSpeakerKey(previous) === dialogueDraftSpeakerKey(seed)) matchedPrevious[index] = previous;
+    });
+  }
 
   // Pass 0: portable manifest lineKey is the strongest cross-session identity;
   // it survives reorder and single-line text edits.

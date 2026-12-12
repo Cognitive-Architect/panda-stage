@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { GenesisScriptPlanResponse, GenesisScriptUpdateSelection } from '../../../shared/genesis-script-api';
+import type { GenesisScriptCommitResponse, GenesisScriptPlanResponse, GenesisScriptUpdateSelection } from '../../../shared/genesis-script-api';
 import type { GenesisScriptUpdateRow } from '../../../domain/scene/genesisScriptUpdate';
 import type { EditorProjectSnapshot } from '../../stores/EditorProjectStore';
 import { editorProjectStore } from '../../stores/EditorProjectStore';
@@ -15,15 +15,17 @@ const STATUS: Record<GenesisScriptUpdateRow['status'], string> = {
 };
 const canApply = (row: GenesisScriptUpdateRow) => row.status === 'add' || row.status === 'update' || row.status === 'remove';
 
-export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, setScript, back, done }: {
+export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, initialScript, back, done }: {
   snapshot: EditorProjectSnapshot; actions: GenesisScriptActions; disabled: boolean;
-  script: string; setScript: (script: string) => void; back: () => void; done: () => void;
+  initialScript: string; back: () => void; done: () => void;
 }) {
+  const [script, setScript] = useState(initialScript);
   const [request, setRequest] = useState<GenesisScriptUpdateSelection>({ sourceId: '' });
   const [preview, setPreview] = useState<{ result: Preview; snapshot: EditorProjectSnapshot; script: string; author: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const generation = useRef(0);
+  const operation = useRef(false);
   const instanceId = editorProjectStore.getProjectInstanceId();
   const sources = snapshot.project.genesisScriptSources ?? [];
   const source = sources.find(row => row.id === request.sourceId);
@@ -40,8 +42,9 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, 
   useEffect(() => { if (disabled) scenePreviewStore.clear(); }, [disabled]);
 
   async function plan() {
-    if (busy || disabled || !source || instanceId === null || !script.trim()) return;
+    if (operation.current || busy || disabled || !source || instanceId === null || !script.trim()) return;
     const token = ++generation.current;
+    operation.current = true;
     setBusy(true); setError('');
     scenePreviewStore.clear();
     try {
@@ -57,27 +60,36 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, 
     } catch (error) {
       if (token === generation.current) setError(error instanceof Error ? error.message : '无法预览差异。');
     } finally {
-      if (token === generation.current) setBusy(false);
+      if (token === generation.current) { operation.current = false; setBusy(false); }
     }
   }
 
   async function commit() {
-    if (busy || disabled || stale || !result?.update?.changed || !source || instanceId === null ||
+    if (operation.current || busy || disabled || stale || !result?.update?.changed || !source || instanceId === null ||
       editorProjectStore.getSnapshot() !== snapshot || editorProjectStore.getProjectInstanceId() !== instanceId) return;
+    operation.current = true;
     setBusy(true); setError('');
+    const token = generation.current;
+    const live = () => token === generation.current && editorProjectStore.getProjectInstanceId() === instanceId;
+    const settled = (response: GenesisScriptCommitResponse) => {
+      if (!live() || !operation.current || (!response.ok && response.uncertain)) return;
+      operation.current = false;
+      setBusy(false);
+      if (!response.ok) setError(response.message);
+      else if (response.changed === false) setError('没有需要保存的改动。');
+      else setPreview(undefined);
+    };
     try {
       const response = await actions.commit({ projectRoot: snapshot.projectRoot, project: snapshot.project, script,
         baseRevision: snapshot.revision, openInstanceId: instanceId, token: result.token, allowPartialConfirm: true,
         updateSourceId: source.id,
       }, '增量更新剧本', id => {
+        if (!live()) return false;
         scenePreviewStore.clear(); shotStore.select(id); done(); return true;
-      });
-      if (!response.ok && !response.uncertain) setError(response.message);
-      else if (response.ok && response.changed === false) setError('没有需要保存的改动。');
+      }, settled);
+      settled(response);
     } catch (error) {
-      setError(error instanceof Error ? error.message : '无法保存剧本更新。');
-    } finally {
-      setBusy(false);
+      settled({ ok: false, message: error instanceof Error ? error.message : '无法保存剧本更新。' });
     }
   }
 
@@ -110,8 +122,8 @@ export function GenesisScriptUpdatePanel({ snapshot, actions, disabled, script, 
       </select></label>
     </div>
     <textarea aria-label="更新后的剧本" className="auto-scene-input" rows={8} value={script}
-      onChange={event => { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId }); setScript(event.target.value); }}
-      readOnly={busy} />
+      onChange={event => { if (!operation.current) { scenePreviewStore.clear(); setPreview(undefined); setRequest({ sourceId: request.sourceId }); setScript(event.target.value); } }}
+      readOnly={busy || disabled} />
     <div className="auto-scene-toolbar-actions">
       <button type="button" className="auto-scene-secondary-btn" onClick={() => void plan()}
         disabled={disabled || busy || !source || !script.trim()}>{stale ? '重新预览差异' : '预览差异'}</button>

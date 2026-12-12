@@ -528,7 +528,7 @@ export function ResourceActivityDock({
     activeActivity === 'shots'
       ? shotView !== 'list'
         ? {
-            label: '返回镜头列表',
+            label: shotView === 'auto-scene' ? '暂挂草稿并返回镜头列表' : '返回镜头列表',
             onClick: () => setShotView('list'),
           }
         : {
@@ -713,7 +713,7 @@ export function ResourceActivityDock({
               }}>
               <DecorativeIcon icon={LayoutTemplate} size={16} />
             </button> : null}
-            {shotView === 'list' ? <button type="button" aria-label="自动布景" title="自动布景"
+            {shotView === 'list' ? <button type="button" aria-label="快速创作" title="快速创作"
               data-testid="resource-shot-auto-scene" onClick={() => setShotView('auto-scene')}>
               <DecorativeIcon icon={WandSparkles} size={16} />
             </button> : null}
@@ -822,7 +822,7 @@ export function ResourceActivityDock({
                 )}
               {activeActivity === 'shots' && shotView === 'list' ? (
                 <button
-                  aria-label="自动布景"
+                  aria-label="快速创作"
                   className="resource-activity-fla-action"
                   data-resource-action="shots-auto-scene"
                   data-testid="resource-shot-auto-scene"
@@ -832,7 +832,7 @@ export function ResourceActivityDock({
                   }}
                   type="button"
                 >
-                  <span>自动布景</span>
+                  <span>快速创作</span>
                 </button>
               ) : null}
               {showLandscapeAssetActionGroup ? (
