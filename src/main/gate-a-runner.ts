@@ -23,6 +23,7 @@ const CONFIG = {
   durationMs: 3_000,
   fps: 24 as const,
 };
+const EXPECTED_DURATION_SECONDS = CONFIG.durationMs / 1_000;
 const PROBE_AUDIO_CLIP = {
   clipId: '70000000-0000-4000-8000-000000000660',
   assetId: '10000000-0000-4000-8000-000000000660',
@@ -193,7 +194,8 @@ async function verifyChromiumPlayback(mediaPath: string): Promise<{
     if (
       result.videoWidth !== 1_920 ||
       result.videoHeight !== 1_080 ||
-      Math.abs(result.durationSeconds - 3.4) > 0.08 ||
+      !Number.isFinite(result.durationSeconds) ||
+      Math.abs(result.durationSeconds - EXPECTED_DURATION_SECONDS) > 0.08 ||
       result.muted ||
       result.advancedSeconds < 0.3
     ) {
@@ -293,9 +295,6 @@ export async function runPackagedGateA(
       hiddenWindowManager.markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
       hiddenWindowManager.markFrameFailed(senderId, payload),
-    startFullProbe: () => {
-      throw new Error('Gate A does not accept renderer-started exports.');
-    },
     cancelExport: (jobId) => ({
       jobId,
       accepted: service.cancelJob(jobId),
@@ -351,9 +350,9 @@ export async function runPackagedGateA(
         audioCodecName: 'aac',
         audioSampleRate: 48_000,
         audioChannels: 1,
-        videoDurationSeconds: 3,
-        audioDurationSeconds: 3,
-        formatDurationSeconds: 3,
+        videoDurationSeconds: EXPECTED_DURATION_SECONDS,
+        audioDurationSeconds: EXPECTED_DURATION_SECONDS,
+        formatDurationSeconds: EXPECTED_DURATION_SECONDS,
         durationToleranceSeconds: 0.05,
       });
       const timing = await adapter.analyzeAudioTiming(outputPath);

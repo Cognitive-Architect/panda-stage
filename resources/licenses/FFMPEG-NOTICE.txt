@@ -25,7 +25,8 @@ https://www.gnu.org/licenses/gpl-3.0.txt
 
 The exact package versions and integrity hashes are recorded in pnpm-lock.yaml.
 The packaged executable SHA-256 values and reported version/configuration are
-recorded by scripts/verify-gate-a.cjs in docs/evidence/gate-a/results.json.
+recorded by scripts/verify-gate-a.cjs in dist/verification/gate-a/results.json.
+The archived Gate A run is linked from docs/test-receipts/GATE-A.md.
 
 Panda Stage invokes these programs as separate processes. The programs remain
 copyright their respective authors and are provided under their stated terms.

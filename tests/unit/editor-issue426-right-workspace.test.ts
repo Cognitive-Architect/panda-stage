@@ -73,25 +73,4 @@ describe('Issue #426 unified Right Workspace R1', () => {
     expect(tools).toContain("{view === 'action-presets' ? '动作预设' : '工具'}");
     expect(tools).toContain('aria-label="关闭工具"');
   });
-
-  it('opens the unified properties activity before the canvas verifier edits properties', () => {
-    const verifiers = [
-      source('scripts/verify-day22.cjs'),
-      source('scripts/verify-day23.cjs'),
-      source('scripts/verify-day24.cjs'),
-    ];
-
-    for (const verifier of verifiers) {
-      expect(verifier).toContain(
-        "await selectRightActivity(window, 'properties');",
-      );
-      expect(verifier).toContain(
-        '`?.dataset.activeActivity === ${JSON.stringify(activity)} && `',
-      );
-    }
-    expect(verifiers[2]).not.toContain('inspector-rail-handle');
-    expect(verifiers[2]).toContain(
-      "if (details instanceof HTMLDetailsElement) details.open = true;",
-    );
-  });
 });

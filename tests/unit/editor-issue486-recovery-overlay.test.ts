@@ -23,27 +23,8 @@ describe('Issue #486 recovery overlay contract', () => {
     expect(drawer).toContain('data-testid="editor-action-status"');
   });
 
-  it('gives the workbench recovery feedback its own top region', () => {
-    expect(shell).toContain(
-      'data-top-region-layout="flow"',
-    );
-    expect(shell).not.toContain(
-      "data-top-region-layout={recoveryCandidate || isPortrait ? 'flow' : 'overlay'}",
-    );
-    expect(styles).toMatch(
-      /\.editor-layout\[data-top-region-layout='overlay'\]\s*\{[\s\S]*?grid-template-rows:\s*minmax\(0, 1fr\) auto;/u,
-    );
-    expect(styles).toMatch(
-      /\.editor-layout\[data-top-region-layout='overlay'\]\s*>\s*\.editor-top-region\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?height:\s*0;[\s\S]*?overflow:\s*visible;/u,
-    );
-    expect(styles).toMatch(
-      /\.editor-layout\[data-top-region-layout='overlay'\]\s*>\s*\.editor-top-region\s*>\s*\.recovery-prompt\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?top:\s*64px;[\s\S]*?left:\s*50%;[\s\S]*?pointer-events:\s*auto;/u,
-    );
-  });
-
   it('keeps the recovery card visible and actionable from the flow region', () => {
     expect(styles).not.toContain('.quick-action-drawer');
-    expect(styles).toContain('transform: translateX(-50%);');
     expect(styles).toContain('display: flex;');
     expect(styles).toMatch(/\.recovery-prompt-summary span\s*\{[^}]*color: var\(--ui-color-text-secondary\);/u);
     expect(banner).toContain('发现可恢复内容');

@@ -13,9 +13,9 @@
  *   - Hashes are deterministic; duplicates are deduplicated by SHA-256.
  *   - Output is JSON, suitable for Git diff/review.
  *
- * Usage:
+ * Usage (create the output directory first):
  *   node scripts/fla-corpus-collector.cjs --root "D:\\表情合集" \
- *                                        --out docs/research/fla-corpus-manifest.json
+ *                                        --out dist/verification/fla-corpus-manifest.json
  */
 
 'use strict';
@@ -215,7 +215,7 @@ async function main() {
   const manifest = {
     schemaVersion: VERSION,
     generatedAt: new Date().toISOString(),
-    command: `node scripts/fla-corpus-collector.cjs --root "<seed-root>" --out "${args.out}"`,
+    command: 'node scripts/fla-corpus-collector.cjs --root "<seed-root>" --out "<manifest-path>"',
     totals,
     cReadinessAssessment,
     samples: records,

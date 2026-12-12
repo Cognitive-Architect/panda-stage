@@ -78,7 +78,7 @@ Panda Stage 已有项目管理、画布编辑、时间轴、角色工作区、�
 - **FLA 兼容性**：逐步扩大可解析、可编辑的元件与动画内容范围。
 - **导出可靠性**：完善复杂工程、媒体格式以及不同 Windows 环境下的实际验证。
 
-本项目更适合希望尝试、反馈或参与开发的用户。导入重要的外部工程前，建议保留一份原始文件。具体工作方向见[路线图](./ROADMAP.md)，问题与进展见 [GitHub Issues](https://github.com/Cognitive-Architect/panda-stage/issues)。
+本项目更适合希望尝试、反馈或参与开发的用户。导入重要的外部工程前，建议保留一份原始文件。当前路线图、问题与进展见 [GitHub Issues](https://github.com/Cognitive-Architect/panda-stage/issues)。
 
 ## 技术与文档
 

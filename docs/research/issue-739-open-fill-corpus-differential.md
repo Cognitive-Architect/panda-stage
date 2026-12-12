@@ -131,6 +131,7 @@ With the external receipts present, regenerate the committed differential with:
 
 ```powershell
 node scripts/research/issue739-compose-differential.cjs --overwrite
+# New output is ignored: dist/verification/issue-739/issue739-open-fill-corpus-differential.json
 ```
 
 The composer rechecks all source and Animate-copy hashes, Panda receipt stability, Animate Shape hashes, and executable Authenticode status. It refuses to overwrite the composed receipt unless `--overwrite` is provided.

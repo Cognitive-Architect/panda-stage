@@ -2,117 +2,27 @@
 
 ## 进程边界
 
-```text
-Main Process
-  ├─ ExportService：Job 状态、唯一 AbortController、24 FPS 调度、背压与统一清理
-  ├─ FileSystemService：独立临时目录和异步 PNG 写盘
-  ├─ HiddenWindowManager：隐藏窗口生命周期与请求/响应关联
-  └─ FFmpegAdapter：版本/编码器检查、H.264 编码、AAC 合成与 ffprobe
-          │ 经过白名单 Preload + Zod 校验的 IPC
-          ▼
-Hidden Export Renderer（sandbox）
-  └─ CanvasStage → StageRenderer → Konva Canvas → PNG Uint8Array
-```
+- **Renderer**：`EditorShell` 拥有项目会话生命周期，`EditorWorkbench` / Dockview 管理布局。正式工程快照、dirty、revision 归 `EditorProjectStore`；选择、草稿与播放属于会话状态。有效编辑走正式领域服务及编辑事务；撤销和重做由 `HistoryStore` 管理，不写入工程文件。
+- **Main**：项目和素材文件、保存与恢复、外部进程、导出输入和输出事务。Renderer 通过受信窗口和 [IPC 合同](ipc.md) 请求这些能力；Preload 仅暴露白名单，不给 Renderer Node.js 文件或进程访问。
+- **隐藏导出 Renderer**：接收已冻结的项目、媒体和按帧请求；复用领域求值和共享舞台，根据镜头内时间渲染画面及字幕，回传 PNG 字节，不直接写盘。
 
-主窗口和隐藏导出窗口都复用 `CanvasStage`、`StageRenderer`、领域 evaluator、探针项目及字幕 evaluator。Renderer 不访问 `fs`、`path` 或子进程；只有 Main Process 的 `FileSystemService` 写盘。
+## 正式工程数据与兼容
 
-## ProjectSchema 正式领域模型
+[`ProjectSchema`](../src/domain/models/project.ts) 是正式数据契约。版本、受支持读取的历史版本、画布规格和项目帧率以 [domain 常量](../src/domain/constants.ts) 为准。项目时间用整数毫秒；跨镜头、动作与 Graphic 内部时间按各自正式时间域转换。素材和对象引用集中校验；音频片段必须引用有效音频，并满足 `offsetMs + (endMs - startMs) <= durationMs`，不能超读来源。编辑、预览和导出使用同源的正式求值；动作预设不是第二套数据或求值路径。
 
-`src/domain` 是项目文件的唯一正式数据契约（版本常量位于 `src/domain/constants.ts` 中的 `PROJECT_SCHEMA_VERSION`）。历史探针兼容模型 `src/shared/domain` 与早期开发格式迁移链已退役。
+[`migrateProject()`](../src/domain/migrations/index.ts) 验证版本，在内存中迁移仍受支持的项目，再校验当前格式；打开不改写原文件。过早、缺失或未来版本明确拒绝，不静默丢字段。示例工程 [project-v1.example.json](../demo-project/project-v1.example.json) 随正式 schema 更新；文件名不是版本依据。
 
-正式 `ProjectSchema` 使用严格 Zod object 和 discriminated union，覆盖：
+### 图层求值与交互
 
-```text
-Project
-├─ Asset = ImageAsset | AudioAsset
-├─ Character
-│  ├─ CharacterExpression
-│  └─ default VoiceProfile reference
-├─ VoiceProfile
-├─ SubtitleStyle
-└─ Shot
-   ├─ Layer = asset source | character/expression source
-   ├─ Dialogue
-   ├─ AudioClip
-   └─ TimelineEvent
-      ├─ move
-      ├─ scale
-      ├─ opacity
-      ├─ shake
-      ├─ expression
-      ├─ flip
-      └─ visibility
-```
+`Layer.x/y` 表示图层视觉中心，水平翻转使用显式 `flipX`，不改写中心补偿。正式舞台和导出共用渲染与镜像语义；背景使用 Cover，不受普通图层变换影响。持久化的层序由 `zIndex` 表达；背景固定为底层，选择及 Transformer 叠层不是工程层序，也不进入正式输出。持久修改通过正式领域和编辑事务；视口平移、缩放、选框与拖动预览不直接写入 Project。参见 [DESIGN.md](../DESIGN.md) 的图层、画布和时间轴设计。
 
-项目固定为 1920×1080、24 FPS。所有 `startMs`、`endMs`、`durationMs`、`offsetMs` 均为非负整数毫秒；镜头 duration 必须为正整数。Layer 的 `anchor` 固定为 `center`，`x/y` 始终表示图层在逻辑画布上的视觉中心，而不是左上角。
+## 正式导出：快照、帧调度与文件提交
 
-实体 schema 只校验自身字段；`ProjectSchema.superRefine()` 调用集中式 `validateProjectReferences()` 校验素材、角色、表情、VoiceProfile、字幕样式、音频、图层和事件引用，并把错误定位到具体数组索引与字段路径。AudioAsset 可在安全导入后暂缺 `durationMs`，但 AudioClip 只能引用已有时长元数据的素材，并且必须满足 `offsetMs + (endMs - startMs) <= AudioAsset.durationMs`，禁止读取超过源音频结尾。所有对象使用 strict 模式，未知字段和未知 TimelineEvent 类型直接拒绝，不会在 parse 时静默删除。
+[`ExportPreparationService`](../src/main/services/ExportPreparationService.ts) 负责预检、目标与快照确认；[`ExportService`](../src/main/services/ExportService.ts) 管理任务、隐藏窗口、帧调度及媒体处理。按输出设置的帧率从项目时间确定各帧所在镜头和镜头内时间，不把项目逻辑帧率当成所有成片的唯一设置。逐帧请求与响应校验 Job、序号、时间、镜头和尺寸；迟到或错配响应不会被新任务认领。PNG 写盘队列有界；不会累积整段帧序列在内存中。
 
-### 版本检测与校验
+视频输出以独立 Job 目录及目标同目录暂存文件隔离工作数据。音画按正式快照编码、混合并用 FFprobe 校验；提交前再次检查目标，当前正式视频导出对新目标使用排他提交，不覆盖在渲染途中出现的文件。导出整个 Job 共用取消信号；取消、失败先让在途操作收敛，再清理本 Job 资源并释放隐藏窗口。进入提交后不能取消。关闭任务界面不等于取消；重试仍按正式快照和目标合同执行。PNG 序列、精灵图和其他输出使用各自正式路径，不套用视频文件的提交方式。工具路径、媒体进程与许可证见 [FFmpeg / FFprobe](ffmpeg.md)，支持范围见 [导出支持矩阵](export-support-matrix.md)。
 
-- `detectSchemaVersion(input)` 只接受当前 `PROJECT_SCHEMA_VERSION`；缺失版本、已退役的早期开发版本和未来版本抛出 `UnsupportedSchemaVersionError`（Main 层映射为 `UNSUPPORTED_VERSION`，不改写源文件）。
-- `migrateProject(input)` 是纯函数，只依赖 Zod 和领域常量，不读取 UI、Electron、文件系统、网络或环境变量；在当前基线直接执行版本校验与 `ProjectSchema.parse()`。
-- `ProjectSchema.parse()` 只校验当前正式结构，不隐式改写旧版本。
-
-示例项目位于 `demo-project/project-v1.example.json`（已同步到当前正式版本），由单元测试真实 parse，并执行 parse→serialize→parse 语义一致性验证。
-
-## 确定性帧协议
-
-- 固定 24 FPS，帧数为 `ceil(durationMs * 24 / 1000)`；
-- 每帧时间为 `floor(frameIndex / 24 * 1000)`，使用整数毫秒；
-- 文件名固定为 `frame_000000.png` 形式，宽度为 6 位；
-- 每个 Job 使用 UUID，并写入独立的临时目录；
-- Main 逐帧发出请求；Renderer 在共享舞台完成真实绘制后的下一次 animation frame 才编码 Canvas；
-- Renderer 回传 PNG `Uint8Array`，不生成全量 DataURL，也不直接落盘。
-
-IPC 响应同时校验发送窗口、Job ID、帧序号与时间，迟到或错配响应不会被另一个 Job 接收。帧请求使用 15 秒 watchdog；watchdog 是故障边界，不作为渲染完成依据。
-
-## 背压与清理
-
-`MAX_PENDING_FRAMES = 3` 限制尚未完成的异步写盘任务。渲染保持逐帧请求，写盘可与后续渲染重叠；队列达到上限时，调度器先等待任一写任务完成，不会把整个序列的 PNG Buffer 堆入内存。
-
-帧探针成功后目录保留给调用方消费，并可通过 `cleanupJob()` 显式释放；完整探针在编码和合成结束后自动删除帧目录。渲染失败、写盘失败或取消时，服务停止接收新帧、等待已发出的写任务收敛，再删除整个 Job 目录并返回包含 Job ID 与下一步操作的错误。Windows 目录删除使用 3 次有限重试、间隔 75ms；重复清理不存在的目录是安全的。服务同时拒绝第二个并发导出 Job。
-
-## Day 09 统一取消状态机
-
-每个完整导出 Job 只创建一个 `AbortController`，状态从 `running` 进入 `cancelling`，最终只能落到 `cancelled`、`failed` 或 `completed`。同一 signal 传入视频编码、音频探测、音频合成和最终 ffprobe；`NodeProcessRunner` 只对绑定该 signal 的子进程句柄调用 `child.kill('SIGTERM')`，不使用 `taskkill`、进程名扫描或系统级终止。
-
-正式输出采用第二层 Job staging：Schema 在创建 Job 前拒绝非 `.mp4` 路径，文件系统在准备隐藏窗口和帧目录前检查正式目标与 overwrite 规则。AAC mux 写入正式输出同目录、带 Job ID 和 UUID 的 `.mp4` staging，ffprobe 也只读取该 staging。probe 成功后先清理帧目录、再次检查取消，再同步进入 `committing` point-of-no-return；此后 `cancelJob()` 返回 `false`，由同目录 rename 提交正式输出。mux、probe、取消或提交失败只清理本轮 staging，不预删或提前替换已有正式文件。
-
-隐藏 Renderer 收到 `export:cancel-render` 后清空当前帧和待加载状态；已开始的 `canvas.toBlob()` 即使迟到完成，也不会回传已取消 Job。Main 的写队列不再接收新帧，并在 `finally` 清理前等待最多 3 个在途写入完成。完整 Job 无论成功、失败或取消都会释放隐藏窗口；取消后 Main UI 从 Job update 收到 `cancelled/finished`，重新启用开始按钮。
-
-完整探针依次执行 `preparing → rendering/writing → encoding → muxing/probe → cleaning → committing → finished`。项目目录先在 Main Process 以 Node 路径 API 验证可读，音频和输出路径始终作为独立参数传递。真实 Windows 验证覆盖中文、空格和 emoji 路径，并证明真实 mux 取消后旧正式文件哈希不变、staging 为 0，详见 Day 09 回执。
-
-## 视频编码边界
-
-`FFmpegAdapter` 只在 Main Process 使用 `spawn(executable, args)` 启动外部进程，固定 `shell:false`。它在编码前验证输入、输出目录、FFmpeg 版本及所需编码器，编码后通过 ffprobe 验证真实媒体流。Renderer 和 Preload 不暴露任何子进程能力。
-
-Day 07 输出固定为静音 H.264/yuv420p MP4；Day 08 在同一 Adapter 内先用 ffprobe 验证单条 WAV 的声道数，再将整数 `startMs` 重复为逐声道 `adelay` 列表，视频流保持 H.264，音频编码为 AAC。当前不实现多轨 `amix`、sidecar 打包或正式导出 UI。外部工具路径来自显式配置或开发期环境变量，仓库不包含二进制。
-
-## Day 23：静态图层变换契约
-
-- 项目严格格式为 schema v5；v4 图层迁移时只补
-  `flipX=false`，不改变既有视觉。
-- `Layer.x/y` 始终是视觉中心；水平翻转使用显式 `flipX`，不得通过
-  改写中心坐标补偿。
-- `scaleX/scaleY` 在项目模型中保持相同的正有限值；负号只在
-  Konva 渲染边界根据 `flipX` 应用。
-- 编辑器和正式预览/隐藏导出都调用同一个
-  `buildStageLayerRenderInstruction()`；正式 `EvaluatedLayer` 保留
-  `flipX`，`buildStageRenderModel()` 不再生成第二套镜像规则。背景仍
-  固定使用 Cover 指令，忽略普通图层的 flip/rotation/scale。
-- `Layer.zIndex` 是持久化和渲染共同使用的顺序事实源；背景固定为
-  0，内容图层在排序和删除后连续归一化。
-- 内容 Group 全部绘制在第一个 Konva Layer；唯一 Transformer
-  绘制在其后的独立 overlay Layer，因此选中低层内容不会让控制框
-  被高层内容遮挡，也不会修改项目 `zIndex`。
-- 所有持久变换、排序、锁定和删除都经 `LayerService`；选择与
-  Transformer 附着状态仅存在于 Renderer Store。
-
-## 当前性能观察
-
-真实 72 帧探针中，1920×1080 Canvas PNG 捕获约 143 秒，FFmpeg H.264 编码约 2.0 秒。当前主要瓶颈仍是帧捕获而非视频编码，后续优化必须保持共享 Renderer 和确定性时间轴不变。
-## Day 12 project directory lifecycle
+## Project directory lifecycle
 
 Formal projects are directories whose names end in `.pandastage`. A new project
 contains `project.json` plus the `assets/`, `cache/`, `exports/`, and `recovery/`
@@ -132,8 +42,8 @@ Renderer
 ```
 
 Opening is read-only. `ProjectService` reads `project.json`, parses JSON,
-detects the schema version, migrates legacy v0 data in memory, and validates
-the resulting formal v1 model before returning it. Invalid JSON, invalid
+detects the schema version, migrates supported legacy data in memory, and
+validates the current Project model before returning it. Invalid JSON, invalid
 models, and unsupported future versions do not modify the source file.
 
 Saving first opens and validates the existing on-disk project through the same
@@ -153,7 +63,7 @@ the supported platform.
 Persisted asset paths are project-relative and are enforced by
 `ProjectSchema`; drive-rooted, slash-rooted, and `..` traversal paths are
 rejected.
-## Day 13 autosave and crash recovery
+## Autosave and crash recovery
 
 Autosave is a recovery mechanism, not a replacement for formal save.
 `AutosaveService` runs in Electron Main and owns one 30-second interval per
@@ -219,7 +129,7 @@ Switching projects, Renderer unmount, and application quit release timers.
 Periodic write errors are sent through the read-only `autosave:error` event.
 Renderer never receives filesystem or Node.js access.
 
-## Day 14 recent projects, close guard, and relocation
+## Recent projects, close guard, and relocation
 
 Recent projects are application configuration, not project data.
 `RecentProjectsService` writes a strict, versioned `recent-projects.json`
@@ -230,7 +140,7 @@ ID with the stored ID. Entries are reported as `available`, `missing`,
 `mismatched`, or `invalid`; non-available entries remain persisted until the
 user explicitly removes or relocates them.
 
-`PathService` is the Main-process normalization boundary for Day 14 project
+`PathService` is the Main-process normalization boundary for project
 paths. On Windows it resolves slash direction, trailing separators, `.`/`..`,
 drive-letter case, and UNC comparison keys. Relocation opens and validates the
 user-selected directory before replacing a non-available record, and requires
@@ -265,7 +175,7 @@ failure keep the window open. Shutdown cleanup runs at `will-quit`, after the
 guard has approved exit, so it cannot erase the dirty snapshot before the
 decision.
 
-## Day 16 secure asset import
+## Secure asset import
 
 Local media import is a Main-process transaction. Renderer can request the
 native picker or pass dropped `File` objects to the frozen Preload bridge;
@@ -339,12 +249,11 @@ UTF-16 code units. Disk stems preserve Unicode and spaces, replace unsafe
 characters, avoid Windows device names, and are safely limited to 120 code
 units before extension and conflict suffixes.
 
-Imported audio assets intentionally omit `durationMs`: Day 16 validates media
-type but does not introduce Day 17 metadata extraction. Such an asset may be
-stored but cannot be referenced by an `AudioClip` until duration metadata is
-available; the centralized reference validator enforces that boundary.
+An audio asset can be stored before its duration is known; it cannot be
+referenced by an `AudioClip` until trusted duration metadata is available. The
+centralized reference validator enforces that boundary.
 
-## Day 17 asset metadata and thumbnail cache
+## Asset metadata and thumbnail cache
 
 Asset metadata is refreshed only in Electron Main. The allowlisted
 `asset-metadata:refresh` IPC request contains a project root and Asset UUID;
@@ -379,8 +288,8 @@ dependency.
 
 Images above 40,000,000 encoded pixels are not handed to FFmpeg. Their
 dimensions and hash remain available with an `ASSET_IMAGE_TOO_LARGE`
-warning, and no thumbnail is produced. This preflight is the Day 17
-protection against unbounded decode work.
+warning, and no thumbnail is produced. This preflight protects against
+unbounded decode work.
 
 ## FLA/XFL parser boundary
 
@@ -398,8 +307,24 @@ Current budgets and supported archive forms are defined by the shared FLA
 contract and Main preflight, not by historical receipts. Any parser/ZIP
 tolerance change needs a focused security review and regression tests for
 ambiguous archives, traversal, XML references and resource limits; no
-filename or sample exceptions. The initial vendored parser lineage was
-`lifeart/fla-viewer@048000ccab67469980b8dedd1fc2b65a02d2b164`; do not equate
-that historical pin with the separately reviewed playback evaluator revision.
-Keep the local parser closure bounded and record provenance and license
-changes in the [third-party notices](THIRD_PARTY_NOTICES.md) before upgrades.
+filename or sample exceptions.
+
+Keep the vendored parser and its parser-only dependencies bounded and pinned.
+Parser and parser-runtime updates are explicit and reviewable: use a concrete
+upstream commit and exact runtime dependency versions, never a floating URL,
+range, automatic update, or unreviewed lockfile refresh. Review the complete
+parser-core diff against the previous pin and record the reasons and exact
+diff for local modifications. Run the real-sample compatibility verifier
+(`pnpm verify:issue260-slice4`), including all 158 bitmap identities and
+representative PNG, JPEG and alpha evidence. Refresh the parser-only
+dependency inventory and vulnerability audit, and update the
+[packaged notice](../resources/licenses/FLA-PARSER-NOTICE.txt) when package
+identity, provenance or licensing changes. Do not adopt the upstream viewer,
+player, exporter or application shell as part of a parser update.
+
+The packaged notice owns the parser pin, attribution and explicit #250
+residual-risk decision. It is separate from the [third-party notices'
+playback evaluator provenance](THIRD_PARTY_NOTICES.md#lifeartfla-viewer).
+The parser closure does not establish the product's support limits:
+the current Main, parser and formal import contracts define supported content
+and failure handling, not the original V1 raster-only release policy.
