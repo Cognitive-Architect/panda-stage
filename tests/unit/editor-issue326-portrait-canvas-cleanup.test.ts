@@ -43,24 +43,15 @@ describe('Issue #326 portrait Canvas cleanup', () => {
       '<h2 id="resource-activity-heading">{activeLabel}</h2>',
     );
     const leftWorkspace = source('src/renderer/shell/LeftWorkspace.tsx');
-    expect(leftWorkspace).toContain(
-      "hideSectionLabels={shellMode === 'portrait'}",
-    );
+    expect(leftWorkspace).not.toContain('hideSectionLabels');
   });
 
   it('removes portrait-only Canvas headings without changing the landscape heading path', () => {
     const canvas = source('src/renderer/features/canvas/CanvasStage.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(canvas).toContain('showHeading?: boolean');
     expect(canvas).toContain("aria-label={showHeading ? undefined : '画布'}");
     expect(canvas).toContain('镜头画布');
     expect(canvas).toContain('shot ? shot.name : \'未选择镜头\'');
-    expect(styles).not.toContain('portrait-canvas-context-actions');
-    expect(styles).toContain(
-      'grid-template-rows: max-content max-content;',
-    );
-    expect(styles).toContain('align-content: start;');
-    expect(styles).toContain('height: min(48vh, 480px);');
   });
 });

@@ -231,31 +231,6 @@
   font-size: 11px;
 }
 
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .animation-playback-fields input {
-  min-height: var(--inspector-field-height, 44px);
-  font-size: 14px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .animation-playback-segmented button.ui-segmented-tabs__item {
-  min-height: var(--inspector-field-height, 44px);
-  font-size: 13px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .animation-playback-duplicate,
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .animation-playback-unlink {
-  min-height: var(--inspector-field-height, 44px) !important;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .animation-playback-link-select {
-  min-height: var(--inspector-field-height, 44px);
-  font-size: 13px;
-}
-
 .right-inspector-drawer-embedded .animation-playback-start-row .animation-playback-time-control {
   min-width: 0;
 }

@@ -56,16 +56,11 @@ describe('Issue #346 portrait Properties empty state', () => {
 
   it('keeps the close action accessible and replaces the Unicode glyph with Lucide X', () => {
     const inspector = source('src/renderer/shell/RightInspector.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(inspector).toContain('import {');
     expect(inspector).toContain('X,');
     expect(inspector).toContain('aria-label="关闭属性"');
     expect(inspector).toContain('icon={X}');
     expect(inspector).not.toContain('>×</button>');
-    expect(styles).toContain('right-inspector-selection-empty');
-    expect(styles).toContain('var(--ui-color-surface-panel)');
-    expect(styles).toContain('var(--ui-color-separator)');
-    expect(styles).toContain('right-inspector-empty-state-copy');
   });
 });

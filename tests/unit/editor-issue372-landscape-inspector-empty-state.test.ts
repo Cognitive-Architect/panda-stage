@@ -6,7 +6,6 @@ import {
   RightInspectorEmptyState,
   type RightInspectorEmptyStateProps,
 } from '../../src/renderer/shell/RightInspector';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 function source(path: string): string {
   return readFileSync(path, 'utf8').replace(/\r\n/gu, '\n');
@@ -84,18 +83,5 @@ describe('Issue #372 Cloud Touch landscape Properties Stage B', () => {
     expect(inspector).not.toContain('editorProjectStore.update');
     expect(inspector).not.toContain('editorProjectStore.replace');
     expect(inspector).not.toContain('new LayerSelectionStore');
-  });
-
-  it('scopes Stage B styling to the landscape Cloud Touch surface', () => {
-    const styles = readOrderedStylesheetSource();
-    const stageB = styles.slice(styles.lastIndexOf('/* Issue #372:'));
-
-    expect(stageB).toContain(
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']",
-    );
-    expect(stageB).toContain('right-inspector-selection-empty-landscape');
-    expect(stageB).toContain('background: transparent;');
-    expect(stageB).toContain('text-align: center;');
-    expect(stageB).toContain('font-size: 20px;');
   });
 });

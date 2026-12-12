@@ -17,11 +17,6 @@
   background: var(--ui-color-surface-overlay);
 }
 
-.editor-shell[data-editor-device-mode='cloud-touch'] .timeline-toolbar .timeline-dialogue-find {
-  flex-basis: var(--ui-touch-icon);
-  height: var(--ui-touch-icon);
-}
-
 .dialogue-find-replace {
   position: fixed;
   z-index: 80;

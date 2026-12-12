@@ -82,24 +82,4 @@ describe('Issue #352 Timeline State B selected untimed subtitle', () => {
     expect(sheet).not.toContain('data-testid="dialogue-untimed-playhead"');
   });
 
-  it('styles the selected row as a compact, keyboard-usable inline action surface', () => {
-    const styles = source('src/renderer/styles.css');
-    const issue352 = styles.slice(
-      styles.indexOf('/* Issue #352:'),
-      styles.indexOf('/* Issue #358:'),
-    );
-    const portraitScope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-
-    expect(issue352).toContain(portraitScope);
-    expect(issue352).toContain("data-active-workspace='timeline'");
-    expect(issue352).toContain(".dialogue-untimed-item[data-selected='true']");
-    expect(issue352).toContain('.dialogue-untimed-action-strip');
-    // Issue #443 Correction 01: 取消选择 is gone; the inline action row
-    // carries 可手动拖入 + 自动加入 instead.
-    expect(issue352).not.toContain('.dialogue-untimed-cancel');
-    expect(issue352).toContain('min-height: 48px;');
-    expect(issue352).toContain('outline: 2px solid var(--ui-color-focus-ring);');
-    expect(issue352).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });

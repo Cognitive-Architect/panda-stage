@@ -26,13 +26,6 @@
   color: var(--ui-color-selected-border);
 }
 
-.editor-shell[data-editor-device-mode='cloud-touch']
-  .timeline-toolbar
-  .timeline-batch-time-toggle {
-  min-width: var(--ui-touch-icon);
-  height: var(--ui-touch-icon);
-}
-
 .batch-time-edit-panel {
   position: fixed;
   z-index: 80;

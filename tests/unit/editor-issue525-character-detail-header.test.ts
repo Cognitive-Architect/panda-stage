@@ -132,22 +132,4 @@ describe('Issue #525 Character Detail header and inline rename', () => {
     expect(characterRenameValue(' 左蓝毛 ', '左蓝毛')).toBeNull();
     expect(characterRenameValue(' 新名字 ', '左蓝毛')).toBe('新名字');
   });
-
-  it('scopes the compact back button and inline form fallback to landscape Character Detail', () => {
-    const styles = readOrderedStylesheetSource();
-    const polishStart = styles.indexOf('/* Issue #525:');
-    const polish = styles.slice(polishStart);
-
-    expect(polishStart).toBeGreaterThanOrEqual(0);
-    expect(polish).toContain(
-      'grid-template-columns: max-content minmax(0, 1fr);',
-    );
-    expect(polish).toContain('justify-self: end');
-    expect(polish).toContain('border: 1px solid rgb(127 199 148 / 34%)');
-    expect(polish).toContain('border-radius: var(--ui-radius-medium, 8px)');
-    expect(polish).toContain('.character-inline-rename-form');
-    expect(polish).toContain('.character-detail-identity-copy.is-renaming');
-    expect(polish).toContain('@media (max-width: 360px)');
-    expect(polish).toContain("grid-template-areas:\n      'rename'");
-  });
 });

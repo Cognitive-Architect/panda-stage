@@ -35,21 +35,3 @@ button.position-authoring-hold:hover:not(:disabled) {
   font-weight: 700;
   line-height: 1.4;
 }
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .position-authoring-entry
-  > button {
-  min-height: 44px;
-  font-size: 15px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']
-  .position-authoring-hold {
-  font-size: 12px;
-}
-
-.editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='landscape']
-  .position-authoring-entry
-  > button {
-  min-height: 44px;
-}

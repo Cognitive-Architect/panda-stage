@@ -10,7 +10,6 @@ import {
 } from '../../src/domain';
 import { CharacterEditor } from '../../src/renderer/features/characters/CharacterEditor';
 import type { ThumbnailState } from '../../src/renderer/features/assets/AssetCard';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 const noop = () => undefined;
 
@@ -86,18 +85,10 @@ describe('Issue #527 Character Settings balance polish', () => {
 
   it('uses a label-free two-half transform control area', () => {
     const settings = settingsMarkup();
-    const styles = readOrderedStylesheetSource();
-    const polish = styles.slice(styles.indexOf('/* Issue #527:'));
 
     expect(settings).toContain('character-scale-control-group');
     expect(settings).not.toContain('character-setting-label');
     expect(settings).not.toContain('大小</span>');
-    expect(polish).toContain(
-      'grid-template-columns: repeat(2, minmax(0, 1fr));',
-    );
-    expect(polish).toContain(
-      'border-left: 1px solid rgb(127 199 148 / 22%);',
-    );
   });
 
   it('promotes the mouth title and keeps clear inside the configured row', () => {
@@ -108,17 +99,10 @@ describe('Issue #527 Character Settings balance polish', () => {
     );
     const rowEnd = configuredSettings.indexOf('</div>', rowStart);
     const configuredRow = configuredSettings.slice(rowStart, rowEnd);
-    const styles = readOrderedStylesheetSource();
-    const polish = styles.slice(styles.indexOf('/* Issue #527:'));
 
     expect(cleanSettings).not.toContain('character-mouth-clear');
     expect(configuredRow).toContain('更换');
     expect(configuredRow).toContain('character-mouth-clear');
     expect(configuredRow).toContain('清除');
-    expect(polish).toContain('.image-asset-picker-selected-row');
-    expect(polish).toContain('font-size: 14px;');
-    expect(polish).toContain(
-      'grid-template-columns: minmax(0, 1fr) max-content;',
-    );
   });
 });

@@ -81,8 +81,6 @@
     "verify:issue102-task1": "pnpm build && electron scripts/verify-issue102-task1.cjs",
     "verify:issue102-task2": "pnpm build && electron scripts/verify-issue102-task2.cjs",
     "verify:issue102-task3": "pnpm build && electron scripts/verify-issue102-task3.cjs",
-    "verify:issue102-task4": "pnpm build && electron scripts/verify-issue102-task4.cjs",
-    "verify:issue109-resource-workspace": "pnpm build && electron scripts/verify-issue109-resource-workspace.cjs",
     "verify:issue197": "pnpm build && electron scripts/verify-issue197-timeline-collapse.cjs",
     "verify:issue199": "pnpm build && electron scripts/verify-issue199-timeline-seek.cjs",
     "verify:issue207": "pnpm build && electron scripts/verify-issue207-neg002-empty-timeline.cjs",

@@ -8,15 +8,6 @@
   justify-self: end;
 }
 
-.editor-layout[data-shell-mode='landscape'][data-top-region-layout='overlay']:has(
-    > .editor-top-region > .export-task-surface
-  )
-  > .editor-top-region
-  > .export-task-surface {
-  width: min(320px, calc(100vw - 100px));
-  margin-right: calc(56px + 8px + 16px);
-}
-
 .editor-layout[data-top-region-layout='overlay']:has(
     > .editor-top-region > .export-task-surface
   )
@@ -62,14 +53,6 @@
     > .export-task-surface {
     margin-top: 120px;
     margin-right: calc(56px + 8px + 12px);
-  }
-
-  .editor-layout[data-shell-mode='landscape'][data-top-region-layout='overlay']:has(
-      .resource-activity-dock[data-resource-drawer-open='true']
-    ):has(> .editor-top-region > .export-task-surface)
-    > .editor-top-region
-    > .export-task-surface {
-    width: min(320px, calc(100vw - 520px));
   }
 }
 

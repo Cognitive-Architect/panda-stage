@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 import { AssetCard } from '../../src/renderer/features/assets/AssetCard';
 import { migrateProject } from '../../src/domain';
 import exampleProject from '../../demo-project/project-v1.example.json';
@@ -17,18 +16,6 @@ function sectionAfter(haystack: string, marker: string): string {
   const start = haystack.indexOf(marker);
   if (start < 0) throw new Error(`marker not found: ${marker}`);
   return haystack.slice(start);
-}
-
-function sectionBetween(
-  haystack: string,
-  startMarker: string,
-  endMarker: string,
-): string {
-  const start = haystack.indexOf(startMarker);
-  const end = haystack.indexOf(endMarker, start);
-  if (start < 0) throw new Error(`start not found: ${startMarker}`);
-  if (end < 0) throw new Error(`end not found: ${endMarker}`);
-  return haystack.slice(start, end);
 }
 
 describe('Issue #441 day29 subtitle Properties UI polish', () => {
@@ -328,21 +315,5 @@ describe('Issue #441 day29 subtitle Properties UI polish', () => {
     expect(failed).toContain('data-audio-metadata-status="error"');
     expect(failed).toContain('Audio probe failed.');
     expect(failed).toContain('重试');
-  });
-
-  it('adds scoped local styles for the new dialogue-properties-untimed-audio / summary classes', () => {
-    const styles = readOrderedStylesheetSource();
-    const tail = sectionBetween(
-      styles,
-      '/* Issue #441:',
-      '/* Issue #441:',
-    ) || styles.slice(styles.indexOf('/* Issue #441:'));
-
-    expect(tail).toContain('Issue #441:');
-    expect(tail).toContain('.dialogue-properties-summary');
-    expect(tail).toContain('.dialogue-properties-untimed-audio');
-    expect(tail).toContain('.dialogue-properties-audio-summary-line');
-    expect(tail).toContain('.dialogue-landscape-properties-audio-summary');
-    expect(tail).toContain('.editor-shell[data-editor-device-mode=\'cloud-touch\']');
   });
 });

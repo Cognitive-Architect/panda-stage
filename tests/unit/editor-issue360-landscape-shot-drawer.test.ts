@@ -62,20 +62,4 @@ describe('Issue #360 landscape Shot drawer', () => {
     expect(thumbnail).toContain('String(index + 1).padStart(2, \'0\')');
   });
 
-  it('limits the visual delta to the landscape presentation', () => {
-    const styles = source('src/renderer/styles.css');
-    const scope = ".editor-layout[data-shell-mode='landscape']";
-
-    expect(styles).toContain(`${scope}\n  .resource-activity-dock-landscape`);
-    expect(styles).toContain('.right-activity-rail');
-    expect(styles).toContain('shot-list-item-selected');
-    expect(styles).toContain('shot-quick-actions');
-    expect(styles).toContain(
-      "@import './styles/features/shots/s18-01--compact-shot-list.css';",
-    );
-    expect(styles).not.toContain('border-left: 2px solid rgb(131 211 154 / 62%)');
-    expect(styles).toContain('min-height: 44px;');
-    expect(styles).toContain('writing-mode: vertical-rl;');
-    expect(styles).not.toContain('.editor.layout[data-shell-mode=');
-  });
 });

@@ -22,9 +22,9 @@ const electronUserDataRoot = path.join(
 const evidenceRoot = path.join(acceptanceRoot, 'evidence', 'task2');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-102/task2',
+  'dist/verification/issue-102/task2',
 );
-const baselinePath = path.join(repositoryEvidenceRoot, 'baseline.json');
+const baselinePath = path.resolve(__dirname, '../docs/evidence/issue-102/task2/baseline.json');
 const projectRoot = path.join(
   projectsRoot,
   'issue102-compact-project.pandastage',

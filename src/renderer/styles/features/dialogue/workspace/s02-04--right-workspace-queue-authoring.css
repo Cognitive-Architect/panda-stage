@@ -5,44 +5,6 @@
   display: contents;
 }
 
-.editor-shell[data-editor-shell-layout='landscape']
-  .right-workspace-surface[data-active-activity='subtitles'] {
-  overflow: hidden;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace {
-  display: grid;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 0;
-  border: 0;
-  background: transparent;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace[data-task-tray-state='single-add'],
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace[data-task-tray-state='batch-paste'] {
-  grid-template-rows: minmax(0, 1fr);
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  > .dialogue-sheet-header {
-  display: grid;
-  min-height: 72px;
-  padding: 12px;
-  align-items: center;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
-  border-bottom: 1px solid rgb(255 255 255 / 8%);
-}
-
 .dialogue-sheet-right-workspace .dialogue-sheet-heading,
 .dialogue-sheet-right-workspace .dialogue-sheet-heading p,
 .dialogue-sheet-right-workspace .dialogue-sheet-heading h3 {
@@ -804,203 +766,22 @@
    editor body shrinks, and the right rail (the only consumer of that
    remaining height) must adapt without clipping or page-level scroll. */
 
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-  flex-direction: column;
-}
-
 /* DEFAULT_PENDING: the queue becomes a flex column with stable heading,
    internal scroll list, and stable footer (+ 新建字幕). The list keeps the
    pre-existing internal scroll owner; the heading and footer are flex: 0 0
    auto so they never compress even when the available height is minimal. */
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  padding: 12px;
-  overflow: hidden;
-  flex: 1 1 0;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .dialogue-pending-queue-heading,
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .timeline-subtitle-queue-intro,
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .dialogue-authoring-queue-heading {
-  flex: 0 0 auto;
-}
 
 /* Issue #433 R3-B post-corrective: the pending list is the only internal
    scroll owner and is a real vertical flex list. Keeping the parent/child
    layout model consistent makes each direct card's intrinsic height part of
    the scroll extent instead of letting Grid compress every row to fit. */
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .dialogue-untimed-queue {
-  display: flex;
-  flex: 1 1 0;
-  min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  flex-direction: column;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .dialogue-untimed-queue
-  > .dialogue-untimed-item {
-  min-height: 76px;
-  overflow: visible;
-  flex: 0 0 auto;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .timeline-subtitle-queue
-  > .dialogue-pending-queue-footer {
-  flex: 0 0 auto;
-  position: sticky;
-  bottom: -12px;
-  z-index: 2;
-  padding: 8px 0 4px;
-  background: linear-gradient(
-    180deg,
-    rgb(8 14 10 / 0%) 0%,
-    rgb(8 14 10 / 92%) 38%,
-    rgb(8 14 10 / 96%) 100%
-  );
-}
 
 /* AUTHORING: the drawer header is stable, the secondary nav (← 新建字幕)
    stays visible, the segmented control + form body scroll internally, and
    the primary CTA stays reachable via sticky positioning inside the
    scroll-body. */
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  padding: 0;
-  overflow: hidden;
-  flex: 1 1 0;
-  flex-direction: column;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell
-  > .dialogue-drawer-header {
-  flex: 0 0 auto;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell
-  > .dialogue-authoring-scroll-body {
-  display: flex;
-  min-width: 0;
-  min-height: 0;
-  padding: 12px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  flex: 1 1 0;
-  flex-direction: column;
-  gap: 12px;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell
-  > .dialogue-authoring-scroll-body
-  > .dialogue-authoring-header,
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell
-  > .dialogue-authoring-scroll-body
-  > .dialogue-authoring-tabs,
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-shell
-  > .dialogue-authoring-scroll-body
-  > .dialogue-authoring-mode {
-  flex: 0 0 auto;
-  min-width: 0;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-scroll-body
-  > .dialogue-authoring-mode {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-scroll-body
-  > .dialogue-authoring-mode
-  > .dialogue-authoring-single-grid,
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-scroll-body
-  > .dialogue-authoring-mode
-  > .dialogue-authoring-mode-grid {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 10px;
-}
 
 /* The primary CTA footer is sticky inside the scroll-body so the user can
    always reach 创建字幕 without scrolling past every form field. A solid
    background hides the form content behind it. */
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-footer {
-  position: sticky;
-  bottom: -12px;
-  z-index: 2;
-  display: flex;
-  min-width: 0;
-  padding: 10px 0 12px;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
-  background: linear-gradient(
-    180deg,
-    rgb(8 14 10 / 0%) 0%,
-    rgb(8 14 10 / 92%) 38%,
-    rgb(8 14 10 / 96%) 100%
-  );
-}
-
-.editor-shell[data-editor-shell-layout='landscape']
-  .dialogue-sheet-right-workspace
-  .dialogue-authoring-footer
-  > .dialogue-authoring-submit {
-  width: 100%;
-}
 

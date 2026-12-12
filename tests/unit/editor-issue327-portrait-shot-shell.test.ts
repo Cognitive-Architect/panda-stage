@@ -33,15 +33,4 @@ describe('Issue #327 portrait shell and Shot header cleanup', () => {
     expect(list).toContain("aria-label={showHeading ? undefined : '镜头列表'}");
   });
 
-  it('scopes flatter framing and Shot CTA treatment to Cloud Touch portrait', () => {
-    const styles = source('src/renderer/styles.css');
-    const scope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-
-    expect(styles).toContain(
-      `${scope}\n  .resource-activity-dock[data-active-activity='shots']`,
-    );
-    expect(styles).toContain('grid-column: 1 / -1;');
-    expect(styles).toContain('clip: rect(0 0 0 0);');
-  });
 });

@@ -42,11 +42,16 @@ temporary-write, sync, close, and same-directory rename protocol.
 
 ## Verification
 
-Core CI, retained manual diagnostics, and the policy for known unrelated
-failures are documented in [Core CI](ci-routing.md). Historical Day/M1
-commands below are local diagnostics, not additional merge gates.
+[Core CI](ci-routing.md) defines PR checks and the policy for known unrelated
+failures. [package.json](../package.json) is the command index; choose the
+smallest applicable unit, integration or real Electron check. Manual diagnostics
+below are not additional merge gates. Save generated evidence outside the
+repository or under ignored `dist/verification/`.
 
-Run the complete Day 12 checks:
+Renderer styles follow the cascade and [DESIGN.md](../DESIGN.md), not historical
+byte checks or a fixed slice order.
+
+Core development checks:
 
 ```powershell
 pnpm typecheck
@@ -221,12 +226,3 @@ inspection. The verifier records per-asset elapsed time and Main-process RSS.
 Thumbnail decode memory belongs primarily to the FFmpeg child process; the
 40,000,000-pixel header preflight prevents oversized inputs from starting that
 decode.
-
-
-## Verification entry points
-
-`package.json` lists the current development and verification commands.
-Use the smallest applicable unit, integration or real Electron check.
-The [Core CI guide](ci-routing.md) describes the required PR checks.
-Production styles follow the cascade and design contracts in [DESIGN.md](../DESIGN.md);
-the historical CSS split maps, byte checks and fixed slice order are retired.

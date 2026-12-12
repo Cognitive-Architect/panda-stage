@@ -5,7 +5,7 @@
 - Issue: `P2-B06 / Wave 1 Lane B: layer properties + canvas + product preview`.
 - Existing PR: #542, branch `agent/issue-541-p2-01`; no new or stacked PR was created.
 - Starting PR head: `f5d25ef8adddbe88d42dcab2cc2212b4c0203590`.
-- Canonical planning input: [`PandaStage_Phase2_Canonical_Section_Map_v1.1_2026-09-16.md`](../../decisions/PandaStage_Phase2_Canonical_Section_Map_v1.1_2026-09-16.md), committed at the starting head. The map is not an automatic-relocation approval; Issue #546 supplies the local implementation authorization.
+- Canonical planning input: [`PandaStage_Phase2_Canonical_Section_Map_v1.1_2026-09-16.md`](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/decisions/PandaStage_Phase2_Canonical_Section_Map_v1.1_2026-09-16.md), committed at the starting head. The map is not an automatic-relocation approval; Issue #546 supplies the local implementation authorization.
 - Pinned CSS baseline: commit `35fe7963a50e7bd9be68f1e39d12833c99bb4436`, source blob `94c141fcff1df3fd0c309456c9b72f4df8773df0`, normalized SHA-256 `2404124609c88ee552288a51ffa3f5408cd2193adc754235af234cdd922ba3e7`.
 
 ## Implemented boundaries

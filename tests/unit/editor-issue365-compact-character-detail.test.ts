@@ -131,18 +131,11 @@ describe('Issue #365 compact landscape Character Detail', () => {
       'src/renderer/features/characters/CharacterManager.tsx',
     );
     const dock = source('src/renderer/shell/ResourceActivityDock.tsx');
-    const styles = source('src/renderer/styles.css');
 
     expect(editor).toContain('character-default-action-row');
     expect(editor).toContain('character-default-revert');
     expect(editor).toContain('onSetDefaultTransform(scale, flipX)');
     expect(manager).toContain('onCloseDrawer={requestCloseDrawer}');
     expect(dock).toContain('collapseLandscapeCharacterDetailHeader');
-    // The mounted R02-A cases in p6-1-review-r01-r05 cover docked and drawer exits.
-    expect(styles).toContain('/* Issue #365:');
-    expect(styles).toContain('.character-detail-navigation-title');
-    expect(styles).toContain('.character-thumbnail-fallback');
-    expect(styles).toContain('.character-default-pending');
-    expect(styles).toContain('object-fit: contain');
   });
 });

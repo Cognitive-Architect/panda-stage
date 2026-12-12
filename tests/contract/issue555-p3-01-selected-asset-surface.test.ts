@@ -7,10 +7,6 @@ const basePath = resolve(
   root,
   'src/renderer/styles/features/characters/image-picker/s14-14--image-picker-base-492.css',
 );
-const settingsPath = resolve(
-  root,
-  'src/renderer/styles/features/characters/settings/s16-04--character-settings-polish-526.css',
-);
 const inlinePath = resolve(
   root,
   'src/renderer/styles/features/characters/image-picker/s16-07--image-picker-inline-and-host.css',
@@ -66,30 +62,6 @@ describe('Issue #555 Selected Asset Surface Contract', () => {
     expect(interactionRule).toContain(
       `background: var(${contract.backgroundHover})`,
     );
-  });
-
-  it('makes C05 consume the contract while preserving the transparent Picker seam and Clear action', () => {
-    const settings = read(settingsPath);
-    const outerRule = ruleContaining(settings, '.image-asset-picker-selected-row {');
-    const innerRule = ruleContaining(
-      settings,
-      '.image-asset-picker-selected-row\n  > .image-asset-picker-selected {',
-    );
-    const innerInteractionRule = ruleContaining(
-      settings,
-      '.image-asset-picker-selected-row\n  > .image-asset-picker-selected:hover:not(:disabled),',
-    );
-
-    expect(outerRule).toContain(`border: 1px solid var(${contract.border})`);
-    expect(outerRule).toContain(`border-radius: var(${contract.radius})`);
-    expect(outerRule).toContain(`background: var(${contract.background})`);
-    expect(innerRule).toContain('border-color: transparent;');
-    expect(innerRule).toContain('border-radius: 0;');
-    expect(innerRule).toContain('background: transparent;');
-    expect(innerInteractionRule).toContain(
-      `background: var(${contract.backgroundHover})`,
-    );
-    expect(settings).toContain('.character-mouth-clear');
   });
 
   it('keeps C09 inline geometry local while inheriting the family surface from the base rule', () => {

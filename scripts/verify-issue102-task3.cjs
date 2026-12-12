@@ -10,7 +10,7 @@ const acceptanceRoot = 'D:\\PandaStage-Acceptance\\project-center-v1';
 const evidenceRoot = path.join(acceptanceRoot, 'evidence', 'task3');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-102/task3',
+  'dist/verification/issue-102/task3',
 );
 const projectARoot = path.join(
   acceptanceRoot,

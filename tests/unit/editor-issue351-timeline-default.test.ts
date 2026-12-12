@@ -76,21 +76,4 @@ describe('Issue #351 Timeline State A pending subtitles', () => {
     expect(sheet).toContain('rightWorkspace ? (');
   });
 
-  it('limits the visual redesign to Cloud Touch portrait Timeline and preserves touch targets', () => {
-    const styles = source('src/renderer/styles.css');
-    const issue351 = styles.slice(
-      styles.indexOf('/* Issue #351:'),
-      styles.indexOf('/* Issue #358:'),
-    );
-    const portraitScope =
-      ".editor-shell[data-editor-device-mode='cloud-touch'][data-editor-shell-layout='portrait']";
-
-    expect(issue351).toContain(portraitScope);
-    expect(issue351).toContain("data-active-workspace='timeline'");
-    expect(issue351).toContain('.dialogue-untimed-queue');
-    expect(issue351).toContain('.dialogue-untimed-arrange');
-    expect(issue351).toContain('min-height: 48px;');
-    expect(issue351).toContain('grid-template-columns: minmax(60px, 0.45fr)');
-    expect(issue351).not.toContain("data-editor-shell-layout='landscape'");
-  });
 });

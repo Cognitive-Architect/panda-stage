@@ -79,21 +79,4 @@ describe('Issue #332 landscape contextual inspector', () => {
     expect(dialogue).not.toContain('matchAudio');
     expect(dialogue).not.toContain('lipSync');
   });
-
-  it('scopes the new visual hierarchy to landscape only', () => {
-    const styles = source('src/renderer/styles.css');
-    const issueBlock = styles.slice(styles.lastIndexOf('/* Issue #332:'));
-
-    expect(issueBlock).toContain(
-      ".editor-layout[data-shell-mode='landscape']",
-    );
-    expect(issueBlock).toContain('.right-inspector-compact-sections');
-    expect(issueBlock).toContain('.dialogue-inspector-landscape');
-    expect(issueBlock).toContain(
-      'grid-template-columns: repeat(2, minmax(0, 1fr));',
-    );
-    expect(issueBlock).not.toContain(
-      "data-shell-mode='portrait'",
-    );
-  });
 });

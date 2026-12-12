@@ -11,7 +11,7 @@ app.commandLine.appendSwitch('enable-precise-memory-info');
 const repositoryRoot = path.join(__dirname, '..');
 const evidenceDirectory = path.join(
   repositoryRoot,
-  'docs/evidence/issue-100',
+  'dist/verification/issue-100',
 );
 const progressLogPath = path.join(
   os.tmpdir(),

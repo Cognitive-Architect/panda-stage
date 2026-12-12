@@ -19,35 +19,12 @@ describe('Active editor surface ownership', () => {
     expect(audioPolishCss).toContain('touch-action: none;');
   });
 
-  it('keeps the resource activity rail geometry', () => {
-    const rail = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/resources/s07-12--landscape-resource-rail.css'),
-      'utf8',
-    );
-    const railPolish = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/resources/s10-05--landscape-rail-polish.css'),
-      'utf8',
-    );
-
-    expect(rail).toContain('.resource-activity-rail');
-    expect(rail).toContain('min-height: 72px;');
-    expect(rail).toContain('gap: 8px;');
-    expect(railPolish).toContain('.resource-activity-rail');
-    expect(railPolish).toContain('min-height: 72px;');
-  });
-
-  it('keeps the current Inspector host and rail', () => {
+  it('keeps the current Inspector host', () => {
     const rightWorkspace = readFileSync(
       resolve(root, 'src/renderer/styles/shell/right-workspace/s02-03--right-workspace.css'),
       'utf8',
     );
-    const inspectorHost = readFileSync(
-      resolve(root, 'src/renderer/styles/shell/layout/s06-12--adaptive-shell.css'),
-      'utf8',
-    );
-
     expect(rightWorkspace).toContain('.right-workspace');
-    expect(inspectorHost).toContain('.inspector-rail-handle');
   });
 
   it('keeps the active command, history, tools and timeline owners', () => {

@@ -57,17 +57,19 @@ The historical UI timings are from the prior Windows Electron observations recor
 
 ## Visual evidence
 
-![Bluehair candidate directory showing com809 first, full preview, 64 candidates, and zero selected](run-2026-10-13T04-29-01-877Z/bluehair-composition-directory.png)
+![Bluehair candidate directory showing com809 first, full preview, 64 candidates, and zero selected](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/bluehair-composition-directory.png)
 
-![Bluehair raw bitmap section showing all 336 fragments, pagination, and zero selected](run-2026-10-13T04-29-01-877Z/bluehair-raw-bitmaps.png)
+![Bluehair raw bitmap section showing all 336 fragments, pagination, and zero selected](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/bluehair-raw-bitmaps.png)
 
 | Artifact | File |
 | --- | --- |
-| Machine receipt with IDs, catalog entries, source hashes, event timings, responsiveness samples, and project state | [receipt.json](run-2026-10-13T04-29-01-877Z/receipt.json) |
-| Exact com809 frame-0 full preview PNG | [bluehair-com809-frame-0.png](run-2026-10-13T04-29-01-877Z/bluehair-com809-frame-0.png) |
-| Qingling candidate directory | [qingling-candidate-directory.png](run-2026-10-13T04-29-01-877Z/qingling-candidate-directory.png) |
-| Hanfu candidate directory | [hanfu-candidate-directory.png](run-2026-10-13T04-29-01-877Z/hanfu-candidate-directory.png) |
+| Machine receipt with IDs, catalog entries, source hashes, event timings, responsiveness samples, and project state | [receipt.json](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/receipt.json) |
+| Exact com809 frame-0 full preview PNG | [bluehair-com809-frame-0.png](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/bluehair-com809-frame-0.png) |
+| Qingling candidate directory | [qingling-candidate-directory.png](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/qingling-candidate-directory.png) |
+| Hanfu candidate directory | [hanfu-candidate-directory.png](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2/run-2026-10-13T04-29-01-877Z/hanfu-candidate-directory.png) |
 
 ## Owner review
 
 Use the normal Asset Library **导入 FLA** action on Bluehair, open **组合素材**, verify the exact com809 frame-0 candidate and preview, then open **原始位图 / 零件** and verify 336 items with no default selection. Cancel and reopen the same source to confirm the fresh session. Qingling and Hanfu are available for follow-up spot checks. Do not import or place assets during U2 review; U3 remains blocked pending owner acceptance.
+
+Historical raw runs: [Git history](https://github.com/Cognitive-Architect/panda-stage/tree/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2).

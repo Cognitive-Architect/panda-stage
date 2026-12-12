@@ -22,7 +22,7 @@ const electronUserDataRoot = path.join(
 const evidenceRoot = path.join(acceptanceRoot, 'evidence');
 const repositoryEvidenceRoot = path.join(
   repositoryRoot,
-  'docs/evidence/issue-102/task1',
+  'dist/verification/issue-102/task1',
 );
 const projectARoot = path.join(projectsRoot, 'issue102-project-a.pandastage');
 const missingProjectRoot = path.join(

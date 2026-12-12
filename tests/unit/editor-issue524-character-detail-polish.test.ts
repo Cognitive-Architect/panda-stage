@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest';
 import exampleProject from '../../demo-project/project-v1.example.json';
 import { migrateProject } from '../../src/domain';
 import { CharacterEditor } from '../../src/renderer/features/characters/CharacterEditor';
-import { readOrderedStylesheetSource } from '../helpers/read-stylesheet-source';
 
 const noop = () => undefined;
 
@@ -79,28 +78,5 @@ describe('Issue #524 R8 Character Detail visual polish', () => {
     expect(markup).toContain('id="character-expression-workspace-heading"');
     expect(markup).toContain('＋ 添加表情');
     expect(markup).not.toContain('＋ 添加</button>');
-  });
-
-  it('scopes the calmer tab state and compact card footer to landscape Character Detail', () => {
-    const styles = readOrderedStylesheetSource();
-    const polishStart = styles.indexOf('/* Issue #524:');
-    const polish = styles.slice(polishStart);
-
-    expect(polishStart).toBeGreaterThanOrEqual(0);
-    expect(polish).toContain('grid-template-columns: 80px minmax(0, 1fr)');
-    expect(polish).toContain('background: var(--ui-color-selected-surface)');
-    expect(polish).toContain('align-self: start');
-    expect(polish).toContain('height: 84px');
-    expect(polish).toContain(
-      '.character-settings-workspace\n  > .character-settings-section.character-default-presentation',
-    );
-    expect(polish).toContain('grid-template-columns: minmax(0, 1fr);');
-    expect(polish).toContain(
-      'grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 40px',
-    );
-    expect(polish).toContain('grid-column: auto');
-    expect(polish).toContain(
-      '.expression-card.expression-default\n  .expression-card-actions',
-    );
   });
 });

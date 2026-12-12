@@ -10,7 +10,7 @@
 - 结果 SHA: 以本回执所在提交为准
 - 打包产物: `release/Panda-Stage-0.1.0-Windows-x64.exe`（本地构建产物，不入库）
 - 安装包 SHA-256: `53804efb874b5e983895ad97cb331a0cfc5b0543b38629903147c28da745b759`
-- 机器可读证据: [`docs/evidence/gate-a/results.json`](../evidence/gate-a/results.json)
+- 机器可读证据: [`docs/evidence/gate-a/results.json`](https://github.com/Cognitive-Architect/panda-stage/blob/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/gate-a/results.json)
 
 Gate A 的全部高优先项均获得真实打包环境证据；允许进入 Day 11。本次工作仅修复 pre-PR 证据，未进入 Day 11。
 
