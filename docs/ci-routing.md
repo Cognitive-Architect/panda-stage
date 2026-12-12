@@ -20,26 +20,20 @@ runs. Running `main` checks are not cancelled by newer pushes. **Final CI
 result** succeeds only when Core succeeds; it remains the stable required
 branch-protection context. No Ready proof or provenance status is required.
 
-The eight historical subsystem aggregators and their manual Full workflow
-are retired. Their bounded classification and retained local diagnostics are
-listed in the [CI-LEAN-02 inventory](testing/ci-lean-02-inventory.md).
-[verification-manifest.json](../scripts/verification-manifest.json) remains a
-command ledger for its existing inventory/evidence consumers; CI does not
-read it to select jobs. No business test or concrete runtime assertion was
-deleted by this change.
+The retired subsystem aggregators and manual Full workflow are not daily
+verification entry points. Use the commands in [package.json](../package.json)
+and the [development guide](development.md) for local verification.
 
 Configuration checks:
 
 ```powershell
 node --check scripts/ci-routing.cjs
-pnpm exec vitest run tests/contract/ci-routing.test.ts tests/contract/verification-manifest.test.ts
+pnpm exec vitest run tests/contract/ci-routing.test.ts
 git diff --check
 ```
 
-The small CI contract parses the workflow and checks Core commands,
-docs-only behavior, concurrency and the stable final result. The ledger
-contract checks command inventory drift. PR #1039 supplies the live trial
-for Core/Final results, duration and cancellation.
+The CI contract checks Core commands, docs-only behavior, concurrency and
+the stable final result.
 
 OWNER decides whether to merge from Core PASS, the current feature's targeted
 validation and Windows Electron UAT where needed. Historical suite reruns and

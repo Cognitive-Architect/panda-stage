@@ -221,3 +221,12 @@ inspection. The verifier records per-asset elapsed time and Main-process RSS.
 Thumbnail decode memory belongs primarily to the FFmpeg child process; the
 40,000,000-pixel header preflight prevents oversized inputs from starting that
 decode.
+
+
+## Verification entry points
+
+`package.json` lists the current development and verification commands.
+Use the smallest applicable unit, integration or real Electron check.
+The [Core CI guide](ci-routing.md) describes the required PR checks.
+Production styles follow the cascade and design contracts in [DESIGN.md](../DESIGN.md);
+the historical CSS split maps, byte checks and fixed slice order are retired.
