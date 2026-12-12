@@ -1,22 +1,27 @@
 // R06-G (#1503) focused Electron check: a missing audio source degrades the
 // product preview with a real warning while the picture keeps playing.
+// PANDA_R06_AUDIO_CASE=long-wav instead exercises two overlapping long WAV
+// sources, bounded native decode, pause/seek, and same-project Shot handoff.
 // Run after `pnpm build`:
 //   electron scripts/verify-r06-preview-audio.cjs
-/* global document, window */
+/* global document, window, AudioContext, HTMLInputElement */
 'use strict';
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { app, BrowserWindow, dialog } = require('electron');
 
 const root = path.resolve(__dirname, '..');
-const acceptance = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-preview-audio');
+const base = path.resolve(process.env.PANDA_R06_ACCEPTANCE_ROOT ?? 'D:/PandaStage-Acceptance/r06-preview-audio');
+const scenario = process.env.PANDA_R06_AUDIO_CASE ?? 'missing';
+assert(['missing', 'long-wav'].includes(scenario), 'PANDA_R06_AUDIO_CASE must be missing or long-wav');
+fs.mkdirSync(base, { recursive: true });
+const acceptance = fs.mkdtempSync(path.join(base, 'run-'));
 const projectRoot = path.join(acceptance, 'preview.pandastage');
 const profile = path.join(acceptance, 'profile');
 process.env.VITE_DEV_SERVER_URL = '';
-fs.rmSync(projectRoot, { recursive: true, force: true });
 fs.mkdirSync(projectRoot, { recursive: true });
 fs.mkdirSync(profile, { recursive: true });
 app.setPath('userData', profile);
@@ -27,12 +32,61 @@ demo.assets = demo.assets.map(asset => ({
   ...asset,
   sha256: createHash('sha256').update(fs.readFileSync(path.join(root, 'demo-project', asset.relativePath))).digest('hex'),
 }));
-demo.assets = demo.assets.map(asset => asset.kind === 'audio'
-  ? { ...asset, relativePath: 'assets/missing-dialogue.wav' }
-  : asset);
-fs.writeFileSync(path.join(projectRoot, 'project.json'), JSON.stringify(demo, null, 2));
+const projectFile = path.join(projectRoot, 'project.json');
+const hash = file => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 fs.cpSync(path.join(root, 'demo-project/assets'), path.join(projectRoot, 'assets'), { recursive: true });
-fs.rmSync(path.join(projectRoot, 'assets', 'opening-dialogue.wav'), { force: true });
+const media = [];
+if (scenario === 'long-wav') {
+  const { ShotService } = require('../dist-electron/domain');
+  const durationMs = 150_000;
+  for (const [rate, frequency] of [[48_000, 220], [44_100, 330]]) {
+    const relativePath = `assets/long-${rate}.wav`;
+    const absolutePath = path.join(projectRoot, relativePath);
+    const frames = rate * durationMs / 1_000;
+    const header = Buffer.alloc(44);
+    header.write('RIFF'); header.writeUInt32LE(36 + frames * 4, 4);
+    header.write('WAVEfmt ', 8); header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20); header.writeUInt16LE(2, 22);
+    header.writeUInt32LE(rate, 24); header.writeUInt32LE(rate * 4, 28);
+    header.writeUInt16LE(4, 32); header.writeUInt16LE(16, 34);
+    header.write('data', 36); header.writeUInt32LE(frames * 4, 40);
+    const second = Buffer.alloc(rate * 4);
+    for (let i = 0; i < rate; i++) {
+      const sample = Math.round(Math.sin(2 * Math.PI * frequency * i / rate) * 768);
+      second.writeInt16LE(sample, i * 4); second.writeInt16LE(sample, i * 4 + 2);
+    }
+    const fd = fs.openSync(absolutePath, 'wx');
+    try {
+      fs.writeFileSync(fd, header);
+      for (let i = 0; i < durationMs / 1_000; i++) fs.writeFileSync(fd, second);
+    } finally {
+      fs.closeSync(fd);
+    }
+    media.push({ absolutePath, asset: {
+      id: randomUUID(), kind: 'audio', name: `Long ${rate} Hz BGM`, relativePath,
+      mimeType: 'audio/wav', sha256: hash(absolutePath), durationMs,
+    } });
+  }
+  demo.assets.push(...media.map(entry => entry.asset));
+  const first = demo.shots[0];
+  first.durationMs = 12_000;
+  first.dialogues = [];
+  first.timelineEvents = [];
+  first.audioClips = media.map(({ asset }) => ({
+    id: randomUUID(), assetId: asset.id, name: asset.name, role: 'bgm',
+    startMs: 0, endMs: first.durationMs, offsetMs: 0, volume: 0.4,
+  }));
+  const second = new ShotService().duplicate(demo, first.id).shots[1];
+  second.name = 'Next audio shot';
+  second.audioClips = [{ ...second.audioClips[1], offsetMs: 20_000 }];
+  demo.shots.push(second);
+} else {
+  demo.assets = demo.assets.map(asset => asset.kind === 'audio'
+    ? { ...asset, relativePath: 'assets/missing-dialogue.wav' }
+    : asset);
+}
+
+fs.writeFileSync(projectFile, JSON.stringify(demo, null, 2));
 
 const originalShow = dialog.showOpenDialog;
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [projectRoot] });
@@ -40,12 +94,12 @@ require(path.join(root, 'dist-electron/main/index.js'));
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let win;
-const js = fn => win.webContents.executeJavaScript(`(${fn})()`, true);
+const js = (fn, ...args) => win.webContents.executeJavaScript(`(${fn})(...${JSON.stringify(args)})`, true);
 
-async function waitFor(fn, label, attempts = 200) {
+async function waitFor(fn, label, attempts = 200, ...args) {
   for (let index = 0; index < attempts; index += 1) {
     try {
-      const value = await js(fn);
+      const value = await js(fn, ...args);
       if (value) return value;
     } catch {
       // A renderer navigation may replace the execution context between polls.
@@ -62,6 +116,85 @@ const state = () => js(() => ({
 }));
 
 const timecode = () => js(() => (document.querySelector('[data-testid="product-preview-timecode"]')?.textContent ?? '').trim());
+
+async function observeNativeAudio() {
+  await js(() => {
+    const audio = { decoded: [], started: [], active: new Set() };
+    window.r06NativeAudio = () => ({
+      decoded: audio.decoded.slice(), started: audio.started.slice(), active: audio.active.size,
+      timeMs: Number(document.querySelector('[data-testid="product-preview-overlay"]')?.dataset.previewProjectTime),
+      warning: document.querySelector('[data-testid="product-preview-audio-warning"]')?.textContent ?? null,
+    });
+    const originalDecode = AudioContext.prototype.decodeAudioData;
+    AudioContext.prototype.decodeAudioData = async function (...args) {
+      const buffer = await originalDecode.apply(this, args);
+      audio.decoded.push({ duration: buffer.duration, channels: buffer.numberOfChannels, sampleRate: buffer.sampleRate });
+      return buffer;
+    };
+    const create = AudioContext.prototype.createBufferSource;
+    AudioContext.prototype.createBufferSource = function () {
+      const source = create.call(this);
+      const start = source.start.bind(source);
+      source.start = (...args) => {
+        start(...args);
+        audio.started.push({ duration: source.buffer?.duration, when: args[0] });
+        audio.active.add(source);
+      };
+      const stop = source.stop.bind(source);
+      source.stop = (...args) => {
+        stop(...args);
+        if (!args[0] || args[0] <= this.currentTime) audio.active.delete(source);
+      };
+      source.addEventListener('ended', () => audio.active.delete(source), { once: true });
+      return source;
+    };
+  });
+}
+
+async function verifyLongWave(before) {
+  const projectHash = hash(projectFile);
+  const status = () => js(() => window.r06NativeAudio());
+  const clickPlay = () => js(() => document.querySelector('[data-testid="product-preview-play-pause"]').click());
+  const read = (filter, name, ...args) => waitFor(filter, name, 250, ...args);
+  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'play enabled');
+  if ((await js(() => document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying)) !== 'true') await clickPlay();
+  await read(() => window.r06NativeAudio().started.length >= 2, 'both legal long WAV sources start');
+  await read(() => {
+    const state = window.r06NativeAudio();
+    return state.timeMs >= 10_100 && state.started.length >= 4;
+  }, 'both streamed WAV sources cross the first chunk boundary');
+  const boundary = await status();
+  assert.equal(boundary.warning, null);
+  assert(boundary.decoded.length >= 4);
+  assert(boundary.decoded.every(entry => entry.duration <= 10.1 && entry.channels === 2),
+    'Chromium decoded bounded stereo slices rather than two entire 150-second sources');
+
+  await clickPlay();
+  await read(() => document.querySelector('[data-testid="product-preview-overlay"]').dataset.previewPlaying === 'false' &&
+    window.r06NativeAudio().active === 0, 'paused preview releases all active sources');
+  await js(() => {
+    const scrubber = document.querySelector('[data-testid="product-preview-scrubber"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(scrubber, '12000');
+    scrubber.dispatchEvent(new window.Event('input', { bubbles: true }));
+  });
+  await read(() => window.r06NativeAudio().timeMs === 12_000, 'paused seek selects the next shot');
+  const paused = await status();
+  await clickPlay();
+  await read(count => window.r06NativeAudio().started.length > count &&
+    window.r06NativeAudio().timeMs > 12_000, 'next shot plays after seeking', paused.started.length);
+  assert.equal((await status()).warning, null);
+
+  await js(() => document.querySelector('[data-testid="product-preview-close"]').click());
+  await read(() => window.r06NativeAudio().active === 0 &&
+    !document.querySelector('[data-testid="product-preview-overlay"]'), 'closing ends all sources');
+  assert.deepEqual(await state(), before, 'native playback leaves Project and History unchanged');
+  assert.equal(hash(projectFile), projectHash);
+  for (const { absolutePath, asset } of media) assert.equal(hash(absolutePath), asset.sha256);
+  fs.writeFileSync(path.join(acceptance, 'long-wave-preview.json'), JSON.stringify({
+    boundary, closed: await status(), projectUnchanged: true, physicalSpeakerAcceptance: false,
+  }, null, 2));
+  console.log('R06 two long WAV sources, bounded native decode across chunks, pause, cross-shot seek/rearm, and source safety passed');
+}
 
 async function run() {
   await app.whenReady();
@@ -80,6 +213,7 @@ async function run() {
   await delay(500);
   const before = await state();
 
+  if (scenario === 'long-wav') await observeNativeAudio();
   await js(() => {
     const trigger = [...document.querySelectorAll('[data-testid="workbench-command-bar"] button')]
       .find(node => node.textContent.trim() === '视图');
@@ -97,11 +231,12 @@ async function run() {
     return true;
   });
   await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-overlay"]')), 'product preview overlay');
-  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play"]')), 'preview playback control');
+  if (scenario === 'long-wav') return verifyLongWave(before);
+  await waitFor(() => Boolean(document.querySelector('[data-testid="product-preview-play-pause"]:enabled')), 'preview playback control');
 
   const wasPlaying = await js(() => Boolean(document.querySelector('[data-testid="product-preview-pause"]')));
   if (!wasPlaying) {
-    await js(() => { document.querySelector('[data-testid="product-preview-play"]')?.click(); return true; });
+    await js(() => { document.querySelector('[data-testid="product-preview-play-pause"]')?.click(); return true; });
   }
   const warning = await waitFor(
     () => document.querySelector('[data-testid="product-preview-audio-warning"]')?.textContent?.trim() || null,
@@ -125,8 +260,11 @@ async function run() {
 run().then(() => {
   dialog.showOpenDialog = originalShow;
   setTimeout(() => app.exit(0), 200);
-}).catch(error => {
+}).catch(async error => {
   console.error(error);
+  if (scenario === 'long-wav' && win && !win.isDestroyed()) {
+    console.error('Native audio state:', await js(() => window.r06NativeAudio?.()).catch(() => null));
+  }
   dialog.showOpenDialog = originalShow;
   setTimeout(() => app.exit(1), 200);
 });
