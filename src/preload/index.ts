@@ -186,7 +186,6 @@ const pandaStageApi = {
     discard: invokeContract(recoveryInvoke.discard),
   },
   export: {
-    startProbe: invokeContract(exportInvoke.startProbe),
     startFormal: (snapshotId: string, reuseSnapshot = false) =>
       invokeContract(exportInvoke.startFormal)({ snapshotId, reuseSnapshot }),
     cancel: (jobId: string) => invokeContract(exportInvoke.cancelJob)({ jobId }),

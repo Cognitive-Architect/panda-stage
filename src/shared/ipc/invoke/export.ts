@@ -6,7 +6,6 @@ import {
   ExportRevealOutputResponseSchema,
   ExportStartFormalRequestSchema,
   ExportStartResponseSchema,
-  FullProbeExportRequestSchema,
 } from '../../export-types';
 import {
   ExportPreparationCancelRequestSchema,
@@ -30,11 +29,6 @@ import type { InvokeContract } from '../invoke-contract';
  * only the channel/request/response association is shared here.
  */
 export const exportInvoke = {
-  startProbe: {
-    channel: IPC_CHANNELS.EXPORT_START_PROBE,
-    request: FullProbeExportRequestSchema,
-    response: ExportStartResponseSchema,
-  },
   startFormal: {
     channel: IPC_CHANNELS.EXPORT_START_FORMAL,
     request: ExportStartFormalRequestSchema,

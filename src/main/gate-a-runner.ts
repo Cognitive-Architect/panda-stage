@@ -293,9 +293,6 @@ export async function runPackagedGateA(
       hiddenWindowManager.markFrameReady(senderId, payload),
     markFrameFailed: (senderId, payload) =>
       hiddenWindowManager.markFrameFailed(senderId, payload),
-    startFullProbe: () => {
-      throw new Error('Gate A does not accept renderer-started exports.');
-    },
     cancelExport: (jobId) => ({
       jobId,
       accepted: service.cancelJob(jobId),

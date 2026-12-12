@@ -20,8 +20,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(app).not.toContain('ActionPresetPanel');
     expect(app).not.toContain('HistoryControls');
     expect(app).not.toContain("features/canvas/CanvasStage");
-    expect(app).toContain('debugSurface=');
-    expect(app).toContain('gatePreview=');
   });
 
   it('mounts the six production panels with Dockview as the geometry owner', () => {
@@ -215,9 +213,8 @@ describe('EditorShell Stage 2-B composition contract', () => {
     }
   });
 
-  it('locks root scrolling and keeps debug and gateA as orthogonal overlays', () => {
+  it('keeps root scrolling locked around the workbench canvas', () => {
     const shell = readSource('src/renderer/shell/EditorShell.tsx');
-    const flags = readSource('src/renderer/shell/useDebugFlag.ts');
     const styles = readOrderedStylesheetSource();
 
     expect(styles).toMatch(
@@ -226,12 +223,6 @@ describe('EditorShell Stage 2-B composition contract', () => {
     expect(styles).toMatch(
       /\.editor-shell\s*\{[\s\S]*?height:\s*100vh;[\s\S]*?overflow:\s*hidden;/u,
     );
-    expect(flags).toContain("parameters.get('debug') === '1'");
-    expect(flags).toContain("parameters.get('gateA') === '1'");
-    expect(flags).not.toContain('editorProjectStore');
-    expect(flags).not.toContain('revision');
-    expect(shell).toContain('data-testid="gate-preview-overlay"');
-    expect(shell).toContain('data-testid="debug-probes"');
     expect(count(shell, /<CanvasWorkspace/gu)).toBe(1);
     expect(count(shell, /<LegacyWorkspace/gu)).toBe(0);
   });

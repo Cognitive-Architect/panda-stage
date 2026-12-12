@@ -13,12 +13,6 @@ describe('Workbench command bar geometry contract', () => {
   const gate = source('scripts/verify-reshell-r01.cjs');
 
   it('keeps the project bar above the workbench panels and recovery in its own surface', () => {
-    expect(shell).toContain(
-      'data-top-region-layout="flow"',
-    );
-    expect(shell).not.toContain(
-      "data-top-region-layout={recoveryCandidate || isPortrait ? 'flow' : 'overlay'}",
-    );
     expect(shell).toContain('data-testid="editor-top-region"');
     expect(shell).toContain('data-testid="editor-body"');
     expect(shell.indexOf('<WorkbenchCommandBar')).toBeGreaterThan(

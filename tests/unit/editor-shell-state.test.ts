@@ -6,9 +6,7 @@ import {
   getEditorShellPage,
   getEditorShellState,
   getEditorShellSessionRegion,
-  shouldRenderProductSurface,
 } from '../../src/renderer/shell/EditorShell';
-import { parseEditorShellFlags } from '../../src/renderer/shell/useDebugFlag';
 import { EditorProjectStore } from '../../src/renderer/stores/EditorProjectStore';
 import exampleProject from '../../demo-project/project-v1.example.json';
 
@@ -49,40 +47,6 @@ describe('EditorShell state boundary', () => {
       'project-center',
     );
     expect(getEditorShellPage('editor', store.getSnapshot())).toBe('editor');
-  });
-
-  it('keeps debug and gateA orthogonal to the no-project/editor state', () => {
-    expect(parseEditorShellFlags('')).toEqual({
-      debug: false,
-      gateA: false,
-    });
-    expect(parseEditorShellFlags('?debug=1')).toEqual({
-      debug: true,
-      gateA: false,
-    });
-    expect(parseEditorShellFlags('?gateA=1')).toEqual({
-      debug: false,
-      gateA: true,
-    });
-    expect(parseEditorShellFlags('?debug=1&gateA=1')).toEqual({
-      debug: true,
-      gateA: true,
-    });
-    expect(getEditorShellSessionRegion('no-project')).toBe(
-      'start-screen',
-    );
-    expect(getEditorShellSessionRegion('editor')).toBe('editor-layout');
-    expect(shouldRenderProductSurface(false)).toBe(true);
-    expect(shouldRenderProductSurface(true)).toBe(false);
-
-    const shell = readFileSync(
-      'src/renderer/shell/EditorShell.tsx',
-      'utf8',
-    );
-    expect(shell).toContain(
-      "!renderProductSurface ? null : page === 'project-center'",
-    );
-    expect(shell).toContain('data-testid="gate-preview-overlay"');
   });
 
   it('owns the secure create flow in the shell and keeps the entry presentational', () => {

@@ -16,7 +16,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ReactNode,
 } from 'react';
 import type {
   RecoveryAcknowledgeResponse,
@@ -133,7 +132,6 @@ import { useEditorPlayback } from './useEditorPlayback';
 import { TimelineDock } from '../features/timeline/TimelineDock';
 import { DockedAnimationCurve } from '../features/timeline/DockedAnimationCurve';
 import { CharacterFloatHost, type FloatingCharacterMode } from '../features/characters/characterFloatHost';
-import { useDebugFlag } from './useDebugFlag';
 import {
   CLOSE_PROJECT_DIRTY_PROMPT,
   CLOSE_PROJECT_STALE_SAVE_MESSAGE,
@@ -184,10 +182,6 @@ export function getEditorWindowTitle(
   snapshot: Pick<EditorProjectSnapshot, 'project'> | null,
 ): string {
   return snapshot ? `Panda Stage（${snapshot.project.name}）` : 'Panda Stage';
-}
-
-export function shouldRenderProductSurface(gateA: boolean): boolean {
-  return !gateA;
 }
 
 export function getEditorShellRecoveryCandidate(
@@ -813,11 +807,6 @@ function createBrowserSession(): EditorShellSession {
   });
 }
 
-export interface EditorShellProps {
-  debugSurface?: ReactNode;
-  gatePreview?: ReactNode;
-}
-
 interface ProductPreviewProjectIdentity {
   projectId: string;
   projectRoot: string;
@@ -846,10 +835,7 @@ function committedSettlementMessage(
   }
 }
 
-export function EditorShell({
-  debugSurface,
-  gatePreview,
-}: EditorShellProps): React.JSX.Element {
+export function EditorShell(): React.JSX.Element {
   const [characterFloatTarget, setCharacterFloatTarget] = useState<HTMLElement | null>(null);
   const [characterFloatMode, setCharacterFloatMode] = useState<FloatingCharacterMode | null>(null);
   const workbench = useRef<WorkbenchControls>(null);
@@ -1227,8 +1213,6 @@ export function EditorShell({
         : projectSnapshot?.dirty
           ? 'dirty'
           : 'saved';
-  const { debug, gateA } = useDebugFlag();
-  const renderProductSurface = shouldRenderProductSurface(gateA);
 
   const setExportTaskState = (next: ExportTaskState): void => {
     exportTaskRef.current = next;
@@ -3699,18 +3683,14 @@ export function EditorShell({
   const surface = (
     <main
       className="app-shell editor-shell"
-      data-debug={debug ? 'enabled' : 'disabled'}
-      data-editor-device-mode="desktop"
-      data-editor-shell-layout="desktop"
       data-editor-shell-state={shellState}
       data-editor-shell-region={sessionRegion}
       data-editor-page={page}
       data-character-assembly-active={assemblyActive ? 'true' : 'false'}
       data-character-assembly-kind={assemblyKind}
       data-character-float-mode={characterFloatMode ?? undefined}
-      data-gate-a={gateA ? 'enabled' : 'disabled'}
     >
-      {!renderProductSurface ? null : page === 'project-center' ? (
+      {page === 'project-center' ? (
         <ProjectCenterScreen
           busy={busy || flaCharacterRecoveryRecord.kind !== 'none'}
           currentProject={projectSnapshot}
@@ -3776,7 +3756,6 @@ export function EditorShell({
           data-preview-surface-active={productPreviewSurfaceActive ? 'true' : 'false'}
           data-shell-mode="desktop"
           data-project-revision={projectSnapshot.revision}
-          data-top-region-layout="flow"
           data-testid="editor-layout"
         >
           <div
@@ -4048,7 +4027,7 @@ export function EditorShell({
           ) : null}
         </div>
       ) : null}
-      {renderProductSurface && newProjectDialogOpen ? (
+      {newProjectDialogOpen ? (
         <NewProjectDialog
           busy={busy}
           mode={projectTemplateMode?.kind}
@@ -4074,19 +4053,6 @@ export function EditorShell({
           projectNameTouched={newProjectNameTouched}
           status={newProjectStatus}
         />
-      ) : null}
-      {gateA ? (
-        <div
-          className="gate-preview-overlay"
-          data-testid="gate-preview-overlay"
-        >
-          {gatePreview}
-        </div>
-      ) : null}
-      {debug ? (
-        <aside className="debug-probe-surface" data-testid="debug-probes">
-          {debugSurface}
-        </aside>
       ) : null}
     </main>
   );

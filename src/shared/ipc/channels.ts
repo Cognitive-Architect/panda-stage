@@ -9,7 +9,6 @@ export const IPC_CHANNELS = Object.freeze({
   EXPORT_FRAME_READY: 'export:frame-ready',
   EXPORT_FRAME_FAILED: 'export:frame-failed',
   EXPORT_CANCEL_RENDER: 'export:cancel-render',
-  EXPORT_START_PROBE: 'export:start-probe',
   EXPORT_START_FORMAL: 'export:start-formal',
   EXPORT_CANCEL_JOB: 'export:cancel-job',
   EXPORT_REVEAL_OUTPUT: 'export:reveal-output',

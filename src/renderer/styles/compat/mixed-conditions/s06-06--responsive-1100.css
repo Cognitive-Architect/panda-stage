@@ -220,20 +220,6 @@
 }
 
 @media (max-width: 720px) {
-  .app-header,
-  .transport-bar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .ipc-check {
-    align-self: stretch;
-  }
-
-  .probe-metrics {
-    justify-content: flex-start;
-  }
-
   .asset-library-browser,
   .asset-library-content {
     flex-direction: column;

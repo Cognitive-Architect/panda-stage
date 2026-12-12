@@ -538,7 +538,6 @@ function buildWindowPandaStageMock(overrides: {
       ignore: vi.fn(),
     },
     export: {
-      startProbe: vi.fn(),
       startFormal:
         overrides.startFormal ??
         vi.fn(async () => ({ jobId: crypto.randomUUID(), status: 'running' as const })),
