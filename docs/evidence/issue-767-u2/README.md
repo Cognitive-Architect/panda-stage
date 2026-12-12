@@ -73,3 +73,5 @@ The historical UI timings are from the prior Windows Electron observations recor
 Use the normal Asset Library **导入 FLA** action on Bluehair, open **组合素材**, verify the exact com809 frame-0 candidate and preview, then open **原始位图 / 零件** and verify 336 items with no default selection. Cancel and reopen the same source to confirm the fresh session. Qingling and Hanfu are available for follow-up spot checks. Do not import or place assets during U2 review; U3 remains blocked pending owner acceptance.
 
 Historical raw runs: [Git history](https://github.com/Cognitive-Architect/panda-stage/tree/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u2).
+
+New verifier runs write their repository-local screenshots and receipt to the ignored `dist/verification/issue-767-u2/run-<id>/` directory. This page and the pinned historical links document prior evidence, not future output destinations.

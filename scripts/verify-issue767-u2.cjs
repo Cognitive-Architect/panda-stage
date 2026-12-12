@@ -1331,7 +1331,7 @@ async function main() {
   runtime.evidenceDir = join(runtime.runRoot, 'evidence');
   runtime.userData = join(runtime.runRoot, 'electron-user-data');
   runtime.projectParent = join(runtime.runRoot, 'projects');
-  runtime.repoEvidenceRoot = join(runtime.repositoryRoot, 'docs', 'evidence', 'issue-767-u2');
+  runtime.repoEvidenceRoot = join(runtime.repositoryRoot, 'dist', 'verification', 'issue-767-u2');
   runtime.repoEvidenceDir = join(runtime.repoEvidenceRoot, `run-${runtime.runId}`);
   for (const directory of [runtime.evidenceDir, runtime.userData, runtime.projectParent, runtime.repoEvidenceDir]) {
     mkdirSync(directory, { recursive: true });

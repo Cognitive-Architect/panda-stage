@@ -40,3 +40,5 @@ U3 共 7 个场景、15 项断言全部通过：浏览取消无项目或源文�
 以上是隔离的 Windows Electron 工程验收。Issue #767 仍需仓库 owner 亲自操作验收；此回执不代表 owner acceptance。静帧提交的事务与故障回滚由聚焦单测和 Stage D 回归覆盖。
 
 Historical raw runs: [Git history](https://github.com/Cognitive-Architect/panda-stage/tree/ac6e2e45332aebd1fc9f7e3331cabd98c4987125/docs/evidence/issue-767-u3).
+
+New verifier runs write their repository-local screenshots and receipt to the ignored `dist/verification/issue-767-u3/run-<id>/` directory. This page and the pinned historical links document prior evidence, not future output destinations.
